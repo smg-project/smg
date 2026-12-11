@@ -3,8 +3,18 @@
 //! ([`PlaceRequest::refusal_amount_kept`]), and the request's host reads it
 //! beside the call's typed refusal ([`PlaceRequest::refusal_amount`]).
 
+use std::num::NonZeroU16;
+
 use super::*;
-use crate::engine::{decision::LimitAmount, Refusal};
+use crate::engine::{
+    decision::LimitAmount,
+    framework::limits::{judge_estimated, Answer, Held},
+    in_process::{
+        single::tests::{lending_text, Words},
+        task::tests::url,
+    },
+    Refusal,
+};
 
 /// The engine's typed word of a placing call that placed nobody.
 fn refusal_of(engine: &'static InProcess, request: &PlaceRequest<'_>) -> Option<Refusal> {
@@ -63,6 +73,102 @@ fn a_refused_request_reads_the_first_amount_with_no_room() {
         [([2, 2, 0, 0, 0], 2), ([2, 2, 0, 0, 0], 1)],
         "each limit counts the requests it had no room for"
     );
+}
+
+#[test]
+fn a_refusal_names_the_input_or_the_part_that_lacks_room() {
+    use LimitAmount::{CachedTokens, InputTokens, UncachedTokens};
+
+    let text = "word".repeat(60);
+    let entry = Words(&text);
+    let catalog = StageRegistry::builtin().answering_refusal_blocks();
+    // Both bodies have 60 tokens. The cached counts are the first charge and the next prefix.
+    for (uncached, cached, input, first, prefix, amount, seconds) in [
+        (100, 100, 110, 0, 30, InputTokens, 6),
+        (50, 120, 100, 60, 60, InputTokens, 12),
+        (120, 120, 100, 0, 30, InputTokens, 12),
+        (100, 100, 120, 0, 0, UncachedTokens, 12),
+        (50, 120, 120, 60, 0, UncachedTokens, 0),
+        (100, 100, 120, 60, 60, CachedTokens, 12),
+        (100, 50, 120, 0, 60, CachedTokens, 0),
+        (100, 100, 110, 60, 60, CachedTokens, 12),
+        (100, 50, 110, 0, 60, CachedTokens, 0),
+        (110, 100, 100, 0, 0, UncachedTokens, 12),
+    ] {
+        let limits = json!([
+            {
+                "by": "admission", "mode": "enforce",
+                "uncached_tokens_per_minute": uncached, "cached_tokens_per_minute": cached,
+                "refusal": { "status": 503, "headers": { "x-busy": "part" } }
+            },
+            {
+                "by": "admission", "mode": "enforce", "input_tokens_per_minute": input,
+                "refusal": { "status": 429, "headers": { "x-busy": "input" } }
+            }
+        ]);
+        let document = limiting(stock("cache_aware"), 1, limits);
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid limits");
+        let (engine, tree) = lending_text(spec);
+        let engine: &'static InProcess = Box::leak(Box::new(engine));
+        let members = PublishedList::new(pool(2));
+        let admission = engine.standing_spec().engine().admitted().expect("batch");
+        let limits = admission.limits_of(0);
+        for limit in limits {
+            limit.freeze_refill();
+        }
+        let charged = judge_estimated(limits, 0, Held::of(60, first), 0, |_| ());
+        assert_eq!(charged, Ok(0b11));
+        if prefix != 0 {
+            tree.insert_text(&"word".repeat(prefix), &url(0));
+        }
+        let named = Cell::new(None);
+        let block = Cell::new(None);
+        let request = PlaceRequest {
+            body_tokens: 60,
+            prompt: Prompt {
+                text: Some(&text),
+                entry: Some(&entry),
+                ..Prompt::NONE
+            },
+            refusal_amount_kept: Some(&named),
+            refusal_block_kept: Some(&block),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let refusal = refusal_of(engine, &request);
+        let retry_after = NonZeroU16::new(seconds);
+        assert_eq!(
+            (request.refusal_amount(), refusal),
+            (Some(amount), Some(Refusal::Limit { retry_after })),
+            "cached {first} then {prefix}, budgets {uncached}/{cached}/{input}"
+        );
+        let block = request.refusal_block().expect("refusal block");
+        let (status, message) = if amount == InputTokens {
+            (429, "input")
+        } else {
+            (503, "part")
+        };
+        assert_eq!(block.status().as_u16(), status);
+        let (name, value) = block.headers().first().expect("x-busy header");
+        assert_eq!(name.as_str(), "x-busy");
+        assert_eq!(value.to_str().expect("text header"), message);
+        let mut refusals = Vec::new();
+        for limit in limits {
+            let counts = limit.read();
+            refusals.extend(
+                counts
+                    .by_amount(Answer::Refused as usize)
+                    .expect("refusals"),
+            );
+        }
+        assert_eq!(
+            refusals,
+            [
+                (UncachedTokens, u64::from(amount == UncachedTokens)),
+                (CachedTokens, u64::from(amount == CachedTokens)),
+                (InputTokens, u64::from(input < 120)),
+            ]
+        );
+    }
 }
 
 /// A document that states no limit of tokens charges by the step that

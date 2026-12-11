@@ -239,6 +239,9 @@ retry-after: 1
 ```
 
 The message ends with the amount that had no room: `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`.
+If several lack room, the message names the first in that order.
+When the gateway estimates the cached part, that split determines the amount and retry hint even if the input budget already lacks room.
+
 Where a controller refused the request, the message names the amount too.
 A controller built before its answer could carry the amount sends none, and the message then names no amount.
 So does a gateway built before an amount, for that amount: its 429 and `Retry-After` stand.

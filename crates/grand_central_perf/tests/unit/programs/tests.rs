@@ -318,6 +318,7 @@ fn a_builds_folder_is_no_side_while_its_builder_holds_it() {
     fs::write(stage.join(COMMIT_FILE), "0123abc\n").unwrap();
     assert!(refused().contains("is not whole"));
     drop(held);
+    let _reader = shared(&stage, true).expect("wait for any inherited lock to clear");
     assert_eq!(Side::open("pr", &stage).unwrap().commit, "0123abc");
 }
 

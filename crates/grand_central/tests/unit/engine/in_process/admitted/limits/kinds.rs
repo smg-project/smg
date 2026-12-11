@@ -130,9 +130,6 @@ fn a_limit_by_kind_charges_corrects_and_names_its_kinds() {
     assert_eq!(page.matches("# TYPE ").count(), 7, "{page}");
 }
 
-/// An input budget refuses a body that both of its parts' budgets pass,
-/// names its amount with the wait for its refill, and an end moves it by
-/// the prompt's true count less the charge, never by the answer.
 #[test]
 fn an_input_budget_refuses_what_its_parts_pass_and_its_end_moves_it_by_the_prompt() {
     let limits = json!([{
@@ -143,6 +140,8 @@ fn an_input_budget_refuses_what_its_parts_pass_and_its_end_moves_it_by_the_promp
         "mode": "enforce"
     }]);
     let engine = hosted(&limiting(stock("round_robin"), 1, limits));
+    let admission = engine.standing_spec().engine().admitted().expect("batch");
+    admission.limits_of(0)[0].freeze_refill();
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let mut first = engine.place(&sized(&members, 60)).expect("room");

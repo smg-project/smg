@@ -72,12 +72,8 @@
 //! it states, less what the decision charged that budget ([`Ended`]), and
 //! the limit counts those tokens by kind ([`KINDS`]).
 //!
-//! **Ahead of an estimate.** An estimate costs a naming of the request's
-//! prompt. So the engine first asks the limits that enforce whether an
-//! amount that needs no estimate keeps the request out ([`look_ahead`]).
-//! Nothing is charged or counted there, and a request that one of them
-//! keeps out is judged as with no estimate. A limit that awaits its first
-//! count of hosts judges no size: the request takes its estimate.
+//! **Ahead of an estimate.** Naming a prompt costs a cache lookup.
+//! [`look_ahead`] can settle a refusal without it.
 
 use std::{
     array,
@@ -171,6 +167,8 @@ pub(crate) const AMOUNTS: [LimitAmount; 6] = [
     LimitAmount::InputTokens,
 ];
 
+const INPUT_PARTS: [LimitAmount; 2] = [LimitAmount::UncachedTokens, LimitAmount::CachedTokens];
+
 /// The amounts a limit that states no kind counts: the requests and the
 /// tokens, the first two of [`AMOUNTS`].
 const PLAIN: usize = 2;
@@ -225,20 +223,6 @@ impl Size for Parted {
     fn asks<const N: usize>(self) -> [f64; N] {
         let uncached = self.tokens - self.cached;
         let every = [1.0, self.tokens, 0.0, uncached, self.cached, self.tokens];
-        array::from_fn(|at| every[at])
-    }
-}
-
-/// A body ahead of its estimate ([`look_ahead`]): the amounts that need
-/// none, the input's among them, are asked as ever, and each part of the
-/// input nothing, so it keeps the request out only where it is in debt.
-#[derive(Clone, Copy, Debug)]
-struct Ahead(f64);
-
-impl Size for Ahead {
-    #[inline(always)]
-    fn asks<const N: usize>(self) -> [f64; N] {
-        let every = [1.0, self.0, 0.0, 0.0, 0.0, self.0];
         array::from_fn(|at| every[at])
     }
 }
@@ -447,18 +431,6 @@ impl Budget {
         self.0.iter().any(|amount| amount.bucket.get().is_nan())
     }
 
-    /// What `wait` says of a request ahead of its estimate
-    /// ([`look_ahead`]), asked under the lock that `wait` was read under.
-    /// A budget that awaits its first count keeps the request out whatever
-    /// it asks, and says so.
-    fn looked(&self, wait: Wait) -> Look {
-        match wait {
-            Wait::None => Look::Room,
-            _ if self.awaits() => Look::Awaits,
-            _ => Look::KeptOut,
-        }
-    }
-
     /// Which amounts the limit states, in the order of [`AMOUNTS`].
     fn states(&self) -> [bool; AMOUNTS.len()] {
         self.0.each_ref().map(|amount| amount.stated.is_finite())
@@ -535,6 +507,21 @@ impl<const N: usize> Counter<N> {
         let stands = self.spent.iter().zip(tokens.asks::<N>()).zip(&budget.0);
         let waits = stands.map(|((spent, asked), amount)| amount.lack(*spent, asked).wait());
         waits.reduce(Wait::max).unwrap_or(Wait::None)
+    }
+
+    /// Any split fits if each part can take the whole body. Until the
+    /// first host count, a refusal says nothing about the request's size.
+    fn wait_before_estimate(&self, budget: &Budget, tokens: f64) -> Option<Wait> {
+        if N == EVERY {
+            for part in INPUT_PARTS {
+                let at = part as usize;
+                if !budget.0[at].lack(self.spent[at], tokens).room() {
+                    return None;
+                }
+            }
+        }
+        let wait = self.wait(budget, tokens);
+        (wait == Wait::None || !budget.awaits()).then_some(wait)
     }
 
     /// The first amount of `budget` that has no room for one request of
@@ -743,6 +730,11 @@ impl<const N: usize> Judged<N> {
         }
     }
 
+    fn refuse(&mut self, amount: LimitAmount, first: Option<LimitAmount>) -> LimitAmount {
+        count_by(&mut self.refused, amount);
+        first.map_or(amount, |first| first.min(amount))
+    }
+
     /// Settles one request that a limit that enforces looked at, where
     /// every such limit of its admission has answered: `passed` is their
     /// answer so far ([`Passed`]), and what this returns is their answer
@@ -768,8 +760,7 @@ impl<const N: usize> Judged<N> {
             }
             Err(first) if wait != Wait::None => {
                 let amount = counter.lacks(budget, tokens);
-                count_by(&mut self.refused, amount);
-                Err(Some(first.map_or(amount, |first| first.min(amount))))
+                Err(Some(self.refuse(amount, first)))
             }
             Err(first) => Err(first),
         }
@@ -1025,44 +1016,26 @@ impl<const N: usize> Tenants<N> {
         counter.true_up(budget, end, now);
     }
 
-    /// Looks at the request `ask` states, which a limit of its admission
-    /// refused, as a limit that does not enforce does ([`Limit::look`]):
-    /// it is counted as one the limit would refuse where its tenant's
-    /// counter has no room for it, under the first amount with none.
-    /// Nothing is taken. A tenant the table does not hold takes no place:
-    /// it has its whole budget, and is not judged where the table is full.
-    fn look<S: Size>(&self, budget: &Budget, ask: Ask<S>) {
+    /// A new tenant has the whole budget and takes no slot. A full
+    /// table passes that tenant uncounted, as it does at a charge.
+    fn inspect<R>(
+        &self,
+        budget: &Budget,
+        ask: Ask<impl Size>,
+        read: impl FnOnce(&Counter<N>, &mut Judged<N>) -> R,
+    ) -> Option<R> {
         let mut shard = self.shard(ask.tenant).0.lock();
-        let lacks = match shard.counters.get_mut(&ask.tenant) {
+        let Counted {
+            counters, judged, ..
+        } = &mut *shard;
+        match counters.get_mut(&ask.tenant) {
             Some(counter) => {
                 counter.refill(budget, ask.now);
-                counter.kept_out_by(budget, ask.tokens)
+                Some(read(counter, judged))
             }
             None if self.held.load(Relaxed) >= TENANTS => None,
-            None => Counter::<N>::default().kept_out_by(budget, ask.tokens),
-        };
-        if let Some(amount) = lacks {
-            count_by(&mut shard.judged.would_refuse, amount);
+            None => Some(read(&Counter::default(), judged)),
         }
-    }
-
-    /// What the counter of the tenant of `ask` says of the request `ask`
-    /// states, ahead of its estimate ([`Limit::keeps_out`]): read under
-    /// the shard's lock, with nothing counted and nothing taken. A tenant
-    /// the table does not hold has its whole budget and takes no place.
-    /// Where the table is full it is not judged, as a limit that enforces
-    /// passes it uncounted.
-    fn keeps_out(&self, budget: &Budget, ask: Ask<Ahead>) -> Look {
-        let mut shard = self.shard(ask.tenant).0.lock();
-        let wait = match shard.counters.get_mut(&ask.tenant) {
-            Some(counter) => {
-                counter.refill(budget, ask.now);
-                counter.wait(budget, ask.tokens)
-            }
-            None if self.held.load(Relaxed) >= TENANTS => Wait::None,
-            None => Counter::<N>::default().wait(budget, ask.tokens),
-        };
-        budget.looked(wait)
     }
 
     /// The upkeep's pass at `now`: drops every counter that has filled
@@ -1109,6 +1082,33 @@ impl<const N: usize> Counters<N> {
             RateLimitBy::Tenant => Self::Tenants(Box::default()),
             RateLimitBy::Admission => Self::Admission(Mutex::default()),
         }
+    }
+
+    /// A refusal may count under the lock but cannot charge the counter.
+    fn inspect<R>(
+        &self,
+        budget: &Budget,
+        ask: Ask<impl Size>,
+        read: impl FnOnce(&Counter<N>, &mut Judged<N>) -> R,
+    ) -> Option<R> {
+        match self {
+            Self::Admission(whole) => {
+                let mut held = whole.lock();
+                let (counter, judged, _) = &mut *held;
+                counter.refill(budget, ask.now);
+                Some(read(counter, judged))
+            }
+            Self::Tenants(tenants) if ask.tenant != 0 => tenants.inspect(budget, ask, read),
+            Self::Tenants(_) => None,
+        }
+    }
+
+    fn can_refuse_early(&self, budget: &Budget, ask: Ask) -> bool {
+        self.inspect(budget, ask, |counter, _| {
+            counter.wait_before_estimate(budget, ask.tokens)
+        })
+        .flatten()
+        .is_some_and(|wait| wait != Wait::None)
     }
 
     /// Runs `turn` under every lock of these counters, and returns what it
@@ -1391,8 +1391,8 @@ impl Limit {
     /// ([`judge_estimated`]). One of the output or the whole input alone
     /// reads no part of a body, and takes none.
     pub(crate) fn takes_estimate(&self) -> bool {
-        let [.., uncached, cached, _] = self.budget.states();
-        uncached || cached
+        let states = self.budget.states();
+        INPUT_PARTS.into_iter().any(|part| states[part as usize])
     }
 
     /// The limit's state: its own, made here, where it took over none.
@@ -1675,50 +1675,64 @@ impl Limit {
     /// [`Self::look`] in `counters`, the limit's own, of `N` amounts.
     #[inline(always)]
     fn look_in<S: Size, const N: usize>(&self, counters: &Counters<N>, ask: Ask<S>) {
-        match counters {
-            Counters::Admission(counter) => {
-                let mut held = counter.lock();
-                let (counter, judged, _) = &mut *held;
-                counter.refill(&self.budget, ask.now);
-                if let Some(amount) = counter.kept_out_by(&self.budget, ask.tokens) {
+        counters.inspect(&self.budget, ask, |counter, judged| {
+            if let Some(amount) = counter.kept_out_by(&self.budget, ask.tokens) {
+                count_by(&mut judged.would_refuse, amount);
+            }
+        });
+    }
+
+    fn can_refuse_early(&self, ask: Ask) -> bool {
+        self.enforces
+            && match &self.state().counters {
+                Slot::Plain(counters) => counters.can_refuse_early(&self.budget, ask),
+                Slot::ByKind(counters) => counters.can_refuse_early(&self.budget, ask),
+            }
+    }
+
+    // Modes can change across documents that share counters. Take locks in
+    // list order and count on return, once no limit needs the estimate.
+    fn refuse_ahead(limits: &[Self], ask: Ask, longest: Wait) -> Option<NoRoom> {
+        let Some((limit, rest)) = limits.split_first() else {
+            return (longest != Wait::None).then(|| NoRoom {
+                retry_after_secs: longest.hint(),
+                amount: None,
+            });
+        };
+        match &limit.state().counters {
+            Slot::Plain(counters) => limit.refuse_ahead_in(counters, ask, longest, rest),
+            Slot::ByKind(counters) => limit.refuse_ahead_in(counters, ask, longest, rest),
+        }
+    }
+
+    fn refuse_ahead_in<const N: usize>(
+        &self,
+        counters: &Counters<N>,
+        ask: Ask,
+        longest: Wait,
+        rest: &[Self],
+    ) -> Option<NoRoom> {
+        let check = |counter: &Counter<N>, judged: &mut Judged<N>| {
+            let wait = counter.wait_before_estimate(&self.budget, ask.tokens)?;
+            let longest = if self.enforces {
+                longest.max(wait)
+            } else {
+                longest
+            };
+            let mut refusal = Self::refuse_ahead(rest, ask, longest)?;
+            if wait != Wait::None {
+                let amount = counter.lacks(&self.budget, ask.tokens);
+                if self.enforces {
+                    refusal.amount = Some(judged.refuse(amount, refusal.amount));
+                } else {
                     count_by(&mut judged.would_refuse, amount);
                 }
             }
-            Counters::Tenants(tenants) if ask.tenant != 0 => tenants.look(&self.budget, ask),
-            Counters::Tenants(_) => {}
-        }
-    }
-
-    /// What the limit says of the request `ask` states, ahead of its
-    /// estimate ([`look_ahead`]). It has no room where an amount that
-    /// needs no estimate lacks, or a kind's budget is in debt, and for no
-    /// request while it awaits its first count of hosts. The limit's lock
-    /// is taken for the read alone, and the answer is made under it.
-    /// Nothing is counted and nothing is taken: the judge that follows
-    /// counts the request, and charges it where it goes on.
-    ///
-    /// A request that states no tenant passes a limit by tenant, and so
-    /// does a new tenant past the table's bound, as under its judge
-    /// ([`Self::enforce`]).
-    fn keeps_out(&self, ask: Ask<Ahead>) -> Look {
-        match &self.state().counters {
-            Slot::Plain(counters) => self.keeps_out_in(counters, ask),
-            Slot::ByKind(counters) => self.keeps_out_in(counters, ask),
-        }
-    }
-
-    /// [`Self::keeps_out`] in `counters`, the limit's own, of `N` amounts.
-    fn keeps_out_in<const N: usize>(&self, counters: &Counters<N>, ask: Ask<Ahead>) -> Look {
-        match counters {
-            Counters::Admission(counter) => {
-                let mut held = counter.lock();
-                let (counter, ..) = &mut *held;
-                counter.refill(&self.budget, ask.now);
-                self.budget.looked(counter.wait(&self.budget, ask.tokens))
-            }
-            Counters::Tenants(tenants) if ask.tenant != 0 => tenants.keeps_out(&self.budget, ask),
-            Counters::Tenants(_) => Look::Room,
-        }
+            Some(refusal)
+        };
+        counters
+            .inspect(&self.budget, ask, check)
+            .unwrap_or_else(|| Self::refuse_ahead(rest, ask, longest))
     }
 
     /// Latches `cause`, by a read alone where it is latched already: a
@@ -2112,65 +2126,20 @@ fn marking<S: Size>(
     })
 }
 
-/// What the limits that enforce say of a request ahead of an estimate of
-/// its cached part ([`look_ahead`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Look {
-    /// Each amount that needs no estimate has room, and no kind's budget
-    /// is in debt.
-    Room,
-    /// An amount that needs no estimate lacks, or a kind's budget is in
-    /// debt: the request is refused whatever its estimate says.
-    KeptOut,
-    /// A limit awaits its first count of hosts ([`Limit::following`]): it
-    /// keeps every request out, and has judged no size.
-    Awaits,
-}
-
-/// What the limits of `limits` that enforce say at `now` of one request
-/// of `tenant` with `tokens` tokens, ahead of an estimate of its cached
-/// part: [`Look::Room`] where each has room for it. A limit has no room
-/// where an amount that needs no estimate lacks, the requests, the tokens
-/// of every kind together or the input's, or a kind's budget is in debt
-/// ([`Ahead`]). Such a request is refused whatever its estimate says
-/// ([`Look::KeptOut`]). So its caller takes none, and judges the request
-/// as with no estimate ([`judge_marking`]).
-///
-/// A limit that awaits its first count of hosts has room for no request,
-/// which says nothing of the request's size ([`Look::Awaits`]). Judged
-/// with its whole body as uncached, a prompt that a worker holds would be
-/// told that no retry helps wherever that body is over the uncached
-/// amount, though it passes once a count stands. So its caller takes the
-/// estimate. The limit answers under the lock it looked under: a count
-/// that lands behind the look turns nothing of the answer.
-///
-/// A limit that awaits answers ahead of one that keeps the request out,
-/// wherever the two stand in the list: a turn states a list's limits one
-/// at a time, so a limit that stands at the count and is spent may stand
-/// ahead of one that awaits it still. Every limit that enforces is
-/// looked at until one awaits.
-///
-/// Each limit is read under its own lock, one at a time, with nothing
-/// counted and nothing taken. The judge that follows is the request's one
-/// charge, and its test is the one that counts: a request that passes here
-/// may still be refused there, where another request took the room between
-/// the two. A limit that does not enforce refuses nothing, and is not
-/// asked.
-pub(crate) fn look_ahead(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Look {
+/// Refuse early only if each input part can fit the whole body, so no split
+/// can change the amount, the wait or any limit's count. Otherwise leave
+/// the request to [`judge_estimated`], the only step that can charge it.
+pub(crate) fn look_ahead(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Option<NoRoom> {
     let ask = Ask {
         tenant,
-        tokens: Ahead(f64::from(tokens)),
+        tokens: f64::from(tokens),
         now,
     };
-    let mut said = Look::Room;
-    for limit in limits.iter().filter(|limit| limit.enforces) {
-        match limit.keeps_out(ask) {
-            Look::Awaits => return Look::Awaits,
-            Look::KeptOut => said = Look::KeptOut,
-            Look::Room => {}
-        }
+    // Only a possible refusal needs several locks or a count-only counter.
+    if limits.len() > 1 && !limits.iter().any(|limit| limit.can_refuse_early(ask)) {
+        return None;
     }
-    said
+    Limit::refuse_ahead(limits, ask, Wait::None)
 }
 
 /// Asks each limit of `limits` that enforces, in the list's order,

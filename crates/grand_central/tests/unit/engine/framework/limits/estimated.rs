@@ -1,13 +1,21 @@
 //! The cases of the estimate at the decision: a request of whose body the
 //! engine estimates a cached part is charged that part in the cached
 //! budget and the rest in the uncached one, its end corrects each by what
-//! its decision charged, the look ahead of the estimate asks the amounts
-//! that need none, and the word of the charge keeps the part in sixteen
-//! bits.
+//! its decision charged, and an early refusal must hold for every split.
+//! The word of the charge keeps the part in sixteen bits.
 
 use std::mem::size_of;
 
 use super::*;
+
+impl Limit {
+    /// Only existing counters settle, and placement cannot advance past the last tick.
+    pub(crate) fn freeze_refill(&self) {
+        assert_eq!(self.by(), RateLimitBy::Admission);
+        self.state();
+        self.settle(u64::MAX);
+    }
+}
 
 /// A limit by admission in `enforce` that states `requests` and `tokens`
 /// for a minute, and for the kinds what `kinds` states: the output's
@@ -20,13 +28,6 @@ fn by_kind(plain: (Option<u32>, Option<u32>), kinds: [Option<u32>; 3]) -> Limit 
     limit
         .with_kinds([output, uncached, cached, None], 1.0)
         .enforcing(true)
-}
-
-/// Whether a limit of `limits` that enforces keeps the request out ahead
-/// of its estimate ([`look_ahead`]). No limit of these cases awaits a
-/// count of hosts.
-fn lacks_ahead(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> bool {
-    look_ahead(limits, tenant, tokens, now) == Look::KeptOut
 }
 
 /// The word of the request of no tenant with `tokens` tokens, `cached` of
@@ -111,12 +112,7 @@ fn a_decision_charges_its_estimate_as_cached_and_the_rest_as_uncached() {
     assert_eq!(counts.refused, [0, 0, 0, 1, 1, 0]);
 }
 
-/// A good end corrects each input budget by what its decision charged it:
-/// whatever the estimate said, both stand at the worker's counts, as
-/// behind a decision that took none. An estimate over the worker's count
-/// gives the cached budget the difference back, and the uncached one
-/// takes it. An end that states its output alone leaves both input budgets
-/// as the decision charged them.
+/// A reported prompt corrects all three input charges. Output alone leaves them unchanged.
 #[test]
 fn an_end_corrects_each_input_budget_by_what_its_decision_charged() {
     let limits = [by_kind(
@@ -142,67 +138,68 @@ fn an_end_corrects_each_input_budget_by_what_its_decision_charged() {
     assert_eq!(spent(&limits[0]), [3.0, 240.0, 40.0, 100.0, 100.0, 200.0]);
 }
 
-/// The look ahead of an estimate asks each limit that enforces for the
-/// amounts that need none: the requests, and the tokens of every kind
-/// together. It asks no kind for a part of the body, so a body that would
-/// not fit the uncached budget whole passes it. It counts nothing and
-/// takes nothing. A kind's budget in debt keeps a request out there:
-/// whatever part it asks finds no room. A limit that does not enforce is
-/// not asked, a request that states no tenant passes a limit by tenant,
-/// and a tenant with no counter has its whole budget and takes no place.
 #[test]
-fn the_look_asks_what_needs_no_estimate_and_takes_nothing() {
-    // Two requests and a hundred tokens a minute, fifty of them uncached
-    // and fifty cached.
-    let limits = [by_kind((Some(2), Some(100)), [None, Some(50), Some(50)])];
-    assert!(!lacks_ahead(&limits, NOBODY, 60, MINUTE));
-    assert!(
-        lacks_ahead(&limits, NOBODY, 101, MINUTE),
-        "over the tokens of every kind"
-    );
-    assert_eq!(limits[0].tally(), ([0, 0, 0, 0, 0], 1), "nothing counted");
+fn the_look_counts_only_a_final_refusal_and_takes_nothing() {
+    use LimitAmount::{Requests, Tokens};
+
+    let limits = [by_kind((Some(2), Some(100)), [None, Some(200), Some(200)])];
+    let look = |tokens| look_ahead(&limits, NOBODY, tokens, MINUTE);
+    assert_eq!(look(60), None);
+    assert_eq!(limits[0].tally(), ([0; 5], 1));
+    assert_eq!(look(101), Some(out_of(Tokens, 0)));
     let _first = estimated(&limits, 60, 30, MINUTE);
-    assert!(
-        lacks_ahead(&limits, NOBODY, 60, MINUTE),
-        "sixty and sixty are over a hundred"
-    );
-    assert!(!lacks_ahead(&limits, NOBODY, 40, MINUTE));
+    assert_eq!(look(60), Some(out_of(Tokens, 12)));
+    assert_eq!(look(40), None);
     let _second = estimated(&limits, 40, 20, MINUTE);
-    assert!(
-        lacks_ahead(&limits, NOBODY, 0, MINUTE),
-        "the third request of two"
-    );
+    assert_eq!(look(1), Some(out_of(Requests, 30)));
     assert_eq!(
         spent(&limits[0]),
         [2.0, 100.0, 0.0, 50.0, 50.0, 100.0],
         "nothing taken"
     );
-    assert_eq!(limits[0].tally(), ([2, 0, 0, 0, 0], 1));
-
-    // Forty cached tokens a minute. An end of sixty takes them into debt.
-    let limits = [by_kind((None, None), [None, None, Some(40)])];
-    let word = estimated(&limits, 60, 30, MINUTE);
-    assert!(!lacks_ahead(&limits, NOBODY, 1, MINUTE));
-    ended(&limits, word, (60, 60, 0), MINUTE);
-    assert_eq!(inputs(&limits[0]), [0.0, 60.0]);
-    assert!(lacks_ahead(&limits, NOBODY, 1, MINUTE), "a kind in debt");
-
-    let logged = [Limit::new(RateLimitBy::Admission, Some(1), None, 1.0)];
-    assert_eq!(logged[0].charge(NOBODY, 0, MINUTE, |_| ()), Answer::Passed);
-    assert!(
-        !lacks_ahead(&logged, NOBODY, 0, MINUTE),
-        "a count-only limit refuses nothing"
-    );
-
-    let by_tenant = [Limit::new(RateLimitBy::Tenant, None, Some(100), 1.0).enforcing(true)];
-    assert!(!lacks_ahead(&by_tenant, NOBODY, 500, MINUTE), "no tenant");
-    assert!(lacks_ahead(&by_tenant, tenant(1), 101, MINUTE));
-    assert!(!lacks_ahead(&by_tenant, tenant(1), 100, MINUTE));
-    assert_eq!(by_tenant[0].held(), 0, "a look takes no place");
+    assert_eq!(limits[0].tally(), ([2, 3, 0, 0, 0], 1));
+    assert_eq!(limits[0].read().refused, [1, 2, 0, 0, 0, 0]);
 }
 
-/// The whole input is asked the whole body behind an estimate, and ahead
-/// of one as an amount that needs none: it takes no estimate itself.
+#[test]
+fn a_look_neither_charges_a_tenant_nor_reserves_a_slot() {
+    let limit = Limit::new(RateLimitBy::Tenant, None, None, 1.0);
+    let limits = [limit
+        .with_kinds([None, Some(120), Some(120), Some(100)], 1.0)
+        .enforcing(true)];
+    let look = |tenant, tokens| look_ahead(&limits, tenant, tokens, MINUTE);
+    let one = tenant(1);
+    assert_eq!(look(NOBODY, 101), None);
+    assert_eq!(look(one, 101), Some(out_of(LimitAmount::InputTokens, 0)));
+    assert_eq!(look(one, 100), None);
+    assert_eq!(limits[0].tally(), ([0, 1, 0, 0, 0], 0));
+    let charged = judge_estimated(&limits, one, Held::of(60, 0), MINUTE, |_| ());
+    assert_eq!(charged, Ok(1));
+    assert_eq!(look(one, 60), Some(out_of(LimitAmount::InputTokens, 12)));
+    assert_eq!(look(one, 61), None, "the uncached part may lack room");
+    assert_eq!(look(tenant(2), 60), None);
+    assert_eq!(limits[0].spent(one), Some(60.0));
+    assert_eq!(limits[0].tally(), ([1, 2, 0, 0, 0], 1));
+}
+
+#[test]
+fn a_part_in_debt_needs_the_estimate_for_its_wait() {
+    let limits = [by_kind((None, None), [None, None, Some(40)])];
+    let word = estimated(&limits, 60, 30, MINUTE);
+    ended(&limits, word, (60, 60, 0), MINUTE);
+    assert_eq!(inputs(&limits[0]), [0.0, 60.0]);
+    for (cached, seconds) in [(0, 30), (10, 45), (50, 0)] {
+        assert_eq!(look_ahead(&limits, NOBODY, 60, MINUTE), None);
+        let held = Held::of(60, cached);
+        assert_eq!(
+            judge_estimated(&limits, NOBODY, held, MINUTE, |_| ()),
+            Err(out_of(LimitAmount::CachedTokens, seconds))
+        );
+    }
+    assert_eq!(limits[0].read().refused, [0, 0, 0, 0, 3, 0]);
+}
+
+/// The whole input needs no estimate and counts cached tokens too.
 #[test]
 fn an_input_budget_is_asked_the_whole_body_ahead_of_and_behind_an_estimate() {
     // A hundred input tokens a minute, and no budget of either part.
@@ -213,24 +210,48 @@ fn an_input_budget_is_asked_the_whole_body_ahead_of_and_behind_an_estimate() {
     assert!(!limits[0].takes_estimate(), "the whole input reads no part");
     let _first = estimated(&limits, 60, 50, MINUTE);
     assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 10.0, 50.0, 60.0]);
-    assert!(lacks_ahead(&limits, NOBODY, 60, MINUTE), "sixty and sixty");
-    assert!(!lacks_ahead(&limits, NOBODY, 40, MINUTE));
+    assert_eq!(look_ahead(&limits, NOBODY, 40, MINUTE), None);
+    assert_eq!(
+        look_ahead(&limits, NOBODY, 60, MINUTE),
+        Some(out_of(LimitAmount::InputTokens, 12))
+    );
     // Twenty are missing, which a fifth of a minute fills.
     assert_eq!(
         judge_estimated(&limits, NOBODY, Held::of(60, 60), MINUTE, |_| ()),
         Err(out_of(LimitAmount::InputTokens, 12))
     );
+    assert_eq!(limits[0].counted("refused"), 2);
 }
 
-/// A request that passes the look is charged by its one judge, and that
-/// judge is its real test: where another request took the room between
-/// the two, the charge refuses it under the amount that lacks, and takes
-/// nothing.
+#[test]
+fn an_input_budget_refills_from_the_true_prompt_count() {
+    let limit = Limit::new(RateLimitBy::Admission, None, None, 1.0);
+    let limits = [limit
+        .with_kinds([None, Some(1_000), Some(1_000), Some(100)], 1.0)
+        .enforcing(true)];
+    let first = estimated(&limits, 60, 0, MINUTE);
+    let charge = |tokens, now| judge_marking(&limits, NOBODY, tokens, now, |_| ());
+    assert_eq!(
+        charge(60, MINUTE),
+        Err(out_of(LimitAmount::InputTokens, 12))
+    );
+    ended(&limits, first, (40, 30, 500), MINUTE);
+    assert_eq!(charge(60, MINUTE), Ok(1));
+    assert_eq!(spent(&limits[0]), [2.0, 600.0, 500.0, 70.0, 30.0, 100.0]);
+    let one_token = MINUTE / 100;
+    assert_eq!(
+        charge(1, MINUTE + one_token - 1),
+        Err(out_of(LimitAmount::InputTokens, 1))
+    );
+    assert_eq!(charge(1, MINUTE + one_token), Ok(1));
+}
+
+/// Another request can spend the remaining tokens before the estimate arrives.
 #[test]
 fn a_request_that_passes_the_look_may_be_refused_by_its_charge() {
     // Fifty uncached tokens a minute.
     let limits = [by_kind((None, None), [None, Some(50), None])];
-    assert!(!lacks_ahead(&limits, NOBODY, 60, MINUTE));
+    assert_eq!(look_ahead(&limits, NOBODY, 60, MINUTE), None);
     // Another request takes forty of them behind that look.
     let _other = estimated(&limits, 40, 0, MINUTE);
     // Twenty of the sixty are uncached by the estimate: ten are missing,
@@ -399,31 +420,145 @@ fn a_limit_with_no_input_kind_is_charged_as_it_was() {
     assert_eq!(spent(&limits[1]), [1.0, 100.0, 20.0, 30.0, 50.0, 80.0]);
 }
 
-/// A request that the look keeps out is judged as with no estimate, and a
-/// count-only limit of its list then judges its parts of the input by the whole
-/// body: it counts the request as one it would refuse under the uncached
-/// budget, where the estimate's part would have fitted.
 #[test]
-fn a_count_only_limit_judges_a_request_the_look_kept_out_by_its_whole_body() {
-    // One request a minute in `enforce`, and beside it a count-only limit of
-    // fifty uncached tokens.
-    let enforced = Limit::new(RateLimitBy::Admission, Some(1), None, 1.0).enforcing(true);
-    let logged = by_kind((None, None), [None, Some(50), None]).enforcing(false);
-    let limits = [enforced, logged];
-    let _first = estimated(&limits, 60, 40, MINUTE);
-    assert_eq!(spent(&limits[1]), [1.0, 60.0, 0.0, 20.0, 40.0, 60.0]);
-    assert!(
-        lacks_ahead(&limits, NOBODY, 60, MINUTE),
-        "the second request"
-    );
+fn a_count_only_limit_counts_the_estimated_split_on_a_refused_request() {
+    for by in [RateLimitBy::Admission, RateLimitBy::Tenant] {
+        let enforced = Limit::new(RateLimitBy::Admission, Some(1), None, 1.0).enforcing(true);
+        let logged =
+            Limit::new(by, None, None, 1.0).with_kinds([None, Some(50), Some(80), None], 1.0);
+        let limits = [enforced, logged];
+        let who = tenant(1);
+        let judge = |cached| judge_estimated(&limits, who, Held::of(60, cached), MINUTE, |_| ());
+        assert_eq!(judge(40), Ok(0b11));
+        for (cached, uncached_count, cached_count) in [(40, 0, 0), (0, 1, 0), (60, 1, 1)] {
+            assert_eq!(look_ahead(&limits, who, 60, MINUTE), None);
+            assert_eq!(judge(cached), Err(out_of(LimitAmount::Requests, 60)));
+            assert_eq!(
+                limits[1].read().would_refuse,
+                [0, 0, 0, uncached_count, cached_count, 0]
+            );
+        }
+        assert_eq!(limits[0].counted("refused"), 3);
+        assert_eq!(limits[1].spent(who), Some(60.0));
+    }
+}
+
+#[test]
+fn a_passing_look_leaves_count_only_counters_for_the_charge() {
+    let who = tenant(1);
+    for counted in [0, 1] {
+        let logged = Limit::new(RateLimitBy::Admission, None, Some(120), 1.0);
+        let enforced = Limit::new(RateLimitBy::Tenant, None, None, 1.0)
+            .with_kinds([None, Some(100), None, Some(100)], 1.0)
+            .enforcing(true);
+        let mut limits = [logged, enforced];
+        limits.swap(0, counted);
+        let charge = |tokens, now| judge_estimated(&limits, who, Held::of(tokens, 0), now, |_| ());
+        assert_eq!(charge(60, MINUTE), Ok(0b11));
+        let now = MINUTE + 10 * SECOND;
+        assert_eq!(look_ahead(&limits, who, 40, now), None);
+        assert_eq!(limits[counted].spent(who), Some(60.0), "no early refill");
+        assert_eq!(charge(40, now), Ok(0b11));
+        assert_eq!(limits[counted].spent(who), Some(80.0));
+    }
+}
+
+#[test]
+fn an_early_refusal_counts_each_limit_and_uses_only_enforced_waits() {
+    let logged = Limit::new(RateLimitBy::Admission, Some(1), None, 1.0);
+    let input = Limit::new(RateLimitBy::Admission, None, None, 1.0)
+        .with_kinds([None, Some(120), Some(120), Some(100)], 1.0)
+        .enforcing(true);
+    let tokens = Limit::new(RateLimitBy::Admission, None, Some(110), 1.0).enforcing(true);
+    let limits = [logged, input, tokens];
+    let _first = estimated(&limits, 60, 0, MINUTE);
+    assert_eq!(look_ahead(&limits, NOBODY, 40, MINUTE), None);
     assert_eq!(
-        judge_marking(&limits, NOBODY, 60, MINUTE, |_| ()),
-        Err(out_of(LimitAmount::Requests, 60))
+        limits[0].counted("would-refuse"),
+        0,
+        "only the count-only limit lacks room"
     );
-    assert_eq!(limits[1].read().would_refuse, [0, 0, 0, 1, 0, 0]);
-    assert_eq!(
-        spent(&limits[1]),
-        [1.0, 60.0, 0.0, 20.0, 40.0, 60.0],
-        "nothing taken"
-    );
+    let early = look_ahead(&limits, NOBODY, 60, MINUTE).expect("no room");
+    assert_eq!(early, out_of(LimitAmount::Tokens, 12));
+    assert_eq!(limits[0].read().would_refuse, [1, 0, 0, 0, 0, 0]);
+    assert_eq!(limits[1].read().refused, [0, 0, 0, 0, 0, 1]);
+    assert_eq!(limits[2].read().refused, [0, 1, 0, 0, 0, 0]);
+    for cached in 0..=60 {
+        let held = Held::of(60, cached);
+        let judged = judge_estimated(&limits, NOBODY, held, MINUTE, |_| ());
+        assert_eq!(judged, Err(early), "{cached} cached");
+    }
+    for limit in &limits {
+        assert_eq!(limit.spent(NOBODY), Some(60.0));
+    }
+}
+
+#[test]
+fn an_estimated_refusal_checks_both_parts_even_when_the_input_is_short() {
+    use LimitAmount::{CachedTokens, InputTokens, UncachedTokens};
+
+    for (uncached, cached, input, first, next, amount, seconds) in [
+        (100, 100, 110, 0, 30, InputTokens, 6),
+        (100, 100, 110, 0, 0, UncachedTokens, 12),
+        (100, 100, 110, 60, 60, CachedTokens, 12),
+        (89, 90, 100, 30, 0, UncachedTokens, 12),
+        (90, 89, 100, 30, 60, CachedTokens, 12),
+        (50, 120, 100, 60, 60, InputTokens, 12),
+        (50, 120, 100, 60, 0, UncachedTokens, 0),
+        (100, 50, 100, 0, 60, CachedTokens, 0),
+    ] {
+        let limit = Limit::new(RateLimitBy::Admission, None, None, 1.0);
+        let kinds = [None, Some(uncached), Some(cached), Some(input)];
+        let limits = [limit.with_kinds(kinds, 1.0).enforcing(true)];
+        let _first = estimated(&limits, 60, first, MINUTE);
+        let before = spent(&limits[0]);
+        assert_eq!(look_ahead(&limits, NOBODY, 60, MINUTE), None);
+        let held = Held::of(60, next);
+        let refused = judge_estimated(&limits, NOBODY, held, MINUTE, |_| ());
+        assert_eq!(refused, Err(out_of(amount, seconds)), "{first} then {next}");
+        assert_eq!(spent(&limits[0]), before);
+        assert_eq!(limits[0].counted("refused"), 1);
+    }
+}
+
+#[test]
+fn a_refund_before_the_charge_leaves_both_parts_subject_to_their_limits() {
+    use LimitAmount::{CachedTokens, UncachedTokens};
+
+    for (uncached, cached, first, next, refused) in [
+        (50, 100, 60, 0, Some(UncachedTokens)),
+        (50, 100, 60, 60, None),
+        (100, 50, 0, 60, Some(CachedTokens)),
+        (100, 50, 0, 0, None),
+    ] {
+        let limit = Limit::new(RateLimitBy::Admission, None, None, 1.0);
+        let kinds = [None, Some(uncached), Some(cached), Some(100)];
+        let limits = [limit.with_kinds(kinds, 1.0).enforcing(true)];
+        let word = estimated(&limits, 60, first, MINUTE);
+        assert_eq!(
+            look_ahead(&limits, NOBODY, 60, MINUTE),
+            None,
+            "need the split"
+        );
+        assert_eq!(limits[0].read().results, [1, 0, 0, 0, 0]);
+        ended(&limits, word, (40, first.min(40), 0), MINUTE);
+        let before = spent(&limits[0]);
+        let held = Held::of(60, next);
+        let answer = judge_estimated(&limits, NOBODY, held, MINUTE, |_| ());
+        if let Some(amount) = refused {
+            assert_eq!(answer, Err(out_of(amount, 0)));
+            assert_eq!(spent(&limits[0]), before);
+        } else {
+            assert_eq!(answer, Ok(1));
+            let cached = first.min(40) + next;
+            assert_eq!(
+                inputs(&limits[0]),
+                [f64::from(100 - cached), f64::from(cached)]
+            );
+            assert_eq!(
+                limits[0].spent_of(NOBODY, LimitAmount::InputTokens),
+                Some(100.0)
+            );
+        }
+    }
 }

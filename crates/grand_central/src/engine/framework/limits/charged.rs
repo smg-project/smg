@@ -381,8 +381,7 @@ pub(crate) fn true_up(
 /// its cached part moves two budgets, and its tokens are counted. One
 /// that states neither count is not handed here: its caller reads no
 /// clock for it, and `now` is the instant it read for this end. An end
-/// that states no prompt leaves both input budgets as its decision charged
-/// them.
+/// that states no prompt leaves all input budgets as charged.
 ///
 /// A word that takes alone ([`Again::Taking`]) gives no budget anything
 /// back: each part of its end that would give is nothing, and its tokens
@@ -403,8 +402,8 @@ fn true_up_by_kind(
     // The prompt's part: whole numbers under two to the fifty-third, so
     // the difference is exact.
     let prompt = delta - output;
-    // What the decision charged as cached moves between the two input
-    // budgets where the end states its prompt, and nowhere else.
+    // Only a reported prompt can move the estimate between the cached
+    // and uncached budgets.
     let charged = if input == 0 { 0.0 } else { f64::from(charged) };
     let mut deltas = [
         delta,

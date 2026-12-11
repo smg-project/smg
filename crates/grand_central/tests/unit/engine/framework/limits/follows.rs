@@ -276,30 +276,27 @@ fn a_request_over_its_bucket_has_room_at_the_exact_instant_its_counter_is_full()
     assert_eq!(hint(&one_host, 5, due), None, "at its instant");
 }
 
-/// Ahead of an estimate a limit that awaits its first count says so, of
-/// every request and whatever it asks. With a count it says that it has
-/// room, or that an amount keeps the request out. A limit that awaits
-/// answers ahead of one that keeps the request out, behind it in the
-/// list too.
 #[test]
-fn a_look_ahead_of_an_estimate_says_that_a_limit_awaits_its_count() {
+fn a_limit_awaiting_its_first_count_defers_the_whole_refusal() {
     let limit = awaiting(60_000, 60);
     let limits = std::slice::from_ref(&limit);
     let look = |tokens: u32| look_ahead(limits, NOBODY, tokens, MINUTE);
-    assert_eq!(look(1), Look::Awaits);
-    assert_eq!(look(60_001), Look::Awaits, "whatever it asks");
+    assert_eq!(look(1), None);
+    assert_eq!(look(60_001), None, "whatever it asks");
+    assert_eq!(limit.counted("refused"), 0);
     limit.turn(2, 0);
-    assert_eq!(look(30_000), Look::Room);
+    assert_eq!(look(30_000), None);
     assert_eq!(hint(&limit, 30_000, MINUTE), None);
-    assert_eq!(look(1), Look::KeptOut, "the tokens are spent");
+    assert_eq!(look(1).expect("spent").amount, Some(LimitAmount::Tokens));
 
     let spent = Limit::new(RateLimitBy::Admission, Some(1), None, 1.0);
     let spent = spent.enforcing(true);
     assert_eq!(hint(&spent, 0, MINUTE), None, "the minute's one request");
     let only = std::slice::from_ref(&spent);
-    assert_eq!(look_ahead(only, NOBODY, 1, MINUTE), Look::KeptOut);
+    assert!(look_ahead(only, NOBODY, 1, MINUTE).is_some());
     let list = [spent, awaiting(60_000, 60)];
-    assert_eq!(look_ahead(&list, NOBODY, 1, MINUTE), Look::Awaits);
+    assert_eq!(look_ahead(&list, NOBODY, 1, MINUTE), None);
+    assert_eq!(list[0].counted("refused"), 1, "no second count");
 }
 
 /// The slack of a bucket among hosts holds no whole request more: the
