@@ -10,11 +10,16 @@
 //! patches laid row-major over the patch grid, not in the merge-block order
 //! of the Qwen-VL processors. A patch holds its channels in turn, each
 //! channel's rows repeated over the temporal patch.
+//! A destination whose wire dtype is known before preprocessing takes the
+//! patches written once in that dtype from the bytes, through the crate's
+//! writer of the same normalization, with no float tensor between.
 //! `image_grid_thw` holds each image's grid and `num_image_patches` its patch
 //! count, the name the model of the family reads the count by. An image
 //! takes `(rows / merge) * (columns / merge + 1) + 2` tokens: a token for
 //! each merged patch, one more at the end of each merged row, and two around
 //! them.
+
+use std::borrow::Cow;
 
 use image::{DynamicImage, GenericImageView};
 use ndarray::Array2;
@@ -24,7 +29,11 @@ use super::{
     qwen_vl_base::{pixel_norm, QwenVLConfig, QwenVLProcessorBase, QwenVideoResizeMode},
 };
 use crate::{
-    encoder_inputs::{ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs},
+    buffer_pool,
+    encoder_inputs::{
+        EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
+    },
+    pixel_convert::{PatchGrid, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
@@ -170,6 +179,166 @@ impl HunyuanVlProcessor {
             }
         }
     }
+
+    /// The patch grid of every image of the batch, refused as a whole where
+    /// one image's is.
+    fn grids(&self, images: &[&DynamicImage]) -> Result<Vec<(usize, usize)>, TransformError> {
+        if images.is_empty() {
+            return Err(TransformError::EmptyBatch);
+        }
+        images
+            .iter()
+            .map(|image| {
+                let (width, height) = image.dimensions();
+                self.grid(width, height)
+            })
+            .collect()
+    }
+
+    /// The bytes of `image` at its patch grid's size: resized, or as they
+    /// stand with `do_resize` off.
+    fn patch_pixels<'a>(
+        &self,
+        image: &'a DynamicImage,
+        (rows, columns): (usize, usize),
+    ) -> Cow<'a, DynamicImage> {
+        if self.do_resize {
+            Cow::Owned(transforms::resize_bicubic_torch_aa(
+                image,
+                (columns * self.patch) as u32,
+                (rows * self.patch) as u32,
+            ))
+        } else {
+            Cow::Borrowed(image)
+        }
+    }
+
+    /// The batch's outputs around its pixel values, the same for both forms
+    /// of the encoder input: every image's grid, patch count, token count and
+    /// size.
+    fn with_grids(
+        &self,
+        images: &[&DynamicImage],
+        grids: &[(usize, usize)],
+        encoder_input: EncoderInput,
+    ) -> PreprocessedEncoderInputs {
+        let grid_thw = grids
+            .iter()
+            .flat_map(|&(rows, columns)| [1, rows as i64, columns as i64])
+            .collect();
+        let num_image_patches = grids
+            .iter()
+            .map(|&(rows, columns)| (rows * columns) as i64)
+            .collect();
+        let feature_token_counts = grids
+            .iter()
+            .map(|&(rows, columns)| self.tokens(rows, columns))
+            .collect();
+        let item_sizes = images.iter().map(|image| image.dimensions()).collect();
+        PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, item_sizes)
+            .with_extra(
+                IMAGE_GRID_THW,
+                ModelSpecificValue::int_2d(grid_thw, images.len(), 3),
+            )
+            .with_extra(
+                NUM_IMAGE_PATCHES,
+                ModelSpecificValue::int_1d(num_image_patches),
+            )
+    }
+
+    /// [`VisionPreProcessor::preprocess`] written once in `dtype` through
+    /// `writer`: the patches of every image straight into the wire, in the
+    /// order [`Self::push_patches`] lays them.
+    fn preprocess_into_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+        writer: &WireWriter,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        let grids = self.grids(images)?;
+        let patches: usize = grids.iter().map(|(rows, columns)| rows * columns).sum();
+        let features = 3 * self.temporal * self.patch * self.patch;
+        let refused = |reason: String| {
+            TransformError::ReserveRefused(format!(
+                "cannot reserve {patches} hunyuan_vl patches: {reason}"
+            ))
+        };
+        let patch_bytes = features * writer.element_size();
+        let len = patches
+            .checked_mul(patch_bytes)
+            .ok_or_else(|| refused("their size overflows usize".to_string()))?;
+        // A pooled buffer: its bytes are a previous request's until the
+        // patches are written, and the patches cover it.
+        let mut wire = buffer_pool::try_take(len).map_err(|error| refused(error.to_string()))?;
+        let mut written = 0;
+        for (&image, &grid) in images.iter().zip(&grids) {
+            let source = self.patch_pixels(image, grid);
+            let (_, _, rgb) = transforms::rgb_bytes(&source);
+            let band = grid.0 * grid.1 * patch_bytes;
+            self.write_patches(&rgb, grid, writer, &mut wire[written..written + band]);
+            written += band;
+        }
+        let encoder_input = EncoderInput::wire(wire, dtype, vec![patches, features], self.norm)
+            .map_err(TransformError::ShapeError)?;
+        Ok(self.with_grids(images, &grids, encoder_input))
+    }
+
+    /// The patches of one image's bytes (`rows` x `columns` patches of
+    /// interleaved RGB bytes) as `band`, through the vector formula where
+    /// `writer` holds one for a grid of patches of one frame, else through
+    /// its tables.
+    fn write_patches(
+        &self,
+        rgb: &[u8],
+        (rows, columns): (usize, usize),
+        writer: &WireWriter,
+        band: &mut [u8],
+    ) {
+        let layout = PatchGrid {
+            image: (columns * self.patch, rows * self.patch),
+            grid: (columns, rows),
+            patch: self.patch,
+        };
+        if self.temporal == 1 && writer.write_patches(band, rgb, &layout) {
+            return;
+        }
+        self.write_patches_through_tables(rgb, (rows, columns), writer, band);
+    }
+
+    /// [`Self::write_patches`] through `writer`'s tables, a patch row at a
+    /// time, each channel's rows repeated over the temporal patch: the road
+    /// of every dtype, core and temporal patch the vector formula does not
+    /// serve. Out of line, as its twin in the DeepSeek V4.1 processor.
+    #[inline(never)]
+    fn write_patches_through_tables(
+        &self,
+        rgb: &[u8],
+        (rows, columns): (usize, usize),
+        writer: &WireWriter,
+        band: &mut [u8],
+    ) {
+        let patch = self.patch;
+        let stride = columns * patch * 3;
+        let run_bytes = patch * writer.element_size();
+        let mut written = 0;
+        for row in 0..rows {
+            for column in 0..columns {
+                for channel in 0..3 {
+                    for _ in 0..self.temporal {
+                        for line in 0..patch {
+                            let start = (row * patch + line) * stride + column * patch * 3;
+                            writer.write_channel(
+                                &mut band[written..written + run_bytes],
+                                rgb[start..start + patch * 3].as_chunks::<3>().0,
+                                channel,
+                            );
+                            written += run_bytes;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl VisionPreProcessor for HunyuanVlProcessor {
@@ -185,16 +354,7 @@ impl VisionPreProcessor for HunyuanVlProcessor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        if images.is_empty() {
-            return Err(TransformError::EmptyBatch);
-        }
-        let grids = images
-            .iter()
-            .map(|image| {
-                let (width, height) = image.dimensions();
-                self.grid(width, height)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let grids = self.grids(images)?;
         let patches: usize = grids.iter().map(|(rows, columns)| rows * columns).sum();
         let features = 3 * self.temporal * self.patch * self.patch;
         let mut values = Vec::new();
@@ -206,47 +366,27 @@ impl VisionPreProcessor for HunyuanVlProcessor {
                 ))
             })?;
         let table = self.norm.table_f32();
-        for (&image, &(rows, columns)) in images.iter().zip(&grids) {
-            let resized;
-            let source = if self.do_resize {
-                resized = transforms::resize_bicubic_torch_aa(
-                    image,
-                    (columns * self.patch) as u32,
-                    (rows * self.patch) as u32,
-                );
-                &resized
-            } else {
-                image
-            };
-            let (_, _, rgb) = transforms::rgb_bytes(source);
-            self.push_patches(&rgb, (rows, columns), &table, &mut values);
+        for (&image, &grid) in images.iter().zip(&grids) {
+            let source = self.patch_pixels(image, grid);
+            let (_, _, rgb) = transforms::rgb_bytes(&source);
+            self.push_patches(&rgb, grid, &table, &mut values);
         }
         let pixel_values = Array2::from_shape_vec((patches, features), values)
             .map_err(|error| TransformError::ShapeError(error.to_string()))?;
-        let grid_thw = grids
-            .iter()
-            .flat_map(|&(rows, columns)| [1, rows as i64, columns as i64])
-            .collect();
-        let num_image_patches = grids
-            .iter()
-            .map(|&(rows, columns)| (rows * columns) as i64)
-            .collect();
-        let feature_token_counts = grids
-            .iter()
-            .map(|&(rows, columns)| self.tokens(rows, columns))
-            .collect();
-        let item_sizes = images.iter().map(|image| image.dimensions()).collect();
-        Ok(
-            PreprocessedEncoderInputs::new(pixel_values, feature_token_counts, item_sizes)
-                .with_extra(
-                    IMAGE_GRID_THW,
-                    ModelSpecificValue::int_2d(grid_thw, images.len(), 3),
-                )
-                .with_extra(
-                    NUM_IMAGE_PATCHES,
-                    ModelSpecificValue::int_1d(num_image_patches),
-                ),
-        )
+        Ok(self.with_grids(images, &grids, pixel_values.into()))
+    }
+
+    /// The batch written once in `dtype` through the crate's writer of the
+    /// processor's normalization: every word is the float path's value
+    /// narrowed, or its four bytes in `float32`, and no float tensor is
+    /// made. `None` for `uint8` (the processor emits floats).
+    fn preprocess_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        let writer = WireWriter::new(&self.norm, dtype)?;
+        Some(self.preprocess_into_wire(images, dtype, &writer))
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
@@ -263,9 +403,10 @@ impl VisionPreProcessor for HunyuanVlProcessor {
 mod tests {
     use std::collections::HashMap;
 
-    use image::{Rgb, RgbImage};
+    use image::{GrayImage, Rgb, RgbImage, RgbaImage};
 
     use super::*;
+    use crate::{test_support::lcg_bytes, vision::preprocessor_config::PatchSize};
 
     fn processor() -> HunyuanVlProcessor {
         HunyuanVlProcessor::from_config(&PreProcessorConfig::default())
@@ -474,6 +615,161 @@ mod tests {
             panic!("num_image_patches must be an int tensor");
         };
         assert_eq!(data, &[8, 12]);
+    }
+
+    /// An image of `width` x `height` of seeded bytes, every level present.
+    fn seeded(width: u32, height: u32, seed: u32) -> RgbImage {
+        let bytes = lcg_bytes(width as usize * height as usize * 3, seed);
+        RgbImage::from_raw(width, height, bytes).expect("the bytes of the size")
+    }
+
+    /// Writes `batch` once through `preprocess_wire` and twice through
+    /// `preprocess` and the write, in every float dtype, and holds the two to
+    /// the same bytes and the same outputs around them.
+    fn assert_the_one_pass_wire_is_the_written_tensor(
+        processor: &HunyuanVlProcessor,
+        batch: &[&DynamicImage],
+        case: &str,
+    ) {
+        let two_pass = processor.preprocess(batch).unwrap();
+        assert!(
+            matches!(two_pass.encoder_input, EncoderInput::F32(_)),
+            "{case}"
+        );
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let one_pass = processor
+                .preprocess_wire(batch, dtype)
+                .expect("a float dtype is written in one pass")
+                .unwrap();
+            assert!(
+                matches!(&one_pass.encoder_input, EncoderInput::Wire { dtype: own, .. } if *own == dtype),
+                "{case} {dtype}: no wire of its dtype"
+            );
+            assert_eq!(
+                one_pass.encoder_input.shape(),
+                two_pass.encoder_input.shape(),
+                "{case} {dtype}"
+            );
+            assert_eq!(
+                one_pass.feature_token_counts, two_pass.feature_token_counts,
+                "{case} {dtype}"
+            );
+            assert_eq!(one_pass.item_sizes, two_pass.item_sizes, "{case} {dtype}");
+            assert_eq!(
+                one_pass.model_specific.len(),
+                two_pass.model_specific.len(),
+                "{case} {dtype}"
+            );
+            for (key, value) in &two_pass.model_specific {
+                assert_eq!(
+                    format!("{:?}", one_pass.model_specific[key]),
+                    format!("{value:?}"),
+                    "{case} {dtype} {key}"
+                );
+            }
+            let expected = two_pass.encoder_input.write_as(dtype);
+            assert!(!expected.is_empty(), "{case} {dtype}");
+            let wire = one_pass.encoder_input.into_bytes_as(dtype).unwrap();
+            assert!(
+                wire == expected,
+                "{case} {dtype}: the one-pass wire differs from the written tensor"
+            );
+        }
+    }
+
+    /// The one-pass wire against the float path written out, byte for byte,
+    /// in `bfloat16` (the vector formula over the patch grid where the core
+    /// has it), `float16` and `float32` (the tables): odd sizes raised to the
+    /// pixel floor or kept inside the bounds, one brought under the cap, a
+    /// gray and a translucent image, a batch of two sizes, the resize off, a
+    /// patch of 14, a temporal patch of two (the tables in every dtype), and
+    /// the config's own mean, std and flags.
+    #[test]
+    fn the_one_pass_wire_is_the_float_tensor_written_in_every_dtype() {
+        let image = |width, height, seed| DynamicImage::ImageRgb8(seeded(width, height, seed));
+        let gray =
+            DynamicImage::ImageLuma8(GrayImage::from_raw(99, 101, lcg_bytes(99 * 101, 7)).unwrap());
+        let translucent = DynamicImage::ImageRgba8(
+            RgbaImage::from_raw(121, 90, lcg_bytes(121 * 90 * 4, 8)).unwrap(),
+        );
+        let (odd, aspect, inside, large) = (
+            image(333, 197, 1),
+            image(1001, 77, 2),
+            image(641, 479, 3),
+            image(2400, 1800, 4),
+        );
+        let default = processor();
+        for (case, batch) in [
+            ("333x197", vec![&odd]),
+            ("1001x77", vec![&aspect]),
+            ("641x479", vec![&inside]),
+            ("2400x1800", vec![&large]),
+            ("gray 99x101", vec![&gray]),
+            ("rgba 121x90", vec![&translucent]),
+            ("a batch of two sizes", vec![&inside, &odd]),
+        ] {
+            assert_the_one_pass_wire_is_the_written_tensor(&default, &batch, case);
+        }
+
+        let with = |config: PreProcessorConfig| HunyuanVlProcessor::from_config(&config).unwrap();
+        let kept = with(PreProcessorConfig {
+            do_resize: Some(false),
+            ..Default::default()
+        });
+        let (wide, tall) = (image(96, 64, 5), image(32, 160, 6));
+        assert_the_one_pass_wire_is_the_written_tensor(&kept, &[&wide, &tall], "resize off");
+        let small_patch = with(PreProcessorConfig {
+            patch_size: Some(PatchSize {
+                height: Some(14),
+                width: Some(14),
+            }),
+            ..Default::default()
+        });
+        assert_the_one_pass_wire_is_the_written_tensor(&small_patch, &[&odd], "patch 14");
+        let temporal = with(PreProcessorConfig {
+            temporal_patch_size: Some(2),
+            ..Default::default()
+        });
+        assert_the_one_pass_wire_is_the_written_tensor(&temporal, &[&odd], "temporal patch 2");
+        let own_norm = with(PreProcessorConfig {
+            image_mean: Some(vec![0.25, 0.5, 0.75]),
+            image_std: Some(vec![0.125, 0.25, 0.375]),
+            ..Default::default()
+        });
+        assert_the_one_pass_wire_is_the_written_tensor(&own_norm, &[&odd], "own mean and std");
+        let raw = with(PreProcessorConfig {
+            do_rescale: Some(false),
+            do_normalize: Some(false),
+            ..Default::default()
+        });
+        assert_the_one_pass_wire_is_the_written_tensor(&raw, &[&odd], "no rescale or normalize");
+    }
+
+    #[test]
+    fn the_one_pass_wire_refuses_what_the_float_path_refuses_and_leaves_uint8_alone() {
+        let kept = HunyuanVlProcessor::from_config(&PreProcessorConfig {
+            do_resize: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        // 240 is no multiple of 32: no patch grid on either path.
+        let image = DynamicImage::ImageRgb8(seeded(240, 192, 9));
+        assert!(kept.preprocess(&[&image]).is_err());
+        assert!(kept
+            .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+            .expect("bfloat16 is written in one pass")
+            .is_err());
+        assert!(matches!(
+            kept.preprocess_wire(&[], EncoderDtype::Float32),
+            Some(Err(TransformError::EmptyBatch))
+        ));
+        assert!(kept
+            .preprocess_wire(&[&image], EncoderDtype::Uint8)
+            .is_none());
     }
 
     #[test]
