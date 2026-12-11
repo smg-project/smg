@@ -458,44 +458,111 @@ async fn a_streamed_chat_a_limit_refuses_is_decided_and_counted_once() {
     assert_eq!(requests(&refused), requests(&on_served));
 }
 
-/// A second model registered while a streamed chat waits for its ticket
-/// makes the chat's model unknown: its wait's refusal, made under the model
-/// it was placed under, is not answered, and the unread chat goes back to be
-/// read.
-#[tokio::test]
-async fn a_streamed_refusal_goes_back_to_be_read_where_a_second_model_registered() {
-    let (url, taken, let_go) = holding_worker().await;
-    let mut router = streaming_router(
-        PolicyConfig::RoundRobin,
-        1024 * 1024,
-        vec![worker_of(&url, "m")],
+/// How long a ticket waits at the longest in the cases of a second model.
+const WAIT_MS: u32 = 2_000;
+
+/// A streamed chat of the model `m`, refused on `router` where its ticket's
+/// wait runs out after a worker of the model `other`, at `other_url`, has
+/// registered. `router` serves `m` alone, and its admission holds one send
+/// of `m`'s worker, taken by a request that is never sent. The clock is the
+/// case's paused one, so the registration comes first. Returns the caller
+/// of the chat the streamed path hands back, and the request ahead.
+async fn handed_back_by_a_second_model(
+    router: &Router,
+    other_url: &str,
+) -> (TenantRequestMeta, placement::Placed) {
+    holding_on(router, WAIT_MS).await;
+    let (workers, policies) = (&router.worker_registry, &router.policy_registry);
+    let ahead = placement::OwnPlacer(policies.engine()).select_single(
+        workers,
+        policies,
+        "m",
+        RoutingPool::HttpRegular,
+        None,
+        PlacementInputs::default(),
+        placement::Stated::nothing,
     );
+    let ahead = ahead.expect("the load limit has room");
+    let mut chat = streamed_chat();
+    let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    chat.extensions_mut().insert(caller);
+    let waiting = router.route_streaming_request(chat, "/v1/chat/completions", false);
+    let registered = async {
+        until("the streamed chat's ticket", || counted(router) == (1, 1)).await;
+        let other = worker_of(other_url, "other");
+        router.worker_registry.register_or_replace(Arc::new(other));
+    };
+    let ((handed_back, rows), ()) = tokio::join!(with_router_rows(waiting), registered);
+    let handed_back = handed_back.expect_err("the chat goes back to be read");
+    let body_path =
+        r#"smg_router_request_body_path_total{path="buffered",reason="model_ambiguous"} 1"#;
+    assert_eq!(rows, [body_path]);
+    let caller = handed_back.extensions().get::<TenantRequestMeta>().cloned();
+    (caller.expect("the chat's caller"), ahead)
+}
+
+/// A chat refused on the streamed path once a second model registered goes
+/// back to be read. Its body names the model it was refused under, so the
+/// typed route answers that refusal: it takes no second ticket and waits no
+/// second time.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_handed_back_is_answered_where_the_body_names_its_model() {
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
     router.retry_config.max_retries = 1;
-    holding_on(&router, 200).await;
-    let ahead = async {
-        let answer = chat(&router, false).await;
-        assert_eq!(answer.status(), StatusCode::OK);
-    };
-    let behind = async {
-        until("the first chat at its worker", || {
-            taken.load(Ordering::SeqCst) == 1
-        })
+    let worker = worker_of("http://127.0.0.1:9", "m");
+    router.worker_registry.register_or_replace(Arc::new(worker));
+    let (caller, _ahead) = handed_back_by_a_second_model(&router, "http://127.0.0.1:10").await;
+    let started = tokio::time::Instant::now();
+    let typed = router.route_chat(None, &caller, Arc::new(asking("hello", false)), "m");
+    let (answer, rows) = with_router_rows(typed).await;
+    assert_eq!(counted(&router), (1, 1), "the chat takes one ticket");
+    assert!(
+        started.elapsed() < Duration::from_millis(WAIT_MS.into()),
+        "one wait"
+    );
+    let ((status, code, _), retry_after) = told(answer).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, placement::HOLD_TIMEOUT_CODE)
+    );
+    assert_eq!(retry_after, 3, "the admission's hint");
+    for family in [
+        "smg_router_requests_total{",
+        "smg_router_request_errors_total{",
+    ] {
+        let counted: Vec<&String> = rows.iter().filter(|row| row.starts_with(family)).collect();
+        assert!(
+            counted.len() == 1 && counted[0].contains(r#"model="m""#),
+            "{counted:?}"
+        );
+        assert!(counted[0].ends_with(" 1"), "{counted:?}");
+    }
+}
+
+/// A chat handed back as in
+/// [`a_refusal_handed_back_is_answered_where_the_body_names_its_model`],
+/// whose body names the model that registered: its refusal is dropped and
+/// the chat is placed on that model's worker.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_handed_back_is_dropped_where_the_body_names_another_model() {
+    let (url, taken, let_go) = holding_worker().await;
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+    router.retry_config.max_retries = 1;
+    let worker = worker_of("http://127.0.0.1:9", "m");
+    router.worker_registry.register_or_replace(Arc::new(worker));
+    let (caller, _ahead) = handed_back_by_a_second_model(&router, &url).await;
+    let mut chat = asking("hello", false);
+    chat.model = "other".to_owned();
+    let_go.notify_one();
+    let answer = router
+        .route_chat(None, &caller, Arc::new(chat), "other")
         .await;
-        let waiting =
-            router.route_streaming_request(streamed_chat(), "/v1/chat/completions", false);
-        let registered = async {
-            until("the streamed chat's ticket", || counted(&router) == (1, 1)).await;
-            let other = worker_of("http://127.0.0.1:9", "other");
-            router.worker_registry.register_or_replace(Arc::new(other));
-        };
-        let ((answer, rows), ()) = tokio::join!(with_router_rows(waiting), registered);
-        assert!(answer.is_err(), "the chat goes back to be read");
-        let body_path =
-            r#"smg_router_request_body_path_total{path="buffered",reason="model_ambiguous"} 1"#;
-        assert_eq!(rows, [body_path]);
-        let_go.notify_one();
-    };
-    tokio::join!(ahead, behind);
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(
+        taken.load(Ordering::SeqCst),
+        1,
+        "the chat reaches the other model's worker"
+    );
 }
 
 /// A worker of `model` at `url`.

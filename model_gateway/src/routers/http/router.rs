@@ -1121,6 +1121,9 @@ impl Router {
                 let named = named_by.as_deref();
                 served = named.map_or(route_id, |worker| worker.model_id());
             }
+            if let Some(refusal) = HandedBackRefusal::take(attempt.caller, served) {
+                return refusal;
+            }
             let decider = own.decider(&self.policy_registry);
             // A request an admission holds waits for its turn here,
             // whoever decides, and is asked again with its ticket.
@@ -3136,6 +3139,36 @@ fn build_transcription_form(
     Ok(form)
 }
 
+/// A refusal the streamed path decided under `model` for a request it hands
+/// back unread: the typed route answers it where the body names that model,
+/// so the request is decided, and waits, once.
+#[derive(Clone)]
+struct HandedBackRefusal {
+    model: Arc<str>,
+    refusal: Arc<parking_lot::Mutex<Option<Response>>>,
+}
+
+impl HandedBackRefusal {
+    /// Puts `refusal` on `req`'s caller, where the typed route reads it.
+    fn carry(req: &mut Request<Body>, model: &str, refusal: Response) {
+        if let Some(caller) = req.extensions_mut().get_mut::<TenantRequestMeta>() {
+            let refusal = Arc::new(parking_lot::Mutex::new(Some(refusal)));
+            caller.insert_extension(Self {
+                model: model.into(),
+                refusal,
+            });
+        }
+    }
+
+    /// The carried refusal, once, where it was decided under `model`. A
+    /// refusal of another model is dropped.
+    fn take(caller: Option<&TenantRequestMeta>, model: &str) -> Option<Response> {
+        let handed = caller?.extension::<Self>()?;
+        let refusal = handed.refusal.lock().take();
+        refusal.filter(|_| *handed.model == *model)
+    }
+}
+
 /// The terminal accounting of one HTTP route: the labels its router
 /// metrics carry and the finalizers that write them, one per way the
 /// request ends. `Router::begin_route` builds it for the typed route,
@@ -3704,11 +3737,12 @@ impl Router {
 
     /// Streamed pass-through: select a worker from headers alone and
     /// forward the raw body verbatim (JSON validation and normalization
-    /// defer to the worker). `Err` hands the request back untouched —
-    /// body unconsumed — for the buffered typed path.
+    /// defer to the worker). `Err` hands the request back, body
+    /// unconsumed, for the buffered typed path, with a refusal it decided
+    /// ([`HandedBackRefusal`]).
     pub(crate) async fn route_streaming_request(
         &self,
-        req: Request<Body>,
+        mut req: Request<Body>,
         route: &'static str,
         wasm_request_hooks: bool,
     ) -> Result<Response, Request<Body>> {
@@ -3761,6 +3795,8 @@ impl Router {
         // Who decides is read under an engine alone, as the typed route
         // reads it.
         let own = placement::OwnPlacer(self.policy_registry.engine());
+        let mut served = model_id;
+        let named_by;
         // A miss is `None`, handed back to the buffered path; a refusal is
         // answered here.
         let selected = if own.0.is_none() {
@@ -3778,8 +3814,8 @@ impl Router {
             };
             // The engine finds a request's binding by its model. The route
             // states the one this fleet serves, as a typed request names it.
-            let named_by = self.worker_of_the_served_model();
-            let served = named_by
+            named_by = self.worker_of_the_served_model();
+            served = named_by
                 .as_deref()
                 .map_or(model_id, |worker| worker.model_id());
             let decider = own.decider(&self.policy_registry);
@@ -3854,6 +3890,9 @@ impl Router {
         // request named a name that did not exist when its path was decided.
         if self.worker_registry.model_count() > 1 {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_MODEL_AMBIGUOUS);
+            if let Err(Some(refusal)) = selected {
+                HandedBackRefusal::carry(&mut req, served, refusal);
+            }
             return Err(req);
         }
         let placed = match selected {
