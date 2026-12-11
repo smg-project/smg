@@ -596,16 +596,16 @@ impl Engine {
         }
     }
 
-    /// Whether an end states what its send's worker held of the prompt:
-    /// under an admission's load limit a count of the document credits a
-    /// send's remainder ([`Tells::LoadLimitsHolding`]), as a dispatch
-    /// asks it ([`Self::credit_admitted`]). One byte of the engine, which
-    /// the rule of a lease's words reads ahead of the end's call: an end
-    /// under any other document reads no statement of its decision.
+    /// Whether an end states what its send's worker held of the prompt: true
+    /// whenever a count of the document credits a send's uncached remainder
+    /// ([`Tells::Holding`] or [`Tells::LoadLimitsHolding`]), as a dispatch
+    /// asks it. One byte of the engine, which the rule of a lease's words
+    /// reads ahead of the end's call: an end under any other document reads
+    /// no statement of its decision.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn ends_by_holding(&self) -> bool {
-        self.tells == Tells::LoadLimitsHolding
+        matches!(self.tells, Tells::Holding | Tells::LoadLimitsHolding)
     }
 
     /// The end of a send, told to each count of sends that took the send
@@ -1050,7 +1050,7 @@ impl Issuing for &Engine {
 
     #[inline(always)]
     fn completed(self, lease: &Lease, outcome: &Outcome) {
-        self.on_completed(lease, outcome);
+        self.notify_completed(lease, outcome);
     }
 
     #[inline(always)]
@@ -1105,7 +1105,7 @@ impl Issuing for Apart<'_> {
     }
 
     fn completed(self, lease: &Lease, outcome: &Outcome) {
-        self.0.on_completed(lease, outcome);
+        self.0.notify_completed(lease, outcome);
     }
 
     fn takes_completed(self) -> bool {
@@ -1250,6 +1250,15 @@ impl Engine {
         }
         self.membership_stages_at(change, now);
     }
+
+    /// Stages-only completion notification used by the in-process `Issuing`
+    /// path, which already ended the exact `(worker, dp_rank)` send before
+    /// notifying stages.
+    #[inline(always)]
+    fn notify_completed(&self, lease: &Lease, outcome: &Outcome) {
+        let stages = self.stages(self.taking(EventKind::Completed));
+        tell_completed(stages, lease, outcome);
+    }
 }
 
 impl Lifecycle for Engine {
@@ -1287,8 +1296,7 @@ impl Lifecycle for Engine {
                 }
             }
         }
-        let stages = self.stages(self.taking(EventKind::Completed));
-        tell_completed(stages, lease, outcome);
+        self.notify_completed(lease, outcome);
     }
 
     fn on_released(&self, lease: &Lease, reason: ReleaseReason) {

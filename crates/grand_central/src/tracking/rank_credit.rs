@@ -78,6 +78,11 @@ pub(crate) struct RankCredit {
     /// settle for each dispatch that its held word counts and that goes
     /// between its two loads.
     unsized_held: AtomicU16,
+    /// How many of the held dispatches carried neither stated tokens nor text
+    /// bytes (`SendSize::needs_fallback()`), so `flying_sent_through` prices
+    /// each outstanding one at `mean_prefill_tokens` even when sized
+    /// dispatches coexist on the same rank.
+    zero_held: AtomicU16,
     /// The estimates of the held dispatches that stated no size, summed:
     /// what a reader that prices such a send by its text adds to the
     /// stated token-work ([`Self::counts_through`]). A word of its own,
@@ -106,6 +111,12 @@ pub(crate) struct RankCredit {
     folded: AtomicU32,
     /// The row's oldest dispatches past its bound.
     folds: Mutex<Folds>,
+    /// Log of `(sent_micros, tokens)` completions recorded since `ended.since`,
+    /// boxed lazily so `RankCredit` stays within its pinned 10 cache lines
+    /// (640 B) and allocates nothing unless completions are recorded. Guarded
+    /// after lane locks (same lock level as `folds`) so `start_ended` preserves
+    /// completion credit for dispatches newer than a newly observed sample.
+    ended_log: Mutex<Option<Box<EndedLog>>>,
     lanes: [DispatchLane; DISPATCH_LANES],
 }
 
@@ -165,6 +176,12 @@ impl SendSize {
     /// Whether the dispatch stated no size.
     const fn is_unsized(self) -> bool {
         self.0 & Self::ESTIMATE != 0
+    }
+
+    /// Whether the dispatch carried neither stated tokens nor text bytes, so
+    /// the spill gate prices it at `mean_prefill_tokens`.
+    const fn needs_fallback(self) -> bool {
+        self.0 == Self::ESTIMATE
     }
 
     /// The tokens the dispatch stated: none for one that stated no size.
@@ -410,6 +427,8 @@ struct Fold {
     /// them counts: in 16 bits, wrapping. A fold that stands holds fewer.
     /// The dispatches a settle lets go in one step can be more.
     unsized_sends: u16,
+    /// How many of them carried neither stated tokens nor text bytes.
+    zero_sends: u16,
 }
 
 impl Fold {
@@ -430,6 +449,9 @@ impl Fold {
         self.unsized_sends = self
             .unsized_sends
             .wrapping_add(u16::from(size.is_unsized()));
+        self.zero_sends = self
+            .zero_sends
+            .wrapping_add(u16::from(size.needs_fallback()));
     }
 }
 
@@ -584,10 +606,12 @@ impl Default for RankCredit {
         Self {
             held: AtomicU64::new(0),
             unsized_held: AtomicU16::new(0),
+            zero_held: AtomicU16::new(0),
             estimated_held: AtomicU64::new(0),
             oldest_micros: AtomicU64::new(u64::MAX),
             folded: AtomicU32::new(0),
             folds: Mutex::default(),
+            ended_log: Mutex::default(),
             lanes: Default::default(),
         }
     }
@@ -667,7 +691,16 @@ impl RankCredit {
         let mut copied = 0;
         self.record_with(at_micros, size, |row| {
             if ended() && at_micros > row.ended().since.load(Ordering::SeqCst) {
-                row.end(1, i64::from(size.read()));
+                let tok = size.read();
+                row.end(1, i64::from(tok));
+                if size.needs_fallback() {
+                    row.ended_zero().fetch_add(1, Ordering::SeqCst);
+                }
+                let mut log = row.ended_log.lock();
+                let entries = log.get_or_insert_with(|| Box::new(Vec::new()));
+                if entries.len() < RANK_CREDIT_KEPT as usize {
+                    entries.push((at_micros, tok));
+                }
             }
             if marked.load(Ordering::Relaxed) != 0 {
                 copied = row.copied().load(Ordering::Relaxed);
@@ -702,6 +735,9 @@ impl RankCredit {
             .fetch_add(Self::weight(size.tokens()), Ordering::SeqCst);
         if size.is_unsized() {
             self.unsized_held.fetch_add(1, Ordering::Relaxed);
+            if size.needs_fallback() {
+                self.zero_held.fetch_add(1, Ordering::Relaxed);
+            }
             self.estimated_held
                 .fetch_add(u64::from(size.estimate()), Ordering::Relaxed);
         }
@@ -849,8 +885,12 @@ impl RankCredit {
             if Self::take_oldest(held_lanes, over, u64::MAX, &mut gone) != 0 {
                 let tokens = gone.tokens.saturating_add(gone.estimates);
                 let tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
+                let zero = i64::from(gone.zero_sends);
                 self.end(-i64::from(gone.sends), -tokens);
-                self.let_go(i64::from(gone.sends), tokens, gone.newest_micros);
+                if zero != 0 {
+                    self.ended_zero().fetch_sub(zero, Ordering::SeqCst);
+                }
+                self.let_go(i64::from(gone.sends), tokens, zero, gone.newest_micros);
                 self.take_fold_out(gone);
             }
         }
@@ -973,6 +1013,9 @@ impl RankCredit {
         if size.is_unsized() {
             self.estimated_held
                 .fetch_sub(u64::from(size.estimate()), Ordering::Relaxed);
+            if size.needs_fallback() {
+                self.zero_held.fetch_sub(1, Ordering::Relaxed);
+            }
             self.unsized_held.fetch_sub(1, Ordering::Relaxed);
         }
         Unpriced(size)
@@ -1074,26 +1117,32 @@ impl RankCredit {
             self.release_through(through_micros);
         }
         let ahead = self.ended_so_far();
+        let ahead_zero = self.ended_zero().load(Ordering::SeqCst);
         let held = self.held_word();
         let counts = self.counts_behind(&held);
-        let unsized_reqs = u32::from(self.unsized_held.load(Ordering::Relaxed));
+        let zero_held = u32::from(self.zero_held.load(Ordering::Relaxed));
         let behind = self.ended_so_far();
+        let behind_zero = self.ended_zero().load(Ordering::SeqCst);
         let ended_reqs = ahead.0.min(behind.0);
         let ended_tokens = ahead.1.min(behind.1);
+        let ended_zero = ahead_zero.min(behind_zero);
         let requests = u32::try_from((i128::from(counts.requests) - i128::from(ended_reqs)).max(0))
             .unwrap_or(u32::MAX);
         if requests == 0 {
             return (0, 0);
         }
-        let mut tokens =
+        let raw_tokens =
             u64::try_from((i128::from(counts.tokens) - i128::from(ended_tokens)).max(0))
                 .unwrap_or(u64::MAX);
-        // A textless dispatch with zero stated and zero estimated tokens still
-        // represents real prefill work while in flight: price any remaining
-        // unsized requests at `mean_prefill_tokens`.
-        if tokens == 0 && unsized_reqs > 0 {
-            tokens = u64::from(requests.min(unsized_reqs)) * u64::from(mean_prefill_tokens);
-        }
+        // Each outstanding textless/tokenless dispatch still represents real
+        // prefill work even when sized dispatches coexist on the same rank.
+        let outstanding_zero =
+            u32::try_from((i128::from(zero_held) - i128::from(ended_zero)).max(0))
+                .unwrap_or(u32::MAX)
+                .min(requests);
+        let tokens = raw_tokens.saturating_add(
+            u64::from(outstanding_zero).saturating_mul(u64::from(mean_prefill_tokens)),
+        );
         (tokens, requests)
     }
 
@@ -1204,7 +1253,23 @@ impl RankCredit {
             let sends = [0, 1].map(|at| of.sends[at].load(Ordering::SeqCst));
             (sends, of.since.load(Ordering::SeqCst))
         };
-        then((*folds, lanes, [words(self.ended()), words(self.gone())]))
+        let zero_words = [
+            self.ended_zero().load(Ordering::SeqCst),
+            self.gone_zero().load(Ordering::SeqCst),
+        ];
+        let ended_log = self
+            .ended_log
+            .lock()
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
+        then((
+            *folds,
+            lanes,
+            [words(self.ended()), words(self.gone())],
+            zero_words,
+            ended_log,
+        ))
     }
 
     /// The row's mark: the generation of the newest engine whose count
@@ -1238,18 +1303,32 @@ impl RankCredit {
     /// ([`Self::held_sends`]), on a row that holds nothing yet: its
     /// folds, then the dispatches of each of its lanes, and its ended
     /// sends beside them.
-    fn hold(&self, (folds, lanes, ended): &HeldSends) {
+    fn hold(&self, (folds, lanes, ended, zero_words, ended_log): &HeldSends) {
         self.hold_folds(*folds);
         for (at, sends) in lanes.iter().enumerate() {
             self.hold_lane(at, sends);
         }
-        self.hold_ended(*ended);
+        self.hold_ended(*ended, *zero_words, ended_log);
     }
 
     /// The row's ended sends, in the first lane's spare room ([`Ended`]).
     #[inline(always)]
     fn ended(&self) -> &Ended {
         &self.lanes[0].ended
+    }
+
+    /// Ended count of textless/tokenless sends since `ended.since`, in the
+    /// fourth lane's spare room.
+    #[inline(always)]
+    fn ended_zero(&self) -> &AtomicI64 {
+        &self.lanes[3].ended.sends[0]
+    }
+
+    /// Count of textless/tokenless sends dropped by the far bound, in the
+    /// fourth lane's spare room.
+    #[inline(always)]
+    fn gone_zero(&self) -> &AtomicI64 {
+        &self.lanes[3].ended.sends[1]
     }
 
     /// What the row's far bound let go and no release has reached, in
@@ -1262,20 +1341,23 @@ impl RankCredit {
         &self.lanes[1].ended
     }
 
-    /// Keeps `requests` and `tokens`, what the far bound just took out
+    /// Keeps `requests`, `tokens` and `zero`, what the far bound just took out
     /// of the row and of its ended sends ([`Self::settle_held`]), for
     /// the row's next starts ([`Self::gone_behind`]): sends the newest
     /// of which was made at `newest_micros`.
-    fn let_go(&self, requests: i64, tokens: i64, newest_micros: u64) {
+    fn let_go(&self, requests: i64, tokens: i64, zero: i64, newest_micros: u64) {
         let gone = self.gone();
         gone.sends[0].fetch_add(requests, Ordering::Relaxed);
         gone.sends[1].fetch_add(tokens, Ordering::Relaxed);
+        if zero != 0 {
+            self.gone_zero().fetch_add(zero, Ordering::Relaxed);
+        }
         gone.since.fetch_max(newest_micros, Ordering::Relaxed);
     }
 
     /// What the far bound let go that a release through `through_micros`
-    /// falls short of: the requests and the tokens a start lays out of
-    /// the ended sends again ([`Self::start_ended`]). The release states
+    /// falls short of: the requests, tokens and zero-sized count a start lays
+    /// out of the ended sends again ([`Self::start_ended`]). The release states
     /// none of those sends for sure, so each stays a send in flight and
     /// leaves at its own end. One that the report does state, or that
     /// ended ahead of the start, counts on with them, until a release
@@ -1283,19 +1365,20 @@ impl RankCredit {
     /// A release that reaches that instant states them all, and the
     /// words start at nothing. One load and one compare for a row whose
     /// far bound let nothing go.
-    fn gone_behind(&self, through_micros: u64) -> (i64, i64) {
+    fn gone_behind(&self, through_micros: u64) -> (i64, i64, i64) {
         let gone = self.gone();
         let newest = gone.since.load(Ordering::Relaxed);
         if newest > through_micros {
             let sends = |at: usize| gone.sends[at].load(Ordering::Relaxed);
-            return (sends(0), sends(1));
+            return (sends(0), sends(1), self.gone_zero().load(Ordering::Relaxed));
         }
         if newest != 0 {
             gone.since.store(0, Ordering::Relaxed);
             gone.sends[0].store(0, Ordering::Relaxed);
             gone.sends[1].store(0, Ordering::Relaxed);
+            self.gone_zero().store(0, Ordering::Relaxed);
         }
-        (0, 0)
+        (0, 0, 0)
     }
 
     /// Holds from here on the ended sends another row held, behind that
@@ -1304,12 +1387,24 @@ impl RankCredit {
     /// ([`Credits::copy_fullest`]), so the copy's sends less its ended
     /// ones are the sends in flight that the row read held. What that
     /// row's far bound let go comes second ([`Self::gone`]).
-    fn hold_ended(&self, held: [EndedSends; 2]) {
+    fn hold_ended(&self, held: [EndedSends; 2], zero_words: [i64; 2], ended_log: &[(u64, u32)]) {
         for (room, (sends, since)) in [self.ended(), self.gone()].into_iter().zip(held) {
             for (word, sends) in room.sends.iter().zip(sends) {
                 word.store(sends, Ordering::SeqCst);
             }
             room.since.store(since, Ordering::SeqCst);
+        }
+        self.ended_zero().store(zero_words[0], Ordering::SeqCst);
+        self.gone_zero().store(zero_words[1], Ordering::SeqCst);
+        let mut log = self.ended_log.lock();
+        if ended_log.is_empty() {
+            if let Some(entries) = log.as_deref_mut() {
+                entries.clear();
+            }
+        } else {
+            let entries = log.get_or_insert_with(|| Box::new(Vec::new()));
+            entries.clear();
+            entries.extend_from_slice(ended_log);
         }
     }
 
@@ -1340,6 +1435,13 @@ impl RankCredit {
         ended.sends[0].store(i64::from(counts.requests), Ordering::SeqCst);
         let tokens = i64::try_from(counts.tokens).unwrap_or(i64::MAX);
         ended.sends[1].store(tokens, Ordering::SeqCst);
+        self.ended_zero().store(
+            i64::from(self.zero_held.load(Ordering::Relaxed)),
+            Ordering::SeqCst,
+        );
+        if let Some(entries) = self.ended_log.lock().as_deref_mut() {
+            entries.clear();
+        }
     }
 
     /// The instant of the newest dispatch the row holds, in a lane or in
@@ -1405,6 +1507,14 @@ impl RankCredit {
         let _first = self.lanes[0].dispatches.lock();
         if takes() && sent_micros > self.ended().since.load(Ordering::SeqCst) {
             self.end(1, i64::from(tokens));
+            if tokens == 0 {
+                self.ended_zero().fetch_add(1, Ordering::SeqCst);
+            }
+            let mut log = self.ended_log.lock();
+            let entries = log.get_or_insert_with(|| Box::new(Vec::new()));
+            if entries.len() < RANK_CREDIT_KEPT as usize {
+                entries.push((sent_micros, tokens));
+            }
         }
         #[cfg(feature = "in-process")]
         {
@@ -1482,9 +1592,24 @@ impl RankCredit {
     fn start_ended(&self, through_micros: u64) {
         let ended = self.ended();
         ended.since.store(through_micros, Ordering::SeqCst);
-        let (requests, tokens) = self.gone_behind(through_micros);
-        ended.sends[0].store(-requests, Ordering::SeqCst);
-        ended.sends[1].store(-tokens, Ordering::SeqCst);
+        let (gone_reqs, gone_tokens, gone_zero) = self.gone_behind(through_micros);
+        let (mut kept_reqs, mut kept_tokens, mut kept_zero) = (0i64, 0i64, 0i64);
+        if let Some(entries) = self.ended_log.lock().as_deref_mut() {
+            entries.retain(|&(sent_micros, tokens)| {
+                if sent_micros > through_micros {
+                    kept_reqs += 1;
+                    kept_tokens += i64::from(tokens);
+                    kept_zero += i64::from(tokens == 0);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        ended.sends[0].store(kept_reqs - gone_reqs, Ordering::SeqCst);
+        ended.sends[1].store(kept_tokens - gone_tokens, Ordering::SeqCst);
+        self.ended_zero()
+            .store(kept_zero - gone_zero, Ordering::SeqCst);
     }
 
     /// Holds from here on the dispatches lane `at` of another row held,
@@ -1500,16 +1625,18 @@ impl RankCredit {
             return;
         };
         let mut dispatches = self.lanes[at].dispatches.lock();
-        let (mut held, mut unsized_sends, mut estimates) = (0, 0, 0);
+        let (mut held, mut unsized_sends, mut zero_sends, mut estimates) = (0, 0, 0, 0);
         for &(at_micros, size) in sends {
             dispatches.hold(at_micros, size);
             held += Self::weight(size.tokens());
             unsized_sends += u16::from(size.is_unsized());
+            zero_sends += u16::from(size.needs_fallback());
             estimates += u64::from(size.estimate());
         }
         self.held.fetch_add(held, Ordering::Relaxed);
         self.unsized_held
             .fetch_add(unsized_sends, Ordering::Relaxed);
+        self.zero_held.fetch_add(zero_sends, Ordering::Relaxed);
         self.estimated_held.fetch_add(estimates, Ordering::Relaxed);
         self.oldest_micros
             .fetch_min(oldest_micros, Ordering::AcqRel);
@@ -1534,6 +1661,10 @@ impl RankCredit {
         );
         self.unsized_held.fetch_add(
             held.first.unsized_sends + held.second.unsized_sends,
+            Ordering::Relaxed,
+        );
+        self.zero_held.fetch_add(
+            held.first.zero_sends + held.second.zero_sends,
             Ordering::Relaxed,
         );
         self.estimated_held.fetch_add(
@@ -1691,6 +1822,9 @@ impl RankCredit {
         if fold.unsized_sends != 0 || fold.estimates != 0 {
             self.estimated_held
                 .fetch_sub(fold.estimates, Ordering::Relaxed);
+            if fold.zero_sends != 0 {
+                self.zero_held.fetch_sub(fold.zero_sends, Ordering::Relaxed);
+            }
             self.unsized_held
                 .fetch_sub(fold.unsized_sends, Ordering::Relaxed);
         }
@@ -1731,10 +1865,14 @@ impl RankCredit {
 /// One read of what a row holds ([`RankCredit::held_sends`]): its folds,
 /// the dispatches of each of its lanes, oldest first, and its ended sends
 /// beside what its far bound let go.
+type EndedLog = Vec<(u64, u32)>;
+
 type HeldSends = (
     Folds,
     [Vec<(u64, SendSize)>; DISPATCH_LANES],
     [EndedSends; 2],
+    [i64; 2],
+    EndedLog,
 );
 
 /// A row's ended sends as one read finds them: their requests and their

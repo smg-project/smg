@@ -7312,13 +7312,18 @@ fn completed_post_sample_requests_do_not_inflate_effective_load() {
     policy.init_workers(&workers);
     let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
 
+    use crate::policies::DispatchCreditSlot;
+
     let prompt: Vec<u32> = (0..512).collect();
+    let slot = DispatchCreditSlot::new();
     let info = SelectWorkerInfo {
         tokens: Some(&prompt),
         role: WorkerRole::Prefill,
+        dispatch_end: Some(&slot),
         ..Default::default()
     };
     let holder = policy.select_worker(&workers, &info).unwrap();
+    let _pre_sample_guard = slot.take();
     for _ in 0..10 {
         workers[holder].increment_load();
     }
@@ -7332,18 +7337,242 @@ fn completed_post_sample_requests_do_not_inflate_effective_load() {
 
     for _ in 0..8 {
         let picked = policy.select_worker(&workers, &info).unwrap();
+        let req_guard = slot.take();
         assert_eq!(
             picked, holder,
             "completed post-sample short requests must not push holder over the spill gate"
         );
         workers[picked].increment_load();
         workers[picked].decrement_load();
+        drop(req_guard);
     }
     assert_eq!(
         policy.select_worker(&workers, &info),
         Some(holder),
         "holder concurrency remained 10 so the 9th hit must still stay on holder"
     );
+    drop(slot.take());
+}
+
+#[test]
+fn completing_an_older_or_smaller_request_preserves_active_post_sample_credit() {
+    use crate::policies::DispatchCreditSlot;
+
+    // Worker 0 holds the prefix with a modest 2,048-token waiting queue.
+    // Peer 1 already had one pre-sample request running (report.running=1,
+    // waiting=0). After the sample, a 16,384-token request starts on peer 1,
+    // then the older pre-sample request finishes (and similarly a 10-token
+    // post-sample request starts and finishes). Peer 1's active 16,384-token
+    // credit must remain intact so holder 0 does not falsely spill onto peer 1.
+    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
+        .into_iter()
+        .map(|u| worker_of(u, WorkerType::Prefill))
+        .collect();
+    let policy = CacheAwarePolicy::with_config(launcher_defaults());
+    policy.init_workers(&workers);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+
+    let hit_prompt: Vec<u32> = (0..512).collect();
+    let big_prompt: Vec<u32> = (10_000..26_384).collect();
+    let tiny_prompt: Vec<u32> = (50_000..50_010).collect();
+
+    // Seed prefix on worker 0 and one pre-sample dispatch on worker 1.
+    workers[1].increment_load();
+    let seed_slot = DispatchCreditSlot::new();
+    let hit_info = SelectWorkerInfo {
+        tokens: Some(&hit_prompt),
+        role: WorkerRole::Prefill,
+        dispatch_end: Some(&seed_slot),
+        ..Default::default()
+    };
+    assert_eq!(policy.select_worker(&workers, &hit_info), Some(0));
+    drop(seed_slot.take());
+    workers[1].decrement_load();
+
+    // Dispatch one pre-sample request onto worker 1.
+    workers[0].increment_load();
+    let old_slot = DispatchCreditSlot::new();
+    let old_info = SelectWorkerInfo {
+        tokens: Some(&tiny_prompt),
+        role: WorkerRole::Prefill,
+        dispatch_end: Some(&old_slot),
+        ..Default::default()
+    };
+    assert_eq!(policy.select_worker(&workers, &old_info), Some(1));
+    let old_guard = old_slot.take();
+    workers[1].increment_load();
+    workers[0].decrement_load();
+
+    std::thread::sleep(Duration::from_millis(2));
+    // Sample reflects the pre-sample request on worker 1 and a 2,048-token
+    // waiting queue on holder 0.
+    feed.publish(&HashMap::from([
+        (
+            workers[0].url().to_string(),
+            backend_queue_load(1, 1, 2_048),
+        ),
+        (workers[1].url().to_string(), backend_queue_load(1, 0, 0)),
+    ]));
+
+    // Dispatch a 16,384-token request and a 10-token request onto peer 1 after
+    // the sample. (Give worker 0 higher waiting queue temporarily so miss picks
+    // peer 1 deterministically.)
+    let big_slot = DispatchCreditSlot::new();
+    let big_info = SelectWorkerInfo {
+        tokens: Some(&big_prompt),
+        role: WorkerRole::Prefill,
+        dispatch_end: Some(&big_slot),
+        ..Default::default()
+    };
+    assert_eq!(policy.select_worker(&workers, &big_info), Some(1));
+    let _big_guard = big_slot.take();
+    workers[1].increment_load();
+
+    let tiny_slot = DispatchCreditSlot::new();
+    let tiny_info = SelectWorkerInfo {
+        tokens: Some(&tiny_prompt),
+        role: WorkerRole::Prefill,
+        dispatch_end: Some(&tiny_slot),
+        ..Default::default()
+    };
+    assert_eq!(policy.select_worker(&workers, &tiny_info), Some(1));
+    let tiny_guard = tiny_slot.take();
+    workers[1].increment_load();
+
+    // Complete BOTH the older pre-sample request AND the 10-token post-sample
+    // request while the 16,384-token request stays active on peer 1.
+    drop(old_guard);
+    workers[1].decrement_load();
+    drop(tiny_guard);
+    workers[1].decrement_load();
+
+    // Peer 1 still holds the 16,384-token active request (local=1, backlog >=
+    // 16,384), so holder 0's 2,048-token queue is well below min_backlog and
+    // must NOT spill onto peer 1.
+    assert_eq!(
+        policy.select_worker(&workers, &hit_info),
+        Some(0),
+        "completing older or smaller requests must preserve the active 16,384-token credit"
+    );
+    drop(seed_slot.take());
+}
+
+#[test]
+fn staggered_fresh_dp_ranks_do_not_double_count_and_fresh_queue_survives_stale_rank() {
+    use crate::policies::DispatchCreditSlot;
+
+    let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
+        .into_iter()
+        .map(|u| worker_of(u, WorkerType::Prefill))
+        .collect();
+    let policy = CacheAwarePolicy::with_config(launcher_defaults());
+    policy.init_workers(&workers);
+    let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+
+    let prompt: Vec<u32> = (0..512).collect();
+    let slot = DispatchCreditSlot::new();
+    let info = SelectWorkerInfo {
+        tokens: Some(&prompt),
+        role: WorkerRole::Prefill,
+        dispatch_end: Some(&slot),
+        ..Default::default()
+    };
+    workers[1].increment_load();
+    assert_eq!(policy.select_worker(&workers, &info), Some(0));
+    drop(slot.take());
+    workers[1].decrement_load();
+
+    // Part A: Rank 0 sampled idle 200ms earlier, then 10 requests start on
+    // rank 1, and rank 1 reports all 10 freshly. Post-sample reconciliation
+    // must use the newest fresh rank sample so those 10 are not counted twice.
+    let rank0_at = Instant::now();
+    std::thread::sleep(Duration::from_millis(2));
+    let mut guards = Vec::new();
+    for _ in 0..10 {
+        let picked = policy.select_worker(&workers, &info).unwrap();
+        if picked == 0 {
+            guards.push(slot.take());
+            workers[0].increment_load();
+        } else {
+            drop(slot.take());
+        }
+    }
+    std::thread::sleep(Duration::from_millis(2));
+    let rank1_at = Instant::now();
+    let staggered_holder = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(rank1_at),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 0,
+                sampled_at: Some(rank0_at),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 10,
+                sampled_at: Some(rank1_at),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut balanced_peer = backend_queue_load(10, 0, 0);
+    balanced_peer.sampled_at = Some(rank1_at);
+    feed.publish(&HashMap::from([
+        (workers[0].url().to_string(), staggered_holder),
+        (workers[1].url().to_string(), balanced_peer),
+    ]));
+    assert_eq!(
+        policy.select_worker(&workers, &info),
+        Some(0),
+        "staggered fresh DP-rank samples must not double-count dispatches already reported by rank 1"
+    );
+    drop(slot.take());
+    drop(guards);
+    for _ in 0..workers[0].load() {
+        workers[0].decrement_load();
+    }
+
+    // Part B: Rank 0 has a fresh 32,768-token waiting queue while rank 1 went
+    // stale 5s ago. The fresh rank's queued work must survive as a lower bound
+    // and spill the short-prefix hit onto the fully reported idle peer.
+    let now = Instant::now();
+    let stale_at = now - Duration::from_secs(5);
+    let fresh_queue_with_stale_rank = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(now),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 2,
+                num_waiting_reqs: 2,
+                num_waiting_uncached_tokens: 32_768,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 0,
+                sampled_at: Some(stale_at),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut idle_peer = backend_queue_load(0, 0, 0);
+    idle_peer.sampled_at = Some(now);
+    feed.publish(&HashMap::from([
+        (workers[0].url().to_string(), fresh_queue_with_stale_rank),
+        (workers[1].url().to_string(), idle_peer),
+    ]));
+    assert_eq!(
+        policy.select_worker(&workers, &info),
+        Some(1),
+        "one stale DP rank must not hide a fresh rank's 32,768-token waiting queue"
+    );
+    drop(slot.take());
 }
 
 #[test]

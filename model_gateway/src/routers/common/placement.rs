@@ -62,8 +62,8 @@ use crate::{
         as_consistent_hashing,
         hash_ring::{HashRing, Unfilled},
         policy_filters_unavailable_workers, policy_reads_hash_ring, CacheNamespace,
-        LoadBalancingPolicy, NamedList, PolicyRegistry, SelectWorkerInfo, UnderController,
-        WorkerRole,
+        DispatchCreditSlot, LoadBalancingPolicy, NamedList, PolicyRegistry, SelectWorkerInfo,
+        UnderController, WorkerRole,
     },
     routers::{
         common::{
@@ -423,14 +423,20 @@ pub(crate) struct Pair {
     /// The selected prefill worker's runtime, which under a homogeneous
     /// caller is the runtime both pools run.
     pub runtime: RuntimeType,
+    pub(crate) prefill_end: Option<Box<dyn std::any::Any + Send + Sync>>,
+    pub(crate) decode_end: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl From<Pair> for PlacedPair {
-    /// A pair the classic policies picked: the two handles, each with its
-    /// one empty word.
+    /// A pair the classic policies picked: the two handles, each with any
+    /// per-dispatch completion guard attached.
     #[inline(always)]
     fn from(pair: Pair) -> Self {
-        Self::of(pair.prefill.into(), pair.decode.into(), pair.runtime)
+        Self::of(
+            Placed::with_classic_guard(pair.prefill, pair.prefill_end),
+            Placed::with_classic_guard(pair.decode, pair.decode_end),
+            pair.runtime,
+        )
     }
 }
 
@@ -1288,9 +1294,7 @@ impl OwnPlacer {
                 engine, registry, policies, model_id, pool, wire, inputs, stated,
             );
         }
-        classic_single(registry, policies, model_id, pool, wire, inputs)
-            .map(Placed::from)
-            .ok_or(SingleMiss::UNSAID)
+        classic_single(registry, policies, model_id, pool, wire, inputs).ok_or(SingleMiss::UNSAID)
     }
 
     /// [`Self::select_single`] for a realtime session's set-up, under an
@@ -1386,7 +1390,6 @@ impl OwnPlacer {
             "a placer with no engine is handed a controller's answer"
         );
         classic_single_of(registry, policies, model_id, snapshot, pool, wire, inputs)
-            .map(Placed::from)
             .ok_or(SingleMiss::UNSAID)
     }
 }
@@ -1402,7 +1405,7 @@ fn classic_single(
     pool: RoutingPool,
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
-) -> Option<Arc<dyn Worker>> {
+) -> Option<Placed> {
     let snapshot = registry.get_routing_snapshot(model_id);
     classic_over(registry, policies, model_id, &snapshot, pool, wire, inputs)
 }
@@ -1638,7 +1641,7 @@ fn classic_single_of(
     pool: RoutingPool,
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
-) -> Option<Arc<dyn Worker>> {
+) -> Option<Placed> {
     classic_over(registry, policies, model_id, snapshot, pool, wire, inputs)
 }
 
@@ -1656,7 +1659,7 @@ fn classic_over(
     pool: RoutingPool,
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
-) -> Option<Arc<dyn Worker>> {
+) -> Option<Placed> {
     let list = snapshot.pool(pool);
     if wire.is_none() {
         let whole = NamedList {
@@ -1707,7 +1710,7 @@ fn select_among(
     candidates: &[Arc<dyn Worker>],
     whole: Option<NamedList<'_>>,
     inputs: PlacementInputs<'_>,
-) -> Option<Arc<dyn Worker>> {
+) -> Option<Placed> {
     // At most two rounds. The pass has this one caller, so it compiles into
     // the selection and a placement pays for no call between the two.
     let mut asked_again = false;
@@ -1744,7 +1747,7 @@ fn select_pass(
     candidates: &[Arc<dyn Worker>],
     whole: Option<NamedList<'_>>,
     inputs: PlacementInputs<'_>,
-) -> Result<Arc<dyn Worker>, Miss> {
+) -> Result<Placed, Miss> {
     let policy = policies.get_policy_or_default(model_id);
 
     // The per-request predicate applies to every entry point, so a caller
@@ -1754,6 +1757,7 @@ fn select_pass(
     let accepted = accepted_by(candidates, inputs.candidate_filter);
     let candidates = accepted.as_deref().unwrap_or(candidates);
 
+    let dispatch_end = DispatchCreditSlot::new();
     let mut info = SelectWorkerInfo {
         request_text: inputs.text,
         tokens: inputs.tokens,
@@ -1770,6 +1774,7 @@ fn select_pass(
         role: WorkerRole::Single,
         overload_lifted: false,
         named: None,
+        dispatch_end: Some(&dispatch_end),
     };
     // A request its policy places by session key keeps a regular owner over
     // the overload thresholds (`LoadBalancingPolicy::routes_by_session_key`);
@@ -1822,6 +1827,7 @@ fn select_pass(
     };
     if available.is_empty() {
         return overload_fallback(registry, policy.name(), model_id, candidates)
+            .map(Placed::from)
             .ok_or(Miss::NobodyAvailable);
     }
     // The name goes with the list itself, read here and nowhere above:
@@ -1840,7 +1846,9 @@ fn select_pass(
         } else {
             Miss::Declined
         };
-        return overload_fallback(registry, policy.name(), model_id, candidates).ok_or(miss);
+        return overload_fallback(registry, policy.name(), model_id, candidates)
+            .map(Placed::from)
+            .ok_or(miss);
     };
     let selected = available[idx].clone();
     if info.overload_lifted && !candidates.iter().any(|w| w.is_available()) {
@@ -1860,7 +1868,7 @@ fn select_pass(
         policy.name(),
     );
 
-    Ok(selected)
+    Ok(Placed::with_classic_guard(selected, dispatch_end.take()))
 }
 
 /// The steering default for a pool whose every worker is vetoed, by the
@@ -2958,6 +2966,8 @@ fn relaxed_pair(
         prefill,
         decode,
         runtime,
+        prefill_end: None,
+        decode_end: None,
     }))
 }
 
@@ -4716,6 +4726,8 @@ fn pair_pass(
         || policy_reads_hash_ring(decode_policy.as_ref()))
     .then(|| policies.hash_ring(registry, model_id))
     .flatten();
+    let prefill_end = DispatchCreditSlot::new();
+    let decode_end = DispatchCreditSlot::new();
     let mut info = SelectWorkerInfo {
         request_text: inputs.text,
         tokens: inputs.tokens,
@@ -4727,6 +4739,7 @@ fn pair_pass(
         role: WorkerRole::Prefill,
         overload_lifted: lift_prefill,
         named: Some(prefill.named()),
+        dispatch_end: Some(&prefill_end),
     };
     // Both pools were filtered for availability above (a pool the overload
     // veto cannot steer counting as available), so a miss here is the
@@ -4797,6 +4810,7 @@ fn pair_pass(
         info.role = WorkerRole::Decode;
         info.overload_lifted = false;
         info.named = Some(decode.named());
+        info.dispatch_end = Some(&decode_end);
         match policies.select_worker_for_model(&decode_policy, model_id, decode.workers(), &info) {
             Some(decode_idx) => decode.workers()[decode_idx].clone(),
             None => return Err(declined(WorkerRole::Decode, decode_policy.name())),
@@ -4839,6 +4853,8 @@ fn pair_pass(
         prefill: selected_prefill,
         decode: selected_decode,
         runtime,
+        prefill_end: prefill_end.take(),
+        decode_end: decode_end.take(),
     })
 }
 

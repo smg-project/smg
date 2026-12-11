@@ -881,7 +881,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             let candidate = &candidates[row as usize];
             let local = facts.in_flight(candidate);
             local_sum += u64::from(local);
-            let packed = if let Some(report) = load(candidate) {
+            let packed = if let Some(report) = load(candidate).filter(|r| !r.partial_ranks) {
                 let queued = reported_queued_tokens_of(report);
                 most_queued = most_queued.max(queued);
                 let eff = if S::EMPTY {
@@ -1097,7 +1097,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             let candidate = &candidates[row as usize];
             let local = facts.in_flight(candidate);
             local_sum += u64::from(local);
-            if let Some(report) = load(candidate) {
+            if let Some(report) = load(candidate).filter(|r| !r.partial_ranks) {
                 let queued = reported_queued_tokens_of(report);
                 most_queued = most_queued.max(queued);
                 let eff = if S::EMPTY {

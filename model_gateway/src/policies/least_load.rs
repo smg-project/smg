@@ -1,7 +1,10 @@
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock, Weak,
+    },
     time::Instant,
 };
 
@@ -62,15 +65,27 @@ const HELD_GUARD_CANDIDATES: usize = 7;
 /// history then folds behind it, so the next report can release it, and
 /// the tally exceeds the dispatches no report reflects by at most what one
 /// sealed entry holds.
+#[derive(Clone, Copy, Debug)]
+struct DispatchEntry {
+    at: Instant,
+    id: u64,
+    tokens: u64,
+    active_tokens: u64,
+    active_requests: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 struct SincePollDispatch {
     tokens: u64,
     requests: u64,
-    /// `(dispatched_at, tokens, completed_at_dispatch)` per entry, oldest first:
-    /// the instant is read under the tally's write guard, so the entries keep
-    /// the clock's order. An entry of several dispatches holds the last one's
-    /// instant and the earliest `completed_at_dispatch` among them.
-    dispatches: VecDeque<(Instant, u64, u64)>,
+    active_tokens: u64,
+    active_requests: u64,
+    /// Per-dispatch entries, oldest first (strictly increasing `id` and
+    /// monotonic `at` read under the tally's write guard). Folded entries
+    /// (indices 0 and 1 once past `SINCE_POLL_DISPATCHES_KEPT`) keep the
+    /// newest folded entry's `at` and `id` together with summed total and
+    /// active token/request counts.
+    dispatches: VecDeque<DispatchEntry>,
     /// The dispatches folded into the first entry and into the second,
     /// beyond each entry's own. A fold lands in the first entry, or in the
     /// second behind a sealed first, so every later entry is one dispatch.
@@ -87,11 +102,9 @@ impl SincePollDispatch {
     /// inliner leaves it a call, which every dispatch then pays (measured
     /// on the instruction count of one pick).
     #[inline(always)]
-    fn record(&mut self, at: Instant, tokens: u64, completed: u64) {
+    fn record(&mut self, at: Instant, id: u64, tokens: u64) {
         debug_assert!(
-            self.dispatches
-                .back()
-                .is_none_or(|&(last, _, _)| last <= at),
+            self.dispatches.back().is_none_or(|last| last.at <= at),
             "a dispatch recorded out of clock order"
         );
         // The token total stops at its type's bound and the entry takes what
@@ -99,6 +112,8 @@ impl SincePollDispatch {
         let tokens = tokens.min(u64::MAX - self.tokens);
         self.tokens += tokens;
         self.requests += 1;
+        self.active_tokens += tokens;
+        self.active_requests += 1;
         if self.dispatches.len() >= SINCE_POLL_DISPATCHES_KEPT {
             // A sealed fold stays first and takes no more: the entry behind
             // it is the oldest one that folds.
@@ -106,11 +121,12 @@ impl SincePollDispatch {
                 self.dispatches.swap(0, 1);
             }
             let oldest = self.dispatches.pop_front();
-            if let (Some((_, held, old_completed)), Some((_, next_held, next_completed))) =
+            if let (Some(old), Some(next)) =
                 (oldest, self.dispatches.get_mut(usize::from(self.sealed)))
             {
-                *next_held += held;
-                *next_completed = (*next_completed).min(old_completed);
+                next.tokens += old.tokens;
+                next.active_tokens += old.active_tokens;
+                next.active_requests += old.active_requests;
                 self.folded = if self.sealed {
                     [self.folded[0], self.folded[1] + 1]
                 } else {
@@ -118,7 +134,36 @@ impl SincePollDispatch {
                 };
             }
         }
-        self.dispatches.push_back((at, tokens, completed));
+        self.dispatches.push_back(DispatchEntry {
+            at,
+            id,
+            tokens,
+            active_tokens: tokens,
+            active_requests: 1,
+        });
+    }
+
+    /// Mark the exact dispatch `id` (which received `tokens` credit) as
+    /// completed, removing its active token and request credit while leaving
+    /// all other in-flight dispatches and `credit_after`'s total history
+    /// untouched.
+    fn complete(&mut self, id: u64, tokens: u64) {
+        let idx = self.dispatches.partition_point(|entry| entry.id < id);
+        let Some(entry) = self.dispatches.get_mut(idx) else {
+            return;
+        };
+        // Exact match on an unfolded entry, or a dispatch that was folded
+        // into one of the two oldest entries (whose `id` is the newest id in
+        // that fold, so `entry.id > id` at index 0 or 1 when folded).
+        let matches_entry = entry.id == id || (idx < 2 && self.folded[idx] > 0);
+        if !matches_entry || entry.active_requests == 0 {
+            return;
+        }
+        let drop_tokens = tokens.min(entry.active_tokens);
+        entry.active_tokens -= drop_tokens;
+        entry.active_requests -= 1;
+        self.active_tokens = self.active_tokens.saturating_sub(drop_tokens);
+        self.active_requests = self.active_requests.saturating_sub(1);
     }
 
     /// Release the dispatches a report sampled at `sampled_at` already
@@ -127,8 +172,8 @@ impl SincePollDispatch {
     /// read after a newer one, releases nothing more. A fold the sample did
     /// not reach is sealed.
     fn release_through(&mut self, sampled_at: Instant) {
-        while let Some(&(at, _, _)) = self.dispatches.front() {
-            if at > sampled_at {
+        while let Some(front) = self.dispatches.front() {
+            if front.at > sampled_at {
                 // Stored once for a fold, not on every read: each decision
                 // passes here, and a store would dirty the record for the
                 // other callers.
@@ -153,11 +198,11 @@ impl SincePollDispatch {
         let mut release = false;
         if let Some(sampled_at) = sampled_at {
             let mut reflected = 0;
-            for &(at, dispatched, _) in &self.dispatches {
-                if at > sampled_at {
+            for entry in &self.dispatches {
+                if entry.at > sampled_at {
                     break;
                 }
-                tokens -= dispatched;
+                tokens -= entry.tokens;
                 reflected += 1;
             }
             // An entry is one dispatch and what was folded into it: the
@@ -174,56 +219,55 @@ impl SincePollDispatch {
     }
 
     /// Outstanding post-sample credit `(tokens, requests)` for dispatches made
-    /// after `sampled_at`, excluding completions that occurred since the first
-    /// post-sample dispatch (`completed_now - first_completed`). Short
-    /// requests that start and finish between samples therefore drop out of
-    /// the spill gate's concurrency and backlog estimates even while older
-    /// pre-sample requests stay active on the worker.
-    fn outstanding_credit_after(&self, sampled_at: Instant, completed_now: u64) -> (u64, u64) {
-        let (mut tokens, mut requests) = (self.tokens, self.requests);
-        let mut reflected = 0u64;
-        let mut first_completed = None;
-        for &(at, dispatched, completed_at_dispatch) in &self.dispatches {
-            if at > sampled_at {
-                first_completed = Some(completed_at_dispatch);
+    /// after `sampled_at` that have not yet completed via their per-dispatch
+    /// [`DispatchLease`]. Completions of older pre-sample requests or other
+    /// differently sized requests never erase an active dispatch's exact credit.
+    fn outstanding_credit_after(&self, sampled_at: Instant) -> (u64, u64) {
+        let (mut tokens, mut requests) = (self.active_tokens, self.active_requests);
+        for entry in &self.dispatches {
+            if entry.at > sampled_at {
                 break;
             }
-            tokens -= dispatched;
-            reflected += 1;
+            tokens -= entry.active_tokens;
+            requests -= entry.active_requests;
         }
-        let folded = match reflected {
-            0 => 0,
-            1 => self.folded[0],
-            _ => self.folded[0] + self.folded[1],
-        };
-        requests -= reflected + folded;
-        if requests == 0 {
-            return (0, 0);
-        }
-        let Some(start_completed) = first_completed else {
-            return (0, 0);
-        };
-        let completed_since = completed_now.saturating_sub(start_completed);
-        let outstanding = requests.saturating_sub(completed_since);
-        if outstanding == 0 {
-            return (0, 0);
-        }
-        let outstanding_tokens = if outstanding >= requests {
-            tokens
-        } else {
-            tokens.saturating_mul(outstanding) / requests
-        };
-        (outstanding_tokens, outstanding)
+        (tokens, requests)
     }
 
     fn pop_oldest(&mut self) {
-        if let Some((_, tokens, _)) = self.dispatches.pop_front() {
-            self.tokens -= tokens;
+        if let Some(entry) = self.dispatches.pop_front() {
+            self.tokens -= entry.tokens;
             // The entry's own dispatch and the ones folded into it. The
             // second entry is the first now, and none behind it holds a fold.
             self.requests -= 1 + self.folded[0];
+            self.active_tokens -= entry.active_tokens;
+            self.active_requests -= entry.active_requests;
             self.folded = [self.folded[1], 0];
             self.sealed = false;
+        }
+    }
+}
+
+/// Drop guard attached to a classic request's `WorkerLoadGuard` so completing
+/// the request removes that exact dispatch's token and request credit from
+/// [`SincePollDispatch`].
+struct DispatchLease {
+    tally: Weak<RwLock<FxHashMap<String, SincePollDispatch>>>,
+    url: String,
+    id: u64,
+    tokens: u64,
+}
+
+impl Drop for DispatchLease {
+    fn drop(&mut self) {
+        let Some(tally) = self.tally.upgrade() else {
+            return;
+        };
+        let mut guard = tally
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(dispatch) = guard.get_mut(&self.url) {
+            dispatch.complete(self.id, self.tokens);
         }
     }
 }
@@ -237,16 +281,12 @@ pub(super) struct TallyReadGuard<'a>(
 
 impl TallyReadGuard<'_> {
     /// Outstanding post-sample token-work and request count dispatched to `url`
-    /// after `sampled_at`, excluding requests that already completed.
+    /// after `sampled_at`, excluding dispatches whose [`DispatchLease`] has
+    /// already completed.
     #[inline]
-    pub(super) fn outstanding_credit_after(
-        &self,
-        url: &str,
-        sampled_at: Instant,
-        completed_now: u64,
-    ) -> (u64, usize) {
+    pub(super) fn outstanding_credit_after(&self, url: &str, sampled_at: Instant) -> (u64, usize) {
         self.0.get(url).map_or((0, 0), |dispatch| {
-            let (tokens, requests) = dispatch.outstanding_credit_after(sampled_at, completed_now);
+            let (tokens, requests) = dispatch.outstanding_credit_after(sampled_at);
             (tokens, usize::try_from(requests).unwrap_or(usize::MAX))
         })
     }
@@ -341,7 +381,10 @@ pub struct LeastLoadPolicy {
     /// term; the request count its floor on the router's own in-flight
     /// count. The key is the gateway's own string (a registered worker's
     /// URL), never request input, so the map hashes with FxHash.
-    tally: RwLock<FxHashMap<String, SincePollDispatch>>,
+    tally: Arc<RwLock<FxHashMap<String, SincePollDispatch>>>,
+    /// Monotonic dispatch identifier paired with [`DispatchLease`] so each
+    /// completion removes the exact dispatch's credit.
+    next_dispatch_id: AtomicU64,
     /// KV-pressure weight `λ_t` (seconds).
     kv_pressure_weight: f64,
     /// Mean prefill length (tokens) for estimating in-flight token-work when a
@@ -507,7 +550,8 @@ impl LeastLoadPolicy {
     ) -> Self {
         Self {
             loads: RwLock::new(None),
-            tally: RwLock::new(FxHashMap::default()),
+            tally: Arc::new(RwLock::new(FxHashMap::default())),
+            next_dispatch_id: AtomicU64::new(0),
             kv_pressure_weight: if kv_pressure_weight.is_finite() && kv_pressure_weight >= 0.0 {
                 kv_pressure_weight
             } else {
@@ -1232,16 +1276,24 @@ impl LeastLoadPolicy {
                 dispatch.release_through(sampled_at);
             }
         }
-        let completed = workers[best].completed_requests();
+        let dispatch_id = self.next_dispatch_id.fetch_add(1, Ordering::Relaxed) + 1;
         match tally.get_mut(workers[best].url()) {
-            Some(dispatch) => dispatch.record(dispatched_at, req_tokens, completed),
+            Some(dispatch) => dispatch.record(dispatched_at, dispatch_id, req_tokens),
             None => {
                 let mut dispatch = SincePollDispatch::default();
-                dispatch.record(dispatched_at, req_tokens, completed);
+                dispatch.record(dispatched_at, dispatch_id, req_tokens);
                 tally.insert(workers[best].url().to_string(), dispatch);
             }
         }
         drop(tally);
+        if let Some(slot) = info.dispatch_end {
+            slot.set(Box::new(DispatchLease {
+                tally: Arc::downgrade(&self.tally),
+                url: workers[best].url().to_string(),
+                id: dispatch_id,
+                tokens: req_tokens,
+            }));
+        }
 
         debug!(
             "{policy} selected {} (score {:.4}, in_flight {})",
@@ -1946,11 +1998,14 @@ mod tests {
         let at = Instant::now();
         let later = at + std::time::Duration::from_millis(1);
         let kept = SINCE_POLL_DISPATCHES_KEPT as u64;
+        let mut next_id = 0u64;
         for _ in 0..kept {
-            dispatch.record(at, 7, 0);
+            next_id += 1;
+            dispatch.record(at, next_id, 7);
         }
         for _ in 0..100 {
-            dispatch.record(later, 7, 0);
+            next_id += 1;
+            dispatch.record(later, next_id, 7);
         }
         // Past the bound the oldest entry is folded into the one behind it:
         // the tally counts every dispatch, and a report sampled at the first
@@ -1973,9 +2028,11 @@ mod tests {
         let (mut now, mut asked) = (later, Vec::new());
         for charged in [10_000, 18_191, 18_190, 18_190] {
             let mut sampled_at = now;
+            let mut id = 0u64;
             for dispatched in 1..=10_000 {
                 now += std::time::Duration::from_nanos(1);
-                steady.record(now, 1, 0);
+                id += 1;
+                steady.record(now, id, 1);
                 if dispatched == 1_000 {
                     sampled_at = now;
                 }

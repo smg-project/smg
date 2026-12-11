@@ -416,13 +416,6 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// Increment the processed requests counter
     fn increment_processed(&self);
 
-    /// Monotonic count of completed requests (successful load decrements) on
-    /// this worker. Defaults to `0` for test doubles that do not track
-    /// completions separately from `load`.
-    fn completed_requests(&self) -> u64 {
-        0
-    }
-
     /// Get worker-specific metadata
     fn metadata(&self) -> &WorkerMetadata;
 
@@ -1952,10 +1945,6 @@ impl Worker for BasicWorker {
 
     fn increment_processed(&self) {
         self.runtime.load().increment_processed();
-    }
-
-    fn completed_requests(&self) -> u64 {
-        self.runtime.load().completed_requests()
     }
 
     fn metadata(&self) -> &WorkerMetadata {

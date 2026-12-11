@@ -4821,6 +4821,7 @@ fn assign_prepared_encode_workers(
             role: WorkerRole::Single,
             overload_lifted,
             named: None,
+            dispatch_end: None,
         };
         let Some(worker_idx) = policy.select_worker_bounded(&candidates, &info) else {
             // A concurrent status change made the remaining fan-out candidates unselectable;
@@ -4885,6 +4886,7 @@ fn assign_encode_workers(
                 role: WorkerRole::Single,
                 overload_lifted,
                 named: None,
+                dispatch_end: None,
             };
             let worker_idx = if bounded_ch {
                 policy.select_worker_bounded(encode_workers, &info)?

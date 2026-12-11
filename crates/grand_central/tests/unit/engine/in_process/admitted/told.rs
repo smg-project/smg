@@ -257,3 +257,54 @@ fn a_send_kept_from_the_profile_that_booked_no_part_is_told_alike_beside_a_booki
     let used: Vec<f64> = beside_a_booking.iter().map(|(_, told)| told.0).collect();
     assert_eq!(used, [1.0, 1.0, 2.0, 1.0, 1.0, 0.0], "the load limit's use");
 }
+
+/// On the in-process host, completing one of two dispatched requests through
+/// `Said::Completed` must debit the rank's ended count once — never twice —
+/// for both admission load limits and `flying_sent_through`.
+#[test]
+fn in_process_completion_debits_send_once_for_load_limits_and_spill_credit() {
+    let mut document = admitting(stock("cache_aware"), 1, sends());
+    for admission in document.admissions.values_mut() {
+        admission.share = 1.0;
+        admission.scheduler.as_mut().expect("a scheduler").mode = AdmissionMode::Enforce;
+    }
+    let (engine, list, members) = hosting(&document, AdmissionMode::Enforce);
+
+    let mut first = placed(engine, &members, 0);
+    first.sent(Side::Single);
+    let mut second = placed(engine, &members, 0);
+    second.sent(Side::Single);
+
+    // Complete only the first request via Said::Completed.
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(first);
+    swept(engine);
+
+    assert_eq!(
+        load_limits_of(engine)[0].0,
+        1.0,
+        "one of two dispatched requests must still count toward admission load limits"
+    );
+    use crate::{engine::view::LoadRow, tracking::dispatch_credit::ReportedSends};
+
+    let loaded = engine.document.load_full();
+    let count = &loaded.spec.engine().sent_credits[0];
+    let pass = count.pass(&RequestFacts::default());
+    let rows = pass.rows();
+    let flying: u32 = list
+        .iter()
+        .map(|worker| {
+            let row = Candidate {
+                id: WorkerId::from_address(worker.url()),
+                load: Some(LoadRow::default()),
+                ..Candidate::default()
+            };
+            rows.outstanding(&row, 1_024).1
+        })
+        .sum();
+    assert_eq!(
+        flying, 1,
+        "one of two dispatched requests must remain outstanding in flying_sent_through"
+    );
+    drop(second);
+}

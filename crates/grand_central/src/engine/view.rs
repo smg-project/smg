@@ -367,6 +367,11 @@ pub struct LoadRow {
     /// count them sends none, which is not a count of zero. The host's own
     /// reading of the report, in no plugin's view.
     pub resident_counted: bool,
+    /// True when an aggregated multi-rank report dropped at least one stale DP
+    /// rank so `running`, `queued`, and `waiting_uncached_tokens` represent a
+    /// fresh-ranks lower bound rather than the whole worker. The host's own
+    /// reading of the report, in no plugin's view.
+    pub partial_ranks: bool,
     /// Age of the report's sample at the decision, in milliseconds. On a
     /// row a store lends, it is the age the report carried when it was
     /// recorded. The request's `now_micros` less the row's
@@ -1386,7 +1391,7 @@ pub(crate) fn spill_stats_with<S: SpillSends>(
         let candidate = &candidates[i as usize];
         let local = facts.in_flight(candidate);
         local_sum += u64::from(local);
-        if let Some(report) = load(candidate) {
+        if let Some(report) = load(candidate).filter(|r| !r.partial_ranks) {
             if S::EMPTY {
                 let rep = report.running.saturating_add(report.queued);
                 let queued = reported_queued_tokens_of(report);

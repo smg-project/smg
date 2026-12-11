@@ -404,12 +404,16 @@ fn a_copy_takes_what_the_far_bound_of_the_row_it_reads_let_go() {
     let standing = Credits::default();
     let row = row_of(&standing);
     row.record(300, SendSize::stated(10));
-    row.let_go(2, 20, 250);
+    row.let_go(2, 20, 0, 250);
     let copy = Credits::default();
     copy.copy_fullest(std::iter::once(&standing));
     let copied = row_of(&copy);
-    assert_eq!(copied.gone_behind(200), (2, 20), "a start short of them");
-    assert_eq!(copied.gone_behind(250), (0, 0), "and one that reaches them");
+    assert_eq!(copied.gone_behind(200), (2, 20, 0), "a start short of them");
+    assert_eq!(
+        copied.gone_behind(250),
+        (0, 0, 0),
+        "and one that reaches them"
+    );
 }
 
 /// A copy that is told on marks each row it reads, in the step that

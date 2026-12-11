@@ -753,8 +753,12 @@ impl DispatchCredit {
     }
 
     /// [`Self::send_ended`] when the caller knows the worker id but not its DP
-    /// rank (direct [`Lifecycle::on_completed`](crate::stages::Lifecycle::on_completed)):
-    /// resolves `(worker, 0)` first, else the unique rank held for `worker`.
+    /// rank (direct [`Lifecycle::on_completed`](crate::stages::Lifecycle::on_completed)
+    /// on controller and remote hosts): ends the send only when `worker` has a
+    /// single rank entry in the tally. Multi-rank DP workers on those hosts
+    /// have no `dp_rank` on [`Lease`] or [`Outcome`](crate::tracking::lease::Outcome)
+    /// and leave credit cleanup to the next report or cutoff rather than
+    /// guessing a rank.
     pub(crate) fn send_ended_worker(
         &self,
         teller: u64,
@@ -765,20 +769,16 @@ impl DispatchCredit {
     ) {
         let rank = {
             let tally = self.credits().tally.load();
-            if tally.contains_key(&(worker, 0)) {
-                Some((worker, 0))
-            } else {
-                let mut found = None;
-                for &(id, dp_rank) in tally.keys() {
-                    if id == worker {
-                        if found.is_some() {
-                            return;
-                        }
-                        found = Some((id, dp_rank));
+            let mut found = None;
+            for &(id, dp_rank) in tally.keys() {
+                if id == worker {
+                    if found.is_some() {
+                        return;
                     }
+                    found = Some((id, dp_rank));
                 }
-                found
             }
+            found
         };
         if let Some(rank) = rank {
             self.send_ended(teller, rank, lease, side, held);

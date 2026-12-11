@@ -2101,6 +2101,25 @@ pub struct WorkerLoadResponse {
     pub sampled_at: Option<std::time::Instant>,
 }
 
+/// Summary of a worker's DP-rank load entries whose sample instants are within
+/// the spill freshness window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreshRankLoad {
+    /// Sum of `num_running_reqs` across fresh ranks (clamped non-negative).
+    pub running_reqs: u64,
+    /// Sum of `num_waiting_reqs` across fresh ranks (clamped non-negative).
+    pub waiting_reqs: u64,
+    /// Sum of `num_waiting_uncached_tokens` across fresh ranks (clamped non-negative).
+    pub waiting_uncached_tokens: u64,
+    /// True when every contributing rank in `loads` is fresh (complete report).
+    /// False when at least one rank is stale so totals are a fresh-ranks lower
+    /// bound and must not lower pool-wide baselines.
+    pub all_fresh: bool,
+    /// Newest sample instant among fresh ranks, used for post-sample dispatch
+    /// reconciliation so staggered fresh samples do not double-count dispatches.
+    pub newest_fresh_sampled_at: std::time::Instant,
+}
+
 impl WorkerLoadResponse {
     /// Scope a backend response to one virtual DP worker. A missing rank is
     /// unavailable; it must never inherit another rank or an aggregate. A
@@ -2221,16 +2240,75 @@ impl WorkerLoadResponse {
 
     /// Oldest sample instant among the contributing DP-rank entries, falling
     /// back to `fallback` for entries without a per-rank stamp or when
-    /// `loads` is empty. Multi-rank pushed reports update
-    /// [`Self::sampled_at`] on any rank's push, so callers that aggregate
-    /// across ranks should check freshness against this instant rather than
-    /// the report's latest-push stamp alone.
+    /// `loads` is empty.
     pub fn oldest_rank_sampled_at(&self, fallback: std::time::Instant) -> std::time::Instant {
         self.loads
             .iter()
             .map(|rank| rank.sampled_at.unwrap_or(fallback))
             .min()
             .map_or(fallback, |oldest| oldest.min(fallback))
+    }
+
+    /// Newest sample instant among the contributing DP-rank entries, falling
+    /// back to `fallback` for entries without a per-rank stamp or when
+    /// `loads` is empty.
+    pub fn newest_rank_sampled_at(&self, fallback: std::time::Instant) -> std::time::Instant {
+        self.loads
+            .iter()
+            .map(|rank| rank.sampled_at.unwrap_or(fallback))
+            .max()
+            .map_or(fallback, |newest| newest.min(fallback))
+    }
+
+    /// Aggregate request and waiting-queue counts over DP-rank entries whose
+    /// sample instant is within `max_age` of `now` (using `fallback` for
+    /// entries without a per-rank stamp). Returns `None` when no rank is fresh.
+    ///
+    /// When some ranks are fresh and others are stale (`all_fresh == false`),
+    /// the returned counts exclude stale ranks' stale queues while preserving
+    /// fresh ranks' active load and queued work as a lower bound.
+    pub fn fresh_rank_load(
+        &self,
+        now: std::time::Instant,
+        fallback: std::time::Instant,
+        max_age: Duration,
+    ) -> Option<FreshRankLoad> {
+        if self.loads.is_empty() {
+            return (now.saturating_duration_since(fallback) <= max_age).then_some(FreshRankLoad {
+                running_reqs: 0,
+                waiting_reqs: 0,
+                waiting_uncached_tokens: 0,
+                all_fresh: true,
+                newest_fresh_sampled_at: fallback,
+            });
+        }
+        let mut fresh_count = 0usize;
+        let mut running_reqs = 0u64;
+        let mut waiting_reqs = 0u64;
+        let mut waiting_uncached_tokens = 0u64;
+        let mut newest: Option<std::time::Instant> = None;
+        for rank in &self.loads {
+            let at = rank.sampled_at.unwrap_or(fallback).min(fallback);
+            if now.saturating_duration_since(at) <= max_age {
+                fresh_count += 1;
+                running_reqs = running_reqs
+                    .saturating_add(u64::try_from(rank.num_running_reqs.max(0)).unwrap_or(0));
+                waiting_reqs = waiting_reqs
+                    .saturating_add(u64::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(0));
+                waiting_uncached_tokens = waiting_uncached_tokens.saturating_add(
+                    u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0),
+                );
+                newest = Some(newest.map_or(at, |prev| prev.max(at)));
+            }
+        }
+        let newest_fresh_sampled_at = newest?;
+        Some(FreshRankLoad {
+            running_reqs,
+            waiting_reqs,
+            waiting_uncached_tokens,
+            all_fresh: fresh_count == self.loads.len(),
+            newest_fresh_sampled_at,
+        })
     }
 
     /// Total generation throughput (tokens/s) summed across all DP ranks.

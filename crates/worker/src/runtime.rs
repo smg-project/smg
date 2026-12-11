@@ -209,7 +209,6 @@ pub struct WorkerRuntime {
     /// same-URL replacement inherits it with them.
     pd_queue: Mutex<PdQueue>,
     processed_counter: AtomicUsize,
-    completed_counter: AtomicU64,
     worker_routing_key_load: WorkerRoutingKeyLoad,
     revision: AtomicU64,
     /// The revision the worker stood at when it last entered `Draining`. A
@@ -726,7 +725,6 @@ impl WorkerRuntime {
             pd_waiting_rooms: AtomicUsize::new(0),
             pd_queue: Mutex::new(PdQueue::default()),
             processed_counter: AtomicUsize::new(0),
-            completed_counter: AtomicU64::new(0),
             worker_routing_key_load: WorkerRoutingKeyLoad::new(url),
             revision: AtomicU64::new(0),
             drained_at: AtomicU64::new(0),
@@ -1222,15 +1220,11 @@ impl WorkerRuntime {
                 current.checked_sub(1)
             }) {
             Ok(1) => {
-                self.completed_counter.fetch_add(1, Ordering::Relaxed);
                 // Idle again: nothing in flight to wait for.
                 self.busy_since_ms.store(0, Ordering::Relaxed);
                 true
             }
-            Ok(_) => {
-                self.completed_counter.fetch_add(1, Ordering::Relaxed);
-                true
-            }
+            Ok(_) => true,
             Err(_) => false,
         }
     }
@@ -1369,11 +1363,6 @@ impl WorkerRuntime {
 
     pub fn increment_processed(&self) {
         self.processed_counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Monotonic count of successful load decrements on this worker runtime.
-    pub fn completed_requests(&self) -> u64 {
-        self.completed_counter.load(Ordering::Relaxed)
     }
 
     pub fn is_overloaded(&self) -> bool {

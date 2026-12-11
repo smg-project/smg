@@ -1182,13 +1182,21 @@ fn completed_post_sample_dispatches_do_not_inflate_spill_load() {
         })
         .collect();
 
-    // Eight short requests dispatch after the sample and complete before the
-    // next load report arrives.
+    // One pre-sample dispatch sits in the tally ahead of the sample at t=9.9s;
+    // eight short requests then dispatch after the sample and complete before
+    // the scorer reads that sample for the first time. Releasing the pre-sample
+    // dispatch must preserve completion credit for the eight post-sample ends.
     let target = Target {
         id: pool[0].0.id,
         dp_rank: pool[0].0.dp_rank,
         ..Target::default()
     };
+    let pre_sample = Lease {
+        issued_micros: 9_800_000,
+        tokens: 512,
+        ..Lease::default()
+    };
+    credit.dispatched(&pre_sample, &target, Side::Single, 0, || true);
     for k in 0..8u64 {
         let lease = Lease {
             issued_micros: 9_910_000 + k * 1_000,
@@ -1298,5 +1306,131 @@ fn a_drawn_sample_without_fresh_reports_does_not_spill_a_reporting_holder() {
         out,
         [1.0, 0.5],
         "a drawn sample with no fresh reports must not spill a reporting holder outside the sample"
+    );
+}
+
+/// One sized dispatch (1 token) must not suppress the `mean_prefill_tokens`
+/// fallback estimate for a concurrent unsized/textless dispatch on the same
+/// rank, and completing either must leave the exact other's tokens.
+#[test]
+fn sized_dispatch_does_not_suppress_unsized_fallback_tokens() {
+    use crate::{
+        engine::Target,
+        tracking::{
+            dispatch_credit::{DispatchCredit, ReportedSends, SentSettings},
+            lease::{Lease, Side},
+        },
+    };
+
+    let credit = DispatchCredit::new(SentSettings::default());
+    let target = Target {
+        id: WorkerId(7),
+        dp_rank: 0,
+        ..Target::default()
+    };
+    let sized = Lease {
+        issued_micros: 1_010_000,
+        tokens: 1,
+        ..Lease::default()
+    };
+    let unsized_req = Lease {
+        issued_micros: 1_020_000,
+        tokens: 0,
+        bytes: 0,
+        ..Lease::default()
+    };
+    credit.dispatched(&sized, &target, Side::Single, 0, || true);
+    credit.dispatched(&unsized_req, &target, Side::Single, 0, || true);
+
+    let row = Candidate {
+        id: target.id,
+        dp_rank: target.dp_rank,
+        load: Some(LoadRow::default()),
+        load_sampled_at_micros: 1_000_000,
+        ..Candidate::default()
+    };
+    let req = RequestFacts {
+        now_micros: 1_050_000,
+        ..facts(16)
+    };
+    assert_eq!(
+        credit.pass(&req).rows().outstanding(&row, 1_024),
+        (1_025, 2),
+        "sized 1-token dispatch must not suppress 1,024-token fallback for unsized dispatch"
+    );
+    credit.send_ended(0, (target.id, target.dp_rank), &sized, Side::Single, 0);
+    assert_eq!(
+        credit.pass(&req).rows().outstanding(&row, 1_024),
+        (1_024, 1),
+        "completing the 1-token dispatch leaves the unsized fallback"
+    );
+    credit.send_ended(
+        0,
+        (target.id, target.dp_rank),
+        &unsized_req,
+        Side::Single,
+        0,
+    );
+    assert_eq!(
+        credit.pass(&req).rows().outstanding(&row, 1_024),
+        (0, 0),
+        "completing the unsized dispatch clears the remaining fallback"
+    );
+}
+
+/// A holder whose aggregated multi-rank report dropped a stale rank
+/// (`partial_ranks: true`) still spills when its fresh rank reports a deep
+/// queue against a fully reported idle peer, while a partially reported idle
+/// peer never lowers `min_backlog` for a fully reported holder.
+#[test]
+fn partial_ranks_holder_with_fresh_queue_spills_without_lowering_peer_baseline() {
+    let stage = affinity(None);
+    let mut pool = [candidate(0, 0, 16), candidate(1, 0, 0)];
+    pool[0].0.load_sampled_at_micros = 9_950_000;
+    pool[0].0.load = Some(LoadRow {
+        running: 2,
+        queued: 2,
+        waiting_uncached_tokens: 32_768,
+        partial_ranks: true,
+        ..LoadRow::default()
+    });
+    pool[1].0.load_sampled_at_micros = 9_950_000;
+    pool[1].0.load = Some(LoadRow {
+        running: 0,
+        queued: 0,
+        waiting_uncached_tokens: 0,
+        partial_ranks: false,
+        ..LoadRow::default()
+    });
+    let req = RequestFacts {
+        now_micros: 10_000_000,
+        ..facts(16)
+    };
+    assert_eq!(
+        scores(&stage, &req, &pool),
+        [0.0, 0.5],
+        "a partial-ranks holder with a fresh 32,768-token queue must spill to a fully reported idle peer"
+    );
+
+    // Conversely, a partially reported idle peer must not drag min_backlog to 0
+    // for a fully reported holder carrying a 32,768-token queue.
+    pool[0].0.load = Some(LoadRow {
+        running: 2,
+        queued: 2,
+        waiting_uncached_tokens: 32_768,
+        partial_ranks: false,
+        ..LoadRow::default()
+    });
+    pool[1].0.load = Some(LoadRow {
+        running: 0,
+        queued: 0,
+        waiting_uncached_tokens: 0,
+        partial_ranks: true,
+        ..LoadRow::default()
+    });
+    assert_eq!(
+        scores(&stage, &req, &pool),
+        [1.0, 0.5],
+        "a partially reported idle peer must not lower the reporting pool's min_backlog"
     );
 }

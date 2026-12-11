@@ -88,11 +88,47 @@ pub fn load_row(
         resident_tokens: resident.map_or(0, narrow),
         // Counted when the report is complete and every rank it lists sends it.
         resident_counted: resident.is_some(),
+        partial_ranks: false,
         report_age_ms: u32::try_from(now.saturating_duration_since(sampled_at).as_millis())
             .unwrap_or(u32::MAX),
         source,
         max_running: narrow(max_running),
     }
+}
+
+/// Convert `report` into a [`LoadRow`] and its reconciliation timestamp,
+/// keeping every rank when all ranks are within `max_age` of the newest rank
+/// sample, or retaining only fresh ranks as a lower bound (`partial_ranks: true`)
+/// when stale and fresh ranks are mixed in one aggregated multi-rank report.
+///
+/// Dating the row by the newest contributing fresh rank aligns post-sample
+/// dispatch reconciliation with the latest rank report so staggered fresh rank
+/// pushes do not double-count dispatches already reflected by a newer rank,
+/// while excluding stale ranks prevents a fresh heartbeat on one rank from
+/// keeping another rank's stale queue alive and preserves a fresh rank's real
+/// queue even when another rank is stale.
+pub fn stated_load_row(
+    report: &WorkerLoadResponse,
+    role: Role,
+    now: Instant,
+    sampled_at: Instant,
+    source: SignalSource,
+    max_age: Duration,
+) -> (LoadRow, Instant) {
+    let newest = report.newest_rank_sampled_at(sampled_at);
+    let oldest = report.oldest_rank_sampled_at(sampled_at);
+    if report.loads.len() <= 1 || newest.saturating_duration_since(oldest) <= max_age {
+        let row = load_row(report, role, now, newest, source);
+        return (row, newest);
+    }
+    let mut filtered = report.clone();
+    filtered.loads.retain(|rank| {
+        let at = rank.sampled_at.unwrap_or(sampled_at).min(sampled_at);
+        newest.saturating_duration_since(at) <= max_age
+    });
+    let mut row = load_row(&filtered, role, now, newest, source);
+    row.partial_ranks = true;
+    (row, newest)
 }
 
 /// A summed engine count as the row's field: negative reads as none, and a

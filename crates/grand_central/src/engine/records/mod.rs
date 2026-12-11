@@ -108,12 +108,12 @@ use super::{
     framework::{Engine, Scratch},
     view::{
         Candidate, Engines, FixedFacts, Health, LoadRow, OverloadRegime, PoolFacts, Role,
-        SignalSource, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        SignalSource, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS, SPILL_REPORT_MAX_AGE_MS,
     },
 };
 use crate::{
     document::spec::AppliedSpec,
-    load::{load_row, signal_values, ReportSignals, SignalCells, SignalColumn},
+    load::{signal_values, stated_load_row, ReportSignals, SignalCells, SignalColumn},
     policies::round_robin::RoundRobin,
 };
 
@@ -767,7 +767,7 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
 /// Writes `worker`'s report of `loads` into `row`, with the sample's
 /// instant on `clock`, and says whether the snapshot holds a report of the
 /// worker: one look-up of the worker's address, one conversion
-/// ([`load_row`]). The report's age is left at rest: it is a decision's to
+/// ([`stated_load_row`]). The report's age is left at rest: it is a decision's to
 /// state ([`Live::age`]). The report is the snapshot's own, or the last
 /// one it keeps of a worker whose load fetch fails
 /// ([`LoadSnapshot::report_or_kept`]): as old as its sample.
@@ -812,7 +812,7 @@ pub(super) fn stated_ranks(spec: &WorkerSpec) -> usize {
 }
 
 /// A worker's report as a record states it: the row of a worker of `role`,
-/// converted at the report's own sample ([`load_row`]), and the sample's
+/// converted at the report's own sample ([`stated_load_row`]), and the sample's
 /// instant on `clock`. One conversion for a list's record and for the
 /// report a stage is told ([`Signal::Load`](crate::tracking::lease::Signal)).
 #[inline]
@@ -822,11 +822,19 @@ pub(super) fn stated_report(
     role: Role,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    // Date the aggregated row by the oldest contributing DP-rank sample so a
-    // fresh heartbeat on one rank cannot keep another rank's stale queue alive.
-    let oldest = report.oldest_rank_sampled_at(sampled_at);
-    let row = load_row(report, role, oldest, oldest, SignalSource::Poll);
-    (row, clock.micros(oldest))
+    // Date multi-rank reports by the newest fresh rank so staggered fresh rank
+    // samples do not double-count post-sample dispatches, while filtering stale
+    // ranks into a partial lower-bound row so a stale rank neither stays alive
+    // behind another rank's heartbeat nor hides a fresh rank's real queue.
+    let (row, at) = stated_load_row(
+        report,
+        role,
+        sampled_at,
+        sampled_at,
+        SignalSource::Poll,
+        Duration::from_millis(SPILL_REPORT_MAX_AGE_MS),
+    );
+    (row, clock.micros(at))
 }
 
 /// A report's named values as a record states them, written into the row

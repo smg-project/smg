@@ -246,6 +246,7 @@ pub fn load_row() -> &'static [&'static str] {
             live_rate,
             resident_tokens,
             resident_counted,
+            partial_ranks,
             report_age_ms,
             source,
             max_running,

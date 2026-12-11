@@ -124,7 +124,7 @@ use smg_worker::{
     health::liveness,
     identity::{basic::Worker, endpoint::Endpoint},
     load::state::{LoadReceiver, LoadSnapshot},
-    worker::WorkerLoadResponse,
+    worker::FreshRankLoad,
 };
 use tracing::{debug, error, warn};
 
@@ -233,86 +233,74 @@ impl SpillPoolContext<'_> {
     }
 }
 
-/// Backend report for `url` when present and every contributing DP-rank sample
-/// is within [`SPILL_REPORT_MAX_AGE`] of `now`; `None` when absent or stale.
-/// Returns the report paired with the oldest contributing rank sample instant
-/// so post-sample dispatch credit stays aligned with every rank in the sum.
+/// Fresh DP-rank load summary for `url` within [`SPILL_REPORT_MAX_AGE`] of
+/// `now`; `None` when absent or when every contributing rank is stale.
 #[inline]
-fn fresh_report<'a>(
-    loads: Option<&'a LoadSnapshot>,
+fn fresh_rank_load_for(
+    loads: Option<&LoadSnapshot>,
     url: &str,
     now: Option<Instant>,
-) -> Option<(&'a WorkerLoadResponse, Instant)> {
+) -> Option<FreshRankLoad> {
     let (report, sampled_at) = loads?.report(url)?;
-    let now = now?;
-    let oldest = report.oldest_rank_sampled_at(sampled_at);
-    (now.saturating_duration_since(oldest) <= SPILL_REPORT_MAX_AGE).then_some((report, oldest))
+    report.fresh_rank_load(now?, sampled_at, SPILL_REPORT_MAX_AGE)
 }
 
-/// Backend-reported concurrency (`running + waiting`) for one worker, clamped
-/// non-negative.
+/// Backend-reported concurrency (`running + waiting`) from a fresh rank summary.
 #[inline]
-fn reported_requests(report: &WorkerLoadResponse) -> usize {
-    let total = report.total_running_reqs() + report.total_waiting_reqs();
-    usize::try_from(total.max(0)).unwrap_or(usize::MAX)
+fn reported_requests(fresh: FreshRankLoad) -> usize {
+    usize::try_from(fresh.running_reqs.saturating_add(fresh.waiting_reqs)).unwrap_or(usize::MAX)
 }
 
 /// Request load the spill gate reads for one worker: when a fresh backend
-/// report is present, the larger of this router's local in-flight count and
-/// `reported_running + reported_waiting + outstanding_since_poll.min(local)`,
+/// report (complete or partial lower bound) is present, the larger of this
+/// router's local in-flight count and
+/// `fresh_running + fresh_waiting + outstanding_since_poll.min(local)`,
 /// so multi-replica routers observe real engine concurrency and concurrent
-/// local bursts between samples still show up immediately, while short
-/// requests that already completed before the next poll do not inflate
-/// concurrency.
+/// local bursts between samples still show up immediately, while completed
+/// requests drop out via their per-dispatch guard.
 #[inline]
 fn effective_load(
     local: usize,
-    report: Option<&WorkerLoadResponse>,
+    fresh: Option<FreshRankLoad>,
     outstanding_since_poll_reqs: usize,
 ) -> usize {
-    match report {
-        Some(report) => local
-            .max(reported_requests(report).saturating_add(outstanding_since_poll_reqs.min(local))),
+    match fresh {
+        Some(fresh) => local
+            .max(reported_requests(fresh).saturating_add(outstanding_since_poll_reqs.min(local))),
         None => local,
     }
 }
 
-/// Queued token-work stated by a backend report: `waiting_uncached_tokens`
+/// Queued token-work stated by fresh DP ranks: `waiting_uncached_tokens`
 /// whenever positive (including engines that report pending token-work before
 /// their first scheduler request-count sample), else
 /// `waiting_reqs * DEFAULT_MEAN_PREFILL_TOKENS` for reqs-only backends.
 #[inline]
-fn reported_queued_tokens(report: Option<&WorkerLoadResponse>) -> u64 {
-    let Some(report) = report else {
+fn reported_queued_tokens(fresh: Option<FreshRankLoad>) -> u64 {
+    let Some(fresh) = fresh else {
         return 0;
     };
-    let waiting_tokens = report.total_waiting_uncached_tokens();
-    if waiting_tokens > 0 {
-        return u64::try_from(waiting_tokens).unwrap_or(u64::MAX);
+    if fresh.waiting_uncached_tokens > 0 {
+        return fresh.waiting_uncached_tokens;
     }
-    let waiting_reqs = report.total_waiting_reqs();
-    if waiting_reqs > 0 {
-        u64::try_from(waiting_reqs)
-            .unwrap_or(0)
-            .saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
-    } else {
-        0
-    }
+    fresh
+        .waiting_reqs
+        .saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
 }
 
-/// Estimated waiting backlog in tokens for a reporting worker's pool baseline:
-/// reported queued token-work plus active post-sample dispatches (capped by
-/// `local` so completed requests between polls do not inflate the baseline)
-/// and any local in-flight requests accounted for by neither, priced at
-/// `DEFAULT_MEAN_PREFILL_TOKENS`.
+/// Estimated waiting backlog in tokens for a fully-fresh reporting worker's
+/// pool baseline: reported queued token-work plus active post-sample dispatches
+/// (capped by `local` so completed requests between polls do not inflate the
+/// baseline) and any local in-flight requests accounted for by neither, priced
+/// at `DEFAULT_MEAN_PREFILL_TOKENS`.
 #[inline]
 fn worker_backlog(
     local: usize,
-    report: &WorkerLoadResponse,
+    fresh: FreshRankLoad,
     since_poll_tokens: u64,
     since_poll_reqs: usize,
 ) -> u64 {
-    let queued = reported_queued_tokens(Some(report));
+    let queued = reported_queued_tokens(Some(fresh));
     let active_since_reqs = since_poll_reqs.min(local);
     let active_since_tokens = if active_since_reqs == 0 || since_poll_reqs == 0 {
         0
@@ -321,7 +309,7 @@ fn worker_backlog(
     } else {
         since_poll_tokens.saturating_mul(active_since_reqs as u64) / since_poll_reqs as u64
     };
-    let accounted = reported_requests(report).saturating_add(active_since_reqs);
+    let accounted = reported_requests(fresh).saturating_add(active_since_reqs);
     let unaccounted = local.saturating_sub(accounted) as u64;
     queued
         .saturating_add(active_since_tokens)
@@ -1705,18 +1693,16 @@ impl CacheAwarePolicy {
                 if eligible {
                     healthy_indices.push(idx);
                     local_sum += state.load;
-                    if let Some((report, sampled_at)) = fresh_report(loads_ref, worker.url(), now) {
+                    if let Some(fresh) = fresh_rank_load_for(loads_ref, worker.url(), now)
+                        .filter(|fresh| fresh.all_fresh)
+                    {
                         let (since_tokens, since_reqs) = tally.as_ref().map_or((0, 0), |t| {
-                            t.outstanding_credit_after(
-                                worker.url(),
-                                sampled_at,
-                                worker.completed_requests(),
-                            )
+                            t.outstanding_credit_after(worker.url(), fresh.newest_fresh_sampled_at)
                         });
-                        reported_sum += effective_load(state.load, Some(report), since_reqs);
+                        reported_sum += effective_load(state.load, Some(fresh), since_reqs);
                         min_backlog = min_backlog.min(worker_backlog(
                             state.load,
-                            report,
+                            fresh,
                             since_tokens,
                             since_reqs,
                         ));
@@ -1847,20 +1833,19 @@ impl CacheAwarePolicy {
                     sample[sampled] = idx;
                     sampled += 1;
                     local_sum += state.load;
-                    if let Some((report, sampled_at)) =
-                        fresh_report(loads_ref, workers[idx].url(), now)
+                    if let Some(fresh) = fresh_rank_load_for(loads_ref, workers[idx].url(), now)
+                        .filter(|fresh| fresh.all_fresh)
                     {
                         let (since_tokens, since_reqs) = tally.as_ref().map_or((0, 0), |t| {
                             t.outstanding_credit_after(
                                 workers[idx].url(),
-                                sampled_at,
-                                workers[idx].completed_requests(),
+                                fresh.newest_fresh_sampled_at,
                             )
                         });
-                        reported_sum += effective_load(state.load, Some(report), since_reqs);
+                        reported_sum += effective_load(state.load, Some(fresh), since_reqs);
                         min_backlog = min_backlog.min(worker_backlog(
                             state.load,
-                            report,
+                            fresh,
                             since_tokens,
                             since_reqs,
                         ));
@@ -2268,23 +2253,23 @@ impl CacheAwarePolicy {
         (held_tokens / f64::from(price)).ceil()
     }
 
-    /// Fresh backend report and outstanding post-sample dispatch count for
-    /// `worker`, read under the caller's shared tally guard so gate loops
-    /// never re-lock per candidate.
+    /// Fresh backend rank summary (complete or partial lower bound) and
+    /// outstanding post-sample dispatch count for `worker`, read under the
+    /// caller's shared tally guard so gate loops never re-lock per candidate.
     #[inline]
-    fn spill_inputs<'a>(
+    fn spill_inputs(
         worker: &dyn Worker,
-        spill: SpillPoolContext<'a>,
+        spill: SpillPoolContext<'_>,
         tally: Option<&TallyReadGuard<'_>>,
-    ) -> (Option<&'a WorkerLoadResponse>, usize) {
-        let Some((report, sampled_at)) = fresh_report(spill.loads, worker.url(), spill.now) else {
+    ) -> (Option<FreshRankLoad>, usize) {
+        let Some(fresh) = fresh_rank_load_for(spill.loads, worker.url(), spill.now) else {
             return (None, 0);
         };
         let since_reqs = tally.map_or(0, |t| {
-            t.outstanding_credit_after(worker.url(), sampled_at, worker.completed_requests())
+            t.outstanding_credit_after(worker.url(), fresh.newest_fresh_sampled_at)
                 .1
         });
-        (Some(report), since_reqs)
+        (Some(fresh), since_reqs)
     }
 
     /// Count-pressure comparison using separated fresh-reporter and local-pool
@@ -2295,13 +2280,13 @@ impl CacheAwarePolicy {
     fn over_dual_count_gate(
         &self,
         local: usize,
-        report: Option<&WorkerLoadResponse>,
+        fresh: Option<FreshRankLoad>,
         since_reqs: usize,
         spill: SpillPoolContext<'_>,
         priced_held: f64,
     ) -> bool {
-        if report.is_some() {
-            let eff = effective_load(local, report, since_reqs) as f64;
+        if fresh.is_some() {
+            let eff = effective_load(local, fresh, since_reqs) as f64;
             let reported_over = spill
                 .avg_reported_load
                 .is_some_and(|avg| self.over_count_pressure_gate(eff, avg, priced_held));

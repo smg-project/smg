@@ -465,6 +465,7 @@ impl Credits {
         }
         #[cfg(not(feature = "in-process"))]
         {
+            let _ = self;
             row.send_ended(tokens, sent_micros, takes)
         }
     }
@@ -479,6 +480,7 @@ impl Credits {
         }
         #[cfg(not(feature = "in-process"))]
         {
+            let _ = self;
             true
         }
     }
@@ -494,11 +496,11 @@ impl Credits {
     /// note. The copy stands behind it, so the end of a send that a
     /// report let go takes nothing of the copy either.
     pub(super) fn longest_read(reads: impl Iterator<Item = HeldSends>) -> HeldSends {
-        let counted = |(folds, lanes, _): &HeldSends| {
+        let counted = |(folds, lanes, _, _, _): &HeldSends| {
             let singles: usize = lanes.iter().map(Vec::len).sum();
             folds.sends() as usize + singles
         };
-        let since = |(_, _, [(_, since), _]): &HeldSends| *since;
+        let since = |(_, _, [(_, since), _], _, _): &HeldSends| *since;
         let longest = reads.reduce(|longest, read| {
             let (most, more) = (counted(&longest), counted(&read));
             let later = more == 0 && most == 0 && since(&read) > since(&longest);
