@@ -1759,7 +1759,7 @@ async fn a_gateway_peer_without_the_gateway_role_is_refused() {
         match peer_rule_connect(addr, &http1_dial(files)).await {
             Err(_) => {}
             Ok((mut stream, _live)) => {
-                assert_eq!(peer_rule_get(&mut stream, "/whoami").await, None, "{case}")
+                assert_eq!(peer_rule_get(&mut stream, "/whoami").await, None, "{case}");
             }
         }
     }
