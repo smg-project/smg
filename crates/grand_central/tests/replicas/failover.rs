@@ -11,7 +11,7 @@
 //! the ids the leader gave them, their loads, and the leader's document.
 //! Each replica reads a spec file of its own, and both files change once
 //! the fleet has registered, each to another document. The standby follows
-//! its leader's and looks at no file while it follows. Promoted, it reads
+//! its leader's and applies no file while it follows. Promoted, it reads
 //! its own file as a leader does, and applies it as the generation after
 //! its leader's. The reference client's handle lists no lease and no pin,
 //! so the first case asks keys the ring places and gives each lease up as
@@ -134,6 +134,10 @@ const CUT_OFF: &str = "this replica does not lead and is not synced with a leade
 /// age in seconds of the last frame it applied.
 const SYNCED: &str = "smg_grand_central_replication_synced";
 const LAG: &str = "smg_grand_central_replication_lag_seconds";
+
+/// A synced standby's warning and series while its spec file differs from its leader's spec.
+const DIFFERS: &str = "this replica's spec file differs from the spec its leader runs";
+const FILE_DIFFERS: &str = "smg_grand_central_spec_file_differs";
 
 /// The document both replicas run: the ring preset's one profile.
 const DOCUMENT: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    score: [consistent-hash]\n    pick: best\n";
@@ -378,6 +382,21 @@ async fn series(replica: &Replica, name: &str) -> Result<f64, String> {
         .and_then(|line| line.rsplit(' ').next())
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| format!("no series {name} on the metrics page"))
+}
+
+/// Whether the series `name` on `replica` reads `value` inside the room.
+async fn reads(replica: &Replica, name: &str, value: f64) -> bool {
+    let asked = Instant::now();
+    loop {
+        let read = series(replica, name).await;
+        if read.is_ok_and(|read| (read - value).abs() < 0.5) {
+            return true;
+        }
+        if asked.elapsed() >= ROOM {
+            return false;
+        }
+        tokio::time::sleep(PACE).await;
+    }
 }
 
 /// Whether `standby` reads synced with its leader and applied its last
@@ -840,13 +859,15 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
 /// own at its start, takes its leader's first generation, reads synced and
 /// answers its leader's document. A replica that ran its own document from
 /// its start would hold the leader's number over other bytes, and follow
-/// nothing. The old leader is killed: the new one runs what its file says,
-/// the new document as the next generation, though its file never moved.
+/// nothing. While it follows, it warns of its differing file and its series
+/// reads 1. The old leader is killed: the new one runs what its file says,
+/// the new document as the next generation, though its file never moved,
+/// and its series reads 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replica_that_starts_over_another_document_follows_its_leader() {
+async fn a_replica_that_starts_over_another_document_follows_its_leader_and_reports_it() {
     if !loopback_alias::answers_or_skip(
         STANDBY,
-        "a_replica_that_starts_over_another_document_follows_its_leader",
+        "a_replica_that_starts_over_another_document_follows_its_leader_and_reports_it",
     ) {
         return;
     }
@@ -912,6 +933,16 @@ async fn a_replica_that_starts_over_another_document_follows_its_leader() {
             (1, DOCUMENT.as_bytes()),
             "a standby runs its leader's document"
         );
+        assert!(
+            standby.logs(|replica| replica.logged(DIFFERS)).await,
+            "a synced standby warns of a file that differs from its leader's spec: {}",
+            standby.log()
+        );
+        assert!(
+            reads(&standby, FILE_DIFFERS, 1.0).await,
+            "a synced standby whose file differs reads 1: {:?}",
+            series(&standby, FILE_DIFFERS).await
+        );
 
         // The old leader ends. The new one reads its file as a start does:
         // its own document is the next generation.
@@ -941,6 +972,11 @@ async fn a_replica_that_starts_over_another_document_follows_its_leader() {
             );
             tokio::time::sleep(PACE).await;
         }
+        assert!(
+            reads(&standby, FILE_DIFFERS, 0.0).await,
+            "a leader that runs its own file reports no difference: {:?}",
+            series(&standby, FILE_DIFFERS).await
+        );
 
         standby.terminate().expect("the stop's signal");
         let stopped = standby.exited().expect("the standby stops");
