@@ -31,12 +31,14 @@ script:
       body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
   - until:
       gateway_reads: { worker: a, running: 1 }
-  # Two requests of the tenant a, then one of the tenant b, all held.
+  # Two requests of the tenant a, then one of the tenant b, all held. Each
+  # runs 6 seconds, so a turn's count holds long enough to be read, and the
+  # next turn is 6 seconds later.
   - send:
       as: a-first
       open: true
       held: true
-      headers: { x-smg-tenant-id: a }
+      headers: { x-smg-tenant-id: a, x-cell-request: a-first }
       body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
   - until:
       metric:
@@ -47,7 +49,7 @@ script:
       as: a-second
       open: true
       held: true
-      headers: { x-smg-tenant-id: a }
+      headers: { x-smg-tenant-id: a, x-cell-request: a-second }
       body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
   - until:
       metric:
@@ -58,49 +60,67 @@ script:
       as: b-first
       open: true
       held: true
-      headers: { x-smg-tenant-id: b }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      headers: { x-smg-tenant-id: b, x-cell-request: b-first }
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
   - until:
       metric:
         name: smg_policy_admission_requests_total
         labels: { admission: gate, band: "0", result: held }
         is: 3
-  # `ahead` ends, and `a-first` is placed: the earliest ticket.
+  # After each turn its request's profile is read at once. Had another
+  # request taken the turn, that profile would be read 6 seconds later.
+  # `ahead` ends: the first turn is `a-first`'s, the earliest ticket.
   - until:
       metric:
         name: smg_policy_admission_tickets_total
         labels: { admission: gate, band: "0", end: turn }
         is: 1
-  # `a-first` runs 6 seconds, then the next turn is given.
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: a-first }
+        is: 1
+      within_ms: 2000
+  # The second turn is `b-first`'s, though `a-second` was sent before it.
   - until:
       metric:
         name: smg_policy_admission_tickets_total
         labels: { admission: gate, band: "0", end: turn }
         is: 2
       within_ms: 15000
-  # That turn is `b-first`'s. Had `a-second` taken it, `b-first` would wait
-  # 6 seconds more.
   - until:
       metric:
         name: smg_worker_selection_total
-        labels: { policy: tenant-b }
+        labels: { policy: b-first }
         is: 1
       within_ms: 2000
-  # `b-first` ends in one pass, and `a-second` is placed. Open requests turn
-  # the retries off: the gateway streams the bodies unread. A request's path
-  # is counted after its turn, so the script waits for the total itself.
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 3
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: a-second }
+        is: 1
+      within_ms: 2000
+  # Open requests turn the retries off: the gateway streams the bodies
+  # unread. A request's path is counted after its turn, so the script waits
+  # for the total itself.
   - until:
       metric:
         name: smg_router_request_body_path_total
         labels: { path: streamed }
         is: 5
-      within_ms: 15000
+  - until:
+      metric:
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 0
 
 expect:
   - answers:
       of: prime
       status: 200
-  - metric:
-      name: smg_policy_admission_held
-      labels: { admission: gate }
-      is: 0

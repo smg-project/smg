@@ -1,15 +1,19 @@
 # One worker may carry one request. One queue takes every band, and its
-# tenants take turns. The tenant b's requests use a profile of their own,
-# so the count of its selections shows when one was placed.
+# tenants take turns. Each held request names its own profile in the header
+# x-cell-request, so the count of a profile's selections shows when that
+# request was placed.
 apiVersion: smg.policy/v1
 view:
   max_report_age_ms: 5000
-tenants:
-  "header:b": {}
+  headers: [x-cell-request]
 profiles:
   shared:
     pick: round-robin
-  tenant-b:
+  a-first:
+    pick: round-robin
+  a-second:
+    pick: round-robin
+  b-first:
     pick: round-robin
 admissions:
   gate:
@@ -26,8 +30,14 @@ admissions:
           starvation_threshold_ms: 50000
           order: tenant-fair
 bindings:
-  - match: { model: "*", tenant: "header:b" }
-    profile: tenant-b
+  - match: { model: "*", header: { name: x-cell-request, values: [a-first] } }
+    profile: a-first
+    admission: gate
+  - match: { model: "*", header: { name: x-cell-request, values: [a-second] } }
+    profile: a-second
+    admission: gate
+  - match: { model: "*", header: { name: x-cell-request, values: [b-first] } }
+    profile: b-first
     admission: gate
   - match: { model: "*" }
     profile: shared

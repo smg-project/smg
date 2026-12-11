@@ -10,7 +10,7 @@ workers:
 
 script:
   # Both tenants ask for interactive. Counts of 1 and 2: a cut of the wrong
-  # tenant would move a total.
+  # tenant would move a total, and a cut to any band but 0 falls to rest.
   - send:
       as: capped
       count: 1
@@ -29,6 +29,6 @@ expect:
       is: 2
   - metric:
       name: smg_worker_selection_total
-      labels: { policy: rest }
+      labels: { policy: zero }
       is: 1
   - received: { a: 3 }
