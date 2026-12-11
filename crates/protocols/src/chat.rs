@@ -14,9 +14,10 @@ use super::{
         default_true, deserialize_null_as_empty_vec, deserialize_null_as_false,
         deserialize_null_as_true, empty_tool_name, invalid, invalid_at, is_false, is_true,
         json_type_name, on_field, validate_json_schema_shape, validate_logit_bias, validate_stop,
-        CachePartition, ChatLogProbs, ContentPart, Function, FunctionCall, FunctionCallResponse,
-        FunctionChoice, GenerationRequest, ResponseFormat, StreamOptions, StringOrArray, Tool,
-        ToolCall, ToolCallDelta, ToolChoice, ToolChoiceValue, ToolReference, Usage,
+        CachePartition, ChatLogProbs, ContentPart, ExtraFields, Function, FunctionCall,
+        FunctionCallResponse, FunctionChoice, GenerationRequest, ResponseFormat, StreamOptions,
+        StringOrArray, Tool, ToolCall, ToolCallDelta, ToolChoice, ToolChoiceValue, ToolReference,
+        Usage,
     },
     sampling_params::{validate_top_k_value, validate_top_p_value},
 };
@@ -48,6 +49,9 @@ pub enum ChatMessage {
         name: Option<String>,
         #[serde(flatten)]
         ext: KimiSystemExt,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
     },
     #[serde(rename = "user")]
     User {
@@ -56,6 +60,9 @@ pub enum ChatMessage {
         #[serde(flatten)]
         #[schemars(skip)]
         ext: KimiUserExt,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
     },
     /// An earlier model turn, replayed by the client. The refusal, the audio
     /// reference and the deprecated function call are carried as the client
@@ -81,11 +88,17 @@ pub enum ChatMessage {
         #[serde(flatten)]
         #[schemars(skip)]
         ext: KimiAssistantExt,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
     },
     #[serde(rename = "tool")]
     Tool {
         content: MessageContent,
         tool_call_id: String,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
     },
     /// The deprecated function result: its content is a string or null, as
     /// the public API has it, and the key is required there, so a `null`
@@ -95,6 +108,9 @@ pub enum ChatMessage {
         #[serialize_always]
         content: Option<String>,
         name: String,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
     },
     #[serde(rename = "developer")]
     Developer {
@@ -102,6 +118,9 @@ pub enum ChatMessage {
         name: Option<String>,
         #[serde(flatten)]
         ext: KimiDeveloperExt,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
     },
     /// MiniMax extension: top-priority instruction message, above system.
     /// Hoisted to the front for dispatch (several merge into one), where the
@@ -110,11 +129,8 @@ pub enum ChatMessage {
     ///
     /// The vendor's chat templates read a date and a location off this
     /// message beside its content and print one line for each behind the
-    /// text of the slot it fills. Both are plain fields with a default, not
-    /// a flattened struct: a variant with a flattened field is no longer
-    /// read from the array form of a message, which this one is. A date or
-    /// a location that is no string is dropped, as a key the message does
-    /// not know is: the request is not refused for it.
+    /// text of the slot it fills. A date or a location that is no string is
+    /// dropped: the request is not refused for it.
     #[serde(rename = "root")]
     Root {
         content: MessageContent,
@@ -125,6 +141,9 @@ pub enum ChatMessage {
         /// The text behind `Current location: ` in the rendered prompt.
         #[serde(default, deserialize_with = "crate::chat::deserialize_text_or_none")]
         current_location: Option<String>,
+        #[serde(flatten)]
+        #[schemars(skip)]
+        extra: ExtraFields,
     },
 }
 }
@@ -1291,6 +1310,7 @@ impl Normalizable for ChatCompletionRequest {
                     .map(|func| Tool {
                         tool_type: "function".to_string(),
                         function: func.clone(),
+                        extra: Default::default(),
                     })
                     .collect()
             });
@@ -1309,7 +1329,10 @@ impl Normalizable for ChatCompletionRequest {
                 FunctionCall::Auto => ToolChoice::Value(ToolChoiceValue::Auto),
                 FunctionCall::Function { name } => ToolChoice::Function {
                     tool_type: "function".to_string(),
-                    function: FunctionChoice { name: name.clone() },
+                    function: FunctionChoice {
+                        name: name.clone(),
+                        extra: Default::default(),
+                    },
                 },
             });
             self.function_call = None; // Clear deprecated field
@@ -1578,11 +1601,11 @@ fn fold_members(state: u64, fields: &Map<String, Value>, budget: &mut usize) -> 
 fn part_digest(part: &ContentPart) -> u64 {
     let mut budget = PART_DIGEST_BYTES;
     let (kind, reference) = match part {
-        ContentPart::ImageUrl { image_url } => ("image_url", image_url.url.as_str()),
-        ContentPart::AudioUrl { audio_url } => ("audio_url", audio_url.url.as_str()),
-        ContentPart::InputAudio { input_audio } => ("input_audio", input_audio.data.as_str()),
-        ContentPart::VideoUrl { video_url } => ("video_url", video_url.url.as_str()),
-        ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => {
+        ContentPart::ImageUrl { image_url, .. } => ("image_url", image_url.url.as_str()),
+        ContentPart::AudioUrl { audio_url, .. } => ("audio_url", audio_url.url.as_str()),
+        ContentPart::InputAudio { input_audio, .. } => ("input_audio", input_audio.data.as_str()),
+        ContentPart::VideoUrl { video_url, .. } => ("video_url", video_url.url.as_str()),
+        ContentPart::Text { text, .. } | ContentPart::Refusal { refusal: text, .. } => {
             ("text", text.as_str())
         }
         ContentPart::Unknown(fields) => return fold_members(FNV_OFFSET, fields, &mut budget),
@@ -2832,7 +2855,9 @@ mod request_contract_tests {
         let message: ChatMessage =
             serde_json::from_value(json!({"role": "function", "name": "f", "content": null}))
                 .expect("a function message");
-        assert!(matches!(&message, ChatMessage::Function { content: None, name } if name == "f"));
+        assert!(
+            matches!(&message, ChatMessage::Function { content: None, name, .. } if name == "f")
+        );
         assert_eq!(
             serde_json::to_value(&message).expect("json"),
             json!({"role": "function", "name": "f", "content": null})

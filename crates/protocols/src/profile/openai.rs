@@ -150,7 +150,7 @@ fn validate_json_object_prompt(
             Some(MessageContent::Text(text)) => contains_json(text),
             Some(MessageContent::Parts(parts)) => parts
                 .iter()
-                .any(|part| matches!(part, ContentPart::Text { text } if contains_json(text))),
+                .any(|part| matches!(part, ContentPart::Text { text, .. } if contains_json(text))),
             None => false,
         }
     });

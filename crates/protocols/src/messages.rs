@@ -1302,6 +1302,7 @@ impl From<CustomTool> for common::Tool {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }
     }
 }
@@ -1461,7 +1462,10 @@ impl From<&ToolChoice> for common::ToolChoice {
             ToolChoice::Any { .. } => Self::Value(common::ToolChoiceValue::Required),
             ToolChoice::Tool { name, .. } => Self::Function {
                 tool_type: "function".to_string(),
-                function: common::FunctionChoice { name: name.clone() },
+                function: common::FunctionChoice {
+                    name: name.clone(),
+                    extra: Default::default(),
+                },
             },
             ToolChoice::None => Self::Value(common::ToolChoiceValue::None),
         }

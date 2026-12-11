@@ -695,6 +695,7 @@ async fn test_openai_router_chat_completion_with_mock() {
         ext: Default::default(),
         content: MessageContent::Text("Hello, how are you?".to_string()),
         name: None,
+        extra: Default::default(),
     }];
     chat_request.temperature = Some(0.7);
 

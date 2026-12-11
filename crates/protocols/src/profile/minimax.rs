@@ -143,22 +143,28 @@ fn hoist_roots(req: &mut ChatCompletionRequest, root_count: usize) {
 /// The root messages as one: the first one's name, the contents joined in
 /// order, and for the date and for the location the first one a root names
 /// (the template prints one of each, and no line for an empty text, so an
-/// empty one names none).
+/// empty one names none); of a key the roots carry beside their own, the
+/// first value.
 fn merge_roots(roots: Vec<ChatMessage>) -> Option<ChatMessage> {
     let mut merged: Option<(MessageContent, Option<String>)> = None;
     let (mut date, mut location) = (None, None);
+    let mut kept = serde_json::Map::new();
     for root in roots {
         let ChatMessage::Root {
             content,
             name,
             current_date,
             current_location,
+            extra,
         } = root
         else {
             continue;
         };
         date = date.or_else(|| current_date.filter(|text| !text.is_empty()));
         location = location.or_else(|| current_location.filter(|text| !text.is_empty()));
+        for (key, value) in serde_json::Map::from(extra) {
+            kept.entry(key).or_insert(value);
+        }
         merged = Some(match merged {
             None => (content, name),
             Some((joined, first_name)) => (join_content(joined, content), first_name),
@@ -169,6 +175,7 @@ fn merge_roots(roots: Vec<ChatMessage>) -> Option<ChatMessage> {
         name,
         current_date: date,
         current_location: location,
+        extra: kept.into(),
     })
 }
 
@@ -203,6 +210,9 @@ fn join_content(first: MessageContent, second: MessageContent) -> MessageContent
 fn into_parts(content: MessageContent) -> Vec<ContentPart> {
     match content {
         MessageContent::Parts(parts) => parts,
-        MessageContent::Text(text) => vec![ContentPart::Text { text }],
+        MessageContent::Text(text) => vec![ContentPart::Text {
+            text,
+            extra: Default::default(),
+        }],
     }
 }

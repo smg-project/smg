@@ -442,6 +442,7 @@ fn weather() -> Declared {
             strict: None,
             extra: Default::default(),
         },
+        extra: Default::default(),
     }])
 }
 
@@ -1204,6 +1205,7 @@ fn probe_tools() -> Vec<Tool> {
             strict: None,
             extra: Default::default(),
         },
+        extra: Default::default(),
     };
     vec![
         tool(
@@ -1523,6 +1525,7 @@ fn a_required_tag_takes_its_calls_and_no_text_after_them() {
             strict: None,
             extra: Default::default(),
         },
+        extra: Default::default(),
     }];
     let format = symphony::formats::Table::Qwen3Tagged.format();
     for start in [
@@ -1995,6 +1998,7 @@ fn a_tagged_value_stops_before_the_next_parameters_opening_word() {
             strict: None,
             extra: Default::default(),
         },
+        extra: Default::default(),
     }];
     let format = symphony::formats::Table::Qwen3Tagged.format();
     for start in [
@@ -2295,6 +2299,7 @@ fn harmony_tag(format: &Format, options: Options) -> Grammar {
             strict: None,
             extra: Default::default(),
         },
+        extra: Default::default(),
     };
     let tools = [
         tool(

@@ -20,6 +20,7 @@ fn function_tool(name: &str, description: &str) -> Tool {
             strict: None,
             extra: Default::default(),
         },
+        extra: Default::default(),
     }
 }
 
@@ -32,6 +33,7 @@ fn tool_choice_request(tools: Vec<Tool>, tool_choice: ToolChoice) -> ChatComplet
             ext: Default::default(),
             content: MessageContent::Text("hello".to_string()),
             name: None,
+            extra: Default::default(),
         }],
         tools: Some(tools.into()),
         tool_choice: Some(tool_choice),
@@ -58,6 +60,7 @@ fn test_max_tokens_stays_as_the_client_wrote_it() {
             ext: Default::default(),
             content: MessageContent::Text("hello".to_string()),
             name: None,
+            extra: Default::default(),
         }],
         max_tokens: Some(100),
         max_completion_tokens: None,
@@ -97,6 +100,7 @@ fn test_max_completion_tokens_takes_precedence() {
             ext: Default::default(),
             content: MessageContent::Text("hello".to_string()),
             name: None,
+            extra: Default::default(),
         }],
         max_tokens: Some(100),
         max_completion_tokens: Some(200),
@@ -135,6 +139,7 @@ fn test_functions_normalizes_to_tools() {
             ext: Default::default(),
             content: MessageContent::Text("hello".to_string()),
             name: None,
+            extra: Default::default(),
         }],
         functions: Some(vec![Function {
             name: "test_func".to_string(),
@@ -173,6 +178,7 @@ fn test_function_call_normalizes_to_tool_choice() {
             ext: Default::default(),
             content: MessageContent::Text("hello".to_string()),
             name: None,
+            extra: Default::default(),
         }],
         function_call: Some(FunctionCall::None),
         tool_choice: None,
@@ -210,6 +216,7 @@ fn test_function_call_function_variant_normalizes() {
             ext: Default::default(),
             content: MessageContent::Text("hello".to_string()),
             name: None,
+            extra: Default::default(),
         }],
         function_call: Some(FunctionCall::Function {
             name: "my_function".to_string(),
@@ -225,6 +232,7 @@ fn test_function_call_function_variant_normalizes() {
                     strict: None,
                     extra: Default::default(),
                 },
+                extra: Default::default(),
             }]
             .into(),
         ),
@@ -263,6 +271,7 @@ fn test_min_tokens_zero_is_valid() {
             ext: Default::default(),
             content: MessageContent::Text("hello".to_string()),
             name: None,
+            extra: Default::default(),
         }],
         min_tokens: Some(0),
         max_completion_tokens: Some(1),
@@ -282,6 +291,7 @@ fn test_stream_options_requires_stream_enabled() {
             ext: Default::default(),
             content: MessageContent::Text("hello".to_string()),
             name: None,
+            extra: Default::default(),
         }],
         stream: false,
         stream_options: Some(StreamOptions {
@@ -311,6 +321,7 @@ fn test_stream_options_valid_when_stream_enabled() {
             ext: Default::default(),
             content: MessageContent::Text("hello".to_string()),
             name: None,
+            extra: Default::default(),
         }],
         stream: true,
         stream_options: Some(StreamOptions {
@@ -335,6 +346,7 @@ fn test_no_stream_options_valid_when_stream_disabled() {
             ext: Default::default(),
             content: MessageContent::Text("hello".to_string()),
             name: None,
+            extra: Default::default(),
         }],
         stream: false,
         stream_options: None,
@@ -356,6 +368,7 @@ fn test_stream_options_continuous_usage_stats_valid() {
             ext: Default::default(),
             content: MessageContent::Text("hello".to_string()),
             name: None,
+            extra: Default::default(),
         }],
         stream: true,
         stream_options: Some(StreamOptions {
@@ -398,6 +411,7 @@ fn test_tool_choice_function_not_found() {
     let req = weather_tool_request(ToolChoice::Function {
         function: FunctionChoice {
             name: "nonexistent_function".to_string(),
+            extra: Default::default(),
         },
         tool_type: "function".to_string(),
     });
@@ -416,6 +430,7 @@ fn test_tool_choice_function_exists_valid() {
     let req = weather_tool_request(ToolChoice::Function {
         function: FunctionChoice {
             name: "get_weather".to_string(),
+            extra: Default::default(),
         },
         tool_type: "function".to_string(),
     });
@@ -557,6 +572,7 @@ fn test_validate_response_format_json_schema_schema_not_object() {
                 ext: Default::default(),
                 content: MessageContent::Text("hello".to_string()),
                 name: None,
+                extra: Default::default(),
             }],
             response_format: Some(ResponseFormat::JsonSchema {
                 json_schema: Box::new(JsonSchemaFormat {

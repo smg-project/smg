@@ -1071,6 +1071,7 @@ DEFAULT_REASONING_EFFORT = "high""#;
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         })
         .unwrap();
         let raw = json!({

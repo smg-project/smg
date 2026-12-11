@@ -949,6 +949,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -967,6 +968,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -983,6 +985,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1000,6 +1003,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1016,6 +1020,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1032,6 +1037,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1048,6 +1054,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1058,6 +1065,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1068,6 +1076,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1087,6 +1096,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1104,6 +1114,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1119,6 +1130,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1136,6 +1148,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1153,6 +1166,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1169,6 +1183,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1185,6 +1200,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1200,6 +1216,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1210,6 +1227,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1225,6 +1243,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1235,6 +1254,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
         Tool {
             tool_type: "function".to_string(),
@@ -1250,6 +1270,7 @@ pub fn create_test_tools() -> Vec<Tool> {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         },
     ]
 }

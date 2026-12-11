@@ -554,6 +554,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         };
         let got = deepseek_v3()
             .grammar_for(

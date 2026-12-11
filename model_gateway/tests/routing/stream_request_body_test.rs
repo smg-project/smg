@@ -638,9 +638,9 @@ fn chat_with_nested_extensions() -> Value {
     })
 }
 
-/// The body the worker received for `chat_with_nested_extensions`, relayed
-/// on the buffered path under `policy` with a retry buffer of
-/// `max_buffered_request_bytes`.
+/// Relays `chat_with_nested_extensions` on the buffered path under `policy`
+/// with a retry buffer of `max_buffered_request_bytes`: the worker must get
+/// its messages, tools and tool choice as they were sent.
 #[expect(
     clippy::unwrap_used,
     reason = "test infrastructure - panicking on failure is intentional"
@@ -648,10 +648,11 @@ fn chat_with_nested_extensions() -> Value {
 async fn relay_buffered_chat_with_nested_extensions(
     policy: PolicyConfig,
     max_buffered_request_bytes: u64,
-) -> Value {
+) {
     let (app, captured, ctx) =
         streaming_app(policy, max_buffered_request_bytes, 64 * 1024 * 1024).await;
-    let payload = serde_json::to_vec(&chat_with_nested_extensions()).unwrap();
+    let sent = chat_with_nested_extensions();
+    let payload = serde_json::to_vec(&sent).unwrap();
 
     let req = chunked_json_request(
         "/v1/chat/completions",
@@ -667,25 +668,10 @@ async fn relay_buffered_chat_with_nested_extensions(
         "the request must take the buffered path"
     );
     ctx.shutdown().await;
-    serde_json::from_slice(&body).unwrap()
-}
-
-/// The places of `chat_with_nested_extensions` whose value the worker
-/// received dropped or changed.
-fn changed_nested_extensions(forwarded: &Value) -> Vec<&'static str> {
-    let sent = chat_with_nested_extensions();
-    [
-        "/messages/0/custom_message",
-        "/messages/0/content/0/image_url",
-        "/messages/0/content/1/video_url",
-        "/messages/0/content/2/input_audio",
-        "/messages/0/content/3/custom_part",
-        "/tools/0",
-        "/tool_choice",
-    ]
-    .into_iter()
-    .filter(|path| forwarded.pointer(path) != sent.pointer(path))
-    .collect()
+    let forwarded: Value = serde_json::from_slice(&body).unwrap();
+    for key in ["messages", "tools", "tool_choice"] {
+        assert_eq!(forwarded[key], sent[key], "{key}");
+    }
 }
 
 /// A policy that reads the request's text keeps the body here at any size,
@@ -693,12 +679,7 @@ fn changed_nested_extensions(forwarded: &Value) -> Vec<&'static str> {
 /// objects must reach it whole.
 #[tokio::test]
 async fn a_text_needing_policy_forwards_the_nested_extension_fields() {
-    let forwarded = relay_buffered_chat_with_nested_extensions(cache_aware_policy(), 0).await;
-    assert_eq!(
-        changed_nested_extensions(&forwarded),
-        Vec::<&str>::new(),
-        "{forwarded}"
-    );
+    relay_buffered_chat_with_nested_extensions(cache_aware_policy(), 0).await;
 }
 
 /// Under a policy that reads no text, a body under the retry buffer is kept
@@ -706,11 +687,5 @@ async fn a_text_needing_policy_forwards_the_nested_extension_fields() {
 /// small request.
 #[tokio::test]
 async fn a_body_kept_for_retry_forwards_the_nested_extension_fields() {
-    let forwarded =
-        relay_buffered_chat_with_nested_extensions(PolicyConfig::RoundRobin, 64 * 1024).await;
-    assert_eq!(
-        changed_nested_extensions(&forwarded),
-        Vec::<&str>::new(),
-        "{forwarded}"
-    );
+    relay_buffered_chat_with_nested_extensions(PolicyConfig::RoundRobin, 64 * 1024).await;
 }

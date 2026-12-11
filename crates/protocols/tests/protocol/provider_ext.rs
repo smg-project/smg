@@ -1266,9 +1266,31 @@ fn minimax_merged_roots_keep_the_first_date_and_location() {
     assert_eq!(merged["messages"][1]["role"], json!("user"));
 }
 
-/// A date or a location that is no string is dropped at the read, as a key
-/// the message does not know is: the request is read, and the root is
-/// written without the two keys.
+/// Merged roots keep each key the roots carry beside their own, with the
+/// first value a root gives it.
+#[test]
+fn minimax_merged_roots_keep_the_first_value_of_each_unmodelled_key() {
+    let merged = normalized(json!({
+        "model": "MiniMax-M3",
+        "messages": [
+            {"role": "root", "content": "Answer in French", "custom_a": 1},
+            {"role": "user", "content": "hi"},
+            {"role": "root", "content": "Be brief", "custom_a": 2, "custom_b": 3}
+        ]
+    }));
+    assert_eq!(
+        merged["messages"][0],
+        json!({
+            "role": "root",
+            "content": "Answer in French\n\nBe brief",
+            "custom_a": 1,
+            "custom_b": 3
+        })
+    );
+}
+
+/// A date or a location that is no string is dropped at the read: the
+/// request is read, and the root is written without the two keys.
 #[test]
 fn minimax_root_drops_a_date_or_location_that_is_no_string() {
     let request = json!({
@@ -1997,27 +2019,15 @@ fn every_roles_message_keeps_its_unmodelled_keys() {
     assert!(dropped.is_empty(), "dropped for the roles {dropped:?}");
 }
 
-/// A tool definition keeps the keys beside its `function`, as the function
-/// keeps the keys beside its schema.
+/// A tool definition and a named tool choice's `function` keep the keys
+/// their types do not model.
 #[test]
-fn a_tool_definition_keeps_its_unmodelled_keys() {
+fn a_tool_and_a_named_tool_choice_keep_their_unmodelled_keys() {
     let tool = json!({
         "type": "function",
         "function": {"name": "get_weather", "parameters": {"type": "object"}},
         "custom_tool": {"k": "v"}
     });
-    let written = roundtrip(json!({
-        "model": "test-model",
-        "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
-        "tools": [tool.clone()]
-    }));
-    assert_eq!(written["tools"][0], tool);
-}
-
-/// A named tool choice keeps the keys of its `function` the type does not
-/// model.
-#[test]
-fn a_named_tool_choice_keeps_its_unmodelled_keys() {
     let choice = json!({
         "type": "function",
         "function": {"name": "get_weather", "custom_choice": true}
@@ -2025,8 +2035,9 @@ fn a_named_tool_choice_keeps_its_unmodelled_keys() {
     let written = roundtrip(json!({
         "model": "test-model",
         "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
-        "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+        "tools": [tool.clone()],
         "tool_choice": choice.clone()
     }));
+    assert_eq!(written["tools"][0], tool);
     assert_eq!(written["tool_choice"], choice);
 }

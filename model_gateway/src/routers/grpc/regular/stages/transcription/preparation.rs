@@ -120,6 +120,7 @@ fn build_chat_request(
                 content: MessageContent::Text(prompt.to_string()),
                 name: None,
                 ext: Default::default(),
+                extra: Default::default(),
             });
         }
     }
@@ -128,7 +129,9 @@ fn build_chat_request(
         input_audio: InputAudio {
             data: BASE64_STANDARD.encode(&audio.bytes).into(),
             format: audio_format(audio),
+            extra: Default::default(),
         },
+        extra: Default::default(),
     };
     // The audio goes first: a template that takes one string a message gets
     // the parts joined by a newline, and moves a leading audio anchor behind
@@ -139,6 +142,7 @@ fn build_chat_request(
             audio_part,
             ContentPart::Text {
                 text: text.to_string(),
+                extra: Default::default(),
             },
         ],
         None => vec![audio_part],
@@ -147,6 +151,7 @@ fn build_chat_request(
         content: MessageContent::Parts(parts),
         name: None,
         ext: Default::default(),
+        extra: Default::default(),
     });
 
     let prefill = family
@@ -176,6 +181,7 @@ fn build_chat_request(
             tool_calls: None,
             reasoning: Default::default(),
             ext: Default::default(),
+            extra: Default::default(),
         });
     }
 

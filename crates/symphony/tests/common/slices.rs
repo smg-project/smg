@@ -435,6 +435,7 @@ fn reads_malformed(table: Table, prompt: &str, output: &str, tools: &[String]) -
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         })
         .collect();
     let mut engine = Engine::new(table.format(), Declared::of(&declared));

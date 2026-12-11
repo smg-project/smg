@@ -1145,6 +1145,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         }];
         for (format, newline) in [(&format, "\n"), (&own, "\n\n")] {
             let tag = format
