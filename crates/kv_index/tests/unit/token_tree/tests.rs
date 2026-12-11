@@ -1741,29 +1741,18 @@ fn entries_iter_skips_subtrees_detached_by_clear() {
 fn clear_advances_epoch_after_wiping_root_so_concurrent_iter_sees_no_stale_root() {
     let tree = TokenTree::new();
     tree.insert_tokens(&make_tokens(1, 1), "w1");
-    let pause_at_root = std::sync::Barrier::new(2);
-    let resume_clear = std::sync::Barrier::new(2);
-
-    let yielded = thread::scope(|scope| {
-        scope.spawn(|| {
-            tree.clear_inner(|| {
-                pause_at_root.wait();
-                resume_clear.wait();
-            });
-        });
-        pause_at_root.wait();
+    let mut captured: Option<EntriesIter> = None;
+    tree.clear_inner(|| {
         let iter = tree.iter_entries();
         assert!(
             iter.pending.is_some(),
             "iterator created before root tenants are cleared must capture pending root"
         );
-        resume_clear.wait();
-        while tree.clear_epoch.load(Ordering::Acquire) == 0 {
-            std::hint::spin_loop();
-        }
-        iter.collect::<Vec<_>>()
+        captured = Some(iter);
     });
-
+    let yielded: Vec<_> = captured
+        .expect("callback must run during clear_inner")
+        .collect();
     assert!(
         yielded.is_empty(),
         "iterator observed after clear() returned must never yield stale entries: {yielded:?}"

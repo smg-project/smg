@@ -1754,8 +1754,8 @@ fn iter_entries_truncates_shared_path_across_splits_and_deep_chains() {
         "single shared buffer should hold only the leaf path length"
     );
     assert!(
-        size_of::<EntryFrame>() <= size_of::<(NodeRef, usize, std::vec::IntoIter<NodeRef>)>(),
-        "EntryFrame must store only a prefix length, not an owned String"
+        size_of::<EntryFrame>() <= size_of::<(NodeRef, usize, u64, std::vec::IntoIter<NodeRef>)>(),
+        "EntryFrame must store only scalars, not an owned String"
     );
 }
 
@@ -1868,33 +1868,21 @@ fn entries_iter_skips_subtrees_detached_by_clear() {
 fn clear_advances_epoch_after_wiping_root_so_concurrent_iter_sees_no_stale_root() {
     let tree = Tree::new();
     tree.insert_text("alpha", "w1");
-    let pause_at_root = std::sync::Barrier::new(2);
-    let resume_clear = std::sync::Barrier::new(2);
-
-    let yielded = thread::scope(|scope| {
-        scope.spawn(|| {
-            tree.clear_inner(|| {
-                pause_at_root.wait();
-                resume_clear.wait();
-            });
-        });
-        // Pause deterministically after `root.children.clear()` and before
-        // `root.tenant_last_access_time.clear()` so `iter` snapshots the stale
-        // root tenant; advancing `clear_epoch` afterward must suppress it.
-        pause_at_root.wait();
+    let mut captured: Option<EntriesIter> = None;
+    // Capture `iter` deterministically after `root.children.clear()` and before
+    // `root.tenant_last_access_time.clear()`; advancing `clear_epoch` at the
+    // end of `clear_inner` must suppress the staged root entry.
+    tree.clear_inner(|| {
         let iter = tree.iter_entries();
         assert!(
             iter.pending.is_some(),
             "iterator created before root tenants are cleared must capture pending root"
         );
-        resume_clear.wait();
-        // Wait until `clear_inner` finishes advancing `clear_epoch`.
-        while tree.clear_epoch.load(Ordering::Acquire) == 0 {
-            std::hint::spin_loop();
-        }
-        iter.collect::<Vec<_>>()
+        captured = Some(iter);
     });
-
+    let yielded: Vec<_> = captured
+        .expect("callback must run during clear_inner")
+        .collect();
     assert!(
         yielded.is_empty(),
         "iterator observed after clear() returned must never yield stale entries: {yielded:?}"
@@ -1916,6 +1904,33 @@ fn entries_iter_skips_branch_replaced_by_concurrent_merge_and_guards_utf8_prefix
         }
     }
     assert!(saw_hello);
+
+    // A completed unrelated merge revalidates the live parked frame once and
+    // advances its `verified_merge_epoch` so subsequent descendants reuse the
+    // fast path instead of rebuilding from the root on every step.
+    let live_tree = Tree::new();
+    live_tree.insert_text("aaabbb", "w0");
+    live_tree.insert_text("aaabbbccc", "w1");
+    live_tree.insert_text("aaabbbddd", "w2");
+    let mut live_iter = live_tree.iter_entries();
+    for (path, _) in live_iter.by_ref() {
+        if path == "aaabbbccc" {
+            break;
+        }
+    }
+    live_tree.merge_tree(&Tree::new());
+    let epoch_after = live_tree.merge_epoch.load(Ordering::Acquire);
+    let next_entry = live_iter.next().expect("surviving sibling");
+    assert_eq!(next_entry.0, "aaabbbddd");
+    assert_eq!(
+        live_iter
+            .stack
+            .last()
+            .expect("parked frame")
+            .verified_merge_epoch,
+        epoch_after,
+        "revalidated frame must record the completed merge epoch for fast-path reuse"
+    );
 
     // Replace root's `'h'` branch directly while simulating a concurrent
     // `merge_tree` (which bumps `merge_epoch`) so the parked `hel` frame still

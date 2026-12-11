@@ -2173,6 +2173,15 @@ fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
                 .get(&page_key)
                 .is_some_and(|child| Arc::ptr_eq(child.value(), &current));
             if !attached {
+                let same_link = current
+                    .parent
+                    .read()
+                    .upgrade()
+                    .is_some_and(|p| Arc::ptr_eq(&p, &parent))
+                    && *current.page_key.read() == Some(page_key);
+                if same_link && !parent.children.contains_key(&page_key) {
+                    return None;
+                }
                 if attempt + 1 < MAX_PATH_REBUILD_RETRIES {
                     std::thread::yield_now();
                     continue 'retry;
@@ -2250,8 +2259,8 @@ impl EntriesIter {
     fn finish(&mut self) -> Option<EntryItem> {
         self.pending = None;
         self.root = None;
-        self.stack.clear();
-        self.path.clear();
+        self.stack = Vec::new();
+        self.path = Vec::new();
         None
     }
 }
@@ -2287,6 +2296,14 @@ impl Iterator for EntriesIter {
             };
 
             self.path.truncate(frame_prefix_len);
+            // Snapshot tenants and children before reading/verifying attachment
+            // so purged leaves skip immediately without path rebuild retries.
+            let tenants = snapshot_tenants(&child);
+            let grandchildren = collect_sorted_children(&child);
+            if tenants.is_empty() && grandchildren.is_empty() {
+                continue;
+            }
+
             let (parent_matches, page_key) = {
                 let guard = child.tokens.read();
                 let parent_matches =
@@ -2297,11 +2314,6 @@ impl Iterator for EntriesIter {
                 }
                 (parent_matches, page_key)
             };
-
-            // Snapshot tenants and children before verifying attachment so
-            // entries or suffixes published under a detached leaf are skipped.
-            let tenants = snapshot_tenants(&child);
-            let grandchildren = collect_sorted_children(&child);
 
             let live = match (parent_matches, page_key) {
                 (true, Some(pk))
