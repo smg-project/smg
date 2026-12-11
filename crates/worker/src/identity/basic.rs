@@ -1507,6 +1507,10 @@ impl BasicWorker {
     /// the shared cell already dedupes a handshake in flight, and a cleared
     /// guard lets the replacement retry (and signal under its own revision) if
     /// that handshake fails.
+    ///
+    /// A gRPC connection is bound to the models of the worker that dialled
+    /// it ([`Self::bound_model_names`]). A replacement that serves other
+    /// models dials its own, which is bound to its own.
     fn adopt_backend_client_from(&self, other: &BasicWorker) {
         // A transport or runtime change means a different wire protocol, a
         // base address change another engine, and a replacement that arrived
@@ -1515,10 +1519,27 @@ impl BasicWorker {
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
             || self.metadata.base_url() != other.metadata.base_url()
             || self.engine_connection.load_full().get().is_some()
+            || (self.metadata.spec.connection_mode == ConnectionMode::Grpc
+                && self.bound_model_names() != other.bound_model_names())
         {
             return;
         }
         self.engine_connection.adopt(&other.engine_connection);
+    }
+
+    /// The names a gRPC connection of this worker is bound to: each model's
+    /// id and its aliases. A connection that reads a model from its
+    /// engine's certificate serves an engine named for one of them, and no
+    /// other.
+    fn bound_model_names(&self) -> Vec<&str> {
+        self.metadata
+            .spec
+            .models
+            .iter()
+            .flat_map(|model| {
+                std::iter::once(model.id.as_str()).chain(model.aliases.iter().map(String::as_str))
+            })
+            .collect()
     }
 }
 
@@ -2336,21 +2357,7 @@ impl Worker for BasicWorker {
                                         runtime_str,
                                         self.metadata.redacted_url
                                     );
-                                    // A connection that reads a model from
-                                    // its engine's certificate serves an
-                                    // engine named for one of this worker's
-                                    // models, and no other.
-                                    let models: Vec<&str> = self
-                                        .metadata
-                                        .spec
-                                        .models
-                                        .iter()
-                                        .flat_map(|model| {
-                                            std::iter::once(model.id.as_str())
-                                                .chain(model.aliases.iter().map(String::as_str))
-                                        })
-                                        .collect();
-                                    client.bind_models(&models);
+                                    client.bind_models(&self.bound_model_names());
                                     Ok(client)
                                 }
                                 Err(e) => {

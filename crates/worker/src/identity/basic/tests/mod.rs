@@ -1287,6 +1287,52 @@ fn replacement_adopts_the_backend_client_only_at_the_same_base_address() {
     ));
 }
 
+/// A gRPC connection is bound to the models of the worker that dialled it:
+/// under TLS it serves an engine whose certificate names one of them. A
+/// replacement at the same address keeps the connection only with the
+/// same models and aliases. A ZMQ connection is bound to none, and its
+/// replacement keeps it whatever the models: its engine greets only once.
+#[test]
+fn replacement_adopts_a_grpc_backend_client_only_with_the_same_models() {
+    let build = |url: &str, mode: ConnectionMode, models: Vec<ModelCard>| {
+        BasicWorkerBuilder::new(url)
+            .connection_mode(mode)
+            .models(models)
+            .health_config(no_health_check())
+            .build()
+    };
+    let adopted = |new: &BasicWorker, old: &BasicWorker| {
+        assert!(new.inherit_shared_state_from(old));
+        Arc::ptr_eq(
+            &new.engine_connection.load_full(),
+            &old.engine_connection.load_full(),
+        )
+    };
+    let grpc = |models: Vec<ModelCard>| build("grpc://worker:30000", ConnectionMode::Grpc, models);
+    let one = || vec![ModelCard::new("model-a").with_alias("a")];
+
+    let old = grpc(one());
+    assert!(adopted(&grpc(one()), &old), "the same models");
+    assert!(
+        !adopted(&grpc(vec![ModelCard::new("model-b")]), &old),
+        "another model"
+    );
+    assert!(
+        !adopted(&grpc(vec![ModelCard::new("model-a")]), &old),
+        "an alias less"
+    );
+    assert!(
+        !adopted(&grpc(vec![ModelCard::new("model-a").with_alias("b")]), &old),
+        "another alias"
+    );
+
+    let zmq = |models: Vec<ModelCard>| build("ipc:///tmp/w.ipc", ConnectionMode::Zmq, models);
+    assert!(
+        adopted(&zmq(vec![ModelCard::new("model-b")]), &zmq(one())),
+        "a ZMQ connection is bound to no model"
+    );
+}
+
 #[test]
 fn output_silence_is_read_only_while_a_stream_that_produced_output_is_open() {
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://decode:30000").build());
