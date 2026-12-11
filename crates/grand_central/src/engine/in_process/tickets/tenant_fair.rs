@@ -34,7 +34,7 @@ use std::{
 use rustc_hash::FxHashMap;
 
 use super::{
-    order::{Asks, Chooses, Key, Look, Order, REACH},
+    order::{Asks, Chooses, Key, Look, Move, Order, REACH},
     Room, Stands, Ticket,
 };
 
@@ -76,6 +76,40 @@ impl Line {
         let next = self.rest.pop_front();
         self.first = next.unwrap_or(self.first);
         next.is_some()
+    }
+
+    /// A line of `tenant` that holds `ids`, sorted: none where `ids` is
+    /// empty.
+    fn of(tenant: u64, ids: &[u64]) -> Option<Self> {
+        let (&first, rest) = ids.split_first()?;
+        let rest = rest.iter().copied().collect();
+        Some(Self {
+            tenant,
+            first,
+            rest,
+        })
+    }
+
+    /// Files the tickets of `ids`, sorted, where their numbers stand.
+    #[expect(
+        clippy::stable_sort_primitive,
+        reason = "the stable sort merges the sorted runs in linear time"
+    )]
+    fn file_all(&mut self, ids: &[u64]) {
+        let mut held = Vec::from(std::mem::take(&mut self.rest));
+        held.push(self.first);
+        held.extend_from_slice(ids);
+        held.sort();
+        if let Some(line) = Self::of(self.tenant, &held) {
+            *self = line;
+        }
+    }
+
+    /// Takes the tickets of `ids`, sorted, out: whether a ticket is left.
+    fn leave_all(&mut self, ids: &[u64]) -> bool {
+        let gone = |id: &u64| ids.binary_search(id).is_ok();
+        self.rest.retain(|id| !gone(id));
+        !gone(&self.first) || self.leave(self.first)
     }
 }
 
@@ -165,37 +199,65 @@ impl Rings {
     /// up, or the ticket waited its longest. A ticket that stands in no
     /// line leaves none: one lookup.
     pub(super) fn leave(&mut self, band: i32, id: u64) {
-        let Some(tenant) = self.tenants.remove(&id) else {
-            return;
-        };
+        if let Some(tenant) = self.tenants.remove(&id) {
+            self.take_out(band, tenant, |line| line.leave(id));
+        }
+    }
+
+    /// Takes tickets out of the line of `tenant` in `band` by `out`, which
+    /// answers whether a ticket is left: with none, the tenant leaves the
+    /// ring.
+    #[inline(always)]
+    fn take_out(&mut self, band: i32, tenant: u64, out: impl FnOnce(&mut Line) -> bool) {
         let hash_map::Entry::Occupied(place) = self.places.entry((band, tenant)) else {
             return;
         };
         let btree_map::Entry::Occupied(mut line) = self.lines.entry((band, *place.get())) else {
             return;
         };
-        if !line.get_mut().leave(id) {
+        if !out(line.get_mut()) {
             line.remove();
             place.remove();
         }
     }
 
-    /// Ticket `id` moves from the ring of `from` to the ring of `to` at a
-    /// push ([`Order::refiled`]). Its tenant joins that ring at the place
-    /// it had, or keeps the lower of two places ([`Self::lower`]): one
-    /// count serves every ring. A push may so shift a turn by one round.
-    pub(super) fn moved(&mut self, from: i32, id: u64, to: i32) {
+    /// The tickets of a push move rings ([`Order::refiled`]). A tenant
+    /// joins a ring at the lowest of the places it held there and
+    /// in the rings its tickets left ([`Self::lower`]): one count serves
+    /// every ring. A push may so shift a turn by one round. Each line the
+    /// push touches is rebuilt once, in ticket order, whatever the order of
+    /// `moves`.
+    pub(super) fn moved(&mut self, mut moves: Vec<Move>) {
         self.met = true;
-        let Some(&tenant) = self.tenants.get(&id) else {
-            return;
-        };
-        let Some(&stood) = self.places.get(&(from, tenant)) else {
-            return;
-        };
-        self.leave(from, id);
-        self.tenants.insert(id, tenant);
-        let place = self.lower(to, tenant, stood);
-        self.stand(to, place, id, tenant);
+        moves.sort_unstable_by_key(|&(_, id, _)| id);
+        let mut leaving: FxHashMap<(i32, u64), Vec<u64>> = FxHashMap::default();
+        let mut joining: FxHashMap<(i32, u64), (u64, Vec<u64>)> = FxHashMap::default();
+        for (from, id, to) in moves {
+            let Some(&tenant) = self.tenants.get(&id) else {
+                continue;
+            };
+            let Some(&stood) = self.places.get(&(from, tenant)) else {
+                continue;
+            };
+            leaving.entry((from, tenant)).or_default().push(id);
+            let (place, ids) = joining.entry((to, tenant)).or_insert((stood, Vec::new()));
+            *place = stood.min(*place);
+            ids.push(id);
+        }
+        for ((band, tenant), ids) in leaving {
+            self.take_out(band, tenant, |line| line.leave_all(&ids));
+        }
+        for ((band, tenant), (stood, ids)) in joining {
+            let place = self.lower(band, tenant, stood);
+            match self.lines.entry((band, place)) {
+                btree_map::Entry::Occupied(line) => line.into_mut().file_all(&ids),
+                btree_map::Entry::Vacant(free) => {
+                    if let Some(line) = Line::of(tenant, &ids) {
+                        free.insert(line);
+                    }
+                }
+            }
+        }
     }
 
     /// The lower of `stood` and the place `tenant` holds in `band`; its
