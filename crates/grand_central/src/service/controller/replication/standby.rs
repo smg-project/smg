@@ -187,8 +187,9 @@ impl Follower {
         Ok(true)
     }
 
-    /// A frame of a stream under the leader's `term` left this replica at its leader's head. The
-    /// term stands before the frame makes the sync visible; a sync that starts compares the file.
+    /// A frame of a stream under the leader's `term` left this replica at its leader's head; a sync
+    /// that starts compares the file. The term's write is sequenced before the frame's `Release`
+    /// store, so a reader whose `Acquire` load saw the frame sees a term at least that new.
     pub(crate) fn at_head(&self, lag: &LagWriter, term: u64, now: Instant) {
         let generations = self.generations.as_deref();
         generations.inspect(|generations| generations.streams_under(term));
@@ -417,7 +418,7 @@ impl Lag {
     /// microsecond, plus the bound. A bound the clock cannot add to that
     /// instant does not lapse on this clock ([`Lapse::Never`]).
     pub(crate) fn read(&self, now: Instant) -> Option<(Duration, Lapse)> {
-        let frame = self.frame.load(Ordering::Relaxed).checked_sub(1)?;
+        let frame = self.frame.load(Ordering::Acquire).checked_sub(1)?;
         let applied = self.origin + Duration::from_micros(frame);
         let age = now.saturating_duration_since(applied);
         let lapse = match applied.checked_add(self.within) {
@@ -511,7 +512,7 @@ impl LagWriter {
         let micros = u64::try_from(micros).unwrap_or(u64::MAX - 1);
         self.lag
             .frame
-            .swap(micros.saturating_add(1), Ordering::Relaxed)
+            .swap(micros.saturating_add(1), Ordering::Release)
     }
 
     /// Tells a turn where the frame `before` left was none, or was as old
