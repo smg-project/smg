@@ -154,7 +154,7 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 |---|---|---|
 | `--load-monitor-interval` | 10 | Whole seconds between load polls, 1 at the least. A worker's stream report younger than the interval in force replaces a poll. |
 | `--load-monitor-interval-ms` | none | Milliseconds between load polls, 100 at the least. When set it is the interval, and `--load-monitor-interval` is not read for it. |
-| `--worker-overload-waiting-requests` | 8 | A default overload threshold: a count of queued requests, from 1. |
+| `--worker-overload-waiting-requests` | — | Optional overload threshold for queued requests, from 1. Set it to `8` to retain the former default. |
 | `--worker-overload-token-usage` | 0.8 | A default overload threshold: a KV usage above 0 and at most 1. |
 
 - The two interval flags are the gateway's flags of the same names.

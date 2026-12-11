@@ -29,7 +29,8 @@ No filter takes a parameter under its bare name.
 - No policy spec names an overload threshold.
   A worker's registration states the worker's thresholds.
 
-- Without them a worker takes its program's default: 8 queued requests and 0.8 active KV usage, unless the program sets others.
+- Without them a worker takes its program's defaults.
+  The standalone controller defaults to 0.8 active KV usage and takes a queue limit when configured.
 
 - A worker of the `external` runtime takes no default when it registers.
   A standalone controller judges it by its registration's thresholds alone.

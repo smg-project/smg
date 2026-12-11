@@ -205,7 +205,9 @@ The filter is soft: where no worker has room, every worker stays, and nothing is
 
 ## The overload check is separate
 
-`not-overloaded` removes a worker at 8 queued requests or 0.8 active KV usage, unless its registration or its host sets other thresholds.
+`not-overloaded` removes a worker when any applicable overload threshold is reached.
+The gateway defaults to 8 queued requests and 0.8 active KV usage.
+The standalone controller defaults to 0.8 active KV usage and takes a queue limit when configured.
 A worker's registration is the step that adds it to the pool, with its settings.
 The host is the program that runs Grand Central: an SMG gateway, or the standalone service.
 

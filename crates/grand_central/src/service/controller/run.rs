@@ -22,7 +22,7 @@ use std::{
 use clap::Parser;
 use smg_worker::{
     connection::engine::EngineConnector,
-    health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS},
+    health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING},
     metrics::handles,
 };
 use tokio::runtime::{Builder, Runtime};
@@ -190,10 +190,11 @@ struct Cli {
 
     /// Queued requests a worker's load report states, at or above which an
     /// engine's worker that registers no count of its own is vetoed as
-    /// overloaded; from 1 to 2^63 - 1, the most a load report states; the
-    /// gateway's flag of the same name. An external worker takes no default
-    #[arg(long, default_value_t = DEFAULT_WAITING_REQUESTS, value_parser = overload_waiting_requests, allow_negative_numbers = true, help_heading = "Load Monitoring")]
-    worker_overload_waiting_requests: usize,
+    /// overloaded; from 1 to 2^63 - 1, the most a load report states.
+    /// Omit to leave the controller's queue limit unset. An external
+    /// worker takes no default
+    #[arg(long, value_parser = overload_waiting_requests, allow_negative_numbers = true, help_heading = "Load Monitoring")]
+    worker_overload_waiting_requests: Option<usize>,
 
     /// KV usage a worker's load report states, at or above which an
     /// engine's worker that registers no usage of its own is vetoed as
@@ -436,7 +437,7 @@ impl Cli {
             shutdown_grace: Duration::from_secs(self.shutdown_grace_period_secs),
             load_poll_interval,
             worker_overload: OverloadThresholds {
-                waiting_requests: Some(self.worker_overload_waiting_requests),
+                waiting_requests: self.worker_overload_waiting_requests,
                 token_usage: Some(self.worker_overload_token_usage),
             },
             decide_shards: usize::from(self.decide_shards),

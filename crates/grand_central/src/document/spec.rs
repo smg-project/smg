@@ -1030,10 +1030,8 @@ impl Match {
     }
 }
 
-/// The queued requests, summed over an engine's ranks, at or above which
-/// a binding whose overload block is on vetoes the engine's rows, where
-/// the worker's registration states no count: the crate's default. No
-/// binding states one.
+/// The embedded gateway's default overload queue threshold, summed across
+/// an engine's ranks. A policy binding names no threshold.
 pub const OVERLOAD_WAITING_REQUESTS: u32 = 8;
 
 /// What a binding says of the overload veto on the workers of the pools

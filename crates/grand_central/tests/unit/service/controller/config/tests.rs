@@ -76,7 +76,7 @@ fn a_default_overload_threshold_is_one_a_worker_can_stay_under() {
     let most = usize::try_from(i64::MAX).unwrap_or(usize::MAX);
     let least = f64::from_bits(1);
     let mut config = valid();
-    assert_eq!(config.worker_overload, stating(Some(8), Some(0.8)));
+    assert_eq!(config.worker_overload, stating(None, Some(0.8)));
     for taken in [
         stating(Some(1), Some(1.0)),
         stating(Some(most), Some(least)),

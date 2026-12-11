@@ -6,7 +6,6 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
 
 use super::*;
 use crate::{
-    document::spec::OVERLOAD_WAITING_REQUESTS,
     engine::view::WireModes,
     service::controller::Config,
     store::{HealthPolicy, HealthWrite, Overload, Registrant, WorkerFacts, WorkerStatus},
@@ -72,8 +71,7 @@ fn the_replicas_indexes_lend_the_trees_its_holder_tells() {
 
 /// A replica's object states its row's overload thresholds, each over
 /// the program's default, which its start states. The start's own
-/// default is the worker crate's two numbers, and the count is the
-/// document's. Its usage is the 64-bit 0.8 an engine reports. A start
+/// default is the 64-bit KV usage of 0.8 an engine reports. A start
 /// that states its own two has them stated by the object of a row that
 /// names none, and a row's own count stands over the start's as over
 /// the default. A signal a start states none for has no default: the
@@ -82,11 +80,10 @@ fn the_replicas_indexes_lend_the_trees_its_holder_tells() {
 fn an_object_states_its_rows_thresholds_over_the_programs_default() {
     const STRICT: &str = "http://strict:8000";
     let defaults = OverloadThresholds {
-        waiting_requests: Some(8),
+        waiting_requests: None,
         token_usage: Some(0.8),
     };
     assert_eq!(Config::DEFAULT_WORKER_OVERLOAD, defaults);
-    assert_eq!(OVERLOAD_WAITING_REQUESTS, 8);
 
     let started = OverloadThresholds {
         waiting_requests: Some(4),

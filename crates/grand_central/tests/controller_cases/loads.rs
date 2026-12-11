@@ -268,20 +268,26 @@ async fn the_serve_renders_its_probers_count_beside_a_bindings_shadow_series() {
     served.expect("a clean stop");
 }
 
-/// A metrics body of the first gauge family that reads over both of a
-/// start's default thresholds: nine requests waiting, nine tenths of the KV
-/// cache in use.
+/// A metrics body above the KV default and a configured queue limit of eight.
 const BUSY_METRICS_TEXT: &str = "vllm:num_requests_running{model_name=\"m\"} 3\n\
                                  vllm:num_requests_waiting{model_name=\"m\"} 9\n\
                                  vllm:kv_cache_usage_perc{model_name=\"m\"} 0.9\n";
+
+const QUEUED_METRICS_TEXT: &str = "vllm:num_requests_running{model_name=\"m\"} 3\n\
+                                   vllm:num_requests_waiting{model_name=\"m\"} 8\n\
+                                   vllm:kv_cache_usage_perc{model_name=\"m\"} 0.75\n";
+
+const KV_BOUNDARY_METRICS_TEXT: &str = "vllm:num_requests_running{model_name=\"m\"} 3\n\
+                                        vllm:num_requests_waiting{model_name=\"m\"} 0\n\
+                                        vllm:kv_cache_usage_perc{model_name=\"m\"} 0.8\n";
 
 /// A start states the two overload thresholds that a worker with none of
 /// its own is judged by. One worker's page reads 5 queued requests and a
 /// usage of 0.75, and its row states no threshold. A controller started
 /// with a count of 4 vetoes it, and so does one started with a usage of
-/// 0.7: each beside the other signal's default, and each alone. Under the
-/// thresholds a start states by default, 8 queued requests and a usage of
-/// 0.8, no verdict moves. A signal a start states none for has no default:
+/// 0.7. Exactly eight queued requests vetoes only with an explicitly set
+/// queue limit of eight. A usage of 0.8 vetoes under the default.
+/// A signal a start states none for has no default:
 /// under a start that states neither, no verdict moves for a worker with no
 /// threshold of its own whose page reads 9 queued requests and a usage of
 /// 0.9.
@@ -293,6 +299,12 @@ async fn a_start_states_the_overload_thresholds_a_worker_with_none_is_judged_by(
         .await
         .expect("a metrics server");
     let (busy, _busy) = metrics_server(BUSY_METRICS_TEXT)
+        .await
+        .expect("a metrics server");
+    let (queued, _queued) = metrics_server(QUEUED_METRICS_TEXT)
+        .await
+        .expect("a metrics server");
+    let (kv_boundary, _kv_boundary) = metrics_server(KV_BOUNDARY_METRICS_TEXT)
         .await
         .expect("a metrics server");
     let stating = |waiting_requests, token_usage| OverloadThresholds {
@@ -311,6 +323,14 @@ async fn a_start_states_the_overload_thresholds_a_worker_with_none_is_judged_by(
         (&calm, (5, 0.75), stock, false),
         (&calm, (5, 0.75), stating(Some(4), None), true),
         (&calm, (5, 0.75), stating(None, Some(0.7)), true),
+        (&queued, (8, 0.75), stock, false),
+        (
+            &queued,
+            (8, 0.75),
+            stating(Some(8), stock.token_usage),
+            true,
+        ),
+        (&kv_boundary, (0, 0.8), stock, true),
         (&busy, (9, 0.9), stating(None, None), false),
     ];
     for (worker, (queued, used), worker_overload, vetoed) in starts {
