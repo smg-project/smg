@@ -318,38 +318,6 @@ struct Candidate {
     release: bool,
 }
 
-/// Shared read guard over [`LeastLoadPolicy`]'s since-poll dispatch tally so
-/// callers inspecting several workers in one decision acquire the lock once.
-pub(super) struct TallyReadGuard<'a>(
-    std::sync::RwLockReadGuard<'a, FxHashMap<String, SincePollDispatch>>,
-);
-
-impl TallyReadGuard<'_> {
-    /// Post-sample dispatch credit `(tokens, requests)` for `url` after
-    /// `sampled_at` without mutating the tally.
-    #[inline]
-    pub(super) fn credit_after(&self, url: &str, sampled_at: Instant) -> (u64, usize) {
-        self.0.get(url).map_or((0, 0), |dispatch| {
-            let (tokens, reqs, _) = dispatch.credit_after(Some(sampled_at));
-            (tokens, usize::try_from(reqs).unwrap_or(usize::MAX))
-        })
-    }
-}
-
-/// Oldest contributing sample instant across a report's DP ranks, or
-/// `fallback` when the report has no rank-level timestamps. Using the oldest
-/// rank instant prevents a fresh heartbeat on one rank from releasing credit
-/// for dispatches sent to a rank sampled earlier.
-#[inline]
-fn oldest_rank_sampled_at(report: &WorkerLoadResponse, fallback: Instant) -> Instant {
-    report
-        .loads
-        .iter()
-        .map(|rank| rank.sampled_at.unwrap_or(fallback))
-        .min()
-        .unwrap_or(fallback)
-}
-
 /// The credit of `url` as a read under the tally's read guard answers it:
 /// the dispatches the report reflects leave the credit and stay in the
 /// tally for the decision's write phase to release
@@ -541,7 +509,7 @@ impl LeastLoadPolicy {
     ) -> Candidate {
         let url = worker.url();
         let report = snapshot.and_then(|snapshot| snapshot.report(url));
-        let sampled_at = report.map(|(load, sampled_at)| oldest_rank_sampled_at(load, sampled_at));
+        let sampled_at = report.map(|(_, sampled_at)| sampled_at);
         let (since_poll_tokens, since_poll_requests, release) = read_credit(url, sampled_at);
         Candidate {
             idx,
@@ -912,16 +880,6 @@ impl LeastLoadPolicy {
     /// reported running request, is priced at.
     pub(super) fn mean_prefill_tokens(&self) -> u32 {
         self.mean_prefill_tokens
-    }
-
-    /// Acquire a shared read guard over the since-poll dispatch tally so
-    /// callers checking multiple workers in one decision take the lock once.
-    pub(super) fn read_tally(&self) -> TallyReadGuard<'_> {
-        TallyReadGuard(
-            self.tally
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
     }
 
     /// Argmin of the expected-wait score over `candidates` (indices into
