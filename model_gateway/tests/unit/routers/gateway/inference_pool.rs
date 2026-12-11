@@ -215,21 +215,33 @@ async fn two_pools_same_model_route_to_their_own_family_and_empty_pool_fails_clo
     );
 }
 
-/// A model-less `/generate` in a pool takes the one model that pool serves, and
-/// a refusal names no model of another pool.
+/// A model-less `/generate` in a pool takes the one model that pool serves; a
+/// pool serving none is unavailable, and its refusal names no model of another pool.
 #[tokio::test]
 async fn pool_generate_without_a_model_takes_the_one_model_of_its_pool() {
     let model_less: GenerateRequest = serde_json::from_value(json!({ "text": "hi" })).unwrap();
+    // (extra worker: its model and its pool, the pool asked, status, answer)
     let rows = [
         (
-            Some("outside-model"),
+            Some(("outside-model", None)),
             "pool-http",
             StatusCode::OK,
             "http/llama-3",
         ),
-        (None, "pool-empty", StatusCode::BAD_REQUEST, "missing_model"),
+        (
+            Some(("second-model", Some("ml/pool-http"))),
+            "pool-http",
+            StatusCode::BAD_REQUEST,
+            "missing_model",
+        ),
+        (
+            None,
+            "pool-empty",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inference_pool_unavailable",
+        ),
     ];
-    for (outside_model, pool, status, answer) in rows {
+    for (extra, pool, status, answer) in rows {
         let registry = Arc::new(WorkerRegistry::new());
         registry
             .register(pool_worker(
@@ -238,13 +250,17 @@ async fn pool_generate_without_a_model_takes_the_one_model_of_its_pool() {
                 Some("ml/pool-http"),
             ))
             .unwrap();
-        if let Some(model) = outside_model {
-            let outside = BasicWorkerBuilder::new("http://10.0.0.2:8000")
+        if let Some((model, extra_pool)) = extra {
+            let mut extra = BasicWorkerBuilder::new("http://10.0.0.2:8000")
                 .model(ModelCard::new(model))
                 .connection_mode(ConnectionMode::Http)
-                .status(WorkerStatus::Ready)
-                .build();
-            registry.register(Arc::new(outside)).unwrap();
+                .status(WorkerStatus::Ready);
+            if let Some(extra_pool) = extra_pool {
+                extra = extra
+                    .label(INFERENCE_POOL_LABEL, extra_pool)
+                    .label(DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_DISCOVERY_PROVIDER);
+            }
+            registry.register(Arc::new(extra.build())).unwrap();
         }
         let scope = Arc::new(InferencePoolScope::new(
             InferencePoolKey::new("ml", pool).unwrap(),

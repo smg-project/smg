@@ -47,7 +47,7 @@ use openai_protocol::{
 use smg_data_connector::MemoryConfig;
 use smg_external_router::spec_for_provider;
 use smg_grand_central::engine::{LentList, Phase};
-use smg_worker::{identity::basic::ConnectionMode, registry::worker_model_ids};
+use smg_worker::identity::basic::ConnectionMode;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -713,25 +713,54 @@ impl Gateway {
         self.enable_igw && (model_id.trim().is_empty() || model_id == UNKNOWN_MODEL_ID)
     }
 
-    /// The one model the workers in reach serve: those of `scope` where the
-    /// request has one, else every worker. An untagged worker serves no model.
-    /// `None` where none or several are.
-    fn sole_served_model(&self, scope: Option<&InferencePoolScope>) -> Option<String> {
-        let served = match scope {
+    /// The model a model-less `/generate` goes to: the one the workers in
+    /// reach serve, those of `scope` where the request has one, else every
+    /// worker. An untagged worker serves no model. A pool serving none is
+    /// `503 inference_pool_unavailable`; otherwise none or several is
+    /// `400 missing_model`.
+    fn model_for_model_less_generate(
+        &self,
+        scope: Option<&InferencePoolScope>,
+    ) -> Result<String, Response> {
+        let mut sole: Option<String> = None;
+        // False at a second distinct model.
+        let mut take = |model: &str| {
+            model == UNKNOWN_MODEL_ID || sole.get_or_insert_with(|| model.to_string()) == model
+        };
+        let at_most_one = match scope {
             // Of the index's keys only the wildcard is no model.
-            None if self.worker_registry.model_count() > 2 => return None,
-            None => self.worker_registry.get_models(),
+            None => {
+                self.worker_registry.model_count() <= 2
+                    && self
+                        .worker_registry
+                        .get_models()
+                        .iter()
+                        .all(|model| take(model))
+            }
             Some(scope) => self
                 .worker_registry
-                .get_all()
+                .get_routing_workers()
                 .iter()
                 .filter(|worker| scope.accepts(worker.as_ref()))
-                .flat_map(worker_model_ids)
-                .collect(),
+                .all(|worker| {
+                    let mut has_card = false;
+                    let second = worker.any_model(&mut |card| {
+                        has_card = true;
+                        !take(&card.id)
+                    });
+                    !second && (has_card || take(worker.model_id()))
+                }),
         };
-        let mut models = served.into_iter().filter(|model| model != UNKNOWN_MODEL_ID);
-        let model = models.next()?;
-        models.all(|other| other == model).then_some(model)
+        match (at_most_one, sole, scope) {
+            (true, Some(model), _) => Ok(model),
+            (true, None, Some(scope)) => Err(pool_unavailable(format!(
+                "InferencePool {scope} serves no model"
+            ))),
+            _ => Err(route_error::bad_request(
+                "missing_model",
+                "/generate requests must include a model unless IGW serves exactly one",
+            )),
+        }
     }
 
     /// Selects the router serving `model_id` strictly within `scope`.
@@ -1042,15 +1071,12 @@ impl RouterTrait for Gateway {
         let scope = scope_of_meta(Some(tenant_meta));
         let sole_model;
         let model_id = if self.requires_explicit_generate_model(model_id) {
-            let Some(model) = self.sole_served_model(scope) else {
-                return route_error::bad_request(
-                    "missing_model",
-                    "/generate requests must include a model unless IGW serves exactly one",
-                );
+            sole_model = match self.model_for_model_less_generate(scope) {
+                Ok(model) => model,
+                Err(refusal) => return refusal,
             };
-            // The worker reads the model from the body, so it names the one routed to.
-            body.model.clone_from(&model);
-            sole_model = model;
+            // The model travels as the routing id; the body names none, as sent.
+            body.model = UNKNOWN_MODEL_ID.to_string();
             sole_model.as_str()
         } else {
             model_id
@@ -2811,7 +2837,8 @@ mod tests {
         serde_json::from_value(serde_json::json!({ "text": "hello" })).unwrap()
     }
 
-    /// Answers a generate request with the model it was handed and the one its body names.
+    /// Answers a generate request with the model it was handed and the model its
+    /// forwarded body names, `-` for none.
     #[derive(Debug)]
     struct GenerateModelEchoRouter;
 
@@ -2828,7 +2855,11 @@ mod tests {
             body: GenerateRequest,
             model_id: &str,
         ) -> Response {
-            (StatusCode::OK, format!("{model_id}/{}", body.model)).into_response()
+            let forwarded = serde_json::to_value(&body).unwrap();
+            let named = forwarded
+                .get("model")
+                .map_or_else(|| "-".to_string(), serde_json::Value::to_string);
+            (StatusCode::OK, format!("{model_id}/{named}")).into_response()
         }
 
         fn router_type(&self) -> &'static str {
@@ -2847,8 +2878,8 @@ mod tests {
                 StatusCode::BAD_REQUEST,
                 "missing_model",
             ),
-            (&[Some("m")], UNKNOWN_MODEL_ID, StatusCode::OK, "m/m"),
-            (&[Some("m")], " ", StatusCode::OK, "m/m"),
+            (&[Some("m")], UNKNOWN_MODEL_ID, StatusCode::OK, "m/-"),
+            (&[Some("m")], " ", StatusCode::OK, "m/-"),
             (
                 &[Some("m"), Some("n")],
                 UNKNOWN_MODEL_ID,
@@ -2861,7 +2892,7 @@ mod tests {
                 StatusCode::BAD_REQUEST,
                 "missing_model",
             ),
-            (&[Some("m"), None], UNKNOWN_MODEL_ID, StatusCode::OK, "m/m"),
+            (&[Some("m"), None], UNKNOWN_MODEL_ID, StatusCode::OK, "m/-"),
             (
                 &[Some("m"), Some("n"), None],
                 UNKNOWN_MODEL_ID,
