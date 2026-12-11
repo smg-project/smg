@@ -12520,10 +12520,15 @@ impl Engine {
     /// binding takes those prefills first. No request is read, so a `single` binding that asks
     /// more of a request than its model is named though it takes fewer pairs.
     ///
-    /// The walk finds each binding's first taker once: it costs the square of the bindings' count
-    /// at most.
+    /// The walk ends at the last pair's binding and finds each binding's first taker once: it
+    /// costs the square of the bindings' count at most, and one step a binding where every pair's
+    /// binding comes first or none is written.
     #[cfg(feature = "in-process")]
     pub(crate) fn pairs_behind_singles(&self) -> Vec<(usize, usize)> {
+        let pairs = |entry: &Entry| entry.binding.plan != Plan::Single;
+        let Some(last_pair) = self.bindings.iter().rposition(pairs) else {
+            return Vec::new();
+        };
         let binding = |at: usize| &self.bindings[at].binding;
         // The `single` bindings passed that no binding ahead of them shields, and the bindings
         // passed that ask nothing of a request: each of the second kind takes every prefill of
@@ -12531,7 +12536,7 @@ impl Engine {
         let mut singles = Vec::new();
         let mut unasking = Vec::new();
         let mut behind = Vec::new();
-        for (place, entry) in (0_u32..).zip(&self.bindings) {
+        for (place, entry) in (0_u32..).zip(&self.bindings[..=last_pair]) {
             let at = place as usize;
             let own = &entry.binding;
             // The first binding passed that takes each prefill of this binding's models.

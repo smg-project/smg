@@ -291,16 +291,7 @@ fn a_labels_spec_that_says_what_stands_says_no_warning() {
     assert_eq!(each_warned(&said), [0, 0], "a spec that stands: {said}");
 }
 
-/// A document is warned of once at its start where a binding of `pd-pair`
-/// or `epd` stands behind a binding of the `single` plan whose pattern
-/// shares a model with it. A pair is found by its prefill, the `single`
-/// binding takes that lookup, and the pair is declined: the warning names
-/// both bindings by their places and says to write the pair's bindings
-/// first. Nothing is refused: the document validates and its engine
-/// starts.
-///
-/// The other order gets none, and neither does a `single` binding ahead
-/// whose pattern shares no model with the pair's.
+/// The warning names each pair's binding with the first `single` one ahead that shares a model.
 #[test]
 fn a_pairs_binding_behind_a_single_one_is_warned_of_at_its_start() {
     let warned = |said: &str| {
@@ -358,18 +349,7 @@ fn a_pairs_binding_behind_a_single_one_is_warned_of_at_its_start() {
     assert_eq!(warned(&started(&pair())), 0, "a pair's binding alone");
 }
 
-/// A `single` binding is named in that warning only where it can be the
-/// first to match a pair of a model it shares with the pair's binding
-/// behind it. A binding ahead of the `single` one that asks nothing of the
-/// request takes each pair of the models it names: where it names every
-/// model of the `single` binding, or every model of the pair's binding
-/// behind, no pair is declined there and nothing is said. One that names
-/// fewer models leaves the others to the `single` binding.
-///
-/// A pair's binding that asks a fact of the request takes not every pair
-/// of its models, and the document's check has an answer of its own for a
-/// `single` binding behind it: the document is refused, so no start
-/// reads that order.
+/// A `single` binding that a binding ahead shields from the pairs behind is not named.
 #[test]
 fn a_single_binding_that_no_pair_reaches_first_is_not_warned_of() {
     const PAIR: bool = true;
@@ -412,6 +392,12 @@ fn a_single_binding_that_no_pair_reaches_first_is_not_warned_of() {
         (PAIR, "pd/small"),
     ]));
     assert_eq!(said, "", "every pair of the binding behind is taken ahead");
+
+    // No pair's binding stands behind a single one.
+    let said = row(&ordered(&[(SINGLE, "a"), (SINGLE, "*")]));
+    assert_eq!(said, "", "single bindings alone");
+    let said = row(&ordered(&[(PAIR, "m"), (SINGLE, "m"), (SINGLE, "*")]));
+    assert_eq!(said, "", "every pair's binding first");
 
     // Nothing stands ahead of the single binding.
     let said = row(&ordered(&[(SINGLE, "m"), (PAIR, "m")]));
