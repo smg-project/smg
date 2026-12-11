@@ -1,0 +1,59 @@
+shows: A request held past its queue's timeout is refused with 429 policy_hold_timeout and a Retry-After, reaches no worker, and its ticket ends as waited.
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # 40 passes of 250 ms: this request fills the load limit for 10 seconds,
+  # far past the timeout of the request behind it.
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 40, messages: [{ role: user, content: hello }] }
+  - send:
+      as: behind
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  # The answer comes no sooner than the 2-second timeout, and within 3
+  # seconds after it on a loaded machine.
+  - answers:
+      of: behind
+      status: 429
+      code: policy_hold_timeout
+      headers:
+        retry-after: { min: 1, max: 5 }
+      took_ms: { min: 2000, max: 5000 }
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: waited }
+      is: 1
