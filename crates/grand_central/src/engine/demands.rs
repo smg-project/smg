@@ -205,8 +205,8 @@ impl Demands {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DemandFacts {
-    /// The runtime as a number its host names below 16,777,216, such as one per runtime and
-    /// transport; only equality is read. `0` states none; a controller reads such a row by its own.
+    /// The runtime as its host numbers it, such as one per runtime and transport, below 16,777,216
+    /// where a controller's numbers start. Only equality is read; `0` states none.
     pub runtime: u32,
     /// Whether the worker processes media by reference.
     pub references: bool,

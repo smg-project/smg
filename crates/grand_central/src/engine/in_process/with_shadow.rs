@@ -257,7 +257,7 @@ impl InProcess {
 /// The three by-request words ([`Engine::BY_REQUEST`], [`Engine::SECOND_BY_REQUEST`],
 /// [`Engine::SHADOW_BY_REQUEST`]) are decided here alone, each by its own whole decision
 /// ([`single::ByRequest`], [`single::SecondByRequest`], [`by_request`]); only the third can
-/// answer a shadow's word. A request of any other model never asks.
+/// answer a shadow's word. A request of any other model never asks. Out of line, as [`issued`] is.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -326,11 +326,11 @@ fn said_by(own: Loaded<'_, '_>, outcome: Shadow) -> Option<Shadowed> {
     }
 }
 
-/// [`decide`] under [`Engine::SHADOW_BY_REQUEST`]; `rows` is where the request is named its
-/// holders from, by its own word. The live decision is the one under the model's second word
-/// (binding found by the request, its canary takes it or leaves it). Behind a decision of the
-/// binding's own profile its shadow decides over the same records ([`ShadowByRequest`]), and its
-/// word is counted by that binding's position.
+/// [`decide`] under [`Engine::SHADOW_BY_REQUEST`]; `rows` is where the request is named its holders
+/// from, by its own word. The live decision is the one under the model's second word (binding found
+/// by the request, its canary takes it or leaves it). Behind a decision of the binding's own
+/// profile its shadow decides over the same records ([`ShadowByRequest`]), and its word is counted
+/// by that binding's position. Out of line: a request under another word holds none of it.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
