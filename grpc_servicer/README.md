@@ -1713,9 +1713,10 @@ scheduler keeps its tokenizer (SMG tokenizes prompts, but SGLang's grammar
 backend for constrained decoding only exists alongside a tokenizer). Inside
 each rank, SGLang loads
 this package's plugin (`smg_grpc_servicer.sglang.zmq_plugin`, registered under
-the `sglang.srt.plugins` entry point and inert unless the launcher's
-`SMG_SGLANG_ZMQ_HANDSHAKE` is set), which hooks the scheduler's own ingress
-and egress seams: the rank that owns request I/O dials SMG's handshake once
+the `sglang.srt.plugins` entry point and inert without the variables the
+launchers write). Under the launcher's `SMG_SGLANG_ZMQ_HANDSHAKE` it hooks the
+scheduler's own ingress and egress seams: the rank that owns request I/O dials
+SMG's handshake once
 its model is loaded, registers its geometry, decodes SMG's requests (the
 scheduler's native `TokenizedGenerateReqInput` or `TokenizedEmbeddingReqInput`,
 normalized and verified as the tokenizer manager would, and control calls

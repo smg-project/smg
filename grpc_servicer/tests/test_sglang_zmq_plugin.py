@@ -443,7 +443,7 @@ def test_a_metrics_socket_that_read_its_own_handshake_takes_no_more_sends(reflec
         context.destroy(linger=0)
 
 
-def test_every_rank_closes_the_metrics_socket_nothing_reads(monkeypatch, reflecting_peer):
+def test_every_rank_closes_the_metrics_socket_nothing_reads(reflecting_peer):
     """Behind the plugin a rank closes the socket when its channels are built,
     whichever rank it is and whichever servicer spawned it, and the engine's
     own guard then skips the send: nothing is left to stall on."""
@@ -810,6 +810,31 @@ def test_signal_handler_raises_only_on_the_first_signal():
         handler(signal.SIGINT, None)
     handler(signal.SIGQUIT, None)
     assert stop.is_set() and faulted.is_set()
+
+
+def test_a_follower_launched_without_the_handshake_carries_the_servicers_marker(monkeypatch):
+    """The standalone launcher writes its environment before it imports the
+    engine, so the launch is stopped at that import and the write is read
+    back. Its ranks own no request I/O and get no handshake; they carry the
+    marker of a servicer's rank instead, whatever the user exported: grammar
+    attribution turned off does not take it away."""
+    import os
+    import sys
+
+    from smg_grpc_servicer.sglang import headless
+
+    monkeypatch.setenv(zmq_plugin.GRAMMAR_ATTRIBUTION_ENV, "0")
+    monkeypatch.setenv(zmq_plugin.HANDSHAKE_ENV, "tcp://127.0.0.1:1")  # left by an earlier launch
+    monkeypatch.setitem(sys.modules, "sglang.srt.entrypoints.engine", None)
+    assert zmq_plugin.SERVICER_RANK_ENV not in os.environ
+
+    with pytest.raises(ImportError):
+        headless.run(SimpleNamespace(), handshake_address=None)
+
+    assert zmq_plugin.HANDSHAKE_ENV not in os.environ
+    assert os.environ[zmq_plugin.GRAMMAR_ATTRIBUTION_ENV] == "0"
+    assert os.environ[zmq_plugin.SERVICER_RANK_ENV] == "1"
+    assert zmq_plugin.spawned_by_servicer() and not zmq_plugin.active()
 
 
 def test_split_work_and_control_reqs_preserves_dp_scoped_aborts_on_normal_pd(monkeypatch):

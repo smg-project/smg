@@ -44,7 +44,9 @@ GRAMMAR_ATTRIBUTION_ENV = "SMG_SGLANG_ATTRIBUTE_GRAMMAR_ABORTS"
 # without the ZMQ handshake (the Python servicer's ranks, a follower's ranks
 # that own no request I/O), whatever else the environment says. The plugin
 # reads it as "a servicer spawned this rank": the hooks that are not optional
-# register under it, as they do under HANDSHAKE_ENV.
+# register under it, as they do under HANDSHAKE_ENV. Like the launchers' other
+# writes it stays in the launcher's environment for the life of the process,
+# so a rank started late still carries it.
 SERVICER_RANK_ENV = "SMG_SGLANG_SERVICER_RANK"
 # The `err_type` the plugin stamps on the scheduler's abort of a request whose
 # grammar rejected a sampled token (the scheduler leaves that finish a bare
