@@ -7,6 +7,7 @@ with "the gateway exited" after both have started.
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import socket
@@ -28,6 +29,13 @@ def free_ports(count):
     return ports
 
 
+def port_is_free(port):
+    """The scripts' rule: only a refused connection counts as free."""
+    with socket.socket() as probe:
+        probe.settimeout(1)
+        return probe.connect_ex(("127.0.0.1", port)) == errno.ECONNREFUSED
+
+
 def run(tmp_path, script, *args):
     release = tmp_path / "target" / "release"
     release.mkdir(parents=True)
@@ -47,9 +55,8 @@ def run(tmp_path, script, *args):
     )
     busy = re.search(r"port (\d+) is in use", result.stderr)
     if busy:
-        with socket.socket() as probe:
-            if probe.connect_ex(("127.0.0.1", int(busy.group(1)))) != 0:
-                pytest.fail(f"a free port was reported busy: {result.stderr}")
+        if port_is_free(int(busy.group(1))):
+            pytest.fail(f"a free port was reported busy: {result.stderr}")
         pytest.skip(result.stderr.strip())
     assert "the gateway exited" in result.stderr, result.stderr
     return (calls / "mock").read_text().split(), (calls / "smg").read_text().split()
@@ -187,3 +194,20 @@ def test_a_busy_metrics_port_is_refused_by_its_flag(tmp_path, script, args):
     assert result.returncode == 1, result.stderr
     assert f"port {port} is in use" in result.stderr, result.stderr
     assert "pass another --metrics-port" in result.stderr, result.stderr
+
+
+def test_a_port_whose_listener_does_not_accept_is_not_free():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(0)
+        port = listener.getsockname()[1]
+        clients = [socket.socket() for _ in range(8)]
+        for client in clients:
+            client.setblocking(False)
+            client.connect_ex(("127.0.0.1", port))
+        try:
+            assert not port_is_free(port)
+        finally:
+            for client in clients:
+                client.close()
+    assert port_is_free(port)
