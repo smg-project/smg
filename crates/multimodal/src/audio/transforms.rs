@@ -710,8 +710,7 @@ mod tests {
     };
     use crate::error::TransformError;
 
-    /// A kernel whose taps the allocator refuses is no fault of the clip: a
-    /// capacity past `isize::MAX` bytes is refused before it is asked.
+    /// A tap budget past `isize::MAX` bytes is refused without asking the allocator.
     #[test]
     fn a_refused_kernel_reservation_is_no_fault_of_the_clip() {
         let kernel = build_polyphase_kernel((1, usize::MAX), 1, 3, 0_i64, |_, _| 0);

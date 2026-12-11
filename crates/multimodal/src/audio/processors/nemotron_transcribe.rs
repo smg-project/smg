@@ -323,8 +323,7 @@ mod tests {
 
     #[test]
     fn a_refused_buffer_reservation_is_no_fault_of_the_clip() {
-        // A capacity past isize::MAX bytes is refused before the allocator is
-        // asked.
+        // A capacity past isize::MAX bytes is refused without asking the allocator.
         assert!(matches!(
             reserved_vec::<f32>(usize::MAX, "the audio batch"),
             Err(TransformError::ReserveRefused(message))

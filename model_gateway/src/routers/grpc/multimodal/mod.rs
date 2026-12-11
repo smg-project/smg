@@ -190,10 +190,9 @@ pub(crate) fn media_verdict(error: &anyhow::Error) -> Option<&MediaConnectorErro
 /// the same code, so a client can tell what to fix from what to retry, and
 /// terminal for the retry layer (another attempt would meet the same host);
 /// this process's own fault (a scratch file, a decoder it cannot run, a
-/// decode task that died, a buffer the allocator refused) a 500, as the
-/// worker-side pipeline reports it; a failure with no verdict in its chain (a
-/// part the pipeline does not take, a model it has no spec for) stays a 400
-/// `multimodal_processing_failed`.
+/// decode task that died, a buffer the allocator refused) a 500; a failure
+/// with no verdict in its chain (a part the pipeline does not take, a model
+/// it has no spec for) stays a 400 `multimodal_processing_failed`.
 /// An item the engine could never place ([`encoder_budget::ItemOverEncoderBudget`])
 /// is a 400 under a code of its own, so a client can tell the item's size from a
 /// fetch or a decode that failed. A video part on a process without a video

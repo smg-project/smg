@@ -1135,12 +1135,8 @@ mod tests {
         assert_eq!(decoded.samples.len(), 1);
     }
 
-    /// Storage the allocator refuses to the decoded samples is no fault of
-    /// the clip: the decoder's mapping keeps it this process's own.
     #[test]
     fn a_refused_sample_reservation_is_no_fault_of_the_clip() {
-        // A capacity past isize::MAX bytes is refused before the allocator is
-        // asked.
         let error = Vec::<f32>::new().try_reserve_exact(usize::MAX).unwrap_err();
         let refused = audio_decode(reserve_refused(
             "failed to reserve 1 decoded audio samples",
