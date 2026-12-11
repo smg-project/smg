@@ -541,7 +541,7 @@ impl LeastLoadPolicy {
     ) -> Candidate {
         let url = worker.url();
         let report = snapshot.and_then(|snapshot| snapshot.report(url));
-        let sampled_at = report.map(|(_, sampled_at)| sampled_at);
+        let sampled_at = report.map(|(load, sampled_at)| load.credit_sampled_at(sampled_at));
         let (since_poll_tokens, since_poll_requests, release) = read_credit(url, sampled_at);
         Candidate {
             idx,
@@ -588,19 +588,21 @@ impl LeastLoadPolicy {
         pressure_scored: bool,
     ) -> Option<ReportFacts> {
         let is_decode = worker.worker_type() == &WorkerType::Decode;
-        let require_active_usage =
+        let disable_active_kv =
             is_decode && worker.metadata().spec.runtime_type == RuntimeType::TokenSpeed;
         let verified_schedulers = if is_decode {
             load.verified_dp_rank_count()
         } else {
             None
         };
-        let active_kv_tokens = verified_schedulers.and_then(|_| {
-            load.sum_active_kv_tokens(require_active_usage)
-                .map(|tokens| tokens as f64)
-        });
+        let active_kv_tokens = if disable_active_kv {
+            None
+        } else {
+            verified_schedulers
+                .and_then(|_| load.sum_active_kv_tokens().map(|tokens| tokens as f64))
+        };
         let decode_transfer_requests = if active_kv_tokens.is_some() {
-            load.fresh_decode_transfer_reqs(require_active_usage)
+            load.fresh_decode_transfer_reqs()
         } else {
             0
         };
@@ -1941,9 +1943,9 @@ mod tests {
     }
 
     /// Total active KV preserves DP=4 poll-release continuity, skips partial DP
-    /// reports, legacy resident-only TokenSpeed, and nested-gateway fleet
-    /// rollups, while keeping newly connected idle native TokenSpeed ranks and
-    /// core-only pushed records eligible.
+    /// reports, TokenSpeed workers (including idle native ranks carrying a
+    /// retained `active_token_usage`), and nested-gateway fleet rollups, while
+    /// keeping core-only pushed records eligible.
     #[test]
     fn decode_total_active_kv_handles_dp4_continuity_tokenspeed_fleet_rollup_and_core_only() {
         use smg_worker::{identity::basic::RuntimeType, worker::LoadTelemetry};
@@ -1988,10 +1990,10 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mut ts_idle_load = one_rank_load(0, 0.0, 0.0);
+        let mut ts_idle_load = one_rank_load(0, 0.1, 0.0);
         ts_idle_load.loads[0].num_running_reqs = 0;
         ts_idle_load.loads[0].max_total_num_tokens = 200_000;
-        ts_idle_load.loads[0].active_token_usage = Some(0.0);
+        ts_idle_load.loads[0].active_token_usage = Some(0.1);
         let ts_legacy_load = WorkerLoadResponse {
             dp_rank_count: 1,
             loads: vec![make_rank(0, 1, 100_000, 200_000)],
@@ -2004,13 +2006,23 @@ mod tests {
         ]));
         let c_dp = policy.resolve_for_test(std::slice::from_ref(&dp_worker), &[0]);
         assert_eq!(c_dp[0].report.unwrap().active_kv_tokens, Some(45_000.0));
-        // Newly connected idle native TokenSpeed rank reports active_token_usage = Some(0.0)
-        // so it does not disable active-KV mode across the pool.
+        // TokenSpeed decode workers opt out of active-KV pricing altogether so
+        // an idle native rank with retained `active_token_usage = Some(0.1)`
+        // stays on `running * mean_prefill_tokens` (`0` when idle).
         let c_ts_idle = policy.resolve_for_test(std::slice::from_ref(&native_ts_idle), &[0]);
-        assert_eq!(c_ts_idle[0].report.unwrap().active_kv_tokens, Some(0.0));
-        // Legacy TokenSpeed omits `active_token_usage` (resident-only) -> None.
+        assert_eq!(c_ts_idle[0].report.unwrap().active_kv_tokens, None);
+        // Legacy TokenSpeed also opts out -> None.
         let c_ts_legacy = policy.resolve_for_test(std::slice::from_ref(&legacy_ts), &[0]);
         assert_eq!(c_ts_legacy[0].report.unwrap().active_kv_tokens, None);
+        // Idle native TokenSpeed (stale 10% usage, 0 running) still beats a
+        // busy TokenSpeed peer (1 running) under the fallback.
+        let ts_pool: Vec<Arc<dyn Worker>> = vec![native_ts_idle.clone(), legacy_ts.clone()];
+        let ts_c = policy.resolve_for_test(&ts_pool, &[0, 1]);
+        let ts_i = policy.score_inputs(&ts_pool, &ts_c);
+        assert!(
+            policy.score(&ts_pool[0], &ts_c[0], &ts_i) < policy.score(&ts_pool[1], &ts_c[1], &ts_i),
+            "idle native TokenSpeed worker must beat busy peer on running*p_bar fallback"
+        );
 
         // Partial DP report (2 of 4 ranks) fails lists_every_rank() -> None.
         let dp4_partial = WorkerLoadResponse {
@@ -2303,6 +2315,79 @@ mod tests {
                 < 1e-6,
             "idle rank-1 heartbeat must not double-charge rank-0's 3 unchanged transfers"
         );
+
+        // Multi-rank credit release: if rank 0's old 1k transfer finishes and a
+        // new 45k request is dispatched before rank 0 reports again, an idle
+        // rank-1 heartbeat must not release the 45k dispatch credit (cutoff is
+        // the oldest participating rank sample, rank 0's `t_old`).
+        let stale_xfer_worker = worker_of("http://decode-dp2-stale-xfer:8000", WorkerType::Decode);
+        let stale_busy_peer = worker_of("http://decode-dp2-stale-peer:8000", WorkerType::Decode);
+        let t_rank0 = Instant::now() - std::time::Duration::from_secs(2);
+        let mut stale_r0 = make_rank(0, 0, 1_024, 200_000);
+        stale_r0.sampled_at = Some(t_rank0);
+        stale_r0.decode_transfer_queue_reqs = 1;
+        let mut peer_load = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![make_rank(0, 1, 180_000, 200_000)],
+            ..Default::default()
+        };
+        peer_load.sampled_at = Some(t_rank0);
+        let mut initial_stale = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![stale_r0.clone(), make_rank(1, 0, 0, 200_000)],
+            ..Default::default()
+        };
+        initial_stale.loads[1].sampled_at = Some(t_rank0);
+        initial_stale.sampled_at = Some(t_rank0);
+        het_feed.publish(&HashMap::from([
+            (stale_xfer_worker.url().to_string(), initial_stale),
+            (stale_busy_peer.url().to_string(), peer_load.clone()),
+        ]));
+        let stale_pool: Vec<Arc<dyn Worker>> =
+            vec![stale_xfer_worker.clone(), stale_busy_peer.clone()];
+        let prompt_45k = vec![1u32; 45_000];
+        let info_45k = SelectWorkerInfo {
+            tokens: Some(&prompt_45k),
+            ..Default::default()
+        };
+        assert_eq!(het_policy.select_worker(&stale_pool, &info_45k), Some(0));
+        stale_xfer_worker.increment_load();
+        let t_rank1 = Instant::now() + std::time::Duration::from_millis(5);
+        let mut fresh_r1 = make_rank(1, 0, 0, 200_000);
+        fresh_r1.sampled_at = Some(t_rank1);
+        let mut stale_pushed = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![stale_r0, fresh_r1.clone()],
+            ..Default::default()
+        };
+        stale_pushed.sampled_at = Some(t_rank1);
+        het_feed.publish(&HashMap::from([
+            (stale_xfer_worker.url().to_string(), stale_pushed),
+            (stale_busy_peer.url().to_string(), peer_load.clone()),
+        ]));
+        let sc = het_policy.resolve_for_test(&stale_pool, &[0, 1]);
+        assert_eq!(
+            sc[0].since_poll_tokens, 45_000,
+            "idle rank-1 heartbeat must not release credit for a dispatch newer than rank-0's sample"
+        );
+        assert_eq!(sc[0].sampled_at, Some(t_rank0));
+        // Once rank 0 reports past the dispatch, credit releases cleanly.
+        let t_rank0_after = t_rank1 + std::time::Duration::from_millis(5);
+        let mut updated_r0 = make_rank(0, 1, 45_000, 200_000);
+        updated_r0.sampled_at = Some(t_rank0_after);
+        let mut updated_pushed = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![updated_r0, fresh_r1],
+            ..Default::default()
+        };
+        updated_pushed.sampled_at = Some(t_rank0_after);
+        het_feed.publish(&HashMap::from([
+            (stale_xfer_worker.url().to_string(), updated_pushed),
+            (stale_busy_peer.url().to_string(), peer_load),
+        ]));
+        let sc_after = het_policy.resolve_for_test(&stale_pool, &[0, 1]);
+        assert_eq!(sc_after[0].since_poll_tokens, 0);
+        assert_eq!(sc_after[0].sampled_at, Some(t_rank1));
     }
 
     /// Reclaimable prefix cache does not inflate active KV work on decode

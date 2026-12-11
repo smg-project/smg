@@ -16,27 +16,12 @@ use crate::{
     load::signals::SignalColumn,
 };
 
-/// One worker's load row from its report, in one pass over the ranks: the
-/// request and token counts summed, the KV ratios averaged, the drain rate
-/// as the policies read it today. A prefill's drain is its measured input
-/// capacity, which only a complete report with every rank's rate states: a
-/// partial report or a rank without a rate leaves it unknown (zero), and
-/// the scorer prices the worker at the fleet's nominal rate. Any other
-/// role's drain is the generation rate of the ranks with a request running.
-/// A known rate under one token a second reads as one, zero being unknown.
-/// The resident tokens are counted by such a complete report alone: a
-/// rank the report leaves out holds tokens no sum of the others states.
-/// Their sum over the ranks is exact in any order of the ranks, in a count
-/// wider than a rank's: the row's field reads a sum past it as the most it
-/// states and one under zero as none, and nothing wraps.
-/// `source` is where the report came from; `report_age_ms` is `now` less
-/// `sampled_at`.
 /// Per-worker interpretation options for [`load_row_with_options`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LoadRowOptions {
-    /// Require explicit `active_token_usage` to count active KV (rejecting
-    /// legacy resident-only `token_usage` telemetry such as TokenSpeed `GetLoad`).
-    pub require_active_usage: bool,
+    /// Disable active-KV token counting for runtimes whose telemetry cannot
+    /// yet supply fresh per-rank active occupancy (for example, TokenSpeed).
+    pub disable_active_kv: bool,
     /// Whether the worker is pinned to a single DP rank (`dp_rank.is_some()`).
     pub rank_pinned: bool,
     /// Shared attention-DP group width: `None` for plain DP (every verified
@@ -61,6 +46,21 @@ impl LoadRowOptions {
     }
 }
 
+/// One worker's load row from its report, in one pass over the ranks: the
+/// request and token counts summed, the KV ratios averaged, the drain rate
+/// as the policies read it today. A prefill's drain is its measured input
+/// capacity, which only a complete report with every rank's rate states: a
+/// partial report or a rank without a rate leaves it unknown (zero), and
+/// the scorer prices the worker at the fleet's nominal rate. Any other
+/// role's drain is the generation rate of the ranks with a request running.
+/// A known rate under one token a second reads as one, zero being unknown.
+/// The resident tokens are counted by such a complete report alone: a
+/// rank the report leaves out holds tokens no sum of the others states.
+/// Their sum over the ranks is exact in any order of the ranks, in a count
+/// wider than a rank's: the row's field reads a sum past it as the most it
+/// states and one under zero as none, and nothing wraps.
+/// `source` is where the report came from; `report_age_ms` is `now` less
+/// `sampled_at`.
 pub fn load_row(
     report: &WorkerLoadResponse,
     role: Role,
@@ -79,7 +79,7 @@ pub fn load_row(
 }
 
 /// [`load_row`] with per-worker [`LoadRowOptions`] controlling active-KV
-/// ratio requirements and attention-DP replica scaling.
+/// opt-out and attention-DP replica scaling.
 pub(crate) fn load_row_with_options(
     report: &WorkerLoadResponse,
     role: Role,
@@ -88,7 +88,6 @@ pub(crate) fn load_row_with_options(
     sampled_at: Instant,
     source: SignalSource,
 ) -> LoadRow {
-    let require_active_usage = options.require_active_usage;
     let mut running: i64 = 0;
     let mut queued: i64 = 0;
     let mut uncached: i64 = 0;
@@ -100,7 +99,11 @@ pub(crate) fn load_row_with_options(
     let verified_dp_ranks = report.verified_dp_rank_count();
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
-    let mut active_kv_tokens: Option<u64> = verified_dp_ranks.map(|_| 0);
+    let mut active_kv_tokens: Option<u64> = if options.disable_active_kv {
+        None
+    } else {
+        verified_dp_ranks.map(|_| 0)
+    };
     for rank in &report.loads {
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
@@ -124,11 +127,11 @@ pub(crate) fn load_row_with_options(
             .zip(rank.num_resident_tokens)
             .map(|(sum, count)| sum + i128::from(count));
         active_kv_tokens = active_kv_tokens
-            .zip(rank.active_kv_tokens(require_active_usage))
+            .zip(rank.active_kv_tokens())
             .map(|(sum, count)| sum.saturating_add(count));
     }
     let decode_transfer_reqs = if role == Role::Decode && active_kv_tokens.is_some() {
-        u32::try_from(report.fresh_decode_transfer_reqs(require_active_usage)).unwrap_or(u32::MAX)
+        u32::try_from(report.fresh_decode_transfer_reqs()).unwrap_or(u32::MAX)
     } else {
         0
     };

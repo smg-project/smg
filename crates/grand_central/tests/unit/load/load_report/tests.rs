@@ -548,7 +548,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         &report(attn_ranks),
         Role::Decode,
         LoadRowOptions {
-            require_active_usage: false,
+            disable_active_kv: false,
             rank_pinned: false,
             attention_dp_width: Some(4),
         },
@@ -575,7 +575,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         &unverified_attn,
         Role::Decode,
         LoadRowOptions {
-            require_active_usage: false,
+            disable_active_kv: false,
             rank_pinned: false,
             attention_dp_width: Some(4),
         },
@@ -594,7 +594,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         &report(vec![busy.clone()]),
         Role::Decode,
         LoadRowOptions {
-            require_active_usage: false,
+            disable_active_kv: false,
             rank_pinned: false,
             attention_dp_width: Some(4),
         },
@@ -616,7 +616,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         &report(vec![pinned_attn]),
         Role::Decode,
         LoadRowOptions {
-            require_active_usage: false,
+            disable_active_kv: false,
             rank_pinned: true,
             attention_dp_width: Some(4),
         },
@@ -643,13 +643,16 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         (0, false)
     );
 
-    // Resident-only telemetry (`active_token_usage == None`) is uncounted when
-    // `require_active_usage` is set (legacy TokenSpeed).
-    let legacy_ts = load_row_with_options(
-        &report(vec![busy.clone()]),
+    // `disable_active_kv` (TokenSpeed) leaves active KV uncounted even when a
+    // rank carries a retained `active_token_usage` ratio while idle.
+    let mut stale_ts_rank = rank(0, 0, 0.1, 0.0, None);
+    stale_ts_rank.max_total_num_tokens = 200_000;
+    stale_ts_rank.active_token_usage = Some(0.1);
+    let ts_opt_out = load_row_with_options(
+        &report(vec![stale_ts_rank]),
         Role::Decode,
         LoadRowOptions {
-            require_active_usage: true,
+            disable_active_kv: true,
             rank_pinned: false,
             attention_dp_width: None,
         },
@@ -659,11 +662,12 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     );
     assert_eq!(
         (
-            legacy_ts.active_kv_tokens,
-            legacy_ts.active_kv_tokens_counted,
-            legacy_ts.active_kv_invalid,
+            ts_opt_out.active_kv_tokens,
+            ts_opt_out.active_kv_tokens_counted,
+            ts_opt_out.active_kv_invalid,
+            ts_opt_out.decode_transfer_reqs,
         ),
-        (0, false, false)
+        (0, false, false, 0)
     );
 
     // NaN active_token_usage marks active_kv_invalid so expected-wait skips it.

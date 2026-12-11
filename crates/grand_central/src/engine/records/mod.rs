@@ -718,20 +718,21 @@ pub(crate) fn stated_ranks(spec: &WorkerSpec) -> usize {
 }
 
 /// Per-worker load-row conversion options derived from `metadata`: whether
-/// explicit `active_token_usage` is required (TokenSpeed) and any shared
-/// SGLang attention-DP width.
+/// active-KV pricing is disabled (TokenSpeed) and any shared SGLang
+/// attention-DP width.
 pub(super) fn load_row_options(metadata: &WorkerMetadata) -> LoadRowOptions {
     LoadRowOptions {
-        require_active_usage: metadata.spec.runtime_type == RuntimeType::TokenSpeed,
+        disable_active_kv: metadata.spec.runtime_type == RuntimeType::TokenSpeed,
         rank_pinned: metadata.is_dp_aware(),
         attention_dp_width: metadata.attention_dp_width(),
     }
 }
 
 /// A worker's report as a record states it: the row of a worker of `role`,
-/// converted at the report's own sample ([`crate::load::load_row`]), and the sample's
-/// instant on `clock`. One conversion for a list's record and for the
-/// report a stage is told ([`Signal::Load`](crate::tracking::lease::Signal)).
+/// converted at the report's own sample ([`crate::load::load_row`]), and the
+/// credit-release sample instant on `clock` (oldest participating rank sample
+/// for multi-rank pushed reports). One conversion for a list's record and for
+/// the report a stage is told ([`Signal::Load`](crate::tracking::lease::Signal)).
 #[inline]
 pub(super) fn stated_report(
     report: &WorkerLoadResponse,
@@ -740,6 +741,7 @@ pub(super) fn stated_report(
     options: LoadRowOptions,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
+    let credit_at = report.credit_sampled_at(sampled_at);
     // The conversion is asked the age of a report at its own sample.
     let row = load_row_with_options(
         report,
@@ -749,7 +751,7 @@ pub(super) fn stated_report(
         sampled_at,
         SignalSource::Poll,
     );
-    (row, clock.micros(sampled_at))
+    (row, clock.micros(credit_at))
 }
 
 /// Writes a report's named values into the row of `cells` at `position`,

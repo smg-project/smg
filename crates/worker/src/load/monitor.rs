@@ -540,6 +540,27 @@ pub trait LoadConsumer: Send + Sync {
     }
 }
 
+/// Authoritative managed rank count recorded from a native `GetLoads` poll
+/// for one worker incarnation.
+type PolledRankCount = (Weak<dyn Worker>, usize);
+
+/// Bounded retry state for the fallback poll that discovers an unpinned decode
+/// worker's authoritative managed rank width while its push stream is fresh.
+#[derive(Clone, Copy, Debug)]
+enum WidthProbeState {
+    /// Ready to issue a probe (or retry after a transient failure once
+    /// `next_retry_at` has elapsed).
+    Ready {
+        failures: u32,
+        next_retry_at: Option<Instant>,
+    },
+    /// A probe RPC is currently in flight.
+    InFlight { failures: u32, interval: Duration },
+    /// A poll answered (with or without verifying rank width); stop overriding
+    /// `PollMode::Suppressed` while pushes remain fresh.
+    Settled,
+}
+
 /// A worker's pushed report on file, with the incarnation whose record
 /// started it. A reset holds the report to that worker: one that left, was
 /// replaced or left `Ready` while registry events were lost is evicted
@@ -547,10 +568,6 @@ pub trait LoadConsumer: Send + Sync {
 /// registry's worker at the URL when its record started the report,
 /// `Ready` or not, and the report holds that worker's records alone: a
 /// record of any other worker starts it again or is dropped.
-/// Authoritative managed rank count recorded from a native `GetLoads` poll
-/// for one worker incarnation.
-type PolledRankCount = (Weak<dyn Worker>, usize);
-
 struct PushedFile {
     report: WorkerLoadResponse,
     pusher: Arc<dyn Worker>,
@@ -567,9 +584,9 @@ struct PushedFile {
     /// until a flush finds the pusher `Ready`: that one writes every
     /// rank's series, publishes the report and clears the mark.
     series_held: bool,
-    /// Whether the monitor has already run its one-shot fallback poll to try
-    /// establishing an unverified decode worker's managed rank width.
-    width_probe_attempted: bool,
+    /// Fallback-poll probe state for establishing an unverified decode worker's
+    /// managed rank width with bounded backoff on transient fetch failures.
+    width_probe: WidthProbeState,
     /// The pusher stands in the flush's queue: a record of the same window
     /// queues it once.
     queued: bool,
@@ -593,7 +610,10 @@ impl PushedFile {
             managed_ranks,
             counts_stated: Vec::new(),
             series_held: false,
-            width_probe_attempted: false,
+            width_probe: WidthProbeState::Ready {
+                failures: 0,
+                next_retry_at: None,
+            },
             queued: false,
         }
     }
@@ -1493,6 +1513,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 .map(|(worker, _)| Arc::clone(worker))
                 .collect();
             self.sink.fetch_failed(&members, polled_at);
+            self.note_width_probe_failed(&members, polled_at);
             return carries_rank_capacity;
         }
         let with_rows = engine
@@ -1524,6 +1545,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 kept.push(match response {
                     Some(load) if !load.loads.is_empty() => {
                         self.record_polled_rank_count(worker, load);
+                        Self::settle_width_probe(&mut reports, worker);
                         Self::lay_polled(
                             &mut reports,
                             worker.url(),
@@ -1534,10 +1556,14 @@ impl<G: Generation> WorkerMonitor<G> {
                         )
                     }
                     Some(_) => {
+                        Self::settle_width_probe(&mut reports, worker);
                         Self::drop_leaving(&mut reports, worker.url(), &ranks.leaving);
                         (Vec::new(), None)
                     }
-                    None => (Vec::new(), None),
+                    None => {
+                        Self::record_width_probe_failure(&mut reports, worker, polled_at);
+                        (Vec::new(), None)
+                    }
                 });
             }
         }
@@ -2159,23 +2185,77 @@ impl<G: Generation> WorkerMonitor<G> {
         self.load_state.enqueue_eviction(Arc::clone(worker));
     }
 
-    /// Consumes the one-shot fallback-poll budget for an unpinned decode
-    /// worker whose pushed report still lacks a verified rank width. Returns
-    /// `true` at most once per [`PushedFile`] so a worker whose poll cannot
-    /// verify its width returns to `Suppressed` on subsequent ticks.
-    fn take_unverified_width_probe(&self, worker: &Arc<dyn Worker>) -> bool {
+    /// Claims the fallback-poll probe slot for an unpinned decode worker whose
+    /// pushed report still lacks a verified rank width. Returns `true` when no
+    /// probe is in flight, no prior poll has settled the worker's width, and
+    /// any transient-failure backoff has elapsed.
+    fn take_unverified_width_probe(
+        &self,
+        worker: &Arc<dyn Worker>,
+        now: Instant,
+        interval: Duration,
+    ) -> bool {
         let mut reports = self.pushed_reports.lock();
         let Some(file) = reports.get_mut(worker.url()) else {
             return false;
         };
-        if !Arc::ptr_eq(&file.pusher, worker)
-            || file.managed_ranks.is_some()
-            || file.width_probe_attempted
-        {
+        if !Arc::ptr_eq(&file.pusher, worker) || file.managed_ranks.is_some() {
             return false;
         }
-        file.width_probe_attempted = true;
-        true
+        match file.width_probe {
+            WidthProbeState::Ready {
+                failures,
+                next_retry_at,
+            } if next_retry_at.is_none_or(|at| now >= at) => {
+                file.width_probe = WidthProbeState::InFlight { failures, interval };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Marks a worker's width probe settled once any poll answer arrives (even
+    /// if the answer cannot verify the width, such as a Prometheus scrape or
+    /// fleet rollup), so subsequent ticks stay `Suppressed` while pushes flow.
+    fn settle_width_probe(reports: &mut FxHashMap<String, PushedFile>, worker: &Arc<dyn Worker>) {
+        if let Some(file) = reports.get_mut(worker.url()) {
+            if Arc::ptr_eq(&file.pusher, worker) {
+                file.width_probe = WidthProbeState::Settled;
+            }
+        }
+    }
+
+    /// Schedules a bounded exponential backoff retry (`1x..=16x` poll interval)
+    /// when an in-flight width probe fails transiently before answering.
+    fn record_width_probe_failure(
+        reports: &mut FxHashMap<String, PushedFile>,
+        worker: &Arc<dyn Worker>,
+        polled_at: Instant,
+    ) {
+        let Some(file) = reports.get_mut(worker.url()) else {
+            return;
+        };
+        if !Arc::ptr_eq(&file.pusher, worker) || file.managed_ranks.is_some() {
+            return;
+        }
+        if let WidthProbeState::InFlight { failures, interval } = file.width_probe {
+            let next_failures = failures.saturating_add(1);
+            let shift = (next_failures - 1).min(4);
+            let backoff = interval.saturating_mul(1u32 << shift);
+            file.width_probe = WidthProbeState::Ready {
+                failures: next_failures,
+                next_retry_at: Some(polled_at + backoff),
+            };
+        }
+    }
+
+    /// Applies [`Self::record_width_probe_failure`] across every member of an
+    /// engine whose fetch failed completely.
+    fn note_width_probe_failed(&self, members: &[Arc<dyn Worker>], polled_at: Instant) {
+        let mut reports = self.pushed_reports.lock();
+        for worker in members {
+            Self::record_width_probe_failure(&mut reports, worker, polled_at);
+        }
     }
 
     /// Records the engine's declared managed rank count from an authoritative
@@ -3513,13 +3593,13 @@ impl OpenFetches {
             let mut mode = monitor.sink.poll_mode(worker, now, interval);
             if mode == PollMode::Suppressed
                 && worker.worker_type() == &crate::worker::WorkerType::Decode
-                && monitor.take_unverified_width_probe(worker)
+                && monitor.take_unverified_width_probe(worker, now, interval)
             {
                 // An unpinned decode worker that started pushing before its
                 // first poll does not yet know its authoritative rank width;
-                // allow a single fallback poll to establish it so fresh push
-                // traffic does not leave active-KV pricing disabled without
-                // polling forever if the worker cannot be verified.
+                // allow a fallback probe (with bounded backoff on transient
+                // RPC failures, settled once any answer arrives) so fresh push
+                // traffic does not leave active-KV pricing disabled.
                 mode = PollMode::Fallback;
             }
             monitor
@@ -7042,16 +7122,32 @@ mod native_loads_tests {
         grpc_single.set_status(WorkerStatus::Ready);
         registry.register(Arc::clone(&grpc_single)).unwrap();
         // Pushing before the first poll leaves the unpinned worker unverified:
-        // its one-shot width probe fires once, and subsequent ticks return to
-        // Suppressed even if the probe fails to verify.
+        // a transient fetch timeout retries with bounded exponential backoff
+        // while pushes continue, then clears `dp_rank_count_unverified` once a
+        // subsequent ratio-only native `GetLoads` poll answers.
+        let probe_interval = Duration::from_secs(1);
         monitor.apply_pushed_load(&grpc_single, 0, &record(1), t0);
-        assert!(monitor.take_unverified_width_probe(&grpc_single));
+        assert!(monitor.take_unverified_width_probe(&grpc_single, t0, probe_interval));
         assert!(
-            !monitor.take_unverified_width_probe(&grpc_single),
-            "width probe must be one-shot per PushedFile"
+            !monitor.take_unverified_width_probe(&grpc_single, t0, probe_interval),
+            "in-flight width probe must not overlap"
         );
-        // A ratio-only native poll (max_total_num_tokens == 0) still records
-        // the authoritative rank count and clears `dp_rank_count_unverified`.
+        // First fetch fails transiently (timeout / transport error) -> backs off 1x interval.
+        let mut failed_probe = vec![(Arc::clone(&grpc_single), None)];
+        monitor.reconcile_engine(&mut failed_probe, t0);
+        let t_mid = t0 + Duration::from_millis(500);
+        monitor.apply_pushed_load(&grpc_single, 0, &record(1), t_mid);
+        assert!(
+            !monitor.take_unverified_width_probe(&grpc_single, t_mid, probe_interval),
+            "retry must wait until bounded backoff elapses"
+        );
+        let t_retry = t0 + probe_interval;
+        assert!(
+            monitor.take_unverified_width_probe(&grpc_single, t_retry, probe_interval),
+            "transient failure must retry once backoff elapses while pushes continue"
+        );
+        // A ratio-only native poll (max_total_num_tokens == 0) answers, settles
+        // the probe, and clears `dp_rank_count_unverified`.
         let mut polled_ratio_only = WorkerLoadResponse {
             dp_rank_count: 1,
             loads: vec![SchedulerLoadSnapshot {
@@ -7062,9 +7158,23 @@ mod native_loads_tests {
             }],
             ..Default::default()
         };
-        polled_ratio_only.sampled_at = Some(t0);
-        monitor.apply_polled_load(grpc_single.url(), &polled_ratio_only, t0);
-        monitor.apply_pushed_load(&grpc_single, 0, &record(1), last);
+        polled_ratio_only.sampled_at = Some(t_retry);
+        let mut ok_probe = vec![(Arc::clone(&grpc_single), Some(polled_ratio_only))];
+        monitor.reconcile_engine(&mut ok_probe, t_retry);
+        assert!(
+            !monitor.take_unverified_width_probe(
+                &grpc_single,
+                t_retry + Duration::from_secs(60),
+                probe_interval
+            ),
+            "verified worker must stay Suppressed"
+        );
+        monitor.apply_pushed_load(
+            &grpc_single,
+            0,
+            &record(1),
+            t_retry + Duration::from_millis(5),
+        );
         monitor.flush_pushed();
         let after_heartbeat = monitor
             .load_state
@@ -7076,6 +7186,43 @@ mod native_loads_tests {
         assert_eq!(after_heartbeat.dp_rank_count, 1);
         assert!(!after_heartbeat.dp_rank_count_unverified);
         assert_eq!(after_heartbeat.verified_dp_rank_count(), Some(1));
+
+        // An answer that cannot verify width (e.g. Prometheus scrape) settles
+        // the probe immediately so fresh pushes never poll repeatedly.
+        let unverified_answer_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-scrape-only:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        unverified_answer_worker.set_status(WorkerStatus::Ready);
+        registry
+            .register(Arc::clone(&unverified_answer_worker))
+            .unwrap();
+        monitor.apply_pushed_load(&unverified_answer_worker, 0, &record(1), t0);
+        assert!(monitor.take_unverified_width_probe(&unverified_answer_worker, t0, probe_interval));
+        let scrape_answer = WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: true,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                token_usage: 0.25,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut settled_probe = vec![(Arc::clone(&unverified_answer_worker), Some(scrape_answer))];
+        monitor.reconcile_engine(&mut settled_probe, t0);
+        assert!(
+            !monitor.take_unverified_width_probe(
+                &unverified_answer_worker,
+                t0 + Duration::from_secs(60),
+                probe_interval
+            ),
+            "an unverifiable answer must settle the probe and stop overriding Suppressed"
+        );
 
         // Registry lag recovery (`stop_all_groups`) retains verified polled
         // rank counts for live current-handle workers while pruning removed

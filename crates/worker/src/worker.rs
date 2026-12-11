@@ -1957,10 +1957,8 @@ impl SchedulerLoadSnapshot {
 
     /// Non-evictable KV tokens currently allocated on this rank for active
     /// requests, or `None` when the rank does not report absolute KV capacity
-    /// (such as a ratio-only Prometheus scrape), when `require_active_usage`
-    /// is set (runtimes whose `token_usage` includes reclaimable prefix cache
-    /// unless `active_token_usage` is present) and `active_token_usage` is
-    /// absent, or when the selected ratio is `NaN`.
+    /// (such as a ratio-only Prometheus scrape) or when the selected ratio is
+    /// `NaN`.
     ///
     /// Derived from `active_token_usage` when present, otherwise `token_usage`,
     /// multiplied by `max_total_num_tokens`. Both ratios are core telemetry
@@ -1969,15 +1967,11 @@ impl SchedulerLoadSnapshot {
     /// earlier heartbeat), and reflect active occupancy — including PD decode
     /// transfer-queue allocations — while excluding reclaimable prefix cache
     /// on engines that distinguish it.
-    pub fn active_kv_tokens(&self, require_active_usage: bool) -> Option<u64> {
+    pub fn active_kv_tokens(&self) -> Option<u64> {
         if self.max_total_num_tokens <= 0 {
             return None;
         }
-        let ratio = if require_active_usage {
-            self.active_token_usage?
-        } else {
-            self.active_token_usage.unwrap_or(self.token_usage)
-        };
+        let ratio = self.active_token_usage.unwrap_or(self.token_usage);
         if ratio.is_nan() {
             return None;
         }
@@ -1990,11 +1984,8 @@ impl SchedulerLoadSnapshot {
     /// or zero). Because `decode_transfer_queue_reqs` is neither serialized
     /// over `/loads` nor carried across core-only pushes, this count never
     /// goes stale and never zeroes out 0-KV preallocation handoffs.
-    pub fn fresh_decode_transfer_reqs(&self, require_active_usage: bool) -> u32 {
-        if self
-            .active_kv_tokens(require_active_usage)
-            .is_none_or(|kv| kv == 0)
-        {
+    pub fn fresh_decode_transfer_reqs(&self) -> u32 {
+        if self.active_kv_tokens().is_none_or(|kv| kv == 0) {
             return 0;
         }
         u32::from(self.decode_transfer_queue_reqs)
@@ -2230,9 +2221,9 @@ impl WorkerLoadResponse {
     /// Sums per-rank active KV tokens across `self.loads` without re-checking
     /// rank coverage; callers that already verified [`Self::verified_dp_rank_count`]
     /// can call this to avoid running the coverage check twice.
-    pub fn sum_active_kv_tokens(&self, require_active_usage: bool) -> Option<u64> {
+    pub fn sum_active_kv_tokens(&self) -> Option<u64> {
         self.loads.iter().try_fold(0u64, |sum, rank| {
-            Some(sum.saturating_add(rank.active_kv_tokens(require_active_usage)?))
+            Some(sum.saturating_add(rank.active_kv_tokens()?))
         })
     }
 
@@ -2243,11 +2234,29 @@ impl WorkerLoadResponse {
     /// `(running + decode_transfer_reqs) * mean_prefill_tokens` so unchanged
     /// transfers on a quiet rank are neither double-charged nor dropped below
     /// the per-request fallback.
-    pub fn fresh_decode_transfer_reqs(&self, require_active_usage: bool) -> u64 {
+    pub fn fresh_decode_transfer_reqs(&self) -> u64 {
         self.loads
             .iter()
-            .map(|rank| u64::from(rank.fresh_decode_transfer_reqs(require_active_usage)))
+            .map(|rank| u64::from(rank.fresh_decode_transfer_reqs()))
             .sum()
+    }
+
+    /// Effective sample instant for releasing worker-wide dispatch credit
+    /// against this report: the oldest participating rank's `sampled_at` when
+    /// ranks carry per-rank push timestamps (clamped at `<= report_sampled_at`),
+    /// or `report_sampled_at` for single-rank and polled reports.
+    ///
+    /// An unpinned multi-rank worker's `report.sampled_at` advances on every
+    /// rank's heartbeat, so releasing credit at `report.sampled_at` can drop a
+    /// dispatch routed to a rank whose own snapshot is still older than the
+    /// dispatch. Using the oldest participating rank's sample keeps pending
+    /// dispatches credited until every rank has reported past them.
+    pub fn credit_sampled_at(&self, report_sampled_at: std::time::Instant) -> std::time::Instant {
+        self.loads
+            .iter()
+            .filter_map(|rank| rank.sampled_at)
+            .min()
+            .map_or(report_sampled_at, |oldest| oldest.min(report_sampled_at))
     }
 
     /// Total non-evictable KV tokens held by active requests summed across all
@@ -2259,13 +2268,10 @@ impl WorkerLoadResponse {
     ///
     /// Summing across ranks matches `total_resident_tokens`, `running * p̄`,
     /// `queued_tokens`, and `since_poll_tokens` so multi-rank workers stay
-    /// continuous across poll releases. Set `require_active_usage` for runtimes
-    /// whose plain `token_usage` includes reclaimable cache unless
-    /// `active_token_usage` is populated (for example, legacy TokenSpeed
-    /// `GetLoad`).
-    pub fn total_active_kv_tokens(&self, require_active_usage: bool) -> Option<u64> {
+    /// continuous across poll releases.
+    pub fn total_active_kv_tokens(&self) -> Option<u64> {
         self.verified_dp_rank_count()?;
-        self.sum_active_kv_tokens(require_active_usage)
+        self.sum_active_kv_tokens()
     }
 
     /// Whether this response carries real absolute per-rank token counts
@@ -3287,6 +3293,8 @@ mod debug_tests {
 
     #[test]
     fn active_kv_tokens_handles_capacity_ratios_core_only_pushes_and_partial_ranks() {
+        use std::time::{Duration, Instant};
+
         use super::{LoadTelemetry, SchedulerLoadSnapshot, WorkerLoadResponse};
         // Ratio-only snapshot (no KV capacity) returns None.
         let ratio_only = SchedulerLoadSnapshot {
@@ -3296,7 +3304,7 @@ mod debug_tests {
             token_usage: 0.5,
             ..Default::default()
         };
-        assert_eq!(ratio_only.active_kv_tokens(false), None);
+        assert_eq!(ratio_only.active_kv_tokens(), None);
 
         // SGLang/vLLM style: active_token_usage omitted, derived from
         // token_usage * max_total_num_tokens.
@@ -3307,10 +3315,7 @@ mod debug_tests {
             token_usage: 136_557.0 / 220_783.0,
             ..Default::default()
         };
-        assert_eq!(sglang_busy.active_kv_tokens(false), Some(136_557));
-        // Resident-only telemetry (active_token_usage == None) is unavailable
-        // when the runtime requires explicit active_token_usage (legacy TokenSpeed).
-        assert_eq!(sglang_busy.active_kv_tokens(true), None);
+        assert_eq!(sglang_busy.active_kv_tokens(), Some(136_557));
 
         // Idle SGLang radix-cached rank reports token_usage = 0.0 (excluding
         // evictable cache), yielding 0 active KV tokens.
@@ -3322,7 +3327,7 @@ mod debug_tests {
             token_usage: 0.0,
             ..Default::default()
         };
-        assert_eq!(idle_cached.active_kv_tokens(false), Some(0));
+        assert_eq!(idle_cached.active_kv_tokens(), Some(0));
 
         // Decode transfer-queue occupancy stays visible even on a core-only
         // event push that clears disaggregation telemetry while running and
@@ -3337,10 +3342,10 @@ mod debug_tests {
             kept: LoadTelemetry::USED_TOKENS | LoadTelemetry::DISAGGREGATION,
             ..Default::default()
         };
-        assert_eq!(transfer_core_only.active_kv_tokens(false), Some(260_000));
+        assert_eq!(transfer_core_only.active_kv_tokens(), Some(260_000));
 
-        // TokenSpeed style: active_token_usage excludes reclaimable prefix cache.
-        let tokenspeed = SchedulerLoadSnapshot {
+        // Explicit `active_token_usage` excludes reclaimable prefix cache.
+        let active_ratio = SchedulerLoadSnapshot {
             num_running_reqs: 1,
             num_used_tokens: 200_000,
             max_total_num_tokens: 200_000,
@@ -3348,22 +3353,22 @@ mod debug_tests {
             active_token_usage: Some(0.25),
             ..Default::default()
         };
-        assert_eq!(tokenspeed.active_kv_tokens(true), Some(50_000));
+        assert_eq!(active_ratio.active_kv_tokens(), Some(50_000));
 
-        // Idle TokenSpeed prefix-cached rank reports active_token_usage = 0.0.
-        let tokenspeed_idle = SchedulerLoadSnapshot {
+        // Idle cached rank reporting active_token_usage = 0.0 yields 0.
+        let active_ratio_idle = SchedulerLoadSnapshot {
             num_running_reqs: 0,
             active_token_usage: Some(0.0),
-            ..tokenspeed.clone()
+            ..active_ratio.clone()
         };
-        assert_eq!(tokenspeed_idle.active_kv_tokens(true), Some(0));
+        assert_eq!(active_ratio_idle.active_kv_tokens(), Some(0));
 
         // NaN active_token_usage or NaN token_usage yields None.
         let nan_active = SchedulerLoadSnapshot {
             active_token_usage: Some(f64::NAN),
-            ..tokenspeed.clone()
+            ..active_ratio.clone()
         };
-        assert_eq!(nan_active.active_kv_tokens(true), None);
+        assert_eq!(nan_active.active_kv_tokens(), None);
 
         // Core-only pushed record after an idle heartbeat retains stale
         // `num_used_tokens = 0` while carrying fresh `token_usage`: stays
@@ -3378,33 +3383,41 @@ mod debug_tests {
             kept_used_tokens_age_ms: Some(500),
             ..Default::default()
         };
-        assert_eq!(idle_to_busy_kept.active_kv_tokens(false), Some(45_000));
+        assert_eq!(idle_to_busy_kept.active_kv_tokens(), Some(45_000));
         let json = serde_json::to_string(&idle_to_busy_kept).unwrap();
         let stacked: SchedulerLoadSnapshot = serde_json::from_str(&json).unwrap();
         assert!(stacked.kept.is_empty());
-        assert_eq!(stacked.active_kv_tokens(false), Some(45_000));
+        assert_eq!(stacked.active_kv_tokens(), Some(45_000));
 
         // NaN token_usage without active_token_usage yields None.
         let nan_usage = SchedulerLoadSnapshot {
             token_usage: f64::NAN,
             ..idle_to_busy_kept
         };
-        assert_eq!(nan_usage.active_kv_tokens(false), None);
+        assert_eq!(nan_usage.active_kv_tokens(), None);
 
         // Multi-rank sum matches worker-total work units (`running * p̄`,
         // `since_poll_tokens`), while rejecting incomplete reports, duplicate
         // rank IDs, unverified pushed rank counts, and nested gateway fleet
         // rollups (`worker.is_some()`).
-        let mut tokenspeed_rank1 = tokenspeed.clone();
-        tokenspeed_rank1.dp_rank = 1;
+        let mut active_ratio_rank1 = active_ratio.clone();
+        active_ratio_rank1.dp_rank = 1;
         let two_ranks = WorkerLoadResponse {
             dp_rank_count: 2,
-            loads: vec![sglang_busy.clone(), tokenspeed_rank1],
+            loads: vec![sglang_busy.clone(), active_ratio_rank1],
             ..Default::default()
         };
         assert_eq!(two_ranks.verified_dp_rank_count(), Some(2));
-        assert_eq!(two_ranks.total_active_kv_tokens(false), Some(186_557));
-        assert_eq!(two_ranks.total_active_kv_tokens(true), None);
+        assert_eq!(two_ranks.total_active_kv_tokens(), Some(186_557));
+
+        // Credit release cutoff uses the oldest participating rank's sample.
+        let t_now = Instant::now();
+        let t_old = t_now - Duration::from_secs(2);
+        let mut multi_stamped = two_ranks.clone();
+        multi_stamped.loads[0].sampled_at = Some(t_old);
+        multi_stamped.loads[1].sampled_at = Some(t_now);
+        assert_eq!(multi_stamped.credit_sampled_at(t_now), t_old);
+        assert_eq!(two_ranks.credit_sampled_at(t_now), t_now);
 
         // Duplicate rank IDs must not multiply summed active KV or drain rate.
         let duplicate_ranks = WorkerLoadResponse {
@@ -3413,7 +3426,7 @@ mod debug_tests {
             ..Default::default()
         };
         assert_eq!(duplicate_ranks.verified_dp_rank_count(), None);
-        assert_eq!(duplicate_ranks.total_active_kv_tokens(false), None);
+        assert_eq!(duplicate_ranks.total_active_kv_tokens(), None);
 
         // Unverified pushed rank coverage must leave active KV unset.
         let unverified = WorkerLoadResponse {
@@ -3421,7 +3434,7 @@ mod debug_tests {
             ..two_ranks
         };
         assert_eq!(unverified.verified_dp_rank_count(), None);
-        assert_eq!(unverified.total_active_kv_tokens(false), None);
+        assert_eq!(unverified.total_active_kv_tokens(), None);
 
         // Fresh transfer-queue count applies only when active KV > 0 and is
         // skipped on JSON round-trips (stacked gateways).
@@ -3429,22 +3442,22 @@ mod debug_tests {
             decode_transfer_queue_reqs: 3,
             ..transfer_core_only.clone()
         };
-        assert_eq!(transfer_fresh.fresh_decode_transfer_reqs(false), 3);
+        assert_eq!(transfer_fresh.fresh_decode_transfer_reqs(), 3);
         let transfer_zero_kv = SchedulerLoadSnapshot {
             token_usage: 0.0,
             ..transfer_fresh.clone()
         };
-        assert_eq!(transfer_zero_kv.fresh_decode_transfer_reqs(false), 0);
+        assert_eq!(transfer_zero_kv.fresh_decode_transfer_reqs(), 0);
         let transfer_json = serde_json::to_string(&transfer_fresh).unwrap();
         let transfer_stacked: SchedulerLoadSnapshot = serde_json::from_str(&transfer_json).unwrap();
-        assert_eq!(transfer_stacked.fresh_decode_transfer_reqs(false), 0);
+        assert_eq!(transfer_stacked.fresh_decode_transfer_reqs(), 0);
 
         let partial = WorkerLoadResponse {
             dp_rank_count: 2,
             loads: vec![sglang_busy.clone()],
             ..Default::default()
         };
-        assert_eq!(partial.total_active_kv_tokens(false), None);
+        assert_eq!(partial.total_active_kv_tokens(), None);
 
         let mut fleet_rank = sglang_busy.clone();
         fleet_rank.worker = Some("http://decode-1:8000".to_string());
@@ -3453,7 +3466,7 @@ mod debug_tests {
             loads: vec![fleet_rank],
             ..Default::default()
         };
-        assert_eq!(fleet_rollup.total_active_kv_tokens(false), None);
+        assert_eq!(fleet_rollup.total_active_kv_tokens(), None);
 
         // Single-rank or rank-pinned worker equals the rank's exact active KV.
         let single_rank = WorkerLoadResponse {
@@ -3461,6 +3474,6 @@ mod debug_tests {
             loads: vec![sglang_busy],
             ..Default::default()
         };
-        assert_eq!(single_rank.total_active_kv_tokens(false), Some(136_557));
+        assert_eq!(single_rank.total_active_kv_tokens(), Some(136_557));
     }
 }
