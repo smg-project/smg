@@ -179,7 +179,16 @@ impl Ring {
     }
 
     /// The id of the member a walk names by `index`.
-    fn member_id(&self, index: u32) -> Option<WorkerId> {
+    ///
+    /// ```
+    /// use smg_grand_central::{engine::WorkerId, policies::consistent_hashing::{Ring, WalkStep}};
+    ///
+    /// let mut ring = Ring::new();
+    /// ring.add(WorkerId(7), 7);
+    /// let owner = ring.walk(1, |member| WalkStep::Take(ring.member_id(member)));
+    /// assert_eq!(owner, Some(Some(WorkerId(7))));
+    /// ```
+    pub fn member_id(&self, index: u32) -> Option<WorkerId> {
         self.members.get(index as usize).copied()
     }
 

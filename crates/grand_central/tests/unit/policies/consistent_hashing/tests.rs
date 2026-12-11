@@ -31,7 +31,10 @@ fn ring_of(n: u64) -> Ring {
 
 /// The owner of a key: the first member clockwise from its position.
 fn owner_of(ring: &Ring, key: u64) -> Option<WorkerId> {
-    ring.walk(key, |member| WalkStep::Take(ring.members[member as usize]))
+    ring.walk(key, |member| match ring.member_id(member) {
+        Some(id) => WalkStep::Take(id),
+        None => WalkStep::Skip,
+    })
 }
 
 fn owner(ring: &Ring, key: u64) -> WorkerId {
