@@ -47,10 +47,8 @@ pub enum MembershipWriteOutcome {
 pub enum MembershipWriteRefused {
     /// Another registrant's row, named by its registrant.
     NotRegistrant(String),
-    /// A fact the door does not take, or the row past its size. A fact is
-    /// refused past its bound, under a key that is not the call's URL, or,
-    /// at the controller's door, when its log does not carry it to a standby
-    /// or when it states a host-local wire and names no gateway.
+    /// A fact past its bound, the row past its size, a key that is not the call's URL, or a fact
+    /// the door's own rules refuse (`Turn::room`: at the controller, its log and wire rules).
     Past(FactPastBound),
     /// No row stands under the URL.
     Absent,
@@ -58,9 +56,8 @@ pub enum MembershipWriteRefused {
     NotLeading(String),
     /// Another writer moved the row under the call.
     Moved,
-    /// A row stands where an add expects none: under a URL it states, or
-    /// one it would retire. The rows of the same add, tried again, are not
-    /// such rows ([`Precondition::Absent`]).
+    /// A row, whoever made it, stands under a URL an add states or would retire. The rows of
+    /// the same add, tried again, are not such rows ([`Precondition::Absent`]).
     Stands,
     /// The row a replacement names is draining: its removal takes the
     /// worker.
@@ -90,26 +87,18 @@ pub enum Remover<'a> {
 /// holds, its facts are laid by one rule whatever it expects: an absent URL
 /// is registered, and a standing row is left, changed in place or replaced
 /// as its facts say.
+///
+/// A lead lost between two rows of an add keeps the rows written before it. The same add tried
+/// again lays the rest where every row standing under a URL it states is its maker's with equal
+/// facts and a row is left to write: the standing rows answer unmoved, the others are registered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Precondition {
-    /// Nothing: an add. A row standing under a URL it states, or one the
-    /// registration would retire, refuses it whole
-    /// ([`MembershipWriteRefused::Stands`]), whoever made the row.
-    ///
-    /// One standing is the add's own. A lead lost between two rows leaves
-    /// the rows written before it, and the same add tried again lays the
-    /// rest: every row that stands under a URL it states is its maker's
-    /// and states equal facts, and a row is left to write. The standing
-    /// rows answer unmoved and the others are registered. An engine that
-    /// stands whole refuses the add, and so does a standing row that
-    /// differs or is another maker's.
+    /// Nothing: an add. Any row it would retire, or under a URL it states but for a retried
+    /// add's own rows ([`Precondition`]), refuses it whole ([`MembershipWriteRefused::Stands`]).
     Absent,
-    /// The row its asker saw, at the revision it saw: a replacement by id,
-    /// which states that one row. No row refuses it
-    /// ([`MembershipWriteRefused::Absent`]), and so does another row or
-    /// revision ([`MembershipWriteRefused::Moved`]). A draining row refuses it
-    /// too ([`MembershipWriteRefused::Draining`]): its removal wins.
+    /// The row its asker saw, at that revision: a replacement by id of that row. A missing, moved
+    /// or draining row refuses it ([`MembershipWriteRefused`]); a draining row's removal wins.
     AtRevision(RowRevision),
     /// Anything: an upsert.
     Any,
@@ -152,16 +141,11 @@ pub(crate) struct Stated<'a> {
 
 /// The membership writer a host hands its registration and removal steps.
 pub trait MembershipWriter: Send + Sync + 'static {
-    /// Lay a registration's facts under `url`, over what it expects to
-    /// stand there. The callback states facts for `url` during the door's
-    /// turn and must leave writes to the door. Facts whose key is not `url`
-    /// are refused: the maker was asked of the row under `url`, and the
-    /// store writes by the facts' key. The door states the row's event
-    /// signal itself, by the generation in force, whatever the facts state.
-    ///
-    /// This is the write of one row by the row's own rule. It holds no rule
-    /// of the engine's other rows and no row leaves with it: a worker's
-    /// rows are registered through [`found_rows`](Self::found_rows).
+    /// Lay a registration's facts under `url` by that row's own rule alone: no rule of the engine's
+    /// other rows, and no row leaves ([`found_rows`](Self::found_rows) holds both). The callback
+    /// runs in the door's turn and must leave writes to the door. Facts keyed other than `url` are
+    /// refused: the maker was asked of the row under `url`, but the store writes by the facts' key.
+    /// The door states the row's event signal by the generation in force, whatever the facts state.
     fn found(
         &self,
         maker: &Registrant,
@@ -170,39 +154,21 @@ pub trait MembershipWriter: Send + Sync + 'static {
         state: &dyn Fn(Option<&WorkerFacts>) -> WorkerFacts,
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused>;
 
-    /// Lays the rows one registration states of one engine, each with the
-    /// worker its registration built, over what it expects to stand. A
-    /// row's URL is its worker's, and its facts are the ones the worker
-    /// states over the standing row ([`facts`]), by the
-    /// write's verb.
-    /// The engine is the one the rows' own facts state, so no caller names
-    /// it another way.
+    /// Lay the rows one registration states of one engine (the one their facts state), each under
+    /// its worker's URL with the facts it states over the row there ([`facts`](super::facts)).
+    /// Every door reads `over`'s verb ([`Over`]): a replacement by id states its thresholds whole,
+    /// and any other write keeps the standing row's where the worker states none.
     ///
-    /// A registration is held whole: each row to the rule of
-    /// [`found`](Self::found), the rows together to the engine's full
-    /// width, and the engine's rows it does not state leave with it. The
-    /// rows are one a rank, each under its rank's URL, or one row under the
-    /// engine's own URL that states no rank. That one row is the engine
-    /// whole at any width it states: a worker that serves several engines
-    /// over one connection states their count. Every check holds before
-    /// the first write, so a refusal of a row or of the group writes
-    /// nothing. At a door whose lead can move, the term is asked ahead of
-    /// each row's write and each removal: a lead lost between two of them
-    /// refuses there ([`MembershipWriteRefused::NotLeading`]), and what was
-    /// written before it stands. An upsert lays the rest, and so does the same
-    /// add tried again ([`Precondition::Absent`]). A guarded write
-    /// ([`Precondition::AtRevision`]) states the one row its asker saw and
-    /// changes it where it stands, by that row's own rule.
-    ///
-    /// A door writes the facts alone, and its host's holder builds each
-    /// object from its row. A door over a door passes the call on.
-    ///
-    /// `over` names the object a guarded write replaces, by the write's
-    /// verb ([`Over`]). Every door reads the verb: a replacement by id
-    /// states its thresholds whole, and any other write keeps the standing
-    /// row's where a built worker states none.
-    ///
-    /// [`facts`]: super::facts
+    /// # Invariants
+    /// - Each row holds to [`found`](Self::found)'s rule, the rows together to the engine's full
+    ///   width, and the engine's rows the registration does not state leave with it.
+    /// - Rows are one a rank under its rank's URL, or one unranked row under the engine's URL: the
+    ///   engine whole at any width it states (one connection serving several engines states it).
+    /// - Every check holds before the first write: a refused row or group writes nothing.
+    /// - Where the lead can move, the term is asked before each write and removal. A lost lead
+    ///   refuses there; what was written stands, and an upsert or a retried add lays the rest.
+    /// - A guarded write ([`Precondition::AtRevision`]) states the one row its asker saw and
+    ///   changes it where it stands, by that row's own rule.
     fn found_rows(
         &self,
         maker: &Registrant,
@@ -260,12 +226,10 @@ pub(crate) trait Turn {
     /// Every row whose facts name `engine`, as [`Self::row`] reads one.
     fn rows_of(&self, engine: &str) -> Vec<WorkerRow>;
 
-    /// The turn's write of a registration's facts: a door with a holder
-    /// decides it over its worker objects
-    /// ([`Objects::upsert`](super::Objects::upsert)). `None` where another
-    /// writer moved the row under the turn. A turn under a term hands it
-    /// on with the write, and answers `None` too where the log left the
-    /// term ahead of the row's event: the routine then asks
+    /// The turn's write of a registration's facts: a door with a holder decides it over its worker
+    /// objects ([`Objects::upsert`](super::Objects::upsert)). `None` where another writer moved the
+    /// row under the turn. A turn under a term hands it on with the write, and answers `None` too
+    /// where the log left the term ahead of the row's event: the routine then asks
     /// [`Self::check_term`].
     fn upsert(&self, facts: WorkerFacts, maker: Registrant) -> Option<MembershipChange>;
 
@@ -273,25 +237,17 @@ pub(crate) trait Turn {
     /// registration.
     fn remove(&self, id: WorkerId, revision: u64) -> Option<MembershipChange>;
 
-    /// The turn's connect signal for the row `id`, read at `revision`, a
-    /// row whose checks are off: ready at once, unless it drains or is
-    /// ready. A door with a holder writes it on the row's worker object,
-    /// and the store is told. A turn under a term hands it on with the
-    /// status: the store's journal compares it where the status's event
-    /// takes its place, and nothing is written where the log has left it
-    /// ([`Objects::connect_row_under`](super::Objects::connect_row_under)).
-    /// A registration of equal facts sends it too, where its row waits for
-    /// it still ([`awaits_connect`]). A controller's own writer is its
-    /// second sender: behind the write of a registration that built its
-    /// worker, for the row that write registered, checked or not.
+    /// The turn's connect signal for the row `id`, read at `revision`: ready at once, unless it
+    /// drains or is ready; under a term, nothing is written where the log has left that term
+    /// ([`Objects::connect_row_under`](super::Objects::connect_row_under)). Sent to a row whose
+    /// checks are off, again by a registration of equal facts where it waits ([`awaits_connect`]),
+    /// and by a controller's writer to each row it registered for a built worker, checked or not.
     fn connect(&self, id: WorkerId, revision: u64);
 
-    /// The turn's drain of the row `id`, read at `revision`, as
-    /// [`Self::connect`] writes a status
-    /// ([`Objects::drain_row_under`](super::Objects::drain_row_under)).
-    /// Whether the row moved: `false` where another writer moved it under
-    /// the turn, and where the log left the turn's term ahead of the
-    /// status's event.
+    /// The turn's drain of the row `id`, read at `revision`, as [`Self::connect`] writes a status
+    /// ([`Objects::drain_row_under`](super::Objects::drain_row_under)). Whether the row moved:
+    /// `false` where another writer moved it under the turn, and where the log left the turn's
+    /// term ahead of the status's event.
     fn drain(&self, id: WorkerId, revision: u64) -> bool;
 
     /// Check the term ahead of a write. A registration asks before each
@@ -483,27 +439,17 @@ fn ready_row(
     Ok((facts, laid))
 }
 
-/// The third fact a registration's door states itself, beside a row's
-/// stream and its life: the KV transfer engine id `standing` holds, where
-/// the registration is silent of it and stays in the row's life. A row
-/// holds the id its worker's engine reported last: a registration that read
-/// one states it, and a controller's health adapter writes the one a
-/// probe's read gave. A registrant's silence is no word against it, so the
-/// row keeps its label, and a registration of facts that are equal but for
-/// that silence writes nothing.
+/// Keep the KV transfer engine id `standing` holds where the registration is silent of it and
+/// stays in the row's life. The row holds the id its engine reported last (stated by a
+/// registration that read one, or written from a probe's read), so silence keeps the label, and
+/// facts equal but for that silence write nothing. Every comparison of a registration with the
+/// standing row is made behind this call: one made without it would read silence as a change.
 ///
-/// Every comparison of a registration with the row that stands is made
-/// behind this call: the host door's ([`ready_row`]), and a served
-/// controller's registration call, for one row and for each rank. One that
-/// compared without it would read a silent registration as a change.
-///
-/// A registration that states the label writes it, another value and an
-/// empty one alike: an empty one names none, so a registrant clears the id
-/// by stating it empty. A registration that starts another life takes its
-/// own labels whole: a health loop reads that object's engine where the
-/// object starts not ready. Where the row would pass a bound with the kept
-/// label, the registration's own labels stand: no registration is refused
-/// for a label it did not state.
+/// A registration that states the label writes it, an empty one too: an empty one names none,
+/// so stating it empty clears the id. One that starts another life takes its own labels whole:
+/// a health loop reads that object's engine where the object starts not ready. Where the kept
+/// label would pass a bound, the registration's own labels stand: no registration is refused for
+/// a label it did not state.
 pub(crate) fn keep_engine_id(facts: &mut WorkerFacts, standing: &WorkerRow, maker: &Registrant) {
     if facts.labels.contains_key(KV_ENGINE_ID_LABEL) {
         return;
@@ -522,16 +468,10 @@ pub(crate) fn keep_engine_id(facts: &mut WorkerFacts, standing: &WorkerRow, make
     }
 }
 
-/// What an add meets, over the rows it states. An add writes no row that
-/// stands, and one standing is its own: a lead lost between two rows leaves
-/// the rows written before it, and the same add tried again lays the rest.
-/// It is the same add where every standing row is its maker's and would
-/// answer unmoved, and a row is left to write. An engine that stands whole,
-/// another maker's row and a row whose facts differ refuse it, the same
-/// whoever made the row.
-///
-/// The rule reads what stands and nothing of a first attempt, so it holds
-/// at the next leader's door too.
+/// The add's rule over the rows it states ([`Precondition`]): each standing row must be its
+/// maker's and answer unmoved, and a row must be left to write; otherwise
+/// [`MembershipWriteRefused::Stands`], whoever made the row. The rule reads what stands and
+/// nothing of a first attempt, so it holds at the next leader's door too.
 fn same_add(
     turn: &impl Turn,
     maker: &Registrant,
@@ -663,11 +603,9 @@ pub(crate) fn lay_ready(
         }
     }
 
-    // Every standing row of the engine that the registration does not
-    // state leaves with it: the ranks a narrower worker no longer has, the
-    // plain row of one that comes back ranked, the ranks of one that comes
-    // back plain, and a rank left above ranks that were removed. The rows
-    // are the engine's by their own fact, whatever their keys read as.
+    // Every standing row of the engine the registration does not state leaves with it: ranks a
+    // narrower worker lost, a plain row now ranked, ranks now plain, a rank left above removed
+    // ones. The rows are the engine's by their own fact, whatever their keys read as.
     let mut left: Vec<_> = turn
         .rows_of(engine)
         .into_iter()
@@ -722,10 +660,9 @@ fn write_row(
     match laid {
         None | Some((_, WorkerFactsChange::Another)) => facts.incarnation = turn.life()?,
         Some((id, WorkerFactsChange::Unmoved)) => {
-            // Equal facts write no row. A row that waits for its connect
-            // signal still is sent it again, with this turn's word. The
-            // facts are the row's own: a row that is checked waits for
-            // none, and is not read again.
+            // Equal facts write no row. A row still waiting for its connect signal is sent it
+            // again, with this turn's word. The facts are the row's own: a row that is checked
+            // waits for none, and is not read again.
             let waits = (!facts.health.probes).then(|| turn.row(id)).flatten();
             if let Some(row) = waits.filter(awaits_connect) {
                 turn.connect(row.id, row.revision);
