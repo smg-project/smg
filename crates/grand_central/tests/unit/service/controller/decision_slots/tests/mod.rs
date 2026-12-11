@@ -579,7 +579,6 @@ fn deciding(bed: &Bed) -> Deciding {
         index: 0,
         marked: None,
         shared: Arc::default(),
-        last_read: None,
     }
 }
 
@@ -1692,12 +1691,7 @@ fn constrained(
     frame
 }
 
-/// The counts a made decision can move are kept in parts, a decider's
-/// own at its index, so no line is written by two of them, and each is
-/// read whole. A model on each of the bed's two deciders, each with one
-/// member its gateway cannot dial, and each decider's first request
-/// with one block hash more than the view reads: a decision counts in
-/// its own decider's part, and deciders past the parts share one.
+/// Separate parts share no cache line. Further deciders share the existing parts in turn.
 #[tokio::test]
 async fn a_decider_counts_what_its_decisions_move_in_its_own_part() {
     let mut bed = leading([]);
@@ -1744,9 +1738,9 @@ async fn a_decider_counts_what_its_decisions_move_in_its_own_part() {
         ((1, 1), (2, 1))
     );
     assert_eq!((bed.counts.undialed(), bed.counts.hashes_cut()), (3, 2));
-    // A part stands on cache lines of its own, so two deciders' parts
-    // share none.
-    assert_eq!((size_of::<Part>(), align_of::<Part>()), (256, 128));
+    let (buckets, nanos) = bed.counts.answer_times(0);
+    assert_eq!((buckets[0], nanos), (3, 0), "all three sheds");
+    assert_eq!((size_of::<Part>(), align_of::<Part>()), (640, 128));
     let counts = DecideStats::default();
     for index in 0..PARTS + 2 {
         let part = counts.part(index);
