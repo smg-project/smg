@@ -35,6 +35,95 @@ fn ordinary_host() -> Arc<ProbingHost> {
     ProbingHost::new(false, ScriptedConnector::default())
 }
 
+/// Missing/null core fields retain extensions and use the card's provider;
+/// invalid siblings are isolated, and refresh preserves these defaults.
+#[test]
+fn model_metadata_defaults_and_refresh_are_provider_aware() {
+    use serde_json::json;
+
+    use super::super::model_list::{MAX_MODEL_OBJECTS_BYTES, MODEL_OBJECTS_LABEL};
+
+    for core in [
+        json!({}),
+        json!({"object": null, "created": null, "owned_by": null}),
+    ] {
+        let mut model = json!({"id": "served", "parent": null, "extra": [1, 2]});
+        model
+            .as_object_mut()
+            .unwrap()
+            .extend(core.as_object().unwrap().clone());
+        let labels = HashMap::from([(
+            MODEL_OBJECTS_LABEL.into(),
+            json!({"served": model, "broken": {"id": 42}}).to_string(),
+        )]);
+        let operator = ModelCard::new("served").with_provider(ProviderType::OpenAI);
+        let card = card_from_labels(Some(&operator), "served", &labels);
+        let object = serde_json::to_value(card.clone().into_model_object()).unwrap();
+        assert_eq!(
+            object,
+            json!({"id": "served", "object": "model", "created": 0,
+            "owned_by": "openai", "parent": null, "extra": [1, 2]})
+        );
+        let after = HashMap::from([(
+            MODEL_OBJECTS_LABEL.into(),
+            json!({"served": {"id": "served", "owned_by": "engine", "extra": 3}}).to_string(),
+        )]);
+        let (refreshed, changed) = model_card_for_labels(&card, &labels, &after);
+        assert!(changed.contains(&"upstream_model"));
+        assert_eq!(refreshed.into_model_object().owned_by, "engine");
+    }
+    let oversized = HashMap::from([(
+        MODEL_OBJECTS_LABEL.into(),
+        json!({"served": {"id": "served", "extra": "x".repeat(MAX_MODEL_OBJECTS_BYTES)}})
+            .to_string(),
+    )]);
+    assert!(card_from_labels(None, "served", &oversized)
+        .upstream_model
+        .is_none());
+}
+
+/// Explicit objects remain operator-owned even when initially equal to
+/// discovery; automatically discovered objects continue following refreshes.
+#[test]
+fn an_explicit_model_object_equal_to_discovery_survives_refresh() {
+    use serde_json::json;
+
+    use super::super::model_list::MODEL_OBJECTS_LABEL;
+
+    let original = json!({"id": "m", "object": "model", "created": 1,
+        "owned_by": "engine", "max_model_len": 4096});
+    let before = HashMap::from([(
+        MODEL_OBJECTS_LABEL.into(),
+        json!({"m": original}).to_string(),
+    )]);
+    let after = HashMap::from([(
+        MODEL_OBJECTS_LABEL.into(),
+        json!({"m": {
+            "id": "m", "object": "model", "created": 2, "owned_by": "engine", "max_model_len": 8192
+        }})
+        .to_string(),
+    )]);
+    let discovered = card_from_labels(None, "m", &before);
+    let operator = discovered.clone();
+    let explicit = card_from_labels(Some(&operator), "m", &before);
+    assert!(explicit.upstream_model_is_override);
+    // The provenance survives transport/storage of the worker's model card.
+    let explicit =
+        serde_json::from_value::<ModelCard>(serde_json::to_value(explicit).unwrap()).unwrap();
+    let (kept, changed) = model_card_for_labels(&explicit, &before, &after);
+    assert!(!changed.contains(&"upstream_model"));
+    assert_eq!(
+        serde_json::to_value(kept.into_model_object()).unwrap(),
+        original
+    );
+    let (updated, changed) = model_card_for_labels(&discovered, &before, &after);
+    assert!(changed.contains(&"upstream_model"));
+    assert_eq!(
+        updated.into_model_object().extensions["max_model_len"],
+        8192
+    );
+}
+
 #[tokio::test]
 async fn a_host_with_no_gateway_type_creates_a_worker() {
     let host = ordinary_host();

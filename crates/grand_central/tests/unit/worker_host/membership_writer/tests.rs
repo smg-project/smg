@@ -80,6 +80,7 @@ mod encode;
 mod engine_id;
 mod expectations;
 mod lives;
+mod model_metadata;
 mod ranks;
 mod references;
 mod removal;

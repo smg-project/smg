@@ -538,8 +538,10 @@ pub fn model_card_for_labels(
     labels_before: &HashMap<String, String>,
     labels_now: &HashMap<String, String>,
 ) -> (ModelCard, Vec<&'static str>) {
-    let before = card_from_labels(None, &card.id, labels_before);
-    let now = card_from_labels(None, &card.id, labels_now);
+    let mut before = card_from_labels(None, &card.id, labels_before);
+    let mut now = card_from_labels(None, &card.id, labels_now);
+    before.upstream_model = model_object_from_labels(&card.id, labels_before, card.owned_by());
+    now.upstream_model = model_object_from_labels(&card.id, labels_now, card.owned_by());
     let mut next = card.clone();
     let mut changed = Vec::new();
     macro_rules! follow {
@@ -561,7 +563,40 @@ pub fn model_card_for_labels(
         tool_parser,
         reasoning_parser,
     );
+    if !card.upstream_model_is_override {
+        follow!(upstream_model);
+    }
     (next, changed)
+}
+
+/// Read only the requested model, defaulting absent/null core fields from its card.
+/// Invalid sibling objects and oversized labels cannot affect the selected model.
+fn model_object_from_labels(
+    model_id: &str,
+    labels: &HashMap<String, String>,
+    owned_by: &str,
+) -> Option<crate::models::ModelObject> {
+    labels
+        .get(super::model_list::MODEL_OBJECTS_LABEL)
+        .filter(|raw| raw.len() <= super::model_list::MAX_MODEL_OBJECTS_BYTES)
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|mut models| models.as_object_mut()?.remove(model_id))
+        .and_then(|mut model| {
+            // Normalize only the selected object: an invalid sibling must not
+            // discard its metadata, and null core fields mean unspecified.
+            let fields = model.as_object_mut()?;
+            for (key, default) in [
+                ("object", serde_json::json!("model")),
+                ("created", serde_json::json!(0)),
+                ("owned_by", serde_json::json!(owned_by)),
+            ] {
+                let value = fields.entry(key).or_insert(serde_json::Value::Null);
+                if value.is_null() {
+                    *value = default;
+                }
+            }
+            serde_json::from_value(model).ok()
+        })
 }
 
 /// `operator_card` completed from the labels, or a card from the labels alone.
@@ -574,6 +609,12 @@ fn card_from_labels(
     let mut card = operator_card
         .cloned()
         .unwrap_or_else(|| ModelCard::new(model_id));
+
+    card.upstream_model_is_override =
+        operator_card.is_some_and(|card| card.upstream_model.is_some());
+    if card.upstream_model.is_none() {
+        card.upstream_model = model_object_from_labels(model_id, labels, card.owned_by());
+    }
 
     if let Some(mt) = labels.get("model_type") {
         card = card.with_hf_model_type(mt.clone());
