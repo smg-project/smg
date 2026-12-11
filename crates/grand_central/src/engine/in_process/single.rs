@@ -99,8 +99,8 @@ pub(super) enum Ahead {
     /// No pick decides the place; its whole decision reads only the seed and the
     /// instant, so a caller holding those runs it unmade ([`Loaded::decide_bare`]).
     Bare,
-    /// One pick decides the place but for its binding's admission charge. The placing
-    /// call charges a request it states itself, then picks ([`charged`]); any other is made.
+    /// One pick decides the place but for its binding's admission charge ([`charged`]); a request
+    /// the call does not state is made. No profile: carrying one costs every short-path caller.
     Charged,
     /// The request is made and takes the whole pass ([`decide`]).
     Made,
@@ -872,11 +872,11 @@ pub(super) fn decide_lent(
     decision
 }
 
-/// [`decide`]'s decision by the facts handed, the request's own or a retry's ([`retried`]):
-/// by the rows the key names where they answer, else the whole decision as `whole` states.
-/// A pin its rule keeps from the profile ([`lease_events::stages_hear`]), and any answer made
-/// ahead for a request named no holder, is returned as it stands; a pin that is the profile's
-/// own goes through the holders' lookup ([`handed_on`]). `RETRY` gives each caller an instance.
+/// [`decide`]'s decision by the facts handed, the request's own or a retry's ([`retried`]): by the
+/// rows the key names where they answer, else `whole`'s decision. A pin its rule keeps from the
+/// profile ([`lease_events::stages_hear`]), and any answer made ahead for a request named no
+/// holder, is returned as it stands; a pin that is the profile's own goes through the holders'
+/// lookup ([`handed_on`]). One instance per caller (`RETRY`) keeps a first attempt's code in line.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
