@@ -996,7 +996,7 @@ impl Generations {
     /// of the file: no count, which is the take's.
     pub(crate) fn shown(&self, document: Option<&[u8]>, format: Format) {
         let checked = document.map(|document| {
-            self.pass(self.standing(), document, format, Line::Claim)
+            self.look(self.standing(), document, format, Line::Claim)
                 .inspect_err(|rejected| {
                     debug!(%rejected, "policy spec file does not run on a standby: its take tells it");
                 })

@@ -391,17 +391,20 @@ fn a_start_lists_a_refused_generation_this_build_does_not_read() {
         #[cfg(feature = "controller")]
         {
             let read = generations.retained(5).expect("listed");
-            match read() {
-                Ok(Stored::Unread {
-                    generation: 5,
-                    document: stored,
-                    format: Format::Yaml,
-                    ..
-                }) => assert_eq!(stored, document),
-                Err(over) if document.len() > bound => {
+            match (document.len() > bound, read()) {
+                (
+                    false,
+                    Ok(Stored::Unread {
+                        generation: 5,
+                        document: stored,
+                        format: Format::Yaml,
+                        ..
+                    }),
+                ) => assert_eq!(stored, document),
+                (true, Err(over)) => {
                     assert!(over.to_string().contains("over the size bound"), "{over}");
                 }
-                other => panic!("generation 5 as stored: {other:?}"),
+                (_, other) => panic!("generation 5 as stored: {other:?}"),
             }
         }
         assert_eq!(
@@ -512,6 +515,57 @@ fn a_write_above_a_refused_last_number_is_refused_as_its_dry_run_is() {
         Ok(4)
     );
     assert_eq!(names(dir.path()), on_file);
+}
+
+/// An audit that composes the standing audit again is no change where the
+/// last number is taken: by a refused file above it, or by itself.
+#[test]
+fn an_audit_again_at_the_last_number_is_no_change() {
+    for standing_at_last in [false, true] {
+        let dir = on_disk(&[4], &[]);
+        let (_, first, _) = bound_logging(dir.path());
+        enforce(&first, RANDOM).expect("it runs");
+        let audit = |generations: &DocumentManager| {
+            generations
+                .audit("", LEAST_LOAD.into(), Format::Yaml)
+                .expect("no guard")
+                .ran
+        };
+        let (_, composed) = audit(&first).expect("it runs");
+        drop(first);
+        let last = dir.path().join(name_of(u64::MAX, "yaml"));
+        let number = if standing_at_last {
+            std::fs::rename(dir.path().join(name_of(6, "yaml")), &last).expect("renamed");
+            u64::MAX
+        } else {
+            std::fs::write(&last, UNKNOWN_FILTER).expect("the file");
+            6
+        };
+        let (store, generations, _) = bound_logging(dir.path());
+        assert_eq!(standing(&store), (number, Some(composed)));
+        assert_eq!(audit(&generations), Ok((number, composed)));
+        let refused = u64::from(!standing_at_last);
+        assert_eq!(generations.apply_counts(), applied(1, refused));
+    }
+}
+
+/// The refused count is the start's, whatever the read call lists, until
+/// a write runs above every number on file at the start.
+#[test]
+fn the_refused_count_is_the_starts_until_a_write_runs_above_it() {
+    let dir = on_disk(&[4], &[5, 6]);
+    let (_, generations, _) = bound_logging(dir.path());
+    // As where a refused file's time could not be read again for its listing.
+    generations
+        .on_file
+        .lock()
+        .retain(|retained| retained.persisted.generation != 6);
+    assert_eq!(generations.refused_above_standing(), 2);
+    assert_eq!(
+        enforce(&generations, RANDOM).map(|(number, _)| number),
+        Ok(7)
+    );
+    assert_eq!(generations.refused_above_standing(), 0);
 }
 
 /// A store with no generation that validates refuses the start, by the

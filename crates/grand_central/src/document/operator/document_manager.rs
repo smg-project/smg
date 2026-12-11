@@ -266,6 +266,14 @@ pub(crate) enum Line {
     Audit(Digest),
 }
 
+/// What a pass's caller does with its document: only one that runs under a
+/// new number takes one, so only its pass is refused where none is left.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Purpose {
+    Run,
+    Read,
+}
+
 /// What a write says of an audit's document that reads back as another
 /// than the one composed.
 const UNLIKE_COMPOSED: &str =
@@ -290,8 +298,16 @@ fn check(
     format: Format,
     rule: Line,
 ) -> Result<Checked, SpecRejected> {
-    check_keeping(validator, standing, standing.0, document, format, rule)
-        .map(|(checked, _)| checked)
+    check_keeping(
+        validator,
+        standing,
+        standing.0,
+        document,
+        format,
+        rule,
+        Purpose::Run,
+    )
+    .map(|(checked, _)| checked)
 }
 
 /// [`check`], with the document as read beside what the pass found, under
@@ -305,10 +321,11 @@ fn check_keeping(
     document: &[u8],
     format: Format,
     rule: Line,
+    purpose: Purpose,
 ) -> Result<(Checked, PolicySpec), SpecRejected> {
     let (mut spec, digest) = digested(document, format)?;
     // Where no number is left, a document that needs one is refused once
-    // it is known to be no standing document again.
+    // it is known to be no standing document again, and only where it runs.
     let next = next_number(taken).ok();
     let minted = next.unwrap_or(taken);
     let line = match rule {
@@ -374,7 +391,7 @@ fn check_keeping(
             });
         }
     }
-    if line == 0 && !matches!(rule, Line::Record(_)) {
+    if line == 0 && !matches!(rule, Line::Record(_)) && purpose == Purpose::Run {
         next_number(taken)?;
     }
     let checked = Checked {
@@ -513,8 +530,17 @@ pub(crate) fn pushed_against(
     let admitted = standing.engine().admitted();
     let alone = stages.states_hosts() && admitted.is_some_and(|admitted| admitted.alone());
     let stands = (standing.generation(), standing.digest().filter(|_| !alone));
-    let (checked, read) =
-        holding(|| check_keeping(validator, stands, stands.0, document, format, Line::Pushed))?;
+    let (checked, read) = holding(|| {
+        check_keeping(
+            validator,
+            stands,
+            stands.0,
+            document,
+            format,
+            Line::Pushed,
+            Purpose::Run,
+        )
+    })?;
     Ok((checked.next, read))
 }
 
@@ -574,6 +600,9 @@ pub struct DocumentManager {
     /// The highest number on file when a spec store was bound, refused
     /// generations among them; 0 where none is bound.
     highest_at_bind: AtomicU64,
+    /// How many generations above the one a spec store's bind ran it refused.
+    #[cfg(any(test, feature = "controller"))]
+    refused_at_bind: AtomicU64,
     applied: AtomicU64,
     rejected: AtomicU64,
 }
@@ -614,6 +643,8 @@ impl DocumentManager {
             on_file: Mutex::new(Vec::new()),
             held: Mutex::new(None),
             highest_at_bind: AtomicU64::new(0),
+            #[cfg(any(test, feature = "controller"))]
+            refused_at_bind: AtomicU64::new(0),
             applied: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
         }
@@ -772,7 +803,20 @@ impl DocumentManager {
         format: Format,
         rule: Line,
     ) -> Result<Checked, SpecRejected> {
-        self.pass_keeping(standing, document, format, rule)
+        self.pass_keeping(standing, document, format, rule, Purpose::Run)
+            .map(|(checked, _)| checked)
+    }
+
+    /// [`Self::pass`] of a document read for its digest and line alone.
+    #[cfg(feature = "controller")]
+    pub(crate) fn look(
+        &self,
+        standing: (u64, Option<Digest>),
+        document: &[u8],
+        format: Format,
+        rule: Line,
+    ) -> Result<Checked, SpecRejected> {
+        self.pass_keeping(standing, document, format, rule, Purpose::Read)
             .map(|(checked, _)| checked)
     }
 
@@ -784,6 +828,7 @@ impl DocumentManager {
         document: &[u8],
         format: Format,
         rule: Line,
+        purpose: Purpose,
     ) -> Result<(Checked, PolicySpec), SpecRejected> {
         let denied_headers: Vec<_> = self.denied_headers.iter().map(String::as_str).collect();
         let validator = (
@@ -792,7 +837,7 @@ impl DocumentManager {
             denied_headers.as_slice(),
         );
         let taken = self.taken(standing.0);
-        holding(|| check_keeping(validator, standing, taken, document, format, rule))
+        holding(|| check_keeping(validator, standing, taken, document, format, rule, purpose))
     }
 
     /// The highest number a write may not take: the standing one, or a
@@ -988,6 +1033,8 @@ impl DocumentManager {
         *self.on_file.lock() = on_file;
         let highest = kept.last().map_or(0, |persisted| persisted.generation);
         self.highest_at_bind.store(highest, Ordering::Relaxed);
+        let refused = u64::try_from(refused.len()).unwrap_or(u64::MAX);
+        self.refused_at_bind.store(refused, Ordering::Relaxed);
         // Set once: a second bind is refused above, under the door's lock.
         let _ = self.dir.set(dir.root());
         *applying = Some(dir);
@@ -1244,7 +1291,8 @@ impl DocumentManager {
         format: Format,
     ) -> Result<(Vec<u8>, Digest), SpecRejected> {
         let unguarded = (standing.0, None);
-        let (checked, audited) = self.pass_keeping(unguarded, document, format, Line::Next)?;
+        let (checked, audited) =
+            self.pass_keeping(unguarded, document, format, Line::Next, Purpose::Read)?;
         let (text, digest) = holding(|| {
             let (bytes, form) = stands;
             let stands = form.read(bytes)?;
@@ -1507,16 +1555,14 @@ impl DocumentManager {
         })
     }
 
-    /// How many generations on file stand above the standing one: those a
-    /// start refused, since every write runs above them.
+    /// How many generations a start refused above the one it ran, until the
+    /// store runs above every number on file at the bind: each write does.
     #[cfg(any(test, feature = "controller"))]
-    pub(crate) fn refused_above_standing(&self) -> usize {
-        let standing = self.generation();
-        let on_file = self.on_file.lock();
-        on_file
-            .iter()
-            .filter(|retained| retained.persisted.generation > standing)
-            .count()
+    pub(crate) fn refused_above_standing(&self) -> u64 {
+        if self.generation() > self.highest_at_bind.load(Ordering::Relaxed) {
+            return 0;
+        }
+        self.refused_at_bind.load(Ordering::Relaxed)
     }
 
     /// The generations on file as a refusal names them, under a spec store.

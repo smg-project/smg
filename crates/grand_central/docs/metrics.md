@@ -88,7 +88,7 @@ One keeps every pick or shed that is counted.
 ## The service's metrics
 
 The admin `/metrics` endpoint exports the following series.
-A spec source adds the three spec series.
+A spec source adds the four spec series.
 
 | Metric | What it measures |
 |---|---|

@@ -769,7 +769,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - Where no file runs, the spec store is not bound, and the refusal names the newest file and its reason.
 
 - Where a refused file holds the largest number a `u64` holds, no number is left: each change is refused as `no number is left`, its dry run too.
-  The running spec applied again is no change, and is answered.
+  The running spec applied again is no change, and is answered, as is an audit that composes it again.
+
+- To go on from there, stop the controller and move that file out of the store: the next start numbers above the files left.
 
 **A generation the store refuses behind its write.**
 
