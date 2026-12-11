@@ -164,7 +164,7 @@ fn a_block_size_that_moves_on_either_side_is_said_again() {
     assert!(gateways.unlike().is_empty(), "said once");
 }
 
-/// A model whose size of record left the tables is forgotten: its return
+/// A model whose size of record a pass found gone is forgotten: its return
 /// under the same two sizes is said again.
 #[test]
 fn a_model_whose_block_size_left_is_said_again_at_its_return() {

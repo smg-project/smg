@@ -823,19 +823,21 @@ impl Gateways {
     /// document's, each with the document's size and its own, where the
     /// sweep has not said those two yet: what a pass of the leader's sweep
     /// warns of, once a model. A model's size of record is the widest
-    /// that its workers' stored blocks stated, kept until the last of its
-    /// workers leaves. Until a first block is stored, it is the widest
-    /// size that a worker registered with. A request's
-    /// blocks are counted by the document's size, so they match no block
-    /// that a worker stores by another.
+    /// that its workers' stored blocks stated, kept until the model's last
+    /// events subscription ends. Until a first block is stored, it is the
+    /// widest size that a worker registered with. A request's blocks are
+    /// counted by the document's size, so they match no block that a
+    /// worker stores by another.
     ///
     /// The same two sizes say nothing again. A size that moves on either
-    /// side speaks again, and so does a model whose size left the tables
-    /// and came back. A document that reads no block says nothing and lets
-    /// go what the sweep said, so the next one that reads a block says its
-    /// sizes anew. The document is read whole: where one profile of it
-    /// reads a block, a model whose own binding reads none is said too. A
-    /// table that was handed no KV tables says nothing ([`Self::reading`]).
+    /// side speaks again, and so does a model whose size was gone at a pass
+    /// and came back. A model that leaves and returns between two passes,
+    /// with the same size, is not seen to leave. A document that reads no
+    /// block says nothing and lets go what the sweep said, so the next one
+    /// that reads a block says its sizes anew. The document is read whole:
+    /// where one profile of it reads a block, a model whose own binding
+    /// reads none is said too. A table that was handed no KV tables says
+    /// nothing ([`Self::reading`]).
     ///
     /// The pass takes no lock of the table. It reads the store's standing
     /// document and the tables' sizes once each, then makes what it said
