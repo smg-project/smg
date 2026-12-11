@@ -35,6 +35,7 @@ pub use error::{
 pub use media::{
     init_log_video_decode_timing, missing_video_decoder, FrameSampling, ImageFetchConfig,
     MediaConnector, MediaConnectorConfig, MediaSource, RawMedia, VideoFetchConfig,
+    MAX_LONG_SIDE_PIXEL_FACTOR,
 };
 pub use registry::{
     EncoderInputFormat, MediaItemInfo, MediaPartOrder, ModelMetadata, ModelProcessorSpec,
@@ -42,7 +43,8 @@ pub use registry::{
 };
 pub use tracker::{
     sample_fps_in_range, AsyncMultiModalTracker, FetchObserver, FetchOutcome, FetchReport,
-    FetchSourceKind, TrackerOutput,
+    FetchSourceKind, TrackerOutput, MAX_SAMPLE_FPS, MAX_VIDEO_LONG_SIDE, MIN_SAMPLE_FPS,
+    MIN_VIDEO_LONG_SIDE, VIDEO_LONG_SIDE_FACTOR,
 };
 pub use types::{
     AudioClip, AudioSource, EncoderFieldLayouts, FieldLayout, ImageDetail, ImageFrame, ImageSize,

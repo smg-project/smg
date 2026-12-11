@@ -763,15 +763,15 @@ fn video_fetch_config(
 }
 
 /// Lowest sampling rate MiniMax-M3 accepts for a video clip.
-pub(crate) const MIN_SAMPLE_FPS: f64 = 0.2;
+pub const MIN_SAMPLE_FPS: f64 = 0.2;
 /// Highest sampling rate MiniMax-M3 accepts for a video clip.
-pub(crate) const MAX_SAMPLE_FPS: f64 = 5.0;
+pub const MAX_SAMPLE_FPS: f64 = 5.0;
 /// Smallest per-frame long-side cap MiniMax-M3 accepts.
-pub(crate) const MIN_VIDEO_LONG_SIDE: u32 = 150;
+pub const MIN_VIDEO_LONG_SIDE: u32 = 150;
 /// Largest per-frame long-side cap MiniMax-M3 accepts.
-pub(crate) const MAX_VIDEO_LONG_SIDE: u32 = 3584;
+pub const MAX_VIDEO_LONG_SIDE: u32 = 3584;
 /// Vision patch factor the per-frame cap must align to.
-pub(crate) const VIDEO_LONG_SIDE_FACTOR: u32 = 28;
+pub const VIDEO_LONG_SIDE_FACTOR: u32 = 28;
 
 /// Whether `value` is a rate a video clip can be sampled at: a finite number
 /// inside the accepted range, bounds included.
