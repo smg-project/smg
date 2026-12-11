@@ -1898,8 +1898,24 @@ impl CacheAwarePolicy {
         let mut reported_sum = 0usize;
         let mut reported_count = 0usize;
         let mut min_backlog = u64::MAX;
-        {
-            let tally = loads_ref.map(|_| self.load_scorer.read_tally());
+        if loads_ref.is_none() {
+            for (idx, worker) in workers.iter().enumerate() {
+                let state = worker.routing_state();
+                let eligible = info.admits(state);
+                if cache_trace::enabled() && !eligible {
+                    cache_trace::gate(serde_json::json!({
+                        "phase": "eligibility", "worker": worker.redacted_url(),
+                        "load": state.load, "overloaded": state.overloaded,
+                        "eligible": false,
+                    }));
+                }
+                if eligible {
+                    healthy_indices.push(idx);
+                    local_sum += state.load;
+                }
+            }
+        } else {
+            let tally = self.load_scorer.read_tally();
             for (idx, worker) in workers.iter().enumerate() {
                 let state = worker.routing_state();
                 let eligible = info.admits(state);
@@ -1916,7 +1932,7 @@ impl CacheAwarePolicy {
                     healthy_indices.push(idx);
                     local_sum += state.load;
                     if let Some((fresh, since_tokens, since_reqs)) =
-                        fresh_rank_credit_for(loads_ref, worker.as_ref(), now, tally.as_ref())
+                        fresh_rank_credit_for(loads_ref, worker.as_ref(), now, Some(&tally))
                             .filter(|(fresh, _, _)| fresh.all_fresh)
                     {
                         reported_sum += effective_load(state.load, Some(fresh), since_reqs);
@@ -2036,8 +2052,7 @@ impl CacheAwarePolicy {
         let mut reported_count = 0usize;
         let mut min_backlog = u64::MAX;
         let mut rng = rand::rng();
-        {
-            let tally = loads_ref.map(|_| self.load_scorer.read_tally());
+        if loads_ref.is_none() {
             // Draws with replacement, repeats dropped: above twice the sample
             // size a repeat costs a slot and nothing else.
             for _ in 0..2 * FLEET_SAMPLE {
@@ -2053,8 +2068,25 @@ impl CacheAwarePolicy {
                     sample[sampled] = idx;
                     sampled += 1;
                     local_sum += state.load;
+                }
+            }
+        } else {
+            let tally = self.load_scorer.read_tally();
+            for _ in 0..2 * FLEET_SAMPLE {
+                if sampled == FLEET_SAMPLE {
+                    break;
+                }
+                let idx = rng.random_range(0..workers.len());
+                if sample[..sampled].contains(&idx) {
+                    continue;
+                }
+                let state = workers[idx].routing_state();
+                if info.admits(state) {
+                    sample[sampled] = idx;
+                    sampled += 1;
+                    local_sum += state.load;
                     if let Some((fresh, since_tokens, since_reqs)) =
-                        fresh_rank_credit_for(loads_ref, workers[idx].as_ref(), now, tally.as_ref())
+                        fresh_rank_credit_for(loads_ref, workers[idx].as_ref(), now, Some(&tally))
                             .filter(|(fresh, _, _)| fresh.all_fresh)
                     {
                         reported_sum += effective_load(state.load, Some(fresh), since_reqs);
@@ -2524,8 +2556,11 @@ impl CacheAwarePolicy {
     ) -> bool {
         let worker = workers[idx].as_ref();
         let local = worker.load();
-        let (report, since_reqs) = Self::spill_inputs(worker, spill, tally);
         let priced_held = if price_held { held_tokens } else { 0.0 };
+        if spill.loads.is_none() {
+            return self.over_count_pressure_gate(local as f64, spill.avg_local_load, priced_held);
+        }
+        let (report, since_reqs) = Self::spill_inputs(worker, spill, tally);
         if self.over_dual_count_gate(local, report, since_reqs, spill, priced_held) {
             return true;
         }
@@ -2562,10 +2597,13 @@ impl CacheAwarePolicy {
     ) -> bool {
         let worker = workers[selected].as_ref();
         let local = worker.load();
+        let priced_held = if price_held { held_tokens } else { 0.0 };
+        if spill.loads.is_none() && !cache_trace::enabled() {
+            return self.over_count_pressure_gate(local as f64, spill.avg_local_load, priced_held);
+        }
         let (report, since_reqs) = Self::spill_inputs(worker, spill, tally);
         let reported = report.map_or(0, reported_requests);
         let load = effective_load(local, report, since_reqs) as f64;
-        let priced_held = if price_held { held_tokens } else { 0.0 };
         let count_spill = self.over_dual_count_gate(local, report, since_reqs, spill, priced_held);
         let queued = reported_queued_tokens(report);
         let queue_spill = spill

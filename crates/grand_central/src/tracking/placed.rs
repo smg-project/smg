@@ -650,6 +650,7 @@ impl Placed {
     /// A worker picked by a classic policy together with an optional drop
     /// guard attached to its [`WorkerLoadGuard`] when the request is sent
     /// (or dropped immediately if the placement is abandoned unsent).
+    #[inline]
     pub fn with_classic_guard(
         worker: Arc<dyn Worker>,
         kept: Option<Box<dyn Any + Send + Sync>>,

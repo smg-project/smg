@@ -88,48 +88,19 @@ struct DispatchEntry {
 /// the tally exceeds the dispatches no report reflects by at most what one
 /// sealed entry holds.
 #[derive(Clone, Debug, Default)]
-struct SincePollDispatch {
-    tokens: u64,
-    requests: u64,
+struct ActiveDispatchTrack {
     active_tokens: u64,
     active_requests: u64,
-    /// Per-dispatch entries, oldest first (strictly increasing `id` and
-    /// monotonic `at` read under the tally's write guard). Folded entries
-    /// (indices 0 and 1 once past `SINCE_POLL_DISPATCHES_KEPT`) keep the
-    /// newest folded entry's `at` and `id` together with summed total and
-    /// active token/request counts.
     dispatches: VecDeque<DispatchEntry>,
-    /// The dispatches folded into the first entry and into the second,
-    /// beyond each entry's own. A fold lands in the first entry, or in the
-    /// second behind a sealed first, so every later entry is one dispatch.
-    folded: [u64; 2],
-    /// The oldest entry is a fold that a report's sample did not reach.
     sealed: bool,
 }
 
-impl SincePollDispatch {
-    /// Record one dispatch. A full history first folds its oldest entry
-    /// into the one behind it.
-    ///
-    /// Inlined into the decision explicitly: with the fold in its body the
-    /// inliner leaves it a call, which every dispatch then pays (measured
-    /// on the instruction count of one pick).
-    #[inline(always)]
+impl ActiveDispatchTrack {
     fn record(&mut self, at: Instant, id: u64, tokens: u64) {
-        debug_assert!(
-            self.dispatches.back().is_none_or(|last| last.at <= at),
-            "a dispatch recorded out of clock order"
-        );
-        // The token total stops at its type's bound and the entry takes what
-        // the total took, so the total stays the sum of the entries.
-        let tokens = tokens.min(u64::MAX - self.tokens);
-        self.tokens += tokens;
-        self.requests += 1;
+        let tokens = tokens.min(u64::MAX - self.active_tokens);
         self.active_tokens += tokens;
         self.active_requests += 1;
         if self.dispatches.len() >= SINCE_POLL_DISPATCHES_KEPT {
-            // A sealed fold stays first and takes no more: the entry behind
-            // it is the oldest one that folds.
             if self.sealed {
                 self.dispatches.swap(0, 1);
             }
@@ -141,11 +112,6 @@ impl SincePollDispatch {
                 next.tokens += old.tokens;
                 next.active_tokens += old.active_tokens;
                 next.active_requests += old.active_requests;
-                self.folded = if self.sealed {
-                    [self.folded[0], self.folded[1] + 1]
-                } else {
-                    [self.folded[0] + self.folded[1] + 1, 0]
-                };
             }
         }
         self.dispatches.push_back(DispatchEntry {
@@ -158,18 +124,11 @@ impl SincePollDispatch {
         });
     }
 
-    /// Mark the exact dispatch `id` (which received `tokens` credit) as
-    /// completed, removing its active token and request credit while leaving
-    /// all other in-flight dispatches and `credit_after`'s total history
-    /// untouched.
     fn complete(&mut self, id: u64, tokens: u64) {
         let idx = self.dispatches.partition_point(|entry| entry.id < id);
         let Some(entry) = self.dispatches.get_mut(idx) else {
             return;
         };
-        // Exact match on an unfolded entry (`min_id == id`), or inside a
-        // folded entry's `[min_id..=id]` range. Rejects IDs already released
-        // by a poll even after newer dispatches accumulate into a fold.
         if id < entry.min_id || entry.active_requests == 0 {
             return;
         }
@@ -180,14 +139,121 @@ impl SincePollDispatch {
         self.active_requests = self.active_requests.saturating_sub(1);
     }
 
+    fn release_through(&mut self, sampled_at: Instant) {
+        while let Some(front) = self.dispatches.front() {
+            if front.at > sampled_at {
+                if self.dispatches.len() >= 2 && !self.sealed {
+                    self.sealed = true;
+                }
+                break;
+            }
+            if let Some(entry) = self.dispatches.pop_front() {
+                self.active_tokens = self.active_tokens.saturating_sub(entry.active_tokens);
+                self.active_requests = self.active_requests.saturating_sub(entry.active_requests);
+                self.sealed = false;
+            }
+        }
+    }
+
+    fn outstanding_credit_after(&self, sampled_at: Instant) -> (u64, u64) {
+        let (mut tokens, mut requests) = (self.active_tokens, self.active_requests);
+        for entry in &self.dispatches {
+            if entry.at > sampled_at {
+                break;
+            }
+            tokens -= entry.active_tokens;
+            requests -= entry.active_requests;
+        }
+        (tokens, requests)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct SincePollDispatch {
+    tokens: u64,
+    requests: u64,
+    /// `(dispatched_at, tokens)` per entry, oldest first: the instant is
+    /// read under the tally's write guard, so the entries keep the clock's
+    /// order. An entry of several dispatches holds the last one's.
+    dispatches: VecDeque<(Instant, u64)>,
+    /// The dispatches folded into the first entry and into the second,
+    /// beyond each entry's own. A fold lands in the first entry, or in the
+    /// second behind a sealed first, so every later entry is one dispatch.
+    folded: [u64; 2],
+    /// The oldest entry is a fold that a report's sample did not reach.
+    sealed: bool,
+    /// Lazily allocated per-dispatch completion tracker used only when
+    /// `track_active_completions` is enabled (a sibling `CacheAwarePolicy`
+    /// with a wired load feed). Kept out-of-line so dark fleets and plain
+    /// `least_load` preserve the compact 24-byte `dispatches` ring buffer.
+    active: Option<Box<ActiveDispatchTrack>>,
+}
+
+impl SincePollDispatch {
+    /// Record one dispatch. A full history first folds its oldest entry
+    /// into the one behind it.
+    ///
+    /// Inlined into the decision explicitly: with the fold in its body the
+    /// inliner leaves it a call, which every dispatch then pays (measured
+    /// on the instruction count of one pick).
+    #[inline(always)]
+    fn record(&mut self, at: Instant, tokens: u64) {
+        debug_assert!(
+            self.dispatches.back().is_none_or(|&(last, _)| last <= at),
+            "a dispatch recorded out of clock order"
+        );
+        // The token total stops at its type's bound and the entry takes what
+        // the total took, so the total stays the sum of the entries.
+        let tokens = tokens.min(u64::MAX - self.tokens);
+        self.tokens += tokens;
+        self.requests += 1;
+        if self.dispatches.len() >= SINCE_POLL_DISPATCHES_KEPT {
+            // A sealed fold stays first and takes no more: the entry behind
+            // it is the oldest one that folds.
+            if self.sealed {
+                self.dispatches.swap(0, 1);
+            }
+            let oldest = self.dispatches.pop_front();
+            if let (Some((_, held)), Some((_, next_held))) =
+                (oldest, self.dispatches.get_mut(usize::from(self.sealed)))
+            {
+                *next_held += held;
+                self.folded = if self.sealed {
+                    [self.folded[0], self.folded[1] + 1]
+                } else {
+                    [self.folded[0] + self.folded[1] + 1, 0]
+                };
+            }
+        }
+        self.dispatches.push_back((at, tokens));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_active(&mut self, at: Instant, id: u64, tokens: u64) {
+        self.active
+            .get_or_insert_with(Default::default)
+            .record(at, id, tokens);
+    }
+
+    /// Mark the exact dispatch `id` (which received `tokens` credit) as
+    /// completed, removing its active token and request credit while leaving
+    /// all other in-flight dispatches and `credit_after`'s total history
+    /// untouched.
+    fn complete(&mut self, id: u64, tokens: u64) {
+        if let Some(active) = self.active.as_deref_mut() {
+            active.complete(id, tokens);
+        }
+    }
+
     /// Release the dispatches a report sampled at `sampled_at` already
     /// reflects: the entries at or before it. Idempotent: the entries are
     /// kept oldest first, so the same report read again, or an older sample
     /// read after a newer one, releases nothing more. A fold the sample did
     /// not reach is sealed.
     fn release_through(&mut self, sampled_at: Instant) {
-        while let Some(front) = self.dispatches.front() {
-            if front.at > sampled_at {
+        while let Some(&(dispatched_at, _)) = self.dispatches.front() {
+            if dispatched_at > sampled_at {
                 // Stored once for a fold, not on every read: each decision
                 // passes here, and a store would dirty the record for the
                 // other callers.
@@ -197,6 +263,9 @@ impl SincePollDispatch {
                 break;
             }
             self.pop_oldest();
+        }
+        if let Some(active) = self.active.as_deref_mut() {
+            active.release_through(sampled_at);
         }
     }
 
@@ -212,11 +281,11 @@ impl SincePollDispatch {
         let mut release = false;
         if let Some(sampled_at) = sampled_at {
             let mut reflected = 0;
-            for entry in &self.dispatches {
-                if entry.at > sampled_at {
+            for &(dispatched_at, entry_tokens) in &self.dispatches {
+                if dispatched_at > sampled_at {
                     break;
                 }
-                tokens -= entry.tokens;
+                tokens -= entry_tokens;
                 reflected += 1;
             }
             // An entry is one dispatch and what was folded into it: the
@@ -237,25 +306,20 @@ impl SincePollDispatch {
     /// [`DispatchLease`]. Completions of older pre-sample requests or other
     /// differently sized requests never erase an active dispatch's exact credit.
     fn outstanding_credit_after(&self, sampled_at: Instant) -> (u64, u64) {
-        let (mut tokens, mut requests) = (self.active_tokens, self.active_requests);
-        for entry in &self.dispatches {
-            if entry.at > sampled_at {
-                break;
-            }
-            tokens -= entry.active_tokens;
-            requests -= entry.active_requests;
+        if let Some(active) = self.active.as_deref() {
+            active.outstanding_credit_after(sampled_at)
+        } else {
+            let (tokens, requests, _) = self.credit_after(Some(sampled_at));
+            (tokens, requests)
         }
-        (tokens, requests)
     }
 
     fn pop_oldest(&mut self) {
-        if let Some(entry) = self.dispatches.pop_front() {
-            self.tokens -= entry.tokens;
+        if let Some((_, tokens)) = self.dispatches.pop_front() {
+            self.tokens -= tokens;
             // The entry's own dispatch and the ones folded into it. The
             // second entry is the first now, and none behind it holds a fold.
             self.requests -= 1 + self.folded[0];
-            self.active_tokens -= entry.active_tokens;
-            self.active_requests -= entry.active_requests;
             self.folded = [self.folded[1], 0];
             self.sealed = false;
         }
@@ -1347,10 +1411,18 @@ impl LeastLoadPolicy {
             0
         };
         match tally.get_mut(workers[best].url()) {
-            Some(dispatch) => dispatch.record(dispatched_at, dispatch_id, req_tokens),
+            Some(dispatch) => {
+                dispatch.record(dispatched_at, req_tokens);
+                if track_completions {
+                    dispatch.record_active(dispatched_at, dispatch_id, req_tokens);
+                }
+            }
             None => {
                 let mut dispatch = SincePollDispatch::default();
-                dispatch.record(dispatched_at, dispatch_id, req_tokens);
+                dispatch.record(dispatched_at, req_tokens);
+                if track_completions {
+                    dispatch.record_active(dispatched_at, dispatch_id, req_tokens);
+                }
                 tally.insert(workers[best].url().to_string(), dispatch);
             }
         }
@@ -2069,14 +2141,11 @@ mod tests {
         let at = Instant::now();
         let later = at + std::time::Duration::from_millis(1);
         let kept = SINCE_POLL_DISPATCHES_KEPT as u64;
-        let mut next_id = 0u64;
         for _ in 0..kept {
-            next_id += 1;
-            dispatch.record(at, next_id, 7);
+            dispatch.record(at, 7);
         }
         for _ in 0..100 {
-            next_id += 1;
-            dispatch.record(later, next_id, 7);
+            dispatch.record(later, 7);
         }
         // Past the bound the oldest entry is folded into the one behind it:
         // the tally counts every dispatch, and a report sampled at the first
@@ -2099,11 +2168,9 @@ mod tests {
         let (mut now, mut asked) = (later, Vec::new());
         for charged in [10_000, 18_191, 18_190, 18_190] {
             let mut sampled_at = now;
-            let mut id = 0u64;
             for dispatched in 1..=10_000 {
                 now += std::time::Duration::from_nanos(1);
-                id += 1;
-                steady.record(now, id, 1);
+                steady.record(now, 1);
                 if dispatched == 1_000 {
                     sampled_at = now;
                 }
@@ -3121,29 +3188,34 @@ mod tests {
     fn late_completion_of_released_dispatch_does_not_debit_later_fold() {
         let mut dispatch = SincePollDispatch::default();
         let t0 = Instant::now();
-        dispatch.record(t0, 1, 1024);
+        dispatch.record(t0, 1024);
+        dispatch.record_active(t0, 1, 1024);
         // Poll releases dispatch 1 while its request lease is still alive.
         dispatch.release_through(t0);
-        assert_eq!(dispatch.active_requests, 0);
+        assert_eq!(dispatch.active.as_deref().unwrap().active_requests, 0);
 
         // Accumulate 8,193 newer dispatches so entry 0 becomes a fold covering
         // IDs 2..=3.
         let t1 = t0 + std::time::Duration::from_millis(1);
         for id in 2..=(SINCE_POLL_DISPATCHES_KEPT as u64 + 2) {
-            dispatch.record(t1, id, 512);
+            dispatch.record(t1, 512);
+            dispatch.record_active(t1, id, 512);
         }
         assert!(dispatch.folded[0] > 0);
-        let before_reqs = dispatch.active_requests;
-        let before_tokens = dispatch.active_tokens;
+        let active = dispatch.active.as_deref().unwrap();
+        let before_reqs = active.active_requests;
+        let before_tokens = active.active_tokens;
 
         // Dropping the released dispatch 1's lease must not debit the fold.
         dispatch.complete(1, 1024);
-        assert_eq!(dispatch.active_requests, before_reqs);
-        assert_eq!(dispatch.active_tokens, before_tokens);
+        let active = dispatch.active.as_deref().unwrap();
+        assert_eq!(active.active_requests, before_reqs);
+        assert_eq!(active.active_tokens, before_tokens);
 
         // Completing a dispatch actually inside the fold still debits once.
         dispatch.complete(2, 512);
-        assert_eq!(dispatch.active_requests, before_reqs - 1);
-        assert_eq!(dispatch.active_tokens, before_tokens - 512);
+        let active = dispatch.active.as_deref().unwrap();
+        assert_eq!(active.active_requests, before_reqs - 1);
+        assert_eq!(active.active_tokens, before_tokens - 512);
     }
 }

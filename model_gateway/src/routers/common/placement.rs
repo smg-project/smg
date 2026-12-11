@@ -1868,7 +1868,10 @@ fn select_pass(
         policy.name(),
     );
 
-    Ok(Placed::with_classic_guard(selected, dispatch_end.take()))
+    Ok(match dispatch_end.take() {
+        Some(guard) => Placed::with_classic_guard(selected, Some(guard)),
+        None => Placed::from(selected),
+    })
 }
 
 /// The steering default for a pool whose every worker is vetoed, by the
