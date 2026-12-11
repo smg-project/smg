@@ -262,3 +262,24 @@ fn a_ring_holds_no_worker_object() {
     assert!(held.upgrade().is_none(), "the worker ended with its list");
     assert_eq!(walk(&ring, SESSION_A), [WORKERS[0]]);
 }
+
+#[test]
+fn where_no_worker_stays_the_lay_carries_no_point_and_reserves_no_room() {
+    let before = ring_over(&WORKERS[..2]);
+    let workers = ring_over(&WORKERS[2..]).workers;
+    let mut stays = vec![false; workers.len()];
+    let kept = before.kept_for(&workers, &mut stays);
+    assert_eq!((kept.len(), kept.capacity()), (0, 0));
+    assert_eq!(stays, [false]);
+}
+
+#[test]
+fn a_rings_debug_form_states_counts_and_no_address() {
+    let secret = "http://user:secret@w0:8000/v1?token=hidden";
+    let cases: [&[&str]; 3] = [&[], &[secret], &[secret, WORKERS[1]]];
+    for urls in cases {
+        let (workers, points) = (urls.len(), urls.len() * usize::from(POINTS));
+        let form = format!("MembersRing {{ workers: {workers}, points: {points}, .. }}");
+        assert_eq!(format!("{:?}", ring_over(urls)), form);
+    }
+}

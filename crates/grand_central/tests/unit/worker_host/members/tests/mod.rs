@@ -509,6 +509,17 @@ fn a_generations_ring_holds_every_roles_workers_under_their_rows_ids() {
     assert_eq!(walked(over_kept), walked(&over_none), "as laid over none");
 }
 
+#[test]
+fn a_generations_debug_form_prints_no_credential() {
+    let replica = Replica::new();
+    replica.write("http://user:secret@single-0:8000", Role::Single, false);
+    let generation = replica.generation();
+    let shown = || format!("{generation:?}");
+    assert!(!shown().contains("secret"), "no ring laid");
+    replica.objects.ring(&generation, MODEL);
+    assert!(!shown().contains("secret"), "its ring laid");
+}
+
 /// The cases of an encode request's columns, in a file of their own.
 mod encode;
 /// The cases of a pair's classes, in a file of their own.

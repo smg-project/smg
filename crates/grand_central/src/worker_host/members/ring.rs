@@ -27,6 +27,8 @@
 //!
 //! [`Worker::url`]: smg_worker::identity::basic::Worker::url
 
+use std::fmt;
+
 use blake3::Hasher;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -134,7 +136,6 @@ fn merged(kept: Vec<(u64, u32)>, joined: Vec<(u64, u32)>) -> Box<[(u64, u32)]> {
 /// worker that the list a decision reads does not hold.
 ///
 /// [`Members::ring`]: super::Members::ring
-#[derive(Debug)]
 pub(crate) struct MembersRing {
     /// The points in the ring's order: a place, and its worker's place
     /// among [`Self::workers`].
@@ -144,6 +145,16 @@ pub(crate) struct MembersRing {
     /// keeps a ring past its generation, and a worker that left must not
     /// stay alive by it.
     workers: Box<[(Box<str>, WorkerId)]>,
+}
+
+/// How many workers and points, and no address: one may hold a credential.
+impl fmt::Debug for MembersRing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MembersRing")
+            .field("workers", &self.workers.len())
+            .field("points", &self.points.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl MembersRing {
@@ -208,6 +219,10 @@ impl MembersRing {
             .iter()
             .map(|(address, _)| place_of(address).unwrap_or(GONE))
             .collect();
+        // No worker stays: a carry would read every point to keep none.
+        if moved.iter().all(|&at| at == GONE) {
+            return Vec::new();
+        }
         for &at in &moved {
             if let Some(stays) = stays.get_mut(at as usize) {
                 *stays = true;
