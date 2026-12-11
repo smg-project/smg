@@ -158,6 +158,10 @@ pub struct RegistrationSettings {
     pub zmq_startup_timeout_secs: u64,
     /// Request timeout used for the ZMQ link when the worker has none of its own.
     pub request_timeout_secs: u64,
+    /// Whether the host requires TLS to every worker. It then registers
+    /// `grpcs://` workers and no other, whichever way an address came, and
+    /// a registration of any other address fails before a dial.
+    pub tls_only: bool,
 }
 
 /// Whether a disaggregated role registers a worker for each routable DP rank.

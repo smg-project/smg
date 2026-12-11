@@ -148,6 +148,24 @@ pub trait EngineConnection: Any + Send + Sync {
         None
     }
 
+    /// The code of the rule by which this side refuses the engine's
+    /// certificate, as things stand: `denied`, `not_allowed`, `wrong_name`
+    /// and the like. A connection that dials under rules for its peer's
+    /// certificate answers it, and follows a change of those rules at
+    /// once. `None` for an engine that passes, and for every connection
+    /// under no such rules.
+    fn peer_refusal(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Says which models the worker of this connection is registered for,
+    /// each by every name it goes by. A connection that reads a model from
+    /// its engine's certificate serves, from here on, only an engine named
+    /// for one of them, and refuses any other at the dial
+    /// ([`Self::peer_refusal`] then says so). Every other connection does
+    /// nothing.
+    fn bind_models(&self, _models: &[&str]) {}
+
     /// Ask the engine whether it is healthy: its whole answer. An answer of
     /// either verdict says the engine speaks this connection's wire.
     async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status>;

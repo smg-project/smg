@@ -17,7 +17,10 @@ use std::{
 use smg_grpc_client::{sglang_proto as sglang, vllm_proto as proto};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
-use tonic::{transport::Server, Request, Response, Status};
+use tonic::{
+    transport::{server::Connected, Server},
+    Request, Response, Status,
+};
 
 pub type GenerateTx = mpsc::Sender<Result<proto::GenerateResponse, Status>>;
 pub type SglangGenerateTx = mpsc::Sender<Result<sglang::GenerateResponse, Status>>;
@@ -447,6 +450,27 @@ async fn serve(
     )]
     tokio::spawn(router.serve_with_incoming(TcpListenerStream::new(listener)));
     Ok((format!("http://{addr}"), state))
+}
+
+/// The mock on the vLLM wire over the connections `incoming` hands it: a
+/// test's own listener, one that accepts under TLS.
+pub fn spawn_mock_over<IO, E>(
+    incoming: impl tokio_stream::Stream<Item = Result<IO, E>> + Send + 'static,
+) -> Arc<MockState>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Connected + Unpin + Send + 'static,
+    E: Into<Box<dyn std::error::Error + Send + Sync>> + Send + 'static,
+{
+    let mock = MockEngine::default();
+    let state = Arc::clone(&mock.state);
+    let router =
+        Server::builder().add_service(proto::vllm_engine_server::VllmEngineServer::new(mock));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "mock server for one test; lives until the test process exits"
+    )]
+    tokio::spawn(router.serve_with_incoming(incoming));
+    state
 }
 
 pub fn generate_request(id: &str) -> proto::GenerateRequest {

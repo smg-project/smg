@@ -1,0 +1,608 @@
+//! A `grpcs://` worker through the client's own channel: a mock engine
+//! behind a listener that accepts under the peer rules, dialled by a router's
+//! certificate. The calls ride TLS 1.3, a worker the rules refuse is refused
+//! at the handshake, and a worker the rules stop admitting loses its
+//! connection and the call on it.
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test program: a fixture that cannot be made is the test's failure"
+)]
+
+use std::{
+    io,
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use futures::StreamExt;
+use smg_grpc_client::{
+    connect_channel_with_tls, dial_failure_without_peer, is_transport_failure, peer_refusal,
+    set_tls_dial, vllm_proto as proto, Channel, VllmEngineClient, TLS_ALPN,
+};
+use smg_peer_tls::{
+    refusal_of,
+    testing::{lines, Pair, ENGINE, GATEWAY, ROUTER},
+    Acceptor, Connector, Live, Names, Refusal, Reloaded, POST_QUANTUM,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    time::timeout,
+};
+use tokio_rustls::{rustls::NamedGroup, server::TlsStream};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{transport::server::Connected, Code, Request, Status};
+
+mod common;
+use common::{generate_request, spawn_mock_over, MockState};
+
+/// The rule a router dials engines by: the name holds the engine's model.
+const ENGINES: &str = "spiffe://example/engine/{model}";
+
+const DIAL: Duration = Duration::from_secs(5);
+
+/// One connection the mock engine accepted: the TLS stream, held with its
+/// place on the engine's list of live connections.
+struct Accepted {
+    stream: TlsStream<TcpStream>,
+    _live: Live,
+}
+
+impl Connected for Accepted {
+    type ConnectInfo = ();
+
+    fn connect_info(&self) -> Self::ConnectInfo {}
+}
+
+impl AsyncRead for Accepted {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Accepted {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// What the engine's listener made of each connection, in order: the key
+/// exchange group of a handshake that passed, or the engine's reason for
+/// refusing the client (`None` when the handshake failed for another).
+type Handshakes = Arc<Mutex<Vec<Result<Option<NamedGroup>, Option<Refusal>>>>>;
+
+/// A mock engine behind a TLS listener.
+struct Engine {
+    /// Its `grpcs://` address.
+    url: String,
+    state: Arc<MockState>,
+    handshakes: Handshakes,
+}
+
+impl Engine {
+    /// The mock engine, accepting by `acceptor`.
+    async fn start(acceptor: Acceptor) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let url = format!(
+            "grpcs://{}",
+            listener.local_addr().expect("the bound address")
+        );
+        let handshakes = Handshakes::default();
+        let (accepted, incoming) = mpsc::channel::<io::Result<Accepted>>(16);
+        let seen = Arc::clone(&handshakes);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "mock engine's listener; lives until the test process exits"
+        )]
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (acceptor, accepted, seen) =
+                    (acceptor.clone(), accepted.clone(), Arc::clone(&seen));
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "one handshake of the mock engine"
+                )]
+                tokio::spawn(async move {
+                    let handshake = acceptor.accept(socket).await;
+                    let outcome = match &handshake {
+                        Ok((stream, _)) => Ok(stream
+                            .get_ref()
+                            .1
+                            .negotiated_key_exchange_group()
+                            .map(|group| group.name())),
+                        Err(error) => Err(refusal_of(error)),
+                    };
+                    seen.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(outcome);
+                    if let Ok((stream, live)) = handshake {
+                        let _ = accepted
+                            .send(Ok(Accepted {
+                                stream,
+                                _live: live,
+                            }))
+                            .await;
+                    }
+                });
+            }
+        });
+        Self {
+            url,
+            state: spawn_mock_over(ReceiverStream::new(incoming)),
+            handshakes,
+        }
+    }
+
+    /// The outcome of the engine's `nth` handshake, awaited within a bound.
+    async fn handshake(&self, nth: usize) -> Result<Option<NamedGroup>, Option<Refusal>> {
+        for _ in 0..500 {
+            let seen = self
+                .handshakes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(nth)
+                .copied();
+            if let Some(outcome) = seen {
+                return outcome;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the engine saw no handshake number {nth}");
+    }
+}
+
+/// A router and an engine under one authority, the engine serving, and the
+/// router's dial for engines.
+async fn router_and_engine() -> (Pair, Engine, Connector) {
+    let pair = Pair::new();
+    let engine = Engine::start(pair.acceptor(&[ROUTER])).await;
+    let dial = pair.connector(&[ENGINES]);
+    (pair, engine, dial)
+}
+
+/// The dial's failure as a caller reads it: the status tonic makes of it.
+async fn refused_dial(url: &str, tls: &Connector) -> Status {
+    let Err(error) = connect_channel_with_tls(url, DIAL, tls).await else {
+        panic!("the dial passed");
+    };
+    Status::from_error(error)
+}
+
+/// The generated client over `channel`, with no wrapper of this crate's.
+fn stub(channel: &Channel) -> proto::vllm_engine_client::VllmEngineClient<Channel> {
+    proto::vllm_engine_client::VllmEngineClient::new(channel.clone())
+}
+
+/// The mock answers this call `UNIMPLEMENTED`: an answer of the worker's
+/// own, so the call reached it.
+async fn reaches_the_worker(channel: &Channel) -> Result<(), Status> {
+    match stub(channel)
+        .health_check(Request::new(proto::HealthCheckRequest::default()))
+        .await
+    {
+        Err(status) if status.code() == Code::Unimplemented => Ok(()),
+        Err(status) => Err(status),
+        Ok(_) => panic!("the mock answered a health check"),
+    }
+}
+
+/// The process's dial is set once, and an engine client made by its
+/// endpoint alone then dials a `grpcs://` worker under TLS: a streamed call
+/// is served to its end, and the client knows its worker by the certificate.
+/// A plain endpoint is still dialled in plain text.
+#[tokio::test]
+async fn a_grpcs_worker_serves_a_streamed_call() {
+    let (pair, engine, dial) = router_and_engine().await;
+    assert_eq!(TLS_ALPN, [b"h2"]);
+    set_tls_dial(dial).expect("the process's one dial");
+    assert!(
+        set_tls_dial(pair.connector(&[ENGINES])).is_err(),
+        "the dial is set once"
+    );
+
+    let client = VllmEngineClient::connect(&engine.url)
+        .await
+        .expect("a dial under TLS");
+    let peer = client.channel().tls_peer().expect("a peer under TLS");
+    assert_eq!(peer.serial, pair.listener.serial);
+    assert_eq!(peer.uri_name.as_deref(), Some(ENGINE));
+    assert_eq!(peer.model.as_deref(), Some("org/model-a"));
+    assert_eq!(client.channel().tls_refusal(), None);
+
+    let mut stream = client
+        .generate(generate_request("tls-1"))
+        .await
+        .expect("a stream");
+    let tx = engine.state.lock_tx().take().expect("the open stream");
+    for _ in 0..3 {
+        tx.send(Ok(proto::GenerateResponse::default()))
+            .await
+            .expect("the stream is read");
+        assert!(matches!(stream.next().await, Some(Ok(_))));
+    }
+    drop(tx);
+    assert!(stream.next().await.is_none(), "the stream ends");
+    stream.mark_completed();
+    assert_eq!(
+        engine
+            .state
+            .last_generated()
+            .map(|request| request.request_id),
+        Some("tls-1".to_owned())
+    );
+    assert_eq!(pair.dialer_trust.live_connections(), 1);
+    assert_eq!(pair.listener_trust.live_connections(), 1);
+
+    // A plain worker beside it, by the same process.
+    let (plain, state) = common::spawn_mock().await.expect("a plain mock");
+    let client = VllmEngineClient::connect(&plain)
+        .await
+        .expect("a plain dial");
+    assert_eq!(client.channel().tls_peer(), None);
+    let stream = client
+        .generate(generate_request("plain-1"))
+        .await
+        .expect("a stream");
+    stream.mark_completed();
+    assert!(state.last_generated().is_some());
+}
+
+/// A worker that passes the three checks and is not the name the dial asks
+/// for is refused by this side at the handshake, and so is one on the deny
+/// list, and one off the allow list. Each refusal reads by its reason, with
+/// the peer's address for a log line and without it for a client.
+#[tokio::test]
+async fn a_grpcs_worker_with_the_wrong_role_is_refused_at_the_handshake() {
+    let (pair, engine, dial) = router_and_engine().await;
+    let address = engine.url.trim_start_matches("grpcs://");
+
+    for names in [
+        vec![GATEWAY],
+        vec!["spiffe://example/engine/org/model-b"],
+        vec!["spiffe://other/engine/{model}"],
+    ] {
+        let status = refused_dial(&engine.url, &pair.connector(&names)).await;
+        assert_eq!(peer_refusal(&status), Some(Refusal::WrongName), "{names:?}");
+        assert_eq!(
+            status.message(),
+            format!("{address}: the peer is refused: wrong_name")
+        );
+        assert_eq!(
+            dial_failure_without_peer(&status),
+            Some("the peer is refused: wrong_name")
+        );
+    }
+
+    pair.dialer_files
+        .put("deny.txt", &lines(&[&pair.listener.serial]));
+    pair.dialer_trust.reload();
+    let status = refused_dial(&engine.url, &dial).await;
+    assert_eq!(peer_refusal(&status), Some(Refusal::Denied));
+
+    pair.dialer_files.put("deny.txt", "");
+    pair.dialer_files
+        .put("allow.txt", &lines(&[&pair.dialer.serial]));
+    pair.dialer_trust.reload();
+    let status = refused_dial(&engine.url, &dial).await;
+    assert_eq!(peer_refusal(&status), Some(Refusal::NotAllowed));
+
+    assert!(
+        engine.state.last_generated().is_none(),
+        "no call reached the engine"
+    );
+    assert_eq!(pair.dialer_trust.live_connections(), 0);
+
+    // Listed again, the same dial passes: it reads the files as they are.
+    pair.dialer_files.put(
+        "allow.txt",
+        &lines(&[&pair.dialer.serial, &pair.listener.serial]),
+    );
+    pair.dialer_trust.reload();
+    let channel = connect_channel_with_tls(&engine.url, DIAL, &dial)
+        .await
+        .expect("a dial that passes");
+    reaches_the_worker(&channel)
+        .await
+        .expect("a call on a worker that passes");
+}
+
+/// An engine that refuses the router (its rules ask for another role) ends
+/// the connection at its own handshake. In TLS 1.3 the dialling side's
+/// handshake is over before the engine has read its certificate, so the
+/// router learns of it under its first call, which fails below gRPC and
+/// reaches no handler.
+#[tokio::test]
+async fn an_engine_that_refuses_the_router_serves_it_no_call() {
+    let pair = Pair::new();
+    let engine = Engine::start(pair.acceptor(&[GATEWAY])).await;
+    let dialled = connect_channel_with_tls(&engine.url, DIAL, &pair.connector(&[ENGINES])).await;
+    assert_eq!(engine.handshake(0).await, Err(Some(Refusal::WrongName)));
+    if let Ok(channel) = dialled {
+        let status = reaches_the_worker(&channel)
+            .await
+            .expect_err("a call on a connection the engine refused");
+        assert!(
+            is_transport_failure(&status) || status.code() == Code::Unavailable,
+            "{status:?}"
+        );
+        assert_eq!(
+            peer_refusal(&status),
+            None,
+            "the refusal is the engine's, not this side's"
+        );
+    }
+    assert_eq!(pair.listener_trust.live_connections(), 0);
+}
+
+/// The key exchange of the channel's handshake is the hybrid group in a
+/// build with the new crate's `post-quantum` feature, and X25519 without.
+#[tokio::test]
+async fn the_hybrid_group_is_agreed_with_the_feature_on() {
+    let (_pair, engine, dial) = router_and_engine().await;
+    let channel = connect_channel_with_tls(&engine.url, DIAL, &dial)
+        .await
+        .expect("a dial that passes");
+    reaches_the_worker(&channel).await.expect("a call");
+    let expected = if POST_QUANTUM {
+        NamedGroup::X25519MLKEM768
+    } else {
+        NamedGroup::X25519
+    };
+    assert_eq!(engine.handshake(0).await, Ok(Some(expected)));
+}
+
+/// The rules change under a streamed call: the router's new deny list holds
+/// the engine. This side closes the connection, the call ends `UNAVAILABLE`
+/// with the reason, and so does every call after it, each refused at the
+/// handshake of its dial. Off the list again, the worker serves the next
+/// call.
+#[tokio::test]
+async fn a_worker_that_no_longer_passes_loses_its_connection_and_its_call() {
+    let (pair, engine, dial) = router_and_engine().await;
+    let channel = connect_channel_with_tls(&engine.url, DIAL, &dial)
+        .await
+        .expect("a dial that passes");
+    let mut stream = stub(&channel)
+        .generate(Request::new(generate_request("revoked-1")))
+        .await
+        .expect("a stream")
+        .into_inner();
+    let tx = engine.state.lock_tx().take().expect("the open stream");
+    tx.send(Ok(proto::GenerateResponse::default()))
+        .await
+        .expect("the stream is read");
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+
+    pair.dialer_files
+        .put("deny.txt", &lines(&[&pair.listener.serial]));
+    assert_eq!(
+        pair.dialer_trust.reload(),
+        Reloaded::Changed {
+            checked: 1,
+            closed: 1
+        }
+    );
+    // The reload's answer, before the connection's task has run.
+    assert_eq!(channel.tls_refusal(), Some(Refusal::Denied));
+    let ended = timeout(DIAL, stream.next())
+        .await
+        .expect("the call ends with its connection");
+    let Some(Err(status)) = ended else {
+        panic!("the stream went on: {ended:?}");
+    };
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    assert_eq!(status.message(), "the peer is refused: denied");
+    assert_eq!(peer_refusal(&status), Some(Refusal::Denied));
+    assert_eq!(channel.tls_refusal(), Some(Refusal::Denied));
+    assert_eq!(pair.dialer_trust.live_connections(), 0);
+
+    // The next call dials, and the dial is refused at the handshake.
+    for _ in 0..2 {
+        let status = reaches_the_worker(&channel)
+            .await
+            .expect_err("a call on a denied worker");
+        assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+        assert_eq!(peer_refusal(&status), Some(Refusal::Denied));
+        assert_eq!(
+            dial_failure_without_peer(&status),
+            Some("the peer is refused: denied")
+        );
+        assert_eq!(channel.tls_refusal(), Some(Refusal::Denied));
+    }
+
+    pair.dialer_files.put("deny.txt", "");
+    pair.dialer_trust.reload();
+    reaches_the_worker(&channel)
+        .await
+        .expect("a call once the worker passes again");
+    assert_eq!(channel.tls_refusal(), None);
+    assert_eq!(
+        channel.tls_peer().map(|peer| peer.serial.clone()),
+        Some(pair.listener.serial.clone())
+    );
+    assert_eq!(pair.dialer_trust.live_connections(), 1);
+}
+
+/// A channel bound to its worker's models serves an engine whose
+/// certificate names one of them, and no other: an engine of another model
+/// that passes every other rule is refused for its name, at the bind for
+/// the connection the channel holds and at every dial after it.
+#[tokio::test]
+async fn an_engine_named_for_another_model_is_refused_at_the_dial() {
+    let pair = Pair::new();
+    let engine = Engine::start(pair.acceptor(&[ROUTER])).await;
+    let dial = pair.connector(&[ENGINES]);
+    let channel = connect_channel_with_tls(&engine.url, DIAL, &dial)
+        .await
+        .expect("a dial that passes");
+    assert_eq!(
+        channel.tls_peer().and_then(|peer| peer.model.clone()),
+        Some("org/model-a".to_owned())
+    );
+
+    channel.bind_models(["org/model-a", "model-a"]);
+    reaches_the_worker(&channel)
+        .await
+        .expect("a call to the engine of the worker's model");
+    assert_eq!(channel.tls_refusal(), None);
+    assert_eq!(pair.dialer_trust.live_connections(), 1);
+
+    channel.bind_models(["org/model-b"]);
+    assert_eq!(channel.tls_refusal(), Some(Refusal::WrongName));
+    for _ in 0..2 {
+        let status = reaches_the_worker(&channel)
+            .await
+            .expect_err("a call to an engine of another model");
+        assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+        assert_eq!(peer_refusal(&status), Some(Refusal::WrongName));
+        assert_eq!(
+            dial_failure_without_peer(&status),
+            Some(
+                "the peer is refused: wrong_name: its certificate names the model \
+                 \"org/model-a\", not this worker's"
+            )
+        );
+        assert_eq!(channel.tls_refusal(), Some(Refusal::WrongName));
+    }
+
+    channel.bind_models(["org/model-b", "org/model-a"]);
+    reaches_the_worker(&channel)
+        .await
+        .expect("a call once the worker is bound to the engine's model");
+    assert_eq!(channel.tls_refusal(), None);
+    assert_eq!(
+        channel.bound_models().as_deref(),
+        Some(&["org/model-b".to_owned(), "org/model-a".to_owned()][..])
+    );
+
+    // A worker registered for no model has none for the certificate to
+    // name: the engine, which names one, is refused.
+    channel.bind_models(Vec::<String>::new());
+    assert_eq!(channel.tls_refusal(), Some(Refusal::WrongName));
+    let status = reaches_the_worker(&channel)
+        .await
+        .expect_err("a call of a worker registered for no model");
+    assert_eq!(peer_refusal(&status), Some(Refusal::WrongName));
+}
+
+/// A connection the rules still admit stays through a change of them, and a
+/// channel that is dropped takes its connection off the list.
+#[tokio::test]
+async fn a_worker_that_still_passes_keeps_its_connection_until_the_channel_is_dropped() {
+    let (pair, engine, dial) = router_and_engine().await;
+    let channel = connect_channel_with_tls(&engine.url, DIAL, &dial)
+        .await
+        .expect("a dial that passes");
+    reaches_the_worker(&channel).await.expect("a call");
+
+    pair.dialer_files
+        .put("deny.txt", &lines(&[&pair.dialer.serial]));
+    assert_eq!(
+        pair.dialer_trust.reload(),
+        Reloaded::Changed {
+            checked: 1,
+            closed: 0
+        }
+    );
+    reaches_the_worker(&channel)
+        .await
+        .expect("a call on the same connection");
+    assert_eq!(engine.handshake(0).await.map(|_| ()), Ok(()));
+    assert_eq!(
+        engine
+            .handshakes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len(),
+        1,
+        "no second dial"
+    );
+
+    drop(channel);
+    for _ in 0..500 {
+        if pair.dialer_trust.live_connections() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the dropped channel's connection stayed on the list");
+}
+
+/// A peer that takes the TCP connection and never answers the TLS handshake
+/// costs the dial its connect timeout and no more.
+#[tokio::test]
+async fn a_tls_dial_to_a_silent_peer_fails_at_the_connect_timeout() {
+    let pair = Pair::new();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let address = listener.local_addr().expect("the bound address");
+    #[expect(clippy::disallowed_methods, reason = "a peer that holds its sockets")]
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let within = Duration::from_millis(300);
+    let dialled = timeout(
+        DIAL,
+        connect_channel_with_tls(
+            &format!("grpcs://{address}"),
+            within,
+            &pair.connector(&[ENGINES]),
+        ),
+    )
+    .await
+    .expect("the dial ends at its own timeout");
+    let Err(error) = dialled else {
+        panic!("a silent peer was dialled");
+    };
+    assert_eq!(
+        error.to_string(),
+        format!("no connection to {address} within {within:?}")
+    );
+    silent.abort();
+}
+
+/// A TLS peer that agrees on no `h2` is no HTTP/2 server this channel can
+/// know: the dial fails by name.
+#[tokio::test]
+async fn a_tls_peer_that_agrees_on_no_h2_fails_the_dial() {
+    let pair = Pair::new();
+    let no_alpn = pair
+        .listener_trust
+        .acceptor(Names::one_of([ROUTER]).expect("names"), &[])
+        .expect("an acceptor");
+    let engine = Engine::start(no_alpn).await;
+    let status = refused_dial(&engine.url, &pair.connector(&[ENGINES])).await;
+    assert!(
+        status
+            .message()
+            .ends_with(": the TLS handshake agreed on no HTTP/2 (ALPN h2)"),
+        "{status:?}"
+    );
+    assert_eq!(peer_refusal(&status), None);
+}

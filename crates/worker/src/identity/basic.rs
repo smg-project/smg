@@ -541,6 +541,23 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         None
     }
 
+    /// The code of the rule by which this side refuses the certificate of
+    /// the worker's engine, as things stand
+    /// ([`EngineConnection::peer_refusal`]). `None` for a worker that
+    /// passes, for one whose connection is under no such rules, and for
+    /// one that holds no connection yet.
+    ///
+    /// No routing read asks it: it reads the connection, under its locks.
+    /// The host that keeps such rules asks it where they change, and takes
+    /// a refused worker out of service by its status
+    /// ([`WorkerRegistry::transition_status`](crate::registry::WorkerRegistry::transition_status)),
+    /// which routing does read. The worker's health probe dials under the
+    /// rules in use, so a worker that passes again is promoted as one that
+    /// came back is.
+    fn peer_refusal(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Set or clear the liveness veto, returning `true` when it changed.
     /// Route writes through the `liveness` module, which logs and counts the
     /// transition. A worker that holds its registry's signal sender says
@@ -1975,6 +1992,13 @@ impl Worker for BasicWorker {
         self.runtime.load().stall_reason()
     }
 
+    fn peer_refusal(&self) -> Option<&'static str> {
+        self.engine_connection
+            .load_full()
+            .get()
+            .and_then(|connection| connection.peer_refusal())
+    }
+
     fn set_stall(&self, reason: Option<StallReason>) -> bool {
         let changed = self.runtime.load().set_stall(reason);
         if changed {
@@ -2312,6 +2336,21 @@ impl Worker for BasicWorker {
                                         runtime_str,
                                         self.metadata.redacted_url
                                     );
+                                    // A connection that reads a model from
+                                    // its engine's certificate serves an
+                                    // engine named for one of this worker's
+                                    // models, and no other.
+                                    let models: Vec<&str> = self
+                                        .metadata
+                                        .spec
+                                        .models
+                                        .iter()
+                                        .flat_map(|model| {
+                                            std::iter::once(model.id.as_str())
+                                                .chain(model.aliases.iter().map(String::as_str))
+                                        })
+                                        .collect();
+                                    client.bind_models(&models);
                                     Ok(client)
                                 }
                                 Err(e) => {

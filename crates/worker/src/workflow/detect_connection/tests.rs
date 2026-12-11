@@ -8,9 +8,13 @@ use super::*;
 use crate::{
     connection::engine::HealthAnswer,
     jobs::{WorkerJobAsker, WorkerRegistrationMode},
+    settings::RegistrationSettings,
     test_support::{RefusedAddress, ScriptedAnswers, ScriptedConnector},
     worker::{HttpPoolConfig, WorkerSpec},
-    workflow::{host::testing::ProbingHost, runtimes::GRPC_RUNTIMES},
+    workflow::{
+        host::testing::{registration_settings, ProbingHost},
+        runtimes::GRPC_RUNTIMES,
+    },
 };
 
 /// A host whose connector reaches no engine.
@@ -323,6 +327,84 @@ async fn an_explicit_grpc_address_no_engine_answers_at_fails_the_step() {
     assert!(message.contains("gRPC not reachable"), "{message}");
     assert!(!message.contains("secret"), "{message}");
     assert_eq!(ctx.data.connection_mode, None);
+}
+
+/// A host that requires TLS to its workers registers `grpcs://` workers
+/// and no other. Every other address fails the step in the same words,
+/// with its credential masked, before any dial: the health route of the
+/// address and the host's connector both count none. A worker that is not
+/// local is refused as well, though the step has nothing to detect for it.
+#[tokio::test]
+async fn a_host_that_requires_tls_registers_no_plaintext_worker_and_dials_none() {
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let health = move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { "ok" }
+    };
+    let served = serve(axum::Router::new().route("/health", axum::routing::get(health))).await;
+    let address = served.trim_start_matches("http://").to_string();
+    let tls_only = || {
+        ProbingHost::with_settings(
+            RegistrationSettings {
+                tls_only: true,
+                ..registration_settings()
+            },
+            ScriptedConnector::default(),
+        )
+    };
+
+    for (url, named) in [
+        (format!("http://{address}"), format!("http://{address}")),
+        (
+            format!("grpc://user:secret@{address}"),
+            format!("grpc://***@{address}"),
+        ),
+        (address.clone(), address.clone()),
+        (format!("https://{address}"), format!("https://{address}")),
+        (format!("tcp://{address}"), format!("tcp://{address}")),
+        (
+            "ipc:///run/engine.sock".to_string(),
+            "ipc:///run/engine.sock".to_string(),
+        ),
+    ] {
+        for kind in [WorkerKind::Local, WorkerKind::External] {
+            let host = tls_only();
+            let mut ctx = local_context(Arc::clone(&host), WorkerSpec::new(url.clone()));
+            ctx.data.worker_kind = Some(kind);
+
+            let message = DetectConnectionModeStep
+                .execute(&mut ctx)
+                .await
+                .expect_err(&url)
+                .to_string();
+
+            assert!(
+                message.contains(&format!("worker {named}: {ONLY_GRPCS_WORKERS}")),
+                "{message}"
+            );
+            assert!(!message.contains("secret"), "{message}");
+            assert_eq!(host.connects(), 0, "{url}");
+            assert_eq!(ctx.data.connection_mode, None, "{url}");
+        }
+    }
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // A grpcs:// worker passes the rule and is dialled: with no engine that
+    // answers, the step fails for its health check.
+    let host = tls_only();
+    let mut ctx = local_context(
+        Arc::clone(&host),
+        WorkerSpec::new(format!("grpcs://{address}")),
+    );
+    let message = DetectConnectionModeStep
+        .execute(&mut ctx)
+        .await
+        .expect_err("no engine answers")
+        .to_string();
+    assert!(!message.contains(ONLY_GRPCS_WORKERS), "{message}");
+    assert!(message.contains("health check failed"), "{message}");
+    assert!(host.connects() > 0);
 }
 
 #[tokio::test]

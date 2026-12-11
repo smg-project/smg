@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::LazyHttpClient},
-    identity::{basic::ConnectionMode, endpoint::Endpoint},
+    identity::{basic::ConnectionMode, endpoint::Endpoint, url_door::ONLY_GRPCS_WORKERS},
 };
 
 /// Detects the connection mode (HTTP or gRPC).
@@ -142,11 +142,26 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
         &self,
         context: &mut WorkflowContext<WorkerRegistrationWorkflowData<H>>,
     ) -> WorkflowResult<StepResult> {
+        let host = require_host(context.data.host.as_ref())?.clone();
+        // A host that requires TLS to its workers registers `grpcs://`
+        // workers and no other. This step is the first of every
+        // registration, so the refusal stands behind every way an address
+        // arrives (a way that writes the address itself, a discovered
+        // pod's, passes no worker URL door) and before any dial.
+        if host.registration_settings().tls_only && !context.data.config.url.starts_with("grpcs://")
+        {
+            return Err(WorkflowError::StepFailed {
+                step_id: StepId::new(DETECT_CONNECTION_MODE_STEP),
+                message: format!(
+                    "worker {}: {ONLY_GRPCS_WORKERS}",
+                    Endpoint::redacted_str(&context.data.config.url)
+                ),
+            });
+        }
         if context.data.worker_kind != Some(WorkerKind::Local) {
             return Ok(StepResult::Skip);
         }
 
-        let host = require_host(context.data.host.as_ref())?.clone();
         let connector = host.engine_connector();
         let config = &context.data.config;
 
