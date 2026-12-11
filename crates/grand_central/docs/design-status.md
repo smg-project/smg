@@ -140,7 +140,7 @@ The record writer and its tests are 3,354 more.
 - The engine over worker lists (`InProcess`): refuses a subset hint, and a request that states protocols where a worker of its list is dialed over one it does not state;
   of the recorded lines only the four hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky`, `sticky_families`, `ruled_turns` and `ruled_pair_turns` (201), and 31 lines of `prefix_hash`, replay through it
 
-- `round_robin`, `random`, `passthrough`, `least_load`, `power_of_two` on that engine: no sheet (section 13.1) over a healthy pool for three of them, `random`, `passthrough` and `least_load`: `round_robin`'s turns, of single requests with a route's rule and with none, replay as recorded (`ruled_turns`, 8 lines), and so do a pair's and an encode request's (`ruled_pair_turns`, 15 lines).
+- `round_robin`, `random`, `passthrough`, `least_load`, `power_of_two` on that engine: no sheet (section 13.1) over a healthy pool for two of them, `random` and `passthrough`: `round_robin`'s turns, of single requests with a route's rule and with none, replay as recorded (`ruled_turns`, 8 lines), and so do a pair's and an encode request's (`ruled_pair_turns`, 15 lines).
   A pair or an encode request whose rule takes no worker of a list, or whose prefills pair with no decode, takes no turn of a list.
   Classic asks no policy for such a request.
   Cases of the crate hold that, and no sheet's line.
@@ -244,7 +244,7 @@ Each stage ends with a test, and the next does not start before it.
 | 5 | **A gateway under a controller** (section 11). | A cluster run: gateways under a controller beside classic, with the controller stopped and started under load. |
 
 **Stage 1's end.**
-Every line of the 20 sheets that record a decision (564 of section 13.1's 646) replays through the kept engine over worker objects.
+Every line of the 21 sheets that record a decision (574 of section 13.1's 656) replays through the kept engine over worker objects.
 Each difference from classic is fixed or accepted as a named difference.
 Under decision 3 (a) the 16 `prefix_hash` lines that measure a key's tokens or a spread of prompts replay there with no ring lent.
 Their proof for a gateway is stage 3's.
