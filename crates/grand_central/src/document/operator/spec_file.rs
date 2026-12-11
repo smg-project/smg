@@ -27,10 +27,13 @@
 //! for one poll: an update that swaps a link is a new identity at once, and
 //! an edit in place is not read half written. A leader's read applies the
 //! document, leaves it unchanged or rejects it. A rejected state (a
-//! document that does not run, a file over the bound, a file that cannot
-//! be read) is counted once while it stands under a lead, and the running
-//! generation stays. A file that keeps moving is never read and is told
-//! as a rejected state.
+//! document that does not run, a file over the bound, a path no look can
+//! reach) is counted once while it stands under a lead, and the running
+//! generation stays. A read that fails on a file that stands is no state:
+//! it is counted once while the same error repeats on that state under one
+//! take of the lead, and the file is read again at each look until a read
+//! works. A file that keeps moving is never read and is told as a rejected
+//! state.
 //!
 //! Under a shared lease the watch looks whether its replica leads or
 //! follows. A leader's look hands the document to the door, which applies
@@ -211,6 +214,13 @@ enum Seen {
     Unreadable(String),
 }
 
+impl Seen {
+    /// No state of the file. No look answers it: a look's error has a text.
+    fn none_read() -> Self {
+        Self::Unreadable(String::new())
+    }
+}
+
 /// A file's identity: two looks that read the same one saw the same bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Identity {
@@ -373,8 +383,9 @@ enum Look {
     /// outcome.
     Read(Result<ApplyOutcome, SpecRejected>),
     /// The file stands and a leader's read of it failed: an error of the
-    /// read, and no state of the file. The state stays unread, and the
-    /// look after reads it again. The error is told once.
+    /// read, and no state of the file. No state stands read behind it, and
+    /// the look after reads the file again. The error is told once under
+    /// a lead.
     Unread(SpecRejected),
 }
 
@@ -388,7 +399,8 @@ pub(crate) struct SpecFile {
     /// while its document has not stood on this replica since the file
     /// took it ([`Door::source_stood`]). A leader runs what its
     /// file says, and a mount that lags brings nothing older back. A
-    /// host's watch starts with no state read ([`Self::watching`]).
+    /// host's watch starts with no state read ([`Self::watching`]), and a
+    /// leader's read that failed leaves none ([`Seen::none_read`]).
     read: Seen,
     /// The door's count of takes at the last read by a leader's look, or
     /// by the start. A state that such a read handed to the door is read
@@ -406,9 +418,9 @@ pub(crate) struct SpecFile {
     /// The looks in a row that found the file moved since the look before.
     unsettled: u32,
     /// The error of a leader's read that failed on the state in `moved`,
-    /// as it was told: the same error at the look after is told no second
-    /// time.
-    unread: Option<String>,
+    /// with the door's count of takes it was told under: the same error at
+    /// a later look is told no second time under that take.
+    unread: Option<(u64, String)>,
 }
 
 impl SpecFile {
@@ -458,8 +470,7 @@ impl SpecFile {
             format: Format::of(&path),
             path,
             door,
-            // No look answers this state: a look's error has a text.
-            read: Seen::Unreadable(String::new()),
+            read: Seen::none_read(),
             took: 0,
             shown: false,
             moved: None,
@@ -571,17 +582,23 @@ impl SpecFile {
         };
         // A leader's read that failed on a file that stands, as where the
         // process has no descriptor left to open it: an error of the read,
-        // and no state of the file. The state stays unread and stays in
-        // `moved`, so the look after reads it again, and the error is told
-        // once. A file over the bound is a state: its size says so.
+        // and no state of the file. The state stays in `moved`, so the look
+        // after reads it again, and no state stands read: a file that turns
+        // back to the one read before it is read as any move is. The error
+        // is told once under a take, and the door is told that the file
+        // holds no document that stood, as behind any look that read none.
+        // A file over the bound is a state: its size says so.
         if lead.is_some() {
             if let (Seen::File(_), Err(SpecRejected::Unreadable(error))) = (&now, &document) {
                 self.unsettled = 0;
+                self.read = Seen::none_read();
                 let failed = SpecRejected::Unreadable(error.clone());
-                if self.unread.as_ref() == Some(error) {
+                let told = (takes, error.clone());
+                if self.unread.as_ref() == Some(&told) {
                     return Look::Unread(failed);
                 }
-                self.unread = Some(error.clone());
+                self.unread = Some(told);
+                self.door.shown(None, self.format);
                 return Look::Unread(self.door.reject(failed));
             }
         }
@@ -1359,9 +1376,12 @@ impl SpecFileWatch {
     ///
     /// A state that is not put in force is one warning and one count of
     /// the engine's refused documents, and the document in force stays: a
-    /// file that cannot be read, one over the size bound, one that does not
-    /// read, one `check` refuses or panics on, and a file that never stands
-    /// still. The state is read no second time while it stands.
+    /// path no look can reach, a file over the size bound, one that does
+    /// not read, one `check` refuses or panics on, and a file that never
+    /// stands still. The state is read no second time while it stands. A
+    /// read that fails on a file that stands, as where the process has no
+    /// descriptor left, is one warning and one count too, and the file is
+    /// read again a poll later, until a read works.
     ///
     /// The first state the watch reads is the file as the host's start read
     /// it, as a rule: where its digest is the standing one's, nothing is

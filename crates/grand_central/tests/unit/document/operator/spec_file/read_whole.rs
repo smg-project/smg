@@ -486,7 +486,6 @@ fn a_descriptor_metadata_error_after_a_watch_read_is_reported() {
 /// and told again where it is another error.
 #[test]
 fn a_state_whose_read_failed_is_read_again_at_the_look_after() {
-    const NO_DESCRIPTOR: &str = "Too many open files (os error 24)";
     const NO_READ: &str = "Input/output error (os error 5)";
 
     let bed = bed(LEAST_LOAD.as_bytes());
@@ -494,10 +493,6 @@ fn a_state_whose_read_failed_is_read_again_at_the_look_after() {
     replace(&bed.path, RANDOM.as_bytes());
     assert_eq!(file.poll(), Look::Settling);
 
-    let failing = |error: &'static str| {
-        move |_: &Identity| Some(Err(SpecRejected::Unreadable(error.to_owned())))
-    };
-    let unread = |error: &str| Look::Unread(SpecRejected::Unreadable(error.to_owned()));
     for _ in 0..3 {
         assert_eq!(
             file.poll_reading(look, failing(NO_DESCRIPTOR)),

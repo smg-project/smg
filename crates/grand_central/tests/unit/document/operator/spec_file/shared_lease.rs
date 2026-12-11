@@ -756,6 +756,58 @@ fn a_file_a_leader_cannot_run_is_told_once_under_each_lead() {
     }
 }
 
+/// A read that fails is told once under each lead. A release and a take
+/// between two looks leave the same error standing, and the look behind
+/// the take tells it again, as a leader's look tells any state it cannot
+/// run. The read that works applies the document.
+#[test]
+fn a_read_that_fails_is_told_again_under_the_next_take() {
+    let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(bed.generation(), 1, "the start's document, at the take");
+    assert_eq!(file.poll(), Look::Same);
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(file.poll(), Look::Settling);
+    for told in 1..=2 {
+        for _ in 0..2 {
+            assert_eq!(
+                file.poll_reading(look, failing(NO_DESCRIPTOR)),
+                unread(NO_DESCRIPTOR)
+            );
+            assert_eq!(bed.rejected(), told, "once under one lead");
+        }
+        // Deposed, and back by a take, with no look between the two.
+        assert!(elector.release().expect("a release"), "it held the lease");
+        elector.tick(Instant::now()).expect("a take again");
+    }
+    assert_eq!(file.poll(), Look::Read(Ok(ApplyOutcome::Generation(2))));
+    assert_eq!(bed.answered().2, RANDOM.as_bytes());
+}
+
+/// A file its replica never applied is read at the take though it never
+/// moved. A read that fails there is told once and tried again at the
+/// look after, and the read that works applies the document.
+#[test]
+fn a_read_that_fails_behind_a_take_is_tried_again_though_the_file_never_moved() {
+    let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    follow(&bed, &[RANDOM]);
+    assert_eq!(file.poll(), Look::Same, "nothing new to show");
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(
+        file.poll_reading(look, failing(NO_DESCRIPTOR)),
+        Look::Settling
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            file.poll_reading(look, failing(NO_DESCRIPTOR)),
+            unread(NO_DESCRIPTOR)
+        );
+        assert_eq!(bed.rejected(), 1, "told once");
+    }
+    assert_eq!(file.poll(), Look::Read(Ok(ApplyOutcome::Generation(2))));
+    assert_eq!(bed.answered().2, LEAST_LOAD.as_bytes());
+}
+
 /// A take that never led publishes nothing, so its replica follows the
 /// next leader under any number, the first included: no number of its
 /// own stands in the way.
