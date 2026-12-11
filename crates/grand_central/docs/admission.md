@@ -2272,7 +2272,7 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
     Recommended: that answer, sent at the close with `Retry-After`.
     A code of the hold's own gives one event two answers.
 
-16. The eight series and the five log lines of [What an operator sees](#what-an-operator-sees), the series labelled by the admission's name.
+16. The eight series and the log lines of [What an operator sees](#what-an-operator-sees), seven of the series labelled by the admission's name.
     Recommended: all of them, the series read at a scrape.
     The shed's names `admission` and `admission-closed` are new too, wherever a shed's stage is counted: decision 24 has their cost.
 
