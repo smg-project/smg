@@ -2049,14 +2049,37 @@ pub(crate) fn no_media_ref_capable_worker(message: impl Into<String>) -> Respons
     response
 }
 
+/// What a pair's 501 of [`no_plan_bound`] says behind its cause: the one
+/// order of bindings that leaves a pair's binding with no request, and its
+/// cure. The engine finds a pair by its prefill, and a binding of the
+/// `single` plan that matches the model first takes that lookup: the pair
+/// is declined, and no binding behind that one is asked. The sentence is
+/// conditional: the gateway cannot tell that order from a spec that holds
+/// no pair's binding for the model, which answers the same 501.
+const PAIR_BINDING_NOT_REACHED: &str = ". Where a pair's binding of the model stands behind a single binding that matches it, write the pair's binding first";
+
+/// What an encode request's 501 of [`no_plan_bound`] says behind its
+/// cause, as [`PAIR_BINDING_NOT_REACHED`] does for a pair: a binding of the
+/// `single` plan that matches the model first takes that request's lookup
+/// too, and the `epd` binding behind it is not asked.
+const EPD_BINDING_NOT_REACHED: &str = ". Where an epd binding of the model stands behind a single binding that matches it, write the epd binding first";
+
 /// The 501 for a request of a kind that the policy spec in force binds no
 /// plan for, for its model: `plan` names the kind, as "pair". A verdict on
 /// the spec, not a pool state: a 501 is terminal for the retry layer by
 /// status, and it carries no `Retry-After` (a client's pacing fixes nothing
 /// here; the spec does). The client's message names the cause, and the
-/// line's reason is the same words.
+/// line's reason is the same words. A pair's message says one sentence
+/// more ([`PAIR_BINDING_NOT_REACHED`]), and so does an encode request's
+/// ([`EPD_BINDING_NOT_REACHED`]).
 pub(crate) fn no_plan_bound(model_id: &str, plan: &'static str) -> Response {
-    let message = format!("the policy spec in force binds no {plan} plan for model '{model_id}'");
+    let mut message =
+        format!("the policy spec in force binds no {plan} plan for model '{model_id}'");
+    match plan {
+        "pair" => message.push_str(PAIR_BINDING_NOT_REACHED),
+        "encode" => message.push_str(EPD_BINDING_NOT_REACHED),
+        _ => {}
+    }
     let mut response = error::not_implemented(NO_PLAN_BOUND_CODE, message.clone());
     response.extensions_mut().insert(RefusalReason(message));
     response

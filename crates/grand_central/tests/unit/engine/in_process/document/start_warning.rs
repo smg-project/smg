@@ -1,11 +1,13 @@
-//! The cases of the two warnings a document gets at its start: for a hash
-//! ring that no request of its binding can key
-//! ([`InForce::warn_of_keyless_rings`]), and for an estimate of a request's
+//! The cases of the three warnings a document gets at its start: for a
+//! hash ring that no request of its binding can key
+//! ([`InForce::warn_of_keyless_rings`]), for an estimate of a request's
 //! uncached tokens that its view reads at 256 block hashes or fewer
-//! ([`InForce::warn_of_estimate_depth`]). The engine says each where it
-//! takes the document, and a document that is checked and not taken says
-//! none. The rule of the second has its rows beside the load limit that
-//! reads the estimate.
+//! ([`InForce::warn_of_estimate_depth`]), and for a pair's binding that
+//! stands behind a binding of the `single` plan
+//! ([`InForce::warn_of_pairs_behind_singles`]). The engine says each where
+//! it takes the document, and a document that is checked and not taken
+//! says none. The rule of the second has its rows beside the load limit
+//! that reads the estimate.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -287,4 +289,173 @@ fn a_labels_spec_that_says_what_stands_says_no_warning() {
     assert!(!put, "nothing is put in force");
     assert_eq!(engine.spec().generation(), 1, "the standing one stays");
     assert_eq!(each_warned(&said), [0, 0], "a spec that stands: {said}");
+}
+
+/// A document is warned of once at its start where a binding of `pd-pair`
+/// or `epd` stands behind a binding of the `single` plan whose pattern
+/// shares a model with it. A pair is found by its prefill, the `single`
+/// binding takes that lookup, and the pair is declined: the warning names
+/// both bindings by their places and says to write the pair's bindings
+/// first. Nothing is refused: the document validates and its engine
+/// starts.
+///
+/// The other order gets none, and neither does a `single` binding ahead
+/// whose pattern shares no model with the pair's.
+#[test]
+fn a_pairs_binding_behind_a_single_one_is_warned_of_at_its_start() {
+    let warned = |said: &str| {
+        let of_order = |line: &&str| line.contains("stands behind a binding of the single plan");
+        said.lines().filter(of_order).count()
+    };
+    let started = |document: &PolicySpec| {
+        let checked = AppliedSpec::validate(document).expect("the document validates");
+        logged(|| _ = InProcess::new(checked))
+    };
+    // The binding of `sided`, a preset of several sides, for the models
+    // under `pd/`, and a binding of the `random` preset for `model`: the
+    // single one stands ahead of the other where `ahead` says so.
+    let ordered = |mut sided: PolicySpec, model: &str, ahead: bool| {
+        let one = PolicySpec::preset("random").expect("a built-in preset");
+        sided.profiles.extend(one.profiles);
+        let mut single = one.bindings.into_iter().next().expect("its binding");
+        model.clone_into(&mut single.matcher.model);
+        "pd/*".clone_into(&mut sided.bindings[0].matcher.model);
+        sided.bindings.insert(usize::from(!ahead), single);
+        sided
+    };
+    let pair = || PolicySpec::pair_presets("round_robin", "round_robin").expect("two presets");
+    let epd = || {
+        let sided = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+        sided.expect("three presets")
+    };
+
+    let said = started(&ordered(pair(), "*", true));
+    assert_eq!(warned(&said), 1, "once: {said}");
+    let cure = "write the pair's bindings first";
+    for stated in ["WARN", "generation=1", "bindings=1 behind 0", cure] {
+        assert!(said.contains(stated), "{stated}: {said}");
+    }
+    let said = started(&ordered(epd(), "pd/small", true));
+    assert_eq!(warned(&said), 1, "an epd binding, one model shared: {said}");
+
+    // Each such binding is named with the first single binding ahead of
+    // it that shares a model with it.
+    let mut two = ordered(pair(), "chat-*", true);
+    let mut every = two.bindings[0].clone();
+    "*".clone_into(&mut every.matcher.model);
+    two.bindings.insert(1, every);
+    let mut second = two.bindings[2].clone();
+    "pe/*".clone_into(&mut second.matcher.model);
+    two.bindings.push(second);
+    let said = started(&two);
+    assert_eq!(warned(&said), 1, "one row for the document: {said}");
+    assert!(said.contains("bindings=2 behind 1, 3 behind 1"), "{said}");
+
+    let said = started(&ordered(pair(), "*", false));
+    assert_eq!(warned(&said), 0, "the pair's binding first: {said}");
+    let said = started(&ordered(pair(), "chat-*", true));
+    assert_eq!(warned(&said), 0, "no model shared: {said}");
+    assert_eq!(warned(&started(&pair())), 0, "a pair's binding alone");
+}
+
+/// A `single` binding is named in that warning only where it can be the
+/// first to match a pair of a model it shares with the pair's binding
+/// behind it. A binding ahead of the `single` one that asks nothing of the
+/// request takes each pair of the models it names: where it names every
+/// model of the `single` binding, or every model of the pair's binding
+/// behind, no pair is declined there and nothing is said. One that names
+/// fewer models leaves the others to the `single` binding.
+///
+/// A pair's binding that asks a fact of the request takes not every pair
+/// of its models, and the document's check has an answer of its own for a
+/// `single` binding behind it: the document is refused, so no start
+/// reads that order.
+#[test]
+fn a_single_binding_that_no_pair_reaches_first_is_not_warned_of() {
+    const PAIR: bool = true;
+    const SINGLE: bool = false;
+    // The warning's row of a document's start: empty where none is said.
+    let row = |document: &PolicySpec| {
+        let checked = AppliedSpec::validate(document).expect("the document validates");
+        let said = logged(|| _ = InProcess::new(checked));
+        let of_order = |line: &&str| line.contains("stands behind a binding of the single plan");
+        let rows: Vec<&str> = said.lines().filter(of_order).collect();
+        assert!(rows.len() <= 1, "one row at the most: {said}");
+        rows.concat()
+    };
+    // A document of bindings in the order given, each for the models it
+    // names: a pair's binding of the presets (`true`), or a single one.
+    let ordered = |order: &[(bool, &str)]| {
+        let mut document =
+            PolicySpec::pair_presets("round_robin", "round_robin").expect("two presets");
+        let one = PolicySpec::preset("random").expect("a built-in preset");
+        document.profiles.extend(one.profiles);
+        let pair = document.bindings.remove(0);
+        let single = one.bindings.into_iter().next().expect("its binding");
+        for &(sided, model) in order {
+            let mut binding = if sided { pair.clone() } else { single.clone() };
+            model.clone_into(&mut binding.matcher.model);
+            document.bindings.push(binding);
+        }
+        document
+    };
+
+    // The first binding takes every pair of `m`, and the last every other
+    // model's: the single binding declines none.
+    let said = row(&ordered(&[(PAIR, "m"), (SINGLE, "m"), (PAIR, "*")]));
+    assert_eq!(said, "", "every pair of the shared model is taken ahead");
+    // Every model of the pair's binding behind is taken ahead of the
+    // single binding, which names more.
+    let said = row(&ordered(&[
+        (PAIR, "pd/*"),
+        (SINGLE, "*"),
+        (PAIR, "pd/small"),
+    ]));
+    assert_eq!(said, "", "every pair of the binding behind is taken ahead");
+
+    // Nothing stands ahead of the single binding.
+    let said = row(&ordered(&[(SINGLE, "m"), (PAIR, "m")]));
+    assert!(said.contains("bindings=1 behind 0"), "{said}");
+    // The binding ahead names fewer models than the two share: a pair of
+    // a model outside `a*` meets the single binding first.
+    let said = row(&ordered(&[(PAIR, "a*"), (SINGLE, "*"), (PAIR, "*")]));
+    assert!(said.contains("bindings=2 behind 1"), "{said}");
+    // A single binding that an earlier one keeps every request from is
+    // not the one named: the first that can decline the pair is.
+    let said = row(&ordered(&[(SINGLE, "*"), (SINGLE, "m"), (PAIR, "m")]));
+    assert!(said.contains("bindings=2 behind 0"), "{said}");
+    // The single binding stands behind the taker of the third binding and
+    // is the taker of the fourth: the fourth alone is named.
+    let said = row(&ordered(&[
+        (PAIR, "ab*"),
+        (SINGLE, "a*"),
+        (PAIR, "abc"),
+        (PAIR, "ax"),
+    ]));
+    assert!(said.contains("bindings=3 behind 1"), "{said}");
+    // Each single binding stands behind a pair's binding of its own
+    // models, which shields it from the pairs' bindings of other patterns
+    // behind.
+    let said = row(&ordered(&[
+        (PAIR, "*-a"),
+        (PAIR, "*-b"),
+        (SINGLE, "*-a"),
+        (SINGLE, "*-b"),
+        (PAIR, "x-*"),
+        (PAIR, "y-*"),
+    ]));
+    assert_eq!(said, "", "each single binding is shielded");
+
+    // A pair's binding that asks a fact of the request takes not every
+    // pair of `m`: the check refuses the single binding behind it.
+    let mut asking = ordered(&[(PAIR, "m"), (SINGLE, "m"), (PAIR, "*")]);
+    asking.bindings[0].matcher.prompt_tokens = Some(Bounds {
+        min: Some(4_096),
+        max: None,
+    });
+    let refused = AppliedSpec::validate(&asking).expect_err("a single binding behind it");
+    assert!(
+        refused.to_string().contains("bindings[1].plan"),
+        "{refused}"
+    );
 }
