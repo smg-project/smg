@@ -368,7 +368,7 @@ pub trait Scorer: Lifecycle + Debug {
     /// The engine asks this where it finds what decides a place, and at no
     /// request. By what a scorer orders is another word's to say
     /// ([`Self::orders_by_its_rows`]), read of a scorer that orders a
-    /// single request's rows.
+    /// single request's rows, a prefill's or a decode's.
     fn orders_at(&self, phase: Phase) -> bool {
         let _ = phase;
         true
@@ -470,18 +470,22 @@ pub trait Scorer: Lifecycle + Debug {
     /// are then handed every row the filters keep, the workers the rule
     /// refuses among them.
     ///
-    /// The word holds where the scorer orders a single request's rows
-    /// ([`Self::orders_at`]). A pair and an encode request are held by
-    /// their pickers' word alone. A request that states no rule is
-    /// decided as before, whatever is said here. A scorer may say yes
-    /// here and to [`Self::row_wise`]: behind a draw its figure is taken
-    /// over the rows drawn. Under a picker that draws two rows, a first
-    /// attempt that states no demand and no budget is drawn among the
-    /// workers its rule takes, where the document draws each single place
-    /// over a list of sixteen rows or more: the draw asks the rule of the
-    /// rows it lands on, and of no other. The engine reads the word of every
-    /// profile's scorers once at its build, bound or not, so a scorer
-    /// must answer the same for its life.
+    /// The word holds where the scorer orders a request's rows
+    /// ([`Self::orders_at`]): a single request's, or a prefill's or a
+    /// decode's in a profile that may decide that side of a pair or an
+    /// encode request. Such a pair's rule is asked of both lists ahead of
+    /// its first decision, and each list is decided among the workers the
+    /// rule takes. Under the crate's own pickers that draw two rows a pair
+    /// is not held so: the scorers are handed the two rows drawn. A
+    /// request that states no rule is decided as before, whatever is said
+    /// here. A scorer may say yes here and to [`Self::row_wise`]: behind a
+    /// draw its figure is taken over the rows drawn. Under a picker that
+    /// draws two rows, a first attempt that states no demand and no budget
+    /// is drawn among the workers its rule takes, where the document draws
+    /// each single place over a list of sixteen rows or more: the draw asks
+    /// the rule of the rows it lands on, and of no other. The engine reads
+    /// the word of every profile's scorers once at its build, bound or
+    /// not, so a scorer must answer the same for its life.
     fn orders_by_its_rows(&self) -> bool {
         false
     }
@@ -7813,6 +7817,16 @@ pub struct Engine {
     /// binding looked up for this question ([`Self::pair_turns_for`]).
     #[cfg(feature = "in-process")]
     some_take_turns: bool,
+    /// Per profile, whether a scorer orders a prefill's rows, then a
+    /// decode's, by a figure over them ([`Scorer::orders_by_its_rows`]),
+    /// under a picker that draws no two rows ([`DRAWS_TWO`])
+    /// ([`Self::pair_held_for`], [`Self::read_as`]).
+    #[cfg(feature = "in-process")]
+    sides_by_rows: Box<[[bool; 2]]>,
+    /// Whether any profile holds a pair that states a route's rule: its
+    /// picker takes turns, or it holds a side by its rows.
+    #[cfg(feature = "in-process")]
+    some_hold_a_pair: bool,
     /// Per profile, whether one of its scorers orders a single request's
     /// rows by a figure it takes over them
     /// ([`Scorer::orders_by_its_rows`], [`Scorer::orders_at`]), as the
@@ -9696,6 +9710,27 @@ impl Engine {
             .collect();
         #[cfg(feature = "in-process")]
         let some_hold_ahead = some_take_turns || orders_by_rows.contains(&true);
+        // A side of a pair is read by its own phase: a scorer that orders
+        // no prefill's rows holds no pair by a figure over them. Nor does
+        // one under a picker that draws two rows: the scorers are handed
+        // the two rows drawn and no other, and holding such a pair would
+        // ask the rule of every worker where its draws ask it of the pick.
+        #[cfg(feature = "in-process")]
+        let sides_by_rows: Box<[[bool; 2]]> = profiles
+            .iter()
+            .map(|profile| {
+                let draws_two = DRAWS_TWO.contains(&profile.picker.name());
+                [Phase::Prefill, Phase::Decode].map(|side| {
+                    let by_rows = |stage: &WeightedScorer| {
+                        stage.scorer.orders_by_its_rows() && stage.scorer.orders_at(side)
+                    };
+                    !draws_two && profile.scorers.iter().any(by_rows)
+                })
+            })
+            .collect();
+        #[cfg(feature = "in-process")]
+        let some_hold_a_pair =
+            some_take_turns || sides_by_rows.iter().any(|sides| sides.contains(&true));
         // A sessions rule that places a new key by a count scores the rows
         // itself, beside every profile ([`Self::place`]). The `manual`
         // picker leaves its placement to the rule, and reads what the
@@ -10085,6 +10120,10 @@ impl Engine {
             takes_turns,
             #[cfg(feature = "in-process")]
             some_take_turns,
+            #[cfg(feature = "in-process")]
+            sides_by_rows,
+            #[cfg(feature = "in-process")]
+            some_hold_a_pair,
             #[cfg(feature = "in-process")]
             orders_by_rows,
             #[cfg(feature = "in-process")]
@@ -10731,7 +10770,8 @@ impl Engine {
     /// ([`Scorer::reads_request`], [`Picker::reads_request`]) is another
     /// than its twin's of the later build is not kept. So is whether one
     /// of its scorers orders a single request's rows by a figure over
-    /// them ([`Scorer::orders_by_its_rows`]).
+    /// them ([`Scorer::orders_by_its_rows`]), and whether one orders a
+    /// side of a pair so.
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
         let asked = |of: &Self, at: usize| of.sent_of.get(at).is_some_and(Option::is_some);
@@ -10743,6 +10783,7 @@ impl Engine {
         };
         self.marks[at] == standing.marks[stood]
             && self.takes_turns[at] == standing.takes_turns[stood]
+            && self.sides_by_rows[at] == standing.sides_by_rows[stood]
             && self.orders_by_rows[at] == standing.orders_by_rows[stood]
             && self.reads_no_request[at] == standing.reads_no_request[stood]
             && self.orders[at] == standing.orders[stood]
@@ -12895,7 +12936,7 @@ impl Engine {
     /// or by a header could be asked of the facts a request's own hold
     /// states, and is not: it holds as a share does. So the request is held
     /// where either profile holds one, as a pair is by each profile that
-    /// may decide a side of it ([`Self::pair_turns_for`]): where the other
+    /// may decide a side of it ([`Self::pair_held_for`]): where the other
     /// then decides it, it is decided among its rule's workers, and it pays
     /// the rule's pass ahead. The rotation is said where both pick by it. A
     /// canary whose profile the engine does not hold decides no request
@@ -12951,14 +12992,14 @@ impl Engine {
         !self.takes_turns[at] && self.orders_by_rows[at]
     }
 
-    /// Whether any profile's picker takes turns, bound or not: the build's
-    /// mark, one read. Under a document where none does, the call that
-    /// places a pair or an encode request opens no hold for a route's rule
-    /// ([`Self::pair_turns_for`]).
+    /// Whether any profile holds a pair that states a route's rule, bound
+    /// or not: the build's mark, one read. Under a document where none
+    /// does, the call that places a pair or an encode request opens no
+    /// hold for a route's rule ([`Self::pair_held_for`]).
     #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) const fn some_take_turns(&self) -> bool {
-        self.some_take_turns
+    pub(crate) const fn some_hold_a_pair(&self) -> bool {
+        self.some_hold_a_pair
     }
 
     /// Whether any profile holds a single request that states a route's
@@ -13033,6 +13074,47 @@ impl Engine {
     fn asked_pair_turns(&self, model: &str) -> bool {
         let mut takers = self.pair_takers(model);
         takers.any(|entry| self.turns_a_side(entry))
+    }
+
+    /// Whether a pair of `model` that states a route's rule is held to its
+    /// rule's workers ahead of its first decision: a picker that may decide
+    /// a side of it takes turns ([`Self::pair_turns_for`]), or a scorer
+    /// orders that side by its rows ([`Self::sides_by_rows`]).
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn pair_held_for(&self, model: &str) -> bool {
+        self.some_hold_a_pair
+            && match self.pair_entry(model) {
+                Some(entry) => self.turns_a_side(entry) || self.orders_a_side(entry),
+                None => self.asked_pair_holds(model),
+            }
+    }
+
+    /// Whether a scorer of a profile that may decide a side of a pair under
+    /// `entry`'s binding, or its canary's, orders that side by its rows.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    fn orders_a_side(&self, entry: &Entry) -> bool {
+        let by_rows = |sides: [u16; 2]| {
+            let side = |(at, index): (usize, u16)| {
+                let rows = self.sides_by_rows.get(usize::from(index));
+                rows.is_some_and(|rows| rows[at])
+            };
+            sides.into_iter().enumerate().any(side)
+        };
+        let next = || entry.canary.as_ref().map(Canary::sides);
+        by_rows(live_sides(&entry.binding)) || next().is_some_and(by_rows)
+    }
+
+    /// [`Self::pair_held_for`] where no one binding takes the model's
+    /// every request ([`Self::pair_takers`]). Out of line: a model with
+    /// one pair binding walks nothing.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    fn asked_pair_holds(&self, model: &str) -> bool {
+        let mut takers = self.pair_takers(model);
+        takers.any(|entry| self.turns_a_side(entry) || self.orders_a_side(entry))
     }
 
     /// Whether the picker of each side of a pair of `model` is the crate's
