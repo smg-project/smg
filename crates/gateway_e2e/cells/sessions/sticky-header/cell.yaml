@@ -23,3 +23,8 @@ expect:
       of: no-key
       status: 200
       worker: { a: 3, b: 3 }
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 12
