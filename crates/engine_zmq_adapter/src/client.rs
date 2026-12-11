@@ -2206,7 +2206,6 @@ impl ZmqEngineClient {
                 num_waiting_uncached_tokens: load
                     .num_waiting_uncached_tokens
                     .map_or(0, |tokens| i32::try_from(tokens).unwrap_or(i32::MAX)),
-                waiting_uncached_tokens_known: load.num_waiting_uncached_tokens.is_some(),
                 ..Default::default()
             })
     }

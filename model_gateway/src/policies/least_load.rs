@@ -1,10 +1,7 @@
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, RwLock, Weak,
-    },
+    sync::{Arc, Mutex, RwLock},
     time::Instant,
 };
 
@@ -54,28 +51,6 @@ const TIE_EPSILON_SECS: f64 = 1e-6;
 /// by one is tracked as item #350 and may move this down.
 const HELD_GUARD_CANDIDATES: usize = 7;
 
-/// Oldest per-rank sample instant among contributing DP ranks, falling back to
-/// `fallback` when entries omit per-rank stamps or `loads` is empty.
-#[inline]
-fn oldest_rank_sampled_at(report: &WorkerLoadResponse, fallback: Instant) -> Instant {
-    report
-        .loads
-        .iter()
-        .map(|rank| rank.sampled_at.unwrap_or(fallback))
-        .min()
-        .map_or(fallback, |oldest| oldest.min(fallback))
-}
-
-#[derive(Clone, Copy, Debug)]
-struct DispatchEntry {
-    at: Instant,
-    min_id: u64,
-    id: u64,
-    tokens: u64,
-    active_tokens: u64,
-    active_requests: u64,
-}
-
 /// Since-report dispatch tally for one worker: the token-work and request
 /// count of the dispatches no report has reflected yet, with each dispatch's
 /// instant, so a report that says when the engine was sampled releases the
@@ -87,87 +62,6 @@ struct DispatchEntry {
 /// history then folds behind it, so the next report can release it, and
 /// the tally exceeds the dispatches no report reflects by at most what one
 /// sealed entry holds.
-#[derive(Clone, Debug, Default)]
-struct ActiveDispatchTrack {
-    active_tokens: u64,
-    active_requests: u64,
-    dispatches: VecDeque<DispatchEntry>,
-    sealed: bool,
-}
-
-impl ActiveDispatchTrack {
-    fn record(&mut self, at: Instant, id: u64, tokens: u64) {
-        let tokens = tokens.min(u64::MAX - self.active_tokens);
-        self.active_tokens += tokens;
-        self.active_requests += 1;
-        if self.dispatches.len() >= SINCE_POLL_DISPATCHES_KEPT {
-            if self.sealed {
-                self.dispatches.swap(0, 1);
-            }
-            let oldest = self.dispatches.pop_front();
-            if let (Some(old), Some(next)) =
-                (oldest, self.dispatches.get_mut(usize::from(self.sealed)))
-            {
-                next.min_id = old.min_id;
-                next.tokens += old.tokens;
-                next.active_tokens += old.active_tokens;
-                next.active_requests += old.active_requests;
-            }
-        }
-        self.dispatches.push_back(DispatchEntry {
-            at,
-            min_id: id,
-            id,
-            tokens,
-            active_tokens: tokens,
-            active_requests: 1,
-        });
-    }
-
-    fn complete(&mut self, id: u64, tokens: u64) {
-        let idx = self.dispatches.partition_point(|entry| entry.id < id);
-        let Some(entry) = self.dispatches.get_mut(idx) else {
-            return;
-        };
-        if id < entry.min_id || entry.active_requests == 0 {
-            return;
-        }
-        let drop_tokens = tokens.min(entry.active_tokens);
-        entry.active_tokens -= drop_tokens;
-        entry.active_requests -= 1;
-        self.active_tokens = self.active_tokens.saturating_sub(drop_tokens);
-        self.active_requests = self.active_requests.saturating_sub(1);
-    }
-
-    fn release_through(&mut self, sampled_at: Instant) {
-        while let Some(front) = self.dispatches.front() {
-            if front.at > sampled_at {
-                if self.dispatches.len() >= 2 && !self.sealed {
-                    self.sealed = true;
-                }
-                break;
-            }
-            if let Some(entry) = self.dispatches.pop_front() {
-                self.active_tokens = self.active_tokens.saturating_sub(entry.active_tokens);
-                self.active_requests = self.active_requests.saturating_sub(entry.active_requests);
-                self.sealed = false;
-            }
-        }
-    }
-
-    fn outstanding_credit_after(&self, sampled_at: Instant) -> (u64, u64) {
-        let (mut tokens, mut requests) = (self.active_tokens, self.active_requests);
-        for entry in &self.dispatches {
-            if entry.at > sampled_at {
-                break;
-            }
-            tokens -= entry.active_tokens;
-            requests -= entry.active_requests;
-        }
-        (tokens, requests)
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 struct SincePollDispatch {
     tokens: u64,
@@ -182,11 +76,6 @@ struct SincePollDispatch {
     folded: [u64; 2],
     /// The oldest entry is a fold that a report's sample did not reach.
     sealed: bool,
-    /// Lazily allocated per-dispatch completion tracker used only when
-    /// `track_active_completions` is enabled (a sibling `CacheAwarePolicy`
-    /// with a wired load feed). Kept out-of-line so dark fleets and plain
-    /// `least_load` preserve the compact 24-byte `dispatches` ring buffer.
-    active: Option<Box<ActiveDispatchTrack>>,
 }
 
 impl SincePollDispatch {
@@ -228,32 +117,14 @@ impl SincePollDispatch {
         self.dispatches.push_back((at, tokens));
     }
 
-    #[cold]
-    #[inline(never)]
-    fn record_active(&mut self, at: Instant, id: u64, tokens: u64) {
-        self.active
-            .get_or_insert_with(Default::default)
-            .record(at, id, tokens);
-    }
-
-    /// Mark the exact dispatch `id` (which received `tokens` credit) as
-    /// completed, removing its active token and request credit while leaving
-    /// all other in-flight dispatches and `credit_after`'s total history
-    /// untouched.
-    fn complete(&mut self, id: u64, tokens: u64) {
-        if let Some(active) = self.active.as_deref_mut() {
-            active.complete(id, tokens);
-        }
-    }
-
     /// Release the dispatches a report sampled at `sampled_at` already
     /// reflects: the entries at or before it. Idempotent: the entries are
     /// kept oldest first, so the same report read again, or an older sample
     /// read after a newer one, releases nothing more. A fold the sample did
     /// not reach is sealed.
     fn release_through(&mut self, sampled_at: Instant) {
-        while let Some(&(dispatched_at, _)) = self.dispatches.front() {
-            if dispatched_at > sampled_at {
+        while let Some(&(at, _)) = self.dispatches.front() {
+            if at > sampled_at {
                 // Stored once for a fold, not on every read: each decision
                 // passes here, and a store would dirty the record for the
                 // other callers.
@@ -263,9 +134,6 @@ impl SincePollDispatch {
                 break;
             }
             self.pop_oldest();
-        }
-        if let Some(active) = self.active.as_deref_mut() {
-            active.release_through(sampled_at);
         }
     }
 
@@ -281,11 +149,11 @@ impl SincePollDispatch {
         let mut release = false;
         if let Some(sampled_at) = sampled_at {
             let mut reflected = 0;
-            for &(dispatched_at, entry_tokens) in &self.dispatches {
-                if dispatched_at > sampled_at {
+            for &(at, dispatched) in &self.dispatches {
+                if at > sampled_at {
                     break;
                 }
-                tokens -= entry_tokens;
+                tokens -= dispatched;
                 reflected += 1;
             }
             // An entry is one dispatch and what was folded into it: the
@@ -301,19 +169,6 @@ impl SincePollDispatch {
         (tokens, requests, release)
     }
 
-    /// Outstanding post-sample credit `(tokens, requests)` for dispatches made
-    /// after `sampled_at` that have not yet completed via their per-dispatch
-    /// [`DispatchLease`]. Completions of older pre-sample requests or other
-    /// differently sized requests never erase an active dispatch's exact credit.
-    fn outstanding_credit_after(&self, sampled_at: Instant) -> (u64, u64) {
-        if let Some(active) = self.active.as_deref() {
-            active.outstanding_credit_after(sampled_at)
-        } else {
-            let (tokens, requests, _) = self.credit_after(Some(sampled_at));
-            (tokens, requests)
-        }
-    }
-
     fn pop_oldest(&mut self) {
         if let Some((_, tokens)) = self.dispatches.pop_front() {
             self.tokens -= tokens;
@@ -323,50 +178,6 @@ impl SincePollDispatch {
             self.folded = [self.folded[1], 0];
             self.sealed = false;
         }
-    }
-}
-
-/// Drop guard attached to a classic request's `WorkerLoadGuard` so completing
-/// the request removes that exact dispatch's token and request credit from
-/// [`SincePollDispatch`].
-struct DispatchLease {
-    tally: Weak<RwLock<FxHashMap<String, SincePollDispatch>>>,
-    worker: Arc<dyn Worker>,
-    id: u64,
-    tokens: u64,
-}
-
-impl Drop for DispatchLease {
-    fn drop(&mut self) {
-        let Some(tally) = self.tally.upgrade() else {
-            return;
-        };
-        let mut guard = tally
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(dispatch) = guard.get_mut(self.worker.url()) {
-            dispatch.complete(self.id, self.tokens);
-        }
-    }
-}
-
-/// Read-only guard over [`LeastLoadPolicy`]'s since-poll dispatch tally,
-/// allowing sibling policies to read post-sample dispatches across a pool
-/// under one shared read lock.
-pub(super) struct TallyReadGuard<'a>(
-    std::sync::RwLockReadGuard<'a, FxHashMap<String, SincePollDispatch>>,
-);
-
-impl TallyReadGuard<'_> {
-    /// Outstanding post-sample token-work and request count dispatched to `url`
-    /// after `sampled_at`, excluding dispatches whose [`DispatchLease`] has
-    /// already completed.
-    #[inline]
-    pub(super) fn outstanding_credit_after(&self, url: &str, sampled_at: Instant) -> (u64, usize) {
-        self.0.get(url).map_or((0, 0), |dispatch| {
-            let (tokens, requests) = dispatch.outstanding_credit_after(sampled_at);
-            (tokens, usize::try_from(requests).unwrap_or(usize::MAX))
-        })
     }
 }
 
@@ -459,14 +270,7 @@ pub struct LeastLoadPolicy {
     /// term; the request count its floor on the router's own in-flight
     /// count. The key is the gateway's own string (a registered worker's
     /// URL), never request input, so the map hashes with FxHash.
-    tally: Arc<RwLock<FxHashMap<String, SincePollDispatch>>>,
-    /// Monotonic dispatch identifier paired with [`DispatchLease`] so each
-    /// completion removes the exact dispatch's credit.
-    next_dispatch_id: AtomicU64,
-    /// Enabled only when a sibling consumer (such as `CacheAwarePolicy`'s spill
-    /// gate with a load receiver) reads per-dispatch active completions; plain
-    /// `least_load` deployments skip `DispatchLease` allocation and drop locks.
-    track_active_completions: AtomicBool,
+    tally: RwLock<FxHashMap<String, SincePollDispatch>>,
     /// KV-pressure weight `λ_t` (seconds).
     kv_pressure_weight: f64,
     /// Mean prefill length (tokens) for estimating in-flight token-work when a
@@ -505,14 +309,45 @@ struct Candidate {
     /// Token-work and requests dispatched since the report's sample.
     since_poll_tokens: u64,
     since_poll_requests: u64,
-    /// The report's sample instant, the older bound through which the tally
-    /// may safely release entries (oldest DP rank when completion tracking is
-    /// active so staggered multi-rank reconciliation retains entries until all
-    /// ranks catch up), and whether the tally still holds dispatches at or
-    /// before `release_at` (or a fold to seal) for the write phase to release.
+    /// The report's sample instant, and whether the tally still holds
+    /// dispatches made at or before it, or a fold to seal, for the
+    /// decision's write phase to release (a read under the held guard
+    /// released them as it read). A report without a reading keeps its
+    /// instant.
     sampled_at: Option<Instant>,
-    release_at: Option<Instant>,
     release: bool,
+}
+
+/// Shared read guard over [`LeastLoadPolicy`]'s since-poll dispatch tally so
+/// callers inspecting several workers in one decision acquire the lock once.
+pub(super) struct TallyReadGuard<'a>(
+    std::sync::RwLockReadGuard<'a, FxHashMap<String, SincePollDispatch>>,
+);
+
+impl TallyReadGuard<'_> {
+    /// Post-sample dispatch credit `(tokens, requests)` for `url` after
+    /// `sampled_at` without mutating the tally.
+    #[inline]
+    pub(super) fn credit_after(&self, url: &str, sampled_at: Instant) -> (u64, usize) {
+        self.0.get(url).map_or((0, 0), |dispatch| {
+            let (tokens, reqs, _) = dispatch.credit_after(Some(sampled_at));
+            (tokens, usize::try_from(reqs).unwrap_or(usize::MAX))
+        })
+    }
+}
+
+/// Oldest contributing sample instant across a report's DP ranks, or
+/// `fallback` when the report has no rank-level timestamps. Using the oldest
+/// rank instant prevents a fresh heartbeat on one rank from releasing credit
+/// for dispatches sent to a rank sampled earlier.
+#[inline]
+fn oldest_rank_sampled_at(report: &WorkerLoadResponse, fallback: Instant) -> Instant {
+    report
+        .loads
+        .iter()
+        .map(|rank| rank.sampled_at.unwrap_or(fallback))
+        .min()
+        .unwrap_or(fallback)
 }
 
 /// The credit of `url` as a read under the tally's read guard answers it:
@@ -523,39 +358,26 @@ fn credit_read(
     tally: &FxHashMap<String, SincePollDispatch>,
     url: &str,
     sampled_at: Option<Instant>,
-    release_at: Option<Instant>,
 ) -> (u64, u64, bool) {
-    tally.get(url).map_or((0, 0, false), |dispatch| {
-        let (tokens, requests, release) = dispatch.credit_after(sampled_at);
-        let release = if release_at == sampled_at {
-            release
-        } else {
-            release_at.is_some_and(|at| dispatch.credit_after(Some(at)).2)
-        };
-        (tokens, requests, release)
-    })
+    tally
+        .get(url)
+        .map_or((0, 0, false), |dispatch| dispatch.credit_after(sampled_at))
 }
 
 /// The credit of `url` as the guard held across a small decision answers
-/// it: the dispatches `release_at` reflects are released as the credit is
+/// it: the dispatches the report reflects are released as the credit is
 /// read ([`SincePollDispatch::release_through`]), one lookup per candidate,
 /// and nothing is left for the write phase.
 fn credit_released(
     tally: &mut FxHashMap<String, SincePollDispatch>,
     url: &str,
     sampled_at: Option<Instant>,
-    release_at: Option<Instant>,
 ) -> (u64, u64, bool) {
     tally.get_mut(url).map_or((0, 0, false), |dispatch| {
-        if let Some(at) = release_at {
-            dispatch.release_through(at);
+        if let Some(sampled_at) = sampled_at {
+            dispatch.release_through(sampled_at);
         }
-        if release_at == sampled_at {
-            (dispatch.tokens, dispatch.requests, false)
-        } else {
-            let (tokens, requests, _) = dispatch.credit_after(sampled_at);
-            (tokens, requests, false)
-        }
+        (dispatch.tokens, dispatch.requests, false)
     })
 }
 
@@ -646,9 +468,7 @@ impl LeastLoadPolicy {
     ) -> Self {
         Self {
             loads: RwLock::new(None),
-            tally: Arc::new(RwLock::new(FxHashMap::default())),
-            next_dispatch_id: AtomicU64::new(0),
-            track_active_completions: AtomicBool::new(false),
+            tally: RwLock::new(FxHashMap::default()),
             kv_pressure_weight: if kv_pressure_weight.is_finite() && kv_pressure_weight >= 0.0 {
                 kv_pressure_weight
             } else {
@@ -662,13 +482,6 @@ impl LeastLoadPolicy {
             },
             tie_rng: None,
         }
-    }
-
-    /// Enable or disable per-dispatch [`DispatchLease`] completion tracking
-    /// (used only when an owning `CacheAwarePolicy` has a live load feed).
-    pub(super) fn set_completion_tracking(&self, enabled: bool) {
-        self.track_active_completions
-            .store(enabled, Ordering::Release);
     }
 
     /// Draw ties from a seeded generator instead of the thread's: the tests'
@@ -701,17 +514,6 @@ impl LeastLoadPolicy {
         )
     }
 
-    /// Acquire a shared read guard over the since-poll dispatch tally for one
-    /// decision's gather or gate pass. Callers must drop the guard before
-    /// invoking selection, which takes the tally's write lock.
-    pub(super) fn read_tally(&self) -> TallyReadGuard<'_> {
-        TallyReadGuard(
-            self.tally
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-    }
-
     /// The feed's current snapshot: one `Arc` clone, no guard held afterwards.
     fn snapshot(&self) -> Option<Arc<LoadSnapshot>> {
         let feed = self
@@ -734,20 +536,13 @@ impl LeastLoadPolicy {
         idx: usize,
         worker: &Arc<dyn Worker>,
         snapshot: Option<&LoadSnapshot>,
-        read_credit: &mut impl FnMut(&str, Option<Instant>, Option<Instant>) -> (u64, u64, bool),
+        read_credit: &mut impl FnMut(&str, Option<Instant>) -> (u64, u64, bool),
         pressure_scored: bool,
-        track_completions: bool,
     ) -> Candidate {
         let url = worker.url();
         let report = snapshot.and_then(|snapshot| snapshot.report(url));
-        let sampled_at = report.map(|(_, sampled_at)| sampled_at);
-        let release_at = if track_completions {
-            report.map(|(load, sampled_at)| oldest_rank_sampled_at(load, sampled_at))
-        } else {
-            sampled_at
-        };
-        let (since_poll_tokens, since_poll_requests, release) =
-            read_credit(url, sampled_at, release_at);
+        let sampled_at = report.map(|(load, sampled_at)| oldest_rank_sampled_at(load, sampled_at));
+        let (since_poll_tokens, since_poll_requests, release) = read_credit(url, sampled_at);
         Candidate {
             idx,
             // A report without a reading gives no facts and keeps its sample
@@ -757,7 +552,6 @@ impl LeastLoadPolicy {
             since_poll_tokens,
             since_poll_requests,
             sampled_at,
-            release_at,
             release,
         }
     }
@@ -818,21 +612,10 @@ impl LeastLoadPolicy {
             .tally
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let track_completions = self.track_active_completions.load(Ordering::Acquire);
-        let mut read_credit =
-            |url: &str, sampled_at, release_at| credit_read(&tally, url, sampled_at, release_at);
+        let mut read_credit = |url: &str, sampled_at| credit_read(&tally, url, sampled_at);
         indices
             .iter()
-            .map(|&idx| {
-                self.resolve(
-                    idx,
-                    &workers[idx],
-                    snapshot,
-                    &mut read_credit,
-                    true,
-                    track_completions,
-                )
-            })
+            .map(|&idx| self.resolve(idx, &workers[idx], snapshot, &mut read_credit, true))
             .collect()
     }
 
@@ -848,8 +631,8 @@ impl LeastLoadPolicy {
             .tally
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let sampled_at = report.map(|(_, sampled_at)| sampled_at);
-        let (tokens, requests, _) = credit_read(&tally, url, sampled_at, sampled_at);
+        let (tokens, requests, _) =
+            credit_read(&tally, url, report.map(|(_, sampled_at)| sampled_at));
         (report.is_some(), tokens, requests)
     }
 
@@ -1131,6 +914,16 @@ impl LeastLoadPolicy {
         self.mean_prefill_tokens
     }
 
+    /// Acquire a shared read guard over the since-poll dispatch tally so
+    /// callers checking multiple workers in one decision take the lock once.
+    pub(super) fn read_tally(&self) -> TallyReadGuard<'_> {
+        TallyReadGuard(
+            self.tally
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
     /// Argmin of the expected-wait score over `candidates` (indices into
     /// `workers`), crediting the winner's in-flight estimate. The nominal
     /// throughput and dark-fleet fallback are scoped to `candidates`, so a
@@ -1245,13 +1038,11 @@ impl LeastLoadPolicy {
         // The expected wait reads a report's KV pressure. The resident-work
         // score does not, and keeps every report's facts.
         let pressure_scored = matches!(objective, Objective::ExpectedWait);
-        let track_completions = self.track_active_completions.load(Ordering::Acquire);
         resolved.clear();
         match held.as_deref_mut() {
             Some(tally) => {
-                let mut read_credit = |url: &str, sampled_at, release_at| {
-                    credit_released(tally, url, sampled_at, release_at)
-                };
+                let mut read_credit =
+                    |url: &str, sampled_at| credit_released(tally, url, sampled_at);
                 resolved.extend(candidates.iter().map(|&idx| {
                     self.resolve(
                         idx,
@@ -1259,7 +1050,6 @@ impl LeastLoadPolicy {
                         snapshot,
                         &mut read_credit,
                         pressure_scored,
-                        track_completions,
                     )
                 }));
             }
@@ -1268,9 +1058,7 @@ impl LeastLoadPolicy {
                     .tally
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let mut read_credit = |url: &str, sampled_at, release_at| {
-                    credit_read(&tally, url, sampled_at, release_at)
-                };
+                let mut read_credit = |url: &str, sampled_at| credit_read(&tally, url, sampled_at);
                 resolved.extend(candidates.iter().map(|&idx| {
                     self.resolve(
                         idx,
@@ -1278,7 +1066,6 @@ impl LeastLoadPolicy {
                         snapshot,
                         &mut read_credit,
                         pressure_scored,
-                        track_completions,
                     )
                 }));
             }
@@ -1398,45 +1185,22 @@ impl LeastLoadPolicy {
         // no decision records an earlier instant after a later one landed.
         let dispatched_at = Instant::now();
         for candidate in resolved.iter().filter(|candidate| candidate.release) {
-            if let (Some(dispatch), Some(release_at)) = (
+            if let (Some(dispatch), Some(sampled_at)) = (
                 tally.get_mut(workers[candidate.idx].url()),
-                candidate.release_at,
+                candidate.sampled_at,
             ) {
-                dispatch.release_through(release_at);
+                dispatch.release_through(sampled_at);
             }
         }
-        let dispatch_id = if track_completions {
-            self.next_dispatch_id.fetch_add(1, Ordering::Relaxed) + 1
-        } else {
-            0
-        };
         match tally.get_mut(workers[best].url()) {
-            Some(dispatch) => {
-                dispatch.record(dispatched_at, req_tokens);
-                if track_completions {
-                    dispatch.record_active(dispatched_at, dispatch_id, req_tokens);
-                }
-            }
+            Some(dispatch) => dispatch.record(dispatched_at, req_tokens),
             None => {
                 let mut dispatch = SincePollDispatch::default();
                 dispatch.record(dispatched_at, req_tokens);
-                if track_completions {
-                    dispatch.record_active(dispatched_at, dispatch_id, req_tokens);
-                }
                 tally.insert(workers[best].url().to_string(), dispatch);
             }
         }
         drop(tally);
-        if track_completions {
-            if let Some(slot) = info.dispatch_end {
-                slot.set(Box::new(DispatchLease {
-                    tally: Arc::downgrade(&self.tally),
-                    worker: Arc::clone(&workers[best]),
-                    id: dispatch_id,
-                    tokens: req_tokens,
-                }));
-            }
-        }
 
         debug!(
             "{policy} selected {} (score {:.4}, in_flight {})",
@@ -3182,40 +2946,5 @@ mod tests {
             "the second pick, after one credit, agrees"
         );
         assert_eq!(seven.2, eight.2, "the tallies agree");
-    }
-
-    #[test]
-    fn late_completion_of_released_dispatch_does_not_debit_later_fold() {
-        let mut dispatch = SincePollDispatch::default();
-        let t0 = Instant::now();
-        dispatch.record(t0, 1024);
-        dispatch.record_active(t0, 1, 1024);
-        // Poll releases dispatch 1 while its request lease is still alive.
-        dispatch.release_through(t0);
-        assert_eq!(dispatch.active.as_deref().unwrap().active_requests, 0);
-
-        // Accumulate 8,193 newer dispatches so entry 0 becomes a fold covering
-        // IDs 2..=3.
-        let t1 = t0 + std::time::Duration::from_millis(1);
-        for id in 2..=(SINCE_POLL_DISPATCHES_KEPT as u64 + 2) {
-            dispatch.record(t1, 512);
-            dispatch.record_active(t1, id, 512);
-        }
-        assert!(dispatch.folded[0] > 0);
-        let active = dispatch.active.as_deref().unwrap();
-        let before_reqs = active.active_requests;
-        let before_tokens = active.active_tokens;
-
-        // Dropping the released dispatch 1's lease must not debit the fold.
-        dispatch.complete(1, 1024);
-        let active = dispatch.active.as_deref().unwrap();
-        assert_eq!(active.active_requests, before_reqs);
-        assert_eq!(active.active_tokens, before_tokens);
-
-        // Completing a dispatch actually inside the fold still debits once.
-        dispatch.complete(2, 512);
-        let active = dispatch.active.as_deref().unwrap();
-        assert_eq!(active.active_requests, before_reqs - 1);
-        assert_eq!(active.active_tokens, before_tokens - 512);
     }
 }

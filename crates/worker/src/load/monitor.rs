@@ -1593,7 +1593,6 @@ impl<G: Generation> WorkerMonitor<G> {
                     loads: report.loads.clone(),
                     aggregate: None,
                     sampled_at: report.sampled_at,
-                    whole_worker_aggregate: false,
                 }),
             ));
         }
@@ -2431,7 +2430,6 @@ impl<G: Generation> WorkerMonitor<G> {
             loads,
             aggregate: None,
             sampled_at: answer.sampled_at,
-            whole_worker_aggregate: false,
         })
     }
 

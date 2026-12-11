@@ -635,7 +635,6 @@ macro_rules! impl_rank_load_conversions {
                     loads: resp.loads.into_iter().map(Into::into).collect(),
                     aggregate: None,
                     sampled_at: None,
-                    whole_worker_aggregate: false,
                 }
             }
         }

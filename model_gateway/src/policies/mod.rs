@@ -589,39 +589,6 @@ pub struct SelectWorkerInfo<'a> {
     /// this request may use; without a name the policy reads which workers
     /// it was handed.
     pub named: Option<NamedList<'a>>,
-    /// Optional out-slot where a tallying policy deposits a per-dispatch drop
-    /// guard attached to the request's `WorkerLoadGuard` so completing the
-    /// request removes that exact dispatch's token and request credit.
-    pub dispatch_end: Option<&'a DispatchCreditSlot>,
-}
-
-/// Out-slot passed through [`SelectWorkerInfo::dispatch_end`] so a classic
-/// policy can hand back an opaque per-dispatch drop guard without widening
-/// `LoadBalancingPolicy::select_worker`'s return type.
-#[derive(Default)]
-pub struct DispatchCreditSlot(std::cell::Cell<Option<Box<dyn std::any::Any + Send + Sync>>>);
-
-impl Debug for DispatchCreditSlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DispatchCreditSlot")
-    }
-}
-
-impl DispatchCreditSlot {
-    /// Create an empty dispatch credit slot.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Store the policy's per-dispatch completion guard.
-    pub(crate) fn set(&self, guard: Box<dyn std::any::Any + Send + Sync>) {
-        self.0.set(Some(guard));
-    }
-
-    /// Take the deposited guard, if the policy produced one.
-    pub fn take(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
-        self.0.take()
-    }
 }
 
 /// The candidates of a selection as a part of a list the routing snapshot

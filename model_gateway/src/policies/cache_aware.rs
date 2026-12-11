@@ -244,40 +244,10 @@ struct FreshRankLoad {
     newest_fresh_sampled_at: Instant,
 }
 
-/// Number of DP ranks a worker object represents: its registered `dp_size`
-/// when unranked (aggregated multi-rank worker), else 1. Does not parse
-/// cluster-level `dp_size` labels (which multi-frontend vLLM and nested
-/// gateways advertise as the wider cluster size) and is not capped at 64 so
-/// truncated reports stay conservative lower bounds.
-#[inline]
-fn expected_dp_ranks(worker: &dyn Worker) -> usize {
-    let spec = &worker.metadata().spec;
-    match (spec.dp_rank, spec.dp_size) {
-        (None, Some(width)) => width.max(1),
-        _ => 1,
-    }
-}
-
-/// Finalize queued token-work for one worker's fresh rows: rows whose backend
-/// explicitly reported `waiting_uncached_tokens` keep their exact measured
-/// value (including 0), while rows without an explicit token presence flag use
-/// their summed positive token count if reported else
-/// `waiting_reqs * DEFAULT_MEAN_PREFILL_TOKENS`.
-#[inline]
-fn resolve_queued_tokens(known_tokens: u64, unknown_tokens: u64, unknown_waiting_reqs: u64) -> u64 {
-    let fallback_or_reported = if unknown_tokens > 0 {
-        unknown_tokens
-    } else {
-        unknown_waiting_reqs.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
-    };
-    known_tokens.saturating_add(fallback_or_reported)
-}
-
 /// Aggregate request and waiting-queue counts over DP-rank entries sampled
 /// within `max_age` of `now`; `None` when every contributing rank is stale.
 fn fresh_rank_load(
     report: &WorkerLoadResponse,
-    expected_ranks: usize,
     now: Instant,
     fallback: Instant,
     max_age: Duration,
@@ -287,8 +257,7 @@ fn fresh_rank_load(
             running_reqs: 0,
             waiting_reqs: 0,
             queued_tokens: 0,
-            all_fresh: report.whole_worker_aggregate
-                || (report.dp_rank_count == 0 && expected_ranks <= 1),
+            all_fresh: report.dp_rank_count == 0,
             oldest_fresh_sampled_at: fallback,
             newest_fresh_sampled_at: fallback,
         });
@@ -296,61 +265,36 @@ fn fresh_rank_load(
     let mut fresh_count = 0usize;
     let mut running_reqs = 0u64;
     let mut waiting_reqs = 0u64;
-    let mut known_tokens = 0u64;
-    let mut unknown_tokens = 0u64;
-    let mut unknown_waiting_reqs = 0u64;
+    let mut waiting_tokens = 0u64;
     let mut oldest: Option<Instant> = None;
     let mut newest: Option<Instant> = None;
-    let is_fleet_rollup = !report.ranks_are_dp_ranks();
-    let mut fleet_groups: rustc_hash::FxHashMap<Option<&str>, (u64, u64, u64)> =
-        rustc_hash::FxHashMap::default();
     for rank in &report.loads {
-        let at = rank.sampled_at.unwrap_or(fallback).min(fallback);
+        let at = rank.sampled_at.unwrap_or(fallback);
         if now.saturating_duration_since(at) <= max_age {
             fresh_count += 1;
-            let rank_waiting = u64::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(0);
-            let rank_tokens = u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0);
             running_reqs = running_reqs
                 .saturating_add(u64::try_from(rank.num_running_reqs.max(0)).unwrap_or(0));
-            waiting_reqs = waiting_reqs.saturating_add(rank_waiting);
-            if is_fleet_rollup {
-                let key = rank.worker.as_deref();
-                let (dk, dut, duw) = if rank.waiting_uncached_tokens_known {
-                    (rank_tokens, 0, 0)
-                } else {
-                    (0, rank_tokens, rank_waiting)
-                };
-                let entry = fleet_groups.entry(key).or_insert((0, 0, 0));
-                entry.0 = entry.0.saturating_add(dk);
-                entry.1 = entry.1.saturating_add(dut);
-                entry.2 = entry.2.saturating_add(duw);
-            } else if rank.waiting_uncached_tokens_known {
-                known_tokens = known_tokens.saturating_add(rank_tokens);
-            } else {
-                unknown_tokens = unknown_tokens.saturating_add(rank_tokens);
-                unknown_waiting_reqs = unknown_waiting_reqs.saturating_add(rank_waiting);
-            }
+            waiting_reqs = waiting_reqs
+                .saturating_add(u64::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(0));
+            waiting_tokens = waiting_tokens.saturating_add(
+                u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0),
+            );
             oldest = Some(oldest.map_or(at, |prev| prev.min(at)));
             newest = Some(newest.map_or(at, |prev| prev.max(at)));
         }
     }
     let oldest_fresh_sampled_at = oldest?;
     let newest_fresh_sampled_at = newest?;
-    let queued_tokens = if is_fleet_rollup {
-        fleet_groups.into_values().fold(0u64, |acc, (k, ut, uw)| {
-            acc.saturating_add(resolve_queued_tokens(k, ut, uw))
-        })
+    let queued_tokens = if waiting_tokens > 0 {
+        waiting_tokens
     } else {
-        resolve_queued_tokens(known_tokens, unknown_tokens, unknown_waiting_reqs)
+        waiting_reqs.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
     };
-    let listed = report.loads.len();
-    let complete =
-        report.whole_worker_aggregate || (report.lists_every_rank() && listed >= expected_ranks);
     Some(FreshRankLoad {
         running_reqs,
         waiting_reqs,
         queued_tokens,
-        all_fresh: fresh_count == listed && complete,
+        all_fresh: fresh_count == report.loads.len() && report.lists_every_rank(),
         oldest_fresh_sampled_at,
         newest_fresh_sampled_at,
     })
@@ -384,7 +328,7 @@ fn unreflected_fresh_credit(
         heap_ranks.reserve(report.loads.len());
     }
     for rank in &report.loads {
-        let at = rank.sampled_at.unwrap_or(fallback).min(fallback);
+        let at = rank.sampled_at.unwrap_or(fallback);
         if now.saturating_duration_since(at) > max_age {
             continue;
         }
@@ -461,16 +405,10 @@ fn fresh_rank_credit_for(
     let now = now?;
     let url = worker.url();
     let (report, sampled_at) = loads?.report(url)?;
-    let fresh = fresh_rank_load(
-        report,
-        expected_dp_ranks(worker),
-        now,
-        sampled_at,
-        SPILL_REPORT_MAX_AGE,
-    )?;
+    let fresh = fresh_rank_load(report, now, sampled_at, SPILL_REPORT_MAX_AGE)?;
     let (since_tokens, since_reqs) = tally.map_or((0, 0), |t| {
         unreflected_fresh_credit(report, now, sampled_at, SPILL_REPORT_MAX_AGE, fresh, |at| {
-            t.outstanding_credit_after(url, at)
+            t.credit_after(url, at)
         })
     });
     Some((fresh, since_tokens, since_reqs))
@@ -485,19 +423,16 @@ fn reported_requests(fresh: FreshRankLoad) -> usize {
 /// Request load the spill gate reads for one worker: when a fresh backend
 /// report (complete or partial lower bound) is present, the larger of this
 /// router's local in-flight count and
-/// `fresh_running + fresh_waiting + outstanding_since_poll.min(local)`,
+/// `fresh_running + fresh_waiting + since_poll_reqs.min(local)`,
 /// so multi-replica routers observe real engine concurrency and concurrent
-/// local bursts between samples still show up immediately, while completed
-/// requests drop out via their per-dispatch guard.
+/// local bursts between samples still show up immediately, capped by live
+/// local in-flight requests until the next report releases the tally.
 #[inline]
-fn effective_load(
-    local: usize,
-    fresh: Option<FreshRankLoad>,
-    outstanding_since_poll_reqs: usize,
-) -> usize {
+fn effective_load(local: usize, fresh: Option<FreshRankLoad>, since_poll_reqs: usize) -> usize {
     match fresh {
-        Some(fresh) => local
-            .max(reported_requests(fresh).saturating_add(outstanding_since_poll_reqs.min(local))),
+        Some(fresh) => {
+            local.max(reported_requests(fresh).saturating_add(since_poll_reqs.min(local)))
+        }
         None => local,
     }
 }
@@ -1791,7 +1726,6 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         // it for the spill gate, KV pressure and the waiting-prefill decay.
         let has_rx = rx.is_some();
         self.load_scorer.set_load_receiver(rx.clone());
-        self.load_scorer.set_completion_tracking(has_rx);
         let mut guard = self.load_rx.write();
         *guard = rx;
         self.has_load_rx.store(has_rx, Ordering::Release);

@@ -154,14 +154,6 @@ impl LoadRecord for common::EngineLoad {
     }
 
     #[inline]
-    fn snapshot(&self) -> SchedulerLoadSnapshot {
-        let mut snapshot = self.fields();
-        snapshot.kept = LoadTelemetry::all().difference(self.telemetry());
-        snapshot.waiting_uncached_tokens_known = self.waiting_uncached_tokens.is_some();
-        snapshot
-    }
-
-    #[inline]
     fn values_sent(&self) -> usize {
         self.values.len()
     }

@@ -518,7 +518,6 @@ impl From<tokenspeed_proto::GetLoadsResponse> for openai_protocol::worker::Worke
             loads: resp.loads.into_iter().map(Into::into).collect(),
             aggregate,
             sampled_at: None,
-            whole_worker_aggregate: false,
         }
     }
 }

@@ -10,7 +10,7 @@
 //! ([`RequestEnd`]) are gone. An answer of the host's own pick keeps one
 //! empty word, and its guard is the plain guard of its worker.
 
-use std::{any::Any, ops::Deref, sync::Arc};
+use std::{ops::Deref, sync::Arc};
 
 use parking_lot::{Mutex, MutexGuard};
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
@@ -469,44 +469,12 @@ fn transport_class(status: u16, answered: bool) -> TransportClass {
 pub struct Placed {
     worker: Arc<dyn Worker>,
     /// What the request's load guard takes where the engine placed
-    /// the request, or an optional classic drop guard attached by a policy
-    /// (such as post-sample dispatch credit completion). `None` for a plain
-    /// classic pick.
-    engine: Option<Box<PlacedExtra>>,
-}
-
-/// Optional extra state carried by a [`Placed`] answer without widening it
-/// beyond two words.
-#[derive(Debug)]
-enum PlacedExtra {
-    Engine(ByEngine),
-    Classic(Mutex<Option<Box<dyn Any + Send + Sync>>>),
-}
-
-impl PlacedExtra {
-    #[inline]
-    fn as_engine(&self) -> Option<&ByEngine> {
-        match self {
-            Self::Engine(engine) => Some(engine),
-            Self::Classic(_) => None,
-        }
-    }
-
-    #[inline]
-    fn as_engine_mut(&mut self) -> Option<&mut ByEngine> {
-        match self {
-            Self::Engine(engine) => Some(engine),
-            Self::Classic(_) => None,
-        }
-    }
-
-    #[inline]
-    fn take_classic(&self) -> Option<Box<dyn Any + Send + Sync>> {
-        match self {
-            Self::Engine(_) => None,
-            Self::Classic(kept) => kept.lock().take(),
-        }
-    }
+    /// the request. `None` for a worker a classic policy picked, or no
+    /// policy at all. `None` too for an answer of the engine whose guard is
+    /// the classic one: the engine names no routing value for the request,
+    /// is owed none of its events, and the request stated nothing a retry
+    /// reads.
+    engine: Option<Box<ByEngine>>,
 }
 
 /// What a load guard takes from an answer of the engine.
@@ -647,35 +615,6 @@ impl Deref for Placed {
 }
 
 impl Placed {
-    /// A worker picked by a classic policy together with an optional drop
-    /// guard attached to its [`WorkerLoadGuard`] when the request is sent
-    /// (or dropped immediately if the placement is abandoned unsent).
-    #[inline]
-    pub fn with_classic_guard(
-        worker: Arc<dyn Worker>,
-        kept: Option<Box<dyn Any + Send + Sync>>,
-    ) -> Self {
-        let Some(kept) = kept else {
-            return Self::from(worker);
-        };
-        Self {
-            worker,
-            engine: Some(Box::new(PlacedExtra::Classic(Mutex::new(Some(kept))))),
-        }
-    }
-
-    #[inline]
-    fn as_engine(&self) -> Option<&ByEngine> {
-        self.engine.as_deref().and_then(PlacedExtra::as_engine)
-    }
-
-    #[inline]
-    fn as_engine_mut(&mut self) -> Option<&mut ByEngine> {
-        self.engine
-            .as_deref_mut()
-            .and_then(PlacedExtra::as_engine_mut)
-    }
-
     /// The answer for a request the engine placed: its worker, the
     /// engine's side of the request where the engine is owed the request's
     /// events, and the routing value, copied out of the request's own
@@ -690,13 +629,13 @@ impl Placed {
         }
         Self {
             worker,
-            engine: Some(Box::new(PlacedExtra::Engine(ByEngine {
+            engine: Some(Box::new(ByEngine {
                 side: Mutex::new(side),
                 end: Mutex::default(),
                 named: Named::of(routing_key),
                 // A single worker's answer is asked nothing again.
                 stated: Stated::nothing(),
-            }))),
+            })),
         }
     }
 
@@ -711,12 +650,12 @@ impl Placed {
         }
         Self {
             worker,
-            engine: Some(Box::new(PlacedExtra::Engine(ByEngine {
+            engine: Some(Box::new(ByEngine {
                 side: Mutex::new(None),
                 end: Mutex::default(),
                 named: Named::of(routing_key),
                 stated,
-            }))),
+            })),
         }
     }
 
@@ -734,12 +673,12 @@ impl Placed {
     ) -> Self {
         Self {
             worker,
-            engine: Some(Box::new(PlacedExtra::Engine(ByEngine {
+            engine: Some(Box::new(ByEngine {
                 side: Mutex::new(Some(side)),
                 end: Mutex::default(),
                 named: Named::of(routing_key),
                 stated,
-            }))),
+            })),
         }
     }
 
@@ -759,7 +698,8 @@ impl Placed {
     /// the attempt before: a classic retry never makes it.
     #[inline]
     pub fn stated(&self) -> Stated {
-        self.as_engine()
+        self.engine
+            .as_ref()
             .map_or_else(Stated::nothing, |engine| engine.stated)
     }
 
@@ -787,17 +727,17 @@ impl Placed {
             id: *id,
             under: under.into(),
         };
-        match self.as_engine_mut() {
+        match self.engine.as_mut() {
             Some(engine) => engine.named.issue(issued),
             None => {
                 let mut named = Named::of(None);
                 named.issue(issued);
-                self.engine = Some(Box::new(PlacedExtra::Engine(ByEngine {
+                self.engine = Some(Box::new(ByEngine {
                     side: Mutex::new(None),
                     end: Mutex::default(),
                     named,
                     stated: Stated::nothing(),
-                })));
+                }));
             }
         }
         self
@@ -808,7 +748,7 @@ impl Placed {
     /// an answer whose host said none.
     #[must_use]
     pub fn issued_session(&self) -> Option<&str> {
-        let issued = self.as_engine()?.named.issued()?;
+        let issued = self.engine.as_ref()?.named.issued()?;
         std::str::from_utf8(&issued.id).ok()
     }
 
@@ -817,7 +757,7 @@ impl Placed {
     /// header. `None` where [`Self::issued_session`] is.
     #[must_use]
     pub fn issued_session_header(&self) -> Option<&str> {
-        let issued = self.as_engine()?.named.issued()?;
+        let issued = self.engine.as_ref()?.named.issued()?;
         Some(&issued.under)
     }
 
@@ -834,16 +774,9 @@ impl Placed {
     #[inline]
     pub fn guard(&self, key: Option<&str>) -> WorkerLoadGuard {
         let worker = Arc::clone(&self.worker);
-        match self.engine.as_deref() {
+        match &self.engine {
             None => WorkerLoadGuard::with_key(worker, key),
-            Some(PlacedExtra::Engine(engine)) => engine.guard(worker, key),
-            Some(extra @ PlacedExtra::Classic(_)) => {
-                let guard = WorkerLoadGuard::with_key(worker, key);
-                match extra.take_classic() {
-                    Some(kept) => guard.keeping(kept),
-                    None => guard,
-                }
-            }
+            Some(engine) => engine.guard(worker, key),
         }
     }
 
@@ -859,16 +792,9 @@ impl Placed {
     #[inline]
     pub fn guard_keeping_end(&self, key: Option<&str>) -> WorkerLoadGuard {
         let worker = Arc::clone(&self.worker);
-        match self.engine.as_deref() {
+        match &self.engine {
             None => WorkerLoadGuard::with_key(worker, key),
-            Some(PlacedExtra::Engine(engine)) => engine.guard_keeping_end(worker, key),
-            Some(extra @ PlacedExtra::Classic(_)) => {
-                let guard = WorkerLoadGuard::with_key(worker, key);
-                match extra.take_classic() {
-                    Some(kept) => guard.keeping(kept),
-                    None => guard,
-                }
-            }
+            Some(engine) => engine.guard_keeping_end(worker, key),
         }
     }
 
@@ -879,16 +805,9 @@ impl Placed {
     #[cfg(any(test, feature = "test-util"))]
     #[inline]
     pub fn into_guard(self, key: Option<&str>) -> WorkerLoadGuard {
-        match self.engine.map(|e| *e) {
+        match self.engine {
             None => WorkerLoadGuard::with_key(self.worker, key),
-            Some(PlacedExtra::Engine(engine)) => engine.guard(self.worker, key),
-            Some(PlacedExtra::Classic(kept)) => {
-                let guard = WorkerLoadGuard::with_key(self.worker, key);
-                match kept.into_inner() {
-                    Some(kept) => guard.keeping(kept),
-                    None => guard,
-                }
-            }
+            Some(engine) => engine.guard(self.worker, key),
         }
     }
 
@@ -906,7 +825,7 @@ impl Placed {
     #[inline]
     pub fn ahead(&self, key: Option<&str>) -> WorkerLoadGuard {
         let worker = Arc::clone(&self.worker);
-        match self.as_engine() {
+        match &self.engine {
             None => WorkerLoadGuard::with_key(worker, key),
             Some(engine) => WorkerLoadGuard::with_key(worker, engine.key(key)),
         }
@@ -923,13 +842,9 @@ impl Placed {
             ahead.counts(&self.worker),
             "a guard is sent on the answer it was made ahead of"
         );
-        match self.engine.as_deref() {
+        match &self.engine {
             None => ahead,
-            Some(PlacedExtra::Engine(engine)) => engine.sent(ahead),
-            Some(extra @ PlacedExtra::Classic(_)) => match extra.take_classic() {
-                Some(kept) => ahead.keeping(kept),
-                None => ahead,
-            },
+            Some(engine) => engine.sent(ahead),
         }
     }
 
@@ -947,7 +862,7 @@ impl Placed {
     /// sends it as it does with no engine.
     #[inline]
     pub fn owed_behind_prefill(&self) -> bool {
-        self.as_engine().is_some()
+        self.engine.is_some()
     }
 
     /// The handle on the end of the request this answer placed, for a
@@ -958,7 +873,7 @@ impl Placed {
     /// walked for it.
     #[inline]
     pub fn end_of(&self, ask: impl FnOnce() -> RequestEnd) -> RequestEnd {
-        match self.as_engine() {
+        match &self.engine {
             None => RequestEnd::default(),
             Some(_) => ask(),
         }
@@ -970,7 +885,7 @@ impl Placed {
     /// report alone. A classic answer says no, and nothing is made for it.
     #[inline]
     pub fn tells_end(&self) -> bool {
-        self.as_engine().is_some()
+        self.engine.is_some()
     }
 
     /// The request this answer placed ended with `status`, as the route
@@ -983,7 +898,7 @@ impl Placed {
     /// other guard the answer keeps no handle, and this says nothing.
     #[inline]
     pub fn ended(&self, status: u16, answered: impl FnOnce() -> bool) {
-        if let Some(engine) = self.as_engine() {
+        if let Some(engine) = &self.engine {
             engine.ended(status, answered);
         }
     }
@@ -1018,7 +933,8 @@ impl Placed {
     #[inline]
     pub fn into_guarded_worker(self) -> Arc<dyn Worker> {
         debug_assert!(
-            self.as_engine()
+            self.engine
+                .as_ref()
                 .is_none_or(|engine| engine.side.lock().is_none()),
             "a worker is handed on behind its guard"
         );
@@ -1028,11 +944,11 @@ impl Placed {
 
 /// What is left of an answer's engine side when its worker's handle goes on
 /// ahead of the send ([`Placed::unsent`]): the engine's side of the request
-/// and the routing value the engine names, or an optional classic drop guard.
-/// [`Self::sent`] says the send. Dropped unsent, it lets the side go, which
-/// the engine hears as a release.
+/// and the routing value the engine names. [`Self::sent`] says the send.
+/// Dropped unsent, it lets the side go, which the engine hears as a
+/// release.
 #[derive(Debug)]
-pub struct Unsent(Box<PlacedExtra>);
+pub struct Unsent(Box<ByEngine>);
 
 impl Unsent {
     /// The request went out under `guard`, a plain guard of the answer's
@@ -1044,19 +960,11 @@ impl Unsent {
     /// of line: a classic answer leaves nothing unsent.
     #[inline(never)]
     pub fn sent(self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
-        match *self.0 {
-            PlacedExtra::Engine(engine) => {
-                let guard = match engine.named.key() {
-                    Some(key) => guard.under_key(key),
-                    None => guard,
-                };
-                engine.sent(guard)
-            }
-            PlacedExtra::Classic(kept) => match kept.into_inner() {
-                Some(kept) => guard.keeping(kept),
-                None => guard,
-            },
-        }
+        let guard = match self.0.named.key() {
+            Some(key) => guard.under_key(key),
+            None => guard,
+        };
+        self.0.sent(guard)
     }
 }
 
@@ -1204,7 +1112,7 @@ impl ByEngine {
         let mut moved = Placed::by_side(worker, side, routing_key, self.stated);
         // The id the request was issued moves with it: its host hands the
         // id on from the answer it holds at its response.
-        if let (Some(issued), Some(engine)) = (self.named.issued(), moved.as_engine_mut()) {
+        if let (Some(issued), Some(engine)) = (self.named.issued(), moved.engine.as_mut()) {
             engine.named.issue(issued.clone());
         }
         (Some(moved), guard)
@@ -1285,7 +1193,7 @@ impl Placed {
         ahead: WorkerLoadGuard,
         ask: impl FnOnce(&mut PlacementSide, Stated, &WorkerLoadGuard) -> Option<Arc<dyn Worker>>,
     ) -> (Option<Self>, WorkerLoadGuard) {
-        match self.as_engine() {
+        match &self.engine {
             None => (None, ahead),
             Some(first) => first.decode_again(ahead, ask),
         }
@@ -1316,7 +1224,7 @@ impl Placed {
     #[must_use = "the first half's future is awaited, and the second half takes its answer"]
     #[inline]
     pub fn decode_asked<F>(&self, ask: impl FnOnce(&PlacementSide, Stated) -> F) -> Option<F> {
-        self.as_engine()?.decode_asked(ask)
+        self.engine.as_ref()?.decode_asked(ask)
     }
 
     /// The second half of [`Self::decode_again`] for a host that runs
@@ -1354,7 +1262,7 @@ impl Placed {
         ahead: WorkerLoadGuard,
         place: impl FnOnce(&mut PlacementSide, Stated, &WorkerLoadGuard) -> Option<Arc<dyn Worker>>,
     ) -> (Option<Self>, WorkerLoadGuard) {
-        match self.as_engine() {
+        match &self.engine {
             None => (None, ahead),
             Some(first) => first.decode_placed(ahead, place),
         }
@@ -1364,7 +1272,8 @@ impl Placed {
     /// guard took yet. For a case: a route reads nothing of it.
     #[cfg(any(test, feature = "test-util"))]
     pub fn keeps_side(&self) -> bool {
-        self.as_engine()
+        self.engine
+            .as_ref()
             .is_some_and(|engine| engine.side.lock().is_some())
     }
 }
