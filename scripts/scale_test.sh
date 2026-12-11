@@ -8,7 +8,9 @@
 #
 # Usage:
 #   scripts/scale_test.sh [--http N] [--grpc N] [--policy P] [--rps R]
-#                         [--duration S] [--gen-ms MS] [--no-build]
+#                         [--duration S] [--gen-ms MS] [--gw-port P]
+#                         [--metrics-port P] [--http-base-port P]
+#                         [--grpc-base-port P] [--no-build]
 #
 # Examples:
 #   scripts/scale_test.sh --http 2000 --policy cache_aware --rps 500 --duration 30
@@ -23,6 +25,7 @@ RPS=0
 DURATION=20
 GEN_MS=5
 GW_PORT=30000
+METRICS_PORT=29000
 HTTP_BASE=9000
 GRPC_BASE=19000
 MODEL="mock-model"
@@ -47,6 +50,9 @@ while [[ $# -gt 0 ]]; do
     --duration) set_number DURATION "$1" "$2"; shift 2 ;;
     --gen-ms) set_number GEN_MS "$1" "$2"; shift 2 ;;
     --gw-port) set_number GW_PORT "$1" "$2"; shift 2 ;;
+    --metrics-port) set_number METRICS_PORT "$1" "$2"; shift 2 ;;
+    --http-base-port) set_number HTTP_BASE "$1" "$2"; shift 2 ;;
+    --grpc-base-port) set_number GRPC_BASE "$1" "$2"; shift 2 ;;
     --no-build) BUILD=0; shift ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -55,8 +61,9 @@ done
 if [[ "$HTTP" -eq 0 && "$GRPC" -eq 0 ]]; then
   echo "pass --http N and/or --grpc N" >&2; exit 2
 fi
-if ((GW_PORT < 1 || GW_PORT > 65535 || HTTP_BASE + HTTP > 65536 || GRPC_BASE + GRPC > 65536)); then
-  echo "--gw-port, --http and --grpc must keep every port within 1-65535" >&2; exit 2
+if ((GW_PORT < 1 || GW_PORT > 65535 || METRICS_PORT < 1 || METRICS_PORT > 65535 ||
+  HTTP_BASE < 1 || HTTP_BASE + HTTP > 65536 || GRPC_BASE < 1 || GRPC_BASE + GRPC > 65536)); then
+  echo "the port flags, --http and --grpc must keep every port within 1-65535" >&2; exit 2
 fi
 if ((RPS > 0 && DURATION < 1)); then
   echo "--duration must be at least 1 with --rps" >&2; exit 2
@@ -98,8 +105,10 @@ stop_pids() {
 
 # A listener already on one of these ports would answer in place of this run's.
 # Only a refused connection counts as free; a connection not made in 1 s is busy.
+# $1 is the flag that moves the ports, the rest are the ports.
 refuse_busy_ports() {
-  local busy
+  local flag="$1" busy
+  shift
   busy=$(python3 -I -c '
 import socket, sys
 for port in sys.argv[1:]:
@@ -113,7 +122,7 @@ for port in sys.argv[1:]:
     break
 ' "$@")
   if [[ -n "$busy" ]]; then
-    echo "port $busy is in use (another run?); stop it, or pass --gw-port for the gateway" >&2
+    echo "port $busy is in use (another run?); stop it, or pass another $flag" >&2
     exit 1
   fi
 }
@@ -173,9 +182,10 @@ echo "    smg=$SMG"
 # Redirect both processes to log files. If they inherited this script's stdout
 # (often an unread pipe), their heavy logging would fill the pipe buffer and
 # block the process — stalling the gateway before it serves.
-refuse_busy_ports "$GW_PORT"
-[[ "$HTTP" -gt 0 ]] && refuse_busy_ports $(seq "$HTTP_BASE" $((HTTP_BASE + HTTP - 1)))
-[[ "$GRPC" -gt 0 ]] && refuse_busy_ports $(seq "$GRPC_BASE" $((GRPC_BASE + GRPC - 1)))
+refuse_busy_ports --gw-port "$GW_PORT"
+refuse_busy_ports --metrics-port "$METRICS_PORT"
+[[ "$HTTP" -gt 0 ]] && refuse_busy_ports --http-base-port $(seq "$HTTP_BASE" $((HTTP_BASE + HTTP - 1)))
+[[ "$GRPC" -gt 0 ]] && refuse_busy_ports --grpc-base-port $(seq "$GRPC_BASE" $((GRPC_BASE + GRPC - 1)))
 LOGDIR=$(mktemp -d "${TMPDIR:-/tmp}/smg-scale.XXXXXX")
 MOCK_LOG="$LOGDIR/mock.log"; GW_LOG="$LOGDIR/gateway.log"
 echo "==> logs: $LOGDIR/{mock,gateway}.log"
@@ -192,7 +202,7 @@ require_children
 
 # ---- start gateway in IGW mode ----
 echo "==> starting gateway on :$GW_PORT (policy=$POLICY, IGW)"
-GW_ARGS=(--host 127.0.0.1 --port "$GW_PORT" --enable-igw --policy "$POLICY")
+GW_ARGS=(--host 127.0.0.1 --port "$GW_PORT" --prometheus-port "$METRICS_PORT" --enable-igw --policy "$POLICY")
 # gRPC workers need a tokenizer; skip autoload so registration/routing can be
 # measured without a real tokenizer (generation itself is not exercised here).
 [[ "$GRPC" -gt 0 ]] && GW_ARGS+=(--disable-tokenizer-autoload)

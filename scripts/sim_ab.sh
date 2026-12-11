@@ -20,7 +20,8 @@
 # Usage:
 #   scripts/sim_ab.sh [--mode grpc|http] [--workers N] [--rps R] [--duration S]
 #                     [--policies "p1 p2 ..."] [--tokenizer ID|DIR]
-#                     [--output-tokens N] [--no-build]
+#                     [--output-tokens N] [--gw-port P] [--metrics-port P]
+#                     [--http-base-port P] [--grpc-base-port P] [--no-build]
 # Examples:
 #   scripts/sim_ab.sh --mode grpc --workers 8 --rps 120 --duration 30
 #   scripts/sim_ab.sh --mode http --workers 16 --policies "random least_load"
@@ -37,6 +38,7 @@ TOKENIZER=gpt2
 SHARED_PREFIX_WORDS=200
 SHARED_PREFIX_FRAC=0.7
 GW_PORT=30100
+METRICS_PORT=29000
 HTTP_BASE=9200
 GRPC_BASE=19200
 MODEL=mock-model
@@ -73,21 +75,25 @@ while [[ $# -gt 0 ]]; do
     --max-running) set_number MAX_RUNNING "$1" "$2"; shift 2 ;;
     --decode-per-req-ms) DECODE_PER_REQ_MS="$2"; shift 2 ;;
     --gw-port) set_number GW_PORT "$1" "$2"; shift 2 ;;
+    --metrics-port) set_number METRICS_PORT "$1" "$2"; shift 2 ;;
+    --http-base-port) set_number HTTP_BASE "$1" "$2"; shift 2 ;;
+    --grpc-base-port) set_number GRPC_BASE "$1" "$2"; shift 2 ;;
     --no-build) BUILD=0; shift ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
 case "$MODE" in
-  grpc) MOCK_BASE=$GRPC_BASE ;;
-  http) MOCK_BASE=$HTTP_BASE ;;
+  grpc) MOCK_BASE=$GRPC_BASE; MOCK_BASE_FLAG=--grpc-base-port ;;
+  http) MOCK_BASE=$HTTP_BASE; MOCK_BASE_FLAG=--http-base-port ;;
   *) echo "--mode must be grpc|http" >&2; exit 2 ;;
 esac
 if ((WORKERS < 1 || DURATION < 1)); then
   echo "--workers and --duration must be at least 1" >&2; exit 2
 fi
-if ((GW_PORT < 1 || GW_PORT > 65535 || MOCK_BASE + WORKERS > 65536)); then
-  echo "--gw-port and --workers must keep every port within 1-65535" >&2; exit 2
+if ((GW_PORT < 1 || GW_PORT > 65535 || METRICS_PORT < 1 || METRICS_PORT > 65535 ||
+  MOCK_BASE < 1 || MOCK_BASE + WORKERS > 65536)); then
+  echo "the port flags and --workers must keep every port within 1-65535" >&2; exit 2
 fi
 
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
@@ -134,8 +140,10 @@ stop_pids() {
 
 # A listener already on one of these ports would answer in place of this run's.
 # Only a refused connection counts as free; a connection not made in 1 s is busy.
+# $1 is the flag that moves the ports, the rest are the ports.
 refuse_busy_ports() {
-  local busy
+  local flag="$1" busy
+  shift
   busy=$(python3 -I -c '
 import socket, sys
 for port in sys.argv[1:]:
@@ -149,9 +157,15 @@ for port in sys.argv[1:]:
     break
 ' "$@")
   if [[ -n "$busy" ]]; then
-    echo "port $busy is in use (another run?); stop it, or pass --gw-port for the gateway" >&2
+    echo "port $busy is in use (another run?); stop it, or pass another $flag" >&2
     exit 1
   fi
+}
+
+refuse_busy_run_ports() {
+  refuse_busy_ports --gw-port "$GW_PORT"
+  refuse_busy_ports --metrics-port "$METRICS_PORT"
+  refuse_busy_ports "$MOCK_BASE_FLAG" $(seq "$MOCK_BASE" $((MOCK_BASE + WORKERS - 1)))
 }
 
 # Exit if a child this run started (the mock, the gateway) is no longer running.
@@ -190,7 +204,7 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 # Each run writes to its own folder, so a run never touches another's files.
-refuse_busy_ports "$GW_PORT" $(seq "$MOCK_BASE" $((MOCK_BASE + WORKERS - 1)))
+refuse_busy_run_ports
 LOGDIR=$(mktemp -d "${TMPDIR:-/tmp}/smg-sim.XXXXXX")
 RESULTS="$LOGDIR/results"
 mkdir "$RESULTS"
@@ -203,7 +217,7 @@ start_fleet() {
     --prefill-tps "$PREFILL_TPS" --decode-base-ms "$DECODE_BASE_MS"
     --decode-per-req-ms "$DECODE_PER_REQ_MS" --max-running "$MAX_RUNNING"
     --kv-tokens "$KV_TOKENS" --block-size "$BLOCK_SIZE" --output-tokens "$OUTPUT_TOKENS")
-  refuse_busy_ports "$GW_PORT" $(seq "$MOCK_BASE" $((MOCK_BASE + WORKERS - 1)))
+  refuse_busy_run_ports
   if [[ "$MODE" == grpc ]]; then
     args+=(--grpc-base-port "$GRPC_BASE" --grpc-count "$WORKERS")
   else
@@ -236,7 +250,8 @@ run_policy() {
   echo "==> policy: $policy"
   start_fleet
 
-  local gw_args=(--host 127.0.0.1 --port "$GW_PORT" --enable-igw --policy "$policy")
+  local gw_args=(--host 127.0.0.1 --port "$GW_PORT" --prometheus-port "$METRICS_PORT"
+    --enable-igw --policy "$policy")
   # NOTE: tokenizer autoload stays ENABLED in grpc mode — the sim needs real
   # tokenization for token-aware routing. (scale_test.sh disables it because it
   # only measures registration/routing cost, not generation.)
