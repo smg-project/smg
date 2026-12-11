@@ -1284,12 +1284,11 @@ impl Router {
     fn refused_unread(
         &self,
         route: &'static str,
-        served: &str,
         stream_reason: &'static str,
         refusal: Response,
     ) -> Response {
         Metrics::record_request_body_path(BODY_PATH_STREAMED, stream_reason);
-        let outcome = self.begin_route(route, served, false);
+        let outcome = self.begin_route(route, UNKNOWN_MODEL_ID, false);
         outcome.answered_typed(&refusal, Instant::now());
         refusal
     }
@@ -3762,8 +3761,11 @@ impl Router {
         // Who decides is read under an engine alone, as the typed route
         // reads it.
         let own = placement::OwnPlacer(self.policy_registry.engine());
+        // A miss is `None`, handed back to the buffered path; a refusal is
+        // answered here.
         let selected = if own.0.is_none() {
-            self.select_worker_for_model(own, model_id, inputs, scope, stated)
+            let selected = self.select_worker_for_model(own, model_id, inputs, scope, stated);
+            selected.map_err(|_| None)
         } else {
             // Under an engine the request states its caller alone, read
             // here as a value. Under a limit of tokens it cannot stream:
@@ -3818,7 +3820,7 @@ impl Router {
                         )))
                     );
                     if !waited && !typed {
-                        break selected;
+                        break selected.map_err(|_| None);
                     }
                     // A request that waited, and one the engine refused by
                     // its typed word, is judged here where it misses, as the
@@ -3827,19 +3829,14 @@ impl Router {
                     // would ask under a new hold, for a second whole wait,
                     // and decide a refused request a second time.
                     let site = "Router::route_streaming_request";
-                    match self.selected_or_refusal(site, served, served, scope, selected) {
-                        Ok(placed) => break Ok(placed),
-                        Err(refusal) => {
-                            return Ok(self.refused_unread(route, served, stream_reason, refusal))
-                        }
-                    }
+                    break self
+                        .selected_or_refusal(site, served, served, scope, selected)
+                        .map_err(Some);
                 };
                 drop(selected);
                 hold = match turn.await {
                     Ok(hold) => hold,
-                    Err(refusal) => {
-                        return Ok(self.refused_unread(route, served, stream_reason, refusal))
-                    }
+                    Err(refusal) => break Err(Some(refusal)),
                 };
                 waited = true;
                 // The next ask states the caller again, under the spec in
@@ -3849,25 +3846,29 @@ impl Router {
                 stated = self.streamed_caller(&req).unwrap_or(stated);
             }
         };
-        // Any other miss is answered on the buffered path, which asks the
-        // placement again and judges what it says of it.
-        let Ok(placed) = selected else {
-            Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_NO_AVAILABLE_WORKER);
-            return Err(req);
-        };
-        let worker = placed.worker();
-        // Guard the registration races the decision left open: a mutating
-        // worker that joined after the fleet check must not receive an
-        // unmutated stream, and a second model appearing re-opens
-        // wrong-model selection. An alias registered after the decision is
-        // not re-checked: the request named a name that did not exist when
-        // its path was decided.
-        if worker.mutates_request() {
-            Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_WORKER_MUTATES_BODY);
-            return Err(req);
-        }
+        // Guard the registration races the decision left open: a second
+        // model appearing re-opens wrong-model selection, whether the
+        // placement forwarded or refused, and a mutating worker that joined
+        // after the fleet check must not receive an unmutated stream. An
+        // alias registered after the decision is not re-checked: the
+        // request named a name that did not exist when its path was decided.
         if self.worker_registry.model_count() > 1 {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_MODEL_AMBIGUOUS);
+            return Err(req);
+        }
+        let placed = match selected {
+            Ok(placed) => placed,
+            Err(Some(refusal)) => return Ok(self.refused_unread(route, stream_reason, refusal)),
+            // Any other miss is answered on the buffered path, which asks
+            // the placement again and judges what it says of it.
+            Err(None) => {
+                Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_NO_AVAILABLE_WORKER);
+                return Err(req);
+            }
+        };
+        let worker = placed.worker();
+        if worker.mutates_request() {
+            Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_WORKER_MUTATES_BODY);
             return Err(req);
         }
         Metrics::record_request_body_path(BODY_PATH_STREAMED, stream_reason);
