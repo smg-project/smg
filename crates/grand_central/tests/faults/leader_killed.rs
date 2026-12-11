@@ -11,7 +11,7 @@ use std::{
 use smg_grand_central::service::elector::ElectionSettings;
 
 use crate::{
-    bed::{Arrivals, Controllers, Decisions, Gateway, KillAt, MockWorker, Programs, PACE},
+    bed::{Arrivals, Controllers, Decisions, Gateway, KillAt, MockWorker, Programs, Retries, PACE},
     load::Load,
     replicas::ROOM,
 };
@@ -173,9 +173,15 @@ async fn killed_under_load(copies: bool, at: KillAt) {
         let mut gateways = Vec::with_capacity(GATEWAYS);
         for n in 0..GATEWAYS {
             let at = controllers.standby_address();
-            let gateway = Gateway::start(&programs, at, &fleet, &log(format!("gateway-{n}")))
-                .await
-                .expect("a gateway");
+            let gateway = Gateway::start(
+                &programs,
+                at,
+                &fleet,
+                Retries::On,
+                &log(format!("gateway-{n}")),
+            )
+            .await
+            .expect("a gateway");
             gateways.push(gateway);
         }
         let load = Load::start(gateways.iter().map(Gateway::address).collect(), STEADY_RATE);

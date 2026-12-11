@@ -180,6 +180,7 @@ where
 
 /// An HTTP worker that holds each request for a fixed time.
 pub struct MockWorker {
+    addr: SocketAddr,
     url: String,
     admin: SocketAddr,
     name_on_admin: String,
@@ -192,39 +193,89 @@ impl MockWorker {
     /// only once bound: a process on a taken port is not taken for it.
     pub async fn start(programs: &Programs, hold: Duration, log: &Path) -> Result<Self, String> {
         on_free_ports(|| async {
-            let (port, admin_port) = (free_port()?, free_port()?);
-            let mut command = Command::new(&programs.mock_worker);
-            command
-                .args(["--host", "127.0.0.1"])
-                .args(["--http-base-port", &port.to_string(), "--http-count", "1"])
-                .args(["--admin-port", &admin_port.to_string()])
-                .args(["--gen-ms", &hold.as_millis().to_string()]);
-            let mut process = Process::spawn(command, log)?;
-            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            let admin = SocketAddr::from((Ipv4Addr::LOCALHOST, admin_port));
-            let name_on_admin = format!("http:{port}");
-            let named = format!("\"{name_on_admin}\"");
-            process
-                .until(admin, "/admin/fleet", |status, body| {
-                    status == 200 && body.contains(&named)
-                })
-                .await?;
-            process
-                .until(addr, "/health", |status, _| status == 200)
-                .await?;
-            Ok(Self {
-                url: format!("http://{addr}"),
-                admin,
-                name_on_admin,
-                hold,
-                _process: process,
-            })
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()?));
+            let admin = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()?));
+            Self::start_at(programs, hold, addr, admin, log).await
         })
         .await
     }
 
+    /// Ends this worker's process and starts a new one on its two ports.
+    pub async fn restart(self, programs: &Programs, log: &Path) -> Result<Self, String> {
+        let (addr, admin, hold) = (self.addr, self.admin, self.hold);
+        drop(self);
+        Self::start_at(programs, hold, addr, admin, log).await
+    }
+
+    async fn start_at(
+        programs: &Programs,
+        hold: Duration,
+        addr: SocketAddr,
+        admin: SocketAddr,
+        log: &Path,
+    ) -> Result<Self, String> {
+        let mut command = Command::new(&programs.mock_worker);
+        command
+            .args(["--host", "127.0.0.1"])
+            .args([
+                "--http-base-port",
+                &addr.port().to_string(),
+                "--http-count",
+                "1",
+            ])
+            .args(["--admin-port", &admin.port().to_string()])
+            .args(["--gen-ms", &hold.as_millis().to_string()]);
+        let mut process = Process::spawn(command, log)?;
+        let name_on_admin = format!("http:{}", addr.port());
+        let named = format!("\"{name_on_admin}\"");
+        process
+            .until(admin, "/admin/fleet", |status, body| {
+                status == 200 && body.contains(&named)
+            })
+            .await?;
+        process
+            .until(addr, "/health", |status, _| status == 200)
+            .await?;
+        Ok(Self {
+            addr,
+            url: format!("http://{addr}"),
+            admin,
+            name_on_admin,
+            hold,
+            _process: process,
+        })
+    }
+
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// Waits until the worker's own load report reads no request running,
+    /// and returns when it asked for that report.
+    pub async fn until_idle(&self) -> Result<SystemTime, String> {
+        let started = Instant::now();
+        loop {
+            let asked = SystemTime::now();
+            let (status, body) = http_get(self.addr, "/v1/loads").await?;
+            if status != 200 {
+                return Err(format!("/v1/loads answered {status}: {body}"));
+            }
+            let page: serde_json::Value =
+                serde_json::from_str(&body).map_err(|error| format!("/v1/loads: {error}"))?;
+            let running = page["loads"][0]["num_running_reqs"]
+                .as_u64()
+                .ok_or_else(|| format!("/v1/loads states no running count: {body}"))?;
+            if running == 0 {
+                return Ok(asked);
+            }
+            if started.elapsed() > ROOM {
+                return Err(format!(
+                    "{} still runs {running} requests after {ROOM:?}",
+                    self.url
+                ));
+            }
+            tokio::time::sleep(PACE).await;
+        }
     }
 
     /// When each request reached the worker, by its receipts.
@@ -266,6 +317,11 @@ impl Arrivals {
         let hold = workers.first().map_or(Duration::ZERO, |worker| worker.hold);
         let at = workers.into_iter().flat_map(|worker| worker.at).collect();
         Self { at, hold }
+    }
+
+    /// When the first request arrived, if any did.
+    pub fn first(&self) -> Option<SystemTime> {
+        self.at.iter().min().copied()
     }
 
     /// The most requests held at once between `from` and `to`: those that
@@ -314,6 +370,13 @@ impl Decisions {
     }
 }
 
+/// Whether a gateway sends a failed request again, to another worker.
+#[derive(Clone, Copy, Debug)]
+pub enum Retries {
+    On,
+    Off,
+}
+
 /// One real gateway under a controller.
 pub struct Gateway {
     address: SocketAddr,
@@ -329,6 +392,7 @@ impl Gateway {
         programs: &Programs,
         controller: SocketAddr,
         workers: &[&str],
+        retries: Retries,
         log: &Path,
     ) -> Result<Self, String> {
         on_free_ports(|| async {
@@ -343,6 +407,9 @@ impl Gateway {
                 .args(["--grand-central-address", &controller.to_string()])
                 .arg("--debug-headers")
                 .env("TOKIO_WORKER_THREADS", "4");
+            if let Retries::Off = retries {
+                command.arg("--disable-retries");
+            }
             let mut process = Process::spawn(command, log)?;
             let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             process
@@ -512,13 +579,7 @@ impl Controllers {
     /// the load's model, its checks off so it is ready at its registration,
     /// and returns the ids.
     pub async fn register(&self, urls: &[&str]) -> Result<Vec<u64>, String> {
-        let control = self.replicas[self.leads].control;
-        let channel = Channel::from_shared(format!("http://{control}"))
-            .map_err(|error| error.to_string())?
-            .connect()
-            .await
-            .map_err(|error| format!("the control listener: {error}"))?;
-        let mut door = GrandCentralClient::new(channel);
+        let mut door = self.door().await?;
         let mut ids = Vec::with_capacity(urls.len());
         for url in urls {
             let mut ask = proto::RegisterWorkerRequest::default();
@@ -549,14 +610,64 @@ impl Controllers {
         Ok(ids)
     }
 
+    /// Deregisters `worker` at the replica that leads, at the revision it
+    /// stands at: removed at once, or drained where `drain` says so.
+    pub async fn deregister(&self, worker: u64, drain: bool) -> Result<(), String> {
+        let leader = &self.replicas[self.leads];
+        let revision = rows_at(leader)
+            .await?
+            .into_iter()
+            .find_map(|(id, revision)| (id == worker).then_some(revision))
+            .ok_or_else(|| format!("the leader holds no worker {worker:016x}"))?;
+        let mut ask = proto::DeregisterWorkerRequest::default();
+        ask.worker_id = worker;
+        ask.revision = revision;
+        ask.drain = drain;
+        self.door()
+            .await?
+            .deregister_worker(stating(ask))
+            .await
+            .map_err(|status| format!("the door took no deregistration: {status}"))?;
+        Ok(())
+    }
+
+    /// Waits until the replica that leads no longer holds `worker`.
+    pub async fn gone(&self, worker: u64) -> Result<(), String> {
+        let started = Instant::now();
+        while rows_at(&self.replicas[self.leads])
+            .await?
+            .iter()
+            .any(|(id, _)| *id == worker)
+        {
+            if started.elapsed() > ROOM {
+                return Err(format!("worker {worker:016x} still held after {ROOM:?}"));
+            }
+            tokio::time::sleep(PACE).await;
+        }
+        Ok(())
+    }
+
+    /// A client of the control listener of the replica that leads.
+    async fn door(&self) -> Result<GrandCentralClient<Channel>, String> {
+        let control = self.replicas[self.leads].control;
+        let channel = Channel::from_shared(format!("http://{control}"))
+            .map_err(|error| error.to_string())?
+            .connect()
+            .await
+            .map_err(|error| format!("the control listener: {error}"))?;
+        Ok(GrandCentralClient::new(channel))
+    }
+
     /// Waits until the standby holds every one of `workers`: a watch it
     /// serves, which it does once synced with its leader's log, opens with
     /// a snapshot of them.
     pub async fn caught_up(&self, workers: &[u64]) -> Result<(), String> {
         let started = Instant::now();
         loop {
-            match snapshot_at(&self.replicas[1]).await {
-                Ok(held) if workers.iter().all(|id| held.contains(id)) => return Ok(()),
+            match rows_at(&self.replicas[1]).await {
+                Ok(held) if workers.iter().all(|id| held.iter().any(|row| row.0 == *id)) => {
+                    return Ok(())
+                }
                 Ok(_) | Err(_) if started.elapsed() < ROOM => tokio::time::sleep(PACE).await,
                 other => {
                     return Err(format!(
@@ -645,8 +756,9 @@ fn stating<T>(message: T) -> Request<T> {
     call
 }
 
-/// The worker ids of the first snapshot a watch at `replica` tells.
-async fn snapshot_at(replica: &Replica) -> Result<Vec<u64>, String> {
+/// The worker ids and revisions of the first snapshot a watch at `replica`
+/// tells.
+async fn rows_at(replica: &Replica) -> Result<Vec<(u64, u64)>, String> {
     let channel = Channel::from_shared(format!("http://{}", replica.gateway))
         .map_err(|error| error.to_string())?
         .connect()
@@ -662,7 +774,11 @@ async fn snapshot_at(replica: &Replica) -> Result<Vec<u64>, String> {
         .map_err(|_| "no event".to_owned())?
         .map_err(|status| status.to_string())?;
     match first.and_then(|event| event.event) {
-        Some(Event::Snapshot(rows)) => Ok(rows.workers.iter().map(|row| row.id).collect()),
+        Some(Event::Snapshot(rows)) => Ok(rows
+            .workers
+            .iter()
+            .map(|row| (row.id, row.revision))
+            .collect()),
         other => Err(format!("a watch opened with {other:?}")),
     }
 }
