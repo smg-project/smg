@@ -87,7 +87,9 @@ use crate::{
                 REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT, REASON_WORKER_MUTATES_BODY,
             },
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
-            header_utils, overload,
+            header_utils,
+            kv_transfer::DATA_PARALLEL_RANK_HEADER,
+            overload,
             place_request::Callers,
             placement,
             placement::{PlacementFailure, PlacementInputs, RefusalSite},
@@ -145,6 +147,12 @@ const WEBRTC_REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024;
 /// recording a circuit-breaker sample for one would let slow or oversized
 /// uploaders open a healthy worker's breaker.
 const STREAMED_BODY_ABORTED: &str = "request_body_aborted";
+
+/// SGLang's per-request override of the routed DP rank, read by its native
+/// routes (`/generate`) when the engine enables request header overrides
+/// (SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES); its OpenAI routes read
+/// `X-Data-Parallel-Rank`.
+const ROUTED_DP_RANK_OVERRIDE_HEADER: &str = "x-override-routed-dp-rank";
 
 /// How a worker response body is relayed to the client. Re-chunking exists
 /// on this regular HTTP relay only; the PD and gRPC relays do not apply it.
@@ -2476,6 +2484,17 @@ impl Router {
             headers,
             api_key.as_ref(),
         );
+        // SGLang >= 1.0 dropped the `data_parallel_rank` body alias. Its OpenAI routes
+        // read the rank from `X-Data-Parallel-Rank` (as vLLM does). Its native routes
+        // (`/generate`) read `x-override-routed-dp-rank`, but only on an engine started
+        // with SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES=1. The body field stays for older
+        // engines. Clients cannot set either header: neither is on the forwarded list.
+        if let Some(rank) = worker.dp_rank() {
+            let rank = rank.to_string();
+            request_builder = request_builder
+                .header(DATA_PARALLEL_RANK_HEADER, &rank)
+                .header(ROUTED_DP_RANK_OVERRIDE_HEADER, rank);
+        }
 
         WorkerMetrics::record_worker_request(worker);
         let res = match send_with_stale_conn_retry(request_builder).await {
@@ -6695,18 +6714,27 @@ mod tests {
 
     /// Loopback engine stub: captures the forwarded `/generate` request and
     /// answers with the given content type and body.
+    pub(super) async fn spawn_capture_stub(
+        content_type: &'static str,
+        response_body: &'static str,
+    ) -> (String, CapturedUpstreamRequest) {
+        spawn_capture_stub_on("/generate", content_type, response_body).await
+    }
+
+    /// [`spawn_capture_stub`] serving `path` instead of `/generate`.
     #[expect(
         clippy::disallowed_methods,
         reason = "test stub server lives for the duration of the test process"
     )]
-    pub(super) async fn spawn_capture_stub(
+    pub(super) async fn spawn_capture_stub_on(
+        path: &'static str,
         content_type: &'static str,
         response_body: &'static str,
     ) -> (String, CapturedUpstreamRequest) {
         let captured: CapturedUpstreamRequest = Arc::new(tokio::sync::Mutex::new(None));
         let sink = Arc::clone(&captured);
         let app = axum::Router::new().route(
-            "/generate",
+            path,
             axum::routing::post(move |headers: HeaderMap, body: Bytes| {
                 let sink = Arc::clone(&sink);
                 async move {
@@ -7154,6 +7182,104 @@ mod tests {
             forwarded.get("model").is_none(),
             "the wildcard placeholder leaked upstream: {forwarded}"
         );
+    }
+
+    fn dp_aware_worker(url: &str) -> BasicWorker {
+        BasicWorkerBuilder::new(url)
+            .dp_config(1, 2)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .models(vec![ModelCard::new("model-a")])
+            .build()
+    }
+
+    fn assert_rank_headers(headers: &HeaderMap, rank: Option<&str>) {
+        for name in [DATA_PARALLEL_RANK_HEADER, ROUTED_DP_RANK_OVERRIDE_HEADER] {
+            assert_eq!(
+                headers.get(name).and_then(|v| v.to_str().ok()),
+                rank,
+                "{name}"
+            );
+        }
+    }
+
+    /// A DP-aware worker's rank reaches the engine as the body field and as
+    /// both rank headers. SGLang 1.0's `/generate` reads `x-override-routed-dp-rank`
+    /// when the engine enables request header overrides.
+    #[tokio::test]
+    async fn dp_aware_worker_forwards_its_rank_on_generate() {
+        let (url, captured) = spawn_capture_stub("application/json", r#"{"text":"ok"}"#).await;
+        let router = streaming_router(
+            least_load_policy(),
+            1024 * 1024,
+            vec![dp_aware_worker(&url)],
+        );
+        let req: GenerateRequest =
+            serde_json::from_value(serde_json::json!({ "text": "hello" })).unwrap();
+        let response = router
+            .route_typed_request(None, None, req, "/generate", UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let (headers, body) = captured.lock().await.take().unwrap();
+        assert_rank_headers(&headers, Some("1"));
+        let forwarded: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(forwarded["data_parallel_rank"], 1);
+    }
+
+    /// The same on an OpenAI route, where SGLang 1.0 reads `X-Data-Parallel-Rank`.
+    #[tokio::test]
+    async fn dp_aware_worker_forwards_its_rank_on_chat_completions() {
+        use openai_protocol::validated::Normalizable;
+
+        let (url, captured) = spawn_capture_stub_on(
+            "/v1/chat/completions",
+            "application/json",
+            r#"{"id":"x","object":"chat.completion","created":0,"model":"model-a","choices":[]}"#,
+        )
+        .await;
+        let router = streaming_router(
+            least_load_policy(),
+            1024 * 1024,
+            vec![dp_aware_worker(&url)],
+        );
+        let mut request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "model-a",
+            "messages": [{"role": "user", "content": "hello"}],
+        }))
+        .unwrap();
+        request.normalize();
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let response = router
+            .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let (headers, body) = captured.lock().await.take().unwrap();
+        assert_rank_headers(&headers, Some("1"));
+        let forwarded: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(forwarded["data_parallel_rank"], 1);
+    }
+
+    /// A worker without a DP rank sends no rank header.
+    #[tokio::test]
+    async fn plain_worker_sends_no_rank_header() {
+        let (url, captured) = spawn_capture_stub("application/json", r#"{"text":"ok"}"#).await;
+        let worker = BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .models(vec![ModelCard::new("model-a")])
+            .build();
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![worker]);
+        let req: GenerateRequest =
+            serde_json::from_value(serde_json::json!({ "text": "hello" })).unwrap();
+        let response = router
+            .route_typed_request(None, None, req, "/generate", UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let (headers, _body) = captured.lock().await.take().unwrap();
+        assert_rank_headers(&headers, None);
     }
 
     /// A streamed Messages request reaches no handler, so the handler's
