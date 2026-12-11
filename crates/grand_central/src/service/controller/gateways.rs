@@ -35,8 +35,9 @@
 //!   fits) and one subject per key ([`Refused::AnotherSubject`]).
 //! - The count of present gateways ([`Gateways::stated`]) goes in every session frame; a
 //!   gateway divides each `share: auto` limit by it. It changes at a `Welcome` and at
-//!   sweep passes, and sessions are notified once per pass ([`Gateways::counts`]). No
-//!   count is stated while not leading, or for one grace period after taking the lead.
+//!   sweep passes, and sessions that read counts are notified once per pass
+//!   ([`Gateways::counts`]). No count is stated while not leading, or for one grace period
+//!   after taking the lead.
 
 use std::{
     collections::BTreeSet,
@@ -305,8 +306,8 @@ impl Row {
     }
 
     /// Drops the ends of workers whose rows left since they were recorded: the store shows no
-    /// veto of `gateway` on them. Called only when a cap blocks a frame, at most once per
-    /// membership epoch.
+    /// veto of `gateway` on them. Called only when the gateway's cap blocks a frame, at most
+    /// once per membership epoch.
     fn left(&mut self, store: &MemoryStore, gateway: GatewayId, now: Instant) {
         self.vetoes
             .retain(|worker, _| store.vetoed(gateway, *worker, now));
@@ -668,7 +669,8 @@ impl Gateways {
     /// releases nothing.
     ///
     /// The pass then restates the count ([`Self::count`]). If it changed since the last pass,
-    /// at a `Welcome` or here, the current sessions are notified once ([`Self::counts`]).
+    /// at a `Welcome` or here, the current sessions that read counts are notified once
+    /// ([`Self::counts`]).
     ///
     /// The pass also warns, once a model, where the standing document
     /// counts a prompt's blocks by another size than the model's block
@@ -778,9 +780,10 @@ impl Gateways {
 
     /// The sweep task: a pass every tenth of the grace period until `stop`, off every stream's
     /// path. The same tick ends workers absent past their time, with their session pins
-    /// ([`MemoryStore::end_gone`]), and expires due leases ([`MemoryStore::expire`]). It runs the
-    /// upkeep of the engine of the store's current spec, which has no task of its own here, and
-    /// hands the due pass of the sent-prefix trees to a blocking thread, so no tick waits for it.
+    /// ([`MemoryStore::end_gone`]), and expires the due leases of files whose decider waits for a
+    /// job ([`MemoryStore::expire`]). It runs the upkeep of the engine of the store's current
+    /// spec, which has no task of its own here, and hands the due pass of the sent-prefix trees
+    /// to a blocking thread, so no tick waits for it.
     pub(crate) async fn run(&self, mut stop: watch::Receiver<bool>) {
         let mut tick = tokio::time::interval((self.grace / 10).max(Duration::from_millis(1)));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);

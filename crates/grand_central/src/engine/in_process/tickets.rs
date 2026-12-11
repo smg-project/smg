@@ -34,9 +34,9 @@
 //! - Each ticket's end is counted once ([`Room::ended`]): when its turn is taken up, at its
 //!   timeout, at the close (which counts every ticket on file), at give-up, when the
 //!   upkeep drops a turn nobody took up, or when a later spec stops queueing it (then under
-//!   the admission's name, [`Rooms::unheld`]). A starved ticket's turn counts as aged
-//!   ([`Counts::Aged`]). The wait counted runs from issue to the turn, the timeout, the
-//!   close or the give-up.
+//!   the admission's name, if the spec still has it: [`Rooms::unheld`]). A starved ticket's
+//!   turn counts as aged ([`Counts::Aged`]). The wait counted runs from issue to the turn,
+//!   the timeout, the close or the give-up.
 
 #[cfg(feature = "controller")]
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -107,8 +107,9 @@ pub(crate) trait Room {
     /// whether it is booked. `band` picks the ceiling: each limit's ceiling less the reserves of
     /// the entries above the band. A starved ticket books as `i32::MAX`, under no reserve.
     fn book(&self, part: Part, pools: u8, band: i32) -> bool;
-    /// Whether [`Self::book`] would succeed now, writing nothing. No default: a default `false`
-    /// would silently turn `first-fit` into `fifo`.
+    /// Whether [`Self::book`] would succeed now, booking nothing (it may mark a full load limit
+    /// crossed, as a booking does). No default: a default `false` would silently turn
+    /// `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
     /// The tightest load limit for a request of `band`, with its free capacity ([`Measure`]).
     /// Writes nothing. No default, like [`Self::candidate`].
@@ -144,7 +145,8 @@ pub(crate) trait Room {
     /// listed request exists that it may evict. No default.
     fn sought(&self, band: i32) -> (bool, bool);
     /// A request of `band` takes its turn up with `part` booked on `pools` of this room. A room
-    /// that lists placed requests for eviction lists it, under the ask's `seed`.
+    /// that lists placed requests for eviction lists it if its host waits for it, under the
+    /// ask's `seed`.
     fn took_turn(&self, part: Part, pools: u8, band: i32, seed: u64);
     /// These load limits, if capacity freed by an evicted request is still owed to the order:
     /// no ticket took it when the request ended ([`Tickets::handed`]). Each call consumes one
@@ -552,8 +554,8 @@ pub(super) const fn unanswered(id: u64) -> bool {
 }
 
 /// Whether `id` was issued by the engine's own file: a host's own id without
-/// [`UNANSWERED`]. The engine's own admission step ends such a ticket at its turn; nothing in the file of
-/// a controller's tickets does.
+/// [`UNANSWERED`]. The engine's own admission step ends such a ticket at its turn; nothing
+/// in the file of a controller's tickets does.
 #[cfg(feature = "follower")]
 pub(super) const fn engines(id: u64) -> bool {
     let both = LeaseId::OWN | UNANSWERED;
@@ -1628,11 +1630,12 @@ impl File {
     /// by size, judged by each record's issue: a ticket filed under another order carries its
     /// request's own clock, which no filing raised.
     ///
-    /// This closes the window of a spec change. Before it, requests of the new spec filed by
-    /// size with raised issues, and requests of the old one filed behind them on their own
-    /// clocks; no by-size pass ran on that band, since orders are woken only on the rooms in
-    /// force, which went by arrival ([`Self::turns_by_size`]). Tickets filed in that window are
-    /// filed again here, like any other.
+    /// For a spec that brings `smallest-first` to a band, this closes the window of the change.
+    /// Before it, requests of the new spec filed by size with raised issues, and requests of the
+    /// old one filed behind them on their own clocks; no by-size pass ran on that band, since
+    /// orders are woken only on the rooms in force, where the band went by arrival
+    /// ([`Self::turns_by_size`]). Tickets filed in that window are filed again here, like any
+    /// other.
     ///
     /// Out of line: without by-size tickets or `smallest-first`, it only reads each order's
     /// room.
@@ -1966,7 +1969,8 @@ impl Tickets {
     ///   room). If it still waits under the request's admission, the same ticket is answered
     ///   again with the wait it has left: a gateway asks again after a retry or a new session.
     /// - Any other stated ticket of the gateway leaves the file as given up, and the request
-    ///   is a new arrival. Another gateway's ticket is ignored and stays.
+    ///   is a new arrival. Another gateway's ticket, or one the close ended, is ignored and
+    ///   stays.
     /// - At a pool with no worker a new arrival passes with nothing booked. Otherwise it
     ///   passes if nothing of its band or a higher one waits and it fits; if not, it takes a
     ///   ticket, unless the file is closed, the admission's or its band entry's cap is reached
@@ -2249,7 +2253,7 @@ impl Tickets {
     /// and nobody is listed to evict, it returns without taking the lock again. A ticket whose
     /// request may be listed moves to [`Counts::Listed`]. If an evictable request is listed and
     /// the ticket heads its order with no starved ticket ahead ([`File::seeks`]), the arrival
-    /// evicts one request, once ([`Room::put_out`]). The freed capacity is not kept for the
+    /// tries once to evict one request ([`Room::put_out`]). The freed capacity is not kept for the
     /// arrival: its ticket waits as any does, and the evicted request's end hands the capacity
     /// to the order ([`Self::handed`]).
     ///
@@ -2421,9 +2425,9 @@ impl Tickets {
     /// it, the close did not end it, and it is of `model` (pools and admission depend on the
     /// binding).
     ///
-    /// Zero if the first call took no estimate: the request then counts as wholly uncached at
-    /// its turn. `None` for any other ticket or one no longer on file: the ask takes its own
-    /// estimate.
+    /// Zero if the first call took no estimate: under a spec applied since that matches by the
+    /// estimate, the request then counts as wholly uncached at its turn. `None` for any other
+    /// ticket or one no longer on file: the ask takes its own estimate.
     pub(crate) fn held_blocks(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u16> {
         let file = self.file.lock();
         let ticket = file.tickets.get(&id)?;
