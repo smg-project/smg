@@ -894,6 +894,7 @@ jobs:
       # request can affect (every shard on schedule, release push, or dispatch); '[]' skips the job.
       rust-shards: ${{ steps.rust-shards.outputs.rust-shards }}
       dependencies: ${{ steps.filter.outputs.dependencies }}
+      gateway-cells: ${{ steps.filter.outputs.gateway-cells }}
       # The GPU e2e lanes' decisions, one per area, from the tier table (the same step).
       skip-chat-one-engine: ${{ steps.lanes.outputs.skip-chat-one-engine }}
       skip-chat-completions: ${{ steps.lanes.outputs.skip-chat-completions }}
@@ -1118,6 +1119,15 @@ jobs:
               - 'crates/worker/**'
               - 'crates/workflow/**'
               - 'crates/tokenizer/**'
+            # The behaviour cells (the gateway-cells job): Grand Central, the
+            # gateway, the mock worker, the harness and its cells, and the
+            # build infrastructure.
+            gateway-cells:
+              - *rust-infra
+              - 'crates/grand_central/**'
+              - 'model_gateway/**'
+              - 'crates/mock_worker/**'
+              - 'crates/gateway_e2e/**'
             # The dependency graph: the cargo-audit job runs on a pull request
             # that changes it (or the audit's ignore list and script).
             dependencies:
@@ -2377,6 +2387,79 @@ jobs:
         with:
           name: e2e-worker-logs-mock
           path: e2e-logs/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # --- CPU E2E: the behaviour cells ---
+
+  # The behaviour cells of crates/gateway_e2e: each starts the gateway binary
+  # in front of mock workers, under a small policy spec, sends scripted
+  # traffic and holds every answer against what the cell expects. No engine,
+  # no model files. A failed cell prints its findings in the log of the run
+  # step; the run folder (each program's log, the spec, what the cell saw) is
+  # uploaded on failure, and the failed cells are written to the job summary.
+  # Every scheduled run, release push and dispatch runs it, and a pull request
+  # that touches Grand Central, the gateway, the mock worker or the harness.
+  # finish does not wait on it yet, so a red cell blocks no merge: its name
+  # stays outside the e2e-* and rust-* jobs that finish must gate.
+  gateway-cells:
+    name: gateway-cells
+    needs: [detect-changes]
+    if: >-
+      always()
+      && !cancelled()
+      && needs.detect-changes.result == 'success'
+      && (
+        github.event_name != 'pull_request'
+        || needs.detect-changes.outputs.gateway-cells == 'true'
+      )
+    runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      # No Rust cache, as the rust-tests jobs: the build is cold, and bounded
+      # by the timeout their gateway build has.
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          cache: 'false'
+
+      - name: Build the gateway, the mock worker and the harness
+        timeout-minutes: 40
+        run: |
+          source "$HOME/.cargo/env"
+          cargo build --locked -p smg -p mock-worker -p gateway-e2e \
+            --bin smg --bin mock-worker --bin gateway-e2e
+
+      - name: Run the cells
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          ./target/debug/gateway-e2e run --out "${RUNNER_TEMP}/gateway-e2e-run" \
+            | tee "${RUNNER_TEMP}/gateway-e2e-run.txt"
+
+      # Each failed cell's name and the reads that did not hold.
+      - name: Summarize the failed cells
+        if: failure()
+        run: |
+          {
+            echo '### Failed behaviour cells'
+            echo '```text'
+            grep -E '^(FAIL |     - |[0-9]+ cells?: )' \
+              "${RUNNER_TEMP}/gateway-e2e-run.txt" 2>/dev/null \
+              || echo 'No cell ran: see the log of the build or the run step.'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the run folder
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gateway-e2e-run
+          path: ${{ runner.temp }}/gateway-e2e-run/
           retention-days: 7
           if-no-files-found: ignore
 
