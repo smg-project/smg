@@ -10,9 +10,9 @@ use smg_worker::{
 use super::{
     Generations, LoadTotals, MemoryStore, Metrics, ProbeTotals, Scraped, StoreStats,
     MEMBERS_OUTSIDE_LIST, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL, POLICY_SHADOW_DECISIONS_HELP,
-    POLICY_SHADOW_DECISIONS_TOTAL, REPLICATION_LAG_SECONDS, REPLICATION_RESTORES_ASKED_TOTAL,
-    REPLICATION_SYNCED, SPEC_APPLY_TOTAL, SPEC_GENERATION, START_TIME_SECONDS, STATE,
-    WORKER_HEALTH_CHECKS_TOTAL,
+    POLICY_SHADOW_DECISIONS_TOTAL, REPLICATION_LAG_SECONDS, REPLICATION_OFF,
+    REPLICATION_RESTORES_ASKED_TOTAL, REPLICATION_SYNCED, SPEC_APPLY_TOTAL, SPEC_GENERATION,
+    START_TIME_SECONDS, STATE, WORKER_HEALTH_CHECKS_TOTAL,
 };
 use crate::{
     document::spec::{AppliedSpec, PolicySpec, ShadowSpec},
@@ -39,6 +39,18 @@ impl Metrics {
     /// Whether the spec series are bound, as a case reads it.
     pub(in crate::service::controller) fn spec_bound(&self) -> bool {
         self.spec.get().is_some()
+    }
+
+    /// The rendered line of [`REPLICATION_OFF`], from one scrape of a
+    /// starting replica, as a case reads it.
+    pub(in crate::service::controller) fn replication_off_line(&self) -> Option<String> {
+        let rendered = self.render(
+            || State::Starting,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        );
+        line(&rendered, REPLICATION_OFF, "")
     }
 }
 
@@ -695,6 +707,25 @@ fn a_scrape_tells_the_standbys_sync_and_its_lag_from_one_sample() {
     );
     assert!(rendered.contains("# HELP smg_grand_central_replication_synced "));
     assert!(rendered.contains("# HELP smg_grand_central_replication_lag_seconds "));
+}
+
+#[test]
+fn a_scrape_tells_whether_this_replica_copies_nothing_from_a_leader() {
+    let metrics = Metrics::new();
+    let read = |off: &str| Some(format!("smg_grand_central_replication_off {off}"));
+    metrics.replication_off(true);
+    assert_eq!(metrics.replication_off_line(), read("1"));
+    // The sample of a scrape does not move it.
+    let rendered = metrics.render(
+        || State::Leader,
+        &LoadTotals::default(),
+        &DecideStats::default(),
+        StoreStats::default,
+    );
+    assert_eq!(line(&rendered, REPLICATION_OFF, ""), read("1"));
+    assert!(rendered.contains("# HELP smg_grand_central_replication_off "));
+    metrics.replication_off(false);
+    assert_eq!(metrics.replication_off_line(), read("0"));
 }
 
 #[test]

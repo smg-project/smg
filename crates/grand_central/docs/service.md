@@ -1529,6 +1529,9 @@ Automatic following uses the advertised leader host and the same fixed replicati
 A replica that follows refuses port 0 on its replication listener.
 It runs in cleartext with `--identity-as-told replication`.
 
+A replica under a shared lease that cannot follow logs a warning and reads `smg_grand_central_replication_off` as 1.
+It starts a takeover with no worker list from its old leader.
+
 A standby leaves its stream at once when its lease names another leader or another term.
 While the lease names nobody under that term, the stream stands until the leader ends it, or sends nothing for 3 s.
 
