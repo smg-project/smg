@@ -1126,6 +1126,7 @@ jobs:
               - *rust-infra
               - 'model_gateway/**'
               - 'crates/**'
+              - 'scripts/ci_gateway_cells.sh'
             # The dependency graph: the cargo-audit job runs on a pull request
             # that changes it (or the audit's ignore list and script).
             dependencies:
@@ -2436,59 +2437,33 @@ jobs:
           cargo build --locked -p smg -p mock-worker -p gateway-e2e \
             --bin smg --bin mock-worker --bin gateway-e2e
 
-      # The harness exits 1 when a cell failed and 2 when the run could not be
-      # made. Outside a pull request a failed cell is reported, not failed
-      # (the release check reads this job); every other failure fails the
-      # job on every event.
+      # A failed cell fails the step on a pull request only: outside one the
+      # release check reads this job. Every other failure fails it on every
+      # event (scripts/ci_gateway_cells.sh; its test holds each case).
       - name: Run the cells
         id: cells
         timeout-minutes: 10
         env:
           CELL_FAILURE_IS_ADVISORY: ${{ github.event_name != 'pull_request' }}
         run: |
-          set +e
-          ./target/debug/gateway-e2e run --out "${RUNNER_TEMP}/gateway-e2e-run" 2>&1 \
-            | tee "${RUNNER_TEMP}/gateway-e2e-run.txt"
-          statuses=("${PIPESTATUS[@]}")
-          harness=${statuses[0]}
-          echo "harness=$harness" >> "$GITHUB_OUTPUT"
-          [ "${statuses[1]}" = 0 ] || exit 1
-          if [ "$harness" = 1 ] && [ "$CELL_FAILURE_IS_ADVISORY" = true ]; then
-            exit 0
-          fi
-          exit "$harness"
+          bash scripts/ci_gateway_cells.sh run ./target/debug/gateway-e2e \
+            "${RUNNER_TEMP}/gateway-e2e-run" "$CELL_FAILURE_IS_ADVISORY"
 
-      # Each failed cell's name and the reads that did not hold, or why no
-      # cell ran.
       - name: Summarize the failed cells
         if: failure() || steps.cells.outputs.harness == '1'
         env:
           CELLS_OUTCOME: ${{ steps.cells.outcome }}
-          HARNESS: ${{ steps.cells.outputs.harness }}
-        run: |
-          if [ "$HARNESS" = 1 ]; then
-            echo "::warning::A behaviour cell failed; the job summary names it."
-          fi
-          {
-            echo '### Behaviour cells'
-            echo '```text'
-            if [ "$CELLS_OUTCOME" = skipped ]; then
-              echo 'No cell ran: the build failed or ran out of time.'
-            elif [ "$HARNESS" = 1 ]; then
-              grep -E '^(FAIL |     - |[0-9]+ cells?: )' "${RUNNER_TEMP}/gateway-e2e-run.txt"
-            else
-              echo "The run did not end with the cells' result (harness exit ${HARNESS:-none}):"
-              tail -n 20 "${RUNNER_TEMP}/gateway-e2e-run.txt" 2>/dev/null
-            fi
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+        run: bash scripts/ci_gateway_cells.sh summary "$CELLS_OUTCOME" "${RUNNER_TEMP}/gateway-e2e-run"
 
       - name: Upload the run folder
         if: failure() || cancelled() || steps.cells.outputs.harness == '1'
         uses: actions/upload-artifact@v7
         with:
           name: gateway-e2e-run
-          path: ${{ runner.temp }}/gateway-e2e-run/
+          path: |
+            ${{ runner.temp }}/gateway-e2e-run/
+            ${{ runner.temp }}/gateway-e2e-run.txt
+            ${{ runner.temp }}/gateway-e2e-run.status
           retention-days: 7
           if-no-files-found: ignore
 
