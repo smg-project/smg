@@ -5,7 +5,11 @@
 //! - `policy_store_journal/status_write/<plain|journaled|told>/<n>`: one
 //!   status flip of a member, which publishes nothing; `told` is the journaled
 //!   write on a log with a listener of the watched kinds, as a controller
-//!   with a watch open has: the write's telling is in the cell;
+//!   with a watch open has: the write's telling is in the cell, but no task
+//!   waits, so it wakes no thread;
+//! - `policy_store_journal/status_write_parked/<n>`, Linux only: the `told`
+//!   write while the feed's task sleeps in its thread's park, so the telling
+//!   wakes that thread. Two threads run: a group of its own;
 //! - `policy_store_journal/member_write/<plain|journaled>/<n>`: one refresh
 //!   of a member's facts, the pool derived again;
 //! - `policy_store_journal/read/<events>`: one reader's copy of a batch of
@@ -161,7 +165,7 @@ fn status_write(c: &mut Criterion) {
     group.finish();
 }
 
-/// A log with a controller's listener: one wake of the watch feed's task.
+/// A log with a controller's listener that no task waits on.
 fn told() -> Log {
     let landed = Notify::new();
     Log::new(WATCHED).on_watched(move || landed.notify_one())
@@ -180,6 +184,138 @@ fn flips(group: &mut BenchmarkGroup<'_, WallTime>, kind: &str, n: usize, pool: &
         });
     });
     landed(&pool.store, epoch);
+}
+
+/// Linux only: the wait for the park reads the thread's state in `/proc`.
+#[cfg(target_os = "linux")]
+mod parked {
+    use std::{
+        fs,
+        hint::black_box,
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use criterion::{BenchmarkId, Criterion};
+    use smg_grand_central::{
+        service::replication::Log,
+        store::{MemoryStore, WorkerStatus},
+    };
+    use tokio::{
+        runtime::Builder,
+        sync::{oneshot, Notify},
+    };
+
+    use super::{landed, moved, pool_on, SIZES, WATCHED};
+
+    pub(super) fn status_write_parked(c: &mut Criterion) {
+        let mut group = c.benchmark_group("policy_store_journal/status_write_parked");
+        // Short: the untimed waits add half again to the run Criterion plans.
+        group.warm_up_time(Duration::from_millis(100));
+        group.measurement_time(Duration::from_millis(500));
+        for n in SIZES {
+            let feed_wake = Arc::new(Notify::new());
+            let log = {
+                let feed_wake = Arc::clone(&feed_wake);
+                Log::new(WATCHED).on_watched(move || feed_wake.notify_one())
+            };
+            let pool = pool_on(n, Some(log));
+            // After the pool's writes: their one permit is taken before the first park.
+            let feed = ParkedFeed::start(feed_wake);
+            let id = pool.ids[n / 2];
+            let (mut from, mut to) = (WorkerStatus::Ready, WorkerStatus::NotReady);
+            let mut epoch = MemoryStore::epoch(&pool.store);
+            group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
+                b.iter_custom(|iters| {
+                    let mut spent = Duration::ZERO;
+                    for _ in 0..iters {
+                        feed.wait_blocked();
+                        epoch += 1;
+                        let start = Instant::now();
+                        moved(&pool.store, epoch, black_box(id), from, to);
+                        spent += start.elapsed();
+                        (from, to) = (to, from);
+                    }
+                    spent
+                });
+            });
+            landed(&pool.store, epoch);
+            feed.end();
+        }
+        group.finish();
+    }
+
+    /// The watch feed's task, alone on a current-thread runtime's thread.
+    struct ParkedFeed {
+        /// Set by the runtime's park hook, which runs before the thread blocks.
+        parked: Arc<AtomicBool>,
+        stat: PathBuf,
+        ender: oneshot::Sender<()>,
+        thread: thread::JoinHandle<()>,
+    }
+
+    impl ParkedFeed {
+        fn start(wake: Arc<Notify>) -> Self {
+            let parked = Arc::new(AtomicBool::new(false));
+            let (ender, ended) = oneshot::channel();
+            let (stat_sender, stat) = mpsc::channel();
+            let thread = {
+                let parked = Arc::clone(&parked);
+                thread::spawn(move || {
+                    let task = fs::read_link("/proc/thread-self").expect("the feed's task");
+                    stat_sender
+                        .send(Path::new("/proc").join(task).join("stat"))
+                        .expect("the bench waits for the feed's task");
+                    let runtime = Builder::new_current_thread()
+                        .on_thread_park(move || parked.store(true, Ordering::Release))
+                        .build()
+                        .expect("the feed's runtime");
+                    runtime.spawn(async move {
+                        loop {
+                            wake.notified().await;
+                        }
+                    });
+                    runtime.block_on(ended).expect("the feed's end");
+                })
+            };
+            Self {
+                parked,
+                stat: stat.recv().expect("the feed's task"),
+                ender,
+                thread,
+            }
+        }
+
+        /// Returns once the feed's thread has parked again and sleeps there.
+        fn wait_blocked(&self) {
+            while !self.parked.swap(false, Ordering::Acquire) {
+                thread::yield_now();
+            }
+            while !self.sleeps() {
+                thread::yield_now();
+            }
+        }
+
+        /// The thread sleeps (`S`): after the park hook, only in the park.
+        fn sleeps(&self) -> bool {
+            let stat = fs::read_to_string(&self.stat).expect("the feed's stat");
+            // The state follows the thread's name, which ends at the last `)`.
+            let state = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.trim_start().chars().next());
+            state == Some('S')
+        }
+
+        fn end(self) {
+            self.ender.send(()).expect("the feed runs");
+            self.thread.join().expect("the feed's thread");
+        }
+    }
 }
 
 fn member_write(c: &mut Criterion) {
@@ -260,5 +396,14 @@ fn read(c: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(target_os = "linux")]
+criterion_group!(
+    benches,
+    status_write,
+    parked::status_write_parked,
+    member_write,
+    read
+);
+#[cfg(not(target_os = "linux"))]
 criterion_group!(benches, status_write, member_write, read);
 criterion_main!(benches);

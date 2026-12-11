@@ -164,7 +164,7 @@ An entry can mark its ids `whole_pass`: such an id times a whole pass over many 
 | [Power of two](../../../.github/bench-gates/grand-central-engine-power-of-two.toml) | `power_of_two` | Each form of the preset. The `least-cost` rows do not run. | 10% |
 | [Prefix hash](../../../.github/bench-gates/grand-central-engine-prefix-hash.toml) | `prefix_hash` | Every row. | 10–15% |
 | [Store](../../../.github/bench-gates/policy-store.toml) | `store_view` | The floor (a view build), the veto's write and three membership writes at 512 members, two writes of a fleet of pairs, and one beside a worker of 1,024 models. | 10–40% |
-| [Store journal](../../../.github/bench-gates/policy-store-journal.toml) | `store_journal` | Every row. | 10–30% |
+| [Store journal](../../../.github/bench-gates/policy-store-journal.toml) | `store_journal` | Every row but `status_write_parked`, which does not run. | 10–30% |
 
 - Each gate file gives the reason for each threshold.
 
