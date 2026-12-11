@@ -147,11 +147,11 @@ pub trait RequestMaker {
         None
     }
 
-    /// The prompt's entry in the host's token tree of sent prefixes, or under a hash index its
-    /// placement map, as the host names it ([`TokenKey`]); `None` where it names none, and by
-    /// default. `page` is the tree's page in ids (one for a map), which a partition's marker fills
-    /// whole. Asked at most once a decision, only where the host lends such a tree or map; a pair
-    /// asks for both sides at the page of the first side whose list holds a tree, prefills first.
+    /// The host's name ([`TokenKey`]) for the prompt's entry in its token tree of sent prefixes
+    /// (under a hash index, its placement map), or `None` (the default). `page` is the tree's page
+    /// in ids (one for a map), which a partition's marker fills whole. Asked at most once a
+    /// decision, where the host lends such a tree or map; a pair asks at the page of the first side
+    /// with a tree, prefills first, and the other side walks its tree by it only at that page.
     #[cfg(feature = "in-process")]
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         let _ = page;
@@ -545,9 +545,9 @@ pub trait DecisionEngine {
 /// implementation's bound.
 pub trait Decides<M: RequestMaker>: DecisionEngine {
     /// One decision for `gateway`'s request at `now`, on the calling thread, under the spec in
-    /// force. A whole pick comes with its lease where a stage listens to lease events, issued
-    /// (heard by the stages that hear the issue) and booked on its first target before it returns.
-    /// A place alone answers only a maker that hands a single list and says its request is plain.
+    /// force: [`Decided::Whole`] or [`Decided::Alone`]. Where a stage listens to lease events, a
+    /// whole pick's lease is issued to it and booked on its first target before returning. A place
+    /// alone answers only a maker of one list and a [`plain`](RequestMaker::plain) request.
     ///
     /// # Errors
     ///

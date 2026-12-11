@@ -265,15 +265,15 @@ struct Named<'a> {
 }
 
 impl Engine {
-    /// What the document holds for the place of `model` and `phase`: the profile the first
-    /// matching binding resolves the phase to ([`Self::profile_for`]), and whether one pick of
-    /// that profile's picker over a pool ([`Picker::pick_alone`]) is the place's whole decision.
-    ///
-    /// It is where the picker says so, the filters are the two worker-health tests and at most
-    /// those the caller's own pass holds (`RowTests::held_by_a_pass`), no scorer is in the way (at
-    /// a single request's place alone, its word that it orders no row, [`Scorer::orders_at`], or
-    /// `Engine::scorers_unasked` counts), and the binding asks nothing beside the profile. Else it
-    /// names what is in the way and the profile (a `match`'s first binding's).
+    /// What the document holds for the place of `model` and `phase`: the profile the first matching
+    /// binding resolves the phase to ([`Self::profile_for`]), and whether one pick of that
+    /// profile's picker over a pool ([`Picker::pick_alone`]) is the place's whole decision. It is
+    /// where the picker says so, the filters are the two worker-health tests and at most those the
+    /// caller's own pass holds (it skips the workers a retry tried and keeps prefills with a free
+    /// window slot, decodes with a free room), no scorer is in the way (at a single request's place
+    /// alone, its word that it orders no row, [`Scorer::orders_at`], or `Engine::scorers_unasked`
+    /// counts), and the binding asks nothing beside the profile. Else it names what is in the way
+    /// and the profile (a `match`'s first binding's).
     ///
     /// [`Picker::pick_alone`]: super::Picker::pick_alone
     /// [`Scorer::orders_at`]: super::Scorer::orders_at
