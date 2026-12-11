@@ -761,10 +761,12 @@ pub(crate) fn rank_registration(
 }
 
 /// The facts a registration states, laid over `standing` (the key's row, which
-/// keeps what the registration leaves unsaid) or, for a new row naming its wire
-/// and role, the store's defaults. A URL, runtime or model id holding a blank or
-/// control character is refused, never mended: they key the store's rows, pools
-/// and classes. The caller numbers the incarnation and held the URL to [`key`].
+/// keeps what the registration leaves unsaid) or over the store's defaults,
+/// where a new row names its wire and role itself. `rank` is one rank's URL,
+/// place and width ([`rank_registration`]); a width above one with no rank is
+/// refused. A URL, runtime or model id holding a blank or control character is
+/// refused, never mended: they key the store's rows, pools and classes. The
+/// caller numbers the incarnation and held the URL to [`key`].
 fn over(
     spec: &proto::WorkerSpec,
     standing: Option<&WorkerFacts>,
@@ -900,9 +902,11 @@ fn over(
         }
         None => {}
     }
-    // A stated encode block is the row's end whole, its connector trimmed as the
-    // store holds it so a restated offer is unmoved. Left out, the row's stays; a new
-    // row reads its end as a found worker's row does, one naming no role is refused below.
+    // A stated encode block is the row's end whole, its connector trimmed as
+    // the store holds it so a restated offer is unmoved. Left out, the row's
+    // stays; a new row reads its end off its runtime, role and labels, as a
+    // found worker's row does. A new row naming no role takes none here and is
+    // refused below.
     match (&spec.encode, role) {
         (Some(block), _) => facts.encode = offer(block, "spec.encode.handoff")?.normalized(),
         (None, Some(role)) if standing.is_none() => {
