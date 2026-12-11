@@ -41,18 +41,18 @@ use crate::engine::{
     TokenKey,
 };
 
-/// One decision of an encode request over the `lists` its host handed: no lease is issued, no id
-/// is taken and no stage is told. The request is declined, `placed` cleared, under [`WIRES`]
-/// where it states wires and fails [`on_its_wires`], and under [`DECODE_LATER`] where
-/// [`held_from_a_later_decode`] holds. The decision, not its host, narrows encoders (each is named
-/// by its place in its list): under stated wires an item's encoder is one dialed on a stated wire,
-/// and a prefill only other encoders hand to is not its pair's. A request with no item takes none.
-/// `sends_to` ([`RequestMaker::sends_to`]) says whether the caller sends the request to a target
-/// of the pick: each side's record of sent prefixes is written for the first target it takes, and
-/// for none where `sends_to_encoder` says it does not send to the placed encoder. `stepped` is the
-/// step of a request sized by its prefills' column ([`asked_sizing`]); any other hands [`NoStep`].
-///
-/// [`RequestMaker::sends_to`]: crate::engine::decision_engine::RequestMaker::sends_to
+/// One decision of an encode request over the `lists` its host handed: no lease is issued, no id is
+/// taken and no stage is told. The request is declined, `placed` cleared, under [`WIRES`] where it
+/// states wires and fails [`on_its_wires`], and under [`DECODE_LATER`] where
+/// [`held_from_a_later_decode`] holds. The decision, not its host, narrows encoders: the host lays
+/// its facts by place in the whole lists ([`EncodeLists::facts`],
+/// [`EncodeLists::prefill_classes`]). Under stated wires an item's encoder is one dialed on a
+/// stated wire, and a prefill only other encoders hand to is not its pair's. A request with no item
+/// takes none. `sends_to`
+/// ([`RequestMaker::sends_to`](crate::engine::decision_engine::RequestMaker::sends_to)) says
+/// whether the caller sends to a target of the pick: each side's record of sent prefixes is written
+/// for the first one, none where `sends_to_encoder` says it skips the placed encoder. `stepped`
+/// steps a request sized by its prefills' column ([`asked_sizing`]); any other hands [`NoStep`].
 #[inline]
 #[expect(
     clippy::too_many_arguments,

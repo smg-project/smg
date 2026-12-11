@@ -415,8 +415,8 @@ impl EncodeLists<'_> {
     ///   shed, a limit, an unmet demand, or what is left to the pair.
     /// - Where a key finds no encoder behind its pair's pick, that is the answer and each side
     ///   due is said as skipped, as beside a pair that was shed.
-    /// - A `stepped` step that answers is the decision, with no encoder placed; every other
-    ///   request hands [`NoStep`] ([`PairStep`]).
+    /// - `stepped` steps a request sized by its prefills' column ([`PairStep`]): a step that
+    ///   answers is the decision, with no encoder placed. Every other request hands [`NoStep`].
     #[expect(
         clippy::too_many_arguments,
         reason = "a pair's inputs, the encode side's, the admission's step and the decision's room"
