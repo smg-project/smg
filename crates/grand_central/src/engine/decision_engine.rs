@@ -77,32 +77,21 @@ pub trait RequestMaker {
         None
     }
 
-    /// Whether the request, once made, states a session key
-    /// ([`RequestFacts::session_key`](super::view::RequestFacts::session_key)); `true` by
-    /// default, since it may.
-    ///
-    /// Asked before [`RequestMaker::make`] only for a plain single request at a place whose
-    /// sessions rule assigns a keyless request by one pick, a place one pick decides under a
-    /// rule that places no keyless request, or a place whose only scorer is a hash ring keyed by
-    /// a key's text. One answered `false` is decided by that pick where it finds a worker,
-    /// without being made. Answer as the making would
-    /// ([`KeySources::derive`](crate::document::KeySources::derive)): a request answered `false`
-    /// and made with a key would have bypassed its pin.
+    /// Whether the request, once made, states a session key ([`RequestFacts::session_key`]);
+    /// `true` by default. Asked before [`RequestMaker::make`] only for a plain single request at a
+    /// place where one pick can decide a keyless request; that pick decides one answered `false`,
+    /// unmade, where it finds a worker. One answered `false` and made with a key would bypass its
+    /// pin, so answer as [`KeySources::derive`](crate::document::KeySources::derive) would.
     fn states_session_key(&self, spec: &AppliedSpec) -> bool {
         let _ = spec;
         true
     }
 
-    /// Whether the request, once made, states a client key
-    /// ([`RequestFacts::client_key`](super::view::RequestFacts::client_key)), which a hash ring
-    /// places a request by where it states no session key; `true` by default, since it may.
-    ///
-    /// Asked before [`RequestMaker::make`] only for a plain single request at a place whose only
-    /// scorer is a hash ring keyed by a key's text, after [`RequestMaker::states_session_key`]
-    /// answered `false`; one that states neither is decided by one pick where it finds a worker,
-    /// without being made. Answer as the making would
-    /// ([`KeySources::derive_client`](crate::document::KeySources::derive_client)): a request
-    /// answered `false` and made with a client key would have left the ring's worker.
+    /// Whether the request, once made, states a client key ([`RequestFacts::client_key`]); `true`
+    /// by default. Asked as [`Self::states_session_key`] is, after it answered `false`, at a place
+    /// whose only scorer is a hash ring keyed by a key's text. One answered `false` and made with a
+    /// client key would leave the ring's worker, so answer as the making would
+    /// ([`KeySources::derive_client`](crate::document::KeySources::derive_client)).
     fn states_client_key(&self, spec: &AppliedSpec) -> bool {
         let _ = spec;
         true
@@ -148,31 +137,21 @@ pub trait RequestMaker {
         SessionCountedUnder::KeyText
     }
 
-    /// The host's load reports for this decision: its load monitor's snapshot, borrowed once,
-    /// so every record of one decision reads one snapshot. With none, a decision reads the
-    /// newest snapshot the engine's own task keeps
-    /// ([`InProcess::run`](super::in_process::InProcess::run)). A host whose spec holds a stage
-    /// that keeps load reports ([`Lifecycle::keeps_loads`](crate::stages::Lifecycle::keeps_loads))
-    /// hands none: that task notifies such a stage of a report before the snapshot it keeps.
-    /// Under no snapshot a record carries no report and a signal reads no value.
+    /// The host's load snapshot, borrowed once so one decision's records read one. With none, a
+    /// decision reads the newest [`InProcess::run`](super::in_process::InProcess::run) keeps; under
+    /// no snapshot a record carries no report and a signal no value. A host whose spec holds a
+    /// stage that keeps load reports hands none: that task notifies such a stage of a report before
+    /// keeping it ([`Lifecycle::keeps_loads`](crate::stages::Lifecycle::keeps_loads)).
     #[cfg(feature = "in-process")]
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
         None
     }
 
-    /// The prompt's entry in the host's token tree of sent prefixes
-    /// ([`CacheIndexes::token_tree`]), as the host names it ([`TokenKey`]); `None` where the
-    /// host names none, and by default. `page` is the tree's page in ids, which a cache
-    /// partition's marker fills whole. Under a hash index it is the entry in the host's
-    /// placement map ([`CacheIndexes::placement_map`]), asked at a page of one token, with the
-    /// partition's two ids as the marker.
-    ///
-    /// Asked at most once a decision, only where the host lends such a tree or map. A pair asks
-    /// for both sides at the page of the first side whose list holds a tree, prefills first; the
-    /// other side walks its tree by that entry only where its page is the same.
-    ///
-    /// [`CacheIndexes::token_tree`]: crate::engine::CacheIndexes::token_tree
-    /// [`CacheIndexes::placement_map`]: crate::engine::CacheIndexes::placement_map
+    /// The prompt's entry in the host's token tree of sent prefixes, or under a hash index its
+    /// placement map, as the host names it ([`TokenKey`]); `None` where it names none, and by
+    /// default. `page` is the tree's page in ids (one for a map), which a partition's marker fills
+    /// whole. Asked at most once a decision, only where the host lends such a tree or map; a pair
+    /// asks for both sides at the page of the first side whose list holds a tree, prefills first.
     #[cfg(feature = "in-process")]
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         let _ = page;
@@ -180,24 +159,20 @@ pub trait RequestMaker {
     }
 
     /// The prompt's entry in the host's string tree of sent prefixes
-    /// ([`CacheIndexes::string_tree`]), as the host names it ([`TextKey`]). `None` from a host
-    /// that holds the prompt's token ids (the request is decided by them) or no text of it, and
-    /// by default. Asked at most once a decision, for a request hashed by its text, only where
-    /// the host lends its place such a tree; a host that builds the key builds it here.
-    ///
-    /// [`CacheIndexes::string_tree`]: crate::engine::CacheIndexes::string_tree
+    /// ([`CacheIndexes::string_tree`](crate::engine::CacheIndexes::string_tree)), as the host names
+    /// it ([`TextKey`]). `None` by default and from a host that holds the prompt's token ids or no
+    /// text of it. Asked at most once a decision, for a request hashed by its text, only where the
+    /// host lends its place such a tree; a host that builds the key builds it here.
     #[cfg(feature = "in-process")]
     fn text_key(&self) -> Option<TextKey<'_>> {
         None
     }
 
-    /// Whether the caller sends the request to `target`. A decision that stores where its
-    /// prompt went asks it of the pick's targets, best first, and stores the prompt for the
-    /// first answered `true`, or for none. For a pair's decode decided again, answer for the
-    /// target's decode alone. Asked inside the decision, after the pick and before the lease:
-    /// an answer calls nothing on the engine. `true` by default, which stores the first target:
-    /// a maker whose caller may send to a later target must answer, or the first is stored for a
-    /// prompt that went to another.
+    /// Whether the caller sends the request to `target`; for a pair's decode decided again, to its
+    /// decode alone. A decision that stores where its prompt went asks it of the pick's targets,
+    /// best first, after the pick and before the lease, and stores the prompt for the first
+    /// answered `true`, or for none; an answer calls nothing on the engine. The default `true`
+    /// stores the first target, so a maker whose caller may send to a later target must answer.
     #[cfg(feature = "in-process")]
     fn sends_to(&self, target: &Target) -> bool {
         let _ = target;
@@ -301,34 +276,33 @@ impl Plain {
 }
 
 /// A prompt's entry in its host's token tree of sent prefixes, named by the host
-/// ([`RequestMaker::token_key`]).
-///
-/// The engine keeps two cache partitions apart exactly as well as these ids do. Under a hash
-/// index it is the entry in the host's placement map ([`CacheIndexes::placement_map`]), whose
-/// marker is two ids or none: an entry with another marker, or with a page unit
+/// ([`RequestMaker::token_key`]). The engine keeps two cache partitions apart exactly as well as
+/// these ids do. Under a hash index it is the entry in the host's placement map
+/// ([`CacheIndexes::placement_map`](crate::engine::CacheIndexes::placement_map)), whose marker
+/// is two ids or none: an entry with another marker, or with a page unit
 /// ([`TokenKey::page_tokens`]), names no worker there. Never a field of a request's facts: no
 /// stage, trace or kept sample holds a client's tokens, and its `Debug` prints sizes alone.
-///
-/// [`CacheIndexes::placement_map`]: crate::engine::CacheIndexes::placement_map
 #[cfg(feature = "in-process")]
 #[non_exhaustive]
 pub struct TokenKey<'a> {
-    /// The ids the tree or placement map is matched and written by: the partition's marker,
-    /// where there is one, then the prompt's token ids, or ids of the host's own making where it
-    /// holds none ([`Self::page_tokens`]).
+    /// The partition's marker, where there is one, then the prompt's token ids, or ids of the
+    /// host's own making where it holds none ([`Self::page_tokens`]).
     pub tokens: Cow<'a, [u32]>,
     /// How many leading ids are the marker and no part of the prompt: a match's length has them
     /// taken off. Zero with no partition.
     pub marker: usize,
-    /// How many tokens one page of the lent tree stands for, for a host whose ids are no token
-    /// ids; zero says an id is a token.
+    /// How many tokens one page of the lent tree stands for; zero says an id is a token.
     ///
-    /// With a unit, a match and the entry's size count whole pages after the marker, each this
-    /// many tokens: a marker ending inside a page takes that page off, a last page the ids do
-    /// not fill counts as none, and a count past `u32::MAX` reads as `u32::MAX`. For a request
-    /// hashed by its text the unit is one window's bytes over
-    /// [`TEXT_BYTES_PER_TOKEN`](crate::engine::TEXT_BYTES_PER_TOKEN), and its match is stated in
-    /// bytes ([`TreeMatch`](crate::engine::TreeMatch)).
+    /// # Invariants
+    ///
+    /// - With a unit, a match and the entry's size count whole pages after the marker, each this
+    ///   many tokens, and a last page the ids do not fill counts as none.
+    /// - With a unit, a marker ending inside a page takes that page off.
+    /// - With a unit, a count past `u32::MAX` reads as `u32::MAX`.
+    /// - For a request hashed by its text the unit is one window's bytes over
+    ///   [`TEXT_BYTES_PER_TOKEN`](crate::engine::TEXT_BYTES_PER_TOKEN).
+    /// - For a request hashed by its text a match is stated in bytes
+    ///   ([`TreeMatch`](crate::engine::TreeMatch)).
     pub page_tokens: u32,
 }
 
@@ -395,18 +369,20 @@ impl fmt::Debug for TextKey<'_> {
 
 /// What a guard holds of its decision, lent to its engine for one lifecycle event
 /// ([`DecisionEngine::say`]) or a pair's decode call ([`Decides::decide_decode_under`]), and
-/// read before the event changes the guard.
+/// read before the event changes the guard. An engine that keeps no file of its leases notifies
+/// its stages from this alone. Only this crate builds it, in a guard and for a lease a store
+/// holds.
 ///
-/// An engine that keeps no file of its leases notifies its stages from this alone. A side's
-/// later event is notified under the lease that side was issued under, but for the two fields a
-/// dispatch moves: its `target_index` and the worker it books. The decode side's lease differs
-/// from the one here in its side, its session, and after a decode call its three sizes
-/// ([`HeldDecode`]), and books the decode of the pick's first target where it was issued with
-/// its prefill, of the target taken where it was chosen. A decode issued later is dated at its
-/// issue; its later events bear this lease's first-decision instant
-/// ([`Lifecycle::on_decision_issued`](crate::stages::Lifecycle::on_decision_issued)).
+/// # Invariants
 ///
-/// Only this crate builds it, in a guard and for a lease a store holds.
+/// - A side's later event is notified under the lease that side was issued under, but for the
+///   two fields a dispatch moves: its `target_index` and the worker it books.
+/// - The decode side's lease differs from the one here in its side, its session, and after a
+///   decode call its three sizes ([`HeldDecode`]).
+/// - The decode side's lease books the decode of the pick's first target where it was issued
+///   with its prefill, and of the target taken where it was chosen.
+/// - A decode issued later is dated at its issue; its later events bear this lease's
+///   first-decision instant ([`on_decision_issued`](crate::stages::Lifecycle::on_decision_issued)).
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct HeldDecision<'a> {
@@ -414,16 +390,14 @@ pub struct HeldDecision<'a> {
     pub decision: &'a Decision,
     /// The lease as its decision issued it: a single's, or a pair's prefill side.
     pub lease: &'a Lease,
-    /// The position in the pick of the target taken; an end and a release carry none of their
-    /// own. After a decode call that picked, the position in that call's pick, for the
-    /// prefill's later events too: the guard keeps one index for both sides.
+    /// The target taken's position in the pick, or once a decode call picked, in that call's pick
+    /// for both sides' later events; an end and a release carry none of their own.
     pub index: u8,
     /// The target its host took: the pick's first, or the one the host moved to. A pair's
     /// decode is in it.
     pub target: &'a Target,
-    /// A pair's decode side, read only under a pair's lease ([`Lease::side`] is
-    /// [`Side::Prefill`]). Under a single's lease its values (no session, the lease's own size,
-    /// never chosen) are read by nobody.
+    /// A pair's decode side, read only where [`Lease::side`] is [`Side::Prefill`]; under a single's
+    /// lease its values (no session, the lease's own size, never chosen) are read by nobody.
     pub decode: HeldDecode,
 }
 
@@ -437,18 +411,16 @@ pub struct HeldDecode {
     /// The pair's session under the decode phase ([`DecideOutcome::decode_session`]), which the
     /// prefill side's lease does not give.
     pub session: Session,
-    /// The prompt size the side's events state ([`Lease::tokens`]): the first decision's where
-    /// the side was issued with its prefill or goes out with no call, and a decode call's own
-    /// once one picked the side.
+    /// The prompt size the side's events state ([`Lease::tokens`]): a decode call's own once one
+    /// picked the side, else the first decision's.
     pub tokens: u32,
     /// The text's characters the side's events state ([`Lease::chars`]), by the rule of
     /// [`Self::tokens`].
     pub chars: u32,
     /// The text's bytes ([`Lease::bytes`]), by the same rule.
     pub bytes: u32,
-    /// The side was chosen until this event: its request stated the later decode, no decode
-    /// call picked it, and nothing was issued for it. The side's dispatch reported under this is
-    /// also its issue, dated at the event's instant.
+    /// Chosen until this event: its request stated the later decode, no decode call picked it,
+    /// nothing was issued for it. Its dispatch reported under this is its issue, at that instant.
     pub chosen: bool,
 }
 
@@ -470,10 +442,8 @@ pub enum Decided {
     /// A pick the engine is owed nothing of ([`AlonePick`]): the host sends to the worker at the
     /// place and reports nothing more.
     Alone(AlonePick),
-    /// A decision as a guard holds it
-    /// ([`DecisionGuard::holding`](crate::tracking::DecisionGuard::holding)), and whether the
-    /// made request stated the later decode
-    /// ([`Constraints::decode_later`](super::view::Constraints::decode_later)).
+    /// What a guard holds ([`DecisionGuard::holding`](crate::tracking::DecisionGuard::holding)),
+    /// and whether the made request stated the later decode ([`Constraints::decode_later`]).
     Whole(DecideOutcome, bool),
 }
 
@@ -489,16 +459,13 @@ impl Decided {
     }
 }
 
-/// A plain single request's pick, where the spec decides the request's place by one pick and
-/// no stage of the spec listens to lease events
-/// ([`Lifecycle::hears`](crate::stages::Lifecycle::hears)): the profile's picker's, or its
-/// sessions rule's assignment's for a request that states no key of the rule
-/// ([`RequestMaker::states_session_key`]).
-///
-/// The worker is the one at `place` of the host's single list (`WorkerLists::Single`), read
-/// eligible by the pick at this call. No request was made, no lease issued, no id taken and
-/// nothing dated: the host sends and owes the engine no event. Under a spec that keeps a sample
-/// the answer is the same; the engine keeps every Nth such pick as a one-target decision
+/// A plain single request's pick, where the spec decides its place by one pick and no stage of
+/// the spec listens to lease events ([`Lifecycle::hears`](crate::stages::Lifecycle::hears)): the
+/// profile's picker's, or its sessions rule's assignment's for a request that states no key of
+/// the rule ([`RequestMaker::states_session_key`]). The worker is the one at `place` of the host's
+/// single list, read eligible by the pick at this call. No request was made, no lease issued, no
+/// id taken and nothing dated: the host sends and owes the engine no event. A spec that keeps a
+/// sample answers the same; the engine keeps every Nth such pick as a one-target decision
 /// ([`Self::decision`]) under the maker's id ([`RequestMaker::request_id`]), dated for that record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -577,14 +544,10 @@ pub trait DecisionEngine {
 /// it decides for: one that needs more of a maker than [`RequestMaker`] names puts that in its
 /// implementation's bound.
 pub trait Decides<M: RequestMaker>: DecisionEngine {
-    /// One decision for `gateway`'s request at `now`, on the calling thread: the binding, its
-    /// rules, the plan and the profile, for the request `maker` makes under the spec in force.
-    ///
-    /// The answer is whole ([`Decided::Whole`]) or a place alone ([`Decided::Alone`]). A whole
-    /// pick comes with its lease where a stage listens to lease events, issued before the
-    /// answer returns: the stages that hear the issue have heard of the request, and its
-    /// booking is on the first target. A place answers only a maker that hands a single list
-    /// and says its request is plain ([`RequestMaker::plain`]).
+    /// One decision for `gateway`'s request at `now`, on the calling thread, under the spec in
+    /// force. A whole pick comes with its lease where a stage listens to lease events, issued
+    /// (heard by the stages that hear the issue) and booked on its first target before it returns.
+    /// A place alone answers only a maker that hands a single list and says its request is plain.
     ///
     /// # Errors
     ///
@@ -596,11 +559,10 @@ pub trait Decides<M: RequestMaker>: DecisionEngine {
         now: Instant,
     ) -> Result<Decided, DecisionRefused>;
 
-    /// A pair's decode decided again after its prefill's dispatch, among the decodes of the
-    /// held prefill as they are at `now`. `held` is the view of the guard that holds the first
-    /// decision: the pair's lease as issued, and the target taken, which names the prefill. The
-    /// guard asks only while its prefill is dispatched and not ended and its decode is chosen.
-    /// A pick issues the decode side under the lease's id.
+    /// A pair's decode decided again among the held prefill's decodes as they are at `now`. `held`
+    /// is the first decision's guard view: the pair's lease as issued, and the target taken, which
+    /// names the prefill. The guard asks only while its prefill is dispatched and not ended and its
+    /// decode is chosen. A pick issues the decode side under the lease's id.
     ///
     /// # Errors
     ///
@@ -621,10 +583,8 @@ pub trait Decides<M: RequestMaker>: DecisionEngine {
 pub struct Request<'a> {
     /// The request's id as the host states it; its lease keeps the id's fingerprint.
     pub id: &'a [u8],
-    /// The request as the engine reads it. The deciding view supplies the clock value, the
-    /// affinity, named rows, lease counts and the key's count under a rule with an in-flight
-    /// cap. A budget of 0 leaves a decision in process unbounded; over a link it says the
-    /// request's time is spent.
+    /// The deciding view supplies the clock value, affinity, named rows, lease counts and the key's
+    /// count under an in-flight cap. A budget of 0 is no bound in process, no time left on a link.
     pub facts: RequestFacts<'a>,
     /// What the host alone knows.
     pub constraints: Constraints<'a>,
@@ -649,14 +609,11 @@ impl<'a> Request<'a> {
 #[non_exhaustive]
 pub struct DecideOutcome {
     pub decision: Decision,
-    /// The lease issued for a pick, with the target index it books; for a pair, the prefill
-    /// side. `None` for a decision that picks no worker, and for a pick that takes no lease: a
-    /// single request's, or a pair's first, of which the engine is owed no event.
+    /// The lease issued for a pick, with the target index it books; for a pair, the prefill side.
+    /// `None` where no worker is picked, or for a pick of which the engine is owed no event.
     pub lease: Option<Leased>,
-    /// A pair's session under the decode phase: the decode side's lease carries it, and it
-    /// cannot be told from the prefill side's. A guard lends it back with each event
-    /// ([`HeldDecision`]). [`Session::NONE`] for a single, for a pair with no key or no lease,
-    /// and from an engine whose file of leases holds the decode side whole.
+    /// A pair's decode-phase session, which its decode side's lease carries; [`Session::NONE`] for
+    /// a single, a pair with no key or lease, or an engine filing the decode side whole.
     pub decode_session: Session,
 }
 
