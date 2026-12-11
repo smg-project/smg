@@ -20,8 +20,8 @@ use crate::{
     service::{
         controller::policy::generations::{
             tests::{
-                bound_to, election, election_under, faulting, long_text_under_aliases, padded,
-                with_line, LEAST_LOAD, RANDOM,
+                bound_to, candidate_under, election, election_under, faulting,
+                long_text_under_aliases, padded, with_line, LEAST_LOAD, RANDOM,
             },
             Generations,
         },

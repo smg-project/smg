@@ -219,6 +219,9 @@ pub(crate) struct Generations {
     /// first lead applies it or refuses it, or a followed generation
     /// stands ([`Generations::defer`], [`Generations::deferred_now`]).
     deferred: Mutex<Option<(Vec<u8>, Format)>>,
+    /// Held by the one caller that hands the start's deferred document
+    /// through the door ([`Generations::deferred_now`]).
+    handing: Mutex<()>,
     /// A file is this door's source: it handed a document that passed, at
     /// a start or at a look ([`Generations::sourced`]). Never unset.
     file_sourced: AtomicBool,
@@ -403,6 +406,7 @@ impl Generations {
             dry_turn: SerialTurn::new(DRY_RUNS_WAITING),
             write_turn: SerialTurn::new(WRITES_WAITING),
             deferred: Mutex::new(None),
+            handing: Mutex::new(()),
             file_sourced: AtomicBool::new(false),
             fence,
             takes: watch::Sender::new(0),
@@ -850,7 +854,12 @@ impl Generations {
     /// refuses them. A refusal is counted, though the same bytes passed at
     /// the start. A refused document is not handed again at the next
     /// opening: the watch's next look reads the file as it stands.
+    ///
+    /// One caller hands the bytes at a time. The elector's take and the
+    /// file's watch can call at once: the second waits for the first's pass
+    /// and finds what it left, so a refusal is counted once.
     pub(crate) fn deferred_now(&self) {
+        let _handing = self.handing.lock();
         let Some((document, format)) = self.deferred.lock().clone() else {
             return;
         };

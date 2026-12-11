@@ -1,7 +1,8 @@
 //! A controller's watch under a shared lease. It rests under its
-//! directory's notices. A take wakes it, and so does a term on the role
-//! channel. On a held clock the notices are the case's own; the last case
-//! runs the directory's own watch on the real clock.
+//! directory's notices. A term on the role channel wakes it, and so does a
+//! take counted while the channel shows a term. On a held clock the notices
+//! are the case's own; the last case runs the directory's own watch on the
+//! real clock.
 
 use super::{
     notices::{until, ByHandRun, Watched, SETTLE},
@@ -37,13 +38,14 @@ async fn a_replica_that_follows_rests_and_the_same_role_sent_again_wakes_no_look
 }
 
 /// A file that changed while the replica followed was only shown to the
-/// door. The replica's take wakes the watch: it looks again and the file
-/// is applied. The role channel has said nothing yet.
+/// door. The replica's take wakes no look while the role channel shows no
+/// term: a take's lead can open later than the take. The term on the
+/// channel wakes the watch: it looks again and the file is applied.
 #[tokio::test(start_paused = true)]
-async fn a_take_wakes_the_look_that_applies_a_shown_file() {
+async fn a_take_wakes_no_look_until_the_role_channel_shows_its_term() {
     let (bed, file, mut elector) = standby(LEAST_LOAD.as_bytes());
     follow(&bed, &[LEAST_LOAD]);
-    let (_told, led) = watch::channel(None);
+    let (told, led) = watch::channel(None);
     let run = run_with_role(file, led);
     sleep(POLL * 3 / 2).await;
 
@@ -63,11 +65,16 @@ async fn a_take_wakes_the_look_that_applies_a_shown_file() {
     assert_eq!(run.seen().len(), 5, "at rest while it follows");
 
     elector.tick(Instant::now()).expect("a take");
+    sleep(5 * POLL).await;
+    assert_eq!(run.seen().len(), 5, "the take alone wakes no look");
+    assert_eq!(bed.generation(), 1);
+
+    told.send_replace(Some(1));
     sleep(5 * POLL / 2).await;
     assert_eq!(bed.generation(), 2, "applied as a leader's file is");
     assert_eq!(bed.answered().2, RANDOM.as_bytes());
     let looks = run.seen().len();
-    assert!(looks > 5, "the take woke the looks");
+    assert!(looks > 5, "the term woke the looks");
 
     sleep(20 * POLL).await;
     assert_eq!(run.seen().len(), looks, "and then the rest");
@@ -204,6 +211,52 @@ async fn a_wake_short_of_a_poll_does_not_keep_the_directorys_watch() {
     told.send_replace(Some(1));
     sleep(POLL / 10).await;
     assert_eq!(bed.generation(), 1, "the start's document");
+    assert!(run.marked_at_keep(), "no keep of the watch");
+    run.end().await;
+}
+
+/// A take with no holder to wait for leads one renew deadline behind its
+/// write, and the start's document waits in memory for that lead. The take
+/// wakes no step: nothing reads the file system ahead of the document, so a
+/// mount that stalls cannot hold it back. The term on the role channel
+/// hands the document over, with no look and no keep of the watch.
+#[tokio::test(start_paused = true)]
+async fn a_take_whose_lead_is_ahead_reads_nothing_ahead_of_the_starts_document() {
+    let deadline = Duration::from_secs(1);
+    let mut elector = candidate_under(deadline);
+    let bed = bed_under(LEAST_LOAD.as_bytes(), elector.fence());
+    let file =
+        SpecFile::start(bed.path.clone(), Arc::clone(&bed.generations)).expect("a file that runs");
+    let door = Arc::clone(&bed.generations);
+    elector.at_take(move || door.at_take());
+    let (told, led) = watch::channel(None);
+    let run = run_with_role(file, led);
+    sleep(21 * POLL / 2).await;
+    assert_eq!(run.seen(), [POLL], "at rest");
+
+    run.mark_at_keep();
+    elector.tick(Instant::now()).expect("a take");
+    assert!(!bed.generations.source_writes(), "the lead is not open");
+    sleep(5 * POLL).await;
+    assert_eq!(bed.generation(), 0, "the document waits");
+    assert_eq!(run.seen(), [POLL], "no look behind the take");
+    assert!(run.marked_at_keep(), "no keep of the watch");
+
+    // The lead opens by the election's own clock, which no case holds: the
+    // renewal behind the wait opens the fence.
+    thread::sleep(deadline + Duration::from_millis(100));
+    assert!(
+        matches!(
+            elector.tick(Instant::now()),
+            Ok(TickOutcome::Renewed { .. })
+        ),
+        "a renewal"
+    );
+    assert!(bed.generations.source_writes(), "the lead is open");
+    told.send_replace(Some(1));
+    sleep(POLL / 10).await;
+    assert_eq!(bed.generation(), 1, "the start's document");
+    assert_eq!(run.seen(), [POLL], "no look ahead of it");
     assert!(run.marked_at_keep(), "no keep of the watch");
     run.end().await;
 }

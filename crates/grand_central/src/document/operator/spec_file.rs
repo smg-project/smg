@@ -71,9 +71,9 @@
 //!
 //! Under a shared lease a look also reads whether the replica leads, so
 //! the controller's role channel is a notice too (`WithRole`): a term
-//! sent on it wakes a look, and so does each take the door counts. While
-//! the start's document waits for a lead that opens within a poll, the
-//! watch does not rest.
+//! sent on it wakes a look, and so does a take the door counts while the
+//! channel shows a term. While the start's document waits for a lead that
+//! opens within a poll, the watch does not rest.
 //!
 //! Limit. An identity is the file system's word: an edit in place that keeps
 //! the file's size, made within the timestamp grain of the last look, is
@@ -138,8 +138,9 @@ pub(crate) trait Door: Send + Sync {
     /// The door's count of takes of its lead.
     fn takes(&self) -> u64;
 
-    /// That count as a channel, where the door counts any: each take is a
-    /// notice to the watch. `None` for a door that never takes.
+    /// That count as a channel, where the door counts any: a take is a
+    /// notice to a controller's watch. `None` for a door that never takes.
+    #[cfg(feature = "controller")]
     fn taken(&self) -> Option<watch::Receiver<u64>> {
         None
     }
@@ -840,11 +841,11 @@ impl Notices for () {
 /// was only shown to the door while the replica followed, and the start's
 /// document is handed over where it waited for this lead.
 ///
-/// A take is a notice of its own ([`Door::taken`]). The elector stamps its
-/// fence ahead of the step that counts the take, so the role channel can
-/// name the term, and a look can read the count, before the take is
-/// counted. The count's own change then wakes the look that reads the file
-/// as a start does.
+/// A take is a notice of its own while the channel shows a term
+/// ([`Door::taken`]). The elector stamps its fence ahead of the step that
+/// counts the take, so the role channel can name the term, and a look can
+/// read the count, before the take is counted. The count's own change then
+/// wakes the look that reads the file as a start does.
 #[cfg(feature = "controller")]
 struct WithRole<N> {
     notices: N,
@@ -873,22 +874,46 @@ impl<N> WithRole<N> {
     }
 }
 
-/// Waits for a send on `led` that a look must follow. Any term is one. A
-/// controller sends a term only when it changes, so a term on the channel
-/// means a lead opened since the last look. That holds when it is the
-/// term seen last: the lead closed and opened again in between, by a
-/// renewal that came late and one in time, and the channel kept only its
-/// last value. `None` is one only after a term. A controller sends `None`
-/// again at every step while it follows, and that wakes no look. A closed
-/// channel never resolves.
+/// Waits for a send on `led`, or a take on `taken`, that a look must
+/// follow.
+///
+/// On `led` any term is one. A controller sends a term only when it
+/// changes, so a term on the channel means a lead opened since the last
+/// look. That holds when it is the term seen last: the lead closed and
+/// opened again in between, by a renewal that came late and one in time,
+/// and the channel kept only its last value. `None` is one only after a
+/// term. A controller sends `None` again at every step while it follows,
+/// and that wakes no look. A closed channel never resolves: its controller
+/// ended.
+///
+/// A take is one while `led` shows a term. A take's lead can open later
+/// than the take, and until then the channel shows none. A look behind
+/// such a take would be a follower's, and it would read the file system
+/// while the start's document waits in memory for that lead: a mount that
+/// stalls would hold the document back. The term sent at the opening wakes
+/// the step that hands the document over, and the look that reads the
+/// count.
 #[cfg(feature = "controller")]
-async fn turned(led: &mut watch::Receiver<Option<u64>>, seen: Option<u64>) {
+async fn turned(
+    led: &mut watch::Receiver<Option<u64>>,
+    seen: Option<u64>,
+    mut taken: Option<&mut watch::Receiver<u64>>,
+) {
     loop {
-        if led.changed().await.is_err() {
-            return std::future::pending().await;
-        }
-        if led.borrow_and_update().is_some() || seen.is_some() {
-            return;
+        tokio::select! {
+            sent = led.changed() => {
+                if sent.is_err() {
+                    return std::future::pending().await;
+                }
+                if led.borrow_and_update().is_some() || seen.is_some() {
+                    return;
+                }
+            }
+            () = counted(taken.as_deref_mut()) => {
+                if led.borrow().is_some() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -916,8 +941,7 @@ impl<N: Notices> Notices for WithRole<N> {
     async fn noticed(&mut self) {
         tokio::select! {
             () = self.notices.noticed() => {}
-            () = turned(&mut self.led, self.seen) => {}
-            () = counted(self.taken.as_mut()) => {}
+            () = turned(&mut self.led, self.seen, self.taken.as_mut()) => {}
         }
     }
 
