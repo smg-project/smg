@@ -189,6 +189,8 @@ def run_sim_ab(tmp_path, load_stub, share, env=None):
         (100, 90, 10, "0.1", True),
         (100, 89, 11, "0.1", False),
         (5, 0, 5, "1", True),
+        # A float would round this share up to 1.
+        (10, 0, 10, "0.99999999999999999", False),
         # Nine requests raised before they were counted as ok or err.
         (10, 1, 0, None, False),
         ("none", 0, 0, "1", False),
@@ -199,6 +201,8 @@ def test_sim_ab_fails_a_policy_whose_failed_share_of_sent_requests_is_too_large(
 ):
     env = {"STUB_SENT": str(sent), "STUB_OK": str(ok), "STUB_ERR": str(err)}
     result = run_sim_ab(tmp_path, STUB_SIM_LOAD, share, env)
+    if sent != "none":
+        assert re.search(rf"^random +{ok} +{sent - ok} ", result.stdout, re.M), result.stdout
     if passes:
         assert result.returncode == 0, result.stderr
     else:

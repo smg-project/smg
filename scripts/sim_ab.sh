@@ -198,6 +198,7 @@ for port in sys.argv[1:]:
 policy_passed() {
   python3 -I - "$1" "$RESULTS/$1.json" "$MAX_ERROR_SHARE" <<'PY'
 import json, sys
+from fractions import Fraction
 policy, path, share = sys.argv[1:]
 try:
     with open(path) as f:
@@ -206,7 +207,7 @@ except (OSError, ValueError):
     sys.exit(f"{policy}: the load generator wrote no summary")
 sent = summary["sent"]
 failed = sent - summary["ok"]
-if sent == 0 or failed / sent > float(share):
+if sent == 0 or failed > sent * Fraction(share):
     sys.exit(f"{policy}: {failed} of {sent} requests failed; --max-error-share is {share}")
 PY
 }
@@ -358,7 +359,7 @@ hdr = ["policy", "ok", "err", "rps", "out_tps",
 print("{:<14}{:>7}{:>6}{:>7}{:>9}{:>10}{:>10}{:>10}{:>9}{:>10}{:>10}".format(*hdr))
 for r in rows:
     print("{:<14}{:>7}{:>6}{:>7}{:>9}{:>10}{:>10}{:>10}{:>9}{:>10}{:>10}".format(
-        r.get("label", "?"), r["ok"], r["err"], r["achieved_rps"], r["output_tps"],
+        r.get("label", "?"), r["ok"], r["sent"] - r["ok"], r["achieved_rps"], r["output_tps"],
         r["ttft_ms_p50"], r["ttft_ms_p90"], r["ttft_ms_p99"],
         r["itl_ms_p50"], r["e2e_ms_p50"], r["e2e_ms_p99"]))
 print("\n(ms unless noted; lower TTFT/ITL/E2E is better; cache_aware should win")
