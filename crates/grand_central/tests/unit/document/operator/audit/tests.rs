@@ -217,6 +217,29 @@ fn an_audit_that_differs_in_more_than_its_profiles_is_refused_by_the_first_path(
     );
 }
 
+/// An audit of another encode profile is refused at the binding's `profile.encode` key.
+#[test]
+fn an_audit_of_another_encode_profile_is_refused_at_the_bindings_profile_key() {
+    let epd = "apiVersion: smg.policy/v1\nprofiles:\n  \
+        enc:\n    filter: [healthy]\n    pick: round-robin\n  \
+        pd:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n  \
+        - match: { model: \"*\" }\n    plan: epd\n    \
+        profile: { encode: enc, prefill: pd, decode: pd }\n";
+    let standing = read(epd);
+    let audited = read(&epd.replace(
+        "enc:\n    filter: [healthy]\n    pick: round-robin",
+        "enc:\n    filter: [healthy]\n    pick: random",
+    ));
+    let (path, said) = refusal(&standing, &audited);
+    assert_eq!(
+        (path.as_str(), said.as_str()),
+        (
+            "bindings[0].profile.encode",
+            "bindings[0].profile.encode: the encode side takes no shadow: an audit runs no other encode profile"
+        )
+    );
+}
+
 /// A profile the audited spec states for itself runs as the shadow of a
 /// binding that names it for its live decisions, and nowhere else. One
 /// that a canary or a binding's own shadow names, one no binding names and
