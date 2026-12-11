@@ -9,7 +9,9 @@ workers:
     args: [--model, code-model]
 
 # Mock workers send no cache events, so `prefix-affinity` reads the
-# gateway's record of the prompts it sent.
+# gateway's record of the prompts it sent. `warmup-slice` (no index holds
+# a block) and `kv-pressure` (no gate set) score every worker alike:
+# the cell shows affinity outweighing `least-load` alone.
 # Delete the `prefix-affinity` line of the spec and `repeats` go to `code-2`.
 script:
   - send: { as: chats, count: 8 }
@@ -50,6 +52,21 @@ script:
         max_tokens: 1
         messages: [*prompt]
 
+  # Another prompt holds no affinity, so least load sends it to `code-2`.
+  - send:
+      as: other
+      body:
+        model: code-model
+        max_tokens: 1
+        messages:
+          - role: user
+            content: >-
+              Explain how a hash map grows when it fills up. Say what happens to
+              the buckets, why the keys are hashed again, and what each insert
+              costs on average. Give a short example in plain prose with eight
+              keys, and name one case where a sorted tree is the better choice
+              for the same job, with the reason in one sentence.
+
 expect:
   - answers:
       of: chats
@@ -59,7 +76,8 @@ expect:
   - answers: { of: first, status: 200, worker: { code-1: 1 } }
   # Least load alone would send every repeat to `code-2`.
   - answers: { of: repeats, status: 200, worker: { code-1: 6 } }
-  - received: { mock-1: 4, mock-2: 4, code-1: 7, code-2: 0 }
+  - answers: { of: other, status: 200, worker: { code-2: 1 } }
+  - received: { mock-1: 4, mock-2: 4, code-1: 7, code-2: 1 }
   - metric:
       name: smg_worker_selection_total
       labels: { policy: spread }
@@ -67,9 +85,9 @@ expect:
   - metric:
       name: smg_worker_selection_total
       labels: { policy: cache }
-      is: 7
+      is: 8
   # No request to the gateway stays open, so it reads every body whole.
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: buffered }
-      is: 15
+      is: 16
