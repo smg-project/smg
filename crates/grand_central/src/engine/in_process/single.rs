@@ -940,7 +940,8 @@ where
 ///   ([`WholeDecision::TURNS_RETRIES`]): from the draw's floor up, and
 ///   under it over a list at rest ([`PoolRecords::turns_a_retry`]). A first
 ///   attempt pays one test for both; a retry that takes neither runs the
-///   first attempt's road behind two more tests.
+///   first attempt's road behind at most two more tests, and a cold call
+///   where every retry of the spec turns.
 /// - `late` is the request as the engine's own call made it, where that
 ///   call asks ([`Loaded::decide_into`]); the lookup asks it for the
 ///   prompt's block hashes on a road that reads them
@@ -1202,8 +1203,8 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
         // is named no holder: the whole pass, asked here. The lookup below
         // would ask the same first, but its call lays out its arguments
         // (the holders' test among them) before that, and this decision
-        // must not pay for them. This is the lookup's own check of the
-        // phase's needs.
+        // must not pay for them. The phase-needs half is the lookup's own
+        // check, kept here.
         None if rows == 0 || !engine.needs_for_phase(facts.phase).affinity => {
             debug_assert!(
                 rows == 0 || !engine.needs_for(facts.model, facts.phase).affinity,
@@ -1514,16 +1515,17 @@ fn handed_on(
 
 /// A retry's decision, out of line and cold ([`decide`] says which retries
 /// come here; a first attempt pays one test, a retry that does not come
-/// here two more). Decided ([`by_facts`]) by a copy of its facts whose
-/// tried workers are its own plus every other worker of their engines,
-/// named by the list's records in one operation
-/// ([`PoolRecords::tried_engines`]); over a list with no engine of several
-/// workers they hand none back and the copy names the request's own. The
-/// key's rows, the whole pass and a binding's shadow so read one list, and
-/// the request's own list stays as its host made it.
-/// The maker goes with the copy, so a retry is decided inside a lent tree
-/// or placement map as a first attempt is. The decision's instant is
-/// written back into `facts`, since the request's lease is dated by it.
+/// here at most two more, and a cold call where every retry of the spec
+/// turns). Decided ([`by_facts`]) by a copy of its facts whose tried
+/// workers are its own plus every other worker of their engines, named by
+/// the list's records in one operation ([`PoolRecords::tried_engines`]);
+/// over a list with no engine of several workers they hand none back and
+/// the copy names the request's own. The key's rows, the whole pass and a
+/// binding's shadow so read one list, and the request's own list stays as
+/// its host made it. The maker goes with the copy, so a retry is decided
+/// inside a lent tree or placement map as a first attempt is. The
+/// decision's instant is written back into `facts`, since the request's
+/// lease is dated by it.
 ///
 /// The workers stand in the calling thread's list ([`TRIED`]), so a retry
 /// allocates nothing once it has grown.
