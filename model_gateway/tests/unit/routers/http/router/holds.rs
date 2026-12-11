@@ -78,7 +78,7 @@ const DONE: &str = "data: [DONE]\n\n";
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
 )]
-async fn holding_worker() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
+pub(super) async fn holding_worker() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
     let (taken, let_go) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
     let (seen, gate) = (Arc::clone(&taken), Arc::clone(&let_go));
     let answer = move |body: Bytes| {
@@ -132,7 +132,7 @@ async fn sent(router: &Router, request: ChatCompletionRequest) -> Response {
 
 /// One chat through `router`, which asks for a stream where `streamed`
 /// says so: the route's answer, with its body unread.
-async fn chat(router: &Router, streamed: bool) -> Response {
+pub(super) async fn chat(router: &Router, streamed: bool) -> Response {
     sent(router, asking("hello", streamed)).await
 }
 
@@ -250,7 +250,7 @@ async fn a_held_chat_passes_where_the_stream_ahead_of_it_ends() {
 }
 
 /// A chat whose body streams unread, as a router with no retries takes it.
-fn streamed_chat() -> Request {
+pub(super) fn streamed_chat() -> Request {
     streamed(&asking("hello", false))
 }
 
@@ -304,9 +304,9 @@ fn limited(router: &Router) -> (u64, u64) {
     )
 }
 
-/// `work`, polled under a recorder of its own: its output, and the rows of
-/// the router's series it counted.
-async fn with_router_rows<T>(work: impl Future<Output = T>) -> (T, Vec<String>) {
+/// `work`, polled under a recorder of its own: its output, and the rows it
+/// counted that begin with `series`.
+pub(super) async fn with_rows<T>(series: &str, work: impl Future<Output = T>) -> (T, Vec<String>) {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let mut work = std::pin::pin!(work);
     let polled = std::future::poll_fn(|context| {
@@ -315,7 +315,7 @@ async fn with_router_rows<T>(work: impl Future<Output = T>) -> (T, Vec<String>) 
     });
     let output = polled.await;
     let page = recorder.handle().render();
-    let rows = page.lines().filter(|line| line.starts_with("smg_router_"));
+    let rows = page.lines().filter(|line| line.starts_with(series));
     (output, rows.map(str::to_owned).collect())
 }
 
@@ -355,11 +355,11 @@ async fn refused_alike_on_both_paths(
             Err(_) => (chat(router, false).await, true),
         }
     };
-    let ((streamed, handed_back), on_streamed) = with_router_rows(streamed).await;
+    let ((streamed, handed_back), on_streamed) = with_rows("smg_router_", streamed).await;
     let once = (before.0 + 1, before.1 + 1);
     assert_eq!(decided(router), once, "one refused chat");
     assert!(!handed_back, "the engine is asked once");
-    let (buffered, on_buffered) = with_router_rows(chat(router, false)).await;
+    let (buffered, on_buffered) = with_rows("smg_router_", chat(router, false)).await;
     let twice = (before.0 + 2, before.1 + 2);
     assert_eq!(decided(router), twice, "a buffered chat is decided once");
 
@@ -452,7 +452,7 @@ async fn a_streamed_chat_a_limit_refuses_is_decided_and_counted_once() {
     // The worker answers the one chat the budget takes at once.
     let_go.notify_one();
     let served = router.route_streaming_request(streamed_chat(), "/v1/chat/completions", false);
-    let (served, on_served) = with_router_rows(served).await;
+    let (served, on_served) = with_rows("smg_router_", served).await;
     assert_eq!(served.expect("a streamed answer").status(), StatusCode::OK);
     let refused =
         refused_alike_on_both_paths(&router, limited, placement::POLICY_RATE_LIMIT_CODE).await;
@@ -504,7 +504,7 @@ async fn handed_back_by_a_second_model(
         let other = worker_of(other_url, "other");
         router.worker_registry.register_or_replace(Arc::new(other));
     };
-    let ((handed_back, rows), ()) = tokio::join!(with_router_rows(waiting), registered);
+    let ((handed_back, rows), ()) = tokio::join!(with_rows("smg_router_", waiting), registered);
     let handed_back = handed_back.expect_err("the chat goes back to be read");
     let body_path =
         r#"smg_router_request_body_path_total{path="buffered",reason="model_ambiguous"} 1"#;
@@ -534,7 +534,7 @@ async fn a_refusal_handed_back_is_answered_where_the_body_names_its_model() {
     let started = tokio::time::Instant::now();
     let model = chat.model.clone();
     let typed = router.route_chat(None, &caller, Arc::new(chat), &model);
-    let (answer, rows) = with_router_rows(typed).await;
+    let (answer, rows) = with_rows("smg_router_", typed).await;
     assert_eq!(counted(&router), (1, 1), "the chat takes one ticket");
     assert!(
         started.elapsed() < Duration::from_millis(WAIT_MS.into()),
@@ -586,7 +586,7 @@ async fn a_refusal_handed_back_is_dropped_where_the_body_names_another_model() {
 }
 
 /// A worker of `model` at `url`.
-fn worker_of(url: &str, model: &str) -> BasicWorker {
+pub(super) fn worker_of(url: &str, model: &str) -> BasicWorker {
     let worker = BasicWorkerBuilder::new(url).worker_type(WorkerType::Regular);
     let worker = worker.health_config(no_health_check());
     worker.models(vec![ModelCard::new(model)]).build()
