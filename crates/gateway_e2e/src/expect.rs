@@ -28,7 +28,14 @@ pub fn check(expected: &[Expectation], seen: &Seen, fill: &dyn Fn(&str) -> Strin
                 Some(got) => {
                     let of_status = |answer: &&Answer| want.only.is_none_or(|s| s == answer.status);
                     let got: Vec<Answer> = got.iter().filter(of_status).cloned().collect();
-                    answers(want, &got, &mut findings);
+                    match want.only {
+                        // Each rule would hold of no answer.
+                        Some(only) if got.is_empty() => findings.push(format!(
+                            "`{}`: no answer carries status {only}, which the entry reads alone",
+                            want.of
+                        )),
+                        _ => answers(want, &got, &mut findings),
+                    }
                 }
                 None => findings.push(format!("`{}`: the send did not run", want.of)),
             },

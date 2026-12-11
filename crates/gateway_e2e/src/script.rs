@@ -12,13 +12,14 @@ use reqwest::{header::CONTENT_TYPE, Client, RequestBuilder, Response};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::{
+    select,
     task::JoinSet,
     time::{sleep, timeout},
 };
 
 use crate::{
     bed::{Bed, Load},
-    cell::{Cell, Condition, LoadRead, SendStep, Step, REQUEST_NUMBER},
+    cell::{Cell, Condition, LoadRead, SendStep, Step, Until, REQUEST_NUMBER},
     http,
     metrics::{self, Metric, Sample},
 };
@@ -145,6 +146,9 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
     let mut open = JoinSet::new();
     let mut own: BTreeMap<&str, u64> = BTreeMap::new();
     let mut seen = Seen::default();
+    // The series that the `until` behind a held send waits on, as it read
+    // before the send, and the requests the send holds.
+    let mut held: Option<(f64, u64)> = None;
     for (index, step) in cell.script.iter().enumerate() {
         let at = || format!("step {} of the script", index + 1);
         match step {
@@ -160,6 +164,19 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                     _ => counted(bed, client, to).await.with_context(at)?,
                 };
                 let sent = u64::from(send.count);
+                if send.held {
+                    let next = cell.script.get(index + 1);
+                    let Some(Step::Until(Until {
+                        condition: Condition::Metric(want),
+                        ..
+                    })) = next
+                    else {
+                        bail!("{}: no wait on a metric follows the held send", at());
+                    };
+                    let page = metrics::parse(&http::get_text(client, &bed.metrics).await?);
+                    let before = metrics::value(want, &page, &|text| fill(text, None, bed));
+                    held = Some((before.unwrap_or(0.0), sent));
+                }
                 if send.open {
                     for (number, request) in requests.into_iter().enumerate() {
                         open.spawn(held_open(send.name.clone(), number, request));
@@ -170,7 +187,9 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                     // count that is read later holds every request sent
                     // before it, and one that rises over a later step rises
                     // by that step's own requests alone. Held requests reach
-                    // no worker: the `until` behind their step counts them.
+                    // a worker when the gateway lets them, so the cell reads
+                    // no worker's count behind them; the `until` behind their
+                    // step waits for its series to rise by their number.
                     if !send.held {
                         until_counted(bed, client, &mut open, to, before + sent, sent)
                             .await
@@ -213,7 +232,8 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                     .await
                     .with_context(at)?,
                 Condition::Metric(want) => {
-                    until_metric(want, until.within_ms, bed, client, &mut open)
+                    let rise = held.take();
+                    until_metric(want, until.within_ms, rise, bed, client, &mut open)
                         .await
                         .with_context(at)?;
                 }
@@ -742,10 +762,13 @@ async fn until_reads(
 }
 
 /// Waits until a series of the gateway's metrics page holds the value the
-/// step names. An open request that has failed fails the step at once.
+/// step names and, behind a held send, has risen by the send's requests
+/// from what it read before them (`rise`). An open request that has failed
+/// fails the step at once, while a read of the page waits too.
 async fn until_metric(
     want: &Metric,
     within_ms: u64,
+    rise: Option<(f64, u64)>,
     bed: &mut Bed,
     client: &Client,
     open: &mut JoinSet<Result<()>>,
@@ -755,16 +778,33 @@ async fn until_metric(
     let mut last = None;
     let reads = async {
         loop {
-            let page = metrics::parse(&http::get_text(client, &bed.metrics).await?);
-            while let Some(ended) = open.try_join_next() {
-                ended??;
+            let page = select! {
+                page = http::get_text(client, &bed.metrics) => metrics::parse(&page?),
+                Some(ended) = open.join_next() => {
+                    ended??;
+                    continue;
+                }
+            };
+            let fill = |text: &str| fill(text, None, bed);
+            last = metrics::series(want, &page, &fill);
+            if let Some((before, held)) = rise.filter(|_| last.is_none()) {
+                let now = metrics::value(want, &page, &fill).unwrap_or(0.0);
+                if now < before + held as f64 {
+                    last = Some(format!(
+                        "{} read {before} before the {held} held requests of the step before, \
+                         and {now} now",
+                        want.name
+                    ));
+                }
             }
-            last = metrics::series(want, &page, &|text| fill(text, None, bed));
             if last.is_none() && Instant::now() < deadline {
                 return Ok::<(), anyhow::Error>(());
             }
             bed.all_alive()?;
-            sleep(POLL).await;
+            select! {
+                () = sleep(POLL) => {}
+                Some(ended) = open.join_next() => ended??,
+            }
         }
     };
     match timeout(within, reads).await {

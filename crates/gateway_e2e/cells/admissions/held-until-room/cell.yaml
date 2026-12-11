@@ -51,4 +51,4 @@ expect:
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: streamed }
-      min: 1
+      is: 2

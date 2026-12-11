@@ -166,6 +166,10 @@ Each step is a map of one key: `send`, `wait`, `until` or `state_load`.
 
 A send states `body` or `prompt_tokens`, not both.
 
+A held request reaches a worker when the gateway lets it, at any later step.
+So the `until` behind a held send waits for its series to rise by the send's requests from its value before the send, as well as for the value it names.
+And nothing behind a held send reads a worker's count: an open send that is not held, a send to a worker itself, and a `received` entry are refused there.
+
 The step of an open send ends when the workers have counted its requests: the worker it names, or, for a send to the gateway, the workers together.
 So no request of the script is on its way when a later step, or the script's end, reads a worker's count or the metrics page.
 A worker counts a generation request when it arrives, and no other request: an open send on another route fails its step.
@@ -219,7 +223,7 @@ Each entry is a map of one key: `answers`, `received` or `metric`.
 | `one_worker` | `true`: one worker served every answer. |
 | `in_turn` | `true`: the workers served the answers in the order sent, each once a round, the round repeated. Refused for a send `at_once`. |
 | `took_ms` | How long each answer took, in milliseconds. |
-| `only` | A status: the entry reads the answers of that status alone, and its `status` names that one. So one send's refusals can carry a code and headers its other answers do not. |
+| `only` | A status: the entry reads the answers of that status alone, and its `status` names that one. So one send's refusals can carry a code and headers its other answers do not. Such an entry fails where no answer carries the status, and it does not count as the send's entry. |
 
 Every send whose answers are read has an entry, and every entry states `status`.
 So no other rule passes answers whose status the cell did not name.

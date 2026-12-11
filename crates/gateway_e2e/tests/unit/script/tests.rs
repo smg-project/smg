@@ -491,10 +491,10 @@ async fn a_wait_for_a_metric_ends_when_the_series_holds_and_fails_at_its_time() 
         let text = format!("{{ name: smg_held, labels: {{ admission: gate }}, is: {is} }}");
         serde_yaml::from_str(&text).unwrap()
     };
-    until_metric(&want(8), 5000, &mut bed, &client, &mut open)
+    until_metric(&want(8), 5000, None, &mut bed, &client, &mut open)
         .await
         .unwrap();
-    let never = until_metric(&want(9), 200, &mut bed, &client, &mut open).await;
+    let never = until_metric(&want(9), 200, None, &mut bed, &client, &mut open).await;
     let never = format!("{:#}", never.unwrap_err());
     assert_eq!(
         never,
@@ -510,7 +510,7 @@ async fn a_wait_for_a_metric_fails_at_once_where_an_open_request_failed() {
     let mut open = JoinSet::new();
     open.spawn(async { Err(anyhow!("`queued`: open request 1 ended with status 429")) });
     let want: Metric = serde_yaml::from_str("{ name: smg_held, is: 9 }").unwrap();
-    let failed = until_metric(&want, 5000, &mut bed, &client, &mut open).await;
+    let failed = until_metric(&want, 5000, None, &mut bed, &client, &mut open).await;
     assert_eq!(
         format!("{:#}", failed.unwrap_err()),
         "`queued`: open request 1 ended with status 429"
@@ -946,4 +946,44 @@ async fn a_routes_last_event_is_of_that_routes_kind_alone() {
     let error = "HTTP/1.1 200 OK\r\n\r\n\u{feff}data: {\"error\": {}}\r\rdata: [DONE]\r\r";
     let ended = format!("{:#}", held(error, CHAT).await.unwrap_err());
     assert_eq!(ended, "`backlog`: open request 1 ended with an error event");
+}
+
+#[tokio::test]
+async fn a_wait_for_a_metric_names_a_failed_open_request_while_the_page_stalls() {
+    let mut bed = bed();
+    // A page that answers after the step's time.
+    let stalled = writing(|_| {
+        std::thread::sleep(Duration::from_secs(5));
+        String::new()
+    });
+    bed.metrics = format!("{stalled}/metrics");
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    open.spawn(async { Err(anyhow!("`queued`: open request 1 ended with status 429")) });
+    let want: Metric = serde_yaml::from_str("{ name: smg_held, is: 9 }").unwrap();
+    let failed = until_metric(&want, 1000, None, &mut bed, &client, &mut open).await;
+    assert_eq!(
+        format!("{:#}", failed.unwrap_err()),
+        "`queued`: open request 1 ended with status 429"
+    );
+}
+
+#[tokio::test]
+async fn a_wait_behind_a_held_send_needs_the_series_to_rise_by_its_requests() {
+    let mut bed = bed();
+    bed.metrics = format!("{}/metrics", writing(held_page));
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    let want: Metric =
+        serde_yaml::from_str("{ name: smg_held, labels: { admission: gate }, is: 8 }").unwrap();
+    // Eight held from none: the page's 8 holds.
+    until_metric(&want, 5000, Some((0.0, 8)), &mut bed, &client, &mut open)
+        .await
+        .unwrap();
+    // One more held where 8 already stood: the same 8 is no rise.
+    let stale = until_metric(&want, 300, Some((8.0, 1)), &mut bed, &client, &mut open).await;
+    assert_eq!(
+        format!("{:#}", stale.unwrap_err()),
+        "within 300 ms smg_held read 8 before the 1 held requests of the step before, and 8 now"
+    );
 }

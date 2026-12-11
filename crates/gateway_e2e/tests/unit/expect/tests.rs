@@ -423,3 +423,12 @@ fn an_entry_of_one_status_holds_its_rules_of_those_answers_alone() {
         ["`burst`: 2 of 2 answers carry status 429, where the cell expects 3"]
     );
 }
+
+#[test]
+fn an_entry_of_one_status_fails_where_no_answer_carries_it() {
+    let none = findings("  - answers: { of: burst, status: 503, only: 503, code: busy }");
+    assert_eq!(
+        none,
+        ["`burst`: no answer carries status 503, which the entry reads alone"]
+    );
+}

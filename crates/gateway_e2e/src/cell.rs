@@ -721,12 +721,26 @@ impl Cell {
         let mut read = BTreeSet::new();
         let mut open = BTreeSet::new();
         let mut at_once = BTreeSet::new();
+        // The first held send: its requests may reach a worker at any step
+        // after it.
+        let mut held_at = None;
         for (index, step) in self.script.iter().enumerate() {
             let at = || format!("step {} of the script", index + 1);
             match step {
                 Step::Send(send) => {
                     send.check(&known, &filled).with_context(at)?;
                     let name = send.name.as_str();
+                    let counts = send.to.is_some() || (send.open && !send.held);
+                    if let Some(held) = held_at.filter(|_| counts) {
+                        bail!(
+                            "{}: the send `{name}` counts arrivals at a worker, and the held \
+                             requests of step {held} may arrive at any time",
+                            at()
+                        );
+                    }
+                    if send.held && held_at.is_none() {
+                        held_at = Some(index + 1);
+                    }
                     ensure!(
                         !read.contains(name) && !open.contains(name),
                         "{}: two sends are named `{name}`",
@@ -781,7 +795,11 @@ impl Cell {
                          for `in_turn`",
                         at()
                     );
-                    unread.remove(of);
+                    // An entry of one status leaves the send's other answers
+                    // unread: another entry names every status.
+                    if answers.only.is_none() {
+                        unread.remove(of);
+                    }
                     if let Some(only) = answers.only {
                         let named = match &answers.status {
                             Statuses::Every(status) => *status == only,
@@ -841,6 +859,13 @@ impl Cell {
                 }
                 Expectation::Received(counts) => {
                     ensure!(!counts.is_empty(), "{}: it names no worker", at());
+                    if let Some(held) = held_at {
+                        bail!(
+                            "{}: a worker's count is read at the script's end, and the held \
+                             requests of step {held} may arrive at any time",
+                            at()
+                        );
+                    }
                     for (worker, count) in counts {
                         known(worker).with_context(at)?;
                         ensure!(

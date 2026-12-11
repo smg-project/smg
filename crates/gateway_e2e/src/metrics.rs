@@ -80,6 +80,17 @@ pub fn sum(samples: &[Sample], name: &str, labels: &BTreeMap<String, String>) ->
     Some(matching.sum())
 }
 
+/// The value of the series `want` names, its labels filled: the sum of its
+/// samples, or `None` where the page has none.
+pub fn value(want: &Metric, page: &[Sample], fill: &dyn Fn(&str) -> String) -> Option<f64> {
+    let labels: BTreeMap<String, String> = want
+        .labels
+        .iter()
+        .map(|(name, value)| (name.clone(), fill(value)))
+        .collect();
+    sum(page, &want.name, &labels)
+}
+
 /// One series of the metrics page against the cell's value: what breaks it,
 /// or `None` where it holds.
 pub fn series(want: &Metric, page: &[Sample], fill: &dyn Fn(&str) -> String) -> Option<String> {

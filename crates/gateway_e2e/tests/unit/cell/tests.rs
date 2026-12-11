@@ -934,3 +934,75 @@ expect:
         assert!(refused.contains(said), "{next}: {refused}");
     }
 }
+
+#[test]
+fn an_entry_of_one_status_reads_no_send_alone() {
+    let text = |entries: &str| {
+        format!(
+            "
+shows: A cell.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: burst, count: 2 }}
+expect:
+{entries}"
+        )
+    };
+    let refused = refusal(&text(
+        "  - answers: { of: burst, status: 429, only: 429 }\n",
+    ));
+    assert!(
+        refused.contains("no entry of the expected answers reads the send `burst`"),
+        "{refused}"
+    );
+    parse(&text(
+        "  - answers: { of: burst, status: { 200: 1, 429: 1 } }\n  - answers: { of: burst, \
+         status: 429, only: 429 }\n",
+    ))
+    .unwrap();
+}
+
+#[test]
+fn no_step_counts_arrivals_behind_a_held_send() {
+    // A held request may reach a worker at any later step, so a count read
+    // behind it could hold that request and not the step's own.
+    let text = |later: &str| {
+        format!(
+            "
+shows: A cell.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: queued, open: true, held: true }}
+  - until: {{ metric: {{ name: smg_policy_admission_held, is: 1 }} }}
+{later}
+expect:
+  - metric: {{ name: smg_policy_admission_held, is: 1 }}
+"
+        )
+    };
+    parse(&text(
+        "  - send: { as: more, open: true, held: true }\n  - until: { metric: { name: \
+                 smg_policy_admission_held, is: 2 } }",
+    ))
+    .unwrap();
+    for (later, name) in [
+        ("  - send: { as: later, open: true }", "later"),
+        ("  - send: { as: direct, to: only }", "direct"),
+    ] {
+        let refused = refusal(&text(later));
+        let said = format!(
+            "step 3 of the script: the send `{name}` counts arrivals at a worker, and the held \
+             requests of step 1 may arrive at any time"
+        );
+        assert!(refused.contains(&said), "{later}: {refused}");
+    }
+    let counted = text("").replace("expect:\n", "expect:\n  - received: { only: 1 }\n");
+    let refused = refusal(&counted);
+    assert!(
+        refused.contains(
+            "entry 1 of the expected answers: a worker's count is read at the script's end, and \
+             the held requests of step 1 may arrive at any time"
+        ),
+        "{refused}"
+    );
+}

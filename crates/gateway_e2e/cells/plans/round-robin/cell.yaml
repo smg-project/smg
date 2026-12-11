@@ -25,4 +25,4 @@ expect:
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: buffered }
-      min: 1
+      is: 40
