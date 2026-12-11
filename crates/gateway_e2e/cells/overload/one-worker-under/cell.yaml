@@ -9,9 +9,9 @@ script:
   # --worker-overload-waiting-requests: `a` states it is overloaded.
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - until:
-      gateway_reads: { worker: a, running: 1, waiting: 8 }
+      report_read: { worker: a, running: 1, waiting: 8 }
   - until:
-      gateway_reads: { worker: b, running: 0 }
+      report_read: { worker: b, running: 0 }
   - send: { as: burst, count: 6 }
 
 expect:

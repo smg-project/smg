@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
+
 use serde_json::json;
 
 use super::*;
+use crate::metrics::Label;
 
 /// A cell file that uses every word once.
 const CELL: &str = r#"
@@ -14,7 +17,7 @@ workers:
 script:
   - send: { as: backlog, to: busy, count: 6, prompt_tokens: 16000, open: true }
   - until:
-      gateway_reads: { worker: busy, running: 1, waiting: { min: 5 } }
+      report_read: { worker: busy, running: 1, waiting: { min: 5 } }
       within_ms: 2000
   - wait: { ms: 5 }
   - send:
@@ -59,26 +62,29 @@ fn a_cell_file_reads_into_its_words() {
             name: "backlog".to_string(),
             to: Some("busy".to_string()),
             count: 6,
-            at_once: false,
+            at_once: AtOnce::Together(false),
             open: true,
             held: false,
             path: None,
             headers: BTreeMap::new(),
             prompt_tokens: Some(16000),
             body: None,
+            via: None,
+            cancel: None,
+            ends: None,
         })
     );
     assert_eq!(
         cell.script[1],
         Step::Until(Until {
-            condition: Condition::GatewayReads(LoadRead {
+            condition: Condition::ReportRead(ReportRead::Worker(LoadRead {
                 worker: "busy".to_string(),
                 running: Some(Bound::exactly(1)),
                 waiting: Some(Bound {
                     min: Some(5),
                     max: None
                 }),
-            }),
+            })),
             within_ms: 2000,
         })
     );
@@ -96,14 +102,14 @@ fn a_cell_file_reads_into_its_words() {
     let Step::Send(burst) = &cell.script[3] else {
         panic!("the fourth step is a send");
     };
-    assert!(burst.at_once && !burst.open);
+    assert!(burst.at_once.together() && !burst.open);
     assert_eq!(burst.path.as_deref(), Some("/v1/completions"));
     assert_eq!(burst.headers["x-key"], "key-${n}");
     assert_eq!(
         burst.body,
         Some(json!({ "model": "mock-model", "prompt": "to ${busy}" }))
     );
-    let Expectation::Answers(answers) = &cell.expect[0] else {
+    let Expectation::Answers(answers) = &cell.expect[0].expectation else {
         panic!("the first expectation is of answers");
     };
     assert_eq!(
@@ -125,7 +131,8 @@ fn a_cell_file_reads_into_its_words() {
         HeaderRule::Loose(LooseHeader {
             present: None,
             min: Some(1.0),
-            max: Some(15.0)
+            max: Some(15.0),
+            less_seconds_since: None,
         })
     );
     assert_eq!(
@@ -134,13 +141,17 @@ fn a_cell_file_reads_into_its_words() {
     );
     assert!(answers.one_worker);
     assert_eq!(
-        cell.expect[1],
-        Expectation::Received(BTreeMap::from([("idle".to_string(), Bound::exactly(20))]))
+        cell.expect[1].expectation,
+        Expectation::Received(WorkerCounts {
+            since: None,
+            until: None,
+            counts: BTreeMap::from([("idle".to_string(), Bound::exactly(20))]),
+        })
     );
-    let Expectation::Metric(metric) = &cell.expect[2] else {
+    let Expectation::Metric(metric) = &cell.expect[2].expectation else {
         panic!("the third expectation is of a metric");
     };
-    assert_eq!(metric.labels["worker"], "${idle}");
+    assert_eq!(metric.labels["worker"], Label::Is("${idle}".to_string()));
     assert_eq!(
         (metric.is, metric.min, metric.max),
         (Some(20.0), None, None)
@@ -161,12 +172,15 @@ expect: [{ answers: { of: one, status: 200 } }]
     let Step::Send(send) = &cell.script[0] else {
         panic!("the step is a send");
     };
-    assert_eq!((send.count, send.at_once, send.open), (1, false, false));
+    assert_eq!(
+        (send.count, send.at_once, send.open),
+        (1, AtOnce::Together(false), false)
+    );
     assert_eq!(
         (&send.to, &send.path, &send.body, send.prompt_tokens),
         (&None, &None, &None, None)
     );
-    let Expectation::Answers(answers) = &cell.expect[0] else {
+    let Expectation::Answers(answers) = &cell.expect[0].expectation else {
         panic!("the expectation is of answers");
     };
     assert_eq!(answers.status, Statuses::Every(200));
@@ -205,19 +219,31 @@ fn a_word_the_file_format_does_not_have_is_refused_by_name() {
     }
 }
 
+/// Cells written before the rename keep running.
+#[test]
+fn a_wait_on_gateway_reads_reads_as_report_read() {
+    let old = parse(&edited("report_read:", "gateway_reads:")).unwrap();
+    assert_eq!(old.script, parse(CELL).unwrap().script);
+    let both = edited(
+        "report_read: { worker: busy, running: 1, waiting: { min: 5 } }",
+        "report_read: { worker: busy, running: 1 }\n      gateway_reads: { worker: busy, running: 1 }",
+    );
+    assert!(refusal(&both).contains("report_read"), "{}", refusal(&both));
+}
+
 #[test]
 fn a_step_or_an_expectation_of_two_kinds_or_of_none_is_refused() {
     for (from, to, said) in [
         (
             "- wait: { ms: 5 }",
             "- { wait: { ms: 5 }, send: { as: two } }",
-            "a step is one of `send`, `wait`, `until` and `state_load`",
+            "a step is one of `send`, `wait`, `until`, `state_load`, ",
         ),
         ("- wait: { ms: 5 }", "- {}", "a step is one of"),
         (
             "- received: { idle: 20 }",
             "- {}",
-            "an expectation is one of `answers`, `received` and `metric`",
+            "an expectation is one of `answers`, `received`, `peak` and `metric`",
         ),
     ] {
         let refusal = refusal(&edited(from, to));
@@ -234,8 +260,8 @@ fn a_name_that_nothing_defines_is_refused_where_it_stands() {
             "step 1 of the script: no worker is named `gone`",
         ),
         (
-            "gateway_reads: { worker: busy,",
-            "gateway_reads: { worker: gone,",
+            "report_read: { worker: busy,",
+            "report_read: { worker: gone,",
             "step 2 of the script: no worker is named `gone`",
         ),
         (
@@ -317,8 +343,8 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "`body` or `prompt_tokens`, not both",
         ),
         (
-            "gateway_reads: { worker: busy, running: 1, waiting: { min: 5 } }",
-            "gateway_reads: { worker: busy }",
+            "report_read: { worker: busy, running: 1, waiting: { min: 5 } }",
+            "report_read: { worker: busy }",
             "neither `running` nor `waiting`",
         ),
         (
@@ -353,14 +379,14 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "the entry reads the answers of status 200 alone, and its `status` names another",
         ),
         (
-            "gateway_reads: { worker: busy, running: 1, waiting: { min: 5 } }",
+            "report_read: { worker: busy, running: 1, waiting: { min: 5 } }",
             "metric: { name: smg_held }",
             "step 2 of the script: the metric `smg_held` has none of `is`, `min` and `max`",
         ),
         (
-            "gateway_reads: { worker: busy, running: 1, waiting: { min: 5 } }",
-            "gateway_reads: { worker: busy, running: 1 }\n      metric: { name: smg_held, is: 1 }",
-            "`until` waits for one of `gateway_reads` and `metric`",
+            "report_read: { worker: busy, running: 1, waiting: { min: 5 } }",
+            "report_read: { worker: busy, running: 1 }\n      metric: { name: smg_held, is: 1 }",
+            "`until` waits for one of `report_read`, ",
         ),
         (
             ", is: 20 }",
@@ -406,8 +432,8 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "a count with neither `min` nor `max` holds of every number",
         ),
         (
-            "gateway_reads: { worker: busy, running: 1, waiting: { min: 5 } }",
-            "gateway_reads: { worker: busy, running: {} }",
+            "report_read: { worker: busy, running: 1, waiting: { min: 5 } }",
+            "report_read: { worker: busy, running: {} }",
             "a count with neither `min` nor `max` holds of every number",
         ),
         (
@@ -524,14 +550,14 @@ fn a_count_from_none_up_is_read_where_it_says_something() {
 shows: A cell.
 workers: [{ name: only }]
 script:
-  - until: { gateway_reads: { worker: only, running: { min: 0 } } }
+  - until: { report_read: { worker: only, running: { min: 0 } } }
   - send: { as: mixed, count: 8 }
 expect:
   - answers: { of: mixed, status: { 200: { min: 0 }, 429: { min: 0 } } }
 ",
     )
     .unwrap();
-    let Expectation::Answers(answers) = &cell.expect[0] else {
+    let Expectation::Answers(answers) = &cell.expect[0].expectation else {
         panic!("the entry is one of answers");
     };
     let Statuses::Counted(statuses) = &answers.status else {
@@ -928,7 +954,7 @@ expect:
     for next in [
         "",
         "  - wait: { ms: 5 }",
-        "  - until: { gateway_reads: { worker: only, running: 0 } }",
+        "  - until: { report_read: { worker: only, running: 0 } }",
     ] {
         let refused = refusal(&text(next));
         assert!(refused.contains(said), "{next}: {refused}");
@@ -1108,4 +1134,207 @@ expect:
         Vec::<&&str>::new(),
         "only counters"
     );
+}
+
+/// A key of the format that the harness cannot run yet is read, and refused
+/// by name where it stands, before any program starts.
+#[test]
+fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
+    let top = |key: &str| edited("workers:\n", &format!("{key}\nworkers:\n"));
+    let worker = |key: &str| edited("  - name: idle\n", &format!("  - name: idle\n    {key}\n"));
+    let step = |step: &str| edited("- wait: { ms: 5 }", &format!("- {step}"));
+    let until = |condition: &str| {
+        edited(
+            "report_read: { worker: busy, running: 1, waiting: { min: 5 } }",
+            condition,
+        )
+    };
+    let metric = |words: &str| edited("is: 20 }", &format!("is: 20, {words} }}"));
+    let answers = |words: &str| {
+        edited(
+            "      one_worker: true\n",
+            &format!("      one_worker: true\n      {words}\n"),
+        )
+    };
+    let received = |entry: &str| edited("- received: { idle: 20 }", entry);
+    let cases = [
+        (top("controller: { replicas: [ctl] }"), "`controller`"),
+        (top("gateways: [g1, g2]"), "`gateways`"),
+        (
+            top("not_under: [{ mode: controller, why: A reason. }]"),
+            "`not_under`",
+        ),
+        (worker("wire: grpc"), "the worker `idle`: `workers[].wire`"),
+        (
+            worker("role: prefill"),
+            "the worker `idle`: `workers[].role`",
+        ),
+        (worker("ranks: 2"), "the worker `idle`: `workers[].ranks`"),
+        (
+            worker("provider: openai"),
+            "the worker `idle`: `workers[].provider`",
+        ),
+        (
+            worker("joins: later"),
+            "the worker `idle`: `workers[].joins`",
+        ),
+        (step("mark: before"), "step 3 of the script: `mark`"),
+        (step("join: idle"), "step 3 of the script: `join`"),
+        (step("leave: idle"), "step 3 of the script: `leave`"),
+        (step("restart: idle"), "step 3 of the script: `restart`"),
+        (step("pause: idle"), "step 3 of the script: `pause`"),
+        (step("resume: idle"), "step 3 of the script: `resume`"),
+        (step("kill: idle"), "step 3 of the script: `kill`"),
+        (
+            step("kill: { process: idle, at: before-renewal }"),
+            "step 3 of the script: `kill`",
+        ),
+        (
+            step("health: { worker: idle, serving: false }"),
+            "step 3 of the script: `health`",
+        ),
+        (
+            step("reports: { worker: idle, muted: true }"),
+            "step 3 of the script: `reports`",
+        ),
+        (
+            step("spec: { file: spec-2.yaml, refused: true }"),
+            "step 3 of the script: `spec`",
+        ),
+        (
+            step("load: { as: steady, rate: 30, via: g1, prompt_tokens: 8 }"),
+            "step 3 of the script: `load`",
+        ),
+        (
+            step("load_rate: { of: steady, rate: 60 }"),
+            "step 3 of the script: `load_rate`",
+        ),
+        (step("end_load: steady"), "step 3 of the script: `end_load`"),
+        (
+            step("together: [{ send: { as: one } }, { send: { as: two } }]"),
+            "step 3 of the script: `together`",
+        ),
+        (
+            step("state_load: { worker: busy, rank: 1, load: { num_waiting_reqs: 8 } }"),
+            "step 3 of the script: `state_load.rank`",
+        ),
+        (
+            edited("      count: 20\n", "      count: 20\n      via: g1\n"),
+            "step 4 of the script: `send.via`",
+        ),
+        (
+            edited(
+                "      count: 20\n",
+                "      count: 20\n      cancel: { after_events: 40 }\n",
+            ),
+            "step 4 of the script: `send.cancel`",
+        ),
+        (
+            edited(
+                "open: true }",
+                "open: true, ends: [{ status: 503, code: policy_preempted }] }",
+            ),
+            "step 1 of the script: `send.ends`",
+        ),
+        (
+            edited("at_once: true", "at_once: 512"),
+            "step 4 of the script: `send.at_once` as a number",
+        ),
+        (
+            until("report_read: every"),
+            "step 2 of the script: `report_read: every`",
+        ),
+        (until("overloaded: 2"), "step 2 of the script: `overloaded`"),
+        (until("leader: b"), "step 2 of the script: `leader`"),
+        (
+            until("answered: { of: steady, count: 60 }"),
+            "step 2 of the script: `answered`",
+        ),
+        (
+            until("ended: { of: backlog, count: 2 }"),
+            "step 2 of the script: `ended`",
+        ),
+        (
+            until("metric: { name: smg_held, of: gateway, is: 1 }"),
+            "step 2 of the script: `metric.of`",
+        ),
+        (
+            metric("since: start"),
+            "entry 3 of the expected answers: `metric.since`",
+        ),
+        (
+            metric("until: end"),
+            "entry 3 of the expected answers: `metric.until`",
+        ),
+        (
+            metric("rose: { min: 1 }"),
+            "entry 3 of the expected answers: `metric.rose`",
+        ),
+        (
+            edited("worker: \"${idle}\" }", "policy: { not: controller } }"),
+            "entry 3 of the expected answers: `metric.labels` with `not`",
+        ),
+        (
+            answers("stream: { events: { min: 40 }, done: false, error: false }"),
+            "entry 1 of the expected answers: `answers.stream`",
+        ),
+        (
+            answers("ended_before: backlog"),
+            "entry 1 of the expected answers: `answers.ended_before`",
+        ),
+        (
+            answers("ended_after: { of: backlog, status: 200 }"),
+            "entry 1 of the expected answers: `answers.ended_after`",
+        ),
+        (
+            answers("still_open: 3"),
+            "entry 1 of the expected answers: `answers.still_open`",
+        ),
+        (
+            edited(
+                "retry-after: { min: 1, max: 15 }",
+                "retry-after: { min: 1, max: 15, less_seconds_since: start }",
+            ),
+            "entry 1 of the expected answers: `answers.headers` with `less_seconds_since`",
+        ),
+        (
+            received("- received: { idle: 20, since: start }"),
+            "entry 2 of the expected answers: `received.since`",
+        ),
+        (
+            received("- received: { idle: 20, until: end }"),
+            "entry 2 of the expected answers: `received.until`",
+        ),
+        (
+            received("- peak: { idle: 4, fleet: { min: 1 }, since: start }"),
+            "entry 2 of the expected answers: `peak`",
+        ),
+        (
+            received("- received: { idle: 20 }\n    under: { gateways: 1 }\n    why: A reason."),
+            "entry 2 of the expected answers: `under`",
+        ),
+        (
+            received("- received: { idle: 20 }\n    why: A reason."),
+            "entry 2 of the expected answers: `why`",
+        ),
+    ];
+    for (text, key) in cases {
+        let refused = refusal(&text);
+        assert!(
+            refused.contains(&format!("{key} is not supported yet")),
+            "{key}: {refused}"
+        );
+    }
+}
+
+/// The words a worker's counts are keyed beside are no worker's name.
+#[test]
+fn a_worker_named_as_a_word_of_its_counts_is_refused() {
+    for name in ["since", "until", "each", "fleet"] {
+        let refused = refusal(&edited("- name: idle", &format!("- name: {name}")));
+        assert!(
+            refused.contains(&format!("the worker name `{name}` is a word of the format")),
+            "{name}: {refused}"
+        );
+    }
 }

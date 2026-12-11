@@ -14,16 +14,77 @@ pub struct Metric {
     pub name: String,
     /// Labels a sample must carry. A value may hold a placeholder.
     #[serde(default)]
-    pub labels: BTreeMap<String, String>,
+    pub labels: BTreeMap<String, Label>,
     /// The value itself.
     pub is: Option<f64>,
     /// The least value.
     pub min: Option<f64>,
     /// The greatest value.
     pub max: Option<f64>,
+    /// The program whose page is read, or `each` gateway alone.
+    pub of: Option<String>,
+    /// The mark the rise is read from.
+    pub since: Option<String>,
+    /// The mark the value, or the rise, is read at.
+    pub until: Option<String>,
+    /// How much the value rose between the two marks.
+    pub rose: Option<Rise>,
+}
+
+/// What a sample's label must be.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "a label's value, or a map of `not`"
+)]
+pub enum Label {
+    Is(String),
+    /// Anything but this value.
+    Not {
+        not: String,
+    },
+}
+
+impl Label {
+    /// The value the label names.
+    fn value(&self) -> &str {
+        match self {
+            Self::Is(value) | Self::Not { not: value } => value,
+        }
+    }
+}
+
+/// A rise of a series: one value, or a range of `min` and `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "a value, or a map of `min` and `max`"
+)]
+pub enum Rise {
+    Exactly(f64),
+    Between { min: Option<f64>, max: Option<f64> },
 }
 
 impl Metric {
+    /// The first word of the series that the harness does not run.
+    pub(crate) fn unsupported(&self) -> Option<&'static str> {
+        let not = self
+            .labels
+            .values()
+            .any(|label| matches!(label, Label::Not { .. }));
+        [
+            (self.of.is_some(), "`metric.of`"),
+            (self.since.is_some(), "`metric.since`"),
+            (self.until.is_some(), "`metric.until`"),
+            (self.rose.is_some(), "`metric.rose`"),
+            (not, "`metric.labels` with `not`"),
+        ]
+        .into_iter()
+        .find_map(|(written, word)| written.then_some(word))
+    }
+
     /// The series held against the cell's names.
     pub(crate) fn check(&self, filled: &impl Fn(&str, bool) -> Result<()>) -> Result<()> {
         let name = &self.name;
@@ -37,8 +98,8 @@ impl Metric {
             values.iter().flatten().all(|value| !value.is_nan()),
             "the metric `{name}` expects a value that is no number"
         );
-        for value in self.labels.values() {
-            filled(value, false)?;
+        for label in self.labels.values() {
+            filled(label.value(), false)?;
         }
         Ok(())
     }
@@ -90,11 +151,13 @@ pub fn sum(samples: &[Sample], name: &str, labels: &BTreeMap<String, String>) ->
 /// One series of the metrics page against the cell's value: what breaks it,
 /// or `None` where it holds.
 pub fn series(want: &Metric, page: &[Sample], fill: &dyn Fn(&str) -> String) -> Option<String> {
-    let labels: BTreeMap<String, String> = want
-        .labels
-        .iter()
-        .map(|(name, value)| (name.clone(), fill(value)))
-        .collect();
+    let mut labels = BTreeMap::new();
+    for (name, label) in &want.labels {
+        let Label::Is(value) = label else {
+            return Some(format!("the label `{name}`: `not` is not supported yet"));
+        };
+        labels.insert(name.clone(), fill(value));
+    }
     let series = {
         let labels: Vec<String> = labels
             .iter()

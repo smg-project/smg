@@ -105,7 +105,7 @@ workers:
 script:
   - send: { as: backlog, to: busy, count: 6, prompt_tokens: 16000, open: true }
   - until:
-      gateway_reads: { worker: busy, running: 1, waiting: 5 }
+      report_read: { worker: busy, running: 1, waiting: 5 }
   - send: { as: burst, count: 20 }
 
 expect:
@@ -121,6 +121,8 @@ expect:
 ```
 
 A cell file that holds a word the format does not have, or a name that nothing defines, is refused before any program starts.
+The format has words the harness cannot run yet: the tables below mark each one "Not supported yet".
+A cell that writes one is refused before any program starts, by the word's name.
 So is a cell file over 128 KiB; a spec over 128 KiB, the gateway's own bound, is refused before the copy in its run folder is replaced.
 
 ### The top of the file
@@ -130,8 +132,18 @@ So is a cell file over 128 KiB; a spec over 128 KiB, the gateway's own bound, is
 | `shows` | What the cell shows, in one sentence. |
 | `gateway.args` | Words added to the gateway's command line. |
 | `workers` | The mock workers, each a process of its own that speaks HTTP. |
-| `workers[].name` | The cell's own name of the worker: small letters, digits and dashes. No worker is named `n`, which is the placeholder of a request's number. |
+| `workers[].name` | The cell's own name of the worker: small letters, digits and dashes. No worker is named `n`, which is the placeholder of a request's number. Nor is one named `since`, `until`, `each` or `fleet`, the words a map of counts by worker holds beside the names. |
 | `workers[].args` | Words added to that mock worker's command line: how the worker behaves. The mock worker's README lists them. A flag of an address, a port or a count of listeners is the harness's and refused. |
+| `workers[].wire` | `http` or `grpc`: the wire the worker speaks. Not supported yet. |
+| `workers[].role` | `single`, `prefill`, `decode` or `encode`: the part of a request the worker serves. Unwritten, `single`. Not supported yet. |
+| `workers[].ranks` | The worker's data-parallel ranks, 2 and up. Not supported yet. |
+| `workers[].provider` | `openai`: the worker is registered as an external provider. Not supported yet. |
+| `workers[].joins` | `at-start` or `later`: `later` starts and registers the worker at a `join` step. Not supported yet. |
+| `controller.replicas` | The names of the controller's replicas, the first one leading at the start. Not supported yet. |
+| `controller.copies` | `false`: the standbys copy nothing of the leader. Unwritten, they do. Not supported yet. |
+| `controller.dial` | The replica the gateways dial. Unwritten, the last one. Not supported yet. |
+| `gateways` | The gateways' names. Not supported yet. |
+| `not_under` | Cases the cell is not run in: each names values of `mode`, `wire` and `gateways`, and a `why`. Not supported yet. |
 | `script` | The traffic, step by step. |
 | `expect` | The expected answers. |
 
@@ -147,7 +159,7 @@ The harness reads the gateway's worker list with no credential, so such a gatewa
 
 ### The steps of `script`
 
-Each step is a map of one key: `send`, `wait`, `until` or `state_load`.
+Each step is a map of one key: `send`, `wait`, `until` or `state_load`, or one of the keys of the last table of this section, which are not supported yet.
 
 **`send`** sends requests.
 
@@ -163,6 +175,11 @@ Each step is a map of one key: `send`, `wait`, `until` or `state_load`.
 | `headers` | Headers of each request. | None |
 | `prompt_tokens` | The prompt's size in tokens, for the chat the harness writes. | A prompt of one word |
 | `body` | The body of each request. A `null` that is written is sent as `null`. | A short chat for the model `mock-model` |
+| `via` | The gateway the requests go to, by name. Not supported yet. | |
+| `cancel` | `{ after_ms }` or `{ after_events }`: when the client drops each request. Not supported yet. | |
+| `ends` | A list of `{ status, code }`: outcomes with which an open request may end by itself. Not supported yet. | |
+
+`at_once` may also be a number, the most requests in flight at once; that is not supported yet.
 
 A send states `body` or `prompt_tokens`, not both.
 
@@ -179,7 +196,7 @@ The harness refuses a cell that reads another series there, so a series new to t
 
 A cell whose admission has a load limit starts with one request, in a band that no count of the cell reads.
 The engine enters a worker in a load limit's pool at a request's first ask, from the load report it has kept by then, which can be none (#11676).
-The load report the gateway shows can reach the engine later, so a wait on `gateway_reads` does not tell that the limit counts the worker.
+The load report the gateway shows can reach the engine later, so a wait on `report_read` does not tell that the limit counts the worker.
 After that request the cell waits for `smg_policy_admission_load_limit_workers` at 1, the workers the engine counts, and `smg_policy_admission_load_limit_use_ratio` at 0, its use.
 Once #11676 is fixed, the cells drop that first request.
 
@@ -204,26 +221,53 @@ A cell reads the refusals it expects with a send that is not open.
 **`wait`** pauses the script: `wait: { ms: 200 }`.
 
 **`until`** pauses the script until a condition holds, and fails the cell when it does not hold in time.
-The condition is one of `gateway_reads`, a load report the gateway has read, and `metric`, a series of the gateway's metrics page.
+The condition is one of `report_read`, a load report the gateway has read, and `metric`, a series of the gateway's metrics page.
 
 | Word | What it is | Unwritten |
 |---|---|---|
-| `gateway_reads.worker` | The worker whose load report it is. | Required in a `gateway_reads` |
-| `gateway_reads.running` | The requests the report counts as running. | Not asked |
-| `gateway_reads.waiting` | The requests the report counts as waiting in the worker's own queue. | Not asked |
+| `report_read.worker` | The worker whose load report it is. | Required in a `report_read` |
+| `report_read.running` | The requests the report counts as running. | Not asked |
+| `report_read.waiting` | The requests the report counts as waiting in the worker's own queue. | Not asked |
+| `report_read: every` | A report of every listed worker. Not supported yet. | |
+| `overloaded` | How many workers are held overloaded. Not supported yet. | |
+| `leader` | The controller replica that leads. Not supported yet. | |
+| `answered` | `{ of, count }`: how many requests of a load have their answer. Not supported yet. | |
+| `ended` | `{ of, count }`: how many requests of an open send have ended by themselves. Not supported yet. | |
 | `metric` | A series, written as an entry `metric` of `expect` is: `{ name: smg_policy_admission_held, labels: { admission: gate }, is: 8 }`. | Not asked |
 | `within_ms` | How long the script waits. | `10000` |
 
-A `gateway_reads` names `running`, `waiting` or both.
+A `report_read` of one worker names `running`, `waiting` or both.
+`gateway_reads`, its old name, is read as `report_read`.
 An open request that fails while an `until` waits fails the step.
 
 **`state_load`** makes a worker state a load in its reports from the step on, in the place of its own counts: `state_load: { worker: a, load: { num_waiting_reqs: 8 } }`.
 The `load` is the body of the mock worker's `POST /admin/load/{name}`, which its README lists: a field it does not take refuses the cell.
 The harness fills `{name}` with the name the worker's process goes by, which is not the cell's name of the worker.
+A `rank` beside the `load`, the rank of a worker with data-parallel ranks, is not supported yet.
+
+**These steps are not supported yet.**
+
+| Step | What it is |
+|---|---|
+| `mark` | A name: a point of the script that the expected answers read from or to. |
+| `join` | A worker declared `joins: later`, started and registered. |
+| `leave` | A worker taken off the gateway's list. Its process keeps running. |
+| `restart` | A process, by name, ended and started again on the same ports. |
+| `pause`, `resume` | A process, by name, stopped and let go on. |
+| `kill` | A process, by name, or `{ process, at }` with `at` `after-renewal` or `before-renewal` for a controller replica. |
+| `health` | `{ worker, serving }`: the worker's health route answers as stated. |
+| `reports` | `{ worker, muted }`: whether the worker sends load reports. |
+| `spec` | `{ file, refused }`: the policy spec replaced by another file of the cell's folder. |
+| `load` | `{ as, rate }` and a send's `via`, `path`, `headers`, `prompt_tokens` and `body`: requests at `rate` a second, in the background. |
+| `load_rate` | `{ of, rate }`: a load's new rate. |
+| `end_load` | A load, by name: it stops, and its requests are answered. |
+| `together` | A list of `send` steps that start at the same instant. |
 
 ### The entries of `expect`
 
 Each entry is a map of one key: `answers`, `received` or `metric`.
+The key `peak`, the most requests each worker held at once, is not supported yet.
+Nor are `under`, the cases that read the entry, and `why`, written beside the key.
 
 **`answers`** holds the answers to one send.
 
@@ -238,6 +282,11 @@ Each entry is a map of one key: `answers`, `received` or `metric`.
 | `in_turn` | `true`: the workers served the answers in the order sent, each once a round, the round repeated. Refused for a send `at_once`. |
 | `took_ms` | How long each answer took, in milliseconds. |
 | `only` | A status: the entry reads the answers of that status alone, and its `status` names that one. So one send's refusals can carry a code and headers its other answers do not. Such an entry fails where no answer carries the status, and it does not count as the send's entry. |
+| `stream` | `{ events, done, error }`: what the client read of each streamed answer. Not supported yet. |
+| `ended_before`, `ended_after` | A send, or `{ of, status }`: every answer ended before the first, or after the last, answer of that send. Not supported yet. |
+| `still_open` | How many requests of an open send stand open at the script's end. Not supported yet. |
+
+A header's map may also hold `less_seconds_since`, a mark that lowers `min` by the seconds since it; that is not supported yet.
 
 Every send whose answers are read has an entry, and every entry states `status`.
 So no other rule passes answers whose status the cell did not name.
@@ -248,6 +297,7 @@ A request that got no answer at all fails the cell.
 **`received`** holds each worker's own count of the requests the gateway sent it: `received: { idle: 20, busy: 0 }`.
 The requests that the script sent to a worker itself are left out of the count, as far as the worker counted them.
 A worker counts generation requests alone.
+`since` and `until` beside the counts, marks between which the counts are read, are not supported yet.
 
 **`metric`** holds one series of the gateway's metrics page, read when the script has ended.
 
@@ -256,6 +306,11 @@ A worker counts generation requests alone.
 | `name` | The series' name. |
 | `labels` | Labels a sample must carry. The samples that carry them all are added up. |
 | `is`, `min`, `max` | The value itself, the least value, the greatest value. One at least. |
+| `of` | The program whose page is read, or `each` gateway alone. Not supported yet. |
+| `since`, `until` | Marks: the value is read at `until`, and a rise from `since`. Not supported yet. |
+| `rose` | A count, or a map of `min` and `max`: how much the value rose between the marks. Not supported yet. |
+
+A label's value may also be `{ not: x }`, any value but `x`; that is not supported yet.
 
 ### Counts and placeholders
 

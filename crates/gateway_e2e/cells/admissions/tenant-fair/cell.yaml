@@ -30,7 +30,7 @@ script:
       open: true
       body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
   - until:
-      gateway_reads: { worker: a, running: 1 }
+      report_read: { worker: a, running: 1 }
   # Two requests of the tenant a, then one of the tenant b, all held. Each
   # runs 6 seconds, so a turn's count holds long enough to be read, and the
   # next turn is 6 seconds later.

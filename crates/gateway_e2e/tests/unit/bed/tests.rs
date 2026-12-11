@@ -1,9 +1,10 @@
 use std::{
+    collections::BTreeSet,
+    fs,
     io::{Read, Write},
+    net::TcpListener,
     thread,
 };
-
-use serde_json::json;
 
 use super::*;
 
@@ -23,10 +24,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
             })
             .collect(),
         programs: Vec::new(),
-        _ports: Ports {
-            numbers: Vec::new(),
-            from: &HANDED,
-        },
+        _ports: HANDED.pick(0).unwrap(),
     }
 }
 
@@ -82,57 +80,6 @@ pub(crate) fn hanging_up(answer: &'static str) -> String {
     writing(move |_| answer.to_string())
 }
 
-/// The gateway's worker list, in the shape the gateway answers it.
-fn worker_list() -> Value {
-    json!({
-        "workers": [
-            {
-                "id": "a", "url": "http://127.0.0.1:7001", "is_healthy": true, "load": 0,
-                "engine_load": { "dp_rank_count": 2, "loads": [
-                    { "dp_rank": 0, "num_running_reqs": 1, "num_waiting_reqs": 3 },
-                    { "dp_rank": 1, "num_running_reqs": 2, "num_waiting_reqs": 4 },
-                ] },
-            },
-            { "id": "b", "url": "http://127.0.0.1:7002", "is_healthy": false, "load": 0 },
-        ],
-        "total": 2,
-        "stats": { "prefill_count": 0, "decode_count": 0, "regular_count": 2 },
-    })
-}
-
-#[test]
-fn a_gateways_list_is_ready_when_it_names_every_worker_of_the_bed_as_healthy() {
-    let list = worker_list().to_string();
-    let urls =
-        |urls: &[&str]| -> Vec<String> { urls.iter().map(|url| (*url).to_string()).collect() };
-    assert!(all_healthy(&list, &urls(&["http://127.0.0.1:7001"])));
-    // A worker the list names as not healthy.
-    assert!(!all_healthy(
-        &list,
-        &urls(&["http://127.0.0.1:7001", "http://127.0.0.1:7002"])
-    ));
-    // A worker the list does not name: the list of another bed's gateway,
-    // which answers on a port this bed's gateway could not bind.
-    assert!(!all_healthy(&list, &urls(&["http://127.0.0.1:7003"])));
-    assert!(!all_healthy("{}", &urls(&["http://127.0.0.1:7001"])));
-    assert!(!all_healthy("not JSON", &urls(&["http://127.0.0.1:7001"])));
-}
-
-#[test]
-fn a_workers_load_is_the_sum_over_the_ranks_of_its_last_report() {
-    let list = worker_list();
-    assert_eq!(
-        load_of(&list, "http://127.0.0.1:7001"),
-        Some(Load {
-            running: 3,
-            waiting: 7
-        })
-    );
-    // A worker the gateway has read no report of, and a worker it does not list.
-    assert_eq!(load_of(&list, "http://127.0.0.1:7002"), None);
-    assert_eq!(load_of(&list, "http://127.0.0.1:7003"), None);
-}
-
 #[test]
 fn a_routed_address_names_its_worker() {
     let bed = bed_of(&[
@@ -144,86 +91,6 @@ fn a_routed_address_names_its_worker() {
     assert_eq!(bed.name_of("http://127.0.0.1:7009"), None);
     assert_eq!(bed.worker("idle").unwrap().url, "http://127.0.0.1:7001");
     assert!(bed.worker("gone").is_err());
-}
-
-#[test]
-fn a_gateways_command_holds_one_attempt_where_its_cell_leaves_requests_to_it_open() {
-    let bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
-    // The words of the gateway's command behind the harness's fixed ones,
-    // for a cell of these steps ahead of a read send, and of these words.
-    let words = |steps: &str, args: &str| -> Vec<String> {
-        let text = format!(
-            "
-shows: A cell.
-gateway: {{ args: [{args}] }}
-workers: [{{ name: only }}]
-script: [{steps}{{ send: {{ as: read }} }}]
-expect: [{{ answers: {{ of: read, status: 200 }} }}]
-"
-        );
-        let cell = cell::parse(&text).unwrap();
-        let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
-        let words: Vec<String> = command
-            .as_std()
-            .get_args()
-            .map(|word| word.to_string_lossy().into_owned())
-            .collect();
-        let fixed = words.iter().position(|word| word == LOAD_READ_MS).unwrap();
-        words[fixed + 1..].to_vec()
-    };
-    let workers = &["--worker-urls", "http://127.0.0.1:7001"][..];
-    let log = &["--log-level", "debug"][..];
-    // An open send to the gateway: the limit stands ahead of the workers'
-    // addresses and of the cell's own words.
-    assert_eq!(
-        words("{ send: { as: held, open: true } }, ", "--log-level, debug"),
-        [&["--retry-max-retries", "1"][..], workers, log].concat()
-    );
-    // A cell that reads every answer keeps the limit it names, and one
-    // whose open requests go to a worker itself is given none.
-    assert_eq!(
-        words("", "--retry-max-retries, \"3\""),
-        [workers, &["--retry-max-retries", "3"][..]].concat()
-    );
-    assert_eq!(
-        words(
-            "{ send: { as: held, to: only, open: true } }, ",
-            "--log-level, debug"
-        ),
-        [workers, log].concat()
-    );
-}
-
-#[test]
-fn free_ports_are_each_a_different_one() {
-    let ports = HANDED.pick(8).unwrap();
-    let different: BTreeSet<u16> = ports.numbers.iter().copied().collect();
-    assert_eq!(different.len(), 8);
-    assert!(ports.numbers.iter().all(|port| *port != 0));
-}
-
-#[test]
-fn a_port_handed_to_a_bed_is_handed_to_no_other_until_that_bed_is_gone() {
-    // A set of this case's own. No other case takes from it or gives back
-    // to it, so it holds what this case's beds were handed and nothing else.
-    static OWN: Handed = Handed::new();
-    let held = |port: &u16| OWN.0.lock().unwrap().contains(port);
-
-    // The first bed's ports are bound by nothing here, as before its
-    // programs bind them: the second bed still gets none of them.
-    let first = OWN.pick(8).unwrap();
-    let second = OWN.pick(8).unwrap();
-    assert!(first
-        .numbers
-        .iter()
-        .all(|port| !second.numbers.contains(port)));
-    assert!(first.numbers.iter().all(held));
-
-    // The ports go back with the bed, and the other bed's stay.
-    let numbers = first.numbers.clone();
-    drop(first);
-    assert!(!numbers.iter().any(held));
-    assert!(second.numbers.iter().all(held));
 }
 
 #[tokio::test]
@@ -476,7 +343,7 @@ fn stand_ins() -> Programs {
 }
 
 /// The refusal of a run folder that no run made.
-fn not_made_by_a_run(dir: &Path) -> String {
+pub(crate) fn not_made_by_a_run(dir: &Path) -> String {
     format!(
         "the run folder {} holds files that no run of the harness made: name an empty \
          folder, or one that an earlier run made",
@@ -599,22 +466,6 @@ async fn a_second_run_into_the_same_run_folder_starts_again() {
     }
 }
 
-/// An empty folder that stands is taken as a run folder, and given the
-/// marker before anything else is written there.
-#[test]
-fn an_empty_folder_is_taken_and_given_the_marker() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("empty");
-    fs::create_dir(&dir).unwrap();
-    own_run_folder(&dir).unwrap();
-    let marker = dir.join(RUN_MARKER);
-    assert!(marker.is_file() && !marker.is_symlink());
-    assert_eq!(fs::read_to_string(&marker).unwrap(), RUN_MARKER_TEXT);
-    // The marker makes the folder the harness's own from then on.
-    fs::write(dir.join("worker-only.log"), "").unwrap();
-    own_run_folder(&dir).unwrap();
-}
-
 #[tokio::test]
 async fn a_program_that_lives_on_without_its_port_ends_the_wait_at_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -720,35 +571,6 @@ async fn the_client_follows_no_redirect() {
     assert_eq!(answer.headers()["location"], "/next");
 }
 
-#[test]
-fn a_mock_workers_command_binds_it_to_loopback() {
-    let worker = cell::Worker {
-        name: "only".to_string(),
-        args: vec!["--engine".to_string(), "realistic".to_string()],
-    };
-    let command = mock_worker(Path::new("mock"), &worker, (7001, 7002));
-    let words: Vec<String> = command
-        .as_std()
-        .get_args()
-        .map(|word| word.to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(
-        words,
-        [
-            "--host",
-            HOST,
-            "--http-base-port",
-            "7001",
-            "--http-count",
-            "1",
-            "--admin-port",
-            "7002",
-            "--engine",
-            "realistic"
-        ]
-    );
-}
-
 /// A probe whose healthy answer comes after the bed's deadline does not
 /// bring the bed up: the wait ends at the deadline.
 #[tokio::test]
@@ -821,20 +643,6 @@ async fn what_a_run_writes_is_open_to_its_owner_alone() {
     for file in [RUN_MARKER, SPEC_FILE, "worker-only.log"] {
         assert_eq!(mode(&dir.join(file)) & 0o077, 0, "{file}");
     }
-}
-
-/// A marker that is not the whole text a run writes is no marker: an
-/// earlier run that failed while writing it did not make the folder its
-/// own.
-#[test]
-fn a_marker_that_is_not_whole_makes_no_run_folder() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("cut");
-    fs::create_dir(&dir).unwrap();
-    fs::write(dir.join(RUN_MARKER), &RUN_MARKER_TEXT[..4]).unwrap();
-    fs::write(dir.join(SPEC_FILE), "the user's own\n").unwrap();
-    let refused = format!("{:#}", own_run_folder(&dir).unwrap_err());
-    assert_eq!(refused, not_made_by_a_run(&dir));
 }
 
 /// A run's start removes every log an earlier run of the cell left, so a

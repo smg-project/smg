@@ -26,7 +26,7 @@ script:
       open: true
       body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
   - until:
-      gateway_reads: { worker: a, running: 1 }
+      report_read: { worker: a, running: 1 }
   - send:
       as: queued
       count: 8

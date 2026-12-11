@@ -1,0 +1,487 @@
+use serde_json::json;
+use tokio::time::sleep;
+
+use super::*;
+use crate::{
+    bed::tests::{hanging_up, serving, writing},
+    http,
+    script::POLL,
+};
+
+#[tokio::test]
+async fn an_open_request_that_ended_by_itself_short_of_a_whole_answer_fails_the_run() {
+    let client = http::client().unwrap();
+    // A listener that takes a connection and reads nothing: a request to it
+    // stays open.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let silent = format!("http://{}", listener.local_addr().unwrap());
+    // The requests of `ended`, and beside them one that is still open at
+    // the end: how the end of the open requests reads them.
+    let end_of = |ended: Vec<RequestBuilder>| {
+        let held = client.post(&silent);
+        async move {
+            let mut open = JoinSet::new();
+            open.spawn(held_open("held".to_string(), 0, held));
+            for (number, request) in ended.into_iter().enumerate() {
+                let request = open.spawn(held_open("backlog".to_string(), number, request));
+                while !request.is_finished() {
+                    sleep(POLL).await;
+                }
+            }
+            let end = end_open(&mut open).await;
+            assert!(open.is_empty());
+            end
+        }
+    };
+    // A request that is still open is ended there, and so is none that
+    // failed. Neither is one that was answered to its end.
+    end_of(Vec::new()).await.unwrap();
+    let whole = serving(|_| json!({}));
+    end_of(vec![client.post(&whole)]).await.unwrap();
+    // So is a stream that ends whole, an event of it that writes its error
+    // as `null` and ends its choice with no error among them.
+    let stream = "HTTP/1.1 200 OK\r\n\r\n\
+                  data: {\"error\": null, \"choices\": [{\"finish_reason\": \"stop\"}]}\n\n\
+                  data: [DONE]\n\n";
+    end_of(vec![client.post(hanging_up(stream))]).await.unwrap();
+    // And so is an answer of one long line that is no data. Data that long
+    // fails its request: what it states is not read.
+    let long = |begins: &'static str| {
+        let line = format!("{begins}{}\n\n", "x".repeat(EVENT_KEPT + 1));
+        client.post(writing(move |_| format!("HTTP/1.1 200 OK\r\n\r\n{line}")))
+    };
+    end_of(vec![long("{")]).await.unwrap();
+    let ended = format!("{:#}", end_of(vec![long("data: ")]).await.unwrap_err());
+    assert_eq!(
+        ended,
+        "`backlog`: open request 1 ended with an event over 64 KiB"
+    );
+
+    // One that got no answer at all, one that was refused, one whose answer
+    // ends short of the length its head states, and a stream that ends whole
+    // behind an event that states an error: as the gateway ends the stream
+    // of a worker that failed, as an event of the type `error` does, and as
+    // a worker does that ends a choice on an error of its generation.
+    for (answer, said) in [
+        (
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"id\": 1}\n\n\
+             data: {\"error\": {\"type\": \"stream_error\"}}\n\ndata: [DONE]\n\n",
+            "`backlog`: open request 2 ended with an error event",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"type\": \"error\", \"message\": \"x\"}\n\n",
+            "`backlog`: open request 2 ended with an error event",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\": [{\"index\": 0, \"delta\": {}, \
+             \"finish_reason\": \"error\"}]}\n\ndata: [DONE]\n\n",
+            "`backlog`: open request 2 ended with an error event",
+        ),
+        ("", "`backlog`: open request 2 ended with no answer: "),
+        (
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n",
+            "`backlog`: open request 2 ended with status 503 Service Unavailable",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npart",
+            "`backlog`: open request 2 ended with its answer cut: ",
+        ),
+    ] {
+        let requests = vec![client.post(&whole), client.post(hanging_up(answer))];
+        let ended = format!("{:#}", end_of(requests).await.unwrap_err());
+        assert!(ended.starts_with(said), "{ended}");
+    }
+}
+
+/// An open request that is no stream is answered with one JSON body. A
+/// worker can answer it with status 200 and a choice that ends on an error
+/// of its generation: that request did not stand open either.
+#[tokio::test]
+async fn an_open_request_answered_whole_in_json_fails_the_run_where_it_states_an_error() {
+    let client = http::client().unwrap();
+    let held = |answer: Value| {
+        let request = client.post(serving(move |_| answer.clone()));
+        held_open("backlog".to_string(), 0, request)
+    };
+    held(json!({ "choices": [{ "index": 0, "finish_reason": "stop" }], "error": null }))
+        .await
+        .unwrap();
+    for answer in [
+        json!({ "choices": [{ "index": 0, "finish_reason": "error" }] }),
+        json!({ "choices": [{ "index": 0, "finish_reason": "abort" }] }),
+        json!({ "choices": [{ "index": 0, "finish_reason": "failed" }] }),
+        json!({ "choices": [
+            { "index": 0, "finish_reason": "stop" },
+            { "index": 1, "finish_reason": "abort" },
+        ] }),
+        json!({ "error": { "message": "injected", "type": "fault" } }),
+        json!({ "type": "error" }),
+    ] {
+        let ended = format!("{:#}", held(answer.clone()).await.unwrap_err());
+        assert_eq!(
+            ended, "`backlog`: open request 1 ended with an error answer",
+            "{answer}"
+        );
+    }
+    // A whole answer is bounded by its own size, not by an event's: one
+    // over 64 KiB passes, and one over 4 MiB fails. A body that is no JSON
+    // states nothing it can be held to.
+    held(json!({ "text": "x".repeat(EVENT_KEPT) }))
+        .await
+        .unwrap();
+    let long = json!({ "text": "x".repeat(ANSWER_KEPT) });
+    let ended = format!("{:#}", held(long).await.unwrap_err());
+    assert_eq!(
+        ended,
+        "`backlog`: open request 1 ended with an answer over 4 MiB"
+    );
+    let typed = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: 3\r\n\r\nnot";
+    let ended = held_open("backlog".to_string(), 0, client.post(hanging_up(typed))).await;
+    let ended = format!("{:#}", ended.unwrap_err());
+    assert!(
+        ended.starts_with("`backlog`: open request 1 ended with an answer that is no JSON: "),
+        "{ended}"
+    );
+}
+
+#[tokio::test]
+async fn an_open_request_whose_task_failed_fails_the_run_and_none_is_left_open() {
+    let client = http::client().unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let silent = format!("http://{}", listener.local_addr().unwrap());
+    // A task that failed by itself, as a stopped one does not, beside a
+    // request that is still open.
+    let mut open = JoinSet::new();
+    open.spawn(held_open("held".to_string(), 0, client.post(&silent)));
+    let failed = open.spawn(async { panic!("the task failed") });
+    while !failed.is_finished() {
+        sleep(POLL).await;
+    }
+    let ended = format!("{:#}", end_open(&mut open).await.unwrap_err());
+    assert!(ended.contains("panicked"), "{ended}");
+    assert!(open.is_empty());
+}
+
+/// A stream on a route that ends with a known last event, and that ends
+/// short of it, was cut: an open request with such an answer did not stand
+/// open. A stream with that event passes, and so does one on a route that
+/// has no such event.
+#[tokio::test]
+async fn an_open_stream_that_ends_short_of_its_done_line_fails_the_run() {
+    let client = http::client().unwrap();
+    let held = |url: String| held_open("backlog".to_string(), 0, client.post(url));
+    let token = hanging_up(
+        "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\": [{\"index\": 0, \"delta\": {}}]}\n\n",
+    );
+    for route in ["/v1/chat/completions", "/v1/completions", "/generate"] {
+        let ended = format!("{:#}", held(format!("{token}{route}")).await.unwrap_err());
+        assert_eq!(
+            ended, "`backlog`: open request 1 ended with no `[DONE]` event",
+            "{route}"
+        );
+    }
+    let whole = hanging_up(
+        "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\": [{\"index\": 0, \"delta\": {}}]}\n\n\
+         data: [DONE]\n\n",
+    );
+    held(format!("{whole}/v1/chat/completions")).await.unwrap();
+    let ended = format!(
+        "{:#}",
+        held(format!("{token}/v1/messages")).await.unwrap_err()
+    );
+    assert_eq!(
+        ended,
+        "`backlog`: open request 1 ended with no `message_stop` event"
+    );
+    held(format!("{token}/v1/embeddings")).await.unwrap();
+}
+
+/// An open request whose error event came before the end of the open
+/// requests fails the run, though its task had not read the event yet.
+#[tokio::test]
+async fn an_open_request_whose_error_came_before_the_end_fails_the_run() {
+    use tokio::sync::oneshot;
+
+    let client = http::client().unwrap();
+    // A server that answers one request with an error event, and says when
+    // it has written it.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (wrote, written) = oneshot::channel();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0_u8; 4096]);
+        let event = "HTTP/1.1 200 OK\r\n\r\ndata: {\"error\": {\"type\": \"stream_error\"}}\n\n";
+        stream.write_all(event.as_bytes()).unwrap();
+        let _ = wrote.send(());
+    });
+    let mut open = JoinSet::new();
+    open.spawn(held_open("backlog".to_string(), 0, client.post(&address)));
+    written.await.unwrap();
+    // The task must read the event within `END_GRACE`: loopback is far faster.
+    let ended = format!("{:#}", end_open(&mut open).await.unwrap_err());
+    assert_eq!(ended, "`backlog`: open request 1 ended with an error event");
+    assert!(open.is_empty());
+}
+
+/// An event is whole at the blank line that ends it. A stream that stops
+/// inside an event was cut, though the event's data is `[DONE]`; and the
+/// data of an event's several lines is read as one.
+#[tokio::test]
+async fn an_open_stream_is_read_by_whole_events_alone() {
+    let client = http::client().unwrap();
+    let held = |answer: &'static str, route: &str| {
+        let url = format!("{}{route}", hanging_up(answer));
+        held_open("backlog".to_string(), 0, client.post(url))
+    };
+    for answer in [
+        "HTTP/1.1 200 OK\r\n\r\ndata: {\"id\": 1}\n\ndata: [DONE]\n",
+        "HTTP/1.1 200 OK\r\n\r\ndata: {\"id\": 1}\n\ndata: [DONE]",
+        "HTTP/1.1 200 OK\r\n\r\ndata: {\"id\": 1}\n\ndata: {\"id\":",
+    ] {
+        let ended = format!("{:#}", held(answer, CHAT).await.unwrap_err());
+        assert!(
+            ended.starts_with("`backlog`: open request 1 ended with its answer cut"),
+            "{answer:?}: {ended}"
+        );
+    }
+    let split = "HTTP/1.1 200 OK\r\n\r\ndata: {\"error\":\ndata: {\"type\": \"x\"}}\n\n";
+    let ended = format!("{:#}", held(split, "/v1/messages").await.unwrap_err());
+    assert_eq!(ended, "`backlog`: open request 1 ended with an error event");
+    let crlf = "HTTP/1.1 200 OK\r\n\r\ndata: {\"id\": 1}\r\n\r\ndata: [DONE]\r\n\r\n";
+    held(crlf, CHAT).await.unwrap();
+}
+
+/// An open stream is read as the SSE format reads it: a line ends at a
+/// CR, a LF or both, any field opens an event, and an event's data is JSON
+/// or `[DONE]`. A route with a known last event is cut short of it.
+#[tokio::test]
+async fn an_open_stream_is_read_as_the_event_stream_format_reads_it() {
+    let client = http::client().unwrap();
+    let held = |answer: String, route: &str| {
+        let url = format!("{}{route}", writing(move |_| answer.clone()));
+        held_open("backlog".to_string(), 0, client.post(url))
+    };
+    let head = "HTTP/1.1 200 OK\r\n\r\n";
+    let messages = "event: message_start\ndata: {\"type\": \"message_start\"}\n\n";
+    let stop = "event: message_stop\ndata: {\"type\": \"message_stop\"}\n\n";
+    let x = |count: usize| "x".repeat(count);
+    for (body, route) in [
+        ("data: {\"id\": 1}\r\rdata: [DONE]\r\r".to_string(), CHAT),
+        (
+            "data: {\"id\": 1}\r\n\r\ndata: [DONE]\n\n".to_string(),
+            CHAT,
+        ),
+        (format!(": keep-alive\n\n{messages}{stop}"), "/v1/messages"),
+        (format!("data: \"{}\"\n\n", x(EVENT_KEPT - 2)), "/"),
+        (
+            format!("data: [\"{}\",\ndata: 1]\n\n", x(EVENT_KEPT - 7)),
+            "/",
+        ),
+    ] {
+        held(format!("{head}{body}"), route)
+            .await
+            .unwrap_or_else(|error| panic!("{body:.80?}: {error:#}"));
+    }
+    for (body, route, said) in [
+        (
+            "data: {\"id\": 1}\ndata: {\"error\": {\"type\": \"x\"}}\n\ndata: [DONE]\n\n"
+                .to_string(),
+            CHAT,
+            "an event that is no JSON",
+        ),
+        (
+            format!("{messages}event: error\n"),
+            "/v1/messages",
+            "its answer cut",
+        ),
+        (
+            format!("{messages}event: message_st"),
+            "/v1/messages",
+            "its answer cut",
+        ),
+        (
+            messages.to_string(),
+            "/v1/messages",
+            "no `message_stop` event",
+        ),
+        (
+            format!("data: \"{}\"\n\n", x(EVENT_KEPT - 1)),
+            "/",
+            "an event over 64 KiB",
+        ),
+        (
+            format!("data: [\"{}\",\ndata: 1]\n\n", x(EVENT_KEPT - 6)),
+            "/",
+            "an event over 64 KiB",
+        ),
+    ] {
+        let ended = format!(
+            "{:#}",
+            held(format!("{head}{body}"), route).await.unwrap_err()
+        );
+        assert!(
+            ended.starts_with(&format!("`backlog`: open request 1 ended with {said}")),
+            "{body:.80?}: {ended}"
+        );
+    }
+}
+
+/// What `Events` hands on for `bytes`, fed one at a time, and whether an
+/// event is still open at their end.
+fn events_of(bytes: &[u8]) -> (Vec<String>, bool) {
+    let mut events = Events::default();
+    let mut whole = Vec::new();
+    for byte in bytes {
+        if let Some(data) = events.read(*byte).unwrap() {
+            whole.push(String::from_utf8(data).unwrap());
+        }
+    }
+    (whole, events.begun())
+}
+
+/// The rules of the event-stream format's interpretation (WHATWG HTML,
+/// "Interpreting an event stream"), one case each, against the reader.
+/// Bytes are fed one at a time, so a case holds for any split into chunks.
+#[test]
+fn the_reader_follows_each_rule_of_the_event_stream_format() {
+    let rules: [(&str, &[u8], &[&str], bool); 18] = [
+        (
+            "one leading BOM is dropped",
+            b"\xEF\xBB\xBFdata: a\n\n",
+            &["a"],
+            false,
+        ),
+        (
+            "a second BOM is part of the name",
+            b"\xEF\xBB\xBF\xEF\xBB\xBFdata: a\n\n",
+            &[],
+            false,
+        ),
+        (
+            "a BOM's first bytes alone are part of the name",
+            b"\xEF\xBBdata: a\n\n",
+            &[],
+            false,
+        ),
+        ("LF ends a line", b"data: a\n\n", &["a"], false),
+        ("CR ends a line", b"data: a\r\r", &["a"], false),
+        ("CRLF ends one line", b"data: a\r\n\r\n", &["a"], false),
+        (
+            "a line that begins with a colon is a comment",
+            b": data: a\n\n",
+            &[],
+            false,
+        ),
+        ("a comment opens no event", b": open", &[], false),
+        (
+            "a field with no colon has an empty value",
+            b"data\n\n",
+            &[""],
+            false,
+        ),
+        (
+            "one space after the colon is dropped",
+            b"data:  a\n\n",
+            &[" a"],
+            false,
+        ),
+        (
+            "no space after the colon is needed",
+            b"data:a\n\n",
+            &["a"],
+            false,
+        ),
+        (
+            "data lines are joined by a LF",
+            b"data: a\ndata: b\n\n",
+            &["a\nb"],
+            false,
+        ),
+        (
+            "an event with no data is not handed on",
+            b"event: x\n\n",
+            &[],
+            false,
+        ),
+        (
+            "fields other than data are ignored",
+            b"id: 1\nretry: 5\nfoo: b\ndata: a\n\n",
+            &["a"],
+            false,
+        ),
+        (
+            "the last event with no blank line is not handed on",
+            b"data: a\n",
+            &[],
+            true,
+        ),
+        (
+            "a BOM alone is an empty stream",
+            b"\xEF\xBB\xBF",
+            &[],
+            false,
+        ),
+        (
+            "a stream cut in a BOM's first byte is cut",
+            b"\xEF",
+            &[],
+            true,
+        ),
+        (
+            "a stream cut in a BOM's second byte is cut",
+            b"\xEF\xBB",
+            &[],
+            true,
+        ),
+    ];
+    for (rule, bytes, handed, open) in rules {
+        let (whole, begun) = events_of(bytes);
+        assert_eq!(
+            (whole.as_slice(), begun),
+            (
+                handed
+                    .iter()
+                    .map(|data| data.to_string())
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                open
+            ),
+            "{rule}"
+        );
+    }
+}
+
+/// Each route's last event is of its own kind: the literal `[DONE]` on the
+/// OpenAI routes, and JSON of the type `message_stop` on `/v1/messages`.
+#[tokio::test]
+async fn a_routes_last_event_is_of_that_routes_kind_alone() {
+    let client = http::client().unwrap();
+    let held = |answer: &'static str, route: &str| {
+        let url = format!("{}{route}", hanging_up(answer));
+        held_open("backlog".to_string(), 0, client.post(url))
+    };
+    let typed = "HTTP/1.1 200 OK\r\n\r\ndata: {\"type\": \"[DONE]\"}\n\n";
+    let ended = format!("{:#}", held(typed, CHAT).await.unwrap_err());
+    assert_eq!(
+        ended,
+        "`backlog`: open request 1 ended with no `[DONE]` event"
+    );
+    let done = "HTTP/1.1 200 OK\r\n\r\ndata: [DONE]\n\n";
+    let ended = format!("{:#}", held(done, "/v1/messages").await.unwrap_err());
+    assert_eq!(
+        ended,
+        "`backlog`: open request 1 ended with no `message_stop` event"
+    );
+    let stop = "HTTP/1.1 200 OK\r\n\r\ndata: {\"type\": \"message_stop\"}\n\n";
+    let ended = format!("{:#}", held(stop, CHAT).await.unwrap_err());
+    assert_eq!(
+        ended,
+        "`backlog`: open request 1 ended with no `[DONE]` event"
+    );
+    let error = "HTTP/1.1 200 OK\r\n\r\n\u{feff}data: {\"error\": {}}\r\rdata: [DONE]\r\r";
+    let ended = format!("{:#}", held(error, CHAT).await.unwrap_err());
+    assert_eq!(ended, "`backlog`: open request 1 ended with an error event");
+}

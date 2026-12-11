@@ -13,7 +13,7 @@ script:
   # no report shows yet, which the scorer counts at 1,024 tokens each.
   - send: { as: backlog, to: busy, count: 6, prompt_tokens: 16000, open: true }
   - until:
-      gateway_reads: { worker: busy, running: 1, waiting: 5 }
+      report_read: { worker: busy, running: 1, waiting: 5 }
   - send: { as: burst, count: 20 }
 
 expect:
