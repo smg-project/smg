@@ -19,7 +19,7 @@
 //! reach into the gossip controller directly.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
@@ -28,7 +28,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use dashmap::{mapref::entry::Entry as DashMapEntry, DashMap};
+use dashmap::{
+    mapref::entry::{Entry as DashMapEntry, OccupiedEntry as DashMapOccupiedEntry},
+    DashMap,
+};
 use kv_index::TenantId;
 use parking_lot::Mutex;
 use rand::seq::IndexedRandom;
@@ -253,7 +256,10 @@ fn parse_cursor(cursor: Option<&[u8]>) -> ParsedCursor {
             },
             REPAIR_CURSOR_V2_MODE_TARGETED if payload.len() >= 3 => {
                 let count = u16::from_le_bytes([payload[1], payload[2]]) as usize;
-                if count > MAX_TARGETED_REPAIR_HASHES || payload.len() != 3 + count * 8 {
+                if count > MAX_TARGETED_REPAIR_HASHES
+                    || offset > count as u64
+                    || payload.len() != 3 + count * 8
+                {
                     return ParsedCursor::Invalid;
                 }
                 let mut hashes = Vec::with_capacity(count);
@@ -270,6 +276,21 @@ fn parse_cursor(cursor: Option<&[u8]>) -> ParsedCursor {
     }
     ParsedCursor::Legacy {
         offset: decode_cursor(Some(bytes)),
+    }
+}
+
+/// Peek the v2 mode byte of an opaque cursor without allocating a hash list.
+/// Returns `None` for legacy, missing, or malformed cursors.
+fn cursor_v2_mode_tag(cursor: Option<&[u8]>) -> Option<u8> {
+    let bytes = cursor?;
+    let header_len = 8 + REPAIR_CURSOR_V2_MAGIC.len();
+    if bytes.len() > header_len
+        && bytes.len() <= MAX_V2_CURSOR_BYTES
+        && &bytes[8..header_len] == REPAIR_CURSOR_V2_MAGIC
+    {
+        Some(bytes[header_len])
+    } else {
+        None
     }
 }
 
@@ -345,9 +366,12 @@ pub struct TreeRepairPage {
 /// One entry yielded to [`PagingIter`] together with its optional explicit
 /// next cursor offset (`Some(next_hash_index)` for targeted hash lookups;
 /// `None` for full-tree streams where the cursor counts consumed entries).
+/// `switched_to_full` is `true` on the first item emitted after a targeted
+/// lookup falls back to a full-tree walk due to an unresolved hash.
 struct RepairStreamItem {
     entry: RepairEntry,
     next_offset: Option<u64>,
+    switched_to_full: bool,
 }
 
 /// Iterator that chunks a stream of [`RepairEntry`] into
@@ -382,9 +406,9 @@ struct PagingIter {
     /// Hard per-entry wire ceiling when the entry closes the stream with
     /// `next_cursor = None` (`TREE_REPAIR_PAGE_HARD_CEILING - terminal_header_overhead`).
     terminal_entry_hard_ceiling: usize,
-    /// Total entries already consumed across all pages, including
-    /// any entries skipped via the start cursor. Used as the
-    /// `next_cursor` value for the page being built.
+    /// Current cursor offset for the page being built: consumed entry count
+    /// for full-tree streams (including any entries skipped via the start
+    /// cursor), or the next hash index for targeted streams.
     cumulative_consumed: u64,
     page_index: u32,
     /// Soft caps on one response window (`u32::MAX` / `usize::MAX` = unbounded).
@@ -454,6 +478,7 @@ impl PagingIter {
             Box::new(stream.map(|entry| RepairStreamItem {
                 entry,
                 next_offset: None,
+                switched_to_full: false,
             }));
         Self::from_items(
             items,
@@ -623,7 +648,7 @@ impl PagingIter {
                  entry fragmentation."
             );
             // TODO(d-2c): emit a `router_mesh_tree_repair_drops_total{reason=\"oversized_entry\"}` counter.
-            self.advance_consumed(item.next_offset);
+            self.advance_consumed(item.next_offset, item.switched_to_full);
             return None;
         }
 
@@ -647,7 +672,7 @@ impl PagingIter {
                  direct traffic populates it. See d-2c follow-up for \
                  entry fragmentation."
             );
-            self.advance_consumed(item.next_offset);
+            self.advance_consumed(item.next_offset, item.switched_to_full);
             return None;
         }
 
@@ -667,11 +692,16 @@ impl PagingIter {
 
         entries.push(item.entry);
         *size += entry_size;
-        self.advance_consumed(item.next_offset);
+        self.advance_consumed(item.next_offset, item.switched_to_full);
         None
     }
 
-    fn advance_consumed(&mut self, next_offset: Option<u64>) {
+    fn advance_consumed(&mut self, next_offset: Option<u64>, switched_to_full: bool) {
+        if switched_to_full {
+            self.v2_cursor_mode = Some(RepairStreamMode::Full);
+            self.cumulative_consumed = 1;
+            return;
+        }
         match next_offset {
             Some(next) => self.cumulative_consumed = next,
             None => self.cumulative_consumed += 1,
@@ -790,6 +820,21 @@ enum SeedGeneration {
     Invalidated,
 }
 
+impl SeedGeneration {
+    /// Fold one applied full-sync page's before/after policy-set generations
+    /// into this session's lineage.
+    fn record_page(self, before: Option<u64>, after: Option<u64>) -> Self {
+        match self {
+            Self::Pending => match (before, after) {
+                (Some(b), Some(a)) if b == a => Self::Valid(b),
+                _ => Self::Invalidated,
+            },
+            Self::Valid(g) if before == Some(g) && after == Some(g) => Self::Valid(g),
+            Self::Valid(_) | Self::Invalidated => Self::Invalidated,
+        }
+    }
+}
+
 /// Per-session bookkeeping for an in-flight repair request.
 /// Stored in `outstanding_repairs[(model_id, tree_kind)]` —
 /// at most one session per (model_id, tree_kind) at a time
@@ -823,15 +868,24 @@ struct RepairProgress {
     /// replacement policy is never marked seeded after receiving only trailing
     /// pages. Reset to `Pending` when the session switches responders.
     seed_generation: SeedGeneration,
-    /// Highest cursor offset reached on `target_peer_id` across the logical
-    /// repair. `window_restarts` and `retry_count` reset only when a window
-    /// strictly exceeds this high-water mark, bounding cyclic pager evictions
-    /// or repeated page loss.
+    /// Highest cursor offset reached across this logical repair (preserved
+    /// across peer failovers). `window_restarts` and `retry_count` reset only
+    /// when a window strictly exceeds this high-water mark, bounding cyclic
+    /// pager evictions, repeated page loss, and peer-switch prefix replays.
     max_offset_reached: u64,
     /// Non-advancing window restarts (triggered when a responder's parked
     /// iterator expired and restarted from offset 0). Bounded by
     /// `TREE_REPAIR_MAX_RETRIES`.
     window_restarts: u32,
+    /// Number of times this logical repair has switched responders (on timeout
+    /// failover or mid-window peer loss). Never reset across the logical
+    /// repair, bounding peer ping-pong even when replacement peers deliver
+    /// partial prefixes before stalling.
+    failover_count: u32,
+    /// `true` if `target_peer_id` emitted a delta that overflowed `by_peer`
+    /// while this full sync was in flight, so completing this older walk must
+    /// not exclude `target_peer_id` from the post-drain overflow sweep.
+    target_overflowed_during_sync: bool,
     /// `true` when a prior session finished (or exhausted retries) with
     /// non-empty `pending` work while no peers were temporarily alive. The slot
     /// stays parked so `scan_for_retries` (or the next delta) dispatches
@@ -888,6 +942,8 @@ impl RepairProgress {
             seed_generation: SeedGeneration::Pending,
             max_offset_reached: initial_offset,
             window_restarts: 0,
+            failover_count: 0,
+            target_overflowed_during_sync: false,
             waiting_for_peer: false,
             applied: BTreeMap::new(),
             terminal_page_index: None,
@@ -912,6 +968,8 @@ impl RepairProgress {
             seed_generation: SeedGeneration::Pending,
             max_offset_reached: 0,
             window_restarts: 0,
+            failover_count: 0,
+            target_overflowed_during_sync: false,
             waiting_for_peer: true,
             applied: BTreeMap::new(),
             terminal_page_index: None,
@@ -963,6 +1021,64 @@ impl RepairProgress {
         };
         (0..=last_page_index).all(|idx| self.applied.contains_key(&idx))
     }
+
+    /// Compute `(max_offset_reached, window_restarts, retry_count, failover_count)`
+    /// for the next continuation window. Keeps restart and retry budgets intact
+    /// until progress strictly exceeds the logical high-water mark, and bounds
+    /// peer switches across the logical repair.
+    fn continuation_budgets(
+        &self,
+        same_peer: bool,
+        switched_to_full: bool,
+        prev_offset: u64,
+        next_offset: u64,
+    ) -> (u64, u32, u32, u32) {
+        if !same_peer {
+            // Previous responder left membership: reset the responder-local
+            // cursor, keep the logical high-water mark and retry budget, and
+            // charge the bounded failover budget.
+            return (
+                self.max_offset_reached,
+                self.window_restarts,
+                self.retry_count,
+                self.failover_count.saturating_add(1),
+            );
+        }
+        if switched_to_full {
+            // One-way responder fallback from Targeted to Full on the same
+            // peer: track Full-stream offsets without resetting retries or
+            // charging a restart.
+            return (
+                next_offset,
+                self.window_restarts,
+                self.retry_count,
+                self.failover_count,
+            );
+        }
+        if next_offset > self.max_offset_reached {
+            // Genuine new progress past the logical high-water mark: reset
+            // restart and retry budgets while keeping `failover_count`.
+            return (next_offset, 0, 0, self.failover_count);
+        }
+        if prev_offset > 0 && next_offset <= prev_offset {
+            // Responder restarted from offset 0 (parked walk evicted/expired):
+            // charge the restart budget so cyclic replays terminate.
+            return (
+                self.max_offset_reached,
+                self.window_restarts.saturating_add(1),
+                self.retry_count,
+                self.failover_count,
+            );
+        }
+        // Replaying toward `max_offset_reached` (after a restart or on a
+        // replacement peer): keep budgets intact until new progress exceeds it.
+        (
+            self.max_offset_reached,
+            self.window_restarts,
+            self.retry_count,
+            self.failover_count,
+        )
+    }
 }
 
 /// Work queued for one origin peer while a repair session is in flight.
@@ -983,21 +1099,22 @@ enum PendingPeerWork {
 /// `by_peer` drains so no 65th+ producer is lost.
 #[derive(Debug, Default)]
 struct PendingRepair {
-    by_peer: Vec<(Option<String>, PendingPeerWork)>,
+    by_peer: VecDeque<(Option<String>, PendingPeerWork)>,
     /// Set when a distinct producer arrives while `by_peer` is already at
     /// `MAX_PENDING_REPAIR_PEERS`.
     peer_overflow_full_sync: bool,
     /// Remaining live peers queued by a post-drain overflow sweep.
-    overflow_sweep: Vec<String>,
-    /// Peers already full-synced while `peer_overflow_full_sync` was set so the
-    /// post-drain sweep avoids repeating them.
+    overflow_sweep: VecDeque<String>,
+    /// Peers that completed a full sync cleanly while `peer_overflow_full_sync`
+    /// was set so the post-drain sweep avoids repeating them.
     overflow_synced_peers: HashSet<String>,
 }
 
 impl PendingRepair {
     /// Enqueue unknown hashes (or a full-sync escalation) attributed to
-    /// `source_peer`.
-    fn push(&mut self, hashes: &[u64], full_sync: bool, source_peer: Option<&str>) {
+    /// `source_peer`. Returns `true` if `by_peer` was at capacity and this
+    /// delta overflowed into the post-drain sweep.
+    fn push(&mut self, hashes: &[u64], full_sync: bool, source_peer: Option<&str>) -> bool {
         let idx = match self
             .by_peer
             .iter()
@@ -1015,9 +1132,9 @@ impl PendingRepair {
                     if let Some(peer) = source_peer {
                         self.overflow_synced_peers.remove(peer);
                     }
-                    return;
+                    return true;
                 }
-                self.by_peer.push((
+                self.by_peer.push_back((
                     source_peer.map(str::to_owned),
                     if full_sync {
                         PendingPeerWork::FullSync
@@ -1031,23 +1148,33 @@ impl PendingRepair {
 
         if full_sync {
             self.by_peer[idx].1 = PendingPeerWork::FullSync;
-            return;
+            return false;
         }
 
         for &hash in hashes {
             match &mut self.by_peer[idx].1 {
-                PendingPeerWork::FullSync => return,
+                PendingPeerWork::FullSync => return false,
                 PendingPeerWork::Hashes(bucket) => {
                     if bucket.contains(&hash) {
                         continue;
                     }
                     if bucket.len() >= MAX_TARGETED_REPAIR_HASHES {
                         self.by_peer[idx].1 = PendingPeerWork::FullSync;
-                        return;
+                        return false;
                     }
                     bucket.push(hash);
                 }
             }
+        }
+        false
+    }
+
+    /// Record that `peer_id` completed a full sync cleanly so a pending
+    /// post-drain overflow sweep does not repeat it (unless a later overflowed
+    /// delta invalidates the marker).
+    fn record_full_sync_completed(&mut self, peer_id: &str) {
+        if self.peer_overflow_full_sync && !peer_id.is_empty() {
+            self.overflow_synced_peers.insert(peer_id.to_owned());
         }
     }
 
@@ -1055,16 +1182,12 @@ impl PendingRepair {
         self.by_peer.is_empty() && !self.peer_overflow_full_sync && self.overflow_sweep.is_empty()
     }
 
-    /// Pop the next queued `(origin_peer, work)` to dispatch, expanding any
+    /// Pop the oldest queued `(origin_peer, work)` in FIFO order so newly
+    /// queued origins cannot starve older ones, expanding any
     /// `peer_overflow_full_sync` sweep across `alive_peers` once `by_peer`
     /// drains.
     fn pop_next(&mut self, alive_peers: &[String]) -> Option<(Option<String>, PendingPeerWork)> {
-        if let Some((peer, work)) = self.by_peer.pop() {
-            if self.peer_overflow_full_sync && matches!(work, PendingPeerWork::FullSync) {
-                if let Some(ref peer_id) = peer {
-                    self.overflow_synced_peers.insert(peer_id.clone());
-                }
-            }
+        if let Some((peer, work)) = self.by_peer.pop_front() {
             return Some((peer, work));
         }
 
@@ -1076,13 +1199,13 @@ impl PendingRepair {
             }
             for peer in alive_peers {
                 if seen.insert(peer.clone()) {
-                    self.overflow_sweep.push(peer.clone());
+                    self.overflow_sweep.push_back(peer.clone());
                 }
             }
         }
 
         self.overflow_sweep
-            .pop()
+            .pop_front()
             .map(|peer| (Some(peer), PendingPeerWork::FullSync))
     }
 }
@@ -1126,19 +1249,40 @@ impl UnknownBatch {
 /// the entire batch into memory before window limits apply. Carries the exact
 /// next index into the original hash list so retries and continuations resume
 /// in O(1) without shifting when earlier hashes are evicted.
+///
+/// When every requested hash resolves locally, the stream stays purely targeted
+/// and never opens a full tree walk. If any requested hash is missing from the
+/// hash index (for example an unhashed split node on a fallback peer, an
+/// evicted entry, or a [`TreeHandle`] without a hash index), the iterator
+/// lazily transitions to [`TreeHandle::open_repair_stream`] and signals
+/// `switched_to_full = true` on its first fallback item so [`PagingIter`]
+/// switches continuation cursors to [`RepairStreamMode::Full`].
 struct TargetedLookupIter {
     tree: Arc<dyn TreeHandle>,
     model_id: String,
     tree_kind: TreeKind,
     hashes: Vec<u64>,
     next_index: usize,
+    fallback: Option<Box<dyn Iterator<Item = RepairEntry> + Send>>,
+    fallback_started: bool,
 }
 
 impl Iterator for TargetedLookupIter {
     type Item = RepairStreamItem;
 
     fn next(&mut self) -> Option<RepairStreamItem> {
-        while let Some(&hash) = self.hashes.get(self.next_index) {
+        if let Some(full) = self.fallback.as_mut() {
+            let entry = full.next()?;
+            let switched_to_full = !self.fallback_started;
+            self.fallback_started = true;
+            return Some(RepairStreamItem {
+                entry,
+                next_offset: None,
+                switched_to_full,
+            });
+        }
+
+        if let Some(&hash) = self.hashes.get(self.next_index) {
             self.next_index += 1;
             if let Some(entry) = self
                 .tree
@@ -1147,8 +1291,24 @@ impl Iterator for TargetedLookupIter {
                 return Some(RepairStreamItem {
                     entry,
                     next_offset: Some(self.next_index as u64),
+                    switched_to_full: false,
                 });
             }
+            // At least one requested hash is missing from the hash index: fall
+            // back to a windowed full walk so unhashed split nodes and other
+            // non-indexed entries are never silently dropped.
+            self.next_index = self.hashes.len();
+            let mut full = self
+                .tree
+                .open_repair_stream(&self.model_id, self.tree_kind)?;
+            let entry = full.next()?;
+            self.fallback = Some(full);
+            self.fallback_started = true;
+            return Some(RepairStreamItem {
+                entry,
+                next_offset: None,
+                switched_to_full: true,
+            });
         }
         None
     }
@@ -1714,10 +1874,8 @@ impl TreeSyncAdapter {
             pages_sent += 1;
         }
 
-        if holds_key() {
-            if let Some(expected_cursor) = pager.paused_next_cursor.take() {
-                self.park_paused_walk(walk_key, expected_cursor, pager);
-            }
+        if let Some(expected_cursor) = pager.paused_next_cursor.take() {
+            self.park_paused_walk(walk_key, expected_cursor, pager, &holds_key);
         }
 
         debug!(
@@ -1803,59 +1961,35 @@ impl TreeSyncAdapter {
                 let start_index = usize::try_from(offset)
                     .unwrap_or(hashes.len())
                     .min(hashes.len());
-                let mut iter = TargetedLookupIter {
+                let iter = TargetedLookupIter {
                     tree: Arc::clone(&self.tree),
                     model_id: request.model_id.clone(),
                     tree_kind: request.tree_kind,
                     hashes: hashes.clone(),
                     next_index: start_index,
-                }
-                .peekable();
-                if offset == 0 && iter.peek().is_none() {
-                    // Initial targeted lookup found nothing locally (for example
-                    // evicted hash or a TreeHandle without a hash index): fall
-                    // back to a windowed full walk pinned to Full mode.
-                    let stream = self
-                        .tree
-                        .open_repair_stream(&request.model_id, request.tree_kind)
-                        .unwrap_or_else(|| Box::new(std::iter::empty()));
-                    Some(
-                        PagingIter::new(
-                            stream,
-                            request.session_id,
-                            request.model_id.clone(),
-                            request.tree_kind,
-                            TREE_REPAIR_PAGE_BYTE_CAP,
-                            0,
-                            holds_key,
-                        )
-                        .with_window(
-                            TREE_REPAIR_WINDOW_MAX_PAGES,
-                            window_byte_cap,
-                            RepairStreamMode::Full,
-                        ),
+                    fallback: None,
+                    fallback_started: false,
+                };
+                // Resume directly at `start_index` in the original hash list:
+                // O(1) when all requested hashes hit locally, and lazily falls
+                // back to a windowed full walk if any hash is missing from the
+                // hash index (e.g. unhashed split node or evicted entry).
+                Some(
+                    PagingIter::from_targeted(
+                        Box::new(iter),
+                        request.session_id,
+                        request.model_id.clone(),
+                        request.tree_kind,
+                        TREE_REPAIR_PAGE_BYTE_CAP,
+                        start_index as u64,
+                        holds_key,
                     )
-                } else {
-                    // Resume directly at `start_index` in the original hash
-                    // list: O(1) without replaying already-delivered pages and
-                    // immune to earlier hashes being evicted between rounds.
-                    Some(
-                        PagingIter::from_targeted(
-                            Box::new(iter),
-                            request.session_id,
-                            request.model_id.clone(),
-                            request.tree_kind,
-                            TREE_REPAIR_PAGE_BYTE_CAP,
-                            start_index as u64,
-                            holds_key,
-                        )
-                        .with_window(
-                            TREE_REPAIR_WINDOW_MAX_PAGES,
-                            window_byte_cap,
-                            RepairStreamMode::Targeted(hashes),
-                        ),
-                    )
-                }
+                    .with_window(
+                        TREE_REPAIR_WINDOW_MAX_PAGES,
+                        window_byte_cap,
+                        RepairStreamMode::Targeted(hashes),
+                    ),
+                )
             }
         }
     }
@@ -1878,15 +2012,23 @@ impl TreeSyncAdapter {
         Some(paused.pager)
     }
 
-    /// Atomically park a paused multi-window iterator under `walk_key`,
-    /// evicting the oldest parked entry if `MAX_PAUSED_REPAIR_WALKS` is reached.
+    /// Atomically verify walk ownership and park a paused multi-window iterator
+    /// under `walk_key`, evicting the oldest parked entry if
+    /// `MAX_PAUSED_REPAIR_WALKS` is reached. Checking `holds_key` while holding
+    /// `paused_walks` serializes parking against `take_paused_walk` (which runs
+    /// after `ServingRepair::admit`), so a superseded responder can never
+    /// overwrite a newer task's parked walk.
     fn park_paused_walk(
         &self,
         walk_key: (String, String, TreeKind),
         expected_cursor: Vec<u8>,
         pager: PagingIter,
+        holds_key: &impl Fn() -> bool,
     ) {
         let mut walks = self.paused_walks.lock();
+        if !holds_key() {
+            return;
+        }
         if walks.len() >= MAX_PAUSED_REPAIR_WALKS && !walks.contains_key(&walk_key) {
             if let Some(old_key) = walks
                 .iter()
@@ -1977,21 +2119,15 @@ impl TreeSyncAdapter {
                         "repair already in flight, queuing unknown hashes for follow-up",
                     );
                     let entry = occupied.get_mut();
-                    entry
-                        .pending
-                        .push(&unknown.hashes, unknown.full_sync, source_peer);
+                    let overflowed =
+                        entry
+                            .pending
+                            .push(&unknown.hashes, unknown.full_sync, source_peer);
+                    if overflowed && source_peer == Some(entry.target_peer_id.as_str()) {
+                        entry.target_overflowed_during_sync = true;
+                    }
                     if entry.waiting_for_peer {
-                        match self.prepare_next_pending(&key, &mut entry.pending) {
-                            NextPendingOutcome::Dispatched(next_progress, next_outbound) => {
-                                *entry = *next_progress;
-                                Some(next_outbound)
-                            }
-                            NextPendingOutcome::Deferred => None,
-                            NextPendingOutcome::Empty => {
-                                occupied.remove();
-                                None
-                            }
-                        }
+                        self.advance_or_retire_slot(&key, occupied, Instant::now())
                     } else {
                         None
                     }
@@ -2204,6 +2340,152 @@ impl TreeSyncAdapter {
         NextPendingOutcome::Empty
     }
 
+    /// Transition an occupied `outstanding_repairs` slot after its current
+    /// session finishes or exhausts retries: dispatch the next queued origin,
+    /// park the slot while no peers are alive, or remove it when empty.
+    fn advance_or_retire_slot(
+        &self,
+        key: &(String, TreeKind),
+        mut occupied: DashMapOccupiedEntry<'_, (String, TreeKind), RepairProgress>,
+        now: Instant,
+    ) -> Option<OutboundRepairRequest> {
+        let entry = occupied.get_mut();
+        match self.prepare_next_pending(key, &mut entry.pending) {
+            NextPendingOutcome::Dispatched(next_progress, outbound) => {
+                *entry = *next_progress;
+                Some(outbound)
+            }
+            NextPendingOutcome::Deferred => {
+                if !entry.waiting_for_peer {
+                    let pending = std::mem::take(&mut entry.pending);
+                    *entry = RepairProgress::waiting(now, pending);
+                }
+                None
+            }
+            NextPendingOutcome::Empty => {
+                occupied.remove();
+                None
+            }
+        }
+    }
+
+    /// Advance a completed repair window to its next continuation window, or
+    /// retire the slot when no cache-aware policy remains or restart/failover
+    /// budgets are exhausted. Returns `(outbound_window, outbound_followup)`.
+    fn advance_continuation_window(
+        &self,
+        key: &(String, TreeKind),
+        mut occupied: DashMapOccupiedEntry<'_, (String, TreeKind), RepairProgress>,
+        session_id: Uuid,
+        next_cursor: Vec<u8>,
+        after_state: Option<TreeSeedState>,
+    ) -> (Option<OutboundRepairRequest>, Option<OutboundRepairRequest>) {
+        let current_state = after_state.unwrap_or_else(|| self.tree.tree_seed_state(&key.0, key.1));
+        if matches!(current_state, TreeSeedState::NoPolicy) {
+            debug!(
+                model_id = %key.0,
+                kind = ?key.1,
+                %session_id,
+                "no local cache-aware policy remains; stopping repair continuation",
+            );
+            occupied.remove();
+            return (None, None);
+        }
+
+        let entry = occupied.get_mut();
+        let prev_target = entry.target_peer_id.clone();
+        let Some(target) = self.pick_repair_peer(Some(&prev_target), None) else {
+            debug!(
+                model_id = %key.0,
+                kind = ?key.1,
+                "no alive peer for next repair window; leaving session for retry scan",
+            );
+            return (None, None);
+        };
+
+        let same_peer = target == prev_target;
+        let switched_to_full = cursor_v2_mode_tag(entry.base_cursor.as_deref())
+            == Some(REPAIR_CURSOR_V2_MODE_TARGETED)
+            && cursor_v2_mode_tag(Some(&next_cursor)) == Some(REPAIR_CURSOR_V2_MODE_FULL);
+        let prev_offset = entry
+            .base_cursor
+            .as_deref()
+            .map_or(0, |c| decode_cursor(Some(c)));
+        let next_offset = decode_cursor(Some(&next_cursor));
+        let (next_max_offset, next_restarts, next_retry_count, next_failovers) =
+            entry.continuation_budgets(same_peer, switched_to_full, prev_offset, next_offset);
+
+        if next_restarts > TREE_REPAIR_MAX_RETRIES || next_failovers > TREE_REPAIR_MAX_RETRIES {
+            warn!(
+                model_id = %key.0,
+                kind = ?key.1,
+                target = %target,
+                restarts = next_restarts,
+                failovers = next_failovers,
+                max_offset = next_max_offset,
+                "repair continuation exceeded restart or failover budget without advancing past high-water mark; retiring session",
+            );
+            return (
+                None,
+                self.advance_or_retire_slot(key, occupied, Instant::now()),
+            );
+        }
+
+        let cursor = if same_peer {
+            Some(next_cursor)
+        } else {
+            Some(reset_cursor_for_peer_change(Some(&next_cursor)))
+        };
+        let new_session_id = Uuid::now_v7();
+        let trigger_hash = entry.trigger_hash;
+        let is_full_sync = entry.is_full_sync;
+        let applied_entries = entry.applied_entries;
+        let seed_generation = entry.seed_generation;
+        let target_overflowed_during_sync = entry.target_overflowed_during_sync;
+        let Some(bytes) = self.encode_repair_request(
+            new_session_id,
+            &target,
+            key,
+            cursor.clone(),
+            trigger_hash,
+            "continuation repair request",
+        ) else {
+            return (None, None);
+        };
+
+        let pending = std::mem::take(&mut entry.pending);
+        let mut next_progress = RepairProgress::with_request(
+            new_session_id,
+            target.clone(),
+            Instant::now(),
+            cursor,
+            trigger_hash,
+            is_full_sync,
+            pending,
+        );
+        next_progress.applied_entries = if same_peer { applied_entries } else { 0 };
+        next_progress.seed_generation = if same_peer {
+            seed_generation
+        } else {
+            SeedGeneration::Pending
+        };
+        next_progress.target_overflowed_during_sync = same_peer && target_overflowed_during_sync;
+        next_progress.max_offset_reached = next_max_offset;
+        next_progress.window_restarts = next_restarts;
+        next_progress.retry_count = next_retry_count;
+        next_progress.failover_count = next_failovers;
+        *entry = next_progress;
+
+        (
+            Some(OutboundRepairRequest {
+                target,
+                session_id: new_session_id,
+                bytes,
+            }),
+            None,
+        )
+    }
+
     /// Decode an incoming `tree:page:` payload, validate it
     /// against the in-flight session, dedupe by `page_index`,
     /// apply via [`TreeHandle::apply_repair_page`], and atomically advance to
@@ -2255,34 +2537,22 @@ impl TreeSyncAdapter {
                     return;
                 }
 
-                let gen_of = |tree: &dyn TreeHandle| match tree.tree_seed_state(&key.0, key.1) {
+                let gen_of = |state: TreeSeedState| match state {
                     TreeSeedState::Unseeded(g) | TreeSeedState::Seeded(g) => Some(g),
                     TreeSeedState::NoPolicy => None,
                 };
                 let before_gen = entry
                     .is_full_sync
-                    .then(|| gen_of(self.tree.as_ref()))
+                    .then(|| gen_of(self.tree.tree_seed_state(&key.0, key.1)))
                     .flatten();
                 let applied = self.tree.apply_repair_page(&page);
-                let after_gen = entry
+                let after_state = entry
                     .is_full_sync
-                    .then(|| gen_of(self.tree.as_ref()))
-                    .flatten();
+                    .then(|| self.tree.tree_seed_state(&key.0, key.1));
+                let after_gen = after_state.and_then(gen_of);
                 if entry.is_full_sync {
-                    entry.seed_generation = match entry.seed_generation {
-                        SeedGeneration::Pending => match (before_gen, after_gen) {
-                            (Some(b), Some(a)) if b == a => SeedGeneration::Valid(b),
-                            _ => SeedGeneration::Invalidated,
-                        },
-                        SeedGeneration::Valid(g) => {
-                            if before_gen == Some(g) && after_gen == Some(g) {
-                                SeedGeneration::Valid(g)
-                            } else {
-                                SeedGeneration::Invalidated
-                            }
-                        }
-                        SeedGeneration::Invalidated => SeedGeneration::Invalidated,
-                    };
+                    entry.seed_generation =
+                        entry.seed_generation.record_page(before_gen, after_gen);
                 }
                 entry.applied_entries = entry.applied_entries.saturating_add(applied);
                 entry
@@ -2315,120 +2585,26 @@ impl TreeSyncAdapter {
 
                 if is_complete {
                     if let Some(next_cursor) = continuation_cursor {
-                        let prev_target = entry.target_peer_id.clone();
-                        let trigger_hash = entry.trigger_hash;
-                        let is_full_sync = entry.is_full_sync;
-                        let applied_entries = entry.applied_entries;
-                        let seed_generation = entry.seed_generation;
-                        let prev_offset = entry
-                            .base_cursor
-                            .as_deref()
-                            .map_or(0, |c| decode_cursor(Some(c)));
-                        let next_offset = decode_cursor(Some(&next_cursor));
-                        if let Some(target) = self.pick_repair_peer(Some(&prev_target), None) {
-                            let same_peer = target == prev_target;
-                            let (next_max_offset, next_restarts, next_retry_count) = if !same_peer {
-                                (0, 0, 0)
-                            } else if next_offset > entry.max_offset_reached {
-                                // Genuine new progress past the high-water mark:
-                                // reset both restart and retry budgets.
-                                (next_offset, 0, 0)
-                            } else if prev_offset > 0 && next_offset <= prev_offset {
-                                // Responder restarted from offset 0 (parked walk
-                                // evicted/expired): charge the restart budget
-                                // and keep the high-water mark so cyclic
-                                // replays (e.g. 8 -> 16 -> 8 -> 16) terminate.
-                                (
-                                    entry.max_offset_reached,
-                                    entry.window_restarts.saturating_add(1),
-                                    entry.retry_count,
-                                )
-                            } else {
-                                // Replaying toward `max_offset_reached`: keep
-                                // restart and retry counters intact until new
-                                // progress exceeds the high-water mark.
-                                (
-                                    entry.max_offset_reached,
-                                    entry.window_restarts,
-                                    entry.retry_count,
-                                )
-                            };
-                            if next_restarts > TREE_REPAIR_MAX_RETRIES {
-                                warn!(
-                                    model_id = %key.0,
-                                    kind = ?key.1,
-                                    target = %target,
-                                    restarts = next_restarts,
-                                    max_offset = next_max_offset,
-                                    "repair continuation restarted from offset 0 repeatedly without advancing past high-water mark; retiring session",
-                                );
-                                match self.prepare_next_pending(&key, &mut entry.pending) {
-                                    NextPendingOutcome::Dispatched(next_progress, outbound) => {
-                                        *entry = *next_progress;
-                                        outbound_followup = Some(outbound);
-                                    }
-                                    NextPendingOutcome::Deferred => {
-                                        let pending = std::mem::take(&mut entry.pending);
-                                        *entry = RepairProgress::waiting(Instant::now(), pending);
-                                    }
-                                    NextPendingOutcome::Empty => {
-                                        occupied.remove();
-                                    }
-                                }
-                            } else {
-                                let cursor = if same_peer {
-                                    Some(next_cursor)
-                                } else {
-                                    Some(reset_cursor_for_peer_change(Some(&next_cursor)))
-                                };
-                                let new_session_id = Uuid::now_v7();
-                                if let Some(bytes) = self.encode_repair_request(
-                                    new_session_id,
-                                    &target,
-                                    &key,
-                                    cursor.clone(),
-                                    trigger_hash,
-                                    "continuation repair request",
-                                ) {
-                                    let pending = std::mem::take(&mut entry.pending);
-                                    let mut next_progress = RepairProgress::with_request(
-                                        new_session_id,
-                                        target.clone(),
-                                        Instant::now(),
-                                        cursor,
-                                        trigger_hash,
-                                        is_full_sync,
-                                        pending,
-                                    );
-                                    next_progress.applied_entries =
-                                        if same_peer { applied_entries } else { 0 };
-                                    next_progress.seed_generation = if same_peer {
-                                        seed_generation
-                                    } else {
-                                        SeedGeneration::Pending
-                                    };
-                                    next_progress.max_offset_reached = next_max_offset;
-                                    next_progress.window_restarts = next_restarts;
-                                    next_progress.retry_count = next_retry_count;
-                                    *entry = next_progress;
-                                    outbound_window = Some(OutboundRepairRequest {
-                                        target,
-                                        session_id: new_session_id,
-                                        bytes,
-                                    });
-                                }
-                            }
-                        } else {
-                            debug!(
-                                model_id = %key.0,
-                                kind = ?key.1,
-                                "no alive peer for next repair window; leaving session for retry scan",
-                            );
-                        }
+                        (outbound_window, outbound_followup) = self.advance_continuation_window(
+                            &key,
+                            occupied,
+                            page.session_id,
+                            next_cursor,
+                            after_state,
+                        );
                     } else {
-                        if entry.is_full_sync && entry.applied_entries > 0 {
-                            if let SeedGeneration::Valid(generation) = entry.seed_generation {
-                                self.tree.mark_tree_seeded(&key.0, key.1, generation);
+                        if entry.is_full_sync {
+                            if !entry.target_overflowed_during_sync
+                                && !matches!(after_state, Some(TreeSeedState::NoPolicy))
+                            {
+                                entry
+                                    .pending
+                                    .record_full_sync_completed(&entry.target_peer_id);
+                            }
+                            if entry.applied_entries > 0 {
+                                if let SeedGeneration::Valid(generation) = entry.seed_generation {
+                                    self.tree.mark_tree_seeded(&key.0, key.1, generation);
+                                }
                             }
                         }
                         debug!(
@@ -2437,19 +2613,8 @@ impl TreeSyncAdapter {
                             session_id = %page.session_id,
                             "repair session complete",
                         );
-                        match self.prepare_next_pending(&key, &mut entry.pending) {
-                            NextPendingOutcome::Dispatched(next_progress, outbound) => {
-                                *entry = *next_progress;
-                                outbound_followup = Some(outbound);
-                            }
-                            NextPendingOutcome::Deferred => {
-                                let pending = std::mem::take(&mut entry.pending);
-                                *entry = RepairProgress::waiting(Instant::now(), pending);
-                            }
-                            NextPendingOutcome::Empty => {
-                                occupied.remove();
-                            }
-                        }
+                        outbound_followup =
+                            self.advance_or_retire_slot(&key, occupied, Instant::now());
                     }
                 }
             }
@@ -2506,21 +2671,25 @@ impl TreeSyncAdapter {
             if let DashMapEntry::Occupied(mut occupied) =
                 self.outstanding_repairs.entry(key.clone())
             {
-                let progress = occupied.get_mut();
-                if progress.waiting_for_peer {
-                    match self.prepare_next_pending(&key, &mut progress.pending) {
-                        NextPendingOutcome::Dispatched(next_progress, next_outbound) => {
-                            *progress = *next_progress;
-                            outbound = Some((next_outbound, None));
-                        }
-                        NextPendingOutcome::Deferred => continue,
-                        NextPendingOutcome::Empty => {
-                            occupied.remove();
-                            continue;
-                        }
-                    }
+                if occupied.get().waiting_for_peer {
+                    outbound = self
+                        .advance_or_retire_slot(&key, occupied, now)
+                        .map(|req| (req, None));
                 } else {
+                    let progress = occupied.get_mut();
                     if now.duration_since(progress.last_activity_at) < retry_timeout {
+                        continue;
+                    }
+                    if matches!(
+                        self.tree.tree_seed_state(&key.0, key.1),
+                        TreeSeedState::NoPolicy
+                    ) {
+                        debug!(
+                            model_id = %key.0,
+                            kind = ?key.1,
+                            "no local cache-aware policy remains; retiring stalled repair session",
+                        );
+                        occupied.remove();
                         continue;
                     }
                     let session_age_ms = now.duration_since(progress.started_at).as_millis();
@@ -2535,19 +2704,9 @@ impl TreeSyncAdapter {
                             "tree repair session exceeded max retries; giving up. \
                              Next unknown-hash delta will restart from scratch.",
                         );
-                        match self.prepare_next_pending(&key, &mut progress.pending) {
-                            NextPendingOutcome::Dispatched(next_progress, next_outbound) => {
-                                *progress = *next_progress;
-                                outbound = Some((next_outbound, None));
-                            }
-                            NextPendingOutcome::Deferred => {
-                                let pending = std::mem::take(&mut progress.pending);
-                                *progress = RepairProgress::waiting(now, pending);
-                            }
-                            NextPendingOutcome::Empty => {
-                                occupied.remove();
-                            }
-                        }
+                        outbound = self
+                            .advance_or_retire_slot(&key, occupied, now)
+                            .map(|req| (req, None));
                     } else {
                         let prev_target = progress.target_peer_id.clone();
                         let resume_cursor = progress.resume_cursor();
@@ -2570,63 +2729,87 @@ impl TreeSyncAdapter {
                         // Keep the resume cursor when retrying the same peer
                         // (legacy responders skip by its offset; v2 responders
                         // match a parked walk or restart cleanly from offset 0);
-                        // switching to a different peer always restarts at 0.
+                        // switching to a different peer always restarts at 0
+                        // while preserving the logical high-water mark and
+                        // bounded failover count across the repair.
                         let same_peer = target == prev_target;
-                        let retry_cursor = if same_peer {
-                            resume_cursor
+                        let next_failovers = if same_peer {
+                            progress.failover_count
                         } else {
-                            Some(reset_cursor_for_peer_change(resume_cursor.as_deref()))
+                            progress.failover_count.saturating_add(1)
                         };
-                        let new_session_id = Uuid::now_v7();
-                        let next_retry = progress.retry_count + 1;
-                        let trigger_hash = progress.trigger_hash;
-                        let is_full_sync = progress.is_full_sync;
-                        let (applied_entries, seed_generation, max_offset_reached, window_restarts) =
-                            if same_peer {
-                                (
-                                    progress.applied_entries,
-                                    progress.seed_generation,
-                                    progress.max_offset_reached,
-                                    progress.window_restarts,
-                                )
+                        if !same_peer && next_failovers > max_retries {
+                            error!(
+                                model_id = %key.0,
+                                kind = ?key.1,
+                                failovers = next_failovers,
+                                session_age_ms,
+                                "tree repair session exceeded max failovers; giving up. \
+                                 Next unknown-hash delta will restart from scratch.",
+                            );
+                            outbound = self
+                                .advance_or_retire_slot(&key, occupied, now)
+                                .map(|req| (req, None));
+                        } else {
+                            let retry_cursor = if same_peer {
+                                resume_cursor
                             } else {
-                                (0, SeedGeneration::Pending, 0, 0)
+                                Some(reset_cursor_for_peer_change(resume_cursor.as_deref()))
                             };
-                        if let Some(bytes) = self.encode_repair_request(
-                            new_session_id,
-                            &target,
-                            &key,
-                            retry_cursor.clone(),
-                            trigger_hash,
-                            "retry repair request",
-                        ) {
-                            let pending = std::mem::take(&mut progress.pending);
-                            *progress = RepairProgress {
-                                session_id: new_session_id,
-                                target_peer_id: target.clone(),
-                                started_at: now,
-                                last_activity_at: now,
-                                retry_count: next_retry,
-                                base_cursor: retry_cursor,
+                            let new_session_id = Uuid::now_v7();
+                            let next_retry = progress.retry_count + 1;
+                            let trigger_hash = progress.trigger_hash;
+                            let is_full_sync = progress.is_full_sync;
+                            let (applied_entries, seed_generation, target_overflowed_during_sync) =
+                                if same_peer {
+                                    (
+                                        progress.applied_entries,
+                                        progress.seed_generation,
+                                        progress.target_overflowed_during_sync,
+                                    )
+                                } else {
+                                    (0, SeedGeneration::Pending, false)
+                                };
+                            let max_offset_reached = progress.max_offset_reached;
+                            let window_restarts = progress.window_restarts;
+                            if let Some(bytes) = self.encode_repair_request(
+                                new_session_id,
+                                &target,
+                                &key,
+                                retry_cursor.clone(),
                                 trigger_hash,
-                                is_full_sync,
-                                applied_entries,
-                                seed_generation,
-                                max_offset_reached,
-                                window_restarts,
-                                waiting_for_peer: false,
-                                applied: BTreeMap::new(),
-                                terminal_page_index: None,
-                                pending,
-                            };
-                            outbound = Some((
-                                OutboundRepairRequest {
-                                    target,
+                                "retry repair request",
+                            ) {
+                                let pending = std::mem::take(&mut progress.pending);
+                                *progress = RepairProgress {
                                     session_id: new_session_id,
-                                    bytes,
-                                },
-                                Some((next_retry, session_age_ms)),
-                            ));
+                                    target_peer_id: target.clone(),
+                                    started_at: now,
+                                    last_activity_at: now,
+                                    retry_count: next_retry,
+                                    base_cursor: retry_cursor,
+                                    trigger_hash,
+                                    is_full_sync,
+                                    applied_entries,
+                                    seed_generation,
+                                    max_offset_reached,
+                                    window_restarts,
+                                    failover_count: next_failovers,
+                                    target_overflowed_during_sync,
+                                    waiting_for_peer: false,
+                                    applied: BTreeMap::new(),
+                                    terminal_page_index: None,
+                                    pending,
+                                };
+                                outbound = Some((
+                                    OutboundRepairRequest {
+                                        target,
+                                        session_id: new_session_id,
+                                        bytes,
+                                    },
+                                    Some((next_retry, session_age_ms)),
+                                ));
+                            }
                         }
                     }
                 }

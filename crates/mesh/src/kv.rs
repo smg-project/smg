@@ -63,9 +63,10 @@ pub struct Subscription {
     pub receiver: mpsc::Receiver<SubscriptionEvent>,
 }
 
-/// A stream subscription that also carries the sender's peer name when
-/// delivered over a peer `sync_stream` (`None` for local notifications or
-/// unauthenticated senders).
+/// A stream subscription that also carries the reported sender peer name when
+/// delivered over a peer `sync_stream`. `None` means no peer name was supplied
+/// (e.g. local notifications or an unnamed sender); `Some` is routing metadata
+/// reported by the inbound stream, not an authentication result.
 pub struct PeerSubscription {
     /// Receives `(source_peer, key, value)` triples.
     pub receiver: mpsc::Receiver<PeerSubscriptionEvent>,

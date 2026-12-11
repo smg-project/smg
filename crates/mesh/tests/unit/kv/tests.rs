@@ -330,18 +330,18 @@ async fn test_subscribe_with_sender_delivers_remote_peer_id() {
     kv.notify_subscribers_from("router-0", "td:m1", Some(vec![Bytes::from_static(b"p1")]));
     kv.notify_subscribers_from("", "td:m2", Some(vec![Bytes::from_static(b"p2")]));
 
-    let (k1, v1) = plain.receiver.recv().await.expect("plain event 1");
+    let (k1, v1) = plain.receiver.try_recv().expect("plain event 1");
     assert_eq!(k1, "td:m1");
     assert_eq!(v1, Some(vec![Bytes::from_static(b"p1")]));
-    let (k2, _) = plain.receiver.recv().await.expect("plain event 2");
+    let (k2, _) = plain.receiver.try_recv().expect("plain event 2");
     assert_eq!(k2, "td:m2");
 
-    let (peer1, pk1, pv1) = with_sender.receiver.recv().await.expect("peer event 1");
+    let (peer1, pk1, pv1) = with_sender.receiver.try_recv().expect("peer event 1");
     assert_eq!(peer1.as_deref(), Some("router-0"));
     assert_eq!(pk1, "td:m1");
     assert_eq!(pv1, Some(vec![Bytes::from_static(b"p1")]));
 
-    let (peer2, pk2, _) = with_sender.receiver.recv().await.expect("peer event 2");
+    let (peer2, pk2, _) = with_sender.receiver.try_recv().expect("peer event 2");
     assert_eq!(peer2, None);
     assert_eq!(pk2, "td:m2");
 }
