@@ -6,8 +6,21 @@ workers:
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
 script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
   - until:
-      gateway_reads: { worker: a, running: 0 }
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
   - send:
       as: ahead
       open: true
@@ -27,7 +40,7 @@ script:
   - until:
       metric:
         name: smg_policy_admission_tickets_total
-        labels: { admission: gate, end: turn }
+        labels: { admission: gate, band: "0", end: turn }
         is: 1
   - send:
       as: tenth
@@ -39,6 +52,9 @@ script:
 
 expect:
   - answers:
+      of: prime
+      status: 200
+  - answers:
       of: ninth
       status: 429
       code: policy_hold_full
@@ -47,12 +63,12 @@ expect:
       took_ms: { max: 3000 }
   - metric:
       name: smg_policy_admission_requests_total
-      labels: { admission: gate, result: held }
+      labels: { admission: gate, band: "0", result: held }
       is: 9
   # The ninth is counted once, on the streamed body path too.
   - metric:
       name: smg_policy_admission_requests_total
-      labels: { admission: gate, result: full }
+      labels: { admission: gate, band: "0", result: full }
       is: 1
   # No body-path total: a request's path is counted when it is placed, and
   # eight requests are still held when the script ends.

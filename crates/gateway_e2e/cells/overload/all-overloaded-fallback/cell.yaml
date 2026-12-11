@@ -13,18 +13,21 @@ script:
       gateway_reads: { worker: a, running: 1, waiting: 8 }
   - until:
       gateway_reads: { worker: b, running: 1, waiting: 8 }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 2 }
   - send: { as: over }
 
 expect:
   # The fallback picks by the requests in flight, which tie at none here:
-  # either worker may serve it. A worker never marked overloaded passes too:
-  # `one-worker-under` checks the marking.
+  # either worker may serve it.
   - answers:
       of: over
       status: 200
   - metric:
       name: smg_worker_selection_total
       is: 1
+  # #11648: under a spec, smg_worker_overload_fallback_total stays 0. Once
+  # fixed, expect it at 1 here: that tells the fallback from no veto at all.
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: buffered }

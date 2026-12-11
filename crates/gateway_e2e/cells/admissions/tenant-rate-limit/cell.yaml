@@ -28,6 +28,16 @@ expect:
       of: second
       status: 200
   - received: { a: 4 }
+  # Each tenant has its own counter, and the four within a budget are
+  # counted passed: one tenant for all would keep one counter.
+  - metric:
+      name: smg_policy_admission_rate_limit_counters
+      labels: { admission: rpm }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 4
   - metric:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: rpm, result: refused }

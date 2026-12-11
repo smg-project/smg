@@ -1112,7 +1112,7 @@ async fn a_held_send_waits_for_the_count_of_requests_ever_held_to_pass_its_own()
         Arc,
     };
     // One request is held already and eight were ever held. The held send's
-    // request is counted from the fifth read of the page after it arrived.
+    // request is counted from the fifth read of the page on, once it has arrived.
     let reads = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&reads);
     let arrived = Arc::new(AtomicBool::new(false));
