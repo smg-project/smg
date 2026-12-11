@@ -160,8 +160,8 @@ pub struct WorkerFollowerSettings {
     pub address: String,
     /// TLS to the controller. Without it the dial is plain.
     pub tls: Option<Tls>,
-    /// The name the gateway states to the controller, which holds one session under a name, the
-    /// newest: two gateways that state one name end each other's session in turn.
+    /// The name stated to the controller, which holds one session per name, the newest: two
+    /// gateways with one name end each other's session in turn; the retry warning says so, by name.
     pub gateway_id: String,
 }
 

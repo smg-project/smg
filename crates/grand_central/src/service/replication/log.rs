@@ -199,8 +199,8 @@ struct Ring {
     /// The leader's place for the next write, while a standby applies the
     /// leader's event.
     adopting: Option<Position>,
-    /// How many places a standby has asked for, wrapping: a guard gives up the pending place only
-    /// while its own was the last asked for, and misreads it only past 2^32 later adoptions.
+    /// Count of adoptions, wrapping: a guard gives up the pending place only while its own was the
+    /// last; a guard lives one apply, never 2^32 more. Beside `leads`, a `u32` adds no size.
     adoptions: u32,
     /// Whether the store leads the log's term: from its take until it
     /// follows another history.
@@ -262,8 +262,8 @@ impl Ring {
 ///
 /// A slot is at most 120 bytes. A membership event's rows stand apart (a replacement has two), 376
 /// bytes a row and its strings: about 0.57 KB an event at a short URL, one model and no label,
-/// pairing descriptor or encode offer, so 4,096 such events are about 2.3 MB. A pairing
-/// descriptor and a provider's key stand apart from their row, held once for every copy of it.
+/// pairing descriptor or encode offer, so 4,096 such events are about 2.3 MB. A pairing descriptor
+/// (192 bytes) and a provider's key (64 bytes), each with strings, are shared by a row's copies.
 ///
 /// # Invariants
 /// - The log assumes a term is taken once, by one run of one store. The store's own writes are
