@@ -458,7 +458,8 @@ fn a_controllers_holder_lends_its_own_number_for_a_row_that_states_no_runtime() 
 /// The holder lays a generation's ring once, over every role's workers
 /// that it answered for, and a walk names each by the id its row states.
 /// A worker with no row stands on no ring. A membership change publishes
-/// another generation, whose ring is its own.
+/// another generation, whose ring is its own: the holder lays it over the
+/// ring it kept of the model, and it is the ring laid over none.
 #[test]
 fn a_generations_ring_holds_every_roles_workers_under_their_rows_ids() {
     use crate::policies::consistent_hashing::LentRing;
@@ -472,8 +473,8 @@ fn a_generations_ring_holds_every_roles_workers_under_their_rows_ids() {
         (ENCODE, replica.write(ENCODE, Role::Encode, false)),
     ];
     let generation = replica.generation();
-    let ring = replica.objects.ring(&generation);
-    let again = replica.objects.ring(&generation);
+    let ring = replica.objects.ring(&generation, MODEL);
+    let again = replica.objects.ring(&generation, MODEL);
     assert!(ptr::eq(ring, again), "laid once a generation");
 
     // What a walk names, by ids and by addresses: the same workers in the
@@ -499,8 +500,24 @@ fn a_generations_ring_holds_every_roles_workers_under_their_rows_ids() {
 
     replica.write(SINGLE_1, Role::Single, false);
     let next = replica.generation();
-    assert_eq!(walked(replica.objects.ring(&next)).0.len(), rows.len() + 1);
+    let over_kept = replica.objects.ring(&next, MODEL);
+    assert_eq!(walked(over_kept).0.len(), rows.len() + 1);
     assert_eq!(walked(ring).0, ids, "the earlier generation keeps its ring");
+    let roles = [Role::Single, Role::Prefill, Role::Decode, Role::Encode];
+    let lists = roles.map(|role| replica.objects.lent(&next, role));
+    let over_none = MembersRing::over(lists.into_iter(), None);
+    assert_eq!(walked(over_kept), walked(&over_none), "as laid over none");
+}
+
+#[test]
+fn a_generations_debug_form_prints_no_credential() {
+    let replica = Replica::new();
+    replica.write("http://user:secret@single-0:8000", Role::Single, false);
+    let generation = replica.generation();
+    let shown = || format!("{generation:?}");
+    assert!(!shown().contains("secret"), "no ring laid");
+    replica.objects.ring(&generation, MODEL);
+    assert!(!shown().contains("secret"), "its ring laid");
 }
 
 /// The cases of an encode request's columns, in a file of their own.
