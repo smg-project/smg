@@ -448,7 +448,7 @@ impl Sides {
     /// A single's pick is the record's targets by worker and rank ([`Self::single_on_file`]). Both
     /// sides of a pair go under the pick a chosen decode's dispatch lends ([`Self::pick_on_file`]),
     /// so a prefill told again reads its own target whatever target its decode side went to. Each
-    /// pick states both sides' `untold` as filed, which the caller asks as at a first issue; its
+    /// pick states its sides' `untold` as filed, which the caller asks as at a first issue; its
     /// targets bear the default position, and it bears no trace beside its generation.
     #[cfg(feature = "controller")]
     pub(crate) fn with_issues(&self, mut told: impl FnMut(&Lease, &Decision)) {
@@ -547,16 +547,16 @@ impl Sides {
 
     /// Calls `told` with a pair's lease as a host that held its decision would lend it
     /// ([`HeldDecision`]), built from the file with the parts as they stood before `said`; a
-    /// controller reports a pair's events through it, by the rule of a guard's lease. No call for
-    /// a single's lease, nor for an event on a side a pair does not hold. It calls:
+    /// controller reports a pair's events through it, by the rule of a guard's lease. No call for a
+    /// single's lease, nor for an event on a side a pair does not hold. The lease is the record's
+    /// own (no dispatch moves a pair's prefill); the decode side is the file's session, tokens and
+    /// chosen state, with the record lease's text sizes (a frame states none). Unlike a guard's, a
+    /// release behind a dispatch that moved the decode side names the worker it went to (first
+    /// target, index 0), so states no claim of the side's verdict. It calls:
     /// - for a dispatch, once, where its index names a target of the named side's pick;
     /// - for an end, once per side it names that is issued or dispatched (or is a decode side still
     ///   chosen that a release names alone), with the event as said of that side; a release that
     ///   names no side and ends both live sides calls once, as said, at the prefill's index.
-    /// The lease is the record's own (no dispatch moves a pair's prefill); the decode side is the
-    /// file's session, tokens and chosen state, with the record lease's text sizes. Unlike a
-    /// guard's, a release behind a dispatch that moved the decode side names the worker it went to,
-    /// as the first target under index 0, and so states no claim of the side's verdict.
     pub fn with_held_pair(&self, said: Said, mut told: impl FnMut(&HeldDecision<'_>, Said)) {
         let Some(decode) = &self.decode else {
             return;
@@ -815,7 +815,7 @@ pub enum LeaseRefused {
     /// The id's file is not settled: an unclaimed counter block of the store's term, or a term the
     /// store can still take. Taken once a claim settles it; a store of one file never refuses so.
     Unclaimed,
-    /// The store stands under the decision's term, and a side it issues names a worker neither its
-    /// world nor the store lists: nothing filed, no id minted. Only a controller's issuer says so.
+    /// Controller only: neither the decision's world nor the store lists a side's worker, the store
+    /// at the decision's term or a decode call's lease still taking a decode. No id minted.
     NoMember,
 }
