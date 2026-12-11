@@ -17,9 +17,9 @@ pub(crate) use chat_utils::process_content_format_with_order;
 pub(crate) use chat_utils::{
     completion_finish_reason, decode_blocking_in_batch, decode_ids_blocking, encode_blocking,
     encode_blocking_in_batch, encode_prompt_blocking, encode_texts_blocking,
-    missing_tokenizer_response, parse_finish_reason, render_chat_blocking, resolve_tokenizer,
-    send_error_sse, validate_chat_template_content_parts, CallIdFamily, CallTurns, InPlaceBudget,
-    MediaListing, PromptError,
+    missing_tokenizer_response, parse_finish_reason, process_chat_messages_with_kept_calls,
+    render_chat_blocking, resolve_tokenizer, send_error_sse, validate_chat_template_content_parts,
+    CallIdFamily, CallTurns, InPlaceBudget, MediaListing, PromptError,
 };
 pub use chat_utils::{
     create_stop_decoder, process_chat_messages, process_chat_messages_with_encoding,
@@ -44,7 +44,10 @@ pub(crate) use parsers::ParserResolver;
 // `pub` (not `pub(crate)`) so the Go bindings can reuse the gateway's arming
 // predicates instead of duplicating them: the rendered one where they render,
 // the request-based guess where they do not.
-pub use parsers::{chat_reasoning_starts_in_prefill, chat_reasoning_starts_in_rendered_prefill};
+pub use parsers::{
+    chat_budget_has_disabled_thinking, chat_reasoning_starts_in_prefill,
+    chat_reasoning_starts_in_rendered_prefill,
+};
 pub(crate) use parsers::{
     chat_reasoning_starts_in_rendered_prefill_for, messages_reasoning_starts_in_prefill_for,
     ModelNames, Names, TagVocabulary, WorkerDecoding,

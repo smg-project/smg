@@ -1461,6 +1461,7 @@ struct ServingArgs {
     /// bounds the transcription audio held for one resend after a pre-response
     /// connection failure and for the retries that take a failed transcription
     /// to another worker; 0 disables both kinds of buffering.
+    /// Allow up to --max-payload-size bytes per concurrent chat upload of plain or gzip JSON.
     #[arg(long, default_value_t = 1_048_576, help_heading = "Request Handling")]
     max_buffered_request_bytes: u64,
 
