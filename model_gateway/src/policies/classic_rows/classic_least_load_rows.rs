@@ -19,13 +19,7 @@
 //! policy and must come out the same each time. So a recording made now is
 //! the checked-in sheet byte for byte, and a case here holds it to that.
 
-use std::{
-    fs,
-    path::PathBuf,
-    sync::Arc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{fs, path::PathBuf, sync::Arc, time::Instant};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -144,8 +138,8 @@ fn sequence(workers: &[WorkerState], prompt_tokens: u32, held: bool, steps: &[St
                 Step::Picks(n) => picked.extend((0..*n).map(|_| bed.pick(&prompt, held))),
                 Step::Report(reports) => {
                     assert_eq!(reports.len(), workers.len(), "a report of every worker");
-                    // A report is sampled after the dispatches before it.
-                    thread::sleep(Duration::from_millis(2));
+                    // Sampled now, on a monotonic clock: at or after every
+                    // dispatch before it, so it reflects them all.
                     bed.feed.publish(&loads_of(reports.iter().copied()));
                     past_this_instant();
                 }
