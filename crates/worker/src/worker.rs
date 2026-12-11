@@ -2236,6 +2236,24 @@ impl WorkerLoadResponse {
         })
     }
 
+    /// Fresh PD decode transfer-queue requests across ranks that are
+    /// co-sampled with this report's credit-release cutoff (`self.sampled_at`).
+    ///
+    /// On a polled or single-rank report every rank shares the cutoff. On a
+    /// multi-rank pushed report, a rank whose own `sampled_at` predates
+    /// `self.sampled_at` is excluded so an older transfer cannot offset a
+    /// newer dispatch whose credit was released at the worker-wide cutoff.
+    pub fn fresh_decode_transfer_reqs(&self, require_active_usage: bool) -> u64 {
+        self.loads
+            .iter()
+            .filter(|rank| match (rank.sampled_at, self.sampled_at) {
+                (Some(rank_at), Some(report_at)) => rank_at >= report_at,
+                _ => true,
+            })
+            .map(|rank| u64::from(rank.fresh_decode_transfer_reqs(require_active_usage)))
+            .sum()
+    }
+
     /// Total non-evictable KV tokens held by active requests summed across all
     /// DP ranks; `None` unless the report passes
     /// [`Self::verified_dp_rank_count`] (known and complete single-engine DP

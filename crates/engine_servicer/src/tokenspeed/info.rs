@@ -287,13 +287,16 @@ fn reported_entry(
         // The direct TokenSpeed wire reports active pages, excluding
         // retained cache (unlike the Python legacy GetLoad projection). Once
         // the client confirms the rank's final request finished (`running == 0`
-        // and `waiting == 0`), clear active occupancy to 0.0 while keeping
-        // `token_usage` as reported.
-        active_token_usage: Some(if figures.running == 0 && figures.waiting == 0 {
-            0.0
+        // and `waiting == 0`) AND no newer request is in flight on the rank,
+        // clear active occupancy to 0.0 while keeping `token_usage` as
+        // reported. If a live request is in flight against a retained zeroed
+        // snapshot (before its first load tail arrives), leave active usage
+        // unset rather than advertising 0.0.
+        active_token_usage: if figures.running == 0 && figures.waiting == 0 {
+            rank_is_idle(client, figures.dp_rank).then_some(0.0)
         } else {
-            figures.usage
-        }),
+            Some(figures.usage)
+        },
         num_resident_tokens: load.num_resident_tokens,
         // The shared snapshot maps absence to zero; read the wire's presence here.
         num_waiting_uncached_tokens: client
@@ -319,17 +322,26 @@ fn unreported_entry(
 ) -> ts::SchedulerLoad {
     let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
     // Emit 0.0 only when the backing engine for `dp_rank` (mapped through the
-    // handshake rank table) has no in-flight requests on the ZMQ connector.
-    let busy = u32::try_from(dp_rank).is_ok_and(|rank| client.rank_has_in_flight(rank));
+    // handshake rank table) is confirmed idle on the ZMQ connector.
+    let idle = rank_is_idle(client, dp_rank);
     ts::SchedulerLoad {
         dp_rank,
         max_running_requests: capacity.max_running_requests,
         max_total_num_tokens: capacity.max_total_num_tokens,
-        active_token_usage: (!busy).then_some(0.0),
+        active_token_usage: idle.then_some(0.0),
         num_waiting_uncached_tokens: estimate.queued_token_work,
         gen_throughput: estimate.gen_throughput,
         prefill_throughput: estimate.prefill_throughput,
         cache_hit_rate: estimate.cache_hit_rate,
         ..Default::default()
     }
+}
+
+/// True only when `dp_rank` maps cleanly to a connected engine with no
+/// in-flight request reservations on the ZMQ connector.
+fn rank_is_idle(client: &ZmqEngineClient, dp_rank: i32) -> bool {
+    u32::try_from(dp_rank)
+        .ok()
+        .and_then(|rank| client.rank_has_in_flight(rank))
+        == Some(false)
 }

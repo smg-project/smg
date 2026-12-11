@@ -79,12 +79,6 @@ struct Walked {
     /// entry's leaves both at zero.
     sum: f32,
     stated: u32,
-    /// Whether the walk scored any reporting decode row using its active KV
-    /// token count, and whether any reporting decode row lacked one. When
-    /// both hold, a mixed pool falls back to `running * mean_prefill_tokens`
-    /// so ratio-only decode peers are not underpriced.
-    decode_active_kv: bool,
-    decode_missing_kv: bool,
 }
 
 impl Walked {
@@ -200,15 +194,16 @@ impl LeastLoad {
         };
         let mut running = r.running as f32 * mean;
         if active_kv {
-            running = running.max(r.active_kv_tokens as f32);
+            let floor = r.running.saturating_add(r.decode_transfer_reqs) as f32 * mean;
+            running = floor.max(r.active_kv_tokens as f32);
         }
         queued + running + credit_work
     }
 
     /// Whether any reporting decode candidate in `kept` with a valid pressure
     /// reading lacks absolute active KV token counts. Out of line and not
-    /// cold: `score_front` asks this on every decode front whose asked rows
-    /// carry active KV counts, while non-decode fronts never call it.
+    /// cold: asked once before reading dispatch credit when `rows` contains a
+    /// decode candidate, so mixed decode pools never read the tally twice.
     #[inline(never)]
     fn any_decode_lacks_active_kv(
         candidates: &[Candidate],
@@ -220,44 +215,6 @@ impl LeastLoad {
             c.role == Role::Decode
                 && load(c).is_some_and(|r| !r.active_kv_invalid && !r.active_kv_tokens_counted)
         })
-    }
-
-    /// Re-scores reporting decode rows that used active KV tokens onto the
-    /// legacy `running * mean_prefill_tokens` formula when a mixed decode pool
-    /// also contains ratio-only peers without active KV token counts.
-    #[cold]
-    #[inline(never)]
-    fn rescore_decode_without_active_kv(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        rows: &[u32],
-        out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
-        sends: &impl ReportedSends,
-    ) {
-        let mean = u64::from(self.mean_prefill_tokens);
-        for (slot, &i) in out.iter_mut().zip(rows) {
-            let c = &candidates[i as usize];
-            if c.role != Role::Decode {
-                continue;
-            }
-            if let Some(report) = load(c) {
-                if !report.active_kv_invalid && report.active_kv_tokens_counted {
-                    let sent = sends.reported(c);
-                    let tokens = sent.tokens + u64::from(sent.unsized_requests) * mean;
-                    let work = self.credit_work(
-                        report,
-                        facts.in_flight(c),
-                        tokens,
-                        u64::from(sent.requests),
-                        false,
-                    );
-                    let owed = self.owed_work(report, work, false);
-                    *slot = self.wait_of(report, owed, self.decode_drain_rate(report));
-                }
-            }
-        }
     }
 
     /// The expected wait of a reporting candidate that owes `owed`
@@ -302,7 +259,7 @@ impl LeastLoad {
             if *slot == PENDING {
                 let c = &candidates[i as usize];
                 let rate = if c.role == Role::Decode {
-                    self.default_throughput
+                    self.default_throughput / f32::from(c.pinned_attn_dp_width.max(1))
                 } else {
                     nominal
                 };
@@ -361,9 +318,7 @@ impl LeastLoad {
     ) -> f32 {
         let rate_of = |i: u32| {
             let c = &candidates[i as usize];
-            load(c)
-                .filter(|r| !r.active_kv_invalid)
-                .map_or(0, |r| Self::stated_rate(c, r))
+            load(c).map_or(0, |r| Self::stated_rate(c, r))
         };
         if !kept.iter().any(|&i| rate_of(i) > 0) {
             return self.default_throughput;
@@ -406,6 +361,7 @@ impl LeastLoad {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
         sends: &impl ReportedSends,
+        decode_active_kv: bool,
         walked: &mut Walked,
     ) {
         let mean = u64::from(self.mean_prefill_tokens);
@@ -414,23 +370,24 @@ impl LeastLoad {
             *slot = match load(c) {
                 Some(report) => {
                     let sent = sends.reported(c);
-                    if report.active_kv_invalid {
-                        // A report with a NaN pressure reading still releases
-                        // the dispatches at or before its sample, then scores
-                        // as missing so it neither poisons scores nor disables
-                        // active KV pricing on healthy decode peers.
+                    if c.role == Role::Decode && report.active_kv_invalid {
+                        // A decode report with a NaN pressure reading still
+                        // releases the dispatches at or before its sample, then
+                        // scores as missing so it neither poisons scores nor
+                        // disables active KV pricing on healthy decode peers.
                         walked.pending += 1;
                         PENDING
                     } else {
                         let tokens = sent.tokens + u64::from(sent.unsized_requests) * mean;
-                        let include_transfers =
-                            c.role == Role::Decode && report.active_kv_tokens_counted;
+                        let active_kv = c.role == Role::Decode
+                            && decode_active_kv
+                            && report.active_kv_tokens_counted;
                         let work = self.credit_work(
                             report,
                             facts.in_flight(c),
                             tokens,
                             u64::from(sent.requests),
-                            include_transfers,
+                            active_kv,
                         );
                         // Decode workers run requests concurrently in a batch, so
                         // their live generation throughput scales with
@@ -441,12 +398,6 @@ impl LeastLoad {
                         // Pricing running work by active KV tokens keeps long-context
                         // requests visible across poll releases.
                         if c.role == Role::Decode {
-                            let active_kv = report.active_kv_tokens_counted;
-                            if active_kv {
-                                walked.decode_active_kv = true;
-                            } else {
-                                walked.decode_missing_kv = true;
-                            }
                             let owed = self.owed_work(report, work, active_kv);
                             self.wait_of(report, owed, self.decode_drain_rate(report))
                         } else {
@@ -477,34 +428,6 @@ impl LeastLoad {
         }
     }
 
-    /// Runs [`Self::walk`] over `rows` and, if a mixed decode pool contains
-    /// both active-KV and ratio-only peers, reconciles the decode rows onto
-    /// the legacy `running * mean_prefill_tokens` formula.
-    #[inline(always)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shares walk and mixed-decode reconciliation across both credit passes"
-    )]
-    fn walk_and_reconcile<const WHOLE: bool>(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        rows: &[u32],
-        kept: &[u32],
-        out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
-        sends: &impl ReportedSends,
-        walked: &mut Walked,
-    ) {
-        self.walk::<WHOLE>(facts, candidates, rows, out, load, sends, walked);
-        if walked.decode_active_kv
-            && (walked.decode_missing_kv
-                || (!WHOLE && Self::any_decode_lacks_active_kv(candidates, kept, load)))
-        {
-            self.rescore_decode_without_active_kv(facts, candidates, rows, out, load, sends);
-        }
-    }
-
     /// The costs of `rows`, spread over their span, and their band: the one
     /// body behind the stage's two entries. A row that needs a fallback
     /// drains at the mean of the kept rows' rates. `WHOLE` is the plain
@@ -532,30 +455,37 @@ impl LeastLoad {
         // walk, when the mean rate is known, and a row without a report
         // after the peer baseline is. No allocation.
         let mut walked = Walked::default();
+        // Decide once before reading dispatch credit whether every reporting
+        // decode peer in `kept` carries active KV counts, so mixed decode pools
+        // fall back uniformly without reading the tally a second time.
+        let decode_active_kv = rows
+            .iter()
+            .any(|&i| candidates[i as usize].role == Role::Decode)
+            && !Self::any_decode_lacks_active_kv(candidates, kept, load);
         if self.sent.limited() {
             let pass = self.sent.pass(facts);
             let sends = pass.rows();
-            self.walk_and_reconcile::<WHOLE>(
+            self.walk::<WHOLE>(
                 facts,
                 candidates,
                 rows,
-                kept,
                 out,
                 load,
                 &sends,
+                decode_active_kv,
                 &mut walked,
             );
         } else {
             let pass = self.sent.reads_unlimited();
             let sends = pass.rows();
-            self.walk_and_reconcile::<WHOLE>(
+            self.walk::<WHOLE>(
                 facts,
                 candidates,
                 rows,
-                kept,
                 out,
                 load,
                 &sends,
+                decode_active_kv,
                 &mut walked,
             );
         }
@@ -588,7 +518,7 @@ impl LeastLoad {
                     let c = &candidates[i as usize];
                     if c.role != Role::Decode {
                         if let Some(r) = load(c) {
-                            if !r.active_kv_invalid && r.live_rate == 0 {
+                            if r.live_rate == 0 {
                                 *slot = self.wait_of(r, *slot, drain);
                             }
                         }
@@ -758,7 +688,8 @@ impl ReadsLoad for LeastLoad {
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> (TieBand, ScoreFront) {
         for &i in asked {
-            if load(&candidates[i as usize]).is_none_or(|r| r.active_kv_invalid) {
+            let c = &candidates[i as usize];
+            if load(c).is_none_or(|r| c.role == Role::Decode && r.active_kv_invalid) {
                 return (TieBand::NORMALIZED, ScoreFront::Whole);
             }
         }

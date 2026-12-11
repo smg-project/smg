@@ -549,6 +549,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         Role::Decode,
         LoadRowOptions {
             require_active_usage: false,
+            rank_pinned: false,
             attention_dp_width: Some(4),
         },
         now,
@@ -565,6 +566,47 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         (40_000, true, 4, 4)
     );
 
+    // Unpinned attention-DP worker with an unverified/partial report or a
+    // single-row aggregate scrape (`dp_rank_count = 1`) must stay at neutral
+    // 1x (`attn_dp_width = 1`) instead of dividing by `width`.
+    let mut unverified_attn = report(vec![busy.clone()]);
+    unverified_attn.dp_rank_count_unverified = true;
+    let unverified_attn_row = load_row_with_options(
+        &unverified_attn,
+        Role::Decode,
+        LoadRowOptions {
+            require_active_usage: false,
+            rank_pinned: false,
+            attention_dp_width: Some(4),
+        },
+        now,
+        now,
+        SignalSource::Events,
+    );
+    assert_eq!(
+        (
+            unverified_attn_row.dp_ranks,
+            unverified_attn_row.attn_dp_width
+        ),
+        (0, 1)
+    );
+    let scrape_agg_row = load_row_with_options(
+        &report(vec![busy.clone()]),
+        Role::Decode,
+        LoadRowOptions {
+            require_active_usage: false,
+            rank_pinned: false,
+            attention_dp_width: Some(4),
+        },
+        now,
+        now,
+        SignalSource::Scrape,
+    );
+    assert_eq!(
+        (scrape_agg_row.dp_ranks, scrape_agg_row.attn_dp_width),
+        (1, 1)
+    );
+
     // Rank-pinned attention-DP worker (1 scheduler of 4 sharing one TP group)
     // carries `dp_ranks = 1, attn_dp_width = 4` so its drain rate is 1/4x.
     let mut pinned_attn = rank(1, 0, 0.06, 200.0, None);
@@ -575,6 +617,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         Role::Decode,
         LoadRowOptions {
             require_active_usage: false,
+            rank_pinned: true,
             attention_dp_width: Some(4),
         },
         now,
@@ -607,6 +650,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         Role::Decode,
         LoadRowOptions {
             require_active_usage: true,
+            rank_pinned: false,
             attention_dp_width: None,
         },
         now,
@@ -661,7 +705,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     );
 
     // Prealloc-only handoffs with zero allocated KV report 0 decode_transfer_reqs.
-    let mut prealloc = transfer;
+    let mut prealloc = transfer.clone();
     prealloc.token_usage = 0.0;
     prealloc.num_used_tokens = 0;
     let prealloc_row = load_row(
@@ -672,4 +716,21 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
         SignalSource::Poll,
     );
     assert_eq!(prealloc_row.decode_transfer_reqs, 0);
+
+    // Multi-rank pushed report: a rank whose own `sampled_at` predates the
+    // report-wide credit-release cutoff must not contribute older transfers,
+    // while a rank sampled at the cutoff still does.
+    let earlier = now - Duration::from_secs(1);
+    let mut old_rank = transfer.clone();
+    old_rank.dp_rank = 0;
+    old_rank.sampled_at = Some(earlier);
+    old_rank.decode_transfer_queue_reqs = Some(2);
+    let mut fresh_rank = transfer;
+    fresh_rank.dp_rank = 1;
+    fresh_rank.sampled_at = Some(now);
+    fresh_rank.decode_transfer_queue_reqs = Some(1);
+    let mut multi_push = report(vec![old_rank, fresh_rank]);
+    multi_push.sampled_at = Some(now);
+    let multi_row = load_row(&multi_push, Role::Decode, now, now, SignalSource::Events);
+    assert_eq!(multi_row.decode_transfer_reqs, 1);
 }

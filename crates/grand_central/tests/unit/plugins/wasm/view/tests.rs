@@ -55,6 +55,7 @@ fn candidate_row() -> Candidate {
         active_sessions: 24,
         key: 25,
         engine: 27,
+        pinned_attn_dp_width: 0,
     }
 }
 

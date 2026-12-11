@@ -5,7 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use smg_worker::worker::{NamedValue, WorkerLoadResponse};
+use smg_worker::{
+    identity::metadata::attention_dp_divisor,
+    worker::{NamedValue, WorkerLoadResponse},
+};
 
 use crate::{
     document::spec::AcrossRanks,
@@ -34,6 +37,8 @@ pub(crate) struct LoadRowOptions {
     /// Require explicit `active_token_usage` to count active KV (rejecting
     /// legacy resident-only `token_usage` telemetry such as TokenSpeed `GetLoad`).
     pub require_active_usage: bool,
+    /// Whether the worker is pinned to a single DP rank (`dp_rank.is_some()`).
+    pub rank_pinned: bool,
     /// Shared attention-DP group width: `None` for plain DP (every verified
     /// scheduler is an independent replica), `Some(0)` when legacy
     /// `enable_dp_attention=true` places all schedulers in one group, or
@@ -45,13 +50,14 @@ impl LoadRowOptions {
     /// Divisor (`>= 1`) applied to a decode worker's scheduler-scaled drain
     /// rate so attention-DP schedulers sharing one tensor-parallel group
     /// divide one replica's rate across the group — both grouped (`k / k`)
-    /// and rank-pinned (`1 / k`).
-    fn attention_dp_divisor(self, schedulers: u32) -> u32 {
-        match self.attention_dp_width {
-            None => 1,
-            Some(0) => schedulers.max(1),
-            Some(width) => width.max(1),
-        }
+    /// and rank-pinned (`1 / k`) — without scaling an unpinned worker below
+    /// `1x` on an unverified or single-row aggregate report.
+    fn attention_dp_divisor(self, verified_schedulers: Option<u32>) -> u32 {
+        attention_dp_divisor(
+            self.rank_pinned,
+            self.attention_dp_width,
+            verified_schedulers,
+        )
     }
 }
 
@@ -95,7 +101,6 @@ pub(crate) fn load_row_with_options(
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
     let mut active_kv_tokens: Option<u64> = verified_dp_ranks.map(|_| 0);
-    let mut decode_transfer_reqs = 0i64;
     for rank in &report.loads {
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
@@ -121,11 +126,12 @@ pub(crate) fn load_row_with_options(
         active_kv_tokens = active_kv_tokens
             .zip(rank.active_kv_tokens(require_active_usage))
             .map(|(sum, count)| sum.saturating_add(count));
-        if role == Role::Decode {
-            decode_transfer_reqs +=
-                i64::from(rank.fresh_decode_transfer_reqs(require_active_usage));
-        }
     }
+    let decode_transfer_reqs = if role == Role::Decode && active_kv_tokens.is_some() {
+        u32::try_from(report.fresh_decode_transfer_reqs(require_active_usage)).unwrap_or(u32::MAX)
+    } else {
+        0
+    };
     if role == Role::Prefill {
         live_rate = prefill_rate.unwrap_or(0.0);
     }
@@ -150,13 +156,9 @@ pub(crate) fn load_row_with_options(
             .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX)),
         active_kv_tokens_counted: active_kv_tokens.is_some(),
         active_kv_invalid: active_kv.is_nan(),
-        decode_transfer_reqs: if active_kv_tokens.is_some() {
-            narrow(decode_transfer_reqs)
-        } else {
-            0
-        },
+        decode_transfer_reqs,
         dp_ranks: verified_dp_ranks.map_or(0, |n| u16::try_from(n).unwrap_or(u16::MAX)),
-        attn_dp_width: u16::try_from(options.attention_dp_divisor(verified_dp_ranks.unwrap_or(1)))
+        attn_dp_width: u16::try_from(options.attention_dp_divisor(verified_dp_ranks))
             .unwrap_or(u16::MAX),
         report_age_ms: u32::try_from(now.saturating_duration_since(sampled_at).as_millis())
             .unwrap_or(u32::MAX),

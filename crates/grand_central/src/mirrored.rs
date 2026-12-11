@@ -171,6 +171,7 @@ pub fn candidate() -> &'static [&'static str] {
             active_sessions,
             key,
             engine,
+            pinned_attn_dp_width,
         }
     )
 }

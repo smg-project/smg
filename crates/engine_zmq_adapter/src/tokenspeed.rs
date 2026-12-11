@@ -709,6 +709,15 @@ impl RankIndices {
     pub(crate) fn index_of(&self, rank: u32) -> Option<u32> {
         self.indices.get(usize::try_from(rank).ok()?).copied()
     }
+
+    /// The declared rank served by engine index `index`, `None` when `index`
+    /// is not in this rank table.
+    pub(crate) fn rank_of(&self, index: u32) -> Option<u32> {
+        self.indices
+            .iter()
+            .position(|&entry| entry == index)
+            .and_then(|pos| u32::try_from(pos).ok())
+    }
 }
 
 /// What the ranks of a connection declared at their handshakes, as its

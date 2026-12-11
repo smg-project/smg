@@ -1910,6 +1910,7 @@ impl<G: Generation> WorkerMonitor<G> {
             self.evict_worker_loads(pusher);
         }
         self.stop_all_groups();
+        self.polled_rank_counts.lock().clear();
     }
 
     /// Stop every per-group polling loop, evict every pusher that is no longer
@@ -1958,7 +1959,15 @@ impl<G: Generation> WorkerMonitor<G> {
         // worker on a path that only runs on lag recovery.
         self.load_state.clear();
         self.native_loads_memo.clear();
-        self.polled_rank_counts.lock().clear();
+        // Retain verified polled rank counts for workers that are still the
+        // current handle in the registry across lag recovery so heartbeats
+        // arriving before the next poll keep verified rank coverage; drop
+        // removed or replaced workers immediately (`stop()` clears all).
+        self.polled_rank_counts.lock().retain(|_, (owner, _)| {
+            owner
+                .upgrade()
+                .is_some_and(|worker| self.worker_registry.is_current_handle(&worker))
+        });
         // What the sink keeps is void with the feed, and the sink is told:
         // the monitor's own drops its cache of rank loads and fails every
         // overload veto open.
@@ -2099,6 +2108,18 @@ impl<G: Generation> WorkerMonitor<G> {
     /// a stream that pushes stays too: the stale rule still judges a worker
     /// that stays registered, and the stop alone takes the mark off
     /// ([`Self::stop`]).
+    /// Whether `worker` currently holds a pushed report whose rank width is
+    /// still unverified (no pinned rank, no `spec.dp_size`, and no completed
+    /// poll recorded yet).
+    fn pushed_rank_count_unverified(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.pushed_reports
+            .lock()
+            .get(worker.url())
+            .is_some_and(|file| {
+                Arc::ptr_eq(&file.pusher, worker) && file.report.dp_rank_count_unverified
+            })
+    }
+
     /// Records the engine's declared managed rank count from an authoritative
     /// single-engine poll (carrying absolute token capacity, excluding
     /// Prometheus gauge fallbacks, truncated answers, retired worker handles,
@@ -3476,7 +3497,17 @@ impl OpenFetches {
         let on_connection = group_key.connection_mode != ConnectionMode::Http;
         let mut polled: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers.len());
         for worker in workers {
-            let mode = monitor.sink.poll_mode(worker, now, interval);
+            let mut mode = monitor.sink.poll_mode(worker, now, interval);
+            if mode == PollMode::Suppressed
+                && worker.worker_type() == &crate::worker::WorkerType::Decode
+                && monitor.pushed_rank_count_unverified(worker)
+            {
+                // An unpinned decode worker that started pushing before its
+                // first poll does not yet know its authoritative rank width;
+                // allow one fallback poll to establish it so fresh push traffic
+                // does not keep decode active-KV pricing permanently disabled.
+                mode = PollMode::Fallback;
+            }
             monitor
                 .poll_counts
                 .decided(worker.url(), mode, on_connection);
@@ -6996,6 +7027,10 @@ mod native_loads_tests {
         );
         grpc_single.set_status(WorkerStatus::Ready);
         registry.register(Arc::clone(&grpc_single)).unwrap();
+        // Pushing before the first poll leaves the unpinned worker unverified
+        // (eligible for a fallback poll to establish its rank width).
+        monitor.apply_pushed_load(&grpc_single, 0, &record(1), t0);
+        assert!(monitor.pushed_rank_count_unverified(&grpc_single));
         let mut polled_single = WorkerLoadResponse {
             dp_rank_count: 1,
             loads: vec![SchedulerLoadSnapshot {
@@ -7010,6 +7045,7 @@ mod native_loads_tests {
         };
         polled_single.sampled_at = Some(t0);
         monitor.apply_polled_load(grpc_single.url(), &polled_single, t0);
+        assert!(!monitor.pushed_rank_count_unverified(&grpc_single));
         monitor.apply_pushed_load(&grpc_single, 0, &record(1), last);
         monitor.flush_pushed();
         let after_heartbeat = monitor
@@ -7022,6 +7058,58 @@ mod native_loads_tests {
         assert_eq!(after_heartbeat.dp_rank_count, 1);
         assert!(!after_heartbeat.dp_rank_count_unverified);
         assert_eq!(after_heartbeat.verified_dp_rank_count(), Some(1));
+
+        // Registry lag recovery (`stop_all_groups`) retains verified polled
+        // rank counts for live current-handle workers while pruning removed
+        // workers, and `stop()` clears the whole map.
+        let removed_grpc: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-removed:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        removed_grpc.set_status(WorkerStatus::Ready);
+        let removed_id = registry.register(Arc::clone(&removed_grpc)).unwrap();
+        monitor.apply_polled_load(removed_grpc.url(), &polled_single, t0);
+        registry.remove(&removed_id);
+
+        monitor.stop_all_groups();
+        assert!(
+            monitor
+                .polled_rank_counts
+                .lock()
+                .contains_key(grpc_single.url()),
+            "lag recovery must retain verified polled rank count for live worker"
+        );
+        assert!(
+            !monitor
+                .polled_rank_counts
+                .lock()
+                .contains_key(removed_grpc.url()),
+            "lag recovery must prune polled rank counts for removed workers"
+        );
+        // Simulate a fresh push arriving right after lag recovery (before the
+        // next poll): the live worker keeps its verified rank width.
+        monitor.evict_worker_loads(&grpc_single);
+        monitor.flush_pending_evictions();
+        let after_lag = last + Duration::from_secs(1);
+        monitor.apply_pushed_load(&grpc_single, 0, &record(2), after_lag);
+        monitor.flush_pushed();
+        let post_lag = monitor
+            .load_state
+            .snapshot()
+            .report(grpc_single.url())
+            .expect("post-lag heartbeat")
+            .0
+            .clone();
+        assert_eq!(post_lag.verified_dp_rank_count(), Some(1));
+
+        monitor.stop().await;
+        assert!(
+            monitor.polled_rank_counts.lock().is_empty(),
+            "stop() must clear all polled rank counts"
+        );
     }
 
     /// A record's age is the engine's word. One the one-way margin overflows,

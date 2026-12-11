@@ -1350,8 +1350,9 @@ fn decode_rows_drain_at_default_throughput_and_ignore_live_rate() {
 
 /// Decode candidates with active KV token counts steer long-context bursts to
 /// the lighter decode peer until KV balances, price unaccounted in-transit
-/// requests at the mean active context, and fall back uniformly (including in
-/// `score_front`) when any reporting decode peer lacks active KV counts.
+/// requests at `mean_prefill_tokens` while pricing running work from active KV
+/// tokens, and fall back uniformly (including in `score_front`) when any
+/// reporting decode peer lacks active KV counts.
 #[test]
 fn decode_rows_with_active_kv_tokens_steer_long_context_bursts_and_reconcile_mixed_pools() {
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
@@ -1705,4 +1706,89 @@ fn decode_rows_with_active_kv_tokens_steer_long_context_bursts_and_reconcile_mix
     let mut with_nan_front = [0.0f32; 2];
     let (_, word) = nan_ll.score_front(&facts, &nan_pool, &kept(3), &[0, 2], &mut with_nan_front);
     assert_eq!(word, ScoreFront::Whole);
+
+    // Rank-pinned attention-DP worker with a missing report scales its
+    // in-flight cost by `pinned_attn_dp_width` (matching classic LeastLoad):
+    // 1 in-flight at 1/4x (2.048s) loses to an unpinned dark peer with 2
+    // in-flight at 1x (1.024s).
+    let mut reporting_peer = candidate(0, 1);
+    reporting_peer.role = Role::Decode;
+    reporting_peer.load = Some(LoadRow {
+        running: 1,
+        active_kv_tokens: 1_024,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let mut dark_pinned = candidate(1, 1);
+    dark_pinned.role = Role::Decode;
+    dark_pinned.pinned_attn_dp_width = 4;
+    let mut dark_plain = candidate(2, 2);
+    dark_plain.role = Role::Decode;
+    let dark_pool = [reporting_peer, dark_pinned, dark_plain];
+    let mut dark_scores = [0.0f32; 3];
+    dp_ll.score(&facts, &dark_pool, &kept(3), &mut dark_scores);
+    assert!(
+        dark_scores[2] > dark_scores[1],
+        "unpinned dark peer (2 req / 1x) must beat rank-pinned attn-DP dark peer (1 req / 0.25x): {dark_scores:?}"
+    );
+
+    // Short-context transfer floor: with 4 running, 1 KV-holding transfer,
+    // 512 active KV tokens, and 5 in-flight requests, the request-count floor
+    // covers both running and reconciled transfers (5 * 1024 = 5120 > 4 * 1024),
+    // beating a 4-running, 0-transfer peer with 4096 tokens.
+    let mut short_xfer = candidate(0, 5);
+    short_xfer.role = Role::Decode;
+    short_xfer.load = Some(LoadRow {
+        running: 4,
+        decode_transfer_reqs: 1,
+        active_kv_tokens: 512,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let mut four_running = candidate(1, 4);
+    four_running.role = Role::Decode;
+    four_running.load = Some(LoadRow {
+        running: 4,
+        active_kv_tokens: 512,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let short_xfer_pool = [short_xfer, four_running];
+    let mut short_xfer_scores = [0.0f32; 2];
+    dp_ll.score(&facts, &short_xfer_pool, &kept(2), &mut short_xfer_scores);
+    assert!(
+        short_xfer_scores[1] > short_xfer_scores[0],
+        "reconciled short transfer must still count in the running+transfer floor: {short_xfer_scores:?}"
+    );
+
+    // Non-decode rows with `active_kv_invalid` keep their reported running
+    // workload visible instead of falling back to the missing-report path.
+    let single_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut single_busy_nan = candidate(0, 0);
+    single_busy_nan.role = Role::Single;
+    single_busy_nan.load = Some(LoadRow {
+        running: 100,
+        live_rate: 2_000,
+        active_kv_invalid: true,
+        ..LoadRow::default()
+    });
+    let mut single_light = candidate(1, 0);
+    single_light.role = Role::Single;
+    single_light.load = Some(LoadRow {
+        running: 1,
+        live_rate: 2_000,
+        ..LoadRow::default()
+    });
+    let single_pool = [single_busy_nan, single_light];
+    let mut single_scores = [0.0f32; 2];
+    single_ll.score(&facts, &single_pool, &kept(2), &mut single_scores);
+    assert!(
+        single_scores[1] > single_scores[0],
+        "Single worker with 100 running and NaN pressure must lose to 1 running peer: {single_scores:?}"
+    );
+    let mut single_front = [0.0f32; 2];
+    let (_, single_word) =
+        single_ll.score_front(&facts, &single_pool, &kept(2), &[0, 1], &mut single_front);
+    assert_eq!(single_word, ScoreFront::Unsaid);
+    assert!(single_front[1] > single_front[0]);
 }

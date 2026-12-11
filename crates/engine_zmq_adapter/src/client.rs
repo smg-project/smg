@@ -2034,6 +2034,20 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Declared DP rank for a stream's `engine_index` (mapping TokenSpeed
+    /// handshake rank permutations back to declared rank order).
+    pub fn dp_rank_for_engine_index(&self, engine_index: u32) -> u32 {
+        match &self.backend {
+            ZmqBackend::TokenSpeed(_) => self
+                .meta
+                .tokenspeed
+                .ranks
+                .rank_of(engine_index)
+                .unwrap_or(engine_index),
+            _ => engine_index,
+        }
+    }
+
     /// Latest load tail for declared `dp_rank` (mapping TokenSpeed handshake
     /// rank permutations).
     pub fn engine_load_for_rank(&self, dp_rank: u32) -> Option<EngineLoad> {
@@ -2043,16 +2057,32 @@ impl ZmqEngineClient {
 
     /// Whether declared `dp_rank` currently has at least one in-flight request
     /// reserved on its backing engine.
-    pub fn rank_has_in_flight(&self, dp_rank: u32) -> bool {
-        let Some(index) = self.engine_index_for_rank(dp_rank) else {
-            return false;
-        };
-        match &self.backend {
+    ///
+    /// Returns `None` when per-rank activity cannot be established — when
+    /// `dp_rank` does not map to a connected engine index, or when any
+    /// connected engine uses a non-numeric ZMQ identity while requests are in
+    /// flight on the connection.
+    pub fn rank_has_in_flight(&self, dp_rank: u32) -> Option<bool> {
+        let has_opaque_engine = self
+            .engines()
+            .iter()
+            .any(|engine| engine.engine_id.engine_index().is_none());
+        if has_opaque_engine {
+            let any_in_flight = match &self.backend {
+                ZmqBackend::Vllm(client) => client.has_any_in_flight(),
+                ZmqBackend::TokenSpeed(client) => client.has_any_in_flight(),
+                ZmqBackend::Sglang(client) => client.has_any_in_flight(),
+                ZmqBackend::Trtllm(client) => client.has_any_in_flight(),
+            };
+            return (!any_in_flight).then_some(false);
+        }
+        let index = self.engine_index_for_rank(dp_rank)?;
+        Some(match &self.backend {
             ZmqBackend::Vllm(client) => client.engine_has_in_flight(index),
             ZmqBackend::TokenSpeed(client) => client.engine_has_in_flight(index),
             ZmqBackend::Sglang(client) => client.engine_has_in_flight(index),
             ZmqBackend::Trtllm(client) => client.engine_has_in_flight(index),
-        }
+        })
     }
 
     /// The engine's silence on the requests in flight on it (the ZMQ client's

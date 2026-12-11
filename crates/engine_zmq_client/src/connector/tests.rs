@@ -857,13 +857,13 @@ async fn an_out_of_band_finish_without_a_terminal_output_ends_the_request() {
     );
     assert!(stream.next().await.is_none());
     assert!(
-        !client
+        client
             .inner
             .routing
             .lock()
             .inflight
             .values()
-            .any(|ids| ids.contains("req-1")),
+            .all(HashSet::is_empty),
         "the out-of-band finish should free the request's slot"
     );
 }
@@ -907,11 +907,17 @@ async fn a_terminal_output_alone_frees_its_slot_and_no_other() {
     );
     let routing = client.inner.routing.lock();
     assert!(
-        !routing.inflight.values().any(|ids| ids.contains("done")),
+        !routing
+            .inflight
+            .values()
+            .any(|ids| ids.contains(&done.generation)),
         "the terminal output should free the request's slot"
     );
     assert!(
-        routing.inflight.values().any(|ids| ids.contains("held")),
+        routing
+            .inflight
+            .values()
+            .any(|ids| ids.contains(&_held.generation)),
         "a request the step did not finish keeps its slot"
     );
 }
@@ -956,8 +962,14 @@ async fn a_finish_named_twice_or_for_a_stranger_retires_at_most_once() {
     // stranger's, had freed a slot the step never finished.
     let _next = unpinned_request_lands_on(&client, &mut engines[1], "next").await;
     let routing = client.inner.routing.lock();
-    assert!(!routing.inflight.values().any(|ids| ids.contains("twice")));
-    assert!(routing.inflight.values().any(|ids| ids.contains("held")));
+    assert!(!routing
+        .inflight
+        .values()
+        .any(|ids| ids.contains(&twice.generation)));
+    assert!(routing
+        .inflight
+        .values()
+        .any(|ids| ids.contains(&_held.generation)));
 }
 
 #[tokio::test]
@@ -985,9 +997,9 @@ async fn selection_and_release_race_without_deadlocking() {
             let completed = completed.clone();
             std::thread::spawn(move || {
                 for iteration in 0..ITERATIONS {
-                    let request_id = format!("race-{thread}-{iteration}");
-                    let position = inner.select_engine(None, &request_id).unwrap();
-                    inner.release_one(&inner.engines[position].engine_id, &request_id);
+                    let generation = (thread * ITERATIONS + iteration) as u64 + 1;
+                    let position = inner.select_engine(None, generation).unwrap();
+                    inner.release_one(&inner.engines[position].engine_id, generation);
                 }
                 completed.fetch_add(1, Ordering::Release);
             })
@@ -2999,13 +3011,13 @@ async fn an_abandoned_submit_aborts_its_request_and_frees_its_id() {
         "the engine is not reading a frame this large"
     );
     assert!(
-        !client
+        client
             .inner
             .routing
             .lock()
             .inflight
             .values()
-            .any(|ids| ids.contains("req-large")),
+            .all(HashSet::is_empty),
         "the abandoned request still holds its in-flight slot"
     );
     // The engine reads again: the queued add, then its abort.
@@ -4363,7 +4375,7 @@ async fn an_add_the_engine_never_received_queues_no_allowance_on_the_wire() {
 #[test]
 fn a_routed_output_keeps_its_request_id_and_frees_the_step_frame() {
     let mut registry = RequestRegistry::<<VllmProtocol as EngineProtocol>::Output>::default();
-    let mut receiver = registry
+    let (mut receiver, _) = registry
         .register("req-1".to_string(), 1, true)
         .expect("register");
     let mut frames = batch(
@@ -4906,4 +4918,86 @@ async fn retained_input_releases_on_timeout_and_peer_disconnect() {
         assert!(!client.is_alive());
         drop((credit, engine));
     }
+}
+
+/// A late `forward_abort` for an earlier registration of `request_id` must
+/// neither remove a replacement registration with the same `request_id` nor
+/// clear the replacement's rank in-flight reservation.
+#[tokio::test]
+async fn late_abort_for_older_generation_does_not_clear_replacement_reservation() {
+    let (client, mut engine, _ns) = connect().await;
+    let first = client.submit(request_for("reuse-id", 0)).await.unwrap();
+    let old_gen = first.generation;
+    let engine_id = first.engine_id.clone();
+    let _ = engine.recv().await.unwrap();
+    assert!(client.engine_has_in_flight(0));
+
+    // Simulate the race window where the old request's registry slot has been
+    // freed and a replacement registers the exact same `request_id` on rank 0
+    // before the old generation's `forward_abort` runs.
+    let retired = client.inner.registry.lock().retire("reuse-id");
+    assert_eq!(retired.map(|e| e.generation), Some(old_gen));
+    let mut replacement = client.submit(request_for("reuse-id", 0)).await.unwrap();
+    let _ = engine.recv().await.unwrap();
+    assert_ne!(replacement.generation, old_gen);
+
+    // Deliver the old generation's abort directly to the dispatcher.
+    client
+        .inner
+        .abort_tx
+        .send((engine_id, "reuse-id".to_string(), old_gen))
+        .unwrap();
+    // Wait until the dispatcher processes the abort and retires `old_gen`
+    // while keeping `replacement.generation` reserved.
+    tokio::time::timeout(TIMEOUT, async {
+        while client
+            .inner
+            .routing
+            .lock()
+            .inflight
+            .get(&0)
+            .is_some_and(|ids| ids.contains(&old_gen))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        client.engine_has_in_flight(0),
+        "replacement reservation must survive an older generation's abort"
+    );
+    assert!(
+        client
+            .inner
+            .registry
+            .lock()
+            .requests
+            .get("reuse-id")
+            .is_some_and(|entry| entry.generation == replacement.generation),
+        "replacement registration must remain active in the registry"
+    );
+
+    // Finish the replacement cleanly and confirm rank 0 becomes idle.
+    let done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "reuse-id".into(),
+            new_token_ids: vec![1],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&done).unwrap())])
+        .await
+        .unwrap();
+    while tokio::time::timeout(TIMEOUT, replacement.next())
+        .await
+        .expect("replacement stream finishes")
+        .is_some()
+    {}
+    assert!(!client.engine_has_in_flight(0));
+    std::mem::forget(first);
 }

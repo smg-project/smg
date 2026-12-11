@@ -723,6 +723,7 @@ pub(crate) fn stated_ranks(spec: &WorkerSpec) -> usize {
 pub(super) fn load_row_options(metadata: &WorkerMetadata) -> LoadRowOptions {
     LoadRowOptions {
         require_active_usage: metadata.spec.runtime_type == RuntimeType::TokenSpeed,
+        rank_pinned: metadata.is_dp_aware(),
         attention_dp_width: metadata.attention_dp_width(),
     }
 }
@@ -1080,6 +1081,10 @@ impl PoolRecords {
                     // The low 32 bits of the registration key's
                     // fingerprint.
                     key: address.0 as u32,
+                    pinned_attn_dp_width: u16::try_from(
+                        worker.metadata().attention_dp_divisor(None),
+                    )
+                    .unwrap_or(u16::MAX),
                     ..Candidate::default()
                 }
             })

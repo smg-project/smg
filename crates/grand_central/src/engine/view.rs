@@ -373,10 +373,10 @@ pub struct LoadRow {
     /// host's own reading of the report, in no plugin's view.
     pub active_kv_tokens_counted: bool,
     /// Whether the report's active KV pressure reading is absent (`NaN`):
-    /// expected-wait scoring treats such a row as having no readable report,
-    /// matching classic `LeastLoadPolicy`, without disabling active KV pricing
-    /// on healthy decode peers. The host's own reading of the report, in no
-    /// plugin's view.
+    /// decode expected-wait scoring treats such a row as having no readable
+    /// report, matching classic `LeastLoadPolicy`, without disabling active KV
+    /// pricing on healthy decode peers. The host's own reading of the report,
+    /// in no plugin's view.
     pub active_kv_invalid: bool,
     /// Fresh PD decode transfer-queue depth on ranks holding active KV (`0`
     /// when absent or when active KV is zero); reconciled against in-flight
@@ -1002,6 +1002,13 @@ pub struct Candidate {
     /// only: no wire form carries it. After the contract's first cut (the
     /// wire numbers its fields in the record's order).
     pub engine: u32,
+    /// Shared SGLang attention-DP divisor for a rank-pinned decode worker
+    /// (`0` or `1` when unpinned or plain DP; `k` when rank-pinned inside a
+    /// `k`-wide attention-DP group). Used by decode least-load when the
+    /// worker's load report is missing so its in-flight cost stays aligned with
+    /// classic `LeastLoadPolicy`. Packs into `Candidate`'s existing padding.
+    /// In-process only: no wire form carries it.
+    pub pinned_attn_dp_width: u16,
 }
 
 impl Candidate {

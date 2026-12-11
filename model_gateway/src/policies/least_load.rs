@@ -224,16 +224,18 @@ impl SincePollDispatch {
 ///   mean the request finished. For decode workers, when every reporting
 ///   decode candidate reports absolute KV token capacity, running work is
 ///   floored at the worker's non-evictable active KV tokens
-///   (`max(active_kv_tokens, running_reqs · p̄)`), and unaccounted in-transit
-///   requests are priced at the worker's mean active context per running
-///   request (floored at `p̄`). This prevents long-context decode requests from
-///   dropping from their prompt length to `p̄` at poll release and pulling new
-///   long-context arrivals onto a nearly full decode worker; mixed pools with
-///   ratio-only decode peers fall back uniformly to `running_reqs · p̄`;
+///   (`max(active_kv_tokens, running_reqs · p̄)`), while unaccounted in-transit
+///   requests are priced at `p̄` (`mean_prefill_tokens`). This prevents
+///   long-context decode requests from dropping from their prompt length to
+///   `p̄` at poll release and pulling new long-context arrivals onto a nearly
+///   full decode worker; mixed pools with ratio-only decode peers fall back
+///   uniformly to `running_reqs · p̄`;
 /// - prefill workers: the sum of valid computed input rates across all DP
 ///   ranks, or the candidate fleet's nominal input rate when unavailable;
 ///   without any measured candidate, use configured `default_throughput`;
-/// - decode workers: configured `default_throughput` (a decode worker's live
+/// - decode workers: configured `default_throughput` scaled by verified
+///   independent DP replicas (`dp_ranks / attn_dp_width`, or `1 / attn_dp_width`
+///   for a rank-pinned attention-DP worker; a decode worker's live
 ///   `gen_throughput` grows with `num_running_reqs`, so dividing work by it
 ///   cancels the running count and prices new dispatches lower on busier
 ///   workers);
@@ -598,10 +600,7 @@ impl LeastLoadPolicy {
                 .map(|tokens| tokens as f64)
         });
         let decode_transfer_requests = if active_kv_tokens.is_some() {
-            load.loads
-                .iter()
-                .map(|rank| u64::from(rank.fresh_decode_transfer_reqs(require_active_usage)))
-                .sum()
+            load.fresh_decode_transfer_reqs(require_active_usage)
         } else {
             0
         };
@@ -609,7 +608,7 @@ impl LeastLoadPolicy {
         let decode_attn_dp_width = if is_decode {
             worker
                 .metadata()
-                .attention_dp_divisor(decode_dp_ranks)
+                .attention_dp_divisor(verified_schedulers)
                 .max(1)
         } else {
             1
@@ -698,7 +697,7 @@ impl LeastLoadPolicy {
                 let reported_requests =
                     Self::reconciled_reported_requests(worker, &report, decode_uses_active_kv);
                 let queued_tokens = report.queued_tokens
-                    + Self::running_tokens(worker, &report, decode_uses_active_kv)
+                    + self.running_tokens(worker, &report, decode_uses_active_kv)
                     + Self::unaccounted_requests(
                         worker,
                         reported_requests,
@@ -726,7 +725,7 @@ impl LeastLoadPolicy {
             // report is missing; nor must it be starved.
             None if fleet_has_loads => {
                 let attn_width = if worker.worker_type() == &WorkerType::Decode {
-                    worker.metadata().attention_dp_divisor(1).max(1)
+                    worker.metadata().attention_dp_divisor(None).max(1)
                 } else {
                     1
                 };
@@ -978,13 +977,16 @@ impl LeastLoadPolicy {
     /// to `running * mean_prefill_tokens` on poll release. Other roles and
     /// mixed ratio-only decode pools keep `running * mean_prefill_tokens`.
     fn running_tokens(
+        &self,
         worker: &Arc<dyn Worker>,
         report: &ReportFacts,
         decode_uses_active_kv: bool,
     ) -> f64 {
         if decode_uses_active_kv && worker.worker_type() == &WorkerType::Decode {
             if let Some(active_kv) = report.active_kv_tokens {
-                return active_kv.max(report.running_estimated_tokens);
+                let floor = report.running_estimated_tokens
+                    + report.decode_transfer_requests as f64 * self.mean_prefill_tokens as f64;
+                return active_kv.max(floor);
             }
         }
         report.running_estimated_tokens
@@ -1246,7 +1248,7 @@ impl LeastLoadPolicy {
                     "score_unit": if inputs.fleet_has_loads { "seconds" } else { "requests" },
                     "queued_tokens": report.map(|report| report.queued_tokens),
                     "running_estimated_tokens": report.map(|report| {
-                        Self::running_tokens(worker, &report, inputs.decode_uses_active_kv)
+                        self.running_tokens(worker, &report, inputs.decode_uses_active_kv)
                     }),
                     "kv_pressure": report.map(|report| report.kv_pressure),
                     "resident_token_usage": report.map(|report| report.token_usage),
@@ -2149,7 +2151,7 @@ mod tests {
         };
         het_feed.publish(&HashMap::from([
             (pinned_attn.url().to_string(), pinned_attn_report),
-            (het_workers[1].url().to_string(), dp1_report),
+            (het_workers[1].url().to_string(), dp1_report.clone()),
         ]));
         let pinned_pair = vec![pinned_attn, het_workers[1].clone()];
         let pc = het_policy.resolve_for_test(&pinned_pair, &[0, 1]);
@@ -2170,6 +2172,97 @@ mod tests {
             het_policy.select_worker(&pinned_pair, &SelectWorkerInfo::default()),
             Some(1)
         );
+
+        // Unpinned attention-DP worker with an unverified partial report, a
+        // single-row `/metrics` aggregate, or a missing report must stay at
+        // neutral 1x (`decode_attn_dp_width == 1`), while a rank-pinned
+        // attention-DP worker with a missing report still drains at 1/4x.
+        let mut unverified_attn = WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: true,
+            loads: vec![make_rank(0, 1, 6_000, 200_000)],
+            ..Default::default()
+        };
+        het_feed.publish(&HashMap::from([
+            (attn_pair[0].url().to_string(), unverified_attn.clone()),
+            (het_workers[1].url().to_string(), dp1_report.clone()),
+        ]));
+        let uc = het_policy.resolve_for_test(&attn_pair, &[0, 1]);
+        assert_eq!(
+            (
+                uc[0].report.unwrap().decode_dp_ranks,
+                uc[0].report.unwrap().decode_attn_dp_width,
+            ),
+            (1, 1)
+        );
+        unverified_attn.dp_rank_count_unverified = false;
+        het_feed.publish(&HashMap::from([
+            (attn_pair[0].url().to_string(), unverified_attn),
+            (het_workers[1].url().to_string(), dp1_report.clone()),
+        ]));
+        let agg = het_policy.resolve_for_test(&attn_pair, &[0, 1]);
+        assert_eq!(
+            (
+                agg[0].report.unwrap().decode_dp_ranks,
+                agg[0].report.unwrap().decode_attn_dp_width,
+            ),
+            (1, 1)
+        );
+
+        // Missing-report parity: an unpinned attention-DP worker with 2 live
+        // in-flight requests drains at 1x (1.024s above baseline), beating a
+        // rank-pinned attention-DP worker with 1 live in-flight request at
+        // 1/4x (2.048s above baseline).
+        let dark_unpinned = Arc::new(
+            BasicWorkerBuilder::new("http://decode-attn-dark-group:8000")
+                .worker_type(WorkerType::Decode)
+                .label("attn_dp_size", "4")
+                .build(),
+        );
+        dark_unpinned.increment_load();
+        dark_unpinned.increment_load();
+        let dark_pinned = Arc::new(
+            BasicWorkerBuilder::new("http://decode-attn-dark-pin:8000")
+                .worker_type(WorkerType::Decode)
+                .dp_config(0, 4)
+                .label("attn_dp_size", "4")
+                .build(),
+        );
+        dark_pinned.increment_load();
+        het_feed.publish(&HashMap::from([(
+            het_workers[1].url().to_string(),
+            dp1_report,
+        )]));
+        let dark_pool: Vec<Arc<dyn Worker>> =
+            vec![het_workers[1].clone(), dark_unpinned, dark_pinned];
+        let dc = het_policy.resolve_for_test(&dark_pool, &[0, 1, 2]);
+        let di = het_policy.score_inputs(&dark_pool, &dc);
+        assert!(
+            het_policy.score(&dark_pool[1], &dc[1], &di)
+                < het_policy.score(&dark_pool[2], &dc[2], &di),
+            "unpinned dark attn-DP worker (2 req / 1x) must beat rank-pinned dark attn-DP worker (1 req / 0.25x)"
+        );
+
+        // Multi-rank pushed report: an older rank's transfer count predating
+        // `report.sampled_at` must not offset newer in-flight work.
+        let t_now = Instant::now();
+        let t_old = t_now - std::time::Duration::from_secs(1);
+        let mut stale_xfer = make_rank(0, 0, 20_000, 200_000);
+        stale_xfer.sampled_at = Some(t_old);
+        stale_xfer.decode_transfer_queue_reqs = Some(2);
+        let mut fresh_xfer = make_rank(1, 0, 20_000, 200_000);
+        fresh_xfer.sampled_at = Some(t_now);
+        fresh_xfer.decode_transfer_queue_reqs = Some(1);
+        let mut pushed_xfer = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![stale_xfer, fresh_xfer],
+            ..Default::default()
+        };
+        pushed_xfer.sampled_at = Some(t_now);
+        let xfer_facts = het_policy
+            .report_facts(&het_workers[0], &pushed_xfer, true)
+            .expect("valid report");
+        assert_eq!(xfer_facts.decode_transfer_requests, 1);
     }
 
     /// Reclaimable prefix cache does not inflate active KV work on decode
@@ -2260,6 +2353,7 @@ mod tests {
         transfer.loads[0].num_running_reqs = 0;
         transfer.loads[0].num_waiting_reqs = 0;
         transfer.loads[0].decode_queue_reqs = Some(4);
+        transfer.loads[0].decode_transfer_queue_reqs = Some(4);
         transfer.loads[0].num_used_tokens = 260_000;
         transfer.loads[0].max_total_num_tokens = 733_386;
         feed.publish(&HashMap::from([
@@ -2267,6 +2361,7 @@ mod tests {
             (handoff_workers[1].url().to_string(), prom),
         ]));
         let hc = policy.resolve_for_test(&handoff_workers, &[0, 1]);
+        assert_eq!(hc[0].report.unwrap().decode_transfer_requests, 4);
         let hi = policy.score_inputs(&handoff_workers, &hc);
         assert!(!hi.decode_uses_active_kv);
         // 4 unaccounted * 1024 = 4096 tokens > 3 running * 1024 = 3072 tokens.
@@ -2274,6 +2369,41 @@ mod tests {
             policy.score(&handoff_workers[0], &hc[0], &hi)
                 > policy.score(&handoff_workers[1], &hc[1], &hi),
             "mixed-pool fallback must still bill in-flight handoffs at mean_prefill"
+        );
+
+        // Short-context transfer floor: 4 running + 1 KV-holding transfer with
+        // 512 active KV tokens and 5 in-flight requests must charge (4 + 1) * p̄
+        // = 5120 tokens, losing to a 4-running, 0-transfer peer (4096 tokens).
+        let short_workers: Vec<Arc<dyn Worker>> = vec![
+            worker_of("http://decode-short-xfer:8000", WorkerType::Decode),
+            worker_of("http://decode-four-run:8000", WorkerType::Decode),
+        ];
+        for _ in 0..5 {
+            short_workers[0].increment_load();
+        }
+        for _ in 0..4 {
+            short_workers[1].increment_load();
+        }
+        let mut with_xfer = one_rank_load(0, 512.0 / 200_000.0, 0.0);
+        with_xfer.loads[0].num_running_reqs = 4;
+        with_xfer.loads[0].decode_transfer_queue_reqs = Some(1);
+        with_xfer.loads[0].num_used_tokens = 512;
+        with_xfer.loads[0].max_total_num_tokens = 200_000;
+        let mut no_xfer = one_rank_load(0, 512.0 / 200_000.0, 0.0);
+        no_xfer.loads[0].num_running_reqs = 4;
+        no_xfer.loads[0].num_used_tokens = 512;
+        no_xfer.loads[0].max_total_num_tokens = 200_000;
+        feed.publish(&HashMap::from([
+            (short_workers[0].url().to_string(), with_xfer),
+            (short_workers[1].url().to_string(), no_xfer),
+        ]));
+        let sc = policy.resolve_for_test(&short_workers, &[0, 1]);
+        let si = policy.score_inputs(&short_workers, &sc);
+        assert!(si.decode_uses_active_kv);
+        assert!(
+            policy.score(&short_workers[0], &sc[0], &si)
+                > policy.score(&short_workers[1], &sc[1], &si),
+            "reconciled short transfer must stay visible in the running+transfer floor"
         );
     }
 
