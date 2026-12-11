@@ -5,9 +5,10 @@
 //! `best` picks a row the reference scores best, `count-first` the best of
 //! the survivors with the fewest requests in flight, `passthrough` the first
 //! survivor, and `round-robin` each survivor once a row over a whole cycle.
-//! Every target of a drawn picker is a survivor, named once. Where the hard
-//! filters keep a row only once a veto is lifted, every picker takes a row
-//! with the fewest requests in flight.
+//! Every target of a drawn picker is a survivor, named once, and a two-draw
+//! picker's lead is the better of its two. Where the hard filters keep a row
+//! only once a veto is lifted, every picker takes a row with the fewest
+//! requests in flight.
 //!
 //! The scorers are those that read a row's count and report alone. The
 //! generated values are small multiples of powers of two, so the engine's
@@ -20,7 +21,8 @@ use serde_json::{json, Map, Value};
 use smg_grand_central::{
     document::PolicySpec,
     engine::{
-        Candidate, Constraints, Engine, LoadRow, PoolFacts, RequestFacts, Role, Scratch, WorkerId,
+        Candidate, Constraints, Decision, Engine, LoadRow, PoolFacts, RequestFacts, Role, Scratch,
+        WorkerId,
     },
 };
 
@@ -41,8 +43,10 @@ const ROUNDING: f64 = 1e-5;
 struct Generator(u64);
 
 impl Generator {
+    /// Seeded by a draw, so no case's stream is a shifted copy of another's.
     fn new(case: u64, picker: Picker) -> Self {
-        Self(case.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ picker as u64)
+        let mut start = Self(case ^ ((picker as u64) << 32));
+        Self(start.next())
     }
 
     fn next(&mut self) -> u64 {
@@ -406,6 +410,17 @@ enum Picker {
 }
 
 impl Picker {
+    const ALL: [Self; 8] = [
+        Self::Best,
+        Self::Passthrough,
+        Self::RoundRobin,
+        Self::Random,
+        Self::PowerOfTwo,
+        Self::CountFirst,
+        Self::PowerOfTwoCountFirst,
+        Self::BestWithTemperature,
+    ];
+
     const DRAWN: [Self; 4] = [
         Self::Random,
         Self::PowerOfTwo,
@@ -442,10 +457,14 @@ struct Profile {
 
 impl Profile {
     fn generate(generator: &mut Generator, picker: Picker) -> Self {
-        let filters = Filter::ALL
+        let mut filters: Vec<Filter> = Filter::ALL
             .into_iter()
             .filter(|_| generator.one_in(2))
             .collect();
+        // Any order, soft before hard included: the rows kept may not turn on it.
+        for i in (1..filters.len()).rev() {
+            filters.swap(i, generator.up_to(i as u32) as usize);
+        }
         let weights = [0.5, 1.0, 2.0, 3.0];
         let mut scorers = Vec::new();
         if generator.one_in(2) {
@@ -688,6 +707,10 @@ impl Case {
         let mut generator = Generator::new(number, picker);
         let profile = Profile::generate(&mut generator, picker);
         let pool = generate_pool(&mut generator);
+        Self::of(number, profile, pool)
+    }
+
+    fn of(number: u64, profile: Profile, pool: Vec<Candidate>) -> Self {
         Self {
             number,
             engine: profile.engine(),
@@ -699,9 +722,10 @@ impl Case {
         }
     }
 
-    /// The engine's targets for the request of `seed`: each a survivor
-    /// named once, none where nothing survives, and in a steered pool led
-    /// by a survivor with the fewest requests in flight.
+    /// The engine's targets for the request of `seed`: a shed exactly where
+    /// nothing survives, else each target a survivor named once, led in a
+    /// steered pool by a survivor with the fewest requests in flight and
+    /// under a two-draw picker by the better of the two.
     fn targets(&mut self, seed: u64) -> Vec<usize> {
         let mut facts = RequestFacts::default();
         facts.model = "m";
@@ -717,6 +741,7 @@ impl Case {
             &Constraints::default(),
             &mut self.scratch,
         );
+        let shed = matches!(decision, Decision::Shed(_));
         let targets: Vec<usize> = decision
             .pick()
             .map(|pick| {
@@ -727,6 +752,11 @@ impl Case {
             })
             .unwrap_or_default();
         let survivors = &self.survivors;
+        assert_eq!(
+            shed,
+            survivors.is_empty(),
+            "a shed where no row survives\n{self}"
+        );
         assert_eq!(
             targets.is_empty(),
             survivors.is_empty(),
@@ -741,6 +771,21 @@ impl Case {
         if let (true, Some(&pick)) = (self.steered, targets.first()) {
             let fewest = fewest_in_flight(&self.pool, survivors);
             assert!(fewest.contains(&pick), "steered to {pick}\n{self}");
+        }
+        if let (false, [primary, alternate, ..]) = (self.steered, targets.as_slice()) {
+            let drawn = [*primary, *alternate];
+            let better = match self.profile.picker {
+                Picker::PowerOfTwo => self.profile.best(&self.pool, &drawn),
+                Picker::PowerOfTwoCountFirst => {
+                    let fewer = fewest_in_flight(&self.pool, &drawn);
+                    self.profile.best(&self.pool, &fewer)
+                }
+                _ => drawn.to_vec(),
+            };
+            assert!(
+                better.contains(primary),
+                "{primary} leads {alternate}\n{self}"
+            );
         }
         targets
     }
@@ -828,5 +873,49 @@ fn every_target_of_a_drawn_pick_is_a_survivor_named_once() {
                 case.targets(seed);
             }
         }
+    }
+}
+
+/// Two rows a lifted veto keeps, the busier first: every picker takes the second.
+#[test]
+fn a_lifted_veto_picks_the_fewer_in_flight_of_two() {
+    let refused_by = [Filter::Healthy, Filter::NotOverloaded];
+    for (number, (veto, picker)) in refused_by
+        .into_iter()
+        .flat_map(|veto| Picker::ALL.map(|picker| (veto, picker)))
+        .enumerate()
+    {
+        let pool: Vec<Candidate> = [3, 1]
+            .into_iter()
+            .zip(0..)
+            .map(|(in_flight, position)| {
+                let mut row =
+                    Candidate::ready(position, WorkerId(u64::from(position)), Role::Single);
+                row.health.stalled = veto == Filter::Healthy;
+                row.health.overloaded = veto == Filter::NotOverloaded;
+                row.in_flight = in_flight;
+                row
+            })
+            .collect();
+        let profile = Profile {
+            filters: vec![veto],
+            scorers: vec![Scorer::LeastRequests { weight: 1.0 }],
+            picker,
+        };
+        let mut case = Case::of(number as u64, profile, pool);
+        assert!(case.steered, "{case}");
+        for seed in 1..=4 {
+            assert_eq!(case.targets(seed).first(), Some(&1), "{case}");
+        }
+    }
+}
+
+/// No case's stream starts on a draw of the case before it.
+#[test]
+fn consecutive_cases_draw_apart() {
+    for number in 1..CASES {
+        let mut before = Generator::new(number - 1, Picker::Best);
+        let first = Generator::new(number, Picker::Best).next();
+        assert!((0..256).all(|_| before.next() != first), "case {number}");
     }
 }
