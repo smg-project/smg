@@ -3,6 +3,7 @@ use super::*;
 #[cfg(feature = "in-process")]
 mod claims;
 mod fewest_sessions;
+mod generated_pools;
 mod named_rows;
 mod refused_rows;
 mod rotations;
@@ -44,47 +45,14 @@ fn a_draw_hands_out_only_rows_the_whole_pass_keeps() {
                         tried: if seed % 3 == 0 { &tried } else { &[] },
                         ..request(seed ^ u64::from(rows) << 32)
                     };
-                    let untried = |c: &&Candidate| !facts.tried.contains(&c.id);
-                    let ready = || pool.iter().filter(|c| c.health.healthy);
-                    // What the pass keeps: the ready rows not tried, or
-                    // every ready row when that leaves none.
-                    let kept: Vec<u32> = if ready().any(|c| untried(&c)) {
-                        ready().filter(untried).map(|c| c.position).collect()
-                    } else {
-                        ready().map(|c| c.position).collect()
-                    };
-                    let got = drawn(&engine, &facts, &pool);
-                    let want = whole_pass(&twin, &facts, &pool);
                     let at = format!("{name}, {rows} rows, fleet {fleet}, seed {seed}");
-                    assert_eq!(got.trace().seed, facts.seed, "{at}: the request's seed");
-                    if kept.is_empty() {
-                        assert_eq!(got, want, "{at}: a shed is the whole pass's own");
-                        continue;
-                    }
-                    let pick = got.pick().unwrap_or_else(|| panic!("{at}: a pick"));
-                    if pick.trace.drew_first() {
-                        drew += 1;
-                        drew_by[which] += 1;
-                        assert_eq!(pick.trace.survivors.get(), None, "{at}: no count");
-                    } else {
-                        widened += 1;
-                        assert_eq!(pick.trace.survivors.get(), Some(kept.len() as u32), "{at}");
-                    }
-                    let (got, want) = (positions(&got), positions(&want));
-                    assert!(
-                        got.iter().all(|row| kept.contains(row)),
-                        "{at}: {got:?} holds a row a filter refuses (kept {kept:?})"
-                    );
-                    let mut once = got.clone();
-                    once.sort_unstable();
-                    once.dedup();
-                    assert_eq!(once.len(), got.len(), "{at}: a row handed out twice");
-                    assert!(got.len() <= want.len(), "{at}: {got:?} against {want:?}");
-                    if fleet == 0 && facts.tried.is_empty() {
-                        assert_eq!(got.len(), want.len(), "{at}: every target, no row refused");
-                    }
-                    if name == "passthrough" {
-                        assert_eq!(got, want[..got.len()], "{at}: row for row");
+                    match held_against_the_whole_pass(name, &engine, &twin, &facts, &pool, &at) {
+                        Some(true) => {
+                            drew += 1;
+                            drew_by[which] += 1;
+                        }
+                        Some(false) => widened += 1,
+                        None => {}
                     }
                 }
             }
@@ -99,6 +67,58 @@ fn a_draw_hands_out_only_rows_the_whole_pass_keeps() {
         drew_by.iter().all(|&drew| drew > 100),
         "{drew_by:?} drew, by picker"
     );
+}
+
+/// Holds `engine`'s decision over `pool` against `twin`'s whole pass:
+/// `Some(true)` where it drew first, `None` for a shed.
+fn held_against_the_whole_pass(
+    name: &str,
+    engine: &Engine,
+    twin: &Engine,
+    facts: &RequestFacts<'_>,
+    pool: &[Candidate],
+    at: &str,
+) -> Option<bool> {
+    let untried = |c: &&Candidate| !facts.tried.contains(&c.id);
+    let ready = || pool.iter().filter(|c| c.health.healthy);
+    // What the pass keeps: the ready rows not tried, or
+    // every ready row when that leaves none.
+    let kept: Vec<u32> = if ready().any(|c| untried(&c)) {
+        ready().filter(untried).map(|c| c.position).collect()
+    } else {
+        ready().map(|c| c.position).collect()
+    };
+    let got = drawn(engine, facts, pool);
+    let want = whole_pass(twin, facts, pool);
+    assert_eq!(got.trace().seed, facts.seed, "{at}: the request's seed");
+    if kept.is_empty() {
+        assert_eq!(got, want, "{at}: a shed is the whole pass's own");
+        return None;
+    }
+    let pick = got.pick().unwrap_or_else(|| panic!("{at}: a pick"));
+    let drew = pick.trace.drew_first();
+    if drew {
+        assert_eq!(pick.trace.survivors.get(), None, "{at}: no count");
+    } else {
+        assert_eq!(pick.trace.survivors.get(), Some(kept.len() as u32), "{at}");
+    }
+    let (got, want) = (positions(&got), positions(&want));
+    assert!(
+        got.iter().all(|row| kept.contains(row)),
+        "{at}: {got:?} holds a row a filter refuses (kept {kept:?})"
+    );
+    let mut once = got.clone();
+    once.sort_unstable();
+    once.dedup();
+    assert_eq!(once.len(), got.len(), "{at}: a row handed out twice");
+    assert!(got.len() <= want.len(), "{at}: {got:?} against {want:?}");
+    if kept.len() == pool.len() && facts.tried.is_empty() {
+        assert_eq!(got.len(), want.len(), "{at}: every target, no row refused");
+    }
+    if name == "passthrough" {
+        assert_eq!(got, want[..got.len()], "{at}: row for row");
+    }
+    Some(drew)
 }
 
 #[test]
