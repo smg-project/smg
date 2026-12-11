@@ -7820,11 +7820,10 @@ fn a_partial_dp_report_missing_ranks_does_not_lower_pool_min_backlog() {
         "a partial DP report omitting ranks must not set pool min_backlog to 0"
     );
 
-    // Part B: Even when a pushed snapshot sets `dp_rank_count == 2` matching its
-    // two listed rows, a ready worker registered with `dp_size == Some(4)`
-    // (unranked) is still incomplete and must not enter pool baselines; once
-    // all four idle ranks (or a 1-row whole-worker `/metrics` aggregate) arrive,
-    // the holder spills onto the idle peer.
+    // Part B: Even when a pushed snapshot sets `dp_rank_count == 1` or `2`
+    // matching its listed rows, a ready worker registered with `dp_size == Some(4)`
+    // (or carrying discovered label `dp_size = "4"`) is incomplete until all
+    // four idle ranks arrive (or a whole-worker `/metrics` aggregate arrives).
     let peer_four_ranks: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://p1-dp4:8000")
             .worker_type(WorkerType::Prefill)
@@ -7842,6 +7841,29 @@ fn a_partial_dp_report_missing_ranks_does_not_lower_pool_min_backlog() {
     dp4_workers[1].increment_load();
     assert_eq!(dp4_policy.select_worker(&dp4_workers, &info), Some(0));
     dp4_workers[1].decrement_load();
+
+    // 1-of-4 pushed/ZMQ rank (not a whole-worker `/metrics` aggregate): must NOT spill.
+    let pushed_one_of_four = WorkerLoadResponse {
+        dp_rank_count: 1,
+        sampled_at: Some(now),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            sampled_at: Some(now),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    dp4_feed.publish(&HashMap::from([
+        (dp4_workers[0].url().to_string(), full_holder.clone()),
+        (dp4_workers[1].url().to_string(), pushed_one_of_four),
+    ]));
+    assert_eq!(
+        dp4_policy.select_worker(&dp4_workers, &info),
+        Some(0),
+        "a single pushed/ZMQ rank for a ready dp_size=4 worker must not lower min_backlog"
+    );
+
+    // 2-of-4 pushed rows: must NOT spill.
     let pushed_two_of_four = WorkerLoadResponse {
         dp_rank_count: 2,
         sampled_at: Some(now),
@@ -7861,7 +7883,7 @@ fn a_partial_dp_report_missing_ranks_does_not_lower_pool_min_backlog() {
     };
     dp4_feed.publish(&HashMap::from([
         (dp4_workers[0].url().to_string(), full_holder.clone()),
-        (dp4_workers[1].url().to_string(), pushed_two_of_four),
+        (dp4_workers[1].url().to_string(), pushed_two_of_four.clone()),
     ]));
     assert_eq!(
         dp4_policy.select_worker(&dp4_workers, &info),
@@ -7869,6 +7891,7 @@ fn a_partial_dp_report_missing_ranks_does_not_lower_pool_min_backlog() {
         "a pushed 2-row snapshot for a ready dp_size=4 worker must not lower min_backlog"
     );
 
+    // All 4 idle ranks: MUST spill onto worker 1.
     let full_four_ranks = WorkerLoadResponse {
         dp_rank_count: 4,
         sampled_at: Some(now),
@@ -7883,7 +7906,7 @@ fn a_partial_dp_report_missing_ranks_does_not_lower_pool_min_backlog() {
     };
     dp4_feed.publish(&HashMap::from([
         (dp4_workers[0].url().to_string(), full_holder.clone()),
-        (dp4_workers[1].url().to_string(), full_four_ranks),
+        (dp4_workers[1].url().to_string(), full_four_ranks.clone()),
     ]));
     assert_eq!(
         dp4_policy.select_worker(&dp4_workers, &info),
@@ -7891,26 +7914,73 @@ fn a_partial_dp_report_missing_ranks_does_not_lower_pool_min_backlog() {
         "publishing all four idle ranks for the dp_size=4 peer must spill the queued holder"
     );
 
-    // Part C: A 1-row whole-worker HTTP `/metrics` aggregate on a dp_size=4
-    // peer is complete and allows spilling the queued holder.
+    // Part C: Fresh policy (prefix seeded ONLY on worker 0) verifies a 1-row
+    // whole-worker HTTP `/metrics` aggregate (`whole_worker_aggregate = true`)
+    // on a dp_size=4 peer enters pool baselines and spills worker 0.
+    let http_policy = CacheAwarePolicy::with_config(launcher_defaults());
+    http_policy.init_workers(&dp4_workers);
+    let http_feed = TestFeed::attached_to(|rx| http_policy.set_load_receiver(rx));
+    dp4_workers[1].increment_load();
+    assert_eq!(http_policy.select_worker(&dp4_workers, &info), Some(0));
+    dp4_workers[1].decrement_load();
     let mut http_metrics_aggregate = backend_queue_load(0, 0, 0);
     http_metrics_aggregate.sampled_at = Some(now);
-    dp4_feed.publish(&HashMap::from([
-        (dp4_workers[0].url().to_string(), full_holder),
+    http_metrics_aggregate.whole_worker_aggregate = true;
+    http_feed.publish(&HashMap::from([
+        (dp4_workers[0].url().to_string(), full_holder.clone()),
         (dp4_workers[1].url().to_string(), http_metrics_aggregate),
     ]));
     assert_eq!(
-        dp4_policy.select_worker(&dp4_workers, &info),
+        http_policy.select_worker(&dp4_workers, &info),
         Some(1),
         "a 1-row whole-worker /metrics aggregate on a dp_size=4 peer must enter pool baselines"
+    );
+
+    // Part D: Unranked gRPC worker where `spec.dp_size` is None but
+    // `discovered_labels` carries `dp_size = "4"`: 2 idle rows stay incomplete,
+    // all 4 idle rows spill.
+    let peer_discovered_dp4: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://p1-grpc-dp4:8000")
+            .worker_type(WorkerType::Prefill)
+            .discovered_labels(HashMap::from([("dp_size".to_string(), "4".to_string())]))
+            .build(),
+    );
+    peer_discovered_dp4.set_status(WorkerStatus::Ready);
+    let grpc_dp4_workers: Vec<Arc<dyn Worker>> = vec![
+        worker_of("http://p0:8000", WorkerType::Prefill),
+        peer_discovered_dp4,
+    ];
+    let grpc_policy = CacheAwarePolicy::with_config(launcher_defaults());
+    grpc_policy.init_workers(&grpc_dp4_workers);
+    let grpc_feed = TestFeed::attached_to(|rx| grpc_policy.set_load_receiver(rx));
+    grpc_dp4_workers[1].increment_load();
+    assert_eq!(grpc_policy.select_worker(&grpc_dp4_workers, &info), Some(0));
+    grpc_dp4_workers[1].decrement_load();
+    grpc_feed.publish(&HashMap::from([
+        (grpc_dp4_workers[0].url().to_string(), full_holder.clone()),
+        (grpc_dp4_workers[1].url().to_string(), pushed_two_of_four),
+    ]));
+    assert_eq!(
+        grpc_policy.select_worker(&grpc_dp4_workers, &info),
+        Some(0),
+        "unranked worker with discovered dp_size=4 must ignore partial 2-row reports in baselines"
+    );
+    grpc_feed.publish(&HashMap::from([
+        (grpc_dp4_workers[0].url().to_string(), full_holder),
+        (grpc_dp4_workers[1].url().to_string(), full_four_ranks),
+    ]));
+    assert_eq!(
+        grpc_policy.select_worker(&grpc_dp4_workers, &info),
+        Some(1),
+        "unranked worker with discovered dp_size=4 must spill once all 4 idle rows report"
     );
 }
 
 #[test]
 fn measured_zero_queued_tokens_on_one_rank_is_not_inflated_by_reqs_fallback() {
-    // Rank 0 reports 1 waiting request with 0 measured uncached tokens alongside
-    // rank 1 reporting 1 uncached token. Worker-level fallback must read 1
-    // queued token (not 1,025) so a 512-token cache hit stays on the holder.
+    // Part A: Rank 0 reports 1 waiting request with 0 measured uncached tokens
+    // alongside rank 1 reporting 1 uncached token -> 1 queued token -> keeps
+    // 512-token hit on holder.
     let workers: Vec<Arc<dyn Worker>> = ["http://p0:8000", "http://p1:8000"]
         .into_iter()
         .map(|u| worker_of(u, WorkerType::Prefill))
@@ -7939,6 +8009,7 @@ fn measured_zero_queued_tokens_on_one_rank_is_not_inflated_by_reqs_fallback() {
                 num_running_reqs: 1,
                 num_waiting_reqs: 1,
                 num_waiting_uncached_tokens: 0,
+                waiting_uncached_tokens_known: true,
                 sampled_at: Some(now),
                 ..Default::default()
             },
@@ -7947,6 +8018,7 @@ fn measured_zero_queued_tokens_on_one_rank_is_not_inflated_by_reqs_fallback() {
                 num_running_reqs: 0,
                 num_waiting_reqs: 1,
                 num_waiting_uncached_tokens: 1,
+                waiting_uncached_tokens_known: true,
                 sampled_at: Some(now),
                 ..Default::default()
             },
@@ -7957,12 +8029,90 @@ fn measured_zero_queued_tokens_on_one_rank_is_not_inflated_by_reqs_fallback() {
     idle_peer.sampled_at = Some(now);
     feed.publish(&HashMap::from([
         (workers[0].url().to_string(), holder_report),
-        (workers[1].url().to_string(), idle_peer),
+        (workers[1].url().to_string(), idle_peer.clone()),
     ]));
 
     assert_eq!(
         policy.select_worker(&workers, &info),
         Some(0),
         "a measured 0 uncached tokens on rank 0 plus 1 token on rank 1 must not spill a 512-token hit"
+    );
+
+    // Part B: Both ranks explicitly report 0 measured uncached tokens with 1
+    // waiting request each -> 0 queued tokens (NOT 2,048) -> keeps 512-token hit.
+    let all_measured_zero = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(now),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: 0,
+                waiting_uncached_tokens_known: true,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 0,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: 0,
+                waiting_uncached_tokens_known: true,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    feed.publish(&HashMap::from([
+        (workers[0].url().to_string(), all_measured_zero),
+        (workers[1].url().to_string(), idle_peer.clone()),
+    ]));
+    assert_eq!(
+        policy.select_worker(&workers, &info),
+        Some(0),
+        "explicit measured-zero uncached tokens across all ranks must not be estimated as 2,048"
+    );
+
+    // Part C: Fleet rollup (`worker: Some(...)`) combining one reqs-only
+    // downstream worker (2 waiting, tokens absent) and one token-reporting
+    // downstream worker (1 uncached token) -> 2,049 queued tokens -> spills
+    // the 512-token hit onto the idle peer.
+    let fleet_mixed = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(now),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                worker: Some("http://downstream-a:8000".to_string()),
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_waiting_reqs: 2,
+                num_waiting_uncached_tokens: 0,
+                waiting_uncached_tokens_known: false,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                worker: Some("http://downstream-b:8000".to_string()),
+                dp_rank: 0,
+                num_running_reqs: 0,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: 1,
+                waiting_uncached_tokens_known: true,
+                sampled_at: Some(now),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    feed.publish(&HashMap::from([
+        (workers[0].url().to_string(), fleet_mixed),
+        (workers[1].url().to_string(), idle_peer),
+    ]));
+    assert_eq!(
+        policy.select_worker(&workers, &info),
+        Some(1),
+        "one downstream worker's token count in a fleet rollup must not suppress another's reqs-only queue"
     );
 }

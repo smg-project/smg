@@ -73,6 +73,7 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
             num_running_reqs: signed(record.running_requests),
             num_waiting_reqs: signed(record.waiting_requests),
             num_waiting_uncached_tokens: record.waiting_uncached_tokens.map_or(0, signed),
+            waiting_uncached_tokens_known: record.waiting_uncached_tokens.is_some(),
             num_total_reqs: signed(
                 record
                     .running_requests

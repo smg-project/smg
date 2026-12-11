@@ -135,6 +135,7 @@ pub(super) fn single_rank(snapshot: SchedulerLoadSnapshot) -> WorkerLoadResponse
     WorkerLoadResponse {
         dp_rank_count: 1,
         loads: vec![snapshot],
+        whole_worker_aggregate: true,
         ..Default::default()
     }
 }

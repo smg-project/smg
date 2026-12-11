@@ -668,6 +668,7 @@ impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapsh
             num_running_reqs: load.num_running_reqs,
             num_waiting_reqs: load.num_waiting_reqs,
             num_waiting_uncached_tokens: load.num_waiting_uncached_tokens,
+            waiting_uncached_tokens_known: false,
             num_total_reqs: load.num_total_reqs,
             num_used_tokens: load.num_used_tokens,
             max_total_num_tokens: load.max_total_num_tokens,
@@ -723,6 +724,7 @@ impl From<proto::GetLoadsResponse> for openai_protocol::worker::WorkerLoadRespon
             loads: resp.loads.into_iter().map(Into::into).collect(),
             aggregate,
             sampled_at: None,
+            whole_worker_aggregate: false,
         }
     }
 }

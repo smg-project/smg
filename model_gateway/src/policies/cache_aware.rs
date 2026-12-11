@@ -238,26 +238,53 @@ impl SpillPoolContext<'_> {
 struct FreshRankLoad {
     running_reqs: u64,
     waiting_reqs: u64,
-    waiting_uncached_tokens: u64,
+    queued_tokens: u64,
     all_fresh: bool,
     oldest_fresh_sampled_at: Instant,
     newest_fresh_sampled_at: Instant,
 }
 
-/// Maximum number of per-rank rows the load monitor retains for an unranked
-/// multi-rank worker (matching `smg_worker::value_bounds::MAX_RANKS`).
-const MONITOR_MAX_RANKS: usize = 64;
-
-/// Number of DP ranks a worker object represents: its registered `dp_size`
-/// (capped at [`MONITOR_MAX_RANKS`]) when unranked (aggregated multi-rank
-/// worker), else 1.
+/// Number of DP ranks a worker object represents: its registered `dp_size` or
+/// discovered `dp_size * attn_dp_size` width when unranked (aggregated
+/// multi-rank worker), else 1. Not capped at the monitor's 64-row bound so a
+/// truncated report stays a conservative lower bound rather than lowering pool
+/// baselines.
 #[inline]
 fn expected_dp_ranks(worker: &dyn Worker) -> usize {
-    let spec = &worker.metadata().spec;
-    match (spec.dp_rank, spec.dp_size) {
-        (None, Some(width)) => width.clamp(1, MONITOR_MAX_RANKS),
-        _ => 1,
+    let meta = worker.metadata();
+    let spec = &meta.spec;
+    if spec.dp_rank.is_some() {
+        return 1;
     }
+    if let Some(width) = spec.dp_size {
+        return width.max(1);
+    }
+    let label_width = |key: &str| -> usize {
+        spec.labels
+            .get(key)
+            .or_else(|| meta.discovered_labels.get(key))
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&w| w > 0)
+            .unwrap_or(1)
+    };
+    label_width("dp_size")
+        .saturating_mul(label_width("attn_dp_size"))
+        .max(1)
+}
+
+/// Finalize queued token-work for one worker's fresh rows: rows whose backend
+/// explicitly reported `waiting_uncached_tokens` keep their exact measured
+/// value (including 0), while rows without an explicit token presence flag use
+/// their summed positive token count if reported else
+/// `waiting_reqs * DEFAULT_MEAN_PREFILL_TOKENS`.
+#[inline]
+fn resolve_queued_tokens(known_tokens: u64, unknown_tokens: u64, unknown_waiting_reqs: u64) -> u64 {
+    let fallback_or_reported = if unknown_tokens > 0 {
+        unknown_tokens
+    } else {
+        unknown_waiting_reqs.saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
+    };
+    known_tokens.saturating_add(fallback_or_reported)
 }
 
 /// Aggregate request and waiting-queue counts over DP-rank entries sampled
@@ -273,8 +300,9 @@ fn fresh_rank_load(
         return (now.saturating_duration_since(fallback) <= max_age).then_some(FreshRankLoad {
             running_reqs: 0,
             waiting_reqs: 0,
-            waiting_uncached_tokens: 0,
-            all_fresh: report.dp_rank_count == 0 && expected_ranks <= 1,
+            queued_tokens: 0,
+            all_fresh: report.whole_worker_aggregate
+                || (report.dp_rank_count == 0 && expected_ranks <= 1),
             oldest_fresh_sampled_at: fallback,
             newest_fresh_sampled_at: fallback,
         });
@@ -282,36 +310,62 @@ fn fresh_rank_load(
     let mut fresh_count = 0usize;
     let mut running_reqs = 0u64;
     let mut waiting_reqs = 0u64;
-    let mut waiting_uncached_tokens = 0u64;
+    let mut known_tokens = 0u64;
+    let mut unknown_tokens = 0u64;
+    let mut unknown_waiting_reqs = 0u64;
     let mut oldest: Option<Instant> = None;
     let mut newest: Option<Instant> = None;
+    let is_fleet_rollup = !report.ranks_are_dp_ranks();
+    let mut fleet_groups: Vec<(Option<&str>, u64, u64, u64)> = Vec::new();
     for rank in &report.loads {
         let at = rank.sampled_at.unwrap_or(fallback).min(fallback);
         if now.saturating_duration_since(at) <= max_age {
             fresh_count += 1;
+            let rank_waiting = u64::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(0);
+            let rank_tokens = u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0);
             running_reqs = running_reqs
                 .saturating_add(u64::try_from(rank.num_running_reqs.max(0)).unwrap_or(0));
-            waiting_reqs = waiting_reqs
-                .saturating_add(u64::try_from(rank.num_waiting_reqs.max(0)).unwrap_or(0));
-            waiting_uncached_tokens = waiting_uncached_tokens.saturating_add(
-                u64::try_from(rank.num_waiting_uncached_tokens.max(0)).unwrap_or(0),
-            );
+            waiting_reqs = waiting_reqs.saturating_add(rank_waiting);
+            if is_fleet_rollup {
+                let key = rank.worker.as_deref();
+                let (dk, dut, duw) = if rank.waiting_uncached_tokens_known {
+                    (rank_tokens, 0, 0)
+                } else {
+                    (0, rank_tokens, rank_waiting)
+                };
+                if let Some(entry) = fleet_groups.iter_mut().find(|g| g.0 == key) {
+                    entry.1 = entry.1.saturating_add(dk);
+                    entry.2 = entry.2.saturating_add(dut);
+                    entry.3 = entry.3.saturating_add(duw);
+                } else {
+                    fleet_groups.push((key, dk, dut, duw));
+                }
+            } else if rank.waiting_uncached_tokens_known {
+                known_tokens = known_tokens.saturating_add(rank_tokens);
+            } else {
+                unknown_tokens = unknown_tokens.saturating_add(rank_tokens);
+                unknown_waiting_reqs = unknown_waiting_reqs.saturating_add(rank_waiting);
+            }
             oldest = Some(oldest.map_or(at, |prev| prev.min(at)));
             newest = Some(newest.map_or(at, |prev| prev.max(at)));
         }
     }
     let oldest_fresh_sampled_at = oldest?;
     let newest_fresh_sampled_at = newest?;
+    let queued_tokens = if is_fleet_rollup {
+        fleet_groups.into_iter().fold(0u64, |acc, (_, k, ut, uw)| {
+            acc.saturating_add(resolve_queued_tokens(k, ut, uw))
+        })
+    } else {
+        resolve_queued_tokens(known_tokens, unknown_tokens, unknown_waiting_reqs)
+    };
     let listed = report.loads.len();
-    // Match Grand Central's `whole()` contract (`records/mod.rs`): a single-row
-    // report (such as the HTTP `/metrics` whole-worker aggregate) is complete
-    // regardless of `dp_size`, while multi-rank reports must list every rank up
-    // to both `dp_rank_count` and `expected_ranks`.
-    let complete = report.lists_every_rank() && (listed <= 1 || listed >= expected_ranks);
+    let complete =
+        report.whole_worker_aggregate || (report.lists_every_rank() && listed >= expected_ranks);
     Some(FreshRankLoad {
         running_reqs,
         waiting_reqs,
-        waiting_uncached_tokens,
+        queued_tokens,
         all_fresh: fresh_count == listed && complete,
         oldest_fresh_sampled_at,
         newest_fresh_sampled_at,
@@ -464,23 +518,11 @@ fn effective_load(
     }
 }
 
-/// Queued token-work stated by fresh DP ranks: uses the worker's summed
-/// `waiting_uncached_tokens` whenever positive (matching
-/// `LeastLoadPolicy::queued_tokens`, so a rank that explicitly measured 0
-/// uncached tokens alongside another token-reporting rank is not inflated),
-/// falling back to `waiting_reqs * DEFAULT_MEAN_PREFILL_TOKENS` for reqs-only
-/// backends.
+/// Queued token-work stated by fresh DP ranks (resolved inside
+/// [`fresh_rank_load`]).
 #[inline]
 fn reported_queued_tokens(fresh: Option<FreshRankLoad>) -> u64 {
-    let Some(fresh) = fresh else {
-        return 0;
-    };
-    if fresh.waiting_uncached_tokens > 0 {
-        return fresh.waiting_uncached_tokens;
-    }
-    fresh
-        .waiting_reqs
-        .saturating_mul(u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
+    fresh.map_or(0, |fresh| fresh.queued_tokens)
 }
 
 /// Estimated waiting backlog in tokens for a fully-fresh reporting worker's

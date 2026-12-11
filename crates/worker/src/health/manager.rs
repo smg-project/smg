@@ -2185,6 +2185,7 @@ impl WorkerManager {
             aggregate: EngineAggregateMetricsSnapshot::from_ranks(&loads),
             loads,
             sampled_at: None,
+            whole_worker_aggregate: false,
         }
     }
 

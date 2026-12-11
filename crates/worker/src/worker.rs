@@ -1769,6 +1769,12 @@ pub struct SchedulerLoadSnapshot {
     /// Queued token-work: waiting-queue tokens not yet served from cache. 0 when
     /// the backend does not report it — callers degrade gracefully.
     pub num_waiting_uncached_tokens: i32,
+    /// Whether the backend explicitly supplied `num_waiting_uncached_tokens`
+    /// (distinguishing a measured 0 from an absent field on reqs-only backends).
+    /// Not serialized: internal to the process that decoded the record.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub waiting_uncached_tokens_known: bool,
     pub num_total_reqs: i32,
     pub num_used_tokens: i32,
     pub max_total_num_tokens: i32,
@@ -2099,6 +2105,11 @@ pub struct WorkerLoadResponse {
     #[serde(skip)]
     #[schemars(skip)]
     pub sampled_at: Option<std::time::Instant>,
+    /// True when `loads` holds a single whole-worker aggregate (for example,
+    /// scraped from HTTP `/metrics`) rather than per-rank entries.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub whole_worker_aggregate: bool,
 }
 
 impl WorkerLoadResponse {
