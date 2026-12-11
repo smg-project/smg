@@ -13,7 +13,7 @@ An admission can also set rate limits: [Rate limit tenants](rate-limit-tenants.m
 
 1. A spec lists its admissions by name, and a binding points to one.
 2. Each request has a *priority band*, a number for how urgent it is.
-   Bands up to the highest queue priority may wait, or every band if a lone queue states none.
+   Bands up to the highest queue priority may wait, or every band if the top queue states none.
 3. A request in any other band is never held: it is *placed*, which means that a worker is chosen for it, as before.
 4. The admission measures how busy the workers are, with one to four *load limits*.
 5. A request in a band that may wait is placed at once while every load limit has room for it, and no request for its model waits ahead of it.
@@ -708,7 +708,7 @@ The gateway also writes a log entry where a load limit crosses or clears, and a 
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep each queue's `timeout_ms` under that proxy's idle time. |
 | One request is larger than a load limit's whole ceiling. | By an exception, the load limit has room for it while its use is at most `reopen` times the ceiling. Until then it waits. |
 | The first held request does not fit, and smaller ones behind it in its queue would. | Under `fifo` they wait. Until the first reaches the queue's threshold, `order: first-fit` tries the queue's first 32 and `order: smallest-first` its 32 smallest. |
-| Work that nobody marked floods the workers. | A hold whose highest queue priority is below 0 never holds unmarked requests. Raise it to 0, or mark the batch work `bulk`. |
+| Work that nobody marked floods the workers. | A highest queue priority below 0 never holds unmarked requests. Raise it to 0, or mark the batch work `bulk` with it at -100 or above. |
 | A controller gives no answer. | The gateway holds a request that may wait, to its longest wait at most: it waits for an answer still due, or asks again. [Under a controller](admission.md#under-a-controller) has the exceptions. |
 | The controller's leader changes. | Gateways ask the new leader again for their held requests. It files old tickets by queue priority, then by number, ahead of new tickets in the same queue. |
 | A gateway has not asked the new leader yet. | Until it asks, another request can go ahead of its held one. New arrivals can also fill the hold: a held request that would still wait then gets 429 `policy_hold_full`. |

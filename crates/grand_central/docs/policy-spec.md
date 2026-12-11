@@ -576,7 +576,7 @@ admissions:                          # at most 16
         max:
       size:                          # the cap over all queues; default the sum of the queues' sizes
       queues:                        # required; 1 to 8
-        - priority:                  # one whole number; default every priority, in a queue that stands alone
+        - priority:                  # one whole number; unset = the top queue, one at most
           size:                      # required; the most tickets of the queue's bands
           timeout_ms:                # required; the longest that a ticket of the queue waits
           reserved_share: 0          # the share of every ceiling that the bands under the queue leave free
@@ -657,7 +657,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 | Field | What it holds | Default |
 |---|---|---|
-| `priority` | The queue's priority, a signed 32-bit integer. The reader refuses a range here. | Every priority, in a lone queue only |
+| `priority` | The queue's priority, a signed 32-bit integer. The reader refuses a range here. | Unset: the top queue, holding every priority above the others (one queue at most) |
 | `size` | The most tickets of those bands in one host, from 1 to 65535, and at most a written cap. | Required |
 | `timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | Required |
 | `reserved_share` | The share of every load limit that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
@@ -706,7 +706,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   A queue with no `priority` holds band 0 and every band above it too.
 
 - No two queues of a scheduler may state the same priority.
-  A queue that states none takes every priority and must be its scheduler's only queue.
+  One queue at most states none: the top queue, which holds every priority above the others, and every priority where it stands alone.
   A scheduler lists eight queues at the most.
 
 - The scheduler's cap bounds the tickets of every queue together.

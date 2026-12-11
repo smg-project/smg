@@ -167,15 +167,11 @@ fn a_queue_that_states_no_priority_is_the_open_top() {
 }
 
 /// A range of priorities is the reader's refusal, which names the form
-/// that replaces it: its `max`, or no `priority` for a range with none.
+/// that replaces it: its `max`, or no `priority` for a range with none. A
+/// `min` has no replacement, and an end out of a priority's range is refused.
 #[test]
 fn a_range_of_priorities_is_the_readers_refusal() {
-    let ranges = [
-        (json!({ "max": -1 }), "`priority: -1`"),
-        (json!({ "min": 0, "max": 9 }), "`priority: 9`"),
-        (json!({ "min": 0 }), "leaves `priority` out"),
-    ];
-    for (range, named) in ranges {
+    let refusal_of = |range: Value| {
         let queue = json!({ "priority": range, "size": 1, "timeout_ms": 1000 });
         let written = json!({
             "apiVersion": "smg.policy/v1",
@@ -183,12 +179,28 @@ fn a_range_of_priorities_is_the_readers_refusal() {
             "admissions": { "held": scheduled(json!({ "queues": [queue] })) }
         });
         let refused = serde_json::from_value::<PolicySpec>(written).expect_err("a range");
-        let words = refused.to_string();
+        refused.to_string()
+    };
+    let ranges = [
+        (json!({ "max": -1 }), "`priority: -1`", false),
+        (json!({ "min": 0, "max": 9 }), "`priority: 9`", true),
+        (json!({ "min": 0 }), "leaves `priority` out", true),
+        (
+            json!({ "min": 0, "max": null }),
+            "leaves `priority` out",
+            true,
+        ),
+    ];
+    for (range, named, min) in ranges {
+        let words = refusal_of(range);
         assert!(
             words.contains(named) && words.contains("no range"),
             "{words}"
         );
+        assert_eq!(words.contains("a `min` has no replacement"), min, "{words}");
     }
+    let words = refusal_of(json!({ "max": 2_147_483_648_i64 }));
+    assert!(!words.contains("`priority: 2147483648`"), "{words}");
 }
 
 /// A queue's size runs from 1 to 65535, and to the scheduler's cap where

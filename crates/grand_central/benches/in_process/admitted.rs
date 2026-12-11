@@ -844,8 +844,10 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             |last: i32| format!(r#"{{"priority":{last},"size":{waiting},"timeout_ms":1000}}"#);
         let mut queues = Vec::new();
         let mut least = None;
+        // A reserve and a right to put out need a queue under theirs; it counts toward `--queues`.
+        let lower = run.queues == 0 || run.reserve != 0 || super::waited::queue(run, 0).is_some();
         for (band, words) in &own {
-            let under = least.is_some() || run.queues == 0;
+            let under = least.is_some() || lower;
             if under && least.is_none_or(|least| least < *band) {
                 queues.push(stretch(band - 1));
             }

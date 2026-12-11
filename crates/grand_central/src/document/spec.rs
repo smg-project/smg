@@ -1944,6 +1944,8 @@ const ONE_PRIORITY: &str = "one priority, as `priority: -1`, and no range: a que
 /// What a queue holds, and how a top queue with no ceiling is written.
 const HOLDS: &str = "a queue holds its priority and every number under it, down to the next queue";
 const OPEN_TOP: &str = "a top queue with no ceiling leaves `priority` out, and holds every number above the other queues";
+const NO_MIN: &str =
+    "the lowest queue holds every number under its own, so a `min` has no replacement";
 
 /// Reads a queue's `priority`: one whole number, or none.
 fn one_priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32>, D::Error> {
@@ -1979,16 +1981,15 @@ fn one_priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32
         }
 
         // A range of the old layout: the refusal names the form that replaces it.
-        fn visit_map<A: MapAccess<'de>>(self, mut range: A) -> Result<Self::Value, A::Error> {
-            let mut max = None;
-            while let Some((end, value)) = range.next_entry::<String, i64>()? {
-                if end == "max" {
-                    max = Some(value);
-                }
-            }
-            Err(de::Error::custom(match max {
+        fn visit_map<A: MapAccess<'de>>(self, range: A) -> Result<Self::Value, A::Error> {
+            let range = Bounds::<i32>::deserialize(de::value::MapAccessDeserializer::new(range))?;
+            let form = match range.max {
                 Some(max) => format!("one priority, as `priority: {max}`, and no range: {HOLDS}"),
                 None => format!("one priority and no range: {OPEN_TOP}"),
+            };
+            Err(de::Error::custom(match range.min {
+                Some(_) => format!("{form}; {NO_MIN}"),
+                None => form,
             }))
         }
     }

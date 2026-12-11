@@ -226,7 +226,7 @@ Every other load limit refuses it.
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `priority` | integer | A signed 32-bit integer that no other queue of the scheduler states | Every priority, in a lone queue only | The queue holds its priority and every lower number above the next queue's priority. The lowest queue holds every number below its own. |
+| `priority` | integer | A signed 32-bit integer that no other queue of the scheduler states | Unset: the top queue, holding every priority above the others (one queue at most) | The queue holds its priority and every lower number above the next queue's priority. The lowest queue holds every number below its own. |
 | `size` | integer | 1 to 65535; at most the scheduler's `size` where one is written | Required | The most tickets of the queue's bands at one time, beside the scheduler's cap over every queue. |
 | `timeout_ms` | integer | 1 to 3599999 | Required | The longest that a request of the queue's bands waits. |
 | `reserved_share` | number | 0 to under 1; a scheduler's shares sum under 1; above 0 only where another queue's band lies under the queue | `0` | The share of every load limit's ceiling that the bands under the queue leave free, but for a starved ticket. |

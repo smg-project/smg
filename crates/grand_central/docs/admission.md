@@ -825,7 +825,7 @@ Decision 57 gave the block these three parts.
 
 | In the gateway's priority scheduler | The word, in a queue of `scheduler.queues` | Bounds | Default |
 |---|---|---|---|
-| A class, by `X-SMG-Priority`. | `priority` is the highest number the queue holds. The header stays the host's. | A signed 32-bit integer that no other queue of the scheduler states. | Every priority, in a lone queue only |
+| A class, by `X-SMG-Priority`. | `priority` is the highest number the queue holds. The header stays the host's. | A signed 32-bit integer that no other queue of the scheduler states. | Unset: the top queue, holding every priority above the others (one queue at most) |
 | `queue_size` | `size`: the most tickets of the queue's bands in one host. | 1 to 65535, and at most the scheduler's `size` where one is written. | Required |
 | `queue_timeout_secs` | `timeout_ms`: the longest a ticket of those bands waits. | 1 to 3599999. | Required |
 | `reserved_floor`, `reserved_per_slot` | `reserved_share`: the share of every load limit's ceiling that lower bands leave free, but for a starved ticket. | 0 to under 1. A scheduler's shares sum under 1. Above 0 only where another queue's band lies under the queue. | 0 |

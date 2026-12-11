@@ -552,8 +552,8 @@ pub(super) fn bands_of(queues: &[AdmissionQueue], queue: &AdmissionQueue) -> (i3
 }
 
 /// The queues of a scheduler, under `at`: from one to eight, each of one
-/// priority that no other queue states, or one queue alone that states
-/// none, each of a queue's words in its range, and an order that the queue
+/// priority that no other queue states, one at most stating none (the
+/// top), each of a queue's words in its range, and an order that the queue
 /// may state ([`refused_order`]). The queues' bands follow from their
 /// priorities ([`bands_of`]): no band stands in two queues, and none
 /// between two. A queue states its size and its longest wait: neither has
