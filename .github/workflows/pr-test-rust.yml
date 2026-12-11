@@ -1082,6 +1082,10 @@ jobs:
               - 'crates/engine_servicer/**'
               - 'crates/mock_worker/**'
               - 'crates/gateway_perf/**'
+              # Grand Central's perf harness holds its cell table to the switches of
+              # that crate's benches, which its test reads from their folder.
+              - 'crates/grand_central_perf/**'
+              - 'crates/grand_central/benches/**'
               - 'crates/protocols/**'
               - 'crates/worker/**'
               - 'crates/workflow/**'
@@ -1408,6 +1412,7 @@ jobs:
               ("crates/grpc_client/go/**",                       NONE),
               ("crates/mock_worker/**",                          NONE),
               ("crates/gateway_perf/**",                         NONE),
+              ("crates/grand_central_perf/**",                   NONE),
               # the Gateway API crate: the gateway does not link it yet
               ("crates/gateway_api/**",                          NONE),
               # the Grand Central crate: the gateway links it, and its engine decides
