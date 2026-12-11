@@ -15,7 +15,8 @@ use super::{
     LoadLimits, Part, Room, BETWEEN, COUNT_ONLY, FIRST, QUEUED,
 };
 use crate::{
-    engine::framework::admission::{booked::Under, put_out::Carried, BandTerms, Reach},
+    document::spec::QueuePreemptible,
+    engine::framework::admission::{booked::Under, put_out::Carried, BandTerms},
     stages::cost_terms::CostTerm,
     tracking::{
         dispatch_credit::{DispatchCredit, SentSettings},
@@ -567,7 +568,10 @@ fn an_arrival_asks_a_victim_by_the_larger_of_the_bookings_two_lacks() {
         bands,
         ..BandTerms::default()
     });
-    let words = [(true, Reach::Never), (false, Reach::BeforeFirstByte)];
+    let words = [
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ];
     let hold = Hold {
         enforce: true,
         share: 0.25,

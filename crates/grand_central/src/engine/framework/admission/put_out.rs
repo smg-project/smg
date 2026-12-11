@@ -3,7 +3,7 @@
 //! that state the right (`can_preempt`).
 //!
 //! A request is listed where it is placed, by its host's word, as far as
-//! its own queue's word reaches (`preemptible`, [`Reach`]): a queue that
+//! its own queue's word reaches (`preemptible`, [`QueuePreemptible`]): a queue that
 //! says `never`, or says nothing, has none of its requests listed. A
 //! listed request leaves the list at the first byte of its answer, at the
 //! end of its placement, or where an arrival puts it out. Under `always`
@@ -52,9 +52,10 @@ use std::{
 use parking_lot::Mutex;
 
 use super::{
-    booked::{Booked, EntryReach, Left, Under},
-    BandEntries, LoadLimitRule, LoadLimits, Part, Reach, WAITS,
+    booked::{Booked, Left, Under},
+    BandEntries, LoadLimitRule, LoadLimits, Part, WAITS,
 };
+use crate::document::spec::QueuePreemptible;
 
 /// How many locks a list stands under: a listing takes the one of its
 /// turn, so listings that come together take different ones.
@@ -505,7 +506,7 @@ pub(crate) struct List {
     /// The entries' bands, the lowest entry first, each with how far a
     /// put-out reaches into its requests (its queue's `preemptible`), and
     /// how many they are: the bounds of the classes.
-    ranges: [EntryReach; BandEntries::MOST],
+    ranges: [((i32, i32), QueuePreemptible); BandEntries::MOST],
     stated: usize,
     /// A request of a band under it may be put out, as far as its own
     /// entry's word reaches: the highest of the lowest bands of the entries
@@ -565,7 +566,7 @@ impl List {
     /// put-out reaches into them. `None` for a band that no entry names:
     /// it is of a queue that states no word of it, and no request of it is
     /// put out.
-    fn entry_of(&self, band: i32) -> Option<(usize, Reach)> {
+    fn entry_of(&self, band: i32) -> Option<(usize, QueuePreemptible)> {
         let stated = self.ranges.iter().take(self.stated);
         for (class, &((lowest, highest), reach)) in stated.enumerate() {
             if band < lowest {
@@ -593,7 +594,7 @@ impl List {
     /// the right lies wholly over it, and its own entry lets its requests
     /// be put out.
     pub(crate) fn holds(&self, band: i32) -> bool {
-        let reaches = |(_, reach)| reach != Reach::Never;
+        let reaches = |(_, reach)| reach != QueuePreemptible::Never;
         band < self.over && self.entry_of(band).is_some_and(reaches)
     }
 
@@ -651,7 +652,7 @@ impl List {
             return None;
         }
         let (class, reach) = self.entry_of(band)?;
-        if reach == Reach::Never {
+        if reach == QueuePreemptible::Never {
             return None;
         }
         let turn = self.listings.fetch_add(1, Relaxed);
@@ -665,7 +666,7 @@ impl List {
             pools,
             class: u8::try_from(class).unwrap_or(0),
             shard: u8::try_from(at).unwrap_or(0),
-            always: reach == Reach::Always && carried.is_some(),
+            always: reach == QueuePreemptible::Always && carried.is_some(),
             turn,
             carried: carried.unwrap_or_default(),
             back: OnceLock::new(),

@@ -5,8 +5,8 @@ use serde_json::{json, Value};
 
 use super::hold_of;
 use crate::{
-    document::spec::{AdmissionScheduler, QueueOrder},
-    engine::framework::admission::{BandEntries, BandTerms, Hold, Reach},
+    document::spec::{AdmissionScheduler, QueueOrder, QueuePreemptible},
+    engine::framework::admission::{BandEntries, BandTerms, Hold},
 };
 
 /// The scheduler that `written` states.
@@ -160,13 +160,16 @@ fn a_queues_word_of_its_own_requests_gives_an_entry_only_where_a_put_out_reaches
     // The upper queue states the right: it is an entry, and so is the
     // lower one, which keeps its word.
     let reached = BandEntries::of([upper, lower]).over(tops);
-    let reached = reached.putting_out([(true, Reach::Never), (false, Reach::BeforeFirstByte)]);
+    let reached = reached.putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
     assert_eq!(of("enforce", true), hold(1000, 8, reached));
 
     // Under `count-only` the right does not act: the lower queue keeps
     // nothing of its word, and is no entry.
     let counted = BandEntries::of([upper]).over(tops);
-    let counted = counted.putting_out([(false, Reach::Never)]);
+    let counted = counted.putting_out([(false, QueuePreemptible::Never)]);
     let counted = Hold {
         enforce: false,
         ..hold(1000, 8, counted)

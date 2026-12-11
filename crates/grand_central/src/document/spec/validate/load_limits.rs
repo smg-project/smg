@@ -37,7 +37,7 @@ use crate::{
         MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES,
     },
     engine::framework::{
-        admission::{put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule, Reach},
+        admission::{put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule},
         limits::Limit,
     },
     load::signals::SignalColumn,
@@ -337,13 +337,10 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
     // `enforce` alone. Where none does, nothing reaches the queue, and its
     // word keeps nothing here.
     let reach = |queue: &AdmissionQueue| {
-        if !(enforce && reached(queues, queue)) {
-            return Reach::Never;
-        }
-        match queue.preemptible {
-            QueuePreemptible::Never => Reach::Never,
-            QueuePreemptible::BeforeFirstByte => Reach::BeforeFirstByte,
-            QueuePreemptible::Always => Reach::Always,
+        if enforce && reached(queues, queue) {
+            queue.preemptible
+        } else {
+            QueuePreemptible::Never
         }
     };
     let plain = |queue: &&AdmissionQueue| {
@@ -352,7 +349,7 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
             && queue.order.unwrap_or_default() == QueueOrder::Fifo
             && queue.size == Some(queue_size)
             && !queue.can_preempt
-            && reach(queue) == Reach::Never
+            && reach(queue) == QueuePreemptible::Never
     };
     let waits = |queue: &AdmissionQueue| queue.timeout_ms;
     let own = queues.iter().filter(plain).filter_map(waits).max();

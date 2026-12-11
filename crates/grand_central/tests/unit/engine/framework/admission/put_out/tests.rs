@@ -23,16 +23,20 @@ fn entry(lowest: i32, highest: i32) -> BandTerms {
 /// and over, the bands 0 to 99, and the bands -100 to -1. The first two
 /// may put a request out. The lower two let their requests be put out as
 /// far as `reach` says.
-fn list_reaching(reach: Reach) -> Box<List> {
+fn list_reaching(reach: QueuePreemptible) -> Box<List> {
     let entries = BandEntries::of([entry(100, i32::MAX), entry(0, 99), entry(-100, -1)]);
-    let entries = entries.putting_out([(true, Reach::Never), (true, reach), (false, reach)]);
+    let entries = entries.putting_out([
+        (true, QueuePreemptible::Never),
+        (true, reach),
+        (false, reach),
+    ]);
     List::of(&entries, "model", &Weak::new()).expect("an entry states the right")
 }
 
 /// [`list_reaching`] ahead of the first byte: a request leaves the list
 /// where its first byte goes.
 fn list() -> Box<List> {
-    list_reaching(Reach::BeforeFirstByte)
+    list_reaching(QueuePreemptible::BeforeFirstByte)
 }
 
 /// A part of ten tokens.
@@ -55,7 +59,7 @@ impl Wake for Woken {
 fn entries_that_state_no_right_keep_no_list() {
     let entries = BandEntries::of([entry(100, i32::MAX), entry(0, 99)]);
     assert!(List::of(&entries, "model", &Weak::new()).is_none());
-    let reach = Reach::BeforeFirstByte;
+    let reach = QueuePreemptible::BeforeFirstByte;
     let entries = entries.putting_out([(false, reach), (false, reach)]);
     assert!(List::of(&entries, "model", &Weak::new()).is_none());
 }
@@ -65,7 +69,7 @@ fn entries_that_state_no_right_keep_no_list() {
 /// and an arrival finds nobody.
 #[test]
 fn a_queue_that_says_never_has_no_request_listed() {
-    let list = list_reaching(Reach::Never);
+    let list = list_reaching(QueuePreemptible::Never);
     for band in [99, 0, -1, -100] {
         assert!(!list.holds(band), "the band {band}");
         let listed = list.list(PART, 1, band, Carried::default());
@@ -81,7 +85,7 @@ fn a_queue_that_says_never_has_no_request_listed() {
 /// of any request put out.
 #[test]
 fn under_always_a_request_is_put_out_behind_its_first_byte_to_end() {
-    let list = list_reaching(Reach::Always);
+    let list = list_reaching(QueuePreemptible::Always);
     let sent = list.list(PART, 1, -50, Carried::default());
     let sent = sent.expect("listed");
     assert!(list.first_byte(&sent), "the byte may go");
@@ -119,7 +123,7 @@ fn under_always_a_request_is_put_out_behind_its_first_byte_to_end() {
 /// past a class whose requests all sent a byte.
 #[test]
 fn a_request_that_sent_nothing_goes_ahead_of_one_that_sent_a_byte() {
-    let list = list_reaching(Reach::Always);
+    let list = list_reaching(QueuePreemptible::Always);
     let lower = list.list(PART, 1, -50, Carried::default());
     let lower = lower.expect("listed");
     assert!(list.first_byte(&lower));
