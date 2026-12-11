@@ -703,7 +703,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   A rate limit still counts it, and may refuse it with 429.
 
 - To hold only the bands under 0, as the old layout did by default, write `priority: -1` on the queue.
-  A queue with no `priority` holds band 0 and every band above it too.
+  A lone queue with no `priority` holds band 0 and every band above it too; beside `priority: 100` it holds 101 and up.
 
 - No two queues of a scheduler may state the same priority.
   One queue at most states none: the top queue, which holds every priority above the others, and every priority where it stands alone.
