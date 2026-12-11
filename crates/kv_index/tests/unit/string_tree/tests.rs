@@ -3470,3 +3470,37 @@ fn path_from_root_status_distinguishes_live_detached_replaced_and_retry_exhauste
         "retry exhaustion on parked frame revalidation must not discard queued live siblings"
     );
 }
+
+#[test]
+fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
+    let tree = Tree::new();
+    tree.insert_text("alpha", "t1");
+    let leaf = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    // Simulate a merge Case 3 split between reparenting `leaf` to `split_node`
+    // and inserting `leaf` into `split_node.children`: `same_link` is true
+    // while `active_merges > 0`, so lookup must report `RetryExhausted` rather
+    // than falsely confirming `Detached`.
+    let split_node = Arc::new(Node {
+        children: new_children_map(),
+        text: RwLock::new(NodeText::new("al".to_string())),
+        tenant_last_access_time: new_tenant_map(),
+        parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
+        last_tenant: RwLock::new(None),
+        path_hash: AtomicU64::new(0),
+    });
+    *leaf.parent.write() = Some(Arc::downgrade(&split_node));
+    *leaf.text.write() = NodeText::new("pha".to_string());
+
+    tree.active_merges.fetch_add(1, Ordering::AcqRel);
+    PATH_LOOKUP_RETRY_OVERRIDE.with(|cell| cell.set(Some(1)));
+    assert_eq!(
+        path_from_root_status(&tree.root, &leaf, &tree.active_merges, &tree.merge_epoch),
+        PathLookup::RetryExhausted,
+        "a half-linked merge split must not be confirmed detached while a merge is active"
+    );
+    tree.active_merges.fetch_sub(1, Ordering::AcqRel);
+    assert_eq!(
+        path_from_root_status(&tree.root, &leaf, &tree.active_merges, &tree.merge_epoch),
+        PathLookup::Detached
+    );
+}

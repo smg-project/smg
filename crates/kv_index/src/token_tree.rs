@@ -601,9 +601,7 @@ impl TokenTree {
     /// Look up the live root-to-node tokens and sorted `(tenant, epoch)` pairs
     /// for `path_hash` without walking the tree from the root. Returns `None`
     /// if no live node currently owns `path_hash`, its ancestor chain was
-    /// detached or cleared, it holds no active tenants, or bounded
-    /// concurrent-split retries were exhausted (callers treat contention like
-    /// any concurrent miss).
+    /// detached or cleared, or it holds no active tenants.
     #[expect(
         clippy::type_complexity,
         reason = "matches EntriesIter::Item tuple shape directly without adding a public alias"
@@ -2148,19 +2146,21 @@ impl TokenTree {
     }
 }
 
-/// Bounded retries for [`path_from_root`] when a concurrent split reparents an
-/// edge between reading its `tokens`/`parent`/`page_key` and probing
-/// `parent.children`.
-const MAX_PATH_REBUILD_RETRIES: usize = 8;
-
 /// Reconstruct and verify the root-to-`node` token sequence by walking parent
 /// pointers upward and confirming `parent.children` still points to each node
 /// via `Arc::ptr_eq`. Reading metadata under `tokens.read()` before probing
 /// `parent.children` matches the split lock order (`parent.children` then
-/// `node.tokens.write()`). Retries on concurrent splits; returns `None` when
-/// `node` or an ancestor was detached or replaced.
+/// `node.tokens.write()`).
+///
+/// Every token split holds `parent.children.entry(page_key)` across
+/// `split_child` (updating `child.parent`/`page_key` inside `tokens.write()`
+/// before releasing the slot) and strictly shortens an ancestor edge by at
+/// least one page. Thus an unchanged `(parent, page_key)` link after a missed
+/// probe confirms detachment/replacement and returns `None` immediately, while
+/// retries only occur on real splits and are bounded by the finite page count
+/// of the path.
 fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
-    'retry: for attempt in 0..MAX_PATH_REBUILD_RETRIES {
+    'retry: loop {
         let mut edges: Vec<Vec<TokenId>> = Vec::new();
         let mut current = Arc::clone(node);
         while !Arc::ptr_eq(&current, root) {
@@ -2175,20 +2175,20 @@ fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
                 .get(&page_key)
                 .is_some_and(|child| Arc::ptr_eq(child.value(), &current));
             if !attached {
-                let same_link = current
-                    .parent
-                    .read()
-                    .upgrade()
-                    .is_some_and(|p| Arc::ptr_eq(&p, &parent))
-                    && *current.page_key.read() == Some(page_key);
-                if same_link && !parent.children.contains_key(&page_key) {
+                let same_link = {
+                    let _tokens = current.tokens.read();
+                    current
+                        .parent
+                        .read()
+                        .upgrade()
+                        .is_some_and(|p| Arc::ptr_eq(&p, &parent))
+                        && *current.page_key.read() == Some(page_key)
+                };
+                if same_link {
                     return None;
                 }
-                if attempt + 1 < MAX_PATH_REBUILD_RETRIES {
-                    std::thread::yield_now();
-                    continue 'retry;
-                }
-                return None;
+                std::thread::yield_now();
+                continue 'retry;
             }
             edges.push(edge);
             current = parent;
@@ -2199,7 +2199,6 @@ fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
         }
         return Some(path);
     }
-    None
 }
 
 /// Iterator yielded by [`TokenTree::iter_entries`]. Owns
