@@ -30,7 +30,11 @@ fn wit_mirrors() -> Vec<WitMirror> {
         WitMirror {
             record: "load",
             crate_record: load_row_record(),
-            host_only: &["resident_counted"],
+            host_only: &[
+                "resident_counted",
+                "active_kv_tokens",
+                "active_kv_tokens_counted",
+            ],
             before: &[],
             beside: &[],
         },

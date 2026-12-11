@@ -1945,6 +1945,39 @@ impl SchedulerLoadSnapshot {
         });
         self.values.iter().cloned().chain(fixed)
     }
+
+    /// Non-evictable KV tokens currently allocated on this rank for active
+    /// requests, or `None` when the rank does not report absolute KV capacity
+    /// (such as a ratio-only Prometheus scrape or a pushed record that has
+    /// never stated token counts).
+    ///
+    /// An idle rank (no running or waiting requests) holds zero active KV
+    /// tokens regardless of retained prefix cache. When the engine reports
+    /// `active_token_usage`, active tokens are derived from it so reclaimable
+    /// prefix cache is excluded; otherwise `num_used_tokens` is used directly.
+    pub fn active_kv_tokens(&self) -> Option<u64> {
+        if self.max_total_num_tokens <= 0 {
+            return None;
+        }
+        if let Some(active) = self.active_token_usage {
+            if active.is_nan() {
+                return None;
+            }
+            if self.num_running_reqs <= 0 && self.num_waiting_reqs <= 0 {
+                return Some(0);
+            }
+            let tokens = (active.clamp(0.0, 1.0) * f64::from(self.max_total_num_tokens)).round();
+            return Some(tokens as u64);
+        }
+        if self.kept.contains(LoadTelemetry::USED_TOKENS) && self.kept_used_tokens_age_ms.is_none()
+        {
+            return None;
+        }
+        if self.num_running_reqs <= 0 && self.num_waiting_reqs <= 0 {
+            return Some(0);
+        }
+        Some(u64::try_from(self.num_used_tokens).unwrap_or(0))
+    }
 }
 
 bitflags! {
@@ -2145,6 +2178,18 @@ impl WorkerLoadResponse {
     /// Total used tokens summed across all DP ranks.
     pub fn total_used_tokens(&self) -> i64 {
         self.loads.iter().map(|l| l.num_used_tokens as i64).sum()
+    }
+
+    /// Non-evictable KV tokens held by active requests summed across all DP
+    /// ranks; `None` unless the report lists every rank and every rank reports
+    /// absolute KV token data ([`SchedulerLoadSnapshot::active_kv_tokens`]).
+    pub fn total_active_kv_tokens(&self) -> Option<u64> {
+        if !self.lists_every_rank() {
+            return None;
+        }
+        self.loads.iter().try_fold(0u64, |sum, rank| {
+            Some(sum.saturating_add(rank.active_kv_tokens()?))
+        })
     }
 
     /// Whether this response carries real absolute per-rank token counts
@@ -3162,5 +3207,83 @@ mod debug_tests {
             .filter(|line| line.starts_with(|c: char| c.is_ascii_lowercase()))
             .count();
         assert_eq!(field_count, 30);
+    }
+
+    #[test]
+    fn active_kv_tokens_handles_capacity_idle_active_usage_and_partial_ranks() {
+        use super::{LoadTelemetry, SchedulerLoadSnapshot, WorkerLoadResponse};
+        // Ratio-only snapshot (no KV capacity) returns None.
+        let ratio_only = SchedulerLoadSnapshot {
+            num_running_reqs: 3,
+            num_used_tokens: 0,
+            max_total_num_tokens: 0,
+            token_usage: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(ratio_only.active_kv_tokens(), None);
+
+        // SGLang/vLLM style: active_token_usage omitted, num_used_tokens used directly.
+        let sglang_busy = SchedulerLoadSnapshot {
+            num_running_reqs: 3,
+            num_used_tokens: 136_557,
+            max_total_num_tokens: 220_783,
+            token_usage: 0.6185,
+            ..Default::default()
+        };
+        assert_eq!(sglang_busy.active_kv_tokens(), Some(136_557));
+
+        // Idle rank holds zero active KV tokens even if num_used_tokens retains cache.
+        let idle_cached = SchedulerLoadSnapshot {
+            num_running_reqs: 0,
+            num_waiting_reqs: 0,
+            num_used_tokens: 200_000,
+            max_total_num_tokens: 220_783,
+            token_usage: 0.905,
+            ..Default::default()
+        };
+        assert_eq!(idle_cached.active_kv_tokens(), Some(0));
+
+        // TokenSpeed style: active_token_usage excludes reclaimable prefix cache.
+        let tokenspeed = SchedulerLoadSnapshot {
+            num_running_reqs: 1,
+            num_used_tokens: 200_000,
+            max_total_num_tokens: 200_000,
+            token_usage: 1.0,
+            active_token_usage: Some(0.25),
+            ..Default::default()
+        };
+        assert_eq!(tokenspeed.active_kv_tokens(), Some(50_000));
+
+        // NaN active_token_usage yields None.
+        let nan_active = SchedulerLoadSnapshot {
+            active_token_usage: Some(f64::NAN),
+            ..tokenspeed.clone()
+        };
+        assert_eq!(nan_active.active_kv_tokens(), None);
+
+        // Pushed record that never stated num_used_tokens yields None even when idle.
+        let unstated_used = SchedulerLoadSnapshot {
+            num_running_reqs: 0,
+            max_total_num_tokens: 200_000,
+            kept: LoadTelemetry::USED_TOKENS,
+            kept_used_tokens_age_ms: None,
+            ..Default::default()
+        };
+        assert_eq!(unstated_used.active_kv_tokens(), None);
+
+        // Multi-rank sum requires every rank to report capacity.
+        let two_ranks = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![sglang_busy.clone(), tokenspeed.clone()],
+            ..Default::default()
+        };
+        assert_eq!(two_ranks.total_active_kv_tokens(), Some(186_557));
+
+        let partial = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![sglang_busy],
+            ..Default::default()
+        };
+        assert_eq!(partial.total_active_kv_tokens(), None);
     }
 }

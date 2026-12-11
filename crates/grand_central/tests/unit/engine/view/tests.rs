@@ -112,7 +112,7 @@ fn a_requests_facts_take_the_pinned_bytes() {
 }
 
 #[test]
-fn a_candidate_rows_fields_take_107_bytes() {
+fn a_candidate_rows_fields_take_111_bytes() {
     // The row is written once per candidate per decision, so what its
     // fields take is a cost every policy pays. The alignment leaves
     // spare bytes, so the row's size no longer says it, and a field
@@ -158,7 +158,7 @@ fn a_candidate_rows_fields_take_107_bytes() {
         key,
         engine,
     );
-    assert_eq!(ends.into_iter().max(), Some(107));
+    assert_eq!(ends.into_iter().max(), Some(111));
 }
 
 /// A request's size in blocks is its tokens over its block size: the size
@@ -336,10 +336,11 @@ fn rows_named_in_the_columns_place_read_what_each_holds() {
 
 #[test]
 fn the_load_row_holds_its_resident_count_flag_in_its_padding() {
-    // 34 bytes of fields in a row aligned to four: the flag adds no
-    // byte, and an optional row needs no tag beside it.
-    assert_eq!(size_of::<LoadRow>(), 36);
-    assert_eq!(size_of::<Option<LoadRow>>(), 36);
+    // 39 bytes of fields in a row aligned to four: both counted flags sit
+    // in the padding, an optional row needs no tag beside it, and Candidate
+    // stays 128 bytes.
+    assert_eq!(size_of::<LoadRow>(), 40);
+    assert_eq!(size_of::<Option<LoadRow>>(), 40);
 }
 
 #[test]

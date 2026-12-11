@@ -451,3 +451,50 @@ fn the_fixed_token_counts_are_offered_under_their_names() {
         [value("kv_tokens_used", "tokens", 0.0, 50)]
     );
 }
+
+#[test]
+fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
+    let now = Instant::now();
+    let mut busy = rank(3, 0, 0.62, 1_200.0, None);
+    busy.num_used_tokens = 136_557;
+    busy.max_total_num_tokens = 220_783;
+
+    let mut idle_cached = rank(0, 0, 1.0, 0.0, None);
+    idle_cached.num_used_tokens = 200_000;
+    idle_cached.max_total_num_tokens = 220_783;
+
+    let row = load_row(
+        &report(vec![busy.clone(), idle_cached]),
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (row.active_kv_tokens, row.active_kv_tokens_counted),
+        (136_557, true)
+    );
+
+    // Ratio-only rank (max_total_num_tokens == 0) leaves the row uncounted.
+    let ratio_only = rank(1, 0, 0.2, 100.0, None);
+    let mixed = load_row(
+        &report(vec![busy.clone(), ratio_only]),
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (mixed.active_kv_tokens, mixed.active_kv_tokens_counted),
+        (0, false)
+    );
+
+    // Incomplete DP report is uncounted too.
+    let mut incomplete = report(vec![busy]);
+    incomplete.dp_rank_count = 2;
+    let partial = load_row(&incomplete, Role::Decode, now, now, SignalSource::Poll);
+    assert_eq!(
+        (partial.active_kv_tokens, partial.active_kv_tokens_counted),
+        (0, false)
+    );
+}

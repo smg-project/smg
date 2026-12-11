@@ -45,6 +45,7 @@ pub fn load_row(
     let complete = report.lists_every_rank();
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
+    let mut active_kv_tokens: Option<u64> = complete.then_some(0);
     for rank in &report.loads {
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
@@ -67,6 +68,9 @@ pub fn load_row(
         resident = resident
             .zip(rank.num_resident_tokens)
             .map(|(sum, count)| sum + i128::from(count));
+        active_kv_tokens = active_kv_tokens
+            .zip(rank.active_kv_tokens())
+            .map(|(sum, count)| sum.saturating_add(count));
     }
     if role == Role::Prefill {
         live_rate = prefill_rate.unwrap_or(0.0);
@@ -88,6 +92,9 @@ pub fn load_row(
         resident_tokens: resident.map_or(0, narrow),
         // Counted when the report is complete and every rank it lists sends it.
         resident_counted: resident.is_some(),
+        active_kv_tokens: active_kv_tokens
+            .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX)),
+        active_kv_tokens_counted: active_kv_tokens.is_some(),
         report_age_ms: u32::try_from(now.saturating_duration_since(sampled_at).as_millis())
             .unwrap_or(u32::MAX),
         source,

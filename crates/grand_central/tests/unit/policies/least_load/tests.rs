@@ -1338,3 +1338,138 @@ fn decode_rows_drain_at_default_throughput_and_ignore_live_rate() {
     assert_eq!(mixed_scores[0], 1.0);
     assert_eq!(mixed_scores[1], 1.0);
 }
+
+/// Decode candidates with active KV token counts steer long-context bursts to
+/// the lighter decode peer until KV balances, price unaccounted in-transit
+/// requests at the mean active context, and fall back uniformly (including in
+/// `score_front`) when any reporting decode peer lacks active KV counts.
+#[test]
+fn decode_rows_with_active_kv_tokens_steer_long_context_bursts_and_reconcile_mixed_pools() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut heavy = candidate(0, 3);
+    heavy.role = Role::Decode;
+    heavy.load = Some(LoadRow {
+        running: 3,
+        kv_usage_permille: 619,
+        active_kv_permille: 619,
+        live_rate: 600,
+        active_kv_tokens: 136_557,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    heavy.load_sampled_at_micros = 1_000;
+
+    let mut light = candidate(1, 0);
+    light.role = Role::Decode;
+    light.load = Some(LoadRow {
+        running: 0,
+        kv_usage_permille: 0,
+        active_kv_permille: 0,
+        live_rate: 0,
+        active_kv_tokens: 0,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    light.load_sampled_at_micros = 1_000;
+
+    let pool = [heavy, light];
+    let facts = RequestFacts::default();
+    let mut scores = [0.0f32; 2];
+
+    // Light absorbs 4 consecutive 45.5k dispatches before heavy wins the 5th.
+    for dispatch in 0..4u64 {
+        ll.score(&facts, &pool, &kept(2), &mut scores);
+        assert!(
+            scores[1] > scores[0],
+            "dispatch {dispatch} must still prefer lighter decode worker: {scores:?}"
+        );
+        send_to(&ll, &pool[1], 2_000 + dispatch, 45_519);
+    }
+    ll.score(&facts, &pool, &kept(2), &mut scores);
+    assert!(
+        scores[0] > scores[1],
+        "once light reaches 182k credited tokens, heavy (136.6k) takes the 5th turn: {scores:?}"
+    );
+
+    // Unaccounted in-transit requests on decode are priced at mean active context:
+    // worker 0 has 2 reported (90k -> 45k/req) + 2 unaccounted = 180k tokens;
+    // worker 1 has 3 reported (135k) + 0 unaccounted = 135k tokens.
+    let transit_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut transit_a = candidate(0, 4);
+    transit_a.role = Role::Decode;
+    transit_a.load = Some(LoadRow {
+        running: 2,
+        kv_usage_permille: 400,
+        active_kv_permille: 400,
+        active_kv_tokens: 90_000,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let mut transit_b = candidate(1, 3);
+    transit_b.role = Role::Decode;
+    transit_b.load = Some(LoadRow {
+        running: 3,
+        kv_usage_permille: 600,
+        active_kv_permille: 600,
+        active_kv_tokens: 135_000,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let transit_pool = [transit_a, transit_b];
+    transit_ll.score(&facts, &transit_pool, &kept(2), &mut scores);
+    assert!(
+        scores[1] > scores[0],
+        "unaccounted requests must be priced at mean active context: {scores:?}"
+    );
+
+    // Mixed pool: worker 0 (2 running, 100k active KV) + worker 1 (1 running,
+    // 120k active KV) + worker 2 (ratio-only, 3 running, uncounted). Because
+    // worker 2 lacks active KV counts, all three fall back to running * p̄,
+    // so worker 1 (1 running) beats worker 0 (2 running) even though worker 1
+    // has higher active KV tokens — in both whole score and score_front(&[0, 1]).
+    let mixed_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut d0 = candidate(0, 2);
+    d0.role = Role::Decode;
+    d0.load = Some(LoadRow {
+        running: 2,
+        kv_usage_permille: 400,
+        active_kv_permille: 400,
+        active_kv_tokens: 100_000,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let mut d1 = candidate(1, 1);
+    d1.role = Role::Decode;
+    d1.load = Some(LoadRow {
+        running: 1,
+        kv_usage_permille: 400,
+        active_kv_permille: 400,
+        active_kv_tokens: 120_000,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let mut d2 = candidate(2, 3);
+    d2.role = Role::Decode;
+    d2.load = Some(LoadRow {
+        running: 3,
+        kv_usage_permille: 400,
+        active_kv_permille: 400,
+        active_kv_tokens: 0,
+        active_kv_tokens_counted: false,
+        ..LoadRow::default()
+    });
+    let mixed_pool = [d0, d1, d2];
+    let mut whole_scores = [0.0f32; 3];
+    mixed_ll.score(&facts, &mixed_pool, &kept(3), &mut whole_scores);
+    assert!(
+        whole_scores[1] > whole_scores[0] && whole_scores[0] > whole_scores[2],
+        "mixed pool must fall back uniformly to running * mean_prefill: {whole_scores:?}"
+    );
+    let mut front_scores = [0.0f32; 2];
+    let (_, word) = mixed_ll.score_front(&facts, &mixed_pool, &kept(3), &[0, 1], &mut front_scores);
+    assert_eq!(word, ScoreFront::Unsaid);
+    assert!(
+        front_scores[1] > front_scores[0],
+        "score_front must match whole pass when a ratio-only decode peer sits outside asked: {front_scores:?}"
+    );
+}
