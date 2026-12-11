@@ -67,6 +67,7 @@ use self::{
     first_fit::FirstFit,
     order::{Asks, Chooses, Look, Order, Starved},
     smallest_first::SmallestFirst,
+    spare_waiters::SpareWaiters,
     tenant_fair::TenantFair,
 };
 use super::{document::InForce, put_out, unplaced::Turn, InProcess};
@@ -91,6 +92,7 @@ mod best_fit;
 mod first_fit;
 mod order;
 mod smallest_first;
+mod spare_waiters;
 mod tenant_fair;
 #[cfg(feature = "follower")]
 pub(in crate::engine::in_process) use asked::Again;
@@ -1036,6 +1038,7 @@ struct File {
     held: FxHashMap<Arc<str>, Held>,
     /// The granted turns per gateway, for its controller session ([`Turned`]).
     turned: FxHashMap<GatewayId, Arc<Turned>>,
+    spare_waiters: SpareWaiters,
 }
 
 impl File {
@@ -1781,6 +1784,7 @@ impl File {
         for id in gone {
             if let Some((ticket, emptied)) = self.leave(id) {
                 self.left(&ticket, emptied, (TicketEnd::Client, now), rooms, now);
+                self.spare_waiters.keep(ticket.waiter);
             }
         }
     }
@@ -2069,9 +2073,9 @@ impl Tickets {
                     let booked = matches!(ticket.stands, Stands::Turned(_, Some(of)) if of == on);
                     if own && booked {
                         ticket.taken_up(room, now, asked.seed);
-                        return Admitted::Passed {
-                            booked: Some((ticket.part, ticket.pools)),
-                        };
+                        let booked = Some((ticket.part, ticket.pools));
+                        file.spare_waiters.keep(ticket.waiter);
+                        return Admitted::Passed { booked };
                     }
                     // The ask took the turn up if the ticket is the request's own: a turn,
                     // counted on the ticket's room. Any other ticket handed back is given up.
@@ -2081,6 +2085,7 @@ impl Tickets {
                         TicketEnd::Client
                     };
                     file.left(&ticket, emptied, (end, now), rooms, now);
+                    file.spare_waiters.keep(ticket.waiter);
                     if own {
                         return Admitted::Passed { booked: None };
                     }
@@ -2192,7 +2197,7 @@ impl Tickets {
         let wait = asked
             .wait_left
             .map_or(terms.queue_timeout, |left| left.min(terms.queue_timeout));
-        let waiter = Arc::new(Waiter {
+        let waiter = file.spare_waiters.take(Waiter {
             end: AtomicU32::new(0),
             wake: Notify::new(),
             deadline: now + wait,
@@ -2476,6 +2481,7 @@ impl Tickets {
         }
         if let Some((ticket, emptied)) = file.leave(id) {
             file.left(&ticket, emptied, (TicketEnd::Client, now), rooms, now);
+            file.spare_waiters.keep(ticket.waiter);
         }
     }
 
@@ -2498,6 +2504,7 @@ impl Tickets {
         if file.tickets.get(&id).is_some_and(own) {
             if let Some((ticket, emptied)) = file.leave(id) {
                 file.left(&ticket, emptied, (TicketEnd::Client, now), rooms, now);
+                file.spare_waiters.keep(ticket.waiter);
             }
         }
         true
@@ -2756,6 +2763,7 @@ impl Tickets {
                     Stands::Waiting | Stands::Closed => TicketEnd::Waited,
                 };
                 file.left(&ticket, emptied, (end, ticket.waiter.deadline), rooms, now);
+                file.spare_waiters.keep(ticket.waiter);
             }
         }
         // Capacity an evicted request left owed goes to its order first, over a load limit

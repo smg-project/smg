@@ -184,6 +184,80 @@ fn a_wait_dropped_before_any_poll_gives_its_ticket_up() {
     assert_eq!(spec.pool().booked.get(), 1, "nothing is given up twice");
 }
 
+/// A left ticket's waiter that nothing else holds goes to the next ticket.
+#[test]
+fn a_waiter_held_nowhere_else_serves_the_next_ticket() {
+    let engine = engine();
+    let spec = Spec::of(0).under(engine);
+    let now = Instant::now();
+    let first = held(
+        engine
+            .tickets
+            .admit(&asked(-100, 1), spec.pool(), &spec, now),
+    );
+    let left = Arc::as_ptr(&engine.tickets.waiter(first).expect("on file"));
+    engine.give_up(ticket(first), ReleaseReason::ClientGone);
+    // Takes the block a freed waiter would leave.
+    let squatter = Arc::new(Waiter {
+        end: AtomicU32::new(0),
+        wake: Notify::new(),
+        deadline: now,
+        seed: 0,
+        terms: Terms::default(),
+    });
+    let next = held(
+        engine
+            .tickets
+            .admit(&asked(-100, 2), spec.pool(), &spec, now),
+    );
+    let taken = engine.tickets.waiter(next).expect("on file");
+    assert_eq!(Arc::as_ptr(&taken), left);
+    assert_eq!(taken.read(), None);
+    assert_eq!(taken.hint(), 4, "by the next ticket's own seed");
+    drop(squatter);
+}
+
+/// A later ticket's turn never reaches a host still waiting on one that left.
+#[tokio::test(start_paused = true)]
+async fn a_waiter_a_host_still_holds_serves_no_later_ticket() {
+    let engine = engine();
+    let spec = Spec::of(0).under(engine);
+    let first = held(
+        engine
+            .tickets
+            .admit(&asked(-100, 1), spec.pool(), &spec, Instant::now()),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and awaits the task"
+    )]
+    let wait = tokio::spawn(engine.turn(ticket(first)));
+    tokio::task::yield_now().await;
+    engine.give_up(ticket(first), ReleaseReason::ClientGone);
+
+    let next = held(
+        engine
+            .tickets
+            .admit(&asked(-100, 2), spec.pool(), &spec, Instant::now()),
+    );
+    spec.pool().free.set(1);
+    wake(
+        &engine.tickets,
+        ADMISSION,
+        MODEL,
+        spec.pool(),
+        Instant::now(),
+    );
+    assert_eq!(stands(&engine.tickets, next), Some(Wait::Now));
+    assert_eq!(
+        wait.await.expect("the wait's task"),
+        Turn::Waited {
+            retry_after_secs: 3
+        },
+        "the first ticket's own end and hint"
+    );
+}
+
 /// The close is written to the log once, by the call that closes the
 /// step: one line of information with the requests it refuses, which are
 /// the tickets it ended. This engine's document keeps no admission, so
