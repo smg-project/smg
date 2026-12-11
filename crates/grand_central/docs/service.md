@@ -338,7 +338,7 @@ The stock image holds neither command, so the provider cannot start there: run i
   A key flag with no provider is refused.
 
 - The controller calls every worker its discovery finds with the key: the registration's reads, the health probes and the load polls of an HTTP worker.
-  A gRPC worker's every call carries it too, as `authorization: Bearer KEY`: the registration's reads, the probes, the load reads and the cache feed.
+  Every call to a gRPC worker carries it too, as `authorization: Bearer KEY`.
   A worker that a `RegisterWorker` call registered is called with none.
 
 - A registration's first call carries the key too: its reach check of `/health`, as a gateway's registration sends it.

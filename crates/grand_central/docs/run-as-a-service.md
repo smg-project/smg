@@ -344,7 +344,7 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Speak HTTP/2 over clear text to a worker of the controller's list | The gateway dials it over HTTP/1.1, also under `--upstream-http2`, unless discovery found it at an `http://` address. |
 | Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |
 | Send the controller a gateway's liveness veto of a worker | Under a controller the gateway runs no liveness check. It sends its circuit breaker's veto alone. |
-| Read cache events from an engine that asks for an API key | A controller sends no key to a worker that a `RegisterWorker` call registered, so that engine gives it no stream. |
+| Read cache events from an engine that asks for an API key | A worker a `RegisterWorker` call registered gets no key, so its engine sends no stream. |
 | Run an audit as a dry run | Not built: a dry run checks a spec as one to put in force. |
 | Ask the controller with a prompt as raw text | The controller answers `Busy`, and an SMG gateway sends hashes of the prompt in its place. |
 
