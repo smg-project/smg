@@ -183,10 +183,11 @@ pub async fn serve_with_listeners_until(
 
 /// The check every call of a worker's server passes, as an engine that asks
 /// for its API key checks it: with `key`, a call whose `authorization` is not
-/// `Bearer KEY` is refused `UNAUTHENTICATED`, in words that name no key;
-/// with none, every call passes.
+/// `Bearer KEY` is refused `UNAUTHENTICATED`, in words that name no key, and
+/// counted in `overrides`; with none, every call passes.
 fn asks_for_key(
     key: Option<&ApiKey>,
+    overrides: Arc<WorkerOverrides>,
 ) -> impl FnMut(Request<()>) -> Result<Request<()>, Status> + Clone {
     let asked = key.map(|key| format!("Bearer {}", key.0));
     move |request: Request<()>| {
@@ -197,6 +198,7 @@ fn asks_for_key(
         if sent.is_some_and(|sent| sent.as_bytes() == asked.as_bytes()) {
             Ok(request)
         } else {
+            overrides.note_key_refusal();
             Err(Status::unauthenticated("this worker asks for its API key"))
         }
     }
@@ -284,7 +286,6 @@ async fn serve_on(
             .map(|kv| kv_zmq::serve(rank.engine.clone(), kv))
     });
     let max_message_bytes = cfg.grpc_max_message_bytes;
-    let key_check = asks_for_key(cfg.grpc_api_key.as_ref());
     // The stop reaches the service's streams that have no end of their own
     // (a KV-event subscription) before the server's graceful shutdown
     // begins, which waits for every open stream.
@@ -294,6 +295,7 @@ async fn serve_on(
         let _ = stop.send(true);
     };
     let overrides = overrides_at_start(&cfg, addr.map(|a| a.port()).unwrap_or(0));
+    let key_check = asks_for_key(cfg.grpc_api_key.as_ref(), Arc::clone(&overrides));
     let wire = cfg.grpc_wire;
     let health = MockHealth {
         overrides: Arc::clone(&overrides),
@@ -3096,6 +3098,7 @@ mod tests {
         const KEY: &str = "made-up-key";
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
+        let overrides = overrides::fresh_for_port(addr.port());
         let cfg = Config {
             grpc_api_key: Some(ApiKey(KEY.to_owned())),
             ..Config::default()
@@ -3161,6 +3164,7 @@ mod tests {
             .await
             .expect("the keyed check is served");
         assert_eq!(answer.into_inner().status(), ServingStatus::Serving);
+        assert_eq!(overrides.key_refusals(), 4, "each refusal is counted");
     }
 
     /// A recorder forwards its calls unchecked, so one configured with a key

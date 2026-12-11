@@ -57,6 +57,7 @@ pub struct WorkerOverrides {
     serving: AtomicBool,
     info: Mutex<BTreeMap<String, Value>>,
     loads_polls: AtomicUsize,
+    key_refusals: AtomicUsize,
     model_info: AtomicU8,
     server_info: AtomicU8,
 }
@@ -68,6 +69,7 @@ impl WorkerOverrides {
             serving: AtomicBool::new(true),
             info: Mutex::new(BTreeMap::new()),
             loads_polls: AtomicUsize::new(0),
+            key_refusals: AtomicUsize::new(0),
             model_info: AtomicU8::new(InfoAnswer::Served as u8),
             server_info: AtomicU8::new(InfoAnswer::Served as u8),
         }
@@ -86,6 +88,15 @@ impl WorkerOverrides {
 
     pub(crate) fn note_loads_poll(&self) {
         self.loads_polls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many calls the worker refused for want of its API key.
+    pub fn key_refusals(&self) -> usize {
+        self.key_refusals.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_key_refusal(&self) {
+        self.key_refusals.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn set_serving(&self, serving: bool) {

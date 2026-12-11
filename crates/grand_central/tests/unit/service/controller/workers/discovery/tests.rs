@@ -485,13 +485,15 @@ async fn a_leading_controller_calls_a_found_grpc_worker_with_its_worker_key(
 }
 
 /// The same gRPC engine before a controller started with no worker key, or
-/// with another: every call of the registration is refused, and no row is
-/// written.
+/// with another: the engine refuses the registration's calls, and no row
+/// stands once the controller has stopped.
 #[tokio::test]
 async fn a_controller_without_the_worker_key_registers_no_grpc_worker_that_asks_for_it(
 ) -> Result<(), Box<dyn Error>> {
     for credential in [None, Some(Credential::for_test("another-key"))] {
         let (url, _stop, _engine) = engine_asking("served", Some(KEY)).await;
+        let port = url.rsplit(':').next().and_then(|port| port.parse().ok());
+        let engine = mock_worker::overrides::for_port(port.ok_or("the engine's port")?);
         let url = url.replacen("http://", "grpc://", 1);
         let file = ManifestFile(tempfile::tempdir()?);
         file.publish(&[url.as_str()])?;
@@ -505,14 +507,14 @@ async fn a_controller_without_the_worker_key_registers_no_grpc_worker_that_asks_
             let _ = stopped.await;
         });
         let passes = async {
-            // Long enough for the registration's first run and its retries.
-            time::sleep(PASS * 4).await;
-            let row = objects.read_row_under(&url);
+            let refused = until(SERVED, || (engine.key_refusals() > 0).then_some(())).await;
             let _ = stop.send(());
-            row
+            refused
         };
-        let (served, row) = tokio::join!(serve, passes);
+        let (served, refused) = tokio::join!(serve, passes);
         served?;
+        assert!(refused.is_some(), "the engine refused no call");
+        let row = objects.read_row_under(&url);
         assert!(row.is_none(), "a row stands for the worker: {row:?}");
     }
     Ok(())
