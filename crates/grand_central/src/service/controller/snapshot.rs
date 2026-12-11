@@ -1,246 +1,33 @@
-//! The operators' snapshot (`docs/design-controller.md`, "On main, call
-//! by call"): the control scope's read of
-//! what this replica holds, a slice at a time, under the header every
-//! snapshot carries. This build serves the contract's nine slices: the
-//! worker rows, their health, their load reports, the leases in flight,
-//! the spec's status, the plugins, the gateways, the cache index's
-//! summary, and where the sessions a call asks are pinned.
+//! The operators' snapshot (`docs/design-controller.md`, "On main, call by call"): what this
+//! replica holds, a slice at a time, under the header every snapshot carries. Nine slices: the
+//! worker rows, their health and load reports ([`rows`]), the leases in flight ([`lease_rows`]),
+//! the spec's status, the plugins ([`plugin_rows`]), the gateways ([`gateway_rows`]), the cache
+//! index's summary ([`kv_summary`]) and where the session keys asked are pinned ([`session_rows`]).
 //!
-//! **A request that names no slice asks for every one.** The sessions
-//! slice tells the keys a call states, so such a request is told the keys
-//! it states, and no session row where it states none. A slice this
-//! replica cannot tell is refused by its name, never answered empty: an
-//! empty slice reads as a controller that holds nothing of the kind. So
-//! a request that names no slice is refused where one that names that
-//! slice is: by a controller with no spec source, for the spec's status,
-//! and by a standby, for its leader's own state.
+//! A request that names no slice asks for every one, the sessions slice by the keys it states
+//! ([`asked`]). It is refused where one that names a refused slice is: by a controller with no spec
+//! source, for the spec's status, and by a standby, for its leader's own state.
 //!
-//! **A standby that is synced with its leader's log serves four slices**:
-//! the worker rows, the spec's status, the plugins and the cache index's
-//! summary. The rows and the status are its leader's, as the log told
-//! them. The plugins are the ones its own catalog was handed, and the
-//! summary is of its own tables. The other five are its leader's own
-//! state, which no entry of the log carries: a request that names one is
-//! refused whole, by the slices' names
-//! ([`SnapshotQuery::refused_by_a_standby`]). A standby that answered one
-//! would tell what it holds itself: the health of a worker nobody there
-//! observed, and no report, no lease and no session.
+//! A standby synced with its leader's log serves four slices: the worker rows and the spec's
+//! status as the log told them, the plugins its own catalog was handed and its own tables'
+//! summary. The other five are its leader's own state, which no entry of the log carries: a
+//! request that names one is refused whole ([`SnapshotQuery::refused_by_a_standby`]).
 //!
-//! One answer of zeros is not that refusal's case. The cache index's
-//! summary reads five zeros for a holder of worker objects that was handed
-//! no KV tables. The stock controller hands its holder the tables, so its
-//! zeros say an index that holds nothing. A host that hands none reads the
-//! same zeros, and they say nothing of an index.
+//! The answer is redacted ([`snapshot`]). Identifiers in clear are an admin's to ask and this
+//! build holds no role, so that request is refused by its name, never answered redacted in
+//! silence. Each slice's rows are bounded by the caller's `limit` and, but for the session rows,
+//! by bytes, so the answer fits a frame; `truncated` says a bound left a row out. No standby is
+//! restored from the answer: redacted, and cut where a bound bit, it names no place of the log.
 //!
-//! The answer is redacted ([`snapshot`]). Identifiers in clear are
-//! an admin's to ask and this build holds no role, so that request is
-//! refused by its name: it is never answered redacted in silence.
+//! One snapshot is taken at a time, off the runtime's workers ([`in_turn`]). The rows come by
+//! one of three roads ([`read`]).
 //!
-//! The rows are bounded twice: by the caller's `limit`, and by the bytes
-//! of a watch's page whatever the caller asked, so the answer fits a frame.
-//! `truncated` says that a bound left a row out. The rows come in the order
-//! of their registration keys, so a cut answer names the same rows at each
-//! call while the rows stand.
-//!
-//! The health and the loads slices tell of the workers the worker rows
-//! name: the same models, the same order, the same limit. A health row is
-//! what a decision reads of the worker object at the take
-//! ([`records::object_stated`]), with the count of the gateways whose veto
-//! stands on the worker; the worker rows keep the status the log told. A
-//! load sample is the worker's report as a decision's record states it
-//! ([`load_row`]): the report's ranks summed, aged at the take. A worker
-//! the load monitor holds no report of has none. A row whose object left
-//! since the rows were read is in neither slice: a worker row with no
-//! health row means that, and never a cut.
-//!
-//! A health row's `probe_failures` is the worker object's own count of
-//! failed probes in a row. Its `since_ms` is how long the worker's status
-//! has stood at this replica, at least ([`health_row`]).
-//!
-//! **One page's bytes bound a worker's parts together** ([`rows`]): its
-//! worker row, its health row and its sample are measured as one row, so
-//! the answer fits a frame whatever slices are asked, and every slice asked
-//! ends at the same worker.
-//!
-//! The two slices are this replica's own state since it took the lead: its
-//! load monitor's reports, the vetoes its sessions told, its engine's
-//! verdicts. None of it is the log's: a standby serves the worker rows,
-//! and these two slices do not ride along.
-//!
-//! **The leases slice tells each side in flight**: a side that is issued
-//! or dispatched, a row a side, so a pair's lease is two rows of one id. A
-//! side that is chosen, completed or released is not told. The rows come
-//! the longest on file first ([`MemoryStore::longest_on_file`]), and a cut
-//! keeps those. With models named, they are the sides on the workers that
-//! serve one.
-//!
-//! [`LEASE_ROWS`] rows and half a page's bytes bound the slice apart from
-//! the worker rows, so the answer fits a frame with both asked. The leases
-//! are this replica's own state too: no entry of the log carries a lease.
-//!
-//! **The gateways slice tells each gateway the presence table holds**
-//! ([`gateway_rows`]): one whose session stands, and one inside its grace
-//! period. The rows come by the gateways' names, bytewise, and `limit`
-//! keeps the first of that order. A quarter of a page's bytes bounds the
-//! slice ([`GATEWAYS_BYTES`]). Models name no gateway: the slice tells
-//! every gateway whatever models are asked.
-//!
-//! A row's `leases` counts the gateway's leases on file at this replica
-//! with a side in flight ([`MemoryStore::in_flight_by_gateway`]). A pair's
-//! lease counts one, where the leases slice tells it as two rows of one
-//! id. Each file keeps that count as its leases are filed and end, so the
-//! slice reads no lease for it.
-//!
-//! The gateways are this replica's own state too: no entry of the log
-//! carries a presence row. On a standby the leases and the gateways do not
-//! ride along either.
-//!
-//! **The plugins slice tells each plugin this replica's catalog was
-//! handed** ([`plugin_rows`]): its name, the digest of the bytes it was
-//! loaded from, what stands of it, its traps, its budget hits, its
-//! declines and whether its breaker is open. The rows come in the order
-//! the host handed the plugins over, which stands while the process does,
-//! and `limit` keeps the first of that order. A sixteenth of a page's
-//! bytes bounds the slice ([`PLUGINS_BYTES`]). Models name no plugin: the
-//! slice tells every plugin whatever models are asked.
-//!
-//! The stock controller hands its catalog no plugin, so its slice is
-//! empty, and that is true of it. A row's `state` is empty in this build:
-//! a plugin can be asked for no dump yet.
-//!
-//! The plugins are this replica's own, a standby's too: each replica
-//! loads its own, and a row's counts are of the decisions this replica
-//! made. The read takes no lock and waits for no decision ([`Shown`]).
-//!
-//! **The cache index's summary is five counts and no row**
-//! ([`kv_summary`]): the indexes the workers' cache events write, their
-//! rows, their blocks, and how many rows are live or resyncing. With models
-//! named it tells those models' indexes. It never sets `truncated`. Each
-//! replica's streams feed its own tables, a standby's too: the summary is
-//! what this replica's streams wrote, and no entry of the log carries a
-//! block.
-//!
-//! **The sessions slice tells where the keys a call asks are pinned**
-//! ([`session_rows`]), and never the table, which holds up to 4,194,304
-//! keys. A call asks [`SESSION_KEYS`] keys at most, each a session's value
-//! (`session_keys`). The slice named with no key is refused by that
-//! field's name, and so are keys stated beside other slices' names: an
-//! empty slice would read as a controller that holds no pin. A request
-//! that names no slice asks this one by the keys it states.
-//!
-//! A key tells one row for each pin a decision at the take finds: its
-//! preferred worker first, its failover behind it. A key the table does
-//! not hold tells none, and neither does one past its end or one that
-//! holds no pin. The rows come in the order the keys are asked, a key
-//! asked twice told once, and `limit` keeps the first of them. A row
-//! measures 30 bytes at its largest, so the 256 rows of a call are under
-//! 8 KiB and no bound of bytes cuts them.
-//!
-//! A row's `idle_ms` counts from the last decision that read its key. Its
-//! `dp_rank` is the rank its worker's row states, and 0 where that worker
-//! left: a pin stands for a time behind its worker. Its `model` reads
-//! empty: the table keeps a session's value, which holds its model's name
-//! no more. Models name no session: the slice tells each key asked
-//! whatever models are asked. The pins are this replica's own state too:
-//! no entry of the log carries one.
-//!
-//! The rows come by one of three roads ([`read`]). A cut kept at the log's
-//! last watched write is shared with no copy, as a watch's start shares it
-//! ([`Feed::rows_at_head`](super::workers::watch_workers::Feed::rows_at_head)).
-//! Where another call is let in or a watch is open, the first read at a
-//! place cuts every row from the worker objects and keeps the copy, and
-//! each read that starts there shares it: calls that come together take the
-//! holder's turn once a write, as watches do. A call with no limit and no
-//! models takes that road too, alone or not: it would copy every row
-//! anyway, and a call let in while it runs shares the copy. The last call
-//! out lets the copy go where no watch is open to share it
-//! ([`Readers::snapshot`]): a copy of every row is held only while a reader
-//! can share it. Any other call that is alone with no watch open reads the
-//! rows it may tell and keeps nothing ([`Objects::rows_serving`]): its
-//! limit's worth, or every row its models serve where it states no limit.
-//!
-//! A copy holds two locks, one after the other taken. The holder's turn
-//! is held for the rows: a registration call's write, a standby's applier
-//! and a door's read of a row wait for the copy there. The store's
-//! membership lock is held inside it for the log's place and one status a
-//! row: a status tell and the store's other writes of that lock wait for
-//! that alone. No decision takes either. Whatever waits does so on the
-//! thread that brought it.
-//!
-//! The health and the loads slices take two more, each alone and neither
-//! under another. The store's health lock is held for one pass over the
-//! standing vetoes: a session's veto frame waits there, and no decision
-//! takes that lock. The holder's entries are read under their lock, shared,
-//! for one object at a time and once a row, whichever of the two slices is
-//! asked. A row's writer waits for one object's read, and the readers of
-//! the entries, a list's columns among them, share it.
-//!
-//! **The leases and the gateways slices take a lock a decision takes**:
-//! the turn of each file of leases, one file at a time. The leases slice
-//! holds it for one pass over a bounded part of the file. The gateways
-//! slice reads no lease. It holds the turn for one lookup a gateway it
-//! tells, in the count the file keeps, 4,096 gateways a hold at most.
-//!
-//! That file's deciding thread waits for the hold at its next issue, as
-//! does a session's frame that is applied in place, and nothing of another
-//! file waits. The call is an operator's: no timer, no watch and no health
-//! read asks either slice.
-//!
-//! A call that asks both slices takes each file's turn twice, one after
-//! the other and never both at once. The two slices of one answer are read
-//! at two instants: a lease that ends between them stands in one and not
-//! in the other.
-//!
-//! A file past the bound of a pass is read that far for the leases, and
-//! the answer says `truncated`. Each call reads from the table's start, in
-//! the table's order, and no call goes on where another stopped. That
-//! order is no order of age. The rows are then the longest on file of the
-//! part read: a side in the rest is not told, however long it waits. A
-//! gateway's count is kept and not read from the leases: it is whole
-//! whatever a file holds, and sets no `truncated`.
-//!
-//! The lease rows name their gateways from the presence table, behind the
-//! last file's turn. Its lock is taken once for each gateway among the
-//! rows, for one row's name.
-//!
-//! The gateways slice takes that lock once, and one lock more behind it,
-//! neither under another. The presence table's is held for a copy of each
-//! row's plain fields. A `Hello`, a session's end, a veto frame, a
-//! `SpecAck`, the table's sweep and a read of the spec's acknowledgements
-//! wait there. So does a decide stream at its open, and at its first
-//! request under a new term.
-//!
-//! That read applies the take's rule first, as a `Hello`, a decide
-//! stream's read and the sweep do: behind a take it starts each gone
-//! gateway's period again. Then it copies and writes nothing.
-//!
-//! The lock of the open decide streams' counts is held for a copy of them:
-//! a decide stream's open and its end wait there. No decision of a placed
-//! stream takes either lock. The files' turns come behind both, for the
-//! counts of the gateways the limit keeps. The rows are ordered, built and
-//! measured under no lock.
-//!
-//! The summary takes the KV tables' table lock for one copy of the lanes'
-//! ids and nothing else. Then it finds a lane under that lock and reads it
-//! under the lane's own, a lane at a time and never one under the other. A
-//! request decided under a document that reads a block takes that table
-//! lock once, for its model's block size: it can wait for the one copy. A
-//! cache event's batch waits for one lane's read.
-//!
-//! **The sessions slice takes a lock a decision takes too**: the lock of
-//! the session table's shard that holds a key, for one lookup, a key at a
-//! time. A decision of a key in that shard waits for that lookup. The read
-//! writes nothing: no key's idle time is renewed, no entry is made and no
-//! sweep runs. The ranks are read behind the last lookup, off the holder's
-//! entries, under their lock, shared.
-//!
-//! **One snapshot is taken at a time, off the runtime's workers**
-//! ([`in_turn`]): one operator's copy is made at a time, and the take itself
-//! holds no thread a stream of the listener runs on. A watch's open and a
-//! standby's base copy by themselves, in no turn.
-//!
-//! No standby is restored from the answer: redacted, and cut where a bound
-//! bit, it names no place of the log.
+//! # Invariants
+//! - A slice this replica cannot tell is refused by its name, never answered empty: an empty
+//!   slice reads as a controller that holds nothing of the kind.
+//! - The worker rows come in the order of their registration keys, so a cut answer names the
+//!   same rows at each call while the rows stand.
+//! - A copy of every row is held only while a reader can share it ([`Readers::snapshot`]).
 
 use std::{
     sync::Arc,
@@ -300,35 +87,24 @@ const NO_SOURCE: &str =
 /// call past them is told to ask again.
 pub(crate) const SNAPSHOTS_WAITING: usize = 32;
 
-/// The lease rows one answer holds at most, whatever is asked. A row
-/// measures 346 bytes at its largest, with a gateway's name of 253 bytes
-/// and every number at its widest: 3,000 such rows are under
-/// [`LEASES_BYTES`].
+/// The lease rows one answer holds at most, whatever is asked: a row measures 346 bytes at its
+/// largest (a 253-byte gateway name), so 3,000 rows are under [`LEASES_BYTES`].
 const LEASE_ROWS: usize = 3_000;
 
-/// The bytes the lease rows of one answer measure at most: half a page's.
-/// A page of worker rows with their health and their loads, the leases and
-/// the spec's status together stay under the 4 MiB of a frame.
+/// The lease rows' bytes at most, half a page's: a page of worker rows with their health and
+/// loads, the leases and the spec's status together stay under a frame's 4 MiB.
 const LEASES_BYTES: usize = snapshot::PAGE_BYTES / 2;
 
-/// The bytes the gateway rows of one answer measure at most: a quarter of
-/// a page's. A page of worker rows with their health and their loads is
-/// 2 MiB, the leases 1 MiB, the gateways 512 KiB and the plugins 128 KiB
-/// ([`PLUGINS_BYTES`]). That leaves 384 KiB of a frame's 4 MiB to the
-/// spec's status, the session rows, the header and a first worker row
-/// past its page.
+/// The gateway rows' bytes at most, a quarter page's (512 KiB): with a 2 MiB page, 1 MiB of leases
+/// and 128 KiB of plugins, 384 KiB of a 4 MiB frame is left for the rest and one row past a page.
 const GATEWAYS_BYTES: usize = snapshot::PAGE_BYTES / 4;
 
-/// The bytes the plugin rows of one answer measure at most: a sixteenth
-/// of a page's, 128 KiB. A row measures 182 bytes under a name of 63
-/// bytes with every number at its widest: 720 such rows are under the
-/// bound. No rule bounds a plugin's name, so the bound is of bytes and
-/// cuts whatever a name measures.
+/// The plugin rows' bytes at most, a sixteenth page's (128 KiB: 720 rows of 63-byte names fit).
+/// No rule bounds a plugin's name, so the bound is of bytes and cuts whatever a name measures.
 const PLUGINS_BYTES: usize = snapshot::PAGE_BYTES / 16;
 
-/// The session keys one call asks at most. A key tells two rows at most,
-/// and a row measures 30 bytes at its largest: the rows of a call are
-/// under 8 KiB.
+/// The session keys one call asks at most: a key tells two rows at most, of 30 bytes at their
+/// largest, so the rows of a call are under 8 KiB.
 pub(crate) const SESSION_KEYS: usize = 128;
 
 /// Whether `slice` tells a leader's own state, which no entry of the log
@@ -360,7 +136,7 @@ fn names(keep: impl Fn(Slice) -> bool) -> String {
 /// Takes a snapshot off the runtime's workers, in the turn of `readers`
 /// ([`Readers::snapshot`]), which is held until the take ends. The
 /// readers let their kept cut go when the last place goes back, including
-/// where a caller leaves while it waits.
+/// where a caller leaves while it waits. A watch's open and a standby's base copy take no turn.
 pub(super) async fn in_turn<T: Send + 'static>(
     readers: &Arc<Readers>,
     take: impl FnOnce() -> T + Send + 'static,
@@ -390,10 +166,8 @@ pub(crate) struct SnapshotQuery {
     plugins: bool,
     gateways: bool,
     kv_index: bool,
-    /// The keys asked of the sessions slice, each once and in the
-    /// request's order. None where the slice is not asked: the slice named
-    /// with no key is refused ([`session_keys`]), and a request that names
-    /// no slice asks it by the keys it states ([`asked`]).
+    /// The keys asked of the sessions slice, each once and in the request's order; none where
+    /// the slice is not asked ([`session_keys`]).
     sessions: Vec<Session>,
     rows: WorkerRowsQuery,
 }
@@ -464,14 +238,11 @@ impl SnapshotQuery {
     }
 }
 
-/// The keys `stated` ask of the sessions slice, each once and in their
-/// order, or the refusal by the field's name: the caller's error.
-/// `sliced` says whether the request asks the slice: it names it, or it
-/// names no slice and states a key ([`asked`]). The slice named with no
-/// key is refused, and so are keys stated beside other slices' names: no
-/// other slice reads them, and an answer with no session row would read
-/// as a controller that holds no pin. A call asks [`SESSION_KEYS`] keys at
-/// most, and 0 is no session's value.
+/// The keys `stated` ask of the sessions slice, each once and in their order, or the refusal by
+/// the field's name: the caller's error. `sliced` says whether the request asks the slice. The
+/// slice named with no key is refused, and so are keys stated beside other slices' names: no other
+/// slice reads them, and an answer with no session row would read as a controller that holds no
+/// pin. A call asks [`SESSION_KEYS`] keys at most, and 0 is no session's value.
 fn session_keys(stated: &[u64], sliced: bool) -> Result<Vec<Session>, Status> {
     let refused = |why: &str| Err(Status::invalid_argument(format!("session_keys: {why}")));
     match (sliced, stated.len()) {
@@ -554,17 +325,17 @@ pub(crate) fn asked(request: proto::SnapshotRequest) -> Result<SnapshotQuery, St
     })
 }
 
-/// The rows of one take, by the cheapest road that keeps calls that come
-/// together at one copy a write. The readers of the feed say whether the
-/// take shares a cut ([`Readers::cut`]): one kept at the log's head, with
-/// no copy, or the one taken and kept where another call is let in or a
-/// watch is open. A call with no limit and no models shares it too: it
-/// would copy every row anyway, and a call let in while it runs shares the
-/// copy. Any other call that is alone with no watch open reads the rows it
-/// may tell and keeps nothing. Each read is the worker objects': their
-/// holder cuts it. Where the leases are asked by models the lone read
-/// keeps to no limit: every row that serves a model is read, for the set
-/// of the leases' workers ([`serving`]).
+/// The rows of one take, by the cheapest road that keeps calls that come together at one copy a
+/// write ([`Readers::cut`]):
+/// - a cut kept at the log's last watched write, shared with no copy;
+/// - where another call is let in, a watch is open, or the call has no limit and no models: a cut
+///   of every row, kept, and shared by each read that starts there;
+/// - else the rows the call may tell, kept nowhere ([`Objects::rows_serving`]): its limit's worth,
+///   or with no limit where the leases are asked by models, for their workers ([`serving`]).
+///
+/// A copy holds the holder's turn for the rows (a registration write, a standby's applier and a
+/// door's read of a row wait there), and inside it the store's membership lock for the log's
+/// place and one status a row. No decision takes either.
 pub(crate) fn read(
     asked: &SnapshotQuery,
     readers: &Readers,
@@ -583,22 +354,17 @@ pub(crate) fn read(
     Rows::Told(rows, serving)
 }
 
-/// The snapshot `asked` for, as this replica holds it at `now` under
-/// `term`: the header, then each slice asked. The rows are `read`'s. It is
-/// called once where the worker rows, their health or their loads are
-/// asked, or the leases by models, and never else: the slices tell of one
-/// read. The leases are read first ([`lease_rows`]), and the gateways last
-/// ([`gateway_rows`]): they read no worker row. The cache index is summed
-/// behind them ([`kv_summary`]), and reads no worker row either. Nor do the
-/// sessions, read behind the gateways ([`session_rows`]), and the plugins,
-/// read off the catalog the generations validate over ([`plugin_rows`]).
+/// The snapshot `asked` for, as this replica holds it at `now` under `term`: the header, then
+/// each slice asked. `read` is called once where the worker rows, their health or their loads
+/// are asked, or the leases by models, and never else: the slices tell of one read. The leases
+/// are read after `read` and ahead of [`rows`]; the gateways, sessions, plugins and cache index
+/// read no worker row.
 ///
-/// The spec slice of a controller with no spec source is refused ahead of
-/// the turn ([`SnapshotQuery::sourced`]), and the take keeps its own read
-/// of the source, before a row is copied. The header's generation is the
-/// spec slice's own where that slice is told: one read. The answer names
-/// no place of the log, no id table and no document: it is no base a
-/// standby starts from.
+/// The handler refuses the spec slice of a controller with no spec source ahead of the turn
+/// ([`SnapshotQuery::sourced`]); the take keeps its own read of the source, before a row is
+/// copied, and the header's generation is that read's where the spec slice is told.
+/// With both the leases and the gateways asked, each lease file's turn is taken twice, never both
+/// at once: a lease that ends between the two reads stands in one slice and not in the other.
 pub(crate) fn taken(
     asked: &SnapshotQuery,
     term: u64,
@@ -661,18 +427,11 @@ pub(crate) fn taken(
     })
 }
 
-/// The rows of the sessions slice: where each key asked is pinned at
-/// `now`, by the store's engine's session table. A key tells one row for
-/// each pin a decision at that instant finds, its preferred worker first.
-/// A key that holds no pin there tells none. The rows come in the keys'
-/// order, the caller's limit of them at most, and whether the limit left a
-/// row out comes with them. No key asked reads nothing and takes no lock.
-///
-/// Each key takes its shard's lock of the table for one lookup, which
-/// writes nothing ([`SessionTable::told_at`]). The ranks are read behind
-/// the last lookup, off the holder's entries ([`session_row`]).
-///
-/// [`SessionTable::told_at`]: crate::engine::SessionTable::told_at
+/// The sessions slice: one row for each pin a decision at `now` finds for a key asked, preferred
+/// worker first, in the keys' order and whatever models are asked; a key with no pin tells none.
+/// The caller's limit cuts the rows (the bool says so); no key asked takes no lock. Each key holds
+/// its shard's lock for one lookup that writes nothing, no renewal, entry or sweep
+/// ([`told_at`](crate::engine::SessionTable::told_at)); a decision of a key there waits for it.
 fn session_rows(
     asked: &SnapshotQuery,
     held: &Held<'_>,
@@ -697,12 +456,10 @@ fn session_rows(
     (rows, short)
 }
 
-/// A pin of the session `key` on the worker `pin`, as the sessions slice
-/// tells it: `idle_micros` is the time since a decision last read the key.
-/// The rank is the one the worker's row states, read off the holder's
-/// entry of it, and 0 where the holder holds none: the worker left, and
-/// its pin stands for a time behind it. The model reads empty: the table
-/// keeps the session's value alone.
+/// A pin of the session `key` on the worker `pin`: `idle_micros` is the time since a decision last
+/// read the key. The rank is the worker's row's, read off the holder's entries under their shared
+/// lock after the last lookup, and 0 where the worker left (a pin stands for a time behind it).
+/// The model reads empty: the table keeps the session's value alone.
 fn session_row(
     key: Session,
     pin: WorkerId,
@@ -720,14 +477,10 @@ fn session_row(
     }
 }
 
-/// The cache index's summary: the indexes of the models asked, and every
-/// index where none is asked, as the worker objects' KV tables sum them.
-/// Five counts and no row: no bound cuts it, and it never says
-/// `truncated`. A holder that was handed no tables tells five zeros.
-///
-/// The tables' table lock is held for one copy of the lanes' ids. Then each
-/// lane is found under it and read under the lane's own lock, with the
-/// table's free.
+/// The cache index's summary of the models asked, every index where none is asked: five counts
+/// and no row, so no bound cuts it and it never says `truncated`. A holder that was handed no KV
+/// tables tells five zeros, as an index that holds nothing does. The locks are
+/// `KvTables::summary`'s: never a lane's lock under the table's.
 fn kv_summary(asked: &SnapshotQuery, held: &Held<'_>) -> proto::KvIndexSummary {
     let tables = held.objects.kv_tables();
     let summed = tables.map(|tables| tables.summary(&asked.rows.models));
@@ -741,21 +494,18 @@ fn kv_summary(asked: &SnapshotQuery, held: &Held<'_>) -> proto::KvIndexSummary {
     }
 }
 
-/// The rows of the gateways slice: each gateway the presence table holds
-/// at `now`, by its name, bytewise. They are the caller's limit of them at
-/// most, and they stop short of [`GATEWAYS_BYTES`] whatever a name
-/// measures. Whether a bound left a gateway out comes with them. Models
-/// name no gateway.
+/// The gateways slice: each gateway the presence table holds at `now` (current or in its grace
+/// period), by its name bytewise, whatever models are asked. The caller's limit and
+/// [`GATEWAYS_BYTES`] cut the rows, and the bool says so. A row's `leases` sums the counts the
+/// lease files keep, a pair's lease counting once: no lease is read and no count cuts the answer.
 ///
-/// Two locks are taken, each alone: the table's for a copy of its rows'
-/// plain fields ([`Gateways::seen`]), then the open decide streams'
-/// ([`Streams::held`]). The rows are ordered behind both.
-///
-/// Then the leases in flight of the gateways the limit keeps are read
-/// ([`MemoryStore::in_flight_by_gateway`]): each file's turn alone, for one
-/// lookup a gateway in the count the file keeps. No lease is read, and no
-/// count cuts the answer. Where the limit keeps no gateway, no turn is
-/// taken. The rows are built and measured behind the last turn.
+/// # Invariants
+/// - Locks one at a time: the presence table's for a copy of its rows' plain fields
+///   ([`Gateways::seen`]), then the open decide streams' ([`Streams::held`]).
+/// - Then each lease file's turn alone, for the counts of the gateways the limit keeps
+///   ([`MemoryStore::in_flight_by_gateway`]); no turn where it keeps none.
+/// - The rows are ordered, built and measured under no lock. No decision of a placed stream takes
+///   the presence table's lock or the streams' lock.
 fn gateway_rows(
     asked: &SnapshotQuery,
     held: &Held<'_>,
@@ -793,12 +543,10 @@ fn gateway_rows(
     (rows, cut)
 }
 
-/// A gateway as the gateways slice tells it at `now`. The row holds its
-/// name in clear, the generation its latest session last accepted and the
-/// decide streams it holds open at this replica. It holds what its latest
-/// `Hello` said of its zone and its protocol. Its idle time counts from
-/// the end of its last session, and reads zero while one stands. `leases`
-/// is the store's count of its leases with a side in flight.
+/// A gateway as the gateways slice tells it at `now`: its name in clear, the generation its latest
+/// session last accepted, the decide streams it holds open here, and its latest `Hello`'s zone and
+/// protocol. Its idle time counts from the end of its last session and reads zero while one is
+/// current. `leases` is the store's count of its leases with a side in flight.
 fn gateway_row(
     seen: Seen,
     streams: &FxHashMap<GatewayId, u32>,
@@ -818,17 +566,10 @@ fn gateway_row(
     }
 }
 
-/// The rows of the plugins slice: each plugin of `shown`, in its order,
-/// which is the order their host handed them to this replica's catalog
-/// ([`StageRegistry::plugins_shown`]). They are the caller's limit of them
-/// at most, and they stop short of [`PLUGINS_BYTES`] whatever a name
-/// measures. Whether a bound left a plugin out comes with them. Models
-/// name no plugin.
-///
-/// No lock is taken and no decision waits: a row is read off its plugin's
-/// atomic counters ([`Shown`]).
-///
-/// [`StageRegistry::plugins_shown`]: crate::stages::registry::StageRegistry::plugins_shown
+/// The plugins slice: each plugin of `shown`, in the order their host handed them to this
+/// replica's catalog ([`plugins_shown`](crate::stages::registry::StageRegistry::plugins_shown)),
+/// whatever models are asked. The caller's limit and [`PLUGINS_BYTES`] cut the rows, and the bool
+/// says so. No lock is taken and no decision waits: a row is read off atomic counters ([`Shown`]).
 fn plugin_rows<'a>(
     asked: &SnapshotQuery,
     shown: impl Iterator<Item = (&'a str, Option<Shown>)>,
@@ -849,12 +590,10 @@ fn plugin_rows<'a>(
     (rows, false)
 }
 
-/// A plugin as the plugins slice tells it: its name in clear, and what it
-/// shows an operator at the take. The digest is written as the spec's is,
-/// and reads empty of a plugin that was handed no bytes. `state` is empty
-/// and `state_truncated` false: this build asks a plugin for no dump. A
-/// plugin that shows nothing is told by its name alone
-/// ([`plugins::shown`](crate::plugins::shown)).
+/// A plugin as the plugins slice tells it: its name in clear, and what it shows an operator at the
+/// take. The digest is written as the spec's is, and reads empty of a plugin handed no bytes.
+/// `state` is empty and `state_truncated` false: this build asks a plugin for no dump. A plugin
+/// that shows nothing is told by its name alone ([`plugins::shown`](crate::plugins::shown)).
 fn plugin_row(name: &str, shown: Option<Shown>) -> proto::PluginState {
     let shown = shown.unwrap_or_default();
     proto::PluginState {
@@ -884,17 +623,17 @@ fn serving(asked: &SnapshotQuery, read: &Rows) -> FxHashSet<WorkerId> {
     }
 }
 
-/// The rows of the leases slice: the sides in flight on file, the longest
-/// on file first. They are the caller's limit of them and [`LEASE_ROWS`]
-/// at most, on the workers `told` where models are named. The rows stop
-/// short of [`LEASES_BYTES`] too, whatever a name measures. Whether a
-/// bound left a side out comes with them.
+/// The leases slice: a row for each side issued or dispatched (a pair's lease is two rows of one
+/// id), the longest on file first, on the workers `told` where models are named. The caller's
+/// limit, [`LEASE_ROWS`] and [`LEASES_BYTES`] cut the rows, and the bool says so. The gateways'
+/// names are read after the last file's turn, one lookup each ([`gateway_name`]).
 ///
-/// The files' turns are taken here, each alone, for one pass
-/// ([`MemoryStore::longest_on_file`]). A take that asks the gateways too
-/// takes them once more, for its counts ([`gateway_rows`]). The names are
-/// read behind the last turn, once for each gateway among the rows
-/// ([`gateway_name`]).
+/// # Invariants
+/// - Each file's turn is held alone, for one bounded pass ([`MemoryStore::longest_on_file`]): that
+///   file's deciding thread waits at its next issue, as does a session's frame applied in place.
+/// - A file past the bound of a pass is read that far, and the answer says `truncated`.
+/// - Each call reads from the table's start, in the table's order, which is no order of age:
+///   a side in the part not read is not told, however long it waits.
 fn lease_rows(
     asked: &SnapshotQuery,
     told: Option<&FxHashSet<WorkerId>>,
@@ -931,14 +670,10 @@ fn gateway_name(gateway: GatewayId, gateways: &Gateways) -> String {
         .unwrap_or_else(|| format!("fingerprint {:016x}", gateway.0))
 }
 
-/// A side in flight as the leases slice tells it at `now`, under its
-/// gateway's name ([`gateway_name`]). The request is named by the
-/// fingerprint of its id, the most significant byte first: the store keeps
-/// no id in clear.
-///
-/// The age counts from the instant the side's lease was issued, a pair's
-/// decode side from its prefill's. A side that waits for its dispatch
-/// tells what is left of its dispatch deadline.
+/// A side in flight as the leases slice tells it at `now`. The request is named by the fingerprint
+/// of its id, most significant byte first: the store keeps no id in clear. The age counts from the
+/// instant the side's lease was issued, a pair's decode side from its prefill's. A side that waits
+/// for its dispatch tells what is left of its dispatch deadline.
 fn lease_row(side: &SideOnFile, gateway_id: String, now: Instant) -> proto::LeaseRow {
     let left = side.waits_until.map_or(Duration::ZERO, |deadline| {
         deadline.saturating_duration_since(now)
@@ -963,17 +698,18 @@ type Told = (
     bool,
 );
 
-/// The rows of the slices `asked` for, a worker at a time: its worker row,
-/// its health row and its load sample, each where its slice is asked. A
-/// controller page keeps one bound on their encoded bytes together. A
-/// worker's parts are measured as one row, so every slice ends at the same
-/// worker and the answer fits a frame. The vetoes are counted where the
-/// health is asked, and never else.
+/// The worker rows, their health and their load samples, a worker at a time, each where its slice
+/// is asked: the same workers, order and limit for all three. A worker's parts are measured as one
+/// row against one page's bytes, so every slice ends at the same worker and the answer fits a
+/// frame. The vetoes are counted where the health is asked, and never else.
 ///
-/// A worker's object is read once for its health row and its sample, and
-/// only where one of the two is asked. A row then takes the entries' lock
-/// once, and both parts are of one object. A row whose object left has
-/// neither.
+/// # Invariants
+/// - A worker's object is read once for both its health row and its sample, only where one is
+///   asked, in one hold of the holder's entries' shared lock: both parts are of one object.
+/// - A row whose object left since the rows were read has neither: a worker row with no health
+///   row means that, and never a cut. A worker the load monitor holds no report of has no sample.
+/// - The vetoes are counted in one hold of the store's health lock, under no other
+///   ([`MemoryStore::vetoing`]): a session's veto frame waits there, and no decision takes it.
 fn rows(asked: &SnapshotQuery, read: Rows, held: &Held<'_>, now: Instant) -> Told {
     let vetoing = asked.health.then(|| held.store.vetoing(now));
     let (page, truncated) = snapshot::worker_rows_page_with(&asked.rows, read, now, |row| {
@@ -1014,41 +750,19 @@ fn rows(asked: &SnapshotQuery, read: Rows, held: &Held<'_>, now: Instant) -> Tol
     told
 }
 
-/// The row of the health slice for the worker `id`. It holds what a
-/// decision reads of its `object` now ([`records::object_stated`]) in the
-/// contract's bits, and how many gateways hold a veto on the worker
-/// (`vetoing`).
+/// The health row of the worker `id`: what a decision reads of its `object` now
+/// ([`records::object_stated`]) in the contract's bits, and `vetoing`, how many gateways hold a
+/// veto on it. `probe_failures` is the object's own count of failed probes in a row, zero where
+/// this replica never probed it; the worker rows keep the status the log told.
 ///
-/// `probe_failures` is the object's own count of failed probes in a row,
-/// the one its health loop keeps: no second count is kept here. A failed
-/// probe steps it. A passed probe sets it to zero, and so do a connect
-/// signal and a verdict. A replica that never probed the worker reads
-/// zero.
-///
-/// The loop judges a ready worker and a not ready one by this count, so a
-/// ready worker reads under its failure threshold. It judges a pending
-/// worker by the count of all its probes, not by this run. A failed
-/// worker's count grows until a probe passes.
-///
-/// `since_ms` is how long the worker's status has stood at this replica,
-/// at least. `stood` is the status the holder read off the object, and
-/// the time since it dated that status ([`Objects::read_object`]). It is
-/// the status's age alone. A stall, an open breaker and an overload
-/// verdict move no status, and the bits tell them with no time. The
-/// holder dates a status behind its move, so the time is never longer
-/// than the status stood.
-///
-/// The bits are read behind the holder's read of the status, and the
-/// object can move between the two. The row tells the time only where
-/// that status stands behind the bits too, and the bits are the ones it
-/// states ([`stands`]). So it never tells one status's bits with the time
-/// another stood. A row whose status is being moved, or moved under these
-/// reads, reads zero.
-///
-/// A replica counts from its own write, or from its own lay of the
-/// leader's word. So a new leader's time trails the old leader's write by
-/// the log's lag. A replica restored from a snapshot counts every row
-/// from the restore. The field's largest value stands for a longer time.
+/// # Invariants
+/// - `since_ms` is how long the status in `stood` has stood here, at least: the holder dates a
+///   status behind its move ([`Objects::read_object`]). Bits that move no status get no time.
+/// - The time is told only where [`stands`] holds; a status being moved, or moved under these
+///   reads, reads zero, so one status's bits never carry the time another stood.
+/// - A replica counts from its own write or its own apply of the leader's: a new leader trails the
+///   old one's write by the log's lag; one restored from a snapshot counts from the restore.
+/// - The field's largest value stands for a longer time.
 fn health_row(
     id: WorkerId,
     object: &dyn Worker,
@@ -1070,17 +784,11 @@ fn health_row(
     }
 }
 
-/// Whether the time `status` has stood is a row's to tell beside `health`,
-/// the bits read off `object` behind the holder's read of that status.
-///
-/// The object's status is read once more here, behind the bits, and it
-/// must be `status` still. A move between the reads tells no time,
-/// whatever bits the two statuses state.
-///
-/// The bits must be the ones `status` states: ready in the ready status
-/// alone, and being drained in the draining one alone. They are another
-/// status's where a move went there and back around their read, as a move
-/// that is taken back does. The other bits move with no status.
+/// Whether the time `status` has stood is a row's to tell beside `health`, the bits read off
+/// `object` behind the holder's read of that status. The status, read again here behind the bits,
+/// must still be `status`, and the bits must be the ones it states: ready in the ready status
+/// alone, draining in the draining one alone. They are another status's where a move went there
+/// and back around their read, as a move that is taken back does.
 fn stands(object: &dyn Worker, status: ObjectStatus, health: Health) -> bool {
     object.status() == status
         && health.healthy == (status == ObjectStatus::Ready)
