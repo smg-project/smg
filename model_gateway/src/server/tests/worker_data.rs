@@ -292,28 +292,39 @@ async fn the_started_gateway_reads_its_documents_overload_switch_and_shed_word()
 /// refusal's own words, and so does one whose bindings differ on the shed
 /// word. So does a document whose block is on over a gateway whose two
 /// thresholds are both none: the switch would switch nothing on, and the
-/// refusal names the two settings and the two ways out.
+/// refusal names the two settings and the two ways out. So does a block
+/// that is on over a profile with no `not-overloaded`, ahead of the
+/// thresholds.
 #[tokio::test]
 async fn a_document_whose_overload_words_this_gateway_refuses_ends_the_start() {
     let stated = (Some(32), Some(0.9));
-    for (blocks, (waiting, usage), refusal) in [
+    let mut unfiltered = bound(&[said(true, false)]);
+    for profile in unfiltered.profiles.values_mut() {
+        profile
+            .filter
+            .retain(|stage| stage.name() != "not-overloaded");
+    }
+    let lacking = "Grand Central: bindings[0].overload asks for the decision's overload veto, which only the `not-overloaded` filter applies, and profiles.round_robin.filter does not list it: add `not-overloaded` there, or set the block's `enabled` and `shed_when_all_vetoed` to false";
+    for (document, (waiting, usage), refusal) in [
         (
-            vec![said(true, false), said(false, false)],
+            bound(&[said(true, false), said(false, false)]),
             stated,
             "Grand Central: bindings[1].overload.enabled = false is not the true bindings[0] says, by its block or the block's default: a gateway builds its workers with one default set of overload thresholds, so the bindings of its document say one word",
         ),
         (
-            vec![said(true, false), said(true, true)],
+            bound(&[said(true, false), said(true, true)]),
             stated,
             "Grand Central: bindings[1].overload.shed_when_all_vetoed = true is not the false bindings[0] says, by its block or the block's default: a gateway's routes read one shed word for the process, so the bindings of its document say one word",
         ),
         (
-            vec![said(true, false)],
+            bound(&[said(true, false)]),
             (None, None),
             "Grand Central: worker_overload_waiting_requests and worker_overload_token_usage are both none beside a policy document whose overload block is on: the block has no default threshold to switch on, and a worker's own thresholds veto either way; state a threshold, or switch the block off in the document",
         ),
+        (unfiltered.clone(), stated, lacking),
+        (unfiltered, (None, None), lacking),
     ] {
-        let refused = build_app_context(&under(bound(&blocks), waiting, usage), Extensions::new())
+        let refused = build_app_context(&under(document, waiting, usage), Extensions::new())
             .await
             .err();
         assert_eq!(refused.as_deref(), Some(refusal));

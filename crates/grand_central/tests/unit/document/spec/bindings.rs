@@ -990,20 +990,48 @@ fn of_two_bindings_that_lack_the_filter_the_first_is_named() {
     assert_eq!(refused, Some(lacking(0, "spare")));
 }
 
-/// Under `override: allowed` a request may name any profile but a shadow.
+/// The binding can name a profile where the document naming it there builds.
 #[cfg(feature = "in-process")]
 #[test]
-fn under_override_allowed_a_shadow_profile_needs_no_filter_and_every_other_profile_does() {
+fn under_override_allowed_a_profile_needs_the_filter_where_the_binding_can_name_it() {
     let naming = StageRegistry::builtin().naming_profiles();
-    let binding = "{ profile: chat, overload: { shed_when_all_vetoed: true }, override: allowed, \
-                   shadow: spare }";
-    assert_eq!(
-        overload_refusal_in(&naming, &[binding], CHAT_AND_SPARE),
-        None
-    );
+    let on = "overload: { shed_when_all_vetoed: true }, override: allowed";
+    let single = format!("{{ profile: chat, {on}, shadow: spare }}");
     let extra = format!("{CHAT_AND_SPARE}  extra:\n    pick: random\n");
-    assert_eq!(
-        overload_refusal_in(&naming, &[binding], &extra),
-        Some(lacking(0, "extra"))
+    // `manual` leaves a side to the sessions rule, so a pair can name it
+    // only where the rule covers both sides.
+    let pair = format!(
+        "{{ plan: pd-pair, profile: {{ prefill: chat, decode: chat }}, sessions: sticky, {on} }}"
     );
+    let manual = "  chat:\n    filter: [not-overloaded]\n    pick: random\n  \
+                  sticky:\n    pick: manual\n";
+    let rule = |sides: &str| {
+        format!(
+            "view: {{ headers: [x-session-id] }}\nsessions:\n  \
+             sticky: {{ sticky_header: x-session-id, sides: {sides} }}\n"
+        )
+    };
+    for (head, binding, profiles, refused) in [
+        // A shadow is no live profile: no request is decided by it.
+        (String::new(), &single, CHAT_AND_SPARE, None),
+        (
+            String::new(),
+            &single,
+            extra.as_str(),
+            Some(lacking(0, "extra")),
+        ),
+        (rule("[prefill]"), &pair, manual, None),
+        (
+            rule("[prefill, decode]"),
+            &pair,
+            manual,
+            Some(lacking(0, "sticky")),
+        ),
+    ] {
+        let text = format!(
+            "apiVersion: smg.policy/v1\n{head}bindings:\n  - {binding}\nprofiles:\n{profiles}"
+        );
+        let spec: PolicySpec = serde_yaml::from_str(&text).expect("a document");
+        assert_eq!(spec.validate_in(&naming, &[]).err(), refused, "{text}");
+    }
 }

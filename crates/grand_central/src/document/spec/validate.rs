@@ -1279,18 +1279,12 @@ impl<'a> Reached<'a> {
 fn own_names(binding: &BindingSpec) -> Vec<&str> {
     let own = binding.profile.iter().flat_map(ProfileNames::names);
     let mut names: Vec<&str> = own.collect();
-    names.extend(shadow_names(binding));
-    names
-}
-
-/// The profiles of `binding`'s shadow, by name: its one profile, or its
-/// profiles by side.
-fn shadow_names(binding: &BindingSpec) -> Vec<&str> {
     match &binding.shadow {
-        Some(ShadowSpec::Profile(name)) => vec![name],
-        Some(ShadowSpec::Sides(sides)) => sides.values().map(String::as_str).collect(),
-        None => Vec::new(),
+        Some(ShadowSpec::Profile(name)) => names.push(name),
+        Some(ShadowSpec::Sides(sides)) => names.extend(sides.values().map(String::as_str)),
+        None => {}
     }
+    names
 }
 
 /// The profiles of `binding`'s canary, by name: its one profile, or its
@@ -2720,6 +2714,25 @@ impl PolicySpec {
         catalog: &StageRegistry,
         denied_headers: &[&str],
     ) -> Result<(Engine, HashDepths, Arc<[SignalColumn]>), SpecError> {
+        let built = self.built_but_the_overload_rule(catalog, denied_headers)?;
+        // A request may name a profile the binding would load under.
+        check_overload_filters(&self.bindings, &self.profiles, |at, name| {
+            let turned = self.naming_on(at, name);
+            turned.is_some_and(|turned| {
+                let built = turned.built_but_the_overload_rule(catalog, denied_headers);
+                built.is_ok()
+            })
+        })?;
+        Ok(built)
+    }
+
+    /// [`PolicySpec::built`] by every rule but [`check_overload_filters`],
+    /// which builds the documents an override turns the bindings into.
+    fn built_but_the_overload_rule(
+        &self,
+        catalog: &StageRegistry,
+        denied_headers: &[&str],
+    ) -> Result<(Engine, HashDepths, Arc<[SignalColumn]>), SpecError> {
         // The host's own judge, ahead of every check of the content.
         catalog.judged(self)?;
         // Then what the host's catalog says of its own requests: the
@@ -2963,7 +2976,6 @@ impl PolicySpec {
         if let Some(missing) = deferred.0 {
             return Err(missing);
         }
-        check_overload_filters(&self.bindings, &self.profiles)?;
         debug_assert_eq!(
             build.len(),
             self.profiles.len(),

@@ -13,8 +13,8 @@ use std::sync::Arc;
 use crate::document::spec::KeySourceSpec;
 #[cfg(feature = "in-process")]
 use crate::document::spec::{
-    index_matching, BindingSpec, IndexSpec, NamedPlugin, Override, PlanName, ProfileNames,
-    ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
+    index_matching, BindingSpec, IndexSpec, NamedPlugin, Override, ProfileNames, ProfileSpec,
+    ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
 use crate::engine::{sticky_sessions::SessionTable, Refusals};
@@ -331,37 +331,17 @@ impl AppliedSpec {
             if binding.profile_override != Override::Allowed {
                 continue;
             }
-            // A pair's one name speaks for its two sides: it is the
-            // binding's own where both sides hold it.
-            let single = binding.plan.unwrap_or_default() == PlanName::Single;
-            let side = |side: &str| binding.profile.as_ref()?.of(side);
-            let own = if single {
-                side("single")
-            } else {
-                side("prefill").filter(|prefill| side("decode") == Some(prefill))
-            };
             for name in document.profiles.keys() {
-                let spec = if Some(name.as_str()) == own {
-                    None
-                } else {
-                    let mut rewritten = document.clone();
-                    let turned = &mut rewritten.bindings[at];
-                    match &mut turned.profile {
-                        // The encode side of `epd` stays the binding's.
-                        Some(ProfileNames::Sides(sides)) if !single => {
-                            for side in ["prefill", "decode"] {
-                                sides.insert(side.into(), name.clone());
-                            }
-                        }
-                        own => *own = Some(ProfileNames::One(name.clone())),
+                let spec = match document.naming_on(at, name) {
+                    None => None,
+                    Some(rewritten) => {
+                        let Ok(built) = rewritten.built(catalog, denied_headers) else {
+                            continue;
+                        };
+                        let mut variant = Self::of(&rewritten, digest, built);
+                        variant.refusals = Arc::clone(&self.refusals);
+                        Some(variant)
                     }
-                    turned.canary = None;
-                    let Ok(built) = rewritten.built(catalog, denied_headers) else {
-                        continue;
-                    };
-                    let mut variant = Self::of(&rewritten, digest, built);
-                    variant.refusals = Arc::clone(&self.refusals);
-                    Some(variant)
                 };
                 named.push(NamedProfile {
                     binding: place,

@@ -1715,7 +1715,8 @@ A block with `enabled` or `shed_when_all_vetoed` true asks for that veto.
 Such a spec is refused where a profile that can decide the binding's requests does not list the filter.
 
 Those profiles are the binding's own and its canary's.
-Under `override: allowed` they are every profile that no binding names as its shadow, since a request may not name a shadow.
+Under `override: allowed` they also include every profile the binding would load under as its own, since a request may name it.
+A shadow is not one, nor a profile the binding's plan or sessions rule refuses.
 So `overload: {}` needs the filter, while a binding with no block does not, though the engine treats the two alike.
 
 Fix such specs before upgrading: a gateway refuses to start from one, and a controller refuses a store whose newest generation holds one.
