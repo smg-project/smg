@@ -32,6 +32,7 @@ use crate::{
 };
 
 mod apply;
+mod ends;
 mod lag;
 mod stream;
 mod takes;
@@ -64,7 +65,7 @@ impl LagWriter {
             stamp: 1,
         };
         *self.lag.lease.lock() = Some(take.clone());
-        self.follow_take(take);
+        self.follow_take(&take);
     }
 
     /// The lag this writer writes. The cases of a standby read the count of

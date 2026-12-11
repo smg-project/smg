@@ -378,7 +378,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - The wait runs from the end of the read that first showed the record, and is checked at the end of each later read.
 
-- The successor a `StepDown` named takes at once, synced or not.
+- The successor a `StepDown` named takes at once, synced or not, where it read the name on a stream that brought a frame.
   Another standby that read the name waits one renew period, then takes under the same rule as any other.
 
 - With replication on, a replica that restarts with no running leader holds no frame, so it takes the lease two renew periods later than before.

@@ -616,7 +616,7 @@ fn a_frame_of_a_stream_before_a_take_counts_for_no_sync_after_it() {
         stamp: 2,
     };
     door.lag.tell(Some(&next));
-    lag.follow_take(next);
+    lag.follow_take(&next);
     lag.applied(Instant::now());
     let successor = warned(&|| synced(&door, 5));
     assert_eq!(
@@ -641,7 +641,7 @@ async fn a_sync_the_leases_take_starts_compares_the_file() {
         holder: "leader@case".to_owned(),
         stamp: 1,
     };
-    lag.follow_take(take.clone());
+    lag.follow_take(&take);
     door.streams_under(9);
     lag.applied(Instant::now());
     assert_eq!(said(), 0);

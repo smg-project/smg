@@ -10,10 +10,7 @@ use super::{
     *,
 };
 use crate::service::{
-    controller::{
-        replication::election::tests::Said,
-        service::{names_successor, not_leader},
-    },
+    controller::{replication::election::tests::Said, service::names_successor},
     elector::MemoryLease,
 };
 
@@ -137,29 +134,29 @@ async fn a_snapshot_is_asked_a_beat_after_the_last_at_the_soonest() {
     assert_eq!(late.elapsed(), RESYNC);
 }
 
-const FIVE: Duration = Duration::from_secs(5);
+pub(super) const FIVE: Duration = Duration::from_secs(5);
 
 /// One `Replicate` stream as the scripted leader holds it: the
 /// standby's frames, and where the case puts the batches it answers.
-struct Opened {
+pub(super) struct Opened {
     frames: Streaming<proto::ReplicaFrame>,
     batches: mpsc::Sender<Result<proto::ReplicationBatch, Status>>,
 }
 
 impl Opened {
     /// The standby's next frame; `None` once it left the stream.
-    async fn frame(&mut self) -> Option<Frame> {
+    pub(super) async fn frame(&mut self) -> Option<Frame> {
         let next = timeout(FIVE, self.frames.message()).await;
         let next = next.expect("a frame, or the stream's end, in five seconds");
         next.ok().flatten().and_then(|frame| frame.frame)
     }
 
-    async fn says(&self, batch: proto::ReplicationBatch) {
+    pub(super) async fn says(&self, batch: proto::ReplicationBatch) {
         let sent = self.batches.send(Ok(batch)).await;
         assert!(sent.is_ok(), "the stream stands");
     }
 
-    async fn refuses(&self, status: Status) {
+    pub(super) async fn refuses(&self, status: Status) {
         let sent = self.batches.send(Err(status)).await;
         assert!(sent.is_ok(), "the stream stands");
     }
@@ -238,16 +235,16 @@ scripted! {
 }
 
 /// The scripted leader on a loopback port, and what it hands the case.
-struct Bed {
+pub(super) struct Bed {
     streams: mpsc::UnboundedReceiver<Opened>,
     names: Arc<Mutex<Vec<String>>>,
     mute: Arc<AtomicBool>,
-    addr: SocketAddr,
+    pub(super) addr: SocketAddr,
     _serving: JoinSet<Result<(), Transport>>,
 }
 
 impl Bed {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await;
         let listener = listener.expect("a loopback port");
         let addr = listener.local_addr().expect("the bound address");
@@ -275,7 +272,7 @@ impl Bed {
     }
 
     /// The next stream the standby opens.
-    async fn opened(&mut self) -> Opened {
+    pub(super) async fn opened(&mut self) -> Opened {
         let opened = timeout(FIVE, self.streams.recv()).await;
         opened
             .expect("a stream in five seconds")
@@ -284,7 +281,7 @@ impl Bed {
 
     /// What the election saw: this leader holds the lease as `id`
     /// under `term`.
-    fn holds(&self, id: &str, term: u64) -> ElectionObservation {
+    pub(super) fn holds(&self, id: &str, term: u64) -> ElectionObservation {
         ElectionObservation {
             holder: format!("{id}@{}", self.addr),
             term,
@@ -298,13 +295,13 @@ const OWN: &str = "standby-0@127.0.0.1:1";
 /// The standby's election as a case drives it: each sight it sends, with
 /// the take the lease records told to the lag as an elector tells it. The
 /// stamp told is none: a frame of no stamp counts for its holder.
-struct Standing {
+pub(super) struct Standing {
     sender: watch::Sender<ElectionObservation>,
     lag: Arc<Lag>,
 }
 
 impl Standing {
-    fn send_replace(&self, seen: ElectionObservation) {
+    pub(super) fn send_replace(&self, seen: ElectionObservation) {
         let named = (!seen.holder.is_empty()).then(|| take(&seen.holder, 0));
         self.lag.tell(named.as_ref());
         self.sender.send_replace(seen);
@@ -314,7 +311,7 @@ impl Standing {
 /// A replica that follows: its candidate, its election's writer and
 /// its loop, which dials the port of `bed` and holds a stream quiet
 /// for `quiet` at most.
-fn standing_by(bed: &Bed, quiet: Duration) -> (Elector, Standing, Standby) {
+pub(super) fn standing_by(bed: &Bed, quiet: Duration) -> (Elector, Standing, Standby) {
     let (elector, standing, standby, _) = standing_by_over(bed, quiet);
     (elector, standing, standby)
 }
@@ -1916,75 +1913,4 @@ async fn a_streak_of_streams_that_applied_nothing_is_said_once_and_again_after_o
     stop.send_replace(true);
     let ended = timeout(FIVE, running.join_next()).await;
     assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
-}
-
-/// Another holder serves the address the lease named under term 4, and
-/// leads term 5: the standby follows under the term the frames state, and
-/// the successor named at the end is said under it.
-#[tokio::test]
-async fn a_stream_is_followed_under_the_term_its_frames_state_not_the_one_dialed() {
-    let mut bed = Bed::new().await;
-    let (_elector, standing, standby) = standing_by(&bed, FIVE);
-    let (door, said) = Said::door();
-    standby.shared.told_through(door);
-    standing.send_replace(bed.holds("leader-1", 4));
-    let leader = standby.shared.leader_elsewhere();
-    let frame = proto::ReplicationBatch {
-        acquired_at_micros: 33,
-        acquired_by: format!("leader-2@{}", bed.addr),
-        acquired_term: 5,
-        ..proto::ReplicationBatch::default()
-    };
-    let left = Status::aborted("this replica no longer leads term 5");
-    let end = names_successor(&left, "standby-0".to_owned());
-    let applied = AtomicBool::new(false);
-    let script = async {
-        let mut opened = bed.opened().await;
-        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
-        opened.says(frame).await;
-        opened.refuses(end).await;
-    };
-    let (ended, ()) = tokio::join!(standby.stream(&leader, &applied), script);
-    assert_eq!(ended.next, Next::Lease);
-    assert_eq!(
-        standby.shared.generations.synced_term(),
-        5,
-        "the frame's term"
-    );
-    assert_eq!(said.named(), vec![(true, 5)], "the successor, under term 5");
-}
-
-/// A leader that left for a named successor says the name at the end of a
-/// stream that stood. The standby tells its election whether the name is
-/// its own. An end with no detail says nothing, as the end a leader of an
-/// earlier build sends, and neither does a detail that names nobody.
-#[tokio::test]
-async fn a_stream_that_ends_with_a_successors_name_says_it_to_the_election() {
-    let mut bed = Bed::new().await;
-    let (_elector, standing, standby) = standing_by(&bed, FIVE);
-    let (door, said) = Said::door();
-    standby.shared.told_through(door);
-    standing.send_replace(bed.holds("leader-1", 7));
-    let leader = standby.shared.leader_elsewhere();
-    let words = "this replica no longer leads term 7";
-    let left = Status::aborted(words);
-    for (end, says) in [
-        (names_successor(&left, "standby-0".to_owned()), vec![true]),
-        (names_successor(&left, "standby-1".to_owned()), vec![false]),
-        (left.clone(), Vec::new()),
-        (not_leader(Code::Aborted, words, String::new()), Vec::new()),
-    ] {
-        let applied = AtomicBool::new(false);
-        let script = async {
-            let mut opened = bed.opened().await;
-            assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
-            opened.says(proto::ReplicationBatch::default()).await;
-            opened.refuses(end).await;
-        };
-        let (ended, ()) = tokio::join!(standby.stream(&leader, &applied), script);
-        assert_eq!(ended.next, Next::Lease);
-        let why = format!("Aborted: {words}");
-        assert_eq!(ended.why.as_deref(), Some(why.as_str()));
-        assert_eq!(said.names(), says);
-    }
 }

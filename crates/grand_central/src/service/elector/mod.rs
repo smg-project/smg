@@ -825,20 +825,19 @@ impl Elector {
         names
     }
 
-    /// The leader of the term `term` left for a successor it named, and
-    /// said so to this run: the named one, or another standby. It says so
-    /// at the end of each standby's stream, and only behind its election's
-    /// answer to the leave.
+    /// The leader of `take` under `term` left for a successor it named,
+    /// and said so to this run: the named one, or another standby. It says
+    /// so at the end of each standby's stream, and only behind its
+    /// election's answer to the leave; the take and the term are the ones
+    /// that stream's frames stated.
     ///
-    /// The word binds to one take: the one this run saw held last, where
-    /// that take is under `term`. The term must have stood above every
-    /// term the run had counted at the take's first sight. A run counts a
-    /// term from a record held, from a release, from a term said and from
-    /// its own take. The bound take is that leader's: a standby follows
-    /// the leader that its own sight of the lease names, under that
-    /// sight's term.
+    /// The word binds to that take where it is the one this run saw held
+    /// last, under `term`, compared whole. The term must have stood above
+    /// every term the run had counted at the take's first sight. A run
+    /// counts a term from a record held, from a release, from a term said
+    /// and from its own take.
     ///
-    /// A run that saw no take held under `term` binds nothing. Neither
+    /// A run whose last sight is another take binds nothing. Neither
     /// does one that counted the term before the take's first sight: the
     /// term was taken twice across a lost record, or said above the
     /// record. A run that saw it held under two acquire stamps is such a
@@ -883,12 +882,12 @@ impl Elector {
     ///
     /// Built with the controller, its one caller.
     #[cfg(any(test, feature = "controller"))]
-    pub(crate) fn named_under(&mut self, term: u64) {
+    pub(crate) fn named_under(&mut self, term: u64, take: &Take) {
         let held = self.last_held.is_some_and(|(held, _)| held == term);
         let take = self
             .held_take
             .as_ref()
-            .filter(|&(_, alone, _)| held && *alone);
+            .filter(|&(held_take, alone, _)| held && *alone && held_take == take);
         self.named = take.map(|(take, ..)| Named {
             term,
             stamp: take.stamp,
@@ -899,8 +898,8 @@ impl Elector {
 
     /// [`Elector::named_under`] for the named successor: no wait for its sync.
     #[cfg(feature = "controller")]
-    pub(crate) fn named_successor_under(&mut self, term: u64) {
-        self.named_under(term);
+    pub(crate) fn named_successor_under(&mut self, term: u64, take: &Take) {
+        self.named_under(term, take);
         if let Some(named) = &mut self.named {
             named.successor = true;
         }

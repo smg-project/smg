@@ -99,7 +99,7 @@ use crate::{
     },
     engine::{explain::DecisionRecord, framework::Engine, in_process::Turned, view::WorkerId},
     service::{
-        elector::Elector,
+        elector::{Elector, Take},
         proto::{
             self,
             grand_central_server::{GrandCentral, GrandCentralServer},
@@ -507,16 +507,15 @@ impl Shared {
         }
     }
 
-    /// A stream this standby stood on ended under `ended`. `under` is the
-    /// term of the leader that the stream was dialed to: the lease's term
-    /// as this replica read that leader under it, and no frame's. Where
-    /// the leader that left names a successor there ([`successor`]), the
-    /// election is told whether the name is this replica's own, and that
-    /// term ([`ElectionNotifier::named`]). An end that names nobody says
+    /// A stream this standby stood on ended under `ended`, after frames
+    /// that stated `take` under `under`. Where the leader that left names a
+    /// successor there ([`successor`]), the election is told whether the
+    /// name is this replica's own, with that term and take
+    /// ([`ElectionNotifier::named`]). An end that names nobody says
     /// nothing, and so does every end at a replica of an earlier build.
-    pub(crate) fn stream_ended(&self, ended: &Status, under: u64) {
+    pub(crate) fn stream_ended(&self, ended: &Status, under: u64, take: Take) {
         if let (Some(named), Some(door)) = (successor(ended), self.election.get()) {
-            door.named(named == self.controller_id, under);
+            door.named(named == self.controller_id, under, take);
         }
     }
 

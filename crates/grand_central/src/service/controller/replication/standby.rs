@@ -541,8 +541,9 @@ impl Lag {
     }
 }
 
-/// The take a stream serves and its term, as its frame states them: the
-/// one source of what this replica records of the leader it follows. A
+/// The take a stream serves and its term, as its first frame states them:
+/// the one source of what this replica records of the leader it follows,
+/// or passes on. Before that frame nothing is recorded or passed on. A
 /// leader of an older build states none of them: its frame names the
 /// holder this replica dialed, with no stamp ([`Take::counts_for`]), under
 /// the term it was dialed at.
@@ -602,12 +603,12 @@ impl LagWriter {
 
     /// The next frames come from `take`; another take's frame is
     /// forgotten first.
-    pub(crate) fn follow_take(&self, take: Take) {
+    pub(crate) fn follow_take(&self, take: &Take) {
         self.lag.turning(|kept, _| {
-            let changed = kept.as_ref() != Some(&take);
+            let changed = kept.as_ref() != Some(take);
             if changed {
                 self.forget();
-                *kept = Some(take);
+                *kept = Some(take.clone());
             }
             changed
         });
@@ -1132,9 +1133,9 @@ impl Standby {
         };
         // The leader's snapshot while its parts arrive.
         let mut staged: Option<Staged> = None;
-        // The term the stream's frames state ([`served`]); the dialed one
-        // until a frame comes.
-        let mut serving = leader.term;
+        // The take and term the stream's frames state ([`served`]): none
+        // until its first frame.
+        let mut serving: Option<(Take, u64)> = None;
         loop {
             let landed = applied.load(Ordering::Relaxed);
             let batch = match timeout(self.quiet, batches.message()).await {
@@ -1144,15 +1145,18 @@ impl Standby {
                 }
                 Ok(Err(status)) => {
                     // A leader that left for a named successor says the
-                    // name here, and nowhere else, under its frames' term.
-                    self.shared.stream_ended(&status, serving);
+                    // name here, and nowhere else: passed on under the take
+                    // its frames stated, and not at all before a frame.
+                    if let Some((take, term)) = serving {
+                        self.shared.stream_ended(&status, term, take);
+                    }
                     return Ended::refused(&status, landed);
                 }
                 Err(_quiet) => return Ended::waits(landed, self.silent("sent no frame")),
             };
             let now = Instant::now();
-            let (take, term) = served(&batch, leader);
-            serving = term;
+            let (take, term) = serving.get_or_insert_with(|| served(&batch, leader));
+            let term = *term;
             if batch.resync_required {
                 // The leader's snapshot follows its word, a part a batch,
                 // and its log follows the snapshot. No leader of this build
@@ -1241,7 +1245,7 @@ impl Standby {
             let at_head = batch.head_seq == 0 || (place.term != 0 && batch.head_seq == place.seq);
             if at_head {
                 self.lag.follow_take(take);
-                self.follower.at_head(&self.lag, serving, now);
+                self.follower.at_head(&self.lag, term, now);
             }
         }
     }

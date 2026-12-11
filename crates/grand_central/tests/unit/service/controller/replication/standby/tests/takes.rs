@@ -73,7 +73,7 @@ fn a_frame_of_a_holders_last_take_counts_for_no_read_of_its_next() {
         );
         take_of(&lease).1
     };
-    writer.follow_take(take_of(&lease).1);
+    writer.follow_take(&take_of(&lease).1);
     writer.applied(t0);
     look(&mut b, t0, 1);
     assert!(counts(&lag, t0), "a frame of the take the lease records");
@@ -84,13 +84,13 @@ fn a_frame_of_a_holders_last_take_counts_for_no_read_of_its_next() {
         !counts(&lag, at),
         "the first take's frame, read at the second"
     );
-    writer.follow_take(second);
+    writer.follow_take(&second);
     writer.applied(at);
     assert!(counts(&lag, at), "the second take's frame");
     // A frame of a third take, applied before the lease is read at it.
     let third = retake(&mut a, t0 + 2 * p, 3);
     let at = t0 + 2 * p;
-    writer.follow_take(third);
+    writer.follow_take(&third);
     writer.applied(at);
     assert!(!counts(&lag, at), "the lease still read at the second take");
     let at = t0 + 2 * p + p / 10;
@@ -115,7 +115,7 @@ fn a_take_of_a_lost_record_ends_the_last_leaders_frames_count_at_its_write() {
     let (writer, lag) = Lag::new(synced_within(Duration::from_secs(10)));
     writer.follow();
     let mut b = standby_reading(&lease, &lag);
-    writer.follow_take(take_of(&lease).1);
+    writer.follow_take(&take_of(&lease).1);
     writer.applied(t0);
     assert!(matches!(
         b.tick(t0).expect("a look"),
@@ -147,7 +147,7 @@ fn an_older_builds_frame_counts_for_its_holders_next_take_until_the_bound() {
         b.tick(t0).expect("a look"),
         TickOutcome::Following { .. }
     ));
-    writer.follow_take(take("a@host:1", 0));
+    writer.follow_take(&take("a@host:1", 0));
     writer.applied(t0);
     // a restarts and takes again under a later stamp; no frame of it came.
     write(&lease, "", 1, stamp);
@@ -213,7 +213,7 @@ fn a_release_read_after_a_failed_lease_read_counts_no_frame() {
     };
     let mut b = Elector::new(Box::new(backend), "b@host:2", settings).expect("valid");
     elect_synced_first(&mut b, &lag);
-    writer.follow_take(take_of(&lease).1);
+    writer.follow_take(&take_of(&lease).1);
     writer.applied(t0);
     assert!(matches!(
         b.tick(t0).expect("a look"),
@@ -264,7 +264,7 @@ fn takes_after_equal_stamps(sees_c: bool) -> (u32, bool) {
         b.tick(t0).expect("a look"),
         TickOutcome::Following { .. }
     ));
-    writer.follow_take(take("a@host:1", stamp));
+    writer.follow_take(&take("a@host:1", stamp));
     writer.applied(t0 + p / 2);
     lease.lose();
     write(&lease, "c@host:3", 2, stamp);
@@ -355,11 +355,11 @@ fn takes(held: LagHolds, event: Change) -> (u32, bool) {
             assert!(a.names_a_successor());
             assert!(a.step_down(None, word).expect("the leave"));
             if matches!(event, Change::ReleaseNamingMe) {
-                b.named_successor_under(2);
+                b.named_successor_under(2, &first.1);
                 (word, first, zs, looked)
             } else {
                 // The election steps one renew period after another's name.
-                b.named_under(2);
+                b.named_under(2, &first.1);
                 (word + p, first, zs, looked)
             }
         }
@@ -425,8 +425,8 @@ fn takes(held: LagHolds, event: Change) -> (u32, bool) {
         writer.follow();
     }
     match held {
-        LagHolds::ThisHolder => writer.follow_take(this.1),
-        LagHolds::EarlierHolder => writer.follow_take(before.1),
+        LagHolds::ThisHolder => writer.follow_take(&this.1),
+        LagHolds::EarlierHolder => writer.follow_take(&before.1),
         LagHolds::Never | LagHolds::Off => {}
     }
     if matches!(held, LagHolds::ThisHolder | LagHolds::EarlierHolder) {

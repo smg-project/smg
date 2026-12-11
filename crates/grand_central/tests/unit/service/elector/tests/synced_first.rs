@@ -175,8 +175,8 @@ fn a_standby_that_read_another_ones_name_still_waits_for_its_sync() {
     let word = t0 + S / 2;
     assert!(a.names_a_successor());
     assert!(a.step_down(None, word).expect("the leave"));
-    c.named_under(1);
-    d.named_under(1);
+    named_held(&mut c, 1);
+    named_held(&mut d, 1);
     let later = word + S;
     assert_eq!(
         d.tick(later).expect("a look"),

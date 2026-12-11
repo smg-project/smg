@@ -31,6 +31,12 @@ fn settings() -> ElectionSettings {
     ElectionSettings::default()
 }
 
+/// The word of a leave of the take `elector` saw held last, under `term`.
+fn named_held(elector: &mut Elector, term: u64) {
+    let held = elector.held_take.as_ref().map(|(take, ..)| take.clone());
+    elector.named_under(term, &held.unwrap_or_default());
+}
+
 fn candidate(lease: &MemoryLease, identity: &str) -> Elector {
     Elector::new(Box::new(lease.clone()), identity, settings()).expect("valid settings")
 }

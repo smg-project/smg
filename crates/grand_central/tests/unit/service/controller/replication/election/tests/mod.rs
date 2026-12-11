@@ -22,7 +22,7 @@ use crate::{
         controller::replication::tests::journaled_from,
         elector::{
             ConditionalWriteOutcome, ElectError, ElectionSettings, Elector, Fence, LeaseBackend,
-            LeaseRecord, MemoryLease, TickOutcome, TERM_CEILING,
+            LeaseRecord, MemoryLease, Take, TickOutcome, TERM_CEILING,
         },
     },
     store::{MemoryStore, Position},
@@ -79,7 +79,7 @@ impl Said {
         self.heard
             .try_iter()
             .filter_map(|word| match word {
-                Word::Named(own, _) => Some(own),
+                Word::Named(own, ..) => Some(own),
                 Word::StepDown(_) | Word::HandOver(..) | Word::Stop => None,
             })
             .collect()
@@ -91,7 +91,7 @@ impl Said {
         self.heard
             .try_iter()
             .filter_map(|word| match word {
-                Word::Named(own, under) => Some((own, under)),
+                Word::Named(own, under, _) => Some((own, under)),
                 Word::StepDown(_) | Word::HandOver(..) | Word::Stop => None,
             })
             .collect()

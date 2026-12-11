@@ -60,7 +60,7 @@ fn a_named_leave_states_half_a_renew_period_and_the_named_standby_waits_none_of_
     assert_eq!(c.tick(word).expect("look"), TickOutcome::Gone { term: 1 });
     // The named one takes at its step, by the election's own take: the
     // next term, led at once.
-    b.named_under(1);
+    named_held(&mut b, 1);
     assert_eq!(
         b.tick(word).expect("take"),
         TickOutcome::Acquired { term: 2 }
@@ -87,7 +87,7 @@ fn a_word_handed_behind_the_releases_first_sight_takes_it_at_the_next_step() {
     let word = t0 + S / 2;
     names_and_leaves(&mut a, word);
     assert_eq!(b.tick(word).expect("look"), TickOutcome::Gone { term: 1 });
-    b.named_under(1);
+    named_held(&mut b, 1);
     assert_eq!(
         b.tick(word).expect("take"),
         TickOutcome::Acquired { term: 2 }
@@ -109,7 +109,7 @@ fn a_standby_that_read_anothers_name_takes_the_release_at_its_step_with_no_wait(
     let mut unread = follows(&lease, "d@host:4", t0);
     let word = t0 + S / 2;
     names_and_leaves(&mut a, word);
-    other.named_under(1);
+    named_held(&mut other, 1);
     let step = word + S;
     assert_eq!(
         unread.tick(step).expect("look"),
@@ -143,7 +143,7 @@ fn two_standbys_that_read_the_name_step_on_one_release_and_one_take_lands() {
     );
     let word = t0 + S / 2;
     names_and_leaves(&mut a, word);
-    c.named_under(1);
+    named_held(&mut c, 1);
     // The other standby's take, written between this one's read of the
     // release and its own write.
     *rival.lock() = Some(LeaseRecord {
@@ -194,7 +194,7 @@ fn a_candidate_that_read_no_name_waits_the_stated_wait_and_takes_behind_it() {
     let mut c = follows(&lease, "c@host:3", t0);
     let word = t0 + S / 2;
     names_and_leaves(&mut a, word);
-    named.named_under(1);
+    named_held(&mut named, 1);
     drop(named);
     for wait in [Duration::ZERO, S / 2 - Duration::from_micros(1)] {
         assert_eq!(
@@ -284,7 +284,7 @@ fn a_leader_told_a_higher_term_while_it_leaves_releases_under_it_and_its_standby
     fails.store(1, Ordering::Relaxed);
     a.names_a_successor();
     a.step_down(None, word).expect_err("the backend is away");
-    b.named_under(1);
+    named_held(&mut b, 1);
     let look = b.tick(word).expect("follow");
     assert!(
         matches!(look, TickOutcome::Following { term: 1, .. }),
@@ -331,7 +331,7 @@ fn another_runs_release_under_the_same_term_number_is_waited_out_by_the_named_st
     let mut s = follows(&lease, "b@host:2", t0);
     let word = t0 + S / 2;
     names_and_leaves(&mut a, word);
-    s.named_under(1);
+    named_held(&mut s, 1);
     lease.lose();
     let mut x = taken_again(&lease, word);
     // Stopped at its take's own instant, it owed the whole of its wait:
@@ -369,7 +369,7 @@ fn a_term_seen_held_under_two_takes_binds_no_name() {
         matches!(look, TickOutcome::Following { term: 1, .. }),
         "{look:?}"
     );
-    s.named_under(1);
+    named_held(&mut s, 1);
     assert_eq!(s.named, None);
     assert!(x.release().expect("the stop"));
     let seen = word + S / 4;
@@ -409,7 +409,7 @@ fn a_term_counted_from_a_release_ahead_of_the_takes_first_sight_binds_no_name() 
     );
     let word = t0 + S / 2;
     names_and_leaves(&mut a, word);
-    s.named_under(1);
+    named_held(&mut s, 1);
     assert_eq!(s.named, None);
     assert_eq!(s.tick(word).expect("look"), TickOutcome::Gone { term: 1 });
 }
@@ -422,7 +422,7 @@ fn a_word_under_a_term_the_standby_did_not_see_held_last_binds_nothing() {
     let mut s = follows(&lease, "b@host:2", t0);
     let word = t0 + S / 2;
     names_and_leaves(&mut a, word);
-    s.named_under(9);
+    named_held(&mut s, 9);
     assert_eq!(s.named, None);
     assert_eq!(s.tick(word).expect("look"), TickOutcome::Gone { term: 1 });
 }
@@ -439,7 +439,7 @@ fn the_named_standby_waits_for_a_record_gone_as_every_candidate() {
     let mut s = follows(&lease, "b@host:2", t0);
     let word = t0 + S / 2;
     names_and_leaves(&mut a, word);
-    s.named_under(1);
+    named_held(&mut s, 1);
     let left = lease.clone().read().expect("read").expect("the release");
     let emptied = LeaseRecord {
         term: 0,
@@ -487,7 +487,7 @@ fn the_named_standby_inside_its_own_hold_waits_its_hold() {
     );
     let word = left + 2 * S + 3 * S / 4;
     names_and_leaves(&mut a, word);
-    s.named_under(2);
+    named_held(&mut s, 2);
     assert!(s.named.is_some(), "bound to the take it saw held");
     for at in [word, left + 3 * S - Duration::from_micros(1)] {
         assert_eq!(s.tick(at).expect("look"), TickOutcome::Waiting { term: 2 });
@@ -505,7 +505,7 @@ fn named_at(lease: &MemoryLease, t0: Instant) -> Elector {
     let mut a = leads(lease, t0);
     let mut s = follows(lease, "b@host:2", t0);
     names_and_leaves(&mut a, t0 + S / 2);
-    s.named_under(1);
+    named_held(&mut s, 1);
     assert!(s.named.is_some(), "bound to the take it saw held");
     s
 }
@@ -618,7 +618,7 @@ fn a_nominee_that_reads_another_holder_under_the_same_term_and_stamp_waits_its_r
     };
     write(&record("a@host:1", 3_000));
     let mut c = follows(&lease, "c@host:3", t0);
-    c.named_under(1);
+    named_held(&mut c, 1);
     lease.lose();
     write(&record("b@host:2", 3_000));
     let seen = c.tick(t0 + S).expect("a look");
@@ -631,5 +631,49 @@ fn a_nominee_that_reads_another_holder_under_the_same_term_and_stamp_waits_its_r
         c.tick(t0 + 2 * S).expect("a look"),
         TickOutcome::Gone { term: 1 },
         "b's release is no leave of the take c's word is bound to"
+    );
+}
+
+/// A word told late, for b's take under term 2, reaches a standby that
+/// saw c take term 2 after a lost record: the word binds nothing, and c's
+/// release is waited out as any other's.
+#[test]
+fn a_word_for_another_holders_take_under_the_term_seen_binds_nothing() {
+    let lease = MemoryLease::new();
+    let t0 = Instant::now() + AHEAD;
+    let write = |holder: &str, term, stamp, duration_ms| {
+        let record = LeaseRecord {
+            holder: holder.to_owned(),
+            term,
+            acquired_at_micros: stamp,
+            renewed_at_micros: stamp,
+            duration_ms,
+        };
+        let mut backend = lease.clone();
+        let current = backend.read().expect("read");
+        let written = backend.write(current.as_ref(), &record).expect("write");
+        assert_eq!(written, ConditionalWriteOutcome::Done);
+    };
+    write("a@host:1", 1, 7, 3_000);
+    let mut s = follows(&lease, "s@host:4", t0);
+    lease.lose();
+    write("b@host:2", 2, 8, 3_000);
+    lease.lose();
+    write("c@host:3", 2, 9, 3_000);
+    let seen = s.tick(t0 + S).expect("a look");
+    assert!(
+        matches!(seen, TickOutcome::Following { term: 2, .. }),
+        "{seen:?}"
+    );
+    let b = Take {
+        holder: "b@host:2".to_owned(),
+        stamp: 8,
+    };
+    s.named_under(2, &b);
+    write("", 2, 9, STATED);
+    assert_eq!(
+        s.tick(t0 + 2 * S).expect("a look"),
+        TickOutcome::Gone { term: 2 },
+        "c's release is no leave of b's take"
     );
 }

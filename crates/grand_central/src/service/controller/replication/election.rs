@@ -53,11 +53,11 @@
 //! to every candidate.
 //!
 //! A standby that reads the name at the end of its stream says so, with
-//! the term of the leader whose stream it stood on
+//! the term and take the frames of the stream it stood on stated
 //! (`ElectionNotifier::named`). The leader ends a stream with the name
 //! only behind this thread's answer. The elector of every replica that
-//! reads the name is handed that term, named or not, and binds the word
-//! to the one take it saw held under it. It waits out no duration that
+//! reads the name is handed that take, named or not, and binds the word
+//! to it where it is the take it saw held last. It waits out no duration that
 //! take's own release states, inside one renew deadline of its last
 //! sight of the take held (`Elector::named_under`).
 //!
@@ -95,7 +95,7 @@ use crate::service::elector::KubernetesLease;
 use crate::{
     service::{
         elector::{
-            term_said, ElectError, ElectionSettings, Elector, Fence, FileLease, LeaseBackend,
+            term_said, ElectError, ElectionSettings, Elector, Fence, FileLease, LeaseBackend, Take,
             TickOutcome,
         },
         replication::{Log, NotLeading},
@@ -517,9 +517,9 @@ enum Word {
     /// tells behind its leave ([`ElectionNotifier::hand_over_told`]).
     HandOver(u64, Option<oneshot::Sender<()>>),
     /// A leader that left named its successor: this replica (`true`) or
-    /// another, and the term of the leader whose stream told the name
+    /// another, and the term and take the stream that told the name stated
     /// ([`ElectionNotifier::named`]).
-    Named(bool, u64),
+    Named(bool, u64, Take),
 }
 
 /// The running election: its words and its end.
@@ -635,16 +635,16 @@ impl ElectionNotifier {
     /// holds the lease keeps its steps, and one word counts between two
     /// steps.
     ///
-    /// `under` is the term of the leader whose stream stood: the lease's
-    /// term as this replica read that leader under it. The replica's
-    /// elector is handed it ahead of that step, named or not. It waits
-    /// out no duration that the release of the take it saw held under
-    /// that term states ([`Elector::named_under`]). The word is the
+    /// `under` and `take` are the term and take the stream's frames
+    /// stated. The replica's elector is handed them ahead of that step,
+    /// named or not. Where that take is the one it saw held last, it waits
+    /// out no duration that take's release states
+    /// ([`Elector::named_under`]). The word is the
     /// leader's own, told on every stream alike behind the election's
     /// answer to its leave: it asks nothing of who is named.
-    pub(crate) fn named(&self, own: bool, under: u64) {
+    pub(crate) fn named(&self, own: bool, under: u64, take: Take) {
         if let Some(words) = self.words.upgrade() {
-            let _ = words.send(Word::Named(own, under));
+            let _ = words.send(Word::Named(own, under, take));
         }
     }
 }
@@ -897,8 +897,8 @@ fn run_loop(
                 // sooner. It takes what the record's rules give it, and it
                 // waits out no duration that the release of the take its
                 // word is bound to states.
-                Ok(Word::Named(true, under)) => {
-                    elector.named_successor_under(under);
+                Ok(Word::Named(true, under, take)) => {
+                    elector.named_successor_under(under, &take);
                     info!(
                         identity = elector.identity(),
                         under,
@@ -910,8 +910,8 @@ fn run_loop(
                 // period from here: no step is made and nothing is written.
                 // Its elector is handed the word too: that step waits out
                 // no duration that the leave's release states.
-                Ok(Word::Named(false, under)) => {
-                    elector.named_under(under);
+                Ok(Word::Named(false, under, take)) => {
+                    elector.named_under(under, &take);
                     info!(
                         identity = elector.identity(),
                         "the leader that left named another replica its successor; this replica's next step waits one renew period"

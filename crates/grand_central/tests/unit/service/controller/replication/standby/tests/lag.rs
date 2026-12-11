@@ -42,7 +42,7 @@ fn a_kept_frame_counts_only_for_its_own_take_and_inside_the_bound() {
                 let at = Instant::now();
                 writer.follow();
                 if let Some(frame) = frame {
-                    writer.follow_take(frame.clone());
+                    writer.follow_take(frame);
                     writer.applied(at);
                 }
                 lag.tell(lease.as_ref());
@@ -84,7 +84,8 @@ fn a_standby_at_its_leaders_head_takes_a_release_at_its_next_look_and_a_named_on
         a.lead_at(t0);
         let (writer, lag) = Lag::new(synced_within(Duration::from_secs(10)));
         writer.follow();
-        writer.follow_take(take_of(&lease).1);
+        let leads = take_of(&lease).1;
+        writer.follow_take(&leads);
         let mut b = standby_reading(&lease, &lag);
         let following = b.tick(t0).expect("a look");
         assert!(matches!(following, TickOutcome::Following { term: 1, .. }));
@@ -95,7 +96,7 @@ fn a_standby_at_its_leaders_head_takes_a_release_at_its_next_look_and_a_named_on
         if named {
             assert!(a.names_a_successor());
             assert!(a.step_down(None, word).expect("the leave"));
-            b.named_successor_under(1);
+            b.named_successor_under(1, &leads);
         } else {
             assert!(a.release().expect("the release"));
         }
