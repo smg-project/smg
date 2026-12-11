@@ -2744,7 +2744,7 @@ impl Router {
         // The runtime's default size unless a thread count is given (the
         // validation above refused 0), read from the validated config as the
         // CLI's `serve` reads it.
-        let runtime = match router_config.runtime_worker_threads {
+        let runtime = match server_config.router_config.runtime_worker_threads {
             Some(threads) => tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(threads)
                 .enable_all()
