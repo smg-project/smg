@@ -244,32 +244,18 @@ struct FreshRankLoad {
     newest_fresh_sampled_at: Instant,
 }
 
-/// Number of DP ranks a worker object represents: its registered `dp_size` or
-/// discovered `dp_size * attn_dp_size` width when unranked (aggregated
-/// multi-rank worker), else 1. Not capped at the monitor's 64-row bound so a
-/// truncated report stays a conservative lower bound rather than lowering pool
-/// baselines.
+/// Number of DP ranks a worker object represents: its registered `dp_size`
+/// when unranked (aggregated multi-rank worker), else 1. Does not parse
+/// cluster-level `dp_size` labels (which multi-frontend vLLM and nested
+/// gateways advertise as the wider cluster size) and is not capped at 64 so
+/// truncated reports stay conservative lower bounds.
 #[inline]
 fn expected_dp_ranks(worker: &dyn Worker) -> usize {
-    let meta = worker.metadata();
-    let spec = &meta.spec;
-    if spec.dp_rank.is_some() {
-        return 1;
+    let spec = &worker.metadata().spec;
+    match (spec.dp_rank, spec.dp_size) {
+        (None, Some(width)) => width.max(1),
+        _ => 1,
     }
-    if let Some(width) = spec.dp_size {
-        return width.max(1);
-    }
-    let label_width = |key: &str| -> usize {
-        spec.labels
-            .get(key)
-            .or_else(|| meta.discovered_labels.get(key))
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&w| w > 0)
-            .unwrap_or(1)
-    };
-    label_width("dp_size")
-        .saturating_mul(label_width("attn_dp_size"))
-        .max(1)
 }
 
 /// Finalize queued token-work for one worker's fresh rows: rows whose backend
@@ -316,7 +302,8 @@ fn fresh_rank_load(
     let mut oldest: Option<Instant> = None;
     let mut newest: Option<Instant> = None;
     let is_fleet_rollup = !report.ranks_are_dp_ranks();
-    let mut fleet_groups: Vec<(Option<&str>, u64, u64, u64)> = Vec::new();
+    let mut fleet_groups: rustc_hash::FxHashMap<Option<&str>, (u64, u64, u64)> =
+        rustc_hash::FxHashMap::default();
     for rank in &report.loads {
         let at = rank.sampled_at.unwrap_or(fallback).min(fallback);
         if now.saturating_duration_since(at) <= max_age {
@@ -333,13 +320,10 @@ fn fresh_rank_load(
                 } else {
                     (0, rank_tokens, rank_waiting)
                 };
-                if let Some(entry) = fleet_groups.iter_mut().find(|g| g.0 == key) {
-                    entry.1 = entry.1.saturating_add(dk);
-                    entry.2 = entry.2.saturating_add(dut);
-                    entry.3 = entry.3.saturating_add(duw);
-                } else {
-                    fleet_groups.push((key, dk, dut, duw));
-                }
+                let entry = fleet_groups.entry(key).or_insert((0, 0, 0));
+                entry.0 = entry.0.saturating_add(dk);
+                entry.1 = entry.1.saturating_add(dut);
+                entry.2 = entry.2.saturating_add(duw);
             } else if rank.waiting_uncached_tokens_known {
                 known_tokens = known_tokens.saturating_add(rank_tokens);
             } else {
@@ -353,7 +337,7 @@ fn fresh_rank_load(
     let oldest_fresh_sampled_at = oldest?;
     let newest_fresh_sampled_at = newest?;
     let queued_tokens = if is_fleet_rollup {
-        fleet_groups.into_iter().fold(0u64, |acc, (_, k, ut, uw)| {
+        fleet_groups.into_values().fold(0u64, |acc, (k, ut, uw)| {
             acc.saturating_add(resolve_queued_tokens(k, ut, uw))
         })
     } else {

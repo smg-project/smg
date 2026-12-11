@@ -7935,45 +7935,6 @@ fn a_partial_dp_report_missing_ranks_does_not_lower_pool_min_backlog() {
         Some(1),
         "a 1-row whole-worker /metrics aggregate on a dp_size=4 peer must enter pool baselines"
     );
-
-    // Part D: Unranked gRPC worker where `spec.dp_size` is None but
-    // `discovered_labels` carries `dp_size = "4"`: 2 idle rows stay incomplete,
-    // all 4 idle rows spill.
-    let peer_discovered_dp4: Arc<dyn Worker> = Arc::new(
-        BasicWorkerBuilder::new("http://p1-grpc-dp4:8000")
-            .worker_type(WorkerType::Prefill)
-            .discovered_labels(HashMap::from([("dp_size".to_string(), "4".to_string())]))
-            .build(),
-    );
-    peer_discovered_dp4.set_status(WorkerStatus::Ready);
-    let grpc_dp4_workers: Vec<Arc<dyn Worker>> = vec![
-        worker_of("http://p0:8000", WorkerType::Prefill),
-        peer_discovered_dp4,
-    ];
-    let grpc_policy = CacheAwarePolicy::with_config(launcher_defaults());
-    grpc_policy.init_workers(&grpc_dp4_workers);
-    let grpc_feed = TestFeed::attached_to(|rx| grpc_policy.set_load_receiver(rx));
-    grpc_dp4_workers[1].increment_load();
-    assert_eq!(grpc_policy.select_worker(&grpc_dp4_workers, &info), Some(0));
-    grpc_dp4_workers[1].decrement_load();
-    grpc_feed.publish(&HashMap::from([
-        (grpc_dp4_workers[0].url().to_string(), full_holder.clone()),
-        (grpc_dp4_workers[1].url().to_string(), pushed_two_of_four),
-    ]));
-    assert_eq!(
-        grpc_policy.select_worker(&grpc_dp4_workers, &info),
-        Some(0),
-        "unranked worker with discovered dp_size=4 must ignore partial 2-row reports in baselines"
-    );
-    grpc_feed.publish(&HashMap::from([
-        (grpc_dp4_workers[0].url().to_string(), full_holder),
-        (grpc_dp4_workers[1].url().to_string(), full_four_ranks),
-    ]));
-    assert_eq!(
-        grpc_policy.select_worker(&grpc_dp4_workers, &info),
-        Some(1),
-        "unranked worker with discovered dp_size=4 must spill once all 4 idle rows report"
-    );
 }
 
 #[test]
