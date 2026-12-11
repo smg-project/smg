@@ -1,4 +1,5 @@
 //! The `consistent_hashing` policy: its composition, and its scorer with the ring it owns.
+//!
 //! The ring owner of a decision's key (its session key: an encode item's content hash under
 //! the `epd` plan, the request's routing key elsewhere) scores first and the ring's next
 //! members after it, so a commit that misses the owner falls to the member the key walks
@@ -6,10 +7,9 @@
 //!
 //! - Members are the ids the membership feed names; a candidate joins at its first
 //!   decision. A pruned id is fenced for a while so a stale view does not relearn it.
-//! - A member stands at [`VIRTUAL_NODES`] positions hashed from its stable key
-//!   ([`Candidate::key`], equal across a worker's handles and gateway replicas):
-//!   a leaver takes only its own positions, a replaced handle rejoins at its
-//!   predecessor's, and every replica places a key alike.
+//! - A member stands at [`VIRTUAL_NODES`] positions hashed from its stable key ([`Candidate::key`],
+//!   equal across a worker's handles and gateway replicas): a leaver takes only its own positions,
+//!   a replaced handle rejoins at its predecessor's, and every replica places a key alike.
 //! - One ring serves every pool: a walk passes the members that are no
 //!   candidate of the decision, so the owner is the first candidate clockwise.
 //!
@@ -1115,7 +1115,7 @@ impl Scorer for ConsistentHash {
     /// `keep` once per row met, until `most` are kept or every row was asked (whatever was
     /// refused). `0` (the whole pass decides) under a bounded-load rule or the prefix form,
     /// with no ring lent or place stated, after [`DRAW_BOUND`] refusals with rows unasked,
-    /// or where the ring ends short of both.
+    /// or where the ring ends with fewer than `most` kept and rows unasked.
     fn own_by_place_most(
         &self,
         facts: &RequestFacts<'_>,

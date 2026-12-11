@@ -210,7 +210,8 @@ struct Pool {
     /// The stamp of the emptying that left the partition listing nobody,
     /// zero while it lists a worker and before it listed one.
     emptied: u64,
-    /// The last stamp a surviving row was handed ([`Self::seat`]).
+    /// The last stamp a surviving row was handed ([`Self::seat`]). Only counts up, so no member's
+    /// seat is cleared between two decisions.
     stamp: u64,
     /// The stamp the seating pass in progress started behind: a member
     /// whose stamp is past it is taken in that pass.
