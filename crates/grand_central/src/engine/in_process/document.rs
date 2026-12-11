@@ -399,6 +399,21 @@ impl InForce {
         );
     }
 
+    /// Warns, naming each path, where a queue lets its requests be evicted (`preemptible`) and no
+    /// queue over it writes `can_preempt: true` ([`AppliedSpec::unreached_preemptible`]). The
+    /// spec loads, but nothing evicts a request of such a queue, and nothing else says so.
+    fn warn_of_unreached_preemptible(spec: &AppliedSpec) {
+        let paths = spec.unreached_preemptible();
+        if paths.is_empty() {
+            return;
+        }
+        warn!(
+            generation = spec.generation(),
+            queues = %paths.join(", "),
+            "a queue writes `preemptible`, and no queue over it writes `can_preempt: true`: nothing evicts a request of the queue, so the word has no effect"
+        );
+    }
+
     /// Says one line, and no warning, where an admission that is on has a `share` of `auto`,
     /// written or left out, and the host states no count of hosts
     /// ([`StageRegistry::stating_hosts`](crate::stages::StageRegistry::stating_hosts)). Several
@@ -992,7 +1007,8 @@ impl<'d> Loaded<'_, 'd> {
 impl InProcess {
     /// Says what an engine says of `spec` where it takes a document: a warning for an estimate of
     /// uncached tokens its view reads at 256 block hashes or fewer, one for a hash ring no request
-    /// of its binding can key, then a line, and no warning, where an admission's `share` is `auto`
+    /// of its binding can key, one for a queue's `preemptible` over which no queue writes
+    /// `can_preempt`, then a line, and no warning, where an admission's `share` is `auto`
     /// and the host states no count of hosts. Each is said once for the document; the documents
     /// held for its named profiles say nothing.
     ///
@@ -1003,6 +1019,7 @@ impl InProcess {
     pub fn warn_of_start(spec: &AppliedSpec) {
         InForce::warn_of_estimate_depth(spec);
         InForce::warn_of_keyless_rings(spec);
+        InForce::warn_of_unreached_preemptible(spec);
         InForce::say_of_one_host_alone(spec);
     }
 

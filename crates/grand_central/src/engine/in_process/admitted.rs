@@ -40,7 +40,7 @@ use super::{
     made::{first_ask, Made},
     pair::PairLists,
     request::PlaceRequest,
-    tickets::Rooms,
+    tickets::{Rooms, TRUED_UP},
     Asker, InProcess, Loaded, PoolMembers,
 };
 use crate::engine::{
@@ -722,7 +722,7 @@ fn charge_at(
         }
     };
     if let Some(under) = issued {
-        return Ok(again(under == Rooms::number(own.document)));
+        return Ok(turned(own, under, again));
     }
     let now_micros = own.clock.micros(now);
     // A limit under `count-only` that lacks says so: to the request's host,
@@ -742,6 +742,26 @@ fn charge_at(
         },
     };
     Err(limited_at(own, facts, no_room, late, at))
+}
+
+/// The word of a ticket's turn. The ticket states `under`, the number of
+/// the document whose limits charged its request, and `again` makes the
+/// word again: it gives back where that document is the one `own` reads,
+/// and takes alone under any other. The ticket of a put-back whose charge
+/// a good end trued up first states no document ([`TRUED_UP`]). Its turn
+/// takes the word of none: the end of the second run settles nothing, so
+/// the request is charged what the run that was trued up used, whichever
+/// of its host's two words came first.
+///
+/// The turn's first decision takes the ticket up. A later decision of
+/// that call, behind a pick it gave up, is handed no word of the ticket:
+/// it takes the word of any later decision ([`charge_at`]), and its end
+/// takes what the run used beyond the request's size.
+fn turned(own: Loaded<'_, '_>, under: u64, again: impl FnOnce(bool) -> Charged) -> Charged {
+    if under == TRUED_UP {
+        return Charged::NONE;
+    }
+    again(under == Rooms::number(own.document))
 }
 
 /// What the limits' step answers a request under a document that takes
@@ -796,7 +816,9 @@ impl Owed<'_> {
 /// - A limit that awaits its first count of hosts ([`Look::Awaits`]) keeps every request out, but
 ///   the request still takes its estimate: its refusal reads what it truly asks of each input kind.
 /// - A ticket's turn takes the cached part its ticket kept of the first charge
-///   ([`Tickets::turned_charged`]), and its end corrects each input budget by it.
+///   ([`Tickets::turned_charged`]), and its end corrects each input budget by it. It takes that
+///   part whatever its profile reads: a spec pushed since the charge may have turned the profile
+///   to one that names no holder, and the part still stands in the cached budget.
 /// - A retry and a later ask take [`charge_keeping`]'s word, with no estimate: the first word ended
 ///   untrued ahead of it, moving its estimated part to the uncached budget ([`Admitted::untrued`]).
 ///
@@ -836,26 +858,29 @@ pub(super) fn charge_looking<'d>(
     let estimated = place.filter(|&place| admitted.estimates_at(place));
     let reads = || engine.profile_reads_affinity(facts.model, facts.phase);
     // A retry and a call's later ask owe no charge: each takes the word that [`charge_at`] makes
-    // it. A request that states no size, or whose profile names no holder, is tested for its
-    // first ask once, by [`charge_at`].
+    // it.
     let first = || facts.attempt == 0 && first_ask(late);
-    let Some(place) = estimated.filter(|_| body_tokens != 0 && reads() && first()) else {
+    let sized = estimated.filter(|_| body_tokens != 0 && first());
+    let tenant = facts.tenant.hash;
+    // The ticket's own turn: its request was charged when it took the
+    // ticket, which kept the part that was charged as cached. The part is
+    // read ahead of the profile's word: a spec pushed since may have turned
+    // the profile, and the part still stands in the cached budget.
+    let turn = sized.zip(late.and_then(Made::ticket));
+    let turn = turn.and_then(|(place, ticket)| {
+        let (under, cached) = own.tickets.turned_charged(ticket.id, facts.model, pools)?;
+        let again = |gives| Charged::again(list, place, tenant, body_tokens, gives);
+        Some(turned(own, under, again).holding(cached))
+    });
+    if let Some(word) = turn {
+        return Ok(Looked::Kept(word));
+    }
+    let Some(place) = sized.filter(|_| reads()) else {
         // No estimate is owed or to be had: the request is charged here,
         // as a host's own request is under any document.
         let word = charge_at(own, listed, facts, body_tokens, pools, late, None, now);
         return word.map(Looked::Kept);
     };
-    let tenant = facts.tenant.hash;
-    let again = |gives| Charged::again(list, place, tenant, body_tokens, gives);
-    if let Some(ticket) = late.and_then(Made::ticket) {
-        // The ticket's own turn: its request was charged when it took the
-        // ticket, which kept the part that was charged as cached.
-        let issued = own.tickets.turned_charged(ticket.id, facts.model, pools);
-        if let Some((under, cached)) = issued {
-            let word = again(under == Rooms::number(own.document));
-            return Ok(Looked::Kept(word.holding(cached)));
-        }
-    }
     let now_micros = own.clock.micros(now);
     let look = || limits::look_ahead(list, tenant, body_tokens, now_micros);
     if enforces && look() == Look::KeptOut {

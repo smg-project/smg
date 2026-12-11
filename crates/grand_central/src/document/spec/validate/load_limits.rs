@@ -25,7 +25,7 @@
 use std::sync::Arc;
 
 use super::{
-    admission::{bands_of, keep_one_tally, profile_of, NO_CAPACITY, UNSET},
+    admission::{bands_of, keep_one_tally, profile_of, reached, NO_CAPACITY, UNSET},
     named_term,
     profile::mean_prefill,
     At, Deferred, Named,
@@ -33,11 +33,11 @@ use super::{
 use crate::{
     document::spec::{
         AdmissionLoadLimit, AdmissionMode, AdmissionQueue, AdmissionRateLimit, AdmissionScheduler,
-        BindingSpec, PolicySpec, QueueOrder, SpecError, MAX_ADMISSION_LOAD_LIMITS,
-        MAX_ADMISSION_QUEUES,
+        BindingSpec, PolicySpec, QueueOrder, QueuePreemptible, SpecError,
+        MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES,
     },
     engine::framework::{
-        admission::{put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule},
+        admission::{put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule, Reach},
         limits::Limit,
     },
     load::signals::SignalColumn,
@@ -306,15 +306,18 @@ pub(super) fn admitted_of(
 /// The hold keeps one size and one wait of its own, which a held band
 /// reads where no entry names it. A queue that says nothing more than
 /// those two gives no entry: it reserves nothing, does not age, is `fifo`,
-/// states no right to put a request out, its size is the cap and its wait
-/// is the hold's own, the longest among such queues. So a scheduler of one
-/// such queue is kept in the forms of a hold with no entry, and a ticket of
-/// its bands reads none. Every other queue gives one entry, with its own
-/// words.
+/// states no right to put a request out and no put-out reaches its own
+/// requests, its size is the cap and its wait is the hold's own, the
+/// longest among such queues. So a scheduler of one such queue is kept in
+/// the forms of a hold with no entry, and a ticket of its bands reads none.
+/// Every other queue gives one entry, with its own words.
 ///
 /// A queue's right to put a request out (`can_preempt`) acts where the
 /// admission holds: under `count-only` every request is placed, and nobody
-/// is put out.
+/// is put out. A queue's word of its own requests (`preemptible`) is kept
+/// where a put-out can reach them: a queue over it states the right
+/// ([`reached`]), under `enforce`. Elsewhere the queue is built as one that
+/// writes no such word, so the word alone gives no entry.
 ///
 /// The shape's check refused a scheduler that leaves a word with no
 /// default out: each such word is read here with one that holds nothing.
@@ -328,12 +331,28 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
     let least = retry.and_then(|retry| retry.min).unwrap_or(1);
     let most = retry.and_then(|retry| retry.max).unwrap_or(least);
     let queue_size = u16::try_from(scheduler.cap()).unwrap_or(u16::MAX);
+    let enforce = scheduler.mode == AdmissionMode::Enforce;
+    // How far a put-out reaches into a queue's requests: the queue's own
+    // word, where a queue over it puts requests out, which it does under
+    // `enforce` alone. Where none does, nothing reaches the queue, and its
+    // word keeps nothing here.
+    let reach = |queue: &AdmissionQueue| {
+        if !(enforce && reached(queues, queue)) {
+            return Reach::Never;
+        }
+        match queue.preemptible {
+            QueuePreemptible::Never => Reach::Never,
+            QueuePreemptible::BeforeFirstByte => Reach::BeforeFirstByte,
+            QueuePreemptible::Always => Reach::Always,
+        }
+    };
     let plain = |queue: &&AdmissionQueue| {
         queue.reserved_share == 0.0
             && queue.starvation_threshold_ms.is_none()
             && queue.order.unwrap_or_default() == QueueOrder::Fifo
             && queue.size == Some(queue_size)
             && !queue.can_preempt
+            && reach(queue) == Reach::Never
     };
     let waits = |queue: &AdmissionQueue| queue.timeout_ms;
     let own = queues.iter().filter(plain).filter_map(waits).max();
@@ -347,12 +366,11 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
         reserved_share: queue.reserved_share,
     };
     let gives_entry = |queue: &&AdmissionQueue| !(plain(queue) && queue.timeout_ms == own);
-    let enforce = scheduler.mode == AdmissionMode::Enforce;
     let entries = BandEntries::of(queues.iter().filter(gives_entry).map(entry));
     // Every queue's own priority: a queue's highest band.
     let entries = entries.over(queues.iter().map(|queue| bands_of(queues, queue).1));
     let rights = queues.iter().filter(gives_entry);
-    let rights = rights.map(|queue| queue.can_preempt && enforce);
+    let rights = rights.map(|queue| (queue.can_preempt && enforce, reach(queue)));
     let hold = Hold {
         enforce,
         share,

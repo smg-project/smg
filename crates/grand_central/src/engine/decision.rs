@@ -1441,9 +1441,13 @@ pub const ADMISSION_CLOSED: &str = "admission-closed";
 pub const ADMISSION_LIMIT: &str = "admission-limit";
 
 /// The name a placed request is refused under ([`ShedReason::Saturated`])
-/// where a request of a band that may preempt put it out, ahead of the
-/// first byte of its answer: a queue of its admission's scheduler says
-/// `can_preempt`. Its host hears the refusal where it waits for that word
+/// where a request of a band that may preempt put it out and it is not put
+/// back: a queue of its admission's scheduler says `can_preempt`, and
+/// the request's own queue lets it be put out (`preemptible`). A request
+/// that is put out ahead of the first byte of its answer is put back, and
+/// refused nothing. One that is put out behind that byte ends under this
+/// name, and so does one that its controller's answer placed. Its host
+/// hears the refusal where it waits for that word
 /// (`Preemptible::preempted`). A caller that reads the name answers that
 /// the request was preempted, with the retry hint.
 pub const ADMISSION_PREEMPTED: &str = "admission-preempted";

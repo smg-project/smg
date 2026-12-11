@@ -1874,6 +1874,27 @@ pub enum QueueOrder {
     TenantFair,
 }
 
+/// How far an eviction reaches into the placed requests of one queue of an
+/// admission's scheduler, as that queue states it (`preemptible`). The
+/// queue whose requests evict states `can_preempt`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QueuePreemptible {
+    /// No request of the queue is evicted.
+    #[default]
+    Never,
+    /// A request of the queue is evicted while its client has received
+    /// nothing: it is stopped at its worker and put back in its queue,
+    /// first among the requests waiting there.
+    BeforeFirstByte,
+    /// A request of the queue is evicted at any time. One whose client has
+    /// received nothing is put back, as under `before_first_byte`. One
+    /// whose answer has begun ends with an error, where its host still
+    /// waits for an eviction behind the first byte.
+    Always,
+}
+
 /// One queue of an admission's scheduler: the tickets of one priority and
 /// of every number under it, down to the next queue, and the share of the
 /// load limits that the bands under them leave free. A request's priority
@@ -1929,13 +1950,28 @@ pub struct AdmissionQueue {
     /// `starvation_threshold_ms`. Left out, it is `fifo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<QueueOrder>,
-    /// Whether a request of the queue's bands that would wait may put one
-    /// placed request of a lower band out, where that request has sent no
-    /// byte of its answer (default `false`). Written `true` only where
-    /// another queue's band lies under the queue: with none there, nobody
-    /// could be put out. It acts under `enforce` alone.
+    /// Whether a request of the queue's bands that would wait may evict one
+    /// placed request of a lower queue (default `false`). The lower queue
+    /// says how far that reaches (`preemptible`). Written `true` only where
+    /// a queue under it states a `preemptible` other than `never`: with
+    /// none there, nobody could be evicted. It acts under `enforce` alone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub can_preempt: bool,
+    /// How far an eviction reaches into the queue's own placed requests:
+    /// `never` (the default), `before_first_byte` or `always`. Under
+    /// `before_first_byte` a request whose client has received nothing is
+    /// stopped at its worker and put back in the queue, first among the
+    /// requests waiting there, where its client waits on.
+    /// Under `always` a request whose answer has begun is evicted too, and
+    /// ends with an error, where its host still waits for an eviction
+    /// behind the first byte. A request that was put back is not evicted
+    /// again. Under a controller `never` holds, and either other value
+    /// lets a request be evicted before its first byte alone: that request
+    /// ends, and is not put back. The word has no effect where no queue
+    /// over this one writes `can_preempt: true`: the spec loads, and the
+    /// engine warns of the word at its start.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub preemptible: QueuePreemptible,
 }
 
 /// What a queue's `priority` takes, as its read says where it refuses.
