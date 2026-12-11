@@ -164,6 +164,11 @@ Some fields have rules of their own:
   Set it to the size of your workers' cache blocks where that is not 16: a gateway there hashes a prompt by the spec's size.
   With another size no block of a prompt matches the controller's index of cache events, for any stage.
 
+- **A `block_size` that is not a model's size of record.**
+  The controller's leader writes one warning for each such model, with both sizes.
+  That size is its workers' widest stored block, or their widest registration before one is stored.
+  The check reads the spec whole, not each model's binding.
+
 - **`boundaries`.**
   A `hash` index entry requires at least one.
   Where a `consistent-hash` scorer sets `prefix_tokens`, that depth and every boundary must hold one whole block at least and `max_block_hashes` whole blocks at most.

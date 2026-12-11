@@ -84,7 +84,7 @@ use crate::{
     engine::view::WorkerId,
     service::{elector::Fence, proto::gateway_veto::Kind, protocol::frame_ranges::VETOES_MAX},
     store::{GatewayId, MemoryStore, VetoWrite},
-    worker_host::SentTrees,
+    worker_host::{KvTables, SentTrees},
 };
 
 /// A worker's ends, one a kind's number: most hold one or two.
@@ -218,6 +218,17 @@ pub(crate) struct Gateways {
     /// The replica's trees of sent prefixes, where its worker objects keep
     /// any ([`Self::keeping`]): their pass rides the sweep's clock.
     trees: Option<Arc<SentTrees>>,
+    /// The replica's KV tables, where its worker objects keep any
+    /// ([`Self::reading`]): the sweep holds the standing document's block
+    /// size against each model's block size of record there
+    /// ([`Self::unlike_block_sizes`]).
+    sizes: Option<Arc<KvTables>>,
+    /// What the sweep said last of each model whose block size of record
+    /// is not the standing document's: the document's size, then the
+    /// model's ([`Self::unlike_block_sizes`]). The same two say nothing
+    /// again. A lock of its own, which the sweep alone takes: no `Hello`
+    /// and no session's word of its presence waits for a pass's read.
+    said: Mutex<FxHashMap<String, (u32, u32)>>,
     /// The count of present gateways as a frame states it
     /// ([`Self::stated`]): written under the table's lock, wherever a row
     /// comes or goes and at each pass of the sweep, and read under none.
@@ -472,6 +483,8 @@ impl Gateways {
             store,
             table: Mutex::new(Table::default()),
             trees: None,
+            sizes: None,
+            said: Mutex::default(),
             stated: AtomicU32::new(0),
             passes: watch::Sender::new(0),
         }
@@ -482,6 +495,15 @@ impl Gateways {
     #[must_use]
     pub(crate) fn keeping(mut self, trees: Option<Arc<SentTrees>>) -> Self {
         self.trees = trees;
+        self
+    }
+
+    /// The table whose sweep also holds the standing document's block size
+    /// against the block sizes of record in `sizes`, the replica's KV
+    /// tables ([`Self::unlike_block_sizes`]).
+    #[must_use]
+    pub(crate) fn reading(mut self, sizes: Option<Arc<KvTables>>) -> Self {
+        self.sizes = sizes;
         self
     }
 
@@ -743,6 +765,10 @@ impl Gateways {
     /// its take states its count from here. Where the count moved since
     /// the pass before, at a `Welcome` or here, the standing sessions are
     /// told once ([`Self::counts`]).
+    ///
+    /// The pass also warns, once a model, where the standing document
+    /// counts a prompt's blocks by another size than the model's block
+    /// size of record ([`Self::unlike_block_sizes`]).
     pub(crate) fn sweep(&self, now: Instant) -> usize {
         let mut table = self.table.lock();
         if !self.observe(&mut table, self.fence.leader_term(now), now) {
@@ -779,7 +805,72 @@ impl Gateways {
                     .with_snapshot(|world| world.front().set_hosts(hosts));
             }
         }
+        // The block sizes are read and said with the table's lock let go:
+        // no `Hello` waits for the read or for a line.
+        drop(table);
+        for (model, spec, recorded) in self.unlike_block_sizes() {
+            warn!(
+                %model,
+                spec_block_size = spec,
+                recorded_block_size = recorded,
+                "the policy spec's `view.block_size` is not this model's block size of record: a prompt's blocks match no block that a worker stores by another size"
+            );
+        }
         let_go
+    }
+
+    /// The models whose block size of record is not the standing
+    /// document's, each with the document's size and its own, where the
+    /// sweep has not said those two yet: what a pass of the leader's sweep
+    /// warns of, once a model. A model's size of record is the widest
+    /// that its workers' stored blocks stated, kept until the model's last
+    /// events subscription ends. Until a first block is stored, it is the
+    /// widest size that a worker registered with. A request's blocks are
+    /// counted by the document's size, so they match no block that a
+    /// worker stores by another.
+    ///
+    /// The same two sizes say nothing again. A size that moves on either
+    /// side speaks again, and so does a model whose size was gone at a pass
+    /// and came back. A model that leaves and returns between two passes,
+    /// with the same size, is not seen to leave. A document that reads no
+    /// block says nothing and lets go what the sweep said, so the next one
+    /// that reads a block says its sizes anew. The document is read whole:
+    /// where one profile of it reads a block, a model whose own binding
+    /// reads none is said too. A table that was handed no KV tables says
+    /// nothing ([`Self::reading`]).
+    ///
+    /// The pass takes no lock of the table. It reads the store's standing
+    /// document and the tables' sizes once each, then makes what it said
+    /// anew in one walk of those sizes, under the lock of that alone.
+    fn unlike_block_sizes(&self) -> Vec<(String, u32, u32)> {
+        let Some(sizes) = self.sizes.as_ref() else {
+            return Vec::new();
+        };
+        let spec = self.store.with_snapshot(|world| {
+            let spec = world.spec();
+            (!spec.reads_no_block()).then(|| spec.block_size())
+        });
+        let Some(spec) = spec else {
+            self.said.lock().clear();
+            return Vec::new();
+        };
+        let of_record = sizes.block_sizes();
+        let mut said = self.said.lock();
+        // What was said goes whole, and the walk keeps anew each model that
+        // differs now: one that left the tables, or whose size is the
+        // document's, is kept no more.
+        let before = std::mem::take(&mut *said);
+        let mut unsaid = Vec::new();
+        for (model, recorded) in of_record {
+            if recorded == spec {
+                continue;
+            }
+            if before.get(&model) != Some(&(spec, recorded)) {
+                unsaid.push((model.clone(), spec, recorded));
+            }
+            said.insert(model, (spec, recorded));
+        }
+        unsaid
     }
 
     /// The sweep's task: a pass every tenth of the grace period until
