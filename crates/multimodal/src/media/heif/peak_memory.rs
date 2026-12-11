@@ -62,7 +62,7 @@ pub(in super::super) struct HeifPeakEstimate {
     pub(super) native_decode_bytes: usize,
     /// Peak live bytes during the pooled row copy (`libheif` output plane + packed destination +
     /// `coded_item_bytes`, since `HeifContext` stays alive until `img` is dropped).
-    pub(super) copy_phase_bytes: usize,
+    pub(in super::super) copy_phase_bytes: usize,
 }
 
 impl HeifPeakEstimate {
@@ -345,6 +345,7 @@ pub(in super::super) fn estimate_peak_decode_bytes_for_layout(
     let destination_bytes = (out_w as usize)
         .saturating_mul(out_h as usize)
         .saturating_mul(out_bpp);
+    let destination_bytes = pooled_destination_charge(destination_bytes);
     let libheif_output_bytes = libheif_plane_alloc_bytes(out_w, out_h, out_bpp);
 
     let embedded_alpha = layout.has_alpha && layout.alpha.is_none();
@@ -373,6 +374,17 @@ pub(in super::super) fn estimate_peak_decode_bytes_for_layout(
         pixel_decode_bytes,
         native_decode_bytes,
         copy_phase_bytes,
+    }
+}
+
+/// Bytes the pooled destination can hold while the row copy runs: the pool rounds a take up to
+/// its size class, and above the top class it may hand out the waiting buffer (up to `BOUND`),
+/// whose capacity `take_over` has already subtracted from the pool's idle accounting.
+fn pooled_destination_charge(len: usize) -> usize {
+    if len > crate::buffer_pool::LARGEST {
+        len.max(crate::buffer_pool::BOUND)
+    } else {
+        crate::buffer_pool::allocation_capacity(len)
     }
 }
 

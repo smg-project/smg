@@ -831,6 +831,47 @@ fn heif_peak_estimate_bounds_transforms_subsampling_and_alpha_layouts() {
 
 #[cfg(feature = "heif")]
 #[test]
+fn heif_peak_estimate_bounds_pooled_destination_capacity() {
+    use libheif_rs::ColorSpace;
+
+    let layout = |out_dims: (u32, u32)| heif::HeifPeakLayout {
+        primary: heif::HeifItemLayout {
+            coded_dims: out_dims,
+            out_dims,
+            color_space: ColorSpace::Monochrome,
+            luma_bpp: 1,
+            chroma_bpp: 1,
+        },
+        color_type: image::ColorType::La8,
+        has_alpha: true,
+        alpha: None,
+        coded_item_bytes: 0,
+    };
+
+    // 8192x4160 La8 is 65 MiB packed, so the pool hands out its 128 MiB class.
+    let (w, h) = (8192u32, 4160u32);
+    let plane = heif::libheif_plane_alloc_bytes(w, h, 2);
+    let packed = w as usize * h as usize * 2;
+    let class = buffer_pool::allocation_capacity(packed);
+    assert!(class > packed);
+    assert_eq!(
+        heif::estimate_peak_decode_bytes_for_layout(layout((w, h))).copy_phase_bytes,
+        plane + class
+    );
+
+    // Above the top class a waiting buffer of up to `BOUND` can be reused.
+    let (w, h) = (8192u32, 8320u32);
+    let plane = heif::libheif_plane_alloc_bytes(w, h, 2);
+    let packed = w as usize * h as usize * 2;
+    assert!(packed > buffer_pool::LARGEST);
+    assert_eq!(
+        heif::estimate_peak_decode_bytes_for_layout(layout((w, h))).copy_phase_bytes,
+        plane + packed.max(buffer_pool::BOUND)
+    );
+}
+
+#[cfg(feature = "heif")]
+#[test]
 fn heif_header_reservation_matches_live_libheif_planes_and_budget_bounds() {
     use libheif_rs::{ColorSpace, DecodingOptions, HeifContext, LibHeif, RgbChroma};
 
