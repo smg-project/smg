@@ -144,7 +144,9 @@ impl Registry {
     /// A peer whose certificate ran out of date is not refused at once:
     /// one that renews in time holds another certificate by now. Its
     /// connection is retired, and closed at the first check
-    /// [`RETIRE_GRACE`] later, should it still be open. A connection this
+    /// [`RETIRE_GRACE`] later, should it still be open. A list that
+    /// refuses that certificate closes the connection at once all the
+    /// same: the grace is for its dates alone. A connection this
     /// side dialled is retired too once this side holds another
     /// certificate than it presented: the peer would come to close it when
     /// the old one runs out.
@@ -158,7 +160,19 @@ impl Registry {
             .iter()
             .map(|(id, chain, rule)| {
                 let admitted = match chain.split_first() {
-                    Some((leaf, intermediates)) => rule.admit(leaf, intermediates, now).map(drop),
+                    Some((leaf, intermediates)) => rule
+                        .admit(leaf, intermediates, now)
+                        .map(drop)
+                        .map_err(|refusal| match refusal {
+                            // The dates are the rule's first check, so a
+                            // certificate out of date was not asked the
+                            // lists. A list that refuses it is no matter
+                            // of dates, and has no grace.
+                            Refusal::NotInDate => {
+                                rule.refused_by_a_list(leaf).unwrap_or(Refusal::NotInDate)
+                            }
+                            other => other,
+                        }),
                     None => Err(Refusal::NotChained),
                 };
                 (*id, admitted)

@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use rcgen::SanType;
+use time::OffsetDateTime;
 use tokio::time::timeout;
 
 use super::*;
@@ -318,6 +320,64 @@ fn a_retired_connection_is_closed_at_once_by_a_list() {
         }
     );
     assert_eq!(live.refusal(), Some(Refusal::Denied));
+}
+
+/// The same when the certificate is out of date at the reload that brings
+/// the list. The dates are the rule's first check, so the reload's own
+/// check of the live connections stops at them: the lists are asked apart,
+/// and the connection does not stay open for its grace.
+#[test]
+fn a_list_closes_at_once_a_connection_whose_certificate_is_out_of_date() {
+    /// How long the router's certificate is good for. A certificate's end
+    /// is a whole second, so the listing has a second at the least.
+    const GOOD_FOR: Duration = Duration::from_secs(2);
+
+    for list in ["deny.txt", "allow.txt"] {
+        let authority = Authority::new();
+        let router = authority.issue_with(|params| {
+            params.subject_alt_names =
+                vec![SanType::URI(ROUTER.try_into().expect("an IA5 string"))];
+            params.not_after = OffsetDateTime::now_utc() + GOOD_FOR;
+        });
+        let engine = authority.issue(ENGINE);
+        let pair = Pair::of(authority, router, engine);
+        // The allow list of a pair holds the serials of both its sides.
+        let live = pair
+            .acceptor(&[ROUTER])
+            .list(&chain_of(&pair.dialer))
+            .expect("a peer that passes");
+
+        std::thread::sleep(GOOD_FOR + Duration::from_secs(1));
+        assert_eq!(
+            pair.listener_trust.recheck(),
+            Rechecked {
+                checked: 1,
+                retired: 1,
+                closed: 0
+            },
+            "{list}"
+        );
+        assert_eq!(live.refusal(), None, "{list}");
+
+        let (content, refusal) = match list {
+            "deny.txt" => (lines(&[&pair.dialer.serial]), Refusal::Denied),
+            _ => (
+                lines(&[&pair.authority.issue(ROUTER).serial]),
+                Refusal::NotAllowed,
+            ),
+        };
+        pair.listener_files.put(list, &content);
+        assert_eq!(
+            pair.listener_trust.reload(),
+            Reloaded::Changed {
+                checked: 1,
+                closed: 1
+            },
+            "{list}"
+        );
+        assert_eq!(live.refusal(), Some(refusal), "{list}");
+        assert_eq!(pair.listener_trust.live_connections(), 0, "{list}");
+    }
 }
 
 /// A side that takes a new certificate of its own retires the connections

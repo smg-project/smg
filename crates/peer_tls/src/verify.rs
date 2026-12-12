@@ -71,6 +71,22 @@ impl Rule {
         })
     }
 
+    /// What refuses a peer whose certificate is out of date, apart from
+    /// its dates: a list of the set in use. `None` when neither list does.
+    ///
+    /// [`Self::admit`] stops at the dates, its first check, and so never
+    /// asks the lists of such a certificate. The names are not asked here:
+    /// neither they nor the certificate's own changed since the handshake.
+    /// Nor is the chain: a root taken away under a certificate out of date
+    /// is found at the next handshake.
+    pub(crate) fn refused_by_a_list(&self, leaf: &CertificateDer<'_>) -> Option<Refusal> {
+        let set = self.trust.set.load();
+        match (**set).as_ref() {
+            Some(set) => set.checks.lists(leaf).err(),
+            None => Some(Refusal::Unreadable),
+        }
+    }
+
     fn admit_at_handshake(
         &self,
         leaf: &CertificateDer<'_>,

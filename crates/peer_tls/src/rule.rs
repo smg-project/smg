@@ -180,7 +180,22 @@ impl Checks {
             })?;
 
         let serial = shown_serial(end.serial());
-        let number = without_leading_zeros(&serial);
+        self.listed(&serial)?;
+        Ok(Facts {
+            serial,
+            uri_names: end.valid_uri_names().map(str::to_owned).collect(),
+        })
+    }
+
+    /// The second and third checks alone, the deny list and the allow
+    /// list, of a certificate whose chain and dates are not asked here.
+    pub(crate) fn lists(&self, leaf: &CertificateDer<'_>) -> Result<(), Refusal> {
+        let end = EndEntityCert::try_from(leaf).map_err(|_| Refusal::NotChained)?;
+        self.listed(&shown_serial(end.serial()))
+    }
+
+    fn listed(&self, serial: &str) -> Result<(), Refusal> {
+        let number = without_leading_zeros(serial);
         if self.deny.contains(number) {
             return Err(Refusal::Denied);
         }
@@ -191,10 +206,7 @@ impl Checks {
         {
             return Err(Refusal::NotAllowed);
         }
-        Ok(Facts {
-            serial,
-            uri_names: end.valid_uri_names().map(str::to_owned).collect(),
-        })
+        Ok(())
     }
 }
 
