@@ -32,6 +32,10 @@
             "bucket"
           ]
         },
+        "policySpec": {
+          "type": ["object", "null"],
+          "description": "A policy spec document for the gateway's own engine (--policy-spec, passed with --grand-central on), mounted from a ConfigMap the chart writes. Empty leaves the routing values in force. Beside a document, a routing value the document replaces is refused where it is off its default."
+        },
         "grandCentralAddress": {
           "type": ["string", "null"],
           "description": "The address of a Grand Central controller's gateway listener, as host:port (--grand-central-address, passed with --grand-central on). Empty leaves the router on its own. The gateway refuses it beside worker URLs, a discovery provider or the mesh."

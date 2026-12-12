@@ -32,6 +32,24 @@ router:
   #    --policy choices; values.schema.json lists them).
   policy: cache_aware
 
+  # -- A policy spec document for the gateway's own engine, as a map: a
+  #    document of apiVersion smg.policy/v1. {} (the default) leaves the
+  #    routing values in force. With a document the chart writes it as the
+  #    one key spec.yaml of a ConfigMap, <fullname>-router-policy-spec,
+  #    mounts that whole and read-only at /etc/smg/policy-spec and passes
+  #    --grand-central on and --policy-spec /etc/smg/policy-spec/spec.yaml.
+  #    The document replaces the routing flags, and the gateway refuses each
+  #    of them beside it: the chart passes none, and refuses at render, by
+  #    name, a value it would have passed as one that is off its default
+  #    (policy, the cache-aware tuning below, the disaggregation role
+  #    policies). Without grandCentralAddress a changed document moves no
+  #    pod: the gateway watches the file and applies an edit in place, or
+  #    logs why it refused one and keeps the running document (an edit that
+  #    needs a restart says so). With an address the gateway watches no
+  #    file, so the pod template carries the document's checksum and a
+  #    changed document rolls the pods.
+  policySpec: {}
+
   # -- The address of a Grand Central controller's gateway listener, as
   #    host:port. "" (the default) leaves the router on its own. With an
   #    address the router goes under that controller: the chart passes
