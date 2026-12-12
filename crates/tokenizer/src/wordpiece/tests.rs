@@ -500,12 +500,15 @@ fn before_a_low_mark(c: char, text: &mut String) {
     text.push(' ');
 }
 
+/// A form the walk writes a code point in.
+type Form = fn(char, &mut String);
+
 /// The forms the walk writes each code point in.
-const FORMS: [fn(char, &mut String); 3] = [between_letters, before_a_high_mark, before_a_low_mark];
+const FORMS: [Form; 3] = [between_letters, before_a_high_mark, before_a_low_mark];
 
 /// The text of the `count` code points from `first`, each in `form`, into
 /// `text`.
-fn chunk_text(first: u32, count: u32, form: fn(char, &mut String), text: &mut String) {
+fn chunk_text(first: u32, count: u32, form: Form, text: &mut String) {
     text.clear();
     for c in (first..first + count).filter_map(char::from_u32) {
         form(c, text);
@@ -517,7 +520,7 @@ fn chunk_text(first: u32, count: u32, form: fn(char, &mut String), text: &mut St
 /// leaves, cut by `punctuation`.
 fn every_code_point_leaves_the_words_of_the_library_under(
     flags: Flags,
-    form: fn(char, &mut String),
+    form: Form,
     punctuation: &[bool],
 ) {
     const CHUNK: u32 = 0x1000;
@@ -568,7 +571,7 @@ fn every_code_point_leaves_the_words_of_the_library_under(
 fn every_code_point_leaves_the_words_of_the_library_under_every_rule_set() {
     let punctuation = punctuation_of_every_code_point();
     // The pre-tokenizer first, then each rule set in each form.
-    let jobs: Vec<Option<(Flags, fn(char, &mut String))>> = std::iter::once(None)
+    let jobs: Vec<Option<(Flags, Form)>> = std::iter::once(None)
         .chain(
             every_rule_set().flat_map(|flags| FORMS.iter().map(move |&form| Some((flags, form)))),
         )
