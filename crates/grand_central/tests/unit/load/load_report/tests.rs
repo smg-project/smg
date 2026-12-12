@@ -31,6 +31,80 @@ fn report(loads: Vec<SchedulerLoadSnapshot>) -> WorkerLoadResponse {
     }
 }
 
+pub(crate) fn ranked_load(at: Instant, ranks: &[(i32, Option<Instant>)]) -> WorkerLoadResponse {
+    let row = |(dp_rank, &(num_waiting_reqs, sampled_at))| SchedulerLoadSnapshot {
+        dp_rank,
+        num_waiting_reqs,
+        sampled_at,
+        ..Default::default()
+    };
+    WorkerLoadResponse {
+        sampled_at: Some(at),
+        ..report((0..).zip(ranks).map(row).collect())
+    }
+}
+
+type Publication = (Option<WorkerLoadResponse>, Option<(u32, Instant)>);
+
+/// Each publication and the sum a reader should accept, if any.
+pub(crate) fn poll_steps(pushed: Instant) -> impl Iterator<Item = Publication> {
+    let quiet = pushed - Duration::from_millis(20);
+    let live = (2, Some(pushed));
+    let both = |queued, at| ranked_load(pushed, &[live, (queued, at)]);
+    let mut reversed = both(3, Some(quiet));
+    reversed.loads.reverse();
+    let mut partial = ranked_load(pushed, &[live]);
+    partial.dp_rank_count = 2;
+    let mut other = partial.clone();
+    other.loads[0].dp_rank = 1;
+    let later = pushed + Duration::from_nanos(1);
+    let mut refreshed = both(7, Some(later));
+    refreshed.loads.reverse();
+    let earlier = ranked_load(quiet, &[live, (7, Some(later))]);
+    let idle = ranked_load(pushed, &[(0, Some(pushed)), (0, Some(quiet))]);
+    [
+        (Some(both(3, Some(quiet))), Some((5, quiet))),
+        (Some(reversed), None),
+        (Some(both(4, None)), Some((6, pushed))),
+        (Some(both(4, None)), None),
+        (Some(both(4, Some(pushed))), Some((6, pushed))),
+        (Some(refreshed.clone()), Some((9, pushed))),
+        (Some(refreshed), None),
+        (Some(both(7, Some(later))), None),
+        (Some(both(8, Some(later))), None),
+        (Some(earlier), Some((9, pushed))),
+        (Some(ranked_load(pushed, &[live])), Some((2, pushed))),
+        (Some(partial), Some((2, pushed))),
+        (Some(other), Some((2, pushed))),
+        (Some(ranked_load(pushed, &[])), Some((0, pushed))),
+        (Some(ranked_load(pushed, &[])), None),
+        (Some(both(4, None)), Some((6, pushed))),
+        (Some(idle.clone()), Some((0, quiet))),
+        (None, None),
+        (Some(idle), None),
+    ]
+    .into_iter()
+}
+
+#[test]
+fn a_repeat_can_compare_the_ranks_in_their_last_input_order() {
+    let at = Instant::now();
+    let mut report = ranked_load(at, &[(1, None); 3]);
+    let mut samples = Vec::new();
+    let orders = [[2, 1, 0], [1, 0, 2], [0, 1, 2]];
+    for (step, order) in orders.into_iter().enumerate() {
+        for (rank, id) in report.loads.iter_mut().zip(order) {
+            rank.dp_rank = id;
+        }
+        assert_eq!(report_samples(&report, at, &mut samples), step == 0);
+        let expected = order.map(|id| ReportSample::Rank { id, at: None });
+        assert_eq!(samples[1..], expected);
+        let storage = samples.as_ptr();
+        assert!(!report_samples(&report, at, &mut samples));
+        assert_eq!(samples.as_ptr(), storage);
+    }
+}
+
 #[test]
 fn counts_add_over_the_ranks_and_ratios_average() {
     let now = Instant::now();
@@ -197,6 +271,28 @@ fn the_age_is_the_decision_instant_less_the_sample_instant() {
     );
     assert_eq!(row.report_age_ms, 1_500);
     assert_eq!(row.source, SignalSource::Scrape);
+}
+
+#[test]
+fn a_summed_row_ages_from_the_oldest_rank_in_any_position() {
+    let now = Instant::now() + Duration::from_secs(1);
+    let ago = |ms| now - Duration::from_millis(ms);
+    let sampled_at = ago(50);
+    for (ages, expected) in [
+        (vec![Some(400), Some(50)], 400),
+        (vec![Some(50), Some(400)], 400),
+        (vec![None, Some(400), Some(10)], 400),
+        (vec![Some(10), None], 50),
+        (vec![Some(10), Some(20)], 20),
+        (vec![Some(400)], 400),
+        (vec![None], 50),
+        (vec![], 50),
+    ] {
+        let ranks: Vec<_> = ages.iter().map(|age| (1, age.map(ago))).collect();
+        let stated = ranked_load(sampled_at, &ranks);
+        let row = load_row(&stated, Role::Single, now, sampled_at, SignalSource::Poll);
+        assert_eq!(row.report_age_ms, expected, "rank ages {ages:?}");
+    }
 }
 
 #[test]

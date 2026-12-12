@@ -73,10 +73,7 @@ use super::{
 };
 use crate::{
     document::spec::AppliedSpec,
-    load::{
-        load_report::oldest_sample, load_row, signal_values, ReportSignals, SignalCells,
-        SignalColumn,
-    },
+    load::{load_report::sampled_row, signal_values, ReportSignals, SignalCells, SignalColumn},
     policies::round_robin::RoundRobin,
 };
 
@@ -661,13 +658,10 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
     (health, u32::try_from(state.load).unwrap_or(u32::MAX))
 }
 
-/// Writes `worker`'s report of `loads` into `row`, with the sample's
-/// instant on `clock`, and says whether the snapshot holds a report of the
-/// worker: one look-up of the worker's address, one conversion
-/// ([`load_row`]). The report's age is left at rest: it is a decision's to
-/// state ([`Live::age`]). The report is the snapshot's own, or the last
-/// one it keeps of a worker whose load fetch fails
-/// ([`LoadSnapshot::report_or_kept`]): as old as its sample.
+/// Writes `worker`'s report into `row` and returns whether it found one.
+/// One lookup takes the current report or the last one kept after a failed
+/// fetch ([`LoadSnapshot::report_or_kept`]). The decision sets its age
+/// ([`Live::age`]).
 #[inline]
 fn report_into(
     worker: &dyn Worker,
@@ -708,10 +702,8 @@ pub(super) fn stated_ranks(spec: &WorkerSpec) -> usize {
     }
 }
 
-/// A worker's report as a record states it: the row of a worker of `role`,
-/// converted at its oldest rank's sample ([`load_row`], [`oldest_sample`]),
-/// and that instant on `clock`. One conversion for a list's record and for
-/// the report a stage is told ([`Signal::Load`](crate::tracking::lease::Signal)).
+/// Records, admission and stages share the row at rest and its oldest
+/// rank's sample on `clock`. Only a decision fills in the row's age.
 #[inline]
 pub(super) fn stated_report(
     report: &WorkerLoadResponse,
@@ -719,10 +711,8 @@ pub(super) fn stated_report(
     role: Role,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    let sampled_at = oldest_sample(report, sampled_at);
-    // The conversion is asked the age of a report at its own sample.
-    let row = load_row(report, role, sampled_at, sampled_at, SignalSource::Poll);
-    (row, clock.micros(sampled_at))
+    let (row, oldest) = sampled_row(report, role, sampled_at, SignalSource::Poll);
+    (row, clock.micros(oldest))
 }
 
 /// Writes a report's named values into the row of `cells` at `position`,

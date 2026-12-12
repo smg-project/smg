@@ -1,14 +1,14 @@
-//! The cases of the load reports the engine's task tells: each spawns the
-//! task as a host does, on a paused clock, over the worker crate's own
-//! registry, with its test feed as the load monitor and a picker that keeps
-//! what it is told.
+//! Reports a picker hears from the engine's task on a paused clock.
 
 use std::{
     collections::HashMap,
+    future::{poll_fn, Future},
+    pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, OnceLock, Weak,
     },
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -46,7 +46,7 @@ use crate::{
         records::{worker_id, Live},
         view::{Candidate, FixedFacts, LoadRow, RequestFacts, WorkerId},
     },
-    load::{ReportSignals, SignalCell, SignalCells, SignalColumn},
+    load::{load_report::tests::poll_steps, ReportSignals, SignalCell, SignalCells, SignalColumn},
     policies::random::Random,
     stages::{registry::StageRegistry, Lifecycle},
     tracking::lease::{Membership, Signal},
@@ -1124,6 +1124,33 @@ async fn each_push_of_one_rank_is_told_at_the_silent_ranks_sample() {
         assert_eq!(words, [(queued + 1, silent)], "push {queued}");
     }
     task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_at_the_last_push_instant_tells_each_change_of_ranks_once() {
+    let (engine, heard) = keeping("least_load", false);
+    let workers = registry(0);
+    workers.register(wide(0, 2)).expect("a free address");
+    engine.set_registry(workers as Arc<dyn Members>);
+    let (feed, channel) = monitor(&HashMap::new());
+    engine.set_loads(channel.clone());
+    let mut task = pin!(engine.run());
+    let origin = engine.clock().micros(sample(0));
+    for (step, (report, expected)) in poll_steps(sample(20)).enumerate() {
+        let reports = report.into_iter().map(|row| (url(0), row)).collect();
+        feed.publish(&reports);
+        let pending = poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx).is_pending()));
+        assert!(pending.await);
+        let kept = at_hand(&engine).expect("the task kept this snapshot");
+        assert!(Arc::ptr_eq(&kept, &channel.borrow()));
+        let told = told_since(&heard);
+        let words: Vec<_> = told
+            .iter()
+            .map(|word| (word.row.queued, word.sampled_at_micros - origin))
+            .collect();
+        let expected = expected.map(|(sum, at)| (sum, engine.clock().micros(at) - origin));
+        assert_eq!(words, expected.as_slice(), "publication {step}");
+    }
 }
 
 /// A stage that panics at a report is held and counted, each report under

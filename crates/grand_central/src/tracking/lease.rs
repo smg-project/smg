@@ -461,19 +461,18 @@ pub enum Signal<'a> {
     Load {
         worker: WorkerId,
         dp_rank: u16,
+        /// An in-process sum dates from its oldest rank. That is the
+        /// report sample a stage that [keeps loads](crate::stages::Lifecycle::keeps_loads)
+        /// receives in `sampled_at_micros`. An unstamped rank or an empty
+        /// report uses the report time. The wire carries the row's age.
+        /// The monitor dates a push at receipt less its stated age and
+        /// a one-way margin. It dates a poll when it reads the answers,
+        /// keeping any earlier push time for a report that carries one.
+        /// The policy store uses the answer's stamp if present, otherwise
+        /// the poll's send time less [`LoadRow::report_age_ms`].
         row: LoadRow,
-        /// The sample instant of `row` on the host's clock, in microseconds
-        /// since the host's origin, as the rank's row names it to a
-        /// decision. In-process only; the wire carries the row's age. Each
-        /// host dates a polled report by its own rule. The policy store
-        /// states the instant it sent the poll less the age the row states
-        /// ([`LoadRow::report_age_ms`]), or the stamp the answer carries
-        /// where it carries one. The worker crate's load monitor, which the
-        /// in-process engine reads, states the instant it read the answers
-        /// of the poll's round, behind the last of them, and takes off
-        /// nothing. It dates a pushed record at its receipt less the age
-        /// the record states and a one-way margin, and a report that holds
-        /// both at the earlier.
+        /// When `row` was sampled, in microseconds since the host's origin; each host dates a
+        /// polled report by its own rule. In-process only.
         sampled_at_micros: u64,
         /// The named values the report states, for a stage that keeps a
         /// signal's column

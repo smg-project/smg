@@ -332,7 +332,10 @@ use crate::{
         },
         view::{Candidate, LoadRow, Phase, RequestFacts, Role, WorkerId},
     },
-    load::signals::{SignalCell, SignalCells, SignalColumn, SignalTerm},
+    load::{
+        load_report::{report_samples, ReportSample},
+        signals::{SignalCell, SignalCells, SignalColumn, SignalTerm},
+    },
     stages::cost_terms::Coefficients,
     tracking::dispatch_credit::{left, DispatchCredit, SentSettings},
 };
@@ -1407,11 +1410,10 @@ struct Held {
     role: Role,
     /// How many ranks the object stands for, from its first.
     ranks: u16,
-    /// Its newest report as a list's record states it, with the sample's
-    /// instant on the engine's clock.
+    /// The summed row and its oldest rank's sample on the engine's clock.
     report: Option<(LoadRow, u64)>,
-    /// The instant of that report's sample, which tells a new report.
-    sampled_at: Option<Instant>,
+    /// The report and rank samples at full precision for detecting repeats.
+    samples: Vec<ReportSample>,
     /// That report's named values, one row of them, where a load limit of the
     /// document names a signal: empty until a report is read.
     cells: SignalCells,
@@ -1428,17 +1430,13 @@ impl Held {
             role: stated_role(spec),
             ranks: u16::try_from(stated_ranks(spec)).unwrap_or(u16::MAX),
             report: None,
-            sampled_at: None,
+            samples: Vec::new(),
             cells: SignalCells::default(),
             of: Vec::new(),
         }
     }
 
-    /// Takes the worker's report of `loads` where its sample is new, and
-    /// its named values under `columns`: the document's, where a load limit
-    /// names a signal, and none where no load limit does. The values are made
-    /// by the crate's one conversion of a report, so a load limit reads what a
-    /// decision reads of the same report.
+    /// Reads each new report and its named values as a decision does.
     fn read(
         &mut self,
         loads: &LoadSnapshot,
@@ -1448,10 +1446,9 @@ impl Held {
         let Some((report, sampled_at)) = loads.report_or_kept(self.worker.url()) else {
             return false;
         };
-        if self.sampled_at == Some(sampled_at) {
+        if !report_samples(report, sampled_at, &mut self.samples) {
             return false;
         }
-        self.sampled_at = Some(sampled_at);
         self.report = Some(stated_report(report, sampled_at, self.role, clock));
         if !columns.is_empty() {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
