@@ -309,13 +309,14 @@ impl PatchGrid {
         self.grid.0 * self.grid.1 * 3 * self.patch * self.patch
     }
 
-    /// Walks the patch rows in wire order over `dst`, two bytes per cell.
-    /// `block(channel)` is called once per channel of a patch, and
-    /// `run(&state, cells, pixels)` with its answer for every row of that
-    /// block that lies on the image: `cells` are the row's cells on the
-    /// image and `pixels` the image from the row's first pixel on, at most
-    /// one image row of bytes, so it runs past the cells wherever the image
-    /// does. The cells beyond the image take `pad[channel]`.
+    /// Walks the patches in wire order over `dst`, two bytes per cell, a
+    /// row of pixels at a time. `run(cells, pixels)` is called once for
+    /// every row of a patch that lies on the image: `cells[channel]` are the
+    /// row's cells on the image in the patch's block of that channel, and
+    /// `pixels` the image from the row's first pixel on, at most one image
+    /// row of bytes, so it runs past the cells wherever the image does. The
+    /// cells beyond the image take `pad[channel]`. One call takes a row's
+    /// three blocks, so its pixels are read once, not once a channel.
     ///
     /// The rows and their pixels come from chunk iterators, not from an
     /// index computed per row: a patch row is a dozen cells, and its bounds
@@ -326,13 +327,12 @@ impl PatchGrid {
     /// Where `rgb` is not the image's bytes or `dst` not the grid's cells.
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn rows<S>(
+    fn rows(
         &self,
         dst: &mut [u8],
         rgb: &[u8],
         pad: [[u8; 2]; 3],
-        mut block: impl FnMut(usize) -> S,
-        mut run: impl FnMut(&S, &mut [u8], &[u8]),
+        mut run: impl FnMut([&mut [u8]; 3], &[u8]),
     ) {
         let (image_w, image_h) = self.image;
         let (grid_w, grid_h) = self.grid;
@@ -368,16 +368,29 @@ impl PatchGrid {
                 } else {
                     &[]
                 };
-                let blocks = cells.chunks_exact_mut(patch * row_bytes);
-                for ((channel, cells), pad) in blocks.enumerate().zip(&pad) {
-                    let state = block(channel);
-                    let (rows, below) = cells.split_at_mut(rows_inside * row_bytes);
-                    for (row, line) in rows.chunks_exact_mut(row_bytes).zip(pixels.chunks(stride)) {
-                        let (cells, beyond) = row.split_at_mut(inside * 2);
-                        run(&state, cells, line);
-                        beyond.as_chunks_mut::<2>().0.fill(*pad);
-                    }
+                // The three channel blocks, each cut to its rows on the image;
+                // the rows below take the pad.
+                let (red, rest) = cells.split_at_mut(patch * row_bytes);
+                let (green, blue) = rest.split_at_mut(patch * row_bytes);
+                let mut blocks = [red, green, blue];
+                for (block, pad) in blocks.iter_mut().zip(&pad) {
+                    let (rows, below) = std::mem::take(block).split_at_mut(rows_inside * row_bytes);
                     below.as_chunks_mut::<2>().0.fill(*pad);
+                    *block = rows;
+                }
+                let [red, green, blue] = blocks;
+                let rows = red
+                    .chunks_exact_mut(row_bytes)
+                    .zip(green.chunks_exact_mut(row_bytes))
+                    .zip(blue.chunks_exact_mut(row_bytes));
+                for (((red, green), blue), line) in rows.zip(pixels.chunks(stride)) {
+                    let mut cells = [red, green, blue];
+                    for (row, pad) in cells.iter_mut().zip(&pad) {
+                        let (on_image, beyond) = std::mem::take(row).split_at_mut(inside * 2);
+                        beyond.as_chunks_mut::<2>().0.fill(*pad);
+                        *row = on_image;
+                    }
+                    run(cells, line);
                 }
             }
         }
@@ -1092,33 +1105,61 @@ mod avx2 {
         }
     }
 
-    /// One channel's `bfloat16` words for the first `cells.len() / 2` pixels
-    /// of `pixels`, interleaved RGB bytes that may run past them. A step reads
-    /// sixteen whole pixels where the slice holds them and a zero-padded copy
-    /// of what is left otherwise, and stores the words of the run alone.
+    /// The constants of the formula for the three channels: each channel's
+    /// row of [`GATHER`], its offset and its reciprocal, and the scale and
+    /// the rounding bias they share.
+    #[derive(Clone, Copy)]
+    struct Bf16Rgb {
+        masks: [[__m128i; 3]; 3],
+        scale: __m256,
+        offset: [__m256; 3],
+        reciprocal: [__m256; 3],
+        bias: __m256i,
+    }
+
+    impl Bf16Rgb {
+        /// The three channels' words for sixteen interleaved pixels.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn words(&self, pixels: [u8; 48]) -> [[u8; 32]; 3] {
+            [0, 1, 2].map(|channel| {
+                bf16_words(
+                    gathered(pixels, self.masks[channel]),
+                    self.scale,
+                    self.offset[channel],
+                    self.reciprocal[channel],
+                    self.bias,
+                )
+            })
+        }
+    }
+
+    /// Each channel's `bfloat16` words for the first `cells[channel].len() /
+    /// 2` pixels of `pixels`, interleaved RGB bytes that may run past them,
+    /// into `cells[channel]`; the three runs are of one length. A step reads
+    /// sixteen whole pixels where the slice holds them and a zero-padded
+    /// copy of what is left otherwise, once for the three channels, and
+    /// stores the words of the runs alone.
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn write_bf16_gathered(
-        cells: &mut [u8],
-        pixels: &[u8],
-        masks: [__m128i; 3],
-        scale: __m256,
-        offset: __m256,
-        reciprocal: __m256,
-        bias: __m256i,
-    ) {
-        debug_assert!(pixels.len() >= cells.len() / 2 * 3);
-        let (steps, tail) = cells.as_chunks_mut::<32>();
+    fn write_bf16_gathered(cells: [&mut [u8]; 3], pixels: &[u8], formula: &Bf16Rgb) {
+        let [red, green, blue] = cells;
+        debug_assert!(red.len() == green.len() && green.len() == blue.len());
+        debug_assert!(pixels.len() >= red.len() / 2 * 3);
+        let (red_steps, red_tail) = red.as_chunks_mut::<32>();
+        let (green_steps, green_tail) = green.as_chunks_mut::<32>();
+        let (blue_steps, blue_tail) = blue.as_chunks_mut::<32>();
+        let steps = red_steps.iter_mut().zip(green_steps).zip(blue_steps);
         let mut rest = pixels;
-        for out in steps {
+        for ((red, green), blue) in steps {
             // A whole step of cells has its sixteen pixels.
             let Some((window, after)) = rest.split_first_chunk::<48>() else {
                 return;
             };
-            *out = bf16_words(gathered(*window, masks), scale, offset, reciprocal, bias);
+            [*red, *green, *blue] = formula.words(*window);
             rest = after;
         }
-        if tail.is_empty() {
+        if red_tail.is_empty() {
             return;
         }
         let window = match rest.first_chunk::<48>() {
@@ -1129,8 +1170,10 @@ mod avx2 {
                 window
             }
         };
-        let words = bf16_words(gathered(window, masks), scale, offset, reciprocal, bias);
-        store_head(tail, &words);
+        let [red, green, blue] = formula.words(window);
+        store_head(red_tail, &red);
+        store_head(green_tail, &green);
+        store_head(blue_tail, &blue);
     }
 
     #[target_feature(enable = "avx2")]
@@ -1143,8 +1186,6 @@ mod avx2 {
         offset: [f32; 3],
         reciprocal: [f32; 3],
     ) {
-        let masks: [[__m128i; 3]; 3] = bytemuck::must_cast(GATHER);
-        let scale = _mm256_set1_ps(scale);
         let [red, green, blue] = offset;
         let offset = [
             _mm256_set1_ps(red),
@@ -1157,17 +1198,16 @@ mod avx2 {
             _mm256_set1_ps(green),
             _mm256_set1_ps(blue),
         ];
-        let bias = _mm256_set1_epi32(0x8000);
-        let block = |channel: usize| (masks[channel], offset[channel], reciprocal[channel]);
-        layout.rows(
-            dst,
-            rgb,
-            pad,
-            block,
-            |&(masks, offset, reciprocal), cells, pixels| {
-                write_bf16_gathered(cells, pixels, masks, scale, offset, reciprocal, bias);
-            },
-        );
+        let formula = Bf16Rgb {
+            masks: bytemuck::must_cast(GATHER),
+            scale: _mm256_set1_ps(scale),
+            offset,
+            reciprocal,
+            bias: _mm256_set1_epi32(0x8000),
+        };
+        layout.rows(dst, rgb, pad, |cells, pixels| {
+            write_bf16_gathered(cells, pixels, &formula);
+        });
     }
 
     /// One byte through the formula, in the same `f32` operations and the
@@ -1196,19 +1236,15 @@ mod avx2 {
         offset: [f32; 3],
         reciprocal: [f32; 3],
     ) {
-        let block = |channel: usize| (channel, offset[channel], reciprocal[channel]);
-        layout.rows(
-            dst,
-            rgb,
-            pad,
-            block,
-            |&(channel, offset, reciprocal), cells, pixels| {
-                let pixels = pixels.as_chunks::<3>().0;
+        layout.rows(dst, rgb, pad, |cells, pixels| {
+            let pixels = pixels.as_chunks::<3>().0;
+            for (channel, cells) in cells.into_iter().enumerate() {
+                let (offset, reciprocal) = (offset[channel], reciprocal[channel]);
                 for (out, pixel) in cells.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
                     *out = bf16_scalar(pixel[channel], scale, offset, reciprocal);
                 }
-            },
-        );
+            }
+        });
     }
 
     fn write_f32_scalar(dst: &mut [u8], src: &[u8], scale: f32, offset: f32, divisor: f32) {
@@ -1584,6 +1620,70 @@ mod tests {
                 norm.divisor.map(|divisor| 1.0 / divisor),
             );
             assert!(written == expected, "{layout:?}");
+        }
+    }
+
+    /// Grids several patches across and down, over images that end inside a
+    /// patch on both axes, for patch sides below, at and above one vector
+    /// step and across several: a patch row's pixels run on into the rest of
+    /// its image row and the next, so a cell that took a neighbor's pixel, a
+    /// pixel of another row or another channel's word would differ.
+    fn tall_layouts() -> Vec<PatchGrid> {
+        [3usize, 14, 16, 18, 33, 48]
+            .into_iter()
+            .flat_map(|patch| {
+                [
+                    PatchGrid {
+                        image: (3 * patch + 5, 3 * patch + 2),
+                        grid: (4, 4),
+                        patch,
+                    },
+                    PatchGrid {
+                        image: (5 * patch - 1, 3 * patch),
+                        grid: (5, 3),
+                        patch,
+                    },
+                ]
+            })
+            .collect()
+    }
+
+    /// Every cell of the three channel blocks of every patch of a tall grid
+    /// takes its own channel's word of its own pixel, and a cell beyond the
+    /// image its channel's word of a zero byte: on the vector path where the
+    /// core has it, and on the clone without it.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn each_channel_block_of_a_tall_grid_takes_the_words_of_its_own_pixels() {
+        let norm = three_channel_norm();
+        let table = norm.table_f32();
+        let word = |channel: usize, byte: u8| {
+            f32_to_bf16_bits(table[channel][usize::from(byte)])
+                .to_le_bytes()
+                .to_vec()
+        };
+        let pad = [0, 1, 2].map(|channel: usize| f32_to_bf16_bits(table[channel][0]).to_le_bytes());
+        let formula = WireWriter::for_patches(&norm, EncoderDtype::BFloat16);
+        assert_eq!(formula.is_some(), vector::detected());
+        for layout in tall_layouts() {
+            let rgb = image_bytes(&layout);
+            let expected = patches_by_cell(&rgb, &layout, word);
+            if let Some(formula) = &formula {
+                let mut written = vec![0xAAu8; expected.len()];
+                assert!(formula.write_patches(&mut written, &rgb, &layout));
+                assert!(written == expected, "vector, {layout:?}");
+            }
+            let mut written = vec![0xAAu8; expected.len()];
+            vector::write_bf16_patches_scalar(
+                &mut written,
+                &rgb,
+                &layout,
+                pad,
+                norm.scale,
+                norm.offset,
+                norm.divisor.map(|divisor| 1.0 / divisor),
+            );
+            assert!(written == expected, "one value at a time, {layout:?}");
         }
     }
 
