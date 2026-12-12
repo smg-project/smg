@@ -1420,7 +1420,7 @@ pub(super) fn single_charged<'a>(
 /// the step is handed no asker.
 ///
 /// A function of its own, out of line: a document whose limits state no
-/// input kind runs none of it.
+/// part of the input runs none of it.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
