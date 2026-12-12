@@ -19,9 +19,12 @@ use smg_worker::{
     load::monitor::LEAST_POLL_INTERVAL,
 };
 
-use super::replication::election::{ElectionConfig, LeasePlace};
 #[cfg(feature = "discovery")]
 pub use super::workers::discovery::DiscoverySettings;
+use super::{
+    principal::id_formed,
+    replication::election::{ElectionConfig, LeasePlace},
+};
 use crate::service::elector::ElectError;
 
 /// Worker discovery's settings in a build without the `discovery` feature:
@@ -535,16 +538,6 @@ fn ends_in_a_number(host: &str) -> bool {
         .or_else(|| last.strip_prefix("0X"))
         .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
     hexadecimal || (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// Whether `id` has a controller id's form: its characters are letters,
-/// digits, `.`, `_` and `-`.
-///
-/// One rule is read in two places. [`Config::validate`] holds a replica's
-/// own id to it, and a `StepDown` holds the successor it names to it.
-pub(crate) fn id_formed(id: &str) -> bool {
-    id.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// A controller setting refused by name.

@@ -40,7 +40,7 @@ use super::{
         standby::{Lag, Lapse},
     },
     tell_readiness, tell_role, unnamed_port, Bound, ConfigError, Controller, Error, NoFollow,
-    Scope, Service,
+    Scope, Service, Tls,
 };
 use crate::{
     service::{
@@ -1195,15 +1195,13 @@ async fn a_watch_admitted_before_the_role_was_told_as_leading_hears_the_loss_of_
     serve.hears("the lead's loss").await;
 }
 
-/// A listener as the follow rule reads it: its scopes, its layer and
-/// whether it serves TLS.
-type Door<'a> = (&'a [Scope], Layer, bool);
+type Door<'a> = (&'a [Scope], Layer);
 
 /// The follow rule over these listeners, each bound on a port of its
 /// own: the ports, and the rule's answer.
 async fn followed(doors: &[Door<'_>]) -> (Vec<u16>, Result<u16, NoFollow>) {
     let mut listeners = Vec::new();
-    for &(scopes, layer, tls) in doors {
+    for &(scopes, layer) in doors {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
         listeners.push(Bound {
             name: "listener".to_owned(),
@@ -1211,21 +1209,22 @@ async fn followed(doors: &[Door<'_>]) -> (Vec<u16>, Result<u16, NoFollow>) {
             addr: listener.local_addr().expect("its address"),
             listener: TcpIncoming::from(listener),
             server: Server::builder(),
-            tls,
-            mutual: false,
+            tls: None,
             layer,
         });
     }
     let ports = listeners.iter().map(|bound| bound.addr.port()).collect();
-    (ports, following(&listeners))
+    (
+        ports,
+        following(&listeners, "controller-0").map(|(port, _)| port),
+    )
 }
 
 #[tokio::test]
 async fn a_replica_follows_at_its_replication_listener_that_takes_a_name_in_the_clear() {
-    let gateway: Door<'_> = (&[Scope::Gateway, Scope::Control], Layer::AsTold, false);
-    let unnamed: Door<'_> = (&[Scope::Replication], Layer::Off, false);
-    let sealed: Door<'_> = (&[Scope::Replication], Layer::AsTold, true);
-    let open: Door<'_> = (&[Scope::Control, Scope::Replication], Layer::AsTold, false);
+    let gateway: Door<'_> = (&[Scope::Gateway, Scope::Control], Layer::AsTold);
+    let unnamed: Door<'_> = (&[Scope::Replication], Layer::Off);
+    let open: Door<'_> = (&[Scope::Control, Scope::Replication], Layer::AsTold);
     // Each reason, by the replication listener that gives it.
     assert_eq!(followed(&[]).await.1, Err(NoFollow::Listener));
     assert_eq!(followed(&[gateway]).await.1, Err(NoFollow::Listener));
@@ -1233,9 +1232,8 @@ async fn a_replica_follows_at_its_replication_listener_that_takes_a_name_in_the_
         followed(&[gateway, unnamed]).await.1,
         Err(NoFollow::Principal)
     );
-    assert_eq!(followed(&[gateway, sealed]).await.1, Err(NoFollow::Tls));
     // The listener a standby can dial, past those it cannot.
-    let (ports, port) = followed(&[gateway, unnamed, sealed, open]).await;
+    let (ports, port) = followed(&[gateway, unnamed, open]).await;
     assert_eq!(port.ok(), ports.last().copied());
 }
 
@@ -1246,7 +1244,7 @@ async fn a_replica_follows_under_a_shared_lease_alone_and_is_synced_within_its_p
     alone
         .identity_as_told("replication")
         .expect("a listener of the configuration");
-    assert_eq!(alone.follows(), Err(NoFollow::Lease));
+    assert_eq!(alone.follows().err(), Some(NoFollow::Lease));
     // A shared lease: the replication listener's port, once it takes
     // its callers' names.
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -1254,7 +1252,7 @@ async fn a_replica_follows_under_a_shared_lease_alone_and_is_synced_within_its_p
     config.election.lease = election::LeasePlace::File(dir.path().join("lease"));
     config.load_poll_interval = Duration::from_secs(30);
     let mut replica = Controller::bind(config).await.expect("the listeners bind");
-    assert_eq!(replica.follows(), Err(NoFollow::Principal));
+    assert_eq!(replica.follows().err(), Some(NoFollow::Principal));
     replica
         .identity_as_told("replication")
         .expect("a listener of the configuration");
@@ -1262,7 +1260,7 @@ async fn a_replica_follows_under_a_shared_lease_alone_and_is_synced_within_its_p
         .addresses()
         .of(Scope::Replication)
         .map(|addr| addr.port());
-    assert_eq!(replica.follows().ok(), port);
+    assert_eq!(replica.follows().ok().map(|(port, _)| port), port);
     // The bind's writer writes the lag that the readiness and the shared
     // state read. The standby's word, said through it, turns the readiness.
     replica.phase.send_replace(Phase::Serving);
@@ -1278,10 +1276,61 @@ async fn a_replica_follows_under_a_shared_lease_alone_and_is_synced_within_its_p
     assert_eq!(lapse, Lapse::At(at - age + Duration::from_secs(30)));
 }
 
-/// The serve's start tells whether a replica copies nothing from a
-/// leader: `1` under a shared lease where the replication listener places
-/// no principal or serves TLS, `0` where the replica follows and where
-/// its lease is its own.
+#[tokio::test]
+async fn mutual_tls_enables_replication_and_requires_a_fixed_port() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut config = valid();
+    config.election.lease = election::LeasePlace::File(dir.path().join("lease"));
+    let identity = rcgen::generate_simple_self_signed(vec![config.controller_id.clone()])
+        .expect("a replica certificate");
+    let cert = dir.path().join("replica.pem");
+    let key = dir.path().join("replica.key");
+    std::fs::write(&cert, identity.cert.pem()).expect("a certificate");
+    std::fs::write(&key, identity.signing_key.serialize_pem()).expect("a key");
+    let listener = config
+        .listeners
+        .iter()
+        .position(|listener| listener.scopes.contains(&Scope::Replication))
+        .expect("the replication listener");
+    config.listeners[listener].tls = Some(Tls::of(cert.clone(), key.clone(), None));
+    let mut server = Controller::bind(config.clone()).await.expect("server TLS");
+    server
+        .identity_as_told("replication")
+        .expect("no client CA");
+    assert_eq!(server.follows().err(), Some(NoFollow::ClientCa));
+    assert!(server.tell_follows().is_none());
+    assert_eq!(
+        server.metrics.replication_off_line().as_deref(),
+        Some("smg_grand_central_replication_off 1")
+    );
+    config.listeners[listener].tls = Some(Tls::of(cert.clone(), key, Some(cert)));
+    let mut staged = config.clone();
+    staged.controller_id.make_ascii_uppercase();
+    let staged = Controller::bind(staged).await.expect("an inbound listener");
+    assert_eq!(staged.follows().err(), Some(NoFollow::CertificateName));
+    assert!(staged.tell_follows().is_none());
+    assert_eq!(
+        staged.metrics.replication_off_line().as_deref(),
+        Some("smg_grand_central_replication_off 1")
+    );
+    let mut replica = Controller::bind(config).await.expect("the listeners bind");
+    assert!(matches!(replica.tell_follows(), Some((_, Some(_)))));
+    assert_eq!(
+        replica.metrics.replication_off_line().as_deref(),
+        Some("smg_grand_central_replication_off 0")
+    );
+    assert_eq!(
+        replica.identity_as_told("replication"),
+        Err(ConfigError::AsToldBesideClientCa("replication".to_owned()))
+    );
+    assert_eq!(
+        replica.names_its_port(),
+        Err(ConfigError::ReplicationPortUnnamed(
+            "replication".to_owned()
+        ))
+    );
+}
+
 #[tokio::test]
 async fn a_replica_under_a_shared_lease_that_follows_no_leader_reads_replication_off() {
     let read = |off: &str| Some(format!("smg_grand_central_replication_off {off}"));
@@ -1290,7 +1339,7 @@ async fn a_replica_under_a_shared_lease_that_follows_no_leader_reads_replication
     alone
         .identity_as_told("replication")
         .expect("a listener of the configuration");
-    assert_eq!(alone.tell_follows(), None);
+    assert!(alone.tell_follows().is_none());
     assert_eq!(alone.metrics.replication_off_line(), read("0"));
     // A shared lease, the replication listener placing no principal.
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -1299,32 +1348,20 @@ async fn a_replica_under_a_shared_lease_that_follows_no_leader_reads_replication
     let unnamed = Controller::bind(config.clone())
         .await
         .expect("the listeners bind");
-    assert_eq!(unnamed.tell_follows(), None);
+    assert!(unnamed.tell_follows().is_none());
     assert_eq!(unnamed.metrics.replication_off_line(), read("1"));
     // The listener takes its callers' names in the clear: it follows.
-    let mut open = Controller::bind(config.clone())
-        .await
-        .expect("the listeners bind");
+    let mut open = Controller::bind(config).await.expect("the listeners bind");
     open.identity_as_told("replication")
         .expect("a listener of the configuration");
     let port = open
         .addresses()
         .of(Scope::Replication)
         .map(|addr| addr.port());
-    assert_eq!(open.tell_follows(), port);
+    let (dialed, tls) = open.tell_follows().expect("a plaintext dial");
+    assert_eq!(Some(dialed), port);
+    assert!(tls.is_none());
     assert_eq!(open.metrics.replication_off_line(), read("0"));
-    // The same listener serving TLS, as a bind with its material marks it.
-    let mut sealed = Controller::bind(config).await.expect("the listeners bind");
-    sealed
-        .identity_as_told("replication")
-        .expect("a listener of the configuration");
-    for bound in &mut sealed.listeners {
-        if bound.scopes.contains(&Scope::Replication) {
-            bound.tls = true;
-        }
-    }
-    assert_eq!(sealed.tell_follows(), None);
-    assert_eq!(sealed.metrics.replication_off_line(), read("1"));
 }
 
 /// The bind builds the document door under the replica's fence wherever
