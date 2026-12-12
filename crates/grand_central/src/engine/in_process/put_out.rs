@@ -4,7 +4,7 @@
 //! until its placement ends ([`Listings`]).
 //!
 //! An admission whose queues state the right keeps a list of the requests
-//! it placed ([`List`](crate::engine::framework::admission::put_out::List)).
+//! it placed ([`List`]).
 //! A request is listed only where its host takes the wait: a host that never
 //! does has no request put out. The admission step hands nothing back beside
 //! its answer, so the calling thread carries the consent across the placing
