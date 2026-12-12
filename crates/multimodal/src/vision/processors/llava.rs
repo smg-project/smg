@@ -116,7 +116,8 @@ struct LlavaTransforms {
     do_resize: bool,
     do_center_crop: bool,
     /// The reference's rescale and normalize in its own order and rounding
-    /// (`pixel_norm`); its channel block describes no layout here.
+    /// (`pixel_norm`): what a wire is described by. Its channel block
+    /// describes no layout here; a wire sets its own.
     norm: PixelNorm,
     /// The `f32` each byte maps to, per channel: `norm`'s table, built once.
     table: [[f32; 256]; 3],
@@ -124,8 +125,8 @@ struct LlavaTransforms {
 
 impl LlavaTransforms {
     fn new(config: &PreProcessorConfig) -> Self {
-        // Only the table and the writer read the norm; the channel block
-        // describes a patch layout and enters neither.
+        // The table is the norm's values; the channel block describes a patch
+        // layout and does not enter it.
         let norm = pixel_norm(config, CLIP_MEAN, CLIP_STD, 1);
         Self {
             mean: config.get_image_mean(),
@@ -812,20 +813,12 @@ impl LlavaNextProcessor {
             resized
         }
     }
-    /// Every image's samples (its whole image resized, then the crops of its
-    /// padded best resolution), token count and size: what both forms of the
+    /// Every image's samples, token count and size: what both forms of the
     /// encoder input are written from.
-    #[expect(
-        clippy::type_complexity,
-        reason = "the three per-image lists both outputs are built from"
-    )]
-    fn samples(
-        &self,
-        images: &[&DynamicImage],
-    ) -> Result<(Vec<Vec<DynamicImage>>, Vec<usize>, Vec<(u32, u32)>), TransformError> {
+    fn samples(&self, images: &[&DynamicImage]) -> Result<NextSamples, TransformError> {
         TransformError::if_empty(images)?;
 
-        let mut samples_per_image: Vec<Vec<DynamicImage>> = Vec::with_capacity(images.len());
+        let mut per_image: Vec<Vec<DynamicImage>> = Vec::with_capacity(images.len());
         let mut feature_token_counts = Vec::with_capacity(images.len());
         let mut item_sizes = Vec::with_capacity(images.len());
 
@@ -846,12 +839,27 @@ impl LlavaNextProcessor {
             let mut samples = vec![image_original_resize];
             samples.extend(self.divide_to_samples(&image_padded, sample_side));
 
-            samples_per_image.push(samples);
+            per_image.push(samples);
 
             feature_token_counts.push(self.calculate_num_tokens(original_size.0, original_size.1)?);
         }
-        Ok((samples_per_image, feature_token_counts, item_sizes))
+        Ok(NextSamples {
+            per_image,
+            feature_token_counts,
+            item_sizes,
+        })
     }
+}
+
+/// A LLaVA-NeXT batch before its encoder input is written, one entry an
+/// image in each list.
+struct NextSamples {
+    /// The image's samples: the whole image resized, then the crops of its
+    /// padded best resolution.
+    per_image: Vec<Vec<DynamicImage>>,
+    feature_token_counts: Vec<usize>,
+    /// The image's own width and height.
+    item_sizes: Vec<(u32, u32)>,
 }
 
 /// A LLaVA-NeXT batch's outputs around its encoder input: the token counts,
@@ -890,51 +898,48 @@ impl VisionPreProcessor for LlavaNextProcessor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        let (samples_per_image, feature_token_counts, item_sizes) = self.samples(images)?;
+        let samples = self.samples(images)?;
 
         // Build 5D encoder_input [num_images, max_patches, C, H, W] matching the
         // HF LlavaNextImageProcessor output the engine expects with Batched layout.
         let table = &self.base.transforms.table;
-        let encoder_input = batch_patches(&samples_per_image, table, |sample| {
+        let encoder_input = batch_patches(&samples.per_image, table, |sample| {
             self.patch_pixels(sample)
         })?;
         Ok(with_image_sizes(
             encoder_input.into(),
-            feature_token_counts,
-            item_sizes,
+            samples.feature_token_counts,
+            samples.item_sizes,
         ))
     }
 
-    /// The batch written once in `dtype` through the crate's writer of the
-    /// processor's normalization: every word is the float path's value
-    /// narrowed, or its four bytes in `float32`, and no float tensor is
-    /// made. `None` for `uint8` (the processor emits floats).
+    /// The batch written once in `dtype` through the crate's writer over the
+    /// processor's table, the one the float path reads: every word is the
+    /// float path's value narrowed, or its four bytes in `float32`, and no
+    /// float tensor is made. `None` for `uint8` (the processor emits floats).
     fn preprocess_wire(
         &self,
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        let norm = self.base.transforms.norm;
-        let writer = WireWriter::new(&norm, dtype)?;
-        Some(self.samples(images).and_then(
-            |(samples_per_image, feature_token_counts, item_sizes)| {
-                let (wire, shape) =
-                    batch_patches_into_wire(&samples_per_image, &writer, |sample| {
-                        self.patch_pixels(sample)
-                    })?;
-                let norm = PixelNorm {
-                    channel_block: shape[3] * shape[4],
-                    ..norm
-                };
-                let encoder_input = EncoderInput::wire(wire, dtype, shape.to_vec(), norm)
-                    .map_err(TransformError::ShapeError)?;
-                Ok(with_image_sizes(
-                    encoder_input,
-                    feature_token_counts,
-                    item_sizes,
-                ))
-            },
-        ))
+        let transforms = &self.base.transforms;
+        let writer = WireWriter::of_table(&transforms.table, dtype)?;
+        Some(self.samples(images).and_then(|samples| {
+            let (wire, shape) = batch_patches_into_wire(&samples.per_image, &writer, |sample| {
+                self.patch_pixels(sample)
+            })?;
+            let norm = PixelNorm {
+                channel_block: shape[3] * shape[4],
+                ..transforms.norm
+            };
+            let encoder_input = EncoderInput::wire(wire, dtype, shape.to_vec(), norm)
+                .map_err(TransformError::ShapeError)?;
+            Ok(with_image_sizes(
+                encoder_input,
+                samples.feature_token_counts,
+                samples.item_sizes,
+            ))
+        }))
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
@@ -2027,7 +2032,7 @@ mod tests {
             DynamicImage::ImageRgb8(gradient(336, 336, 3)),
             DynamicImage::ImageRgb8(gradient(1, 336, 5)),
         ]];
-        let writer = WireWriter::new(&processor.base.transforms.norm, EncoderDtype::BFloat16)
+        let writer = WireWriter::of_table(&processor.base.transforms.table, EncoderDtype::BFloat16)
             .expect("bfloat16 has a writer");
         assert!(matches!(
             batch_patches_into_wire(&samples, &writer, Cow::Borrowed),
