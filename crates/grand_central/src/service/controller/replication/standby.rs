@@ -407,6 +407,15 @@ impl Takes {
     }
 }
 
+/// Whether `status` says a message did not decode or was over the size
+/// bound, which leaves the standby behind. tonic gives such a status no
+/// source; a reset stream (`Internal` too) carries its HTTP/2 error.
+fn unread_message(status: &Status) -> bool {
+    use std::error::Error;
+
+    matches!(status.code(), Code::Internal | Code::OutOfRange) && status.source().is_none()
+}
+
 /// Readiness, follower reads and the election all check the same frame.
 #[derive(Debug)]
 pub(crate) struct Lag {
@@ -415,7 +424,8 @@ pub(crate) struct Lag {
     within: Duration,
     /// The last frame at the head in microseconds past the origin plus one.
     /// Zero before any frame, and once the leader's word, an event that did
-    /// not land, an unread value or another take shows the standby behind.
+    /// not land, an unread value or message, a new stream's first batch
+    /// behind the head, or another take shows the standby behind.
     frame: AtomicU64,
     /// The frame the last forget took, in the same word; `0` before any.
     /// The sync reads no such frame. Its one reader is the seed of this
@@ -1044,7 +1054,7 @@ impl Standby {
                         leader = %leader.controller_id,
                         address = %self.target(&leader.address),
                         why = %why,
-                        "this standby lost its stream to its leader"
+                        "this standby does not follow its leader: it lost its stream"
                     );
                 }
                 ended.next
@@ -1287,8 +1297,7 @@ impl Standby {
                     return Ended::waits(landed, "the leader ended the stream".to_owned())
                 }
                 Ok(Err(status)) => {
-                    // A message the transport could not decode leaves the standby behind.
-                    if matches!(status.code(), Code::Internal | Code::OutOfRange) {
+                    if unread_message(&status) {
                         self.lag.forget();
                     }
                     // A nomination can wake the election immediately.

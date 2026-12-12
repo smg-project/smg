@@ -628,3 +628,13 @@ async fn a_standby_inside_a_restore_waits_two_renew_periods_more_for_a_silent_le
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!(ended.next, Next::Wait);
 }
+
+#[test]
+fn a_reset_stream_keeps_the_frame_and_an_unread_message_does_not() {
+    let mut reset = Status::internal("h2 protocol error: stream reset");
+    reset.set_source(Arc::new(io::Error::other("RST_STREAM")));
+    assert!(!unread_message(&reset), "a reset carries its HTTP/2 error");
+    assert!(unread_message(&Status::internal("decode error")));
+    assert!(unread_message(&Status::out_of_range("message too large")));
+    assert!(!unread_message(&Status::unavailable("gone")));
+}
