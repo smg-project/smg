@@ -27,6 +27,7 @@ expect:
       of: timed-out
       status: 429
       code: policy_hold_timeout
+  # The timed-out request spent the second charge. The next refill takes at most 30 seconds.
   - answers:
       of: after
       status: 429

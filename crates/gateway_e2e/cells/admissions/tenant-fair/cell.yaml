@@ -4,7 +4,6 @@ gateway:
   args: [--trust-tenant-header]
 
 workers:
-  # One decode pass every 250 ms: a request of 24 output tokens runs 6 seconds.
   - name: a
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 

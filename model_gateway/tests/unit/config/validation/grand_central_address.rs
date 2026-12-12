@@ -174,6 +174,41 @@ mod followed_here {
         }
     }
 
+    #[test]
+    fn a_gateway_accepts_a_list_of_controller_addresses() {
+        ConfigValidator::validate(&under("one:30100,two:30100")).expect("two replicas");
+
+        let addresses = "[::1]:443,controller:30100,127.0.0.1:30101";
+        let config = RouterConfig::builder()
+            .grand_central(true)
+            .maybe_grand_central_address(Some(addresses))
+            .maybe_grand_central_ca_cert_path(Some(ROOT))
+            .build()
+            .expect("one root for all three replicas");
+        let form = serde_json::to_value(config).expect("the configuration serializes");
+        assert_eq!(form["grand_central_address"], addresses);
+    }
+
+    #[test]
+    fn the_gateway_reports_the_first_invalid_entry_in_controller_addresses() {
+        for (list, position) in [
+            (",controller:30100", 1),
+            ("controller:30100,", 2),
+            ("one:30100,,two:30100", 2),
+            ("one,two:30100", 1),
+            ("one:30100,two:0,three:30100", 2),
+            ("one:30100,user@two:30100", 2),
+            ("one:30100,::1:443", 2),
+            ("one:30100,two:30100,three:65536,", 3),
+        ] {
+            let reason = refusal(&under(list));
+            assert!(
+                reason.contains(&format!("entry {position}")) && reason.contains("host:port"),
+                "{list:?}: {reason}"
+            );
+        }
+    }
+
     /// The controller supplies the workers: an address beside a worker URL
     /// is refused, and the refusal names the flags that state one.
     #[test]

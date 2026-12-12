@@ -44,7 +44,7 @@ Either you supply the file, or the gateway builds the spec from its routing flag
 | `--grand-central on` or `off` | Whether Grand Central chooses the workers, for the whole gateway. | `off` |
 | `--policy-spec FILE` | Runs this spec in place of the one the routing flags mean. | none |
 | `--print-policy-spec` | Prints the spec the routing flags mean, then exits. | off |
-| `--check-policy-spec` | Checks the file of `--policy-spec` as a start would, says the result in one line, then exits. | off |
+| `--check-policy-spec` | Checks the file of `--policy-spec` as startup would, lists each profile's stages on success, then exits. | off |
 
 With `--grand-central off`, the gateway's built-in policies choose, as before.
 The start then refuses `--policy-spec`: a spec runs under `on` alone.
@@ -54,6 +54,12 @@ The command line refuses it together with `--policy-spec`.
 
 `--check-policy-spec` needs `--policy-spec`, and the command line refuses it together with `--print-policy-spec`.
 [Check the file before a start](#check-the-file-before-a-start) shows it.
+
+The Python launcher takes both switches too: `smg launch` after `pip install smg`, and the image's start command.
+It gives the binary's own answers and exit codes, with one difference.
+A refusal keeps the launcher's frame: a usage error in its parser's words, and a start's refusal behind a Python traceback that ends in the start's sentence.
+Its print reads the routing part of the line alone: no secret, no store setting and no `--schema-config` file.
+As with the binary, `--worker-urls` beside a discovery provider register first, and the discovered workers join them.
 
 A gateway that only forwards to an outside provider (`--backend openai`, `anthropic` or `gemini`, without `--enable-igw`) starts no Grand Central even with `on`, and says so in one log line.
 Add `--policy-spec`, and such a gateway refuses to start: no routing policy places its requests, so the spec would go unused.
@@ -107,6 +113,16 @@ Some facts about the file:
 - Once the gateway has taken the spec, one log line says `Grand Central decides in process, by the policy spec policy.yaml`.
 - Under `--enable-igw`, or a discovery flag that turns IGW mode on, the start prints no `Policy:` line.
 
+## Upgrade a saved ring
+
+Keep the saved `smg.policy/v1` file during a rolling upgrade.
+With the setting omitted, a lone plain `consistent-hash` under bare `best` still [keeps a session on its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) while the binding steers.
+
+Upgrade every gateway and controller that reads the file before printing it again or adding `session_key_keeps_overloaded_owner`.
+Older builds reject either value.
+The `consistent_hashing` preset prints `true`.
+Set `false` to make a session follow `not-overloaded` like a client key.
+
 ## Check the file before a start
 
 Add `--check-policy-spec` to your start line, and the gateway checks the file without a start:
@@ -119,11 +135,26 @@ Add `--check-policy-spec` to your start line, and the gateway checks the file wi
 
 ```text
 Grand Central: the policy spec policy.yaml passes this gateway's checks
+Grand Central: stages named by each profile
+- "round_robin": filter=["healthy", "not-overloaded", "not-tried"] score=[] pick="round-robin"
 ```
 
-That line and exit 0 mean that a start of the same command line would take the spec.
+The first line and exit 0 mean that a start of the same command line would take the spec.
 Where a start would refuse the spec, the check prints the start's own `Error:` line, and the exit is 1.
 A line that the command line itself refuses exits 2, as at a start.
+
+The check lists every profile in `profiles` once, in name order, including shadows, canaries and profiles that no binding names.
+Each row gives the stage names under `filter`, `score` and `pick` in the order the spec lists them.
+An empty list appears as `[]`.
+Only built-in pickers show their parameters, in compact JSON.
+
+For `pick: best`, the row ends in `pick="best"`.
+For `pick: {best: {sample: 4}}`, it ends in `pick={"best":{"sample":4}}`.
+The row shows the configured sample size.
+Whether a request [can use the sample](stages.md#best-with-a-sample) also depends on the other stages, the pool size and the lists the host supplies.
+
+A script can read just the pass line and close the pipe.
+Other errors writing or flushing stdout make the command fail.
 
 The check starts nothing: it binds no port and reaches no worker, so a pipeline can run it before a rollout.
 Keep the rest of the start line as you run it, because [the start's refusals](#what-the-start-refuses) read it too.
@@ -281,6 +312,7 @@ Some families are new with Grand Central:
 | `smg_policy_faults_total` | Panics that Grand Central held and counted. |
 | `smg_policy_admission_*` | What a spec's admissions count. |
 | `smg_policy_sheds_total` | Refusals that Grand Central answered, by reason and name. |
+| `smg_policy_placed_without_controller_total` | Requests a gateway under a controller placed by itself, by why. |
 | `smg_policy_spec_generation`, `smg_policy_spec_apply_total` | The number of the spec the gateway's own engine runs, and the specs it took or refused. |
 | `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by. The gateway states none of its own in this build: it reads its controller's count, and 0 with none. |
 

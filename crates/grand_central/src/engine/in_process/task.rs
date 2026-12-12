@@ -35,7 +35,6 @@ use crate::{
     engine::{
         decision_engine::{DecisionEngine, RequestMaker},
         framework::release,
-        view::Role,
     },
     load::SignalCells,
     stages::Lifecycle,
@@ -87,7 +86,7 @@ impl Loads {
         (feed.0 != taken).then(|| feed.clone())
     }
 
-    /// Stages hear the reports before decisions can read the snapshot.
+    /// The engine's snapshot changes only after `tell` returns.
     fn keep(&self, feed: Option<&mut LoadReceiver>, tell: impl FnOnce(&Arc<LoadSnapshot>)) {
         if let Some(feed) = feed {
             let newest = Arc::clone(&feed.borrow_and_update());
@@ -273,7 +272,7 @@ impl InProcess {
     /// the engine and reads its load monitor's channel itself. A panic in
     /// it is held and counted ([`Self::upkeep_faults`]): the host's read
     /// goes on.
-    pub(crate) fn reported(&self, loads: &LoadSnapshot, now: Instant) {
+    pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let _restated = self.held(|| self.admitted_loads(loads, now));
     }
 
@@ -333,32 +332,28 @@ impl InProcess {
         self.loads.keep(feed, tell);
     }
 
-    /// Returns a check for missing reports under one policy and one kept snapshot.
-    /// A gateway that asks a controller or has no load limits needs no check.
-    pub fn missing_load_reports(&self) -> Option<impl Fn(&str, Role, &dyn Worker) -> bool + '_> {
-        let document = self.document.load();
-        if self.asks.load(Ordering::Acquire)
-            || !document.spec.engine().admitted()?.has_load_limits()
-        {
-            return None;
+    /// Checks each healthy worker and its indexed models for data missing
+    /// from the report an enforced limit reads. A controller has its own feed.
+    pub fn missing_load_reports<'w>(
+        &self,
+        healthy: impl IntoIterator<Item = (&'w Arc<dyn Worker>, Vec<String>)>,
+        missing: impl FnMut(&dyn Worker, Vec<String>),
+    ) {
+        if self.asks.load(Ordering::Acquire) {
+            return;
         }
+        let document = self.document.load();
+        let spec = &document.spec;
         let snapshot = self.loads.newest();
-        Some(move |model: &str, role: Role, worker: &dyn Worker| {
-            if snapshot
-                .as_ref()
-                .is_some_and(|loads| loads.report_or_kept(worker.url()).is_some())
-            {
-                return false;
-            }
-            let spec = &document.spec;
-            let Some(mask) = spec.engine().report_labels(model, role) else {
-                return false;
-            };
-            mask == 0
-                || spec
-                    .lists()
-                    .matches_labels(mask, &worker.metadata().spec.labels)
-        })
+        let now = self.clock.micros(time::Instant::now().into_std());
+        spec.engine().missing_load_reports(
+            spec.lists(),
+            snapshot.as_deref(),
+            &self.clock,
+            now,
+            healthy,
+            missing,
+        );
     }
 
     /// Whether the document in force has a use for a load snapshot: it

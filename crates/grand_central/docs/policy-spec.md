@@ -486,6 +486,7 @@ Each limit's part follows at the engine's next upkeep, and a counter keeps what 
 In a host that states its count, the part is nothing until a first count is stated.
 A rate limit then has room for no request: where it refuses one, the retry hint is one second.
 A load limit then has room for one request at a time, where the room holds it.
+A load limit of `load.max_running` whose counted worker states no window bounds nothing then either.
 
 A program that links the library states its count: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the call.
 A host that states no count is one host alone: `auto` reads the whole there, and the host says so in one line at a document's start.
@@ -519,7 +520,8 @@ Under `smallest-first` the smallest ticket in the queue that fits goes first.
 Under `tenant-fair` a queue's tenants take turns, each with its earliest ticket.
 
 A queue may say `can_preempt: true`.
-A request of its bands that would wait then puts one placed request of a lower band out, before that request's first data frame.
+A request of its bands that would wait then puts one placed request of a lower queue out, as far as that queue's `preemptible` reaches.
+A queue's `preemptible` is `never`, `before_first_byte` or `always`: how far a put-out reaches into its own requests.
 
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
@@ -550,7 +552,7 @@ admissions:                          # at most 16
   batch:                             # an example name
     share: auto                      # a host's part of the room and of the budgets: above 0 to 1, or auto
     rate_limits:                     # at most 4; each a budget for a minute
-      - by: tenant                   # tenant | admission
+      - shared: false                # true gives the admission one budget across all tenants
         requests_per_minute:         # unset = no budget
         tokens_per_minute:
         uncached_tokens_per_minute:
@@ -562,14 +564,16 @@ admissions:                          # at most 16
         refusal:                     # how the limit's refusal is answered
           status: 429                # 400 to 599
           headers: {}                # at most 64, each added to the answer as written
-    load_limits:                     # at most 4; what the workers can hold
-      - pool:                        # single | prefill | decode | encode; default the one side of single
-        used:                        # required; the two terms are an example
-          load.queued: 1
-          sent.requests: 1
-        capacity_per_worker: 4       # required; an example: one worker's capacity, or signal.<name>
-        headroom: 0                  # 0 to under 1
-        reopen: 0.9                  # above 0, at most 1
+    load_limits:                     # at most 4 over all roles; what the workers can hold
+      single:                        # single | prefill | decode | encode
+        - limit: 4                   # required; an example: the most for one worker, signal.<name> or load.max_running
+          metrics:                   # required; the two metrics are an example
+            - name: load.queued
+              multiplier: 1          # above 0
+            - name: sent.requests
+              multiplier: 1
+          headroom_percent: 0        # a whole number, 0 to 99
+          reopen_at_percent: 90      # a whole number, 1 to 100
     scheduler:                       # required with a load limit, and written only with one
       mode: count-only               # count-only | enforce
       retry_after_s:                 # required; the range of a refusal's retry hint, in seconds
@@ -583,7 +587,8 @@ admissions:                          # at most 16
           reserved_share: 0          # the share of every ceiling that the bands under the queue leave free
           starvation_threshold_ms:   # unset = no ageing
           order: fifo                # fifo | first-fit | best-fit | smallest-first | tenant-fair; each but fifo needs starvation_threshold_ms
-          can_preempt: false         # true only over another queue's band
+          can_preempt: false         # true only over a queue that writes preemptible: before_first_byte or always
+          preemptible: never         # never | before_first_byte | always: how far a put-out reaches into the queue's own requests
       refusal:                       # how a full queue's refusal and a wait that ran out are answered
         status: 503                  # 400 to 599
         headers: {}                  # at most 64, each added to the answer as written
@@ -591,27 +596,29 @@ admissions:                          # at most 16
 
 | Field | What it holds | Default |
 |---|---|---|
-| `load_limits` | The load limits, at most 4. With none, the admission holds no request and writes no `scheduler`. | None |
+| `load_limits` | The load limits by role, at most 4 over all roles. With none, the admission holds no request and writes no `scheduler`. | None |
 | `scheduler` | The queues that hold requests for the load limits: its `mode`, its `retry_after_s`, its `size` and its `queues`. | Required with a load limit |
 | `share` | A host's part of each load limit's room and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
-A load limit's `sent.` terms leave out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms` ([The load limits](admission.md#the-load-limits)).
+A load limit's `sent.` metrics leave out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms` ([The load limits](admission.md#the-load-limits)).
+`load_limits` is a map from a role to a list of one load limit or more: `single`, `prefill`, `decode` or `encode`.
 A load limit reads one pool as the filter `has-room` reads one worker:
 
 | Field | What it holds | Default |
 |---|---|---|
-| `pool` | The side whose pool the load limit reads: `single`, `prefill`, `decode` or `encode`. | The one side of `single` |
-| `used` | Named values of the pool's workers, each with its coefficient. | Required |
-| `capacity_per_worker` | One worker's capacity: a number above zero, or `signal.<name>`. | Required |
-| `headroom` | The share of the capacity kept free, from 0 to under 1. | `0` |
-| `reopen` | The share of the ceiling at which a crossed load limit clears: above 0, at most 1. | `0.9` |
+| `limit` | The most for one worker, in `metrics` units: from 1e-12 to 1e12, `signal.<name>` (read from 1e-12 to 1e12), or `load.max_running`, its running window ([The load limits](admission.md#the-load-limits)). | Required |
+| `metrics` | A list of one or more metrics measured against the limit. | Required |
+| `metrics[].name` | A `load.` or `sent.` name, or `signal.<name>`. No `request.` or `candidate.` name, and no name twice in one load limit. | Required |
+| `metrics[].multiplier` | What one unit of the value counts. Above 0, at most 1e15. | `1` |
+| `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. | `0` |
+| `reopen_at_percent` | The percent of the ceiling at which a crossed load limit clears: a whole number from 1 to 100. | `90` |
 
 A limit is a budget for a minute:
 
 | Field | What it holds | Default |
 |---|---|---|
-| `by` | Whose budget it is: each `tenant`'s own, or the `admission`'s as a whole. | `tenant` |
+| `shared` | By default each tenant has its own budget. Set `true` for one budget across the admission. See [migration from `by`](rate-limit.md#the-spec). | `false` |
 | `requests_per_minute` | The budget in requests, from 1 to 4294967295. | No budget |
 | `tokens_per_minute` | The budget in tokens of every kind together, from 1 to 4294967295. | No budget |
 | `uncached_tokens_per_minute` | The budget in uncached input tokens, from 1 to 4294967295. | No budget of its own |
@@ -644,6 +651,7 @@ refusal:
 The engine hands the block to the request's host beside the refusal, and the host answers by it.
 The host lends each placing call a cell that holds none, `PlaceRequest::refusal_block_kept`, and reads the block with `PlaceRequest::refusal_block`.
 It keeps the cell of the call that held a request, for the wait that runs out.
+A request that is put back reads no block yet: where its second wait runs out, its host answers by the scheduler's own status.
 
 A limit's refusal reads the block of the limit whose amount had no room.
 A request that the scheduler holds reads the scheduler's block with its ticket, for the refusal that its wait may end in.
@@ -665,26 +673,27 @@ A queue states what the scheduler keeps for the priorities it holds:
 | `reserved_share` | The share of every load limit that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` in a queue that ages. | `fifo` |
-| `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower band out, before its first data frame. `true` only over another queue's band. | `false` |
+| `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower queue out. `true` only over a queue that writes a `preemptible` other than `never`. | `false` |
+| `preemptible` | How far a put-out reaches into the queue's own placed requests: `never`, `before_first_byte` or `always`. | `never` |
 
-- `used` names no value of a request or of a candidate.
-  No coefficient is zero, and none is under zero on a `sent.` term.
+- `metrics` names no value of a request or of a candidate.
+  Every multiplier is above zero, and a signal's value under zero counts as zero: a worker's load is a sum of parts that are not negative.
 
-- A load limit of the `single` side takes one name more, `sent.uncached_tokens`.
+- A load limit of the `single` role takes one name more, `sent.uncached_tokens`.
   A send counts there at the tokens its worker still has to compute, and a held request at its estimate of that.
 
-- A load limit of the `prefill` or `decode` side takes the name in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
-  On the `decode` side it reads whole tokens: a decode worker prefills nothing.
+- A load limit of the `prefill` or `decode` role takes the name in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
+  In the `decode` role it reads whole tokens: a decode worker prefills nothing.
   Any other refuses the name: [A request's size](admission.md#a-requests-size) has the rule.
 
 - A spec whose load limit reads that name at a depth of 256 blocks or fewer gets one warning at its start, as a match by the estimate does.
 
-- Where an admission has load limits, one at least names a `sent.` term.
+- Where an admission has load limits, one at least names a `sent.` metric.
 
 - A load limit that reads a `load.` name needs `view.max_report_age_ms`.
   One that reads a signal needs that signal's `max_age_ms`.
 
-- A load limit whose `capacity_per_worker` is a signal counts no worker whose value reads zero or less, as `has-room` gives such a worker no room.
+- A load limit whose `limit` is a signal counts no worker whose value reads zero or less, as `has-room` gives such a worker no room.
 
 - An admission states `load_limits`, `rate_limits` or both.
   One that is on with neither is refused.
@@ -692,8 +701,8 @@ A queue states what the scheduler keeps for the priorities it holds:
 - A load limit and a scheduler come together.
   A spec that writes one without the other is refused.
 
-- Seven words of the old admission layout are refused at their paths, with a message naming the new field.
-  [The field reference](spec-field-reference.md#the-seven-words-of-the-old-layout) lists them and an eighth outside an admission, the `capacity` of a `has-room` rule.
+- Six words of the old admission layout are refused at their paths, with a message naming the new field.
+  [The field reference](spec-field-reference.md#the-six-words-of-the-old-layout) lists them and a seventh outside an admission, the `capacity` of a `has-room` rule.
 
 - A queue holds its priority and every number down to the next lower queue's priority.
   The lowest queue holds every number below its own.
@@ -759,7 +768,8 @@ A queue states what the scheduler keeps for the priorities it holds:
   A tie goes to the earliest.
 
 - The tightest load limit is the one whose room is the smallest share of its band's ceiling.
-  Only a load limit that names a `sent.` term can be it, and a tie goes to the first listed.
+  Only a load limit that names a `sent.` metric can be it.
+  A tie goes to the first by role (`single`, `prefill`, `decode`, `encode`), then by place in that role's list.
 
 - Where no load limit can be the tightest, the tickets that fit tie, and the earliest goes, as under `first-fit`.
 
@@ -802,13 +812,36 @@ A queue states what the scheduler keeps for the priorities it holds:
   A request that arrives takes a ticket behind the waiting ones in its queue, and the order may then choose it.
 
 - `can_preempt` acts under `enforce` alone, and only on a request whose host waits for that word.
-  A request that was put out is refused with a retry hint of one second.
   An SMG gateway waits for it: the hold's guide says [which requests it never puts out](hold-low-priority-requests.md#which-requests-it-holds).
 
-- An arrival puts one request out, and only where its ticket stands first in its order.
-  The room is not kept for it: the end of the request put out hands the room to the first waiting ticket.
+- A queue's `preemptible` says how far a put-out reaches into its own requests: `never` where it writes none.
+  Under `before_first_byte` a request is put out while its client has received nothing.
 
-- Under a load limit that reads a `load.` term that room can come late: the worker's last report can still state the request put out.
+- The word has no effect where no queue over the queue writes `can_preempt: true`.
+  Such a spec loads, and the engine warns of the word at its start, by the word's path.
+
+- Under `always` a request is put out at any time, where its host keeps waiting for a put-out behind the first byte.
+  A request that is put out behind its first byte ends: its host ends the stream with an error.
+
+- An embedded host can put a request back if it is put out before its first byte.
+  It stands first among the waiting requests of its queue.
+  No ticket of its queue passes it, and it is not put out again.
+
+- The ticket of a put-back is filed over the queue's `size` and the scheduler's cap.
+  Its longest wait is the queue's `timeout_ms` under the spec in force, less what the request waited on a ticket before.
+
+- The standalone SMG gateway and the controller both read `always` as `before_first_byte` and never requeue.
+  On eviction the gateway returns 503 before sending headers or ends the body without a data frame if headers have gone out.
+
+- A host that stops watching at the first byte calls `Preemptible::commit` before sending it.
+  If the call succeeds, no later arrival can put the request out, even while the host still holds the wait.
+
+- An arrival puts one request out, and only where its ticket stands first in its order.
+  It puts out a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
+
+- The room is not kept for the arrival: the end of the request put out hands the room to the first waiting ticket.
+
+- Under a load limit that reads a `load.` metric that room can come late: the worker's last report can still state the request put out.
   The room then goes on behind that worker's next report.
 
 - So a queue that says `can_preempt` beside such a load limit states a `timeout_ms` over its host's report interval and a second.
@@ -822,11 +855,11 @@ A queue states what the scheduler keeps for the priorities it holds:
 - An arrival that lacks room on a load limit whose sends count under a profile's `sent_ttl_ms` puts nobody out.
   No send's end frees room there.
 
-- Under load limits of `sent.` terms alone, a request put out whose send a report already let go frees no room at its end.
+- Under load limits of `sent.` metrics alone, a request put out whose send a report already let go frees no room at its end.
   It was put out for nothing, and the arrival waits on.
 
-- Under a load limit with no `sent.` term a request put out frees nothing at once: room comes at its worker's next report at the earliest.
-  A `sent.` term beside the `load.` term lets the room of a request sent behind the last report come at once.
+- Under a load limit with no `sent.` metric a request put out frees nothing at once: room comes at its worker's next report at the earliest.
+  A `sent.` metric beside the `load.` metric lets the room of a request sent behind the last report come at once.
 
 - A request put out whose worker the load limit counts no more frees no room.
 
@@ -839,9 +872,9 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - A binding names an admission of the section: `admission: NAME`.
 
-- Each load limit reads a side of that binding's plan, and a pair's load limit names its side.
+- Each role listed under `load_limits` belongs to that binding's plan.
 
-- A load limit of the `encode` side reads what the encoders of an `epd` binding report, and names no `sent.` term.
+- A load limit of the `encode` role reads what the encoders of an `epd` binding report, and names no `sent.` metric.
 
 - Such a load limit only gates: no request adds a part to it.
 
@@ -857,7 +890,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   Its requests with no item are judged by their pair's load limits alone.
   One with an item passes, and its decision finds it no encoder.
 
-- Where the bindings that name it list `labels`, a load limit counts the workers of its side that carry the labels.
+- Where the bindings that name it list `labels`, a load limit counts the workers of its role that carry the labels.
   No report or send of another worker moves it.
 
 - The bindings of one plan that take one model's requests name one admission among them.
@@ -883,7 +916,7 @@ An admission that is on is refused as not in this build in these cases:
 
 - A limit's `mode: enforce`, where an amount times a `share` written as a number is under 1.
 
-- A load limit of the `encode` pool whose `used` names a `sent.` term.
+- A load limit of the `encode` role that names a `sent.` metric.
   No count takes an encoder's send.
 
 - Two bindings that name it whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`, where it has a load limit.
@@ -906,8 +939,11 @@ profiles:
 admissions:
   batch:
     load_limits:
-      - used: { load.queued: 1, sent.requests: 1 }
-        capacity_per_worker: 4
+      single:
+        - limit: 4
+          metrics:
+            - name: load.queued
+            - name: sent.requests
     scheduler:
       retry_after_s: { min: 10, max: 30 }
       queues:
@@ -939,8 +975,11 @@ profiles:
 admissions:
   batch:
     load_limits:
-      - used: { load.queued: 1, sent.requests: 1 }
-        capacity_per_worker: 4
+      single:
+        - limit: 4
+          metrics:
+            - name: load.queued
+            - name: sent.requests
     scheduler:
       retry_after_s: { min: 10, max: 30 }
       queues:
@@ -980,14 +1019,14 @@ admissions:
     rate_limits:
       - requests_per_minute: 600
         tokens_per_minute: 2000000
-      - by: admission
+      - shared: true
         tokens_per_minute: 30000000
 bindings:
   - match: { model: "*" }
     profile: default
 ```
 
-Each limit leaves `mode` out and reads its default, `count-only`, and the first leaves `by` out and reads `tenant`.
+Both limits default to `mode: count-only`, and the first gives each tenant its own budget because it omits `shared`.
 
 [The admission step](admission.md) is the hold's design.
 This section is five of its pieces: its shape, the load limits under `count-only`, a gateway's reads, the hold under `enforce`, and the gateway's hold.
@@ -1781,7 +1820,7 @@ A host builds its workers with one default set of thresholds, so a spec's bindin
   Its overload series count that monitor's verdicts.
 
 **When the overload veto refuses every usable worker.**
-`shed_when_all_vetoed` controls the fallback of the `single` plan, a pair's decode pool and an encode pool, and what a plain ring does.
+`shed_when_all_vetoed` controls fallback for the `single` plan, a pair's decode pool and an encode pool, and disables [`session_key_keeps_overloaded_owner`](#a-ring-that-holds-a-key-across-the-overload-veto) when true.
 
 - A worker under its thresholds that only the liveness check doubts is not refused by this veto.
 
@@ -2077,10 +2116,9 @@ A host that links the library says that it issues ids when it validates the spec
 
 ### The request's key
 
-A spec names the sources of a request's key once, under `view.routing_key`.
-Every binding's requests read their key by that block.
-The host reads the sources in order, and the first that holds a value is the key.
+For every binding the host reads the sources in `view.routing_key` in order and takes the first value as the request's key.
 A ring places by that key, and a sessions rule pins it.
+This ring uses the [v1 default](#a-ring-that-holds-a-key-across-the-overload-veto) for `session_key_keeps_overloaded_owner`, which the `consistent_hashing` preset writes as `true`.
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -2337,19 +2375,19 @@ A spec that [matches on a fact of the request](#what-a-match-on-the-request-chan
 
 ### A ring that holds a key across the overload veto
 
-A plain ring under `single` can keep a key on its worker while that worker is over its thresholds.
-All of these must hold:
+With `session_key_keeps_overloaded_owner: true`, a session can stay on its ring owner even when that worker reaches a load threshold.
+In `smg.policy/v1` the default is `true` wherever validation allows it and `false` elsewhere.
+[Upgrade readers](run-in-the-gateway.md#upgrade-a-saved-ring) before setting `false` to make a session key follow the veto like a client key.
+An explicit `false` survives an audit and gives a different policy digest from an omitted setting.
 
-- The profile's only scorer is `consistent-hash` with no `prefix_tokens` and no `bounded_load`.
+A session key can come from a configured header, `rid` or [an issued session id](#a-session-id-the-engine-issues).
+The whole ring walk skips `not-overloaded`, so an overloaded successor can win ahead of a free worker if the owner is down or already tried.
+All of these conditions must hold.
 
-- Its picker is a bare `best`.
-
-- The binding steers: its `shed_when_all_vetoed` is false.
-
-- Every worker the request may take is a regular worker.
-  With a worker of another role among them, the overload veto stands for the key too.
-
-- A sessions rule, where the binding has one, delegates.
+- Validation accepts `true` only for a lone ring without `prefix_tokens` or `bounded_load`, under `best` without parameters.
+- The binding uses the `single` plan and steers (`shed_when_all_vetoed` is false).
+- Every worker the request may take must be a regular worker.
+- If the binding has a sessions rule, the rule delegates and no routable pin takes the request first.
   Its cap is off, or the host holds the key's counts.
 
 The standalone controller holds those counts from its leases.
@@ -2548,7 +2586,7 @@ These rules are a `single` binding's:
 
 - It can tell too for two profiles it asks no holder's test of, as with a host-registered filter in each that is shown the whole pool.
 
-- For both kinds, each of the two is a plain ring, the shape that can hold a key across the overload veto, or neither is.
+- For both kinds, the two profiles must agree on `session_key_keeps_overloaded_owner` after defaults apply.
 
 - It cannot tell for a profile whose filters it asks by a call each, as under a `has-room` rule.
   Beside such a profile the shadow is skipped and counted, also where both list the same rule.
@@ -2738,6 +2776,7 @@ It decides over what the binding's own profile is handed, with two exceptions on
 
 - It reads the cached-block rows named for the binding's profile, or none.
   So `least_load` can be a canary behind `cache_aware`.
+  Two plain rings can differ on `session_key_keeps_overloaded_owner` because neither reads cached blocks.
 
 - Where both profiles read cached blocks and the canary's would be named other rows, the validator refuses it at `canary.profile`.
   The refusal says that the profile reads affinity rows another way than its binding's profile.
@@ -3109,7 +3148,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME` | A load limit in an admission that a binding names, under a host that states no band. | See [Admissions](#admissions). |
 | `admissions.NAME.scheduler.mode` | `enforce`, under a host that does not hold requests. | `count-only`. |
 | `admissions.NAME.rate_limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
-| `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
+| `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. | `true` for one budget across the admission. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount times a `share` written as a number is under 1. | A larger amount, or `count-only`. |
 | `admissions.NAME.rate_limits[N].refusal` and `admissions.NAME.scheduler.refusal` | A block in an admission that is on, under a host that does not answer by it. | A `status`, `headers`, or both. |

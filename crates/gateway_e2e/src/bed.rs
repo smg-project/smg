@@ -3,8 +3,8 @@
 //!
 //! Each program is a process of its own on free loopback ports, with its
 //! output in a file of the cell's run folder. The workers start first, then
-//! the gateway with their addresses and the cell's spec. Every program ends
-//! when the bed is stopped or dropped.
+//! the gateway with their addresses and the cell's spec. Stopping or dropping
+//! the bed ends every program.
 
 use std::{
     collections::BTreeSet,
@@ -197,10 +197,9 @@ pub struct Bed {
 }
 
 impl Bed {
-    /// Starts the cell's programs under `dir`, the cell's run folder, and
-    /// waits for healthy workers and a ready gateway. A start that
-    /// fails leaves no program behind. The run folder is the harness's own
-    /// before any file in it is removed or written: see `own_run_folder`.
+    /// Starts the cell's programs under `dir` and waits for healthy workers
+    /// and a ready gateway. A failed start leaves no program behind.
+    /// `own_run_folder` checks the run folder before any removal or write.
     /// The cell's own folder is refused first, by a message that says so.
     pub(crate) async fn start(
         cell: &Loaded,

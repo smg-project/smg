@@ -23,8 +23,8 @@
 //!    `StatusChanged` (`ActivateWorkersStep`, the worker manager's health
 //!    state machine, the mesh inbound refresh in
 //!    `WorkerRegistry::on_remote_worker_state`), so the checkpoint covers
-//!    tokenizer changes and the first load reports. A lagged broadcast
-//!    triggers a recompute too.
+//!    tokenizer changes and first load reports. A lagged broadcast also
+//!    triggers a recompute.
 //!
 //! 2. **Dedicated probe listener.** When `--health-check-port` (config
 //!    `health_check_port`) is set, `/liveness`, `/readiness`, and `/health`
@@ -76,9 +76,9 @@
 //! the list it last followed.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
 
@@ -97,11 +97,10 @@ use openai_protocol::{
 };
 use serde::Serialize;
 use serde_json::json;
-use smg_grand_central::engine::Role;
 use smg_worker::{
-    identity::basic::{ConnectionMode, Worker, WorkerType},
+    identity::basic::{Worker, WorkerType},
     pd::prepared_input,
-    registry::{event::WorkerEvent, worker_model_ids, Generation},
+    registry::event::WorkerEvent,
 };
 use tokio::{
     sync::broadcast::{
@@ -109,6 +108,7 @@ use tokio::{
         Receiver,
     },
     task::JoinHandle,
+    time::Instant,
 };
 use tracing::{debug, error, info, warn};
 
@@ -123,16 +123,16 @@ use crate::{
     routers::{
         common::{
             overload,
-            pair_index::PdWire,
-            snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
+            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         grpc::multimodal::{mm_settings, models_without_media_processing},
     },
     server::{connection_timeouts::ConnectionTimeouts, http_acceptor},
 };
 
-/// Recheck tokenizers, load reports and routing settings even without worker events.
+/// Recheck tokenizers, load reports, pairing and shedding even without worker events.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+const FIRST_REPORT_WAIT: Duration = Duration::from_secs(30);
 
 /// The reason `/readiness` gives while a gateway under a controller has
 /// taken no first snapshot of the controller's worker list.
@@ -321,6 +321,7 @@ pub struct ReadinessRolesSnapshot {
 /// read the same instance.
 pub struct ProbeState {
     readiness: ArcSwap<ReadinessSnapshot>,
+    waiting_since: OnceLock<Instant>,
     inflight_tracker: Arc<InFlightRequestTracker>,
     /// The follower of a controller's worker list, where the gateway is
     /// under a controller: readiness waits for its first snapshot. It is
@@ -340,40 +341,6 @@ impl std::fmt::Debug for ProbeState {
             .field("draining", &self.inflight_tracker.is_draining())
             .finish_non_exhaustive()
     }
-}
-
-fn model_less_http_pools(
-    fleet: &[Arc<dyn Worker>],
-    config: &RouterConfig,
-    pairing: PdPairingMode,
-) -> &'static [RoutingPool] {
-    if config.enable_igw || config.connection_mode != ConnectionMode::Http {
-        return &[];
-    }
-    // Registration publishes the fleet before the model index.
-    match config.mode {
-        RoutingMode::Regular { .. } => {
-            let mut ids = fleet.iter().flat_map(worker_model_ids);
-            if ids.next().is_some_and(|first| ids.any(|id| id != first)) {
-                return &[RoutingPool::HttpRegular];
-            }
-        }
-        RoutingMode::PrefillDecode { .. } => {
-            // A compatible untagged pair takes precedence over the fleet.
-            let untagged = fleet.iter().filter(|worker| {
-                worker_model_ids(worker).iter().any(|id| id == UNKNOWN_MODEL_ID)
-            });
-            let literal = ModelWorkerSnapshot::of(untagged.cloned().collect());
-            if !literal.pd_pairs(PdWire::Http, pairing).can_pair() {
-                return &[RoutingPool::HttpPrefill, RoutingPool::HttpDecode];
-            }
-        }
-        RoutingMode::EncodePrefillDecode { .. }
-        | RoutingMode::OpenAI { .. }
-        | RoutingMode::Anthropic { .. }
-        | RoutingMode::Gemini { .. } => {}
-    }
-    &[]
 }
 
 impl ProbeState {
@@ -397,50 +364,55 @@ impl ProbeState {
     ) -> Arc<Self> {
         Arc::new(Self {
             readiness: ArcSwap::from_pointee(ReadinessSnapshot::default()),
+            waiting_since: OnceLock::new(),
             inflight_tracker,
             follower: follower.map(Arc::downgrade),
             policies: policies.map(Arc::downgrade),
         })
     }
 
-    fn models_awaiting_reports(
+    fn startup_ready(
         &self,
-        fleet: &[Arc<dyn Worker>],
         healthy: &[&Arc<dyn Worker>],
-        config: &RouterConfig,
-        pairing: PdPairingMode,
-    ) -> HashSet<String> {
-        let mut waiting = HashSet::new();
-        let engine = self
+        mut indexed: HashMap<usize, Vec<String>>,
+        models: &mut [ModelReadiness],
+        otherwise_ready: bool,
+    ) -> bool {
+        let Some(engine) = self
             .policies
             .as_ref()
             .and_then(Weak::upgrade)
-            .and_then(|p| p.engine());
-        let Some(missing) = engine.and_then(|engine| engine.missing_load_reports()) else {
-            return waiting;
+            .and_then(|p| p.engine())
+        else {
+            return otherwise_ready;
         };
-        let wildcard = model_less_http_pools(fleet, config, pairing);
-        for &worker in healthy {
-            let member = worker.as_ref();
-            if RoutingPool::External.matches(member) {
-                continue;
+        let workers = healthy
+            .iter()
+            .copied()
+            .filter(|worker| !RoutingPool::External.matches(worker.as_ref()))
+            .map(|worker| {
+                let models = indexed
+                    .remove(&Arc::as_ptr(worker).addr())
+                    .unwrap_or_default();
+                (worker, models)
+            });
+        let late = otherwise_ready
+            && self.waiting_since.get_or_init(Instant::now).elapsed() >= FIRST_REPORT_WAIT;
+        let mut waiting = HashSet::new();
+        engine.missing_load_reports(workers, |worker, models| {
+            if late {
+                warn!(worker = %worker.redacted_url(), "first load report is late");
+            } else {
+                waiting.extend(models);
             }
-            let role = Role::from(*member.worker_type());
-            let counts_tokens = RoutingPool::HttpPrefill.matches(member);
-            for model in worker_model_ids(worker) {
-                if missing(&model, role, member)
-                    || (counts_tokens && missing(&model, Role::Single, member))
-                {
-                    waiting.insert(model);
-                }
-            }
-            if wildcard.iter().any(|pool| pool.matches(member))
-                && missing(UNKNOWN_MODEL_ID, role, member)
-            {
-                waiting.insert(UNKNOWN_MODEL_ID.to_owned());
+        });
+        for model in models {
+            if model.ready && waiting.contains(&model.model) {
+                model.ready = false;
+                model.reason = Some("load_report_not_kept");
             }
         }
-        waiting
+        otherwise_ready && waiting.is_empty()
     }
 
     /// The pairing mode in force, which a prepared-input pipeline is judged
@@ -602,32 +574,6 @@ impl ProbeState {
         // would take the whole pod out of rotation for all of them.
         let media_unserved = models_without_media_processing(mm_processing, &workers);
 
-        // The per-model section, from the registry's model index (a worker
-        // that serves several models counts for each); the gateway's own
-        // wildcard id is not a model, and a model whose last worker left
-        // between the two reads has no entry (the removal's own recompute
-        // follows).
-        let mut model_ids = worker_registry.get_models();
-        model_ids.sort_unstable();
-        let pairing = self.pairing_in_force(router_config);
-        let shed = worker_registry.overload_shed_enabled();
-        let mut models: Vec<_> = model_ids
-            .into_iter()
-            .filter(|model| model != UNKNOWN_MODEL_ID)
-            .filter_map(|model| {
-                let of_model = worker_registry.get_by_model(&model);
-                (!of_model.is_empty()).then(|| {
-                    ModelReadiness::derive(
-                        model,
-                        &of_model,
-                        router_config,
-                        pairing,
-                        shed,
-                        &tokenizer_registered,
-                    )
-                })
-            })
-            .collect();
         let started = {
             let previous = self.readiness.load();
             if media_unserved != previous.models_without_media_processing {
@@ -651,19 +597,47 @@ impl ProbeState {
             previous.startup_complete
         };
 
+        // A card refresh can drop a model that the index still routes to this worker.
+        let mut indexed: HashMap<_, Vec<String>> = HashMap::new();
+        let mut model_ids = worker_registry.get_models();
+        model_ids.sort_unstable();
+        let pairing = self.pairing_in_force(router_config);
+        let shed = worker_registry.overload_shed_enabled();
+        let mut models: Vec<_> = model_ids
+            .into_iter()
+            .filter(|model| model != UNKNOWN_MODEL_ID)
+            .filter_map(|model| {
+                let of_model = worker_registry.get_by_model(&model);
+                if !started {
+                    for worker in of_model.iter() {
+                        indexed
+                            .entry(Arc::as_ptr(worker).addr())
+                            .or_default()
+                            .push(model.clone());
+                    }
+                }
+                (!of_model.is_empty()).then(|| {
+                    ModelReadiness::derive(
+                        model,
+                        &of_model,
+                        router_config,
+                        pairing,
+                        shed,
+                        &tokenizer_registered,
+                    )
+                })
+            })
+            .collect();
+
         let workers_ready =
             workers_ready && (!router_config.is_sglang_epd() || models.iter().any(|m| m.ready));
-        let startup_complete = started || {
-            let waiting =
-                self.models_awaiting_reports(&workers, &healthy_workers, router_config, pairing);
-            for model in &mut models {
-                if model.ready && waiting.contains(&model.model) {
-                    model.ready = false;
-                    model.reason = Some("load_report_not_kept");
-                }
-            }
-            workers_ready && tokenizers_ready && waiting.is_empty()
-        };
+        let startup_complete = started
+            || self.startup_ready(
+                &healthy_workers,
+                indexed,
+                &mut models,
+                workers_ready && tokenizers_ready,
+            );
         self.readiness.store(Arc::new(ReadinessSnapshot {
             workers_ready,
             tokenizers_ready,

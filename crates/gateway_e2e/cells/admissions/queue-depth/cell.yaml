@@ -21,7 +21,6 @@ script:
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 8 }
   - send: { as: ninth }
-  # `ahead` ends, and the first held request takes its turn.
   - until:
       metric:
         name: smg_policy_admission_tickets_total

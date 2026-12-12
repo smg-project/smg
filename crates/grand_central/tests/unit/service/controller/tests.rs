@@ -183,6 +183,15 @@ async fn a_controller_hands_out_the_fence_its_bind_took() {
     assert!(!Arc::ptr_eq(&controller.elector.fence(), &bound));
 }
 
+/// The bind hands its candidate the lag's read of the sync: out of sync
+/// only once a standby runs.
+#[tokio::test]
+async fn a_controller_hands_its_candidate_the_sync_its_lag_reads() {
+    let controller = Controller::bind(valid()).await.expect("the listeners bind");
+    let now = Instant::now();
+    assert_eq!(controller.elector.reads_unsynced(now), Some(false));
+}
+
 /// The thread gone at its take, before the serve read ready, and at its
 /// first renewal, after: the serve ends with the error either way, so
 /// the process exits and its supervisor starts it again.
@@ -1256,6 +1265,7 @@ async fn a_replica_follows_under_a_shared_lease_alone_and_is_synced_within_its_p
     // Synced reads the configured poll interval, not the stock one: a frame
     // written through it lapses that interval on, by the shared state's read.
     let at = Instant::now();
+    replica.lag.of_one_take();
     replica.lag.applied(at);
     let (age, lapse) = replica.shared.sync(at).expect("a frame applied");
     assert_eq!(lapse, Lapse::At(at - age + Duration::from_secs(30)));
@@ -1416,6 +1426,7 @@ async fn a_standbys_word_follows_its_sync_with_no_step_of_the_election() {
     // beside a slow host's pauses.
     let bound = Duration::from_secs(1);
     let (writer, lag) = Lag::new(bound);
+    writer.of_one_take();
     writer.follow();
     let (_standing, stepped) = watch::channel(ElectionObservation::default());
     let (phase, role) = detached(elector.fence(), stepped, Arc::clone(&lag));

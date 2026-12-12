@@ -40,7 +40,7 @@ use super::{
     made::{first_ask, Made},
     pair::PairLists,
     request::PlaceRequest,
-    tickets::Rooms,
+    tickets::{Rooms, TRUED_UP},
     Asker, InProcess, Loaded, PoolMembers,
 };
 use crate::engine::{
@@ -60,13 +60,9 @@ use crate::engine::{
 /// one that is on.
 pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool)>;
 
-/// Has `members`, the encoders' list of a request of `model` that lends three lists and states no
-/// item, asked its word of the model's admission, once a list ([`PoolMembers::load_limits`]). The
-/// pair's road, which decides such a request, asks the pair's two lists alone. So a load limit that
-/// reads the encoders' pool counts the list's workers from the first request that lends the list,
-/// whichever road that request takes. Each worker is read its report of the snapshot the engine
-/// keeps at hand, under the phase of a pair's first decision. A list that was asked reads its cell
-/// here, and no report and no clock.
+/// A request with three lists and no media item uses only the prefill and decode lists.
+/// Register its encoders too, so admission counts them from the first request.
+/// Once the list has its answer, later calls read no report or clock.
 #[cold]
 #[inline(never)]
 pub(super) fn encoders_asked(own: Loaded<'_, '_>, members: &PoolMembers, model: &str) {
@@ -80,11 +76,7 @@ pub(super) fn encoders_asked(own: Loaded<'_, '_>, members: &PoolMembers, model: 
     encoders_asked_over(own, members, place, read.snapshot(), Instant::now());
 }
 
-/// [`encoders_asked`] at an entry that holds the snapshot its request
-/// reads: a request with an item that its encode lists leave to its pair
-/// ([`super::encode`]). Each worker of the list is read its report of
-/// `loads`, under the model and the phase of `place`, as the lists of a
-/// request's judge are ([`held_by`]).
+/// When a request leaves an item to the pair, use its snapshot for the encoders too.
 #[cold]
 #[inline(never)]
 pub(super) fn encoders_asked_over(
@@ -178,11 +170,9 @@ impl PoolMembers {
         Some((load_limits, *every))
     }
 
-    /// A list's first ask of its load limits in the pool `pool` ([`Self::load_limits`]): enters the
-    /// list's workers in that pool, each read its report of `loads`, so the request that asks first
-    /// is judged over the pool it reads. Where the bindings hold their workers to labels, the
-    /// workers entered are the list's own cut for the labels. Kept out of the first ask's closure,
-    /// which cost a judge 2 or 3 instructions more (Callgrind).
+    /// Before the first decision, enter the workers that match the binding's labels.
+    /// Each worker keeps its most recently published report across lists.
+    /// Moving this into the closure cost 2 or 3 instructions per decision (Callgrind).
     fn load_limits_found(
         &self,
         own: Loaded<'_, '_>,
@@ -722,7 +712,7 @@ fn charge_at(
         }
     };
     if let Some(under) = issued {
-        return Ok(again(under == Rooms::number(own.document)));
+        return Ok(turned(under, Rooms::number(own.document), again));
     }
     let now_micros = own.clock.micros(now);
     // A limit under `count-only` that lacks says so: to the request's host,
@@ -742,6 +732,26 @@ fn charge_at(
         },
     };
     Err(limited_at(own, facts, no_room, late, at))
+}
+
+/// The word of a ticket's turn. The ticket states `under`, the number of
+/// the document whose limits charged its request, and `again` makes the
+/// word again: it gives back where that document is `in_force`, and takes
+/// alone under any other. The ticket of a put-back whose charge
+/// a good end trued up first states no document ([`TRUED_UP`]). Its turn
+/// takes the word of none: the end of the second run settles nothing, so
+/// the request is charged what the run that was trued up used, whichever
+/// of its host's two words came first.
+///
+/// The turn's first decision takes the ticket up. A later decision of
+/// that call, behind a pick it gave up, is handed no word of the ticket:
+/// it takes the word of any later decision ([`charge_at`]), and its end
+/// takes what the run used beyond the request's size.
+fn turned(under: u64, in_force: u64, again: impl FnOnce(bool) -> Charged) -> Charged {
+    if under == TRUED_UP {
+        return Charged::NONE;
+    }
+    again(under == in_force)
 }
 
 /// What the limits' step answers a request under a document that takes
@@ -794,7 +804,9 @@ impl Owed<'_> {
 /// - [`limits::look_ahead`] can settle a refusal but cannot charge the request. A refund before
 ///   [`charge_owed`] still leaves both parts subject to their limits.
 /// - A ticket's turn takes the cached part its ticket kept of the first charge
-///   ([`Tickets::turned_charged`]) to correct the cached and uncached charges at the end.
+///   ([`Tickets::turned_charged`]) to correct the cached and uncached charges at the end. It
+///   takes that part whatever its profile reads: a spec pushed since the charge may have turned
+///   the profile to one that names no holder, and the part still stands in the cached budget.
 /// - A retry and a later ask take [`charge_keeping`]'s word, with no estimate: the first word ended
 ///   untrued ahead of it, moving its estimated part to the uncached budget ([`Admitted::untrued`]).
 ///
@@ -834,26 +846,30 @@ pub(super) fn charge_looking<'d>(
     let estimated = place.filter(|&place| admitted.estimates_at(place));
     let reads = || engine.profile_reads_affinity(facts.model, facts.phase);
     // A retry and a call's later ask owe no charge: each takes the word that [`charge_at`] makes
-    // it. A request that states no size, or whose profile names no holder, is tested for its
-    // first ask once, by [`charge_at`].
+    // it. A request with no ticket that states no size, or whose profile names no holder, is
+    // tested for its first ask once, by [`charge_at`].
     let first = || facts.attempt == 0 && first_ask(late);
-    let Some(place) = estimated.filter(|_| body_tokens != 0 && reads() && first()) else {
+    let sized = estimated.filter(|_| body_tokens != 0);
+    let tenant = facts.tenant.hash;
+    // The ticket's own turn: its request was charged when it took the
+    // ticket, which kept the part that was charged as cached. The part is
+    // read ahead of the profile's word: a spec pushed since may have turned
+    // the profile, and the part still stands in the cached budget.
+    let turn = sized.zip(late.and_then(Made::ticket)).filter(|_| first());
+    let turn = turn.and_then(|(place, ticket)| {
+        let (under, cached) = own.tickets.turned_charged(ticket.id, facts.model, pools)?;
+        let again = |gives| Charged::again(list, place, tenant, body_tokens, gives);
+        Some(turned(under, Rooms::number(own.document), again).holding(cached))
+    });
+    if let Some(word) = turn {
+        return Ok(Looked::Kept(word));
+    }
+    let Some(place) = sized.filter(|_| reads() && first()) else {
         // No estimate is owed or to be had: the request is charged here,
         // as a host's own request is under any document.
         let word = charge_at(own, listed, facts, body_tokens, pools, late, None, now);
         return word.map(Looked::Kept);
     };
-    let tenant = facts.tenant.hash;
-    let again = |gives| Charged::again(list, place, tenant, body_tokens, gives);
-    if let Some(ticket) = late.and_then(Made::ticket) {
-        // The ticket's own turn: its request was charged when it took the
-        // ticket, which kept the part that was charged as cached.
-        let issued = own.tickets.turned_charged(ticket.id, facts.model, pools);
-        if let Some((under, cached)) = issued {
-            let word = again(under == Rooms::number(own.document));
-            return Ok(Looked::Kept(word.holding(cached)));
-        }
-    }
     let now_micros = own.clock.micros(now);
     if enforces {
         if let Some(no_room) = limits::look_ahead(list, tenant, body_tokens, now_micros) {
@@ -1244,17 +1260,9 @@ impl InProcess {
         }
     }
 
-    /// A load snapshot was published: each worker whose report is new in
-    /// `loads` has its part restated in the load limits that count it, and no
-    /// other worker has. The engine's own task calls it at each snapshot
-    /// it takes of its host's channel. A host that runs no such task
-    /// calls it at each snapshot it reads itself ([`Self::reported`]),
-    /// and one that does neither feeds its load limits no report. A snapshot
-    /// told twice restates nothing the second time.
-    ///
-    /// A report may open room: each order of tickets is woken behind it,
-    /// on the load limits as the report left them.
-    pub(crate) fn admitted_loads(&self, loads: &LoadSnapshot, now: Instant) {
+    /// The engine task or the host publishes each snapshot here. Update the
+    /// limits for workers with new samples before waking queued requests.
+    pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
             admitted.reported(loads, &self.clock, now);

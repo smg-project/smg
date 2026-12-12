@@ -57,9 +57,7 @@ script:
         labels: { admission: gate, band: "0", end: turn }
         is: 1
       within_ms: 15000
-  # Open requests turn the retries off: the gateway streams the bodies
-  # unread. A request's path is counted after its turn, so the script waits
-  # for the paths of `ahead`, `high` and `low`.
+  # The gateway counts a streamed body only after the request takes its turn.
   - until:
       metric:
         name: smg_router_request_body_path_total

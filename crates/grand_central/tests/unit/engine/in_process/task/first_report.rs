@@ -2,28 +2,33 @@ use std::{sync::Arc, time::Duration};
 
 use serde_json::{json, Value};
 use smg_worker::{
+    common_proto::EngineLoad,
+    identity::basic::{ConnectionMode, Worker, WorkerType},
     load::state::{one_rank_load, LoadSnapshot},
-    test_support::ready_worker,
+    model_card::ModelCard,
+    test_support::{ready_worker, BasicWorkerBuilder, LoadReaders, WorkerMonitor, WorkerRegistry},
+    worker::WorkerStatus,
 };
-use tokio::time::Instant;
+use tokio::{
+    sync::watch,
+    time::{advance, Instant},
+};
 
 use super::{asks, monitor, pool, reports, url, MODEL};
 use crate::{
-    document::spec::{AppliedSpec, Bounds, PolicySpec},
+    document::spec::{AppliedSpec, PolicySpec},
     engine::{
+        decision::Decision,
         in_process::{admitted, lists::PublishedList, InProcess, Loaded},
-        view::{RequestFacts, Role},
+        view::RequestFacts,
     },
-    load::SignalCells,
+    load::{load_report::tests::ranked_load, SignalCells},
     stages::registry::StageRegistry,
 };
 
 fn load_limit(pool: &str) -> Value {
-    json!([{
-        "pool": pool,
-        "used": { "load.running": 1, "sent.requests": 1 },
-        "capacity_per_worker": 10,
-    }])
+    let metrics = json!([{ "name": "load.running" }, { "name": "sent.requests" }]);
+    json!({ pool: [{ "limit": 10, "metrics": metrics }] })
 }
 
 fn limited(mut document: PolicySpec, limits: Value) -> PolicySpec {
@@ -57,95 +62,56 @@ fn single() -> PolicySpec {
     )
 }
 
+fn waiting(engine: &InProcess, worker: &Arc<dyn Worker>) -> bool {
+    let mut missing = false;
+    engine.missing_load_reports([(worker, Vec::new())], |_, _| missing = true);
+    missing
+}
+
 #[cfg(feature = "follower")]
 #[test]
 fn a_host_that_asks_a_controller_awaits_no_load_report() {
     let engine = engine(&single());
-    assert!(engine.missing_load_reports().is_some());
+    let worker = ready_worker(&url(0), MODEL);
+    assert!(waiting(&engine, &worker));
     engine.asks_a_controller();
-    assert!(engine.missing_load_reports().is_none());
+    assert!(!waiting(&engine, &worker));
 }
 
 #[test]
 fn only_the_pool_that_a_load_limit_reads_waits_for_reports() {
-    let worker = ready_worker(&url(0), MODEL);
     let pair = PolicySpec::pair_presets("round_robin", "round_robin").expect("pair");
     let epd = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("epd");
-    let encoder = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 10 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 10 },
-    ]);
+    let encoder = json!({
+        "prefill": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 10, "metrics": [{ "name": "load.queued" }] }],
+    });
     for (document, pool) in [
-        (single(), Role::Single),
-        (limited(pair.clone(), load_limit("prefill")), Role::Prefill),
-        (limited(pair, load_limit("decode")), Role::Decode),
-        (limited(epd, encoder), Role::Encode),
+        (single(), WorkerType::Regular),
+        (
+            limited(pair.clone(), load_limit("prefill")),
+            WorkerType::Prefill,
+        ),
+        (limited(pair, load_limit("decode")), WorkerType::Decode),
+        (limited(epd, encoder), WorkerType::Encode),
     ] {
         let engine = engine(&document);
-        let missing = engine.missing_load_reports().expect("a load limit");
-        for role in [Role::Single, Role::Prefill, Role::Decode, Role::Encode] {
-            assert_eq!(
-                missing(MODEL, role, &*worker),
-                role == pool,
-                "{pool:?} {role:?}"
-            );
+        for role in [
+            WorkerType::Regular,
+            WorkerType::Prefill,
+            WorkerType::Decode,
+            WorkerType::Encode,
+        ] {
+            let worker = BasicWorkerBuilder::new("grpc://worker:8000")
+                .model(ModelCard::new(MODEL))
+                .status(WorkerStatus::Ready)
+                .worker_type(role)
+                .connection_mode(ConnectionMode::Grpc)
+                .build();
+            let worker: Arc<dyn Worker> = Arc::new(worker);
+            assert_eq!(waiting(&engine, &worker), role == pool, "{pool:?} {role:?}");
         }
     }
-}
-
-#[test]
-fn a_binding_outside_the_queued_bands_waits_for_no_report() {
-    let mut document = single();
-    let mut fallback = document.bindings[0].clone();
-    fallback.admission = None;
-    document.bindings.push(fallback);
-    let worker = ready_worker(&url(0), MODEL);
-    for min in [0, -100] {
-        document.bindings[0].matcher.priority = Some(Bounds {
-            min: Some(min),
-            max: None,
-        });
-        let engine = engine(&document);
-        let missing = engine.missing_load_reports().expect("a load limit");
-        assert_eq!(missing(MODEL, Role::Single, &*worker), min < 0);
-    }
-}
-
-#[test]
-fn a_fallback_waits_only_for_priorities_that_reach_its_queue() {
-    let worker = ready_worker(&url(0), MODEL);
-    let waits = |document: &PolicySpec| {
-        let engine = engine(document);
-        let missing = engine.missing_load_reports().expect("a load limit");
-        missing(MODEL, Role::Single, &*worker)
-    };
-    let mut document = single();
-    let mut earlier = document.bindings[0].clone();
-    earlier.admission = None;
-    earlier.matcher.priority = Some(Bounds {
-        min: None,
-        max: Some(-1),
-    });
-    document.bindings.insert(0, earlier.clone());
-    assert!(!waits(&document), "the first binding takes every queued priority");
-
-    earlier.matcher.priority = Some(Bounds {
-        min: Some(-99),
-        max: Some(-1),
-    });
-    document.bindings.insert(0, earlier);
-    for (max, expected) in [(-101, true), (-100, false)] {
-        document.bindings[1].matcher.priority = Some(Bounds {
-            min: None,
-            max: Some(max),
-        });
-        assert_eq!(waits(&document), expected, "second binding ends at {max}");
-    }
-    document.bindings[1].matcher.prompt_tokens = Some(Bounds {
-        min: Some(1),
-        max: None,
-    });
-    assert!(waits(&document), "empty prompts can reach the fallback");
 }
 
 fn join(own: Loaded<'_, '_>, list: &PublishedList, loads: Option<&Arc<LoadSnapshot>>) {
@@ -165,36 +131,194 @@ fn capacity(engine: &InProcess) -> Vec<(u32, f64)> {
     rows
 }
 
+fn load_monitor(list: &PublishedList) -> Arc<WorkerMonitor> {
+    let registry = Arc::new(WorkerRegistry::new());
+    for worker in list.workers().iter() {
+        registry.register(Arc::clone(worker)).expect("register");
+    }
+    let readers = Arc::new(LoadReaders::Aware);
+    Arc::new(WorkerMonitor::new(registry, readers, 1, false, false))
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_lists_first_request_counts_a_newer_report_from_either_source() {
-    for supplied in [true, false] {
+async fn a_busy_rank_closes_the_pool_even_if_its_sample_is_no_later_than_the_idle_rank() {
+    let now = Instant::now().into_std();
+    for age_ms in [0, 1] {
+        let list = PublishedList::new(pool(1));
+        let worker = &list.workers()[0];
+        let monitor = load_monitor(&list);
+        monitor.apply_pushed_load(worker, 0, &EngineLoad::default(), now);
+        monitor.flush_pushed_for_test();
+        let idle = monitor.load_snapshot();
+        let rank = EngineLoad {
+            running_requests: 10,
+            age_ms,
+            ..EngineLoad::default()
+        };
+        monitor.apply_pushed_load(worker, 1, &rank, now);
+        monitor.flush_pushed_for_test();
+        let busy = monitor.load_snapshot();
+
+        for (published, given) in [(&idle, &busy), (&busy, &idle)] {
+            let engine = engine(&single());
+            engine.reported(published, now);
+            let mut request = asks(1, &list, Some(Arc::clone(given)));
+            request.request.facts.priority = -100;
+            let answer = engine.decide_at(&request, || now).expect("a decision");
+            let (outcome, _) = answer.whole().expect("held band");
+            assert!(
+                matches!(outcome.decision, Decision::Queue(_)),
+                "age {age_ms}"
+            );
+        }
+
         let engine = engine(&single());
         let document = engine.in_force();
-        let own = engine.under(&document);
-        let list = PublishedList::new(pool(1));
-        let mut idle = one_rank_load(0, 0.0, 0.0);
-        idle.loads[0].num_running_reqs = 0;
-        idle.sampled_at = Some(Instant::now().into_std());
-        let (feed, mut channel) = monitor(&[(url(0), idle)].into());
-        let mut keep = || {
-            engine.keep_loads(&mut None, &mut SignalCells::default(), Some(&mut channel));
-        };
-        keep();
-        let mut full = one_rank_load(0, 0.0, 0.0);
-        full.loads[0].num_running_reqs = 10;
-        full.sampled_at = Some((Instant::now() + Duration::from_millis(1)).into_std());
-        let given = supplied.then(|| LoadSnapshot::from_loads_for_test(vec![(url(0), full.clone())]));
-        let request = asks(1, &list, given);
-        let read = own.loads_read(&request);
-        if !supplied {
-            feed.publish(&[(url(0), full)].into());
-            keep();
-        }
-        join(own, &list, read.snapshot());
-        let mut usage = Vec::new();
-        engine.admission_load_limits(|limit| usage.push((limit.used, limit.ceiling)));
-        assert_eq!(usage, [(10.0, 10.0)], "request supplied the report: {supplied}");
+        join(engine.under(&document), &list, Some(&idle));
+        engine.reported(&busy, now);
+        engine.reported(&idle, now);
+        let mut used = Vec::new();
+        engine.admission_load_limits(|limit| used.push(limit.used));
+        assert_eq!(used, [10.0], "age {age_ms}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_request_queues_when_each_snapshot_has_one_newer_busy_worker() {
+    let engine = engine(&single());
+    let list = PublishedList::new(pool(2));
+    let task = load_monitor(&list);
+    let caller = load_monitor(&list);
+    let push = |monitor: &Arc<WorkerMonitor>, at: usize, running_requests| {
+        let record = EngineLoad {
+            running_requests,
+            ..EngineLoad::default()
+        };
+        let now = Instant::now().into_std();
+        monitor.apply_pushed_load(&list.workers()[at], 0, &record, now);
+        monitor.flush_pushed_for_test();
+    };
+    push(&task, 1, 0);
+    push(&caller, 0, 0);
+    advance(Duration::from_millis(1)).await;
+    push(&task, 0, 10);
+    push(&caller, 1, 10);
+    let busy_at = Instant::now().into_std();
+    let mut channel = task.subscribe();
+    engine.keep_loads(&mut None, &mut SignalCells::default(), Some(&mut channel));
+    let mut request = asks(1, &list, Some(caller.load_snapshot()));
+    request.request.facts.priority = -100;
+    let answer = engine.decide_at(&request, || busy_at).expect("a decision");
+    let (outcome, _) = answer.whole().expect("admission checks the request");
+    assert!(matches!(outcome.decision, Decision::Queue(_)));
+    let mut usage = Vec::new();
+    engine.admission_load_limits(|limit| usage.push((limit.used, limit.ceiling)));
+    assert_eq!(usage, [(20.0, 20.0)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_list_cannot_reopen_a_busy_pool_with_an_older_report() {
+    let mut limit = load_limit("single");
+    limit["single"][0]["metrics"] = json!([{ "name": "load.queued" }, { "name": "sent.requests" }]);
+    let spec = limited(PolicySpec::preset("round_robin").expect("preset"), limit);
+    let now = Instant::now().into_std();
+    let busy_at = now - Duration::from_nanos(1);
+    let earlier = busy_at - Duration::from_nanos(1);
+    for same_push in [false, true] {
+        let engine = engine(&spec);
+        let document = engine.in_force();
+        let own = engine.under(&document);
+        let workers = pool(1);
+        let first = PublishedList::new(Arc::clone(&workers));
+        let second = PublishedList::new(Arc::from(&workers[..]));
+        let snapshot = |queued, at| {
+            let stamp = if same_push { earlier } else { at };
+            let mut report = ranked_load(stamp, &[(0, Some(earlier)), (queued, Some(at))]);
+            if queued != 0 {
+                report.loads.reverse();
+            }
+            LoadSnapshot::from_loads_with_sources_for_test(vec![(url(0), report)], |_| {
+                Some(Arc::clone(&workers[0]))
+            })
+        };
+        let idle = snapshot(0, earlier);
+        let busy = snapshot(10, busy_at);
+        engine.reported(&idle, now);
+        join(own, &first, Some(&busy));
+        let used = || {
+            let mut usage = Vec::new();
+            engine.admission_load_limits(|limit| usage.push(limit.used));
+            usage
+        };
+        assert_eq!(used(), [10.0], "the request brought a newer sample");
+        let mut request = asks(1, &second, None);
+        request.request.facts.priority = -100;
+        let answer = engine.decide_at(&request, || now).expect("a decision");
+        let (outcome, _) = answer.whole().expect("held band");
+        let Decision::Queue(queue) = &outcome.decision else {
+            panic!("the second list must still see the busy worker");
+        };
+        engine.reported(&idle, now);
+        assert_eq!(used(), [10.0], "the old publication arrived again");
+        engine.reported(&snapshot(0, now), now);
+        assert_eq!(used(), [1.0], "the waiting request booked its turn");
+        engine.given_up(queue.ticket);
+        assert_eq!(used(), [0.0], "giving up the turn releases its booking");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_must_supply_every_field_the_limit_reads() {
+    let tokens =
+        json!([{ "name": "load.resident_tokens" }, { "name": "load.waiting_uncached_tokens" }]);
+    let limits = json!({ "single": [
+        { "limit": 10, "metrics": [{ "name": "sent.requests" }] },
+        { "limit": 10, "metrics": tokens },
+    ] });
+    let stock = PolicySpec::preset("round_robin").expect("preset");
+    let engine = engine(&limited(stock, limits));
+    let worker = ready_worker(&url(0), MODEL);
+    for (resident, tokens, age, missing) in [
+        (Some(1), 2, 16, true),
+        (None, 2, 0, true),
+        (Some(1), 0, 0, true),
+        (Some(8), 2, 0, false),
+    ] {
+        advance(Duration::from_millis(1)).await;
+        let mut report = one_rank_load(tokens, 0.0, 0.0);
+        report.sampled_at = Some(Instant::now().into_std() - Duration::from_secs(age));
+        report.loads[0].num_waiting_reqs = 1;
+        report.loads[0].num_resident_tokens = resident;
+        let loads = LoadSnapshot::from_loads_with_sources_for_test(vec![(url(0), report)], |_| {
+            Some(Arc::clone(&worker))
+        });
+        let (_feed, mut channel) = watch::channel(loads);
+        engine.keep_loads(&mut None, &mut SignalCells::default(), Some(&mut channel));
+        assert_eq!(waiting(&engine, &worker), missing);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replacement_contributes_nothing_until_its_own_report() {
+    let engine = engine(&single());
+    let document = engine.in_force();
+    let own = engine.under(&document);
+    let old = ready_worker(&url(0), MODEL);
+    let list = PublishedList::new(pool(1));
+    let report = |worker: &Arc<dyn Worker>| {
+        let row = (url(0), one_rank_load(0, 0.0, 0.0));
+        LoadSnapshot::from_loads_with_sources_for_test(vec![row], |_| Some(Arc::clone(worker)))
+    };
+    let (feed, mut channel) = watch::channel(report(&old));
+    let mut keep = || {
+        engine.keep_loads(&mut None, &mut SignalCells::default(), Some(&mut channel));
+    };
+    keep();
+    join(own, &list, None);
+    assert_eq!(capacity(&engine), [(0, 0.0)]);
+    feed.send_replace(report(&list.workers()[0]));
+    keep();
+    assert_eq!(capacity(&engine), [(1, 10.0)]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -204,22 +328,25 @@ async fn a_list_joining_during_or_after_publication_counts_the_new_report() {
         let document = engine.in_force();
         let own = engine.under(&document);
         let list = PublishedList::new(pool(1));
-        let request = asks(1, &list, None);
-        let waiting = || {
-            let missing = engine.missing_load_reports().expect("a load limit");
-            missing(MODEL, Role::Single, &*list.workers()[0])
-        };
+        let mut request = asks(1, &list, None);
+        request.request.facts.priority = -100;
+        let missing = || waiting(&engine, &list.workers()[0]);
         let before = own.loads_read(&request);
         assert!(before.snapshot().is_none());
-        let (_feed, mut channel) = monitor(&reports(1, 0));
+        let rows = reports(1, 0).into_iter().collect();
+        let snapshot = LoadSnapshot::from_loads_with_sources_for_test(rows, |_| {
+            Some(Arc::clone(&list.workers()[0]))
+        });
+        let (_feed, mut channel) = watch::channel(snapshot);
         engine.loads.keep(Some(&mut channel), |newest| {
             engine.tell_loads(&mut None, &mut SignalCells::default(), newest);
-            assert!(waiting(), "the engine has not kept the snapshot yet");
+            assert!(missing(), "the engine has not kept the snapshot yet");
+            assert!(capacity(&engine).is_empty(), "no list has joined");
             if during {
                 join(own, &list, before.snapshot());
             }
         });
-        assert!(!waiting(), "the engine kept the snapshot");
+        assert!(!missing(), "the engine kept the snapshot");
         if !during {
             join(own, &list, before.snapshot());
         }
@@ -228,6 +355,11 @@ async fn a_list_joining_during_or_after_publication_counts_the_new_report() {
             [(1, 10.0)],
             "joined during publication: {during}"
         );
+        let now = Instant::now().into_std();
+        let answer = engine.decide_at(&request, || now).expect("a decision");
+        let (outcome, _) = answer.whole().expect("a held band");
+        let pick = outcome.decision.pick().expect("the first request passes");
+        assert_eq!(pick.targets.first().expect("a worker").position, 0);
     }
 }
 

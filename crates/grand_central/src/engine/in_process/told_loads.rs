@@ -144,11 +144,13 @@ impl InProcess {
     /// `newest`. An upkeep repeats the snapshot at hand if the previous
     /// upkeep owed a whole read of the registry and did not make it.
     ///
-    /// Load limits take the snapshot even when no stage needs reports.
-    /// Stages hear reports only after pending registry events, and only
-    /// while the task follows a registry. They share one conversion per
-    /// report in `cells`. A stage's panic counts toward [`Self::upkeep_faults`]
-    /// and does not prevent the stage from hearing later reports.
+    /// Load limits receive the snapshot even without a registry. Stages
+    /// that keep reports hear them only after `follow_so_far` and only
+    /// with a registry. Each new report goes to every such stage before
+    /// the next report. Its named values share one row in `cells`.
+    /// A stage's panic at a report is held and counted
+    /// ([`Self::upkeep_faults`]), each report under a catch of its own:
+    /// the stage hears the ones behind it.
     pub(super) fn tell_loads(
         &self,
         members: &mut Option<Follow>,
@@ -157,15 +159,9 @@ impl InProcess {
     ) {
         let document = self.document.load();
         let engine = document.spec.engine();
-        if let Some(admitted) = engine
-            .admitted()
-            .filter(|admitted| admitted.has_load_limits())
-        {
+        if engine.admitted().is_some() {
             let now = tokio::time::Instant::now().into_std();
-            let _restated = self.held(|| {
-                admitted.publish(newest, &self.clock, now);
-                self.tickets.reported(document.as_ref(), now);
-            });
+            let _restated = self.held(|| self.admitted_loads(newest, now));
         }
         if !engine.keeps_loads() {
             return;

@@ -38,6 +38,7 @@
 
 use std::{
     collections::{hash_map::Entry, HashMap},
+    ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Weak,
@@ -75,6 +76,7 @@ pub(crate) type Replaced = (Arc<dyn Worker>, Arc<WorkerLoadResponse>);
 #[derive(Clone)]
 struct LoadEntry {
     load: Arc<WorkerLoadResponse>,
+    publication: u64,
     /// When the engine's state behind the report was sampled, on this
     /// process's clock: the report's own instant, else the publish instant
     /// (the latest the sample can have been taken).
@@ -83,6 +85,32 @@ struct LoadEntry {
     /// its own incarnation's entry and never a same-URL replacement's fresh
     /// one.
     source: Weak<dyn Worker>,
+}
+
+impl LoadEntry {
+    fn new(
+        source: Weak<dyn Worker>,
+        load: Arc<WorkerLoadResponse>,
+        published_at: Instant,
+        publication: u64,
+    ) -> Self {
+        Self {
+            sampled_at: load.sampled_at.unwrap_or(published_at),
+            load,
+            source,
+            publication,
+        }
+    }
+
+    fn came_from(&self, worker: &Arc<dyn Worker>) -> bool {
+        ptr::addr_eq(self.source.as_ptr(), Arc::as_ptr(worker))
+    }
+}
+
+// A late rank can move the sample time back. Keep publication order across monitor changes.
+fn next_publication() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// An immutable point-in-time view of every published worker load.
@@ -131,8 +159,23 @@ impl LoadSnapshot {
     /// can replace a worker at the same URL before its report is evicted.
     pub fn report_or_kept_for(&self, worker: &Arc<dyn Worker>) -> Option<&WorkerLoadResponse> {
         self.entry_or_kept(worker.url())
-            .filter(|entry| Weak::ptr_eq(&entry.source, &Arc::downgrade(worker)))
+            .filter(|entry| entry.came_from(worker))
             .map(|entry| entry.load.as_ref())
+    }
+
+    /// The worker's report, sample time and publication number. Unchanged
+    /// and retained reports keep their number across snapshots.
+    pub fn sample_for(
+        &self,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<(&WorkerLoadResponse, Instant, u64)> {
+        let entry = self.entry_or_kept(worker.url())?;
+        let sample = (&*entry.load, entry.sampled_at, entry.publication);
+        #[cfg(any(test, feature = "test-util"))]
+        if Weak::ptr_eq(&entry.source, &Self::no_source()) {
+            return Some(sample);
+        }
+        entry.came_from(worker).then_some(sample)
     }
 
     fn entry_or_kept(&self, url: &str) -> Option<&LoadEntry> {
@@ -154,8 +197,13 @@ impl LoadSnapshot {
         self.entries.is_empty()
     }
 
-    /// Test-only: a snapshot with the given loads and no live sources, each
-    /// report sampled now unless it says otherwise.
+    #[cfg(any(test, feature = "test-util"))]
+    fn no_source() -> Weak<dyn Worker> {
+        Weak::<BasicWorker>::new()
+    }
+
+    /// Test reports with no live source match by URL in `sample_for`.
+    /// Each sample defaults to the time the snapshot was made.
     #[cfg(any(test, feature = "test-util"))]
     pub fn from_loads_for_test(loads: Vec<(String, WorkerLoadResponse)>) -> Arc<Self> {
         Self::from_loads_with_sources_for_test(loads, |_| None)
@@ -168,18 +216,15 @@ impl LoadSnapshot {
         source: impl Fn(&str) -> Option<Arc<dyn Worker>>,
     ) -> Arc<Self> {
         let published_at = Instant::now();
+        let publication = next_publication();
         let entries = loads
             .into_iter()
             .map(|(url, load)| {
                 let source: Weak<dyn Worker> = match source(&url) {
                     Some(worker) => Arc::downgrade(&worker),
-                    None => Weak::<BasicWorker>::new(),
+                    None => Self::no_source(),
                 };
-                let entry = LoadEntry {
-                    sampled_at: load.sampled_at.unwrap_or(published_at),
-                    load: Arc::new(load),
-                    source,
-                };
+                let entry = LoadEntry::new(source, Arc::new(load), published_at, publication);
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
@@ -330,16 +375,14 @@ impl<G: Generation> LoadState<G> {
         failed: &[Arc<dyn Worker>],
     ) -> Vec<Replaced> {
         let published_at = Instant::now();
-        let admitted: Vec<(Arc<str>, LoadEntry)> = fresh
+        let admitted: Vec<_> = fresh
             .into_iter()
             .filter(|(worker, _)| self.is_current_incarnation(worker))
             .map(|(worker, load)| {
-                let entry = LoadEntry {
-                    sampled_at: load.sampled_at.unwrap_or(published_at),
-                    load,
-                    source: Arc::downgrade(&worker),
-                };
-                (Arc::<str>::from(worker.url()), entry)
+                (
+                    Arc::<str>::from(worker.url()),
+                    (Arc::downgrade(&worker), load),
+                )
             })
             .collect();
 
@@ -403,7 +446,9 @@ impl<G: Generation> LoadState<G> {
                     }
                 }
             }
-            for (url, entry) in admitted {
+            let publication = next_publication();
+            for (url, (source, load)) in admitted {
+                let entry = LoadEntry::new(source, load, published_at, publication);
                 // No look-up of a fresh row's URL while nothing is kept.
                 if !kept.is_empty() {
                     kept.remove(&url);
@@ -774,6 +819,11 @@ mod tests {
         for (snapshot, source, other) in [(before, &old, &new), (after, &new, &old)] {
             assert!(snapshot.report_or_kept_for(source).is_some());
             assert!(snapshot.report_or_kept_for(other).is_none());
+            assert_eq!(
+                snapshot.sample_for(source).map(|(_, at, _)| at),
+                snapshot.report_or_kept(source.url()).map(|(_, at)| at)
+            );
+            assert!(snapshot.sample_for(other).is_none());
         }
     }
 

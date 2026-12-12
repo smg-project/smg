@@ -1,9 +1,14 @@
-use std::{collections::HashMap, pin::pin};
+use std::pin::pin;
 
 use openai_protocol::worker::RuntimeType;
 use serde_json::Value;
 use smg_grand_central::engine::InProcess;
-use smg_worker::load::state::{one_rank_load, TestFeed};
+use smg_worker::{
+    load::state::{one_rank_load, LoadSnapshot},
+    worker::NamedValue,
+};
+use tokio::{sync::watch, time::advance};
+use tracing_test::traced_test;
 
 use super::*;
 use crate::config::types::{PolicyConfig, RoutingKeyOverrideConfig};
@@ -20,10 +25,10 @@ fn engine_under(document: &PolicySpec) -> (Arc<PolicyRegistry>, &'static InProce
     (policies, engine)
 }
 
-fn limited(mut document: PolicySpec, mode: &str, limit: Value) -> PolicySpec {
+fn limited(mut document: PolicySpec, mode: &str, (role, limit): (&str, Value)) -> PolicySpec {
     document.view.max_report_age_ms = Some(15_000);
     let admission = json!({
-        "load_limits": [limit],
+        "load_limits": { role: [limit] },
         "scheduler": {
             "mode": mode,
             "retry_after_s": { "min": 1, "max": 2 },
@@ -36,13 +41,13 @@ fn limited(mut document: PolicySpec, mode: &str, limit: Value) -> PolicySpec {
     document
 }
 
+fn running_and_sent() -> Value {
+    json!({ "limit": 2, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] })
+}
+
 fn single(mode: &str) -> PolicySpec {
     let stock = PolicySpec::preset("round_robin").expect("a preset");
-    let limit = json!({
-        "used": { "load.running": 1, "sent.requests": 1 },
-        "capacity_per_worker": 2,
-    });
-    limited(stock, mode, limit)
+    limited(stock, mode, ("single", running_and_sent()))
 }
 
 fn limited_model(mut document: PolicySpec, model: &str) -> PolicySpec {
@@ -66,6 +71,16 @@ fn status_before_reports(document: &PolicySpec, worker: Arc<dyn Worker>) -> Stat
     state.readiness_response().status()
 }
 
+fn reports(registry: &WorkerRegistry, urls: &[&str]) -> Arc<LoadSnapshot> {
+    let sampled_at = Instant::now().into_std();
+    let rows = urls.iter().map(|url| {
+        let mut report = one_rank_load(0, 0.0, 0.0);
+        report.sampled_at = Some(sampled_at);
+        (url.to_string(), report)
+    });
+    LoadSnapshot::from_loads_with_sources_for_test(rows.collect(), |url| registry.get_by_url(url))
+}
+
 #[tokio::test(start_paused = true)]
 async fn readiness_waits_for_the_engine_to_keep_each_healthy_workers_first_report() {
     let (policies, engine) = engine_under(&single("enforce"));
@@ -82,9 +97,8 @@ async fn readiness_waits_for_the_engine_to_keep_each_healthy_workers_first_repor
     registry
         .register(http_worker("http://down:8080", WorkerStatus::NotReady))
         .expect("unhealthy");
-    let feed = TestFeed::attached_to(|channel| engine.set_loads(channel.expect("a feed")));
-    let mut reports = HashMap::from([(first.to_owned(), one_rank_load(0, 0.0, 0.0))]);
-    feed.publish(&reports);
+    let (feed, channel) = watch::channel(reports(&registry, &[first]));
+    engine.set_loads(channel);
     let mut task = pin!(engine.run());
     let status = || {
         recompute(&state, &registry, &config);
@@ -97,10 +111,11 @@ async fn readiness_waits_for_the_engine_to_keep_each_healthy_workers_first_repor
     assert_eq!(body["reason"], "load report not yet kept");
     assert_eq!(body["models"][0]["reason"], "load_report_not_kept");
 
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(status().status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(futures::poll!(task.as_mut()).is_pending());
     assert_eq!(status().status(), StatusCode::SERVICE_UNAVAILABLE);
-    reports.insert(second.to_owned(), one_rank_load(0, 0.0, 0.0));
-    feed.publish(&reports);
+    feed.send_replace(reports(&registry, &[first, second]));
     assert_eq!(status().status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(futures::poll!(task.as_mut()).is_pending());
     let ready = status();
@@ -136,27 +151,122 @@ fn readiness_needs_no_report_without_a_limit_that_can_hold_on_load() {
     let admission = serde_json::from_value(rate).expect("a rate limit");
     rate_only.admissions.insert("rate".to_owned(), admission);
     rate_only.bindings[0].admission = Some("rate".to_owned());
-    let sends = json!({ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 });
-    let send_only = limited(stock.clone(), "enforce", sends);
+    let sends = json!({ "limit": 2, "metrics": [{ "name": "sent.requests" }] });
+    let send_only = limited(stock.clone(), "enforce", ("single", sends));
     for document in [stock, rate_only, send_only, single("count-only")] {
         let worker = http_worker("http://w:8080", WorkerStatus::Ready);
         assert_eq!(status_before_reports(&document, worker), StatusCode::OK);
     }
 }
 
-#[test]
-fn readiness_waits_for_a_report_when_a_signal_sets_capacity() {
+#[tokio::test(start_paused = true)]
+async fn each_model_waits_for_its_own_reports_while_another_needs_a_tokenizer() {
+    let (policies, engine) = engine_under(&limited_model(single("enforce"), "llama-3"));
+    let state = probe(&policies);
+    let registry = WorkerRegistry::new();
+    let url = "http://http:8080";
+    registry
+        .register(http_worker(url, WorkerStatus::Ready))
+        .expect("http");
+    registry
+        .register(worker(
+            "grpc://grpc:8080",
+            "other",
+            WorkerType::Regular,
+            ConnectionMode::Grpc,
+            WorkerStatus::Ready,
+        ))
+        .expect("grpc");
+    let status = |tokenizer| {
+        state.recompute_with(
+            &registry,
+            &regular_config(),
+            |_| tokenizer,
+            MmProcessingMode::Auto,
+        );
+        state.readiness_response()
+    };
+    let body = json_of(status(false)).await;
+    assert_eq!(body["reason"], "tokenizer not yet registered");
+    assert_eq!(body["models"][0]["model"], "llama-3");
+    assert_eq!(body["models"][0]["ready"], false);
+    assert_eq!(body["models"][0]["reason"], "load_report_not_kept");
+    assert_eq!(body["models"][1]["reason"], "tokenizer_not_ready");
+
+    advance(Duration::from_secs(60)).await;
+    assert_eq!(status(true).status(), StatusCode::SERVICE_UNAVAILABLE);
+    let (_feed, channel) = watch::channel(reports(&registry, &[url]));
+    engine.set_loads(channel);
+    let mut task = pin!(engine.run());
+    assert!(futures::poll!(task.as_mut()).is_pending());
+    let body = json_of(status(false)).await;
+    assert_eq!(body["models"][0]["ready"], true);
+    assert_eq!(body["models"][1]["ready"], false);
+    assert_eq!(status(true).status(), StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn readiness_waits_for_usable_signals_in_both_usage_and_capacity() {
     let mut document = PolicySpec::preset("round_robin").expect("a preset");
-    let signal = json!({ "unit": "tokens", "max_age_ms": 15_000 });
-    let signal = serde_json::from_value(signal).expect("a signal");
-    document.signals.insert("slots".to_owned(), signal);
-    let limit = json!({ "used": { "sent.requests": 1 }, "capacity_per_worker": "signal.slots" });
-    let document = limited(document, "enforce", limit);
-    let worker = http_worker("http://w:8080", WorkerStatus::Ready);
-    assert_eq!(
-        status_before_reports(&document, worker),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    for name in ["occupied", "slots"] {
+        let signal = json!({ "unit": "tokens", "max_age_ms": 1_000 });
+        let signal = serde_json::from_value(signal).expect("a signal");
+        document.signals.insert(name.to_owned(), signal);
+    }
+    let metrics = json!([{ "name": "sent.requests" }, { "name": "signal.occupied" }]);
+    let limit = json!({ "limit": "signal.slots", "metrics": metrics });
+    let document = limited(document, "enforce", ("single", limit));
+    let (policies, engine) = engine_under(&document);
+    let state = probe(&policies);
+    let registry = WorkerRegistry::new();
+    let url = "http://w:8080";
+    registry
+        .register(http_worker(url, WorkerStatus::Ready))
+        .expect("healthy");
+    let (feed, channel) = watch::channel(reports(&registry, &[url]));
+    engine.set_loads(channel);
+    let mut task = pin!(engine.run());
+    let status = || {
+        recompute(&state, &registry, &regular_config());
+        state.readiness_response().status()
+    };
+    assert!(futures::poll!(task.as_mut()).is_pending());
+    assert_eq!(status(), StatusCode::SERVICE_UNAVAILABLE, "no signal");
+    for (unit, value, age_ms, occupied, expected) in [
+        ("tokens", 1.0, 0, false, StatusCode::SERVICE_UNAVAILABLE),
+        ("requests", 1.0, 0, true, StatusCode::SERVICE_UNAVAILABLE),
+        ("tokens", 1.0, 1_001, true, StatusCode::SERVICE_UNAVAILABLE),
+        ("tokens", 0.0, 0, true, StatusCode::SERVICE_UNAVAILABLE),
+        ("tokens", 1.0, 0, true, StatusCode::OK),
+    ] {
+        advance(Duration::from_millis(1)).await;
+        let mut report = one_rank_load(0, 0.0, 0.0);
+        report.sampled_at = Some(Instant::now().into_std());
+        report.loads[0].values.push(NamedValue {
+            name: "slots".into(),
+            unit: unit.into(),
+            value,
+            age_ms: Some(age_ms),
+        });
+        if occupied {
+            report.loads[0].values.push(NamedValue {
+                name: "occupied".into(),
+                unit: "tokens".into(),
+                value: 1.0,
+                age_ms: None,
+            });
+        }
+        feed.send_replace(LoadSnapshot::from_loads_with_sources_for_test(
+            vec![(url.to_owned(), report)],
+            |url| registry.get_by_url(url),
+        ));
+        assert!(futures::poll!(task.as_mut()).is_pending());
+        assert_eq!(
+            status(),
+            expected,
+            "{value} {unit} aged {age_ms} ms, occupied={occupied}"
+        );
+    }
 }
 
 #[test]
@@ -213,64 +323,90 @@ fn readiness_skips_providers_and_workers_outside_the_bindings_labels() {
     );
 }
 
-#[tokio::test]
-async fn readiness_checks_secondary_models_and_the_model_less_http_pool() {
+#[tokio::test(start_paused = true)]
+async fn a_replacement_waits_for_its_own_report_at_the_same_address() {
+    let (policies, engine) = engine_under(&single("enforce"));
     let registry = WorkerRegistry::new();
-    let worker = BasicWorkerBuilder::new("http://w:8080")
-        .models(vec![ModelCard::new("plain"), ModelCard::new("limited")])
-        .connection_mode(ConnectionMode::Http)
-        .status(WorkerStatus::Ready)
-        .build();
-    registry.register(Arc::new(worker)).expect("both models");
-    for model in ["limited", UNKNOWN_MODEL_ID, "absent"] {
-        let document = limited_model(single("enforce"), model);
-        let (policies, _) = engine_under(&document);
-        let state = probe(&policies);
-        recompute(&state, &registry, &regular_config());
-        let response = state.readiness_response();
-        let expected = if model == "absent" {
-            StatusCode::OK
-        } else {
-            StatusCode::SERVICE_UNAVAILABLE
-        };
-        assert_eq!(response.status(), expected, "{model}");
-        let models = &json_of(response).await["models"];
-        assert_eq!(models[0]["model"], "limited");
-        assert_eq!(models[0]["ready"], model != "limited");
-        assert_eq!(models[1]["ready"], true);
-    }
+    let url = "http://reused:8080";
+    let register = || {
+        registry
+            .register(http_worker(url, WorkerStatus::Ready))
+            .expect("register")
+    };
+    let old = register();
+    let (feed, channel) = watch::channel(reports(&registry, &[url]));
+    engine.set_loads(channel);
+    let mut task = pin!(engine.run());
+    assert!(futures::poll!(task.as_mut()).is_pending());
+    registry.remove(&old);
+    register();
+    let state = probe(&policies);
+    recompute(&state, &registry, &regular_config());
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    feed.send_replace(reports(&registry, &[url]));
+    assert!(futures::poll!(task.as_mut()).is_pending());
+    recompute(&state, &registry, &regular_config());
+    assert_eq!(state.readiness_response().status(), StatusCode::OK);
 }
 
 #[test]
-fn a_second_model_counts_before_the_registry_indexes_it() {
-    let document = limited_model(single("enforce"), UNKNOWN_MODEL_ID);
-    let (policies, _) = engine_under(&document);
+fn the_fleet_includes_secondary_models_and_the_wildcard_before_indexing() {
     let registry = WorkerRegistry::new();
-    let worker = http_worker("http://w:8080", WorkerStatus::Ready);
-    registry.register(Arc::clone(&worker)).expect("first model");
-    let status = |config: &RouterConfig| {
-        let state = probe(&policies);
-        recompute(&state, &registry, config);
-        state.readiness_response().status()
-    };
-    let mut config = regular_config();
-    assert_eq!(status(&config), StatusCode::OK);
-    worker.set_models(vec![ModelCard::new("llama-3"), ModelCard::new("second")]);
+    let member = http_worker("http://w:8080", WorkerStatus::Ready);
+    registry.register(Arc::clone(&member)).expect("first model");
+    member.set_models(vec![ModelCard::new("llama-3"), ModelCard::new("second")]);
     assert_eq!(registry.model_count(), 1);
-    assert_eq!(status(&config), StatusCode::SERVICE_UNAVAILABLE);
-    config.enable_igw = true;
-    assert_eq!(status(&config), StatusCode::OK);
+    for (model, expected) in [
+        ("second", StatusCode::SERVICE_UNAVAILABLE),
+        (UNKNOWN_MODEL_ID, StatusCode::SERVICE_UNAVAILABLE),
+        ("absent", StatusCode::OK),
+    ] {
+        let (policies, _) = engine_under(&limited_model(single("enforce"), model));
+        let state = probe(&policies);
+        recompute(&state, &registry, &regular_config());
+        assert_eq!(state.readiness_response().status(), expected, "{model}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn model_less_http_pairs_use_the_wildcard_limit_even_with_one_model() {
+async fn a_model_still_in_the_index_waits_after_its_card_is_removed() {
+    let registry = WorkerRegistry::new();
+    let url = "http://worker:8080";
+    let member = http_worker(url, WorkerStatus::Ready);
+    member.set_models(vec![ModelCard::new("llama-3"), ModelCard::new("qwen")]);
+    registry.register(Arc::clone(&member)).expect("register");
+    assert!(registry.refresh_models(&member, vec![ModelCard::new("llama-3")]));
+    assert_eq!(registry.get_by_model("qwen").len(), 1);
+
+    let (policies, engine) = engine_under(&limited_model(single("enforce"), "qwen"));
+    let state = probe(&policies);
+    recompute(&state, &registry, &regular_config());
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let models = &json_of(response).await["models"];
+    assert_eq!(models[0]["ready"], true);
+    assert_eq!(models[1]["model"], "qwen");
+    assert_eq!(models[1]["reason"], "load_report_not_kept");
+
+    let (_feed, channel) = watch::channel(reports(&registry, &[url]));
+    engine.set_loads(channel);
+    let mut task = pin!(engine.run());
+    assert!(futures::poll!(task.as_mut()).is_pending());
+    recompute(&state, &registry, &regular_config());
+    assert_eq!(state.readiness_response().status(), StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wildcard_pair_waits_for_the_limited_pool_in_either_gateway_mode() {
     let registry = WorkerRegistry::new();
     let prefill = "http://prefill:8080";
     let decode = "http://decode:8080";
     for (url, role) in [(prefill, WorkerType::Prefill), (decode, WorkerType::Decode)] {
-        registry
-            .register(worker(url, "m", role, ConnectionMode::Http, WorkerStatus::Ready))
-            .expect("register side");
+        let member = worker(url, "m", role, ConnectionMode::Http, WorkerStatus::Ready);
+        registry.register(member).expect("register side");
     }
     let mut config = config(RoutingMode::PrefillDecode {
         prefill_urls: vec![],
@@ -280,63 +416,87 @@ async fn model_less_http_pairs_use_the_wildcard_limit_even_with_one_model() {
     });
     for (pool, required) in [("prefill", prefill), ("decode", decode)] {
         let pair = PolicySpec::pair_presets("round_robin", "round_robin").expect("pair");
-        let limit = json!({
-            "pool": pool,
-            "used": { "load.running": 1, "sent.requests": 1 },
-            "capacity_per_worker": 2,
-        });
+        let limit = (pool, running_and_sent());
         let document = limited_model(limited(pair, "enforce", limit), UNKNOWN_MODEL_ID);
         let (policies, engine) = engine_under(&document);
-        let status = |state: &ProbeState, config: &RouterConfig| {
-            recompute(state, &registry, config);
-            state.readiness_response().status()
-        };
-        config.enable_igw = true;
-        assert_eq!(status(&probe(&policies), &config), StatusCode::OK);
-        config.enable_igw = false;
         let state = probe(&policies);
-        assert_eq!(status(&state, &config), StatusCode::SERVICE_UNAVAILABLE, "{pool}");
-        let feed = TestFeed::attached_to(|channel| engine.set_loads(channel.expect("a feed")));
-        feed.publish(&HashMap::from([(required.to_owned(), one_rank_load(0, 0.0, 0.0))]));
+        for enabled in [false, true] {
+            config.enable_igw = enabled;
+            recompute(&state, &registry, &config);
+            assert_eq!(
+                state.readiness_response().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        let (_feed, channel) = watch::channel(reports(&registry, &[required]));
+        engine.set_loads(channel);
         let mut task = pin!(engine.run());
         assert!(futures::poll!(task.as_mut()).is_pending());
-        assert_eq!(status(&state, &config), StatusCode::OK, "{pool}");
+        recompute(&state, &registry, &config);
+        assert_eq!(
+            state.readiness_response().status(),
+            StatusCode::OK,
+            "{pool}"
+        );
     }
+}
 
-    for (url, role) in [
-        ("http://untagged-p:8080", WorkerType::Prefill),
-        ("http://untagged-d:8080", WorkerType::Decode),
-    ] {
-        registry
-            .register(worker(url, UNKNOWN_MODEL_ID, role, ConnectionMode::Http, WorkerStatus::Ready))
-            .expect("register untagged side");
-    }
-    let pair = PolicySpec::pair_presets("round_robin", "round_robin").expect("pair");
-    let limit = json!({
-        "pool": "decode",
-        "used": { "load.running": 1, "sent.requests": 1 },
-        "capacity_per_worker": 2,
-    });
-    let document = limited_model(limited(pair, "enforce", limit), UNKNOWN_MODEL_ID);
-    let (policies, engine) = engine_under(&document);
-    let feed = TestFeed::attached_to(|channel| engine.set_loads(channel.expect("a feed")));
-    feed.publish(&HashMap::from([("http://untagged-d:8080".to_owned(), one_rank_load(0, 0.0, 0.0))]));
-    let mut task = pin!(engine.run());
-    assert!(futures::poll!(task.as_mut()).is_pending());
+#[tokio::test(start_paused = true)]
+#[traced_test]
+async fn even_an_unreachable_queue_can_only_delay_startup_until_late_workers_are_named() {
+    let mut document = single("enforce");
+    let gate = document.admissions.get_mut("gate").expect("gate");
+    let scheduler = gate.scheduler.as_mut().expect("scheduler");
+    scheduler.queues[0].priority = Some(-1);
+    let mut earlier = document.bindings[0].clone();
+    earlier.admission = None;
+    earlier.matcher.priority = Some(serde_json::from_value(json!({"max": -1})).expect("priority"));
+    document.bindings.insert(0, earlier);
+    let (policies, _) = engine_under(&document);
     let state = probe(&policies);
-    recompute(&state, &registry, &config);
-    assert_eq!(state.readiness_response().status(), StatusCode::OK);
+    let registry = WorkerRegistry::new();
+    let status = || {
+        recompute(&state, &registry, &regular_config());
+        state.readiness_response().status()
+    };
+    assert_eq!(status(), StatusCode::SERVICE_UNAVAILABLE);
+    advance(Duration::from_secs(60)).await;
+    for url in ["http://late-a:8080", "http://late-b:8080"] {
+        let worker = http_worker(url, WorkerStatus::Ready);
+        worker.set_models(vec![ModelCard::new("first"), ModelCard::new("second")]);
+        registry.register(worker).expect("register");
+    }
+    assert_eq!(status(), StatusCode::SERVICE_UNAVAILABLE);
+    advance(Duration::from_secs(29)).await;
+    assert_eq!(status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!logs_contain("first load report is late"));
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(status(), StatusCode::OK);
+    assert_eq!(status(), StatusCode::OK);
+    logs_assert(|lines: &[&str]| {
+        let late: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("first load report is late"))
+            .collect();
+        if late.len() == 2
+            && ["late-a", "late-b"]
+                .iter()
+                .all(|name| late.iter().any(|line| line.contains(*name)))
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected one warning per late worker, got {late:?}"
+            ))
+        }
+    });
 }
 
 #[tokio::test]
 async fn a_complete_epd_pipeline_reports_the_missing_load() {
     let registry = prepared_pool("mooncake");
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
-    let limit = json!({
-        "pool": "prefill",
-        "used": { "load.running": 1, "sent.requests": 1 },
-        "capacity_per_worker": 2,
-    });
+    let limit = ("prefill", running_and_sent());
     let document = limited(presets.expect("presets"), "enforce", limit);
     let (policies, _) = engine_under(&document);
     let state = probe(&policies);
