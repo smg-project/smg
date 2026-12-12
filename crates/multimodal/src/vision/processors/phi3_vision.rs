@@ -28,7 +28,7 @@ use ndarray::{Array3, IxDyn};
 
 use crate::{
     buffer_pool,
-    encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, PixelNorm},
+    encoder_inputs::{write_floats, EncoderDtype, EncoderInput, PixelNorm},
     pixel_convert::WireWriter,
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -511,32 +511,6 @@ fn write_tiles_through_tables(
                 );
             }
         }
-    }
-}
-
-/// `src` written as `dst` in `dtype` through the conversion the encoder
-/// input's own write applies to floats (`f32_to_bf16_bits`,
-/// `f32_to_f16_bits`, or the little-endian bytes), so a value's word is the
-/// one the two-pass write gives it. `uint8` is never written in one pass.
-fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
-    debug_assert_eq!(dst.len(), src.len() * dtype.element_size());
-    match dtype {
-        EncoderDtype::BFloat16 => {
-            for (word, &value) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-                *word = f32_to_bf16_bits(value).to_le_bytes();
-            }
-        }
-        EncoderDtype::Float16 => {
-            for (word, &value) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-                *word = f32_to_f16_bits(value).to_le_bytes();
-            }
-        }
-        EncoderDtype::Float32 => {
-            for (word, &value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-                *word = value.to_le_bytes();
-            }
-        }
-        EncoderDtype::Uint8 => {}
     }
 }
 
