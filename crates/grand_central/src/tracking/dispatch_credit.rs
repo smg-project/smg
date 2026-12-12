@@ -5,23 +5,23 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Weak,
 };
-use std::sync::{Arc, OnceLock};
+use std::{
+    marker::PhantomData,
+    sync::{Arc, OnceLock},
+};
 
 use arc_swap::Guard;
 #[cfg(feature = "in-process")]
 use parking_lot::Mutex;
 
-#[cfg(any(feature = "in-process", test))]
+#[cfg(feature = "in-process")]
 use crate::engine::view::WorkerId;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::{RankCredit, RankSend};
 use crate::{
-    engine::{view::LoadRow, Candidate, RequestFacts, Target},
+    engine::{Candidate, RequestFacts, Target},
     tracking::{
-        rank_credit::{
-            Credits, DecodeKvTracker, DispatchCounts, RankRows, RankTable, SendSize, SentCredit,
-            SnapshotKey,
-        },
+        rank_credit::{Credits, DispatchCounts, RankRows, RankTable, SendSize, SentCredit},
         Lease, Membership, Side,
     },
 };
@@ -814,29 +814,15 @@ impl DispatchCredit {
         self.pass(facts).of(row)
     }
 
-    /// Records a multi-rank decode report's per-sub-rank active KV samples on
-    /// this count's entries (or the leader it follows).
-    #[cfg(any(feature = "in-process", test))]
-    pub(crate) fn observe_decode_rank_kv(
-        &self,
-        rank: (WorkerId, u16),
-        snapshot: SnapshotKey,
-        rank_samples: &[(i32, u64, u64)],
-    ) {
-        self.credits()
-            .observe_decode_rank_kv(rank, snapshot, rank_samples);
-    }
-
     /// One pass's reads. The pass loads the tally map once and reads each
     /// row's count when asked. A request clock of zero applies no time limit.
     #[inline]
     pub fn pass<'a>(&'a self, facts: &RequestFacts<'_>) -> DispatchCreditPass<'a> {
-        let credits = self.credits();
         DispatchCreditPass {
-            tally: credits.tally.load(),
-            decode_kv: &credits.decode_kv,
+            tally: self.credits().tally.load(),
             cutoff: facts.now_micros.saturating_sub(self.ttl_micros),
             delay: self.report_delay_micros,
+            credit: PhantomData,
         }
     }
 
@@ -846,10 +832,9 @@ impl DispatchCredit {
     #[inline(always)]
     pub(crate) fn reads_unlimited(&self) -> UnlimitedPass<'_> {
         debug_assert!(!self.limited(), "the count sets no limit and no delay");
-        let credits = self.credits();
         UnlimitedPass {
-            tally: credits.tally.load(),
-            decode_kv: &credits.decode_kv,
+            tally: self.credits().tally.load(),
+            credit: PhantomData,
         }
     }
 }
@@ -882,10 +867,10 @@ fn released_through(sample: u64, delay: u64, cutoff: u64) -> u64 {
 /// A pass over a profile's send tally at one request's clock.
 pub struct DispatchCreditPass<'a> {
     tally: Guard<Arc<Tally>>,
-    decode_kv: &'a DecodeKvTracker,
     cutoff: u64,
     /// The count's report delay, zero where its profile sets none.
     delay: u64,
+    credit: PhantomData<&'a DispatchCredit>,
 }
 
 impl DispatchCreditPass<'_> {
@@ -1015,7 +1000,7 @@ impl DispatchCreditPass<'_> {
 /// that sets neither setting stores no cutoff and no delay.
 pub(crate) struct UnlimitedPass<'a> {
     tally: Guard<Arc<Tally>>,
-    decode_kv: &'a DecodeKvTracker,
+    credit: PhantomData<&'a DispatchCredit>,
 }
 
 /// The requests, the stated tokens and the count of the sends of no stated
@@ -1031,17 +1016,6 @@ pub(crate) struct UnlimitedPass<'a> {
 /// between the reads it may differ by that send.
 pub(crate) trait ReportedSends {
     fn reported(&self, row: &Candidate) -> SentCredit;
-
-    /// Reads decode credit and any per-rank active-KV reconciliation
-    /// `(sent, deducted_tokens, deducted_requests)` from one consistent read
-    /// of the row's tally. Falls back to [`Self::reported`] with zero locks
-    /// when no multi-rank decode worker has unreleased positive KV advances.
-    fn reported_decode(
-        &self,
-        row: &Candidate,
-        report: &LoadRow,
-        mean_prefill: u32,
-    ) -> (SentCredit, u64, u32);
 }
 
 impl DispatchCreditPass<'_> {
@@ -1053,7 +1027,6 @@ impl DispatchCreditPass<'_> {
         let (delay, cutoff) = (self.delay, self.cutoff);
         RowReads {
             ranks: self.tally.rows(),
-            decode_kv: self.decode_kv,
             through: move |sample| released_through(sample, delay, cutoff),
         }
     }
@@ -1066,7 +1039,6 @@ impl UnlimitedPass<'_> {
     pub(crate) fn rows(&self) -> impl ReportedSends + '_ {
         RowReads {
             ranks: self.tally.rows(),
-            decode_kv: self.decode_kv,
             through: |sample| sample,
         }
     }
@@ -1076,33 +1048,7 @@ impl UnlimitedPass<'_> {
 /// the instant a row's read releases through, made of its report's sample.
 struct RowReads<'a, T> {
     ranks: RankRows<'a>,
-    decode_kv: &'a DecodeKvTracker,
     through: T,
-}
-
-impl<T: Fn(u64) -> u64> RowReads<'_, T> {
-    #[inline(never)]
-    fn reported_decode_slow(
-        &self,
-        row: &Candidate,
-        report: &LoadRow,
-        mean_prefill: u32,
-    ) -> (SentCredit, u64, u32) {
-        let rank = (row.id, row.dp_rank);
-        let Some(since) = self.ranks.get(&rank) else {
-            return (SentCredit::default(), 0, 0);
-        };
-        let oldest_through = (self.through)(row.load_sampled_at_micros);
-        let snapshot = SnapshotKey::of(row.load_sampled_at_micros, report);
-        since.sent_through_decode(
-            oldest_through,
-            &self.through,
-            mean_prefill,
-            self.decode_kv,
-            rank,
-            snapshot,
-        )
-    }
 }
 
 impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
@@ -1114,20 +1060,6 @@ impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
             .map_or_else(SentCredit::default, |since| {
                 since.sent_through((self.through)(row.load_sampled_at_micros))
             })
-    }
-
-    #[inline(always)]
-    fn reported_decode(
-        &self,
-        row: &Candidate,
-        report: &LoadRow,
-        mean_prefill: u32,
-    ) -> (SentCredit, u64, u32) {
-        debug_assert!(row.load.is_some(), "the row holds a report");
-        if !self.decode_kv.has_advances() {
-            return (self.reported(row), 0, 0);
-        }
-        self.reported_decode_slow(row, report, mean_prefill)
     }
 }
 

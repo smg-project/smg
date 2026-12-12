@@ -8,9 +8,7 @@ use std::{collections::VecDeque, sync::Arc};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
-#[cfg(any(feature = "in-process", test))]
-use super::SnapshotKey;
-use super::{table::RankTable, DecodeKvTracker, HeldSends, RankCredit, RankKey, SendSize};
+use super::{table::RankTable, HeldSends, RankCredit, RankKey, SendSize};
 #[cfg(feature = "in-process")]
 use crate::engine::decision::Share;
 use crate::{
@@ -102,11 +100,6 @@ pub(crate) struct Credits {
     /// gets this tally's later words ([`Self::copy_told`]), or zero if none.
     #[cfg(feature = "in-process")]
     pub(super) copied: AtomicU64,
-    /// Per-rank active-KV baselines and unreleased positive KV advances for
-    /// multi-rank decode workers. Kept beside `tally` so observing reports
-    /// never populates `tally` ahead of a dispatch and keeps [`RankCredit`] at
-    /// 640 bytes.
-    pub(crate) decode_kv: DecodeKvTracker,
 }
 
 impl Default for Credits {
@@ -116,7 +109,6 @@ impl Default for Credits {
             dropped: Mutex::default(),
             #[cfg(feature = "in-process")]
             copied: AtomicU64::new(0),
-            decode_kv: DecodeKvTracker::default(),
         }
     }
 }
@@ -211,27 +203,6 @@ impl Credits {
         if let Some(worker) = named.filter(|_| at_micros != 0) {
             Self::note(&mut dropped, worker, at_micros);
         }
-        drop(dropped);
-        self.decode_kv.forget(gone);
-    }
-
-    /// Records a multi-rank decode report's per-sub-rank active KV samples so
-    /// subsequent `least-load` reads can reconcile credit against newly
-    /// reflected per-rank KV deltas without touching `tally`.
-    #[cfg(any(feature = "in-process", test))]
-    pub(crate) fn observe_decode_rank_kv(
-        &self,
-        rank: RankKey,
-        snapshot: SnapshotKey,
-        rank_samples: &[(i32, u64, u64)],
-    ) {
-        let has_held_credit = self
-            .tally
-            .load()
-            .get(&rank)
-            .is_some_and(|row| row.sends() > 0);
-        self.decode_kv
-            .observe(rank, snapshot, rank_samples, has_held_credit);
     }
 
     /// Notes `worker` beside `since` among the workers a membership
@@ -280,7 +251,6 @@ impl Credits {
     pub(in crate::tracking) fn succeed(&self, standing: &Self) {
         self.take_notes(std::iter::once(standing));
         self.tally.store(standing.tally.load_full());
-        self.decode_kv.copy_from(&standing.decode_kv);
     }
 
     /// Reads every send each row holds as ended ([`RankCredit::end_held`]):
@@ -333,9 +303,6 @@ impl Credits {
             }
         }
         self.tally.store(Arc::new(next));
-        for credits in &standing {
-            self.decode_kv.copy_from(&credits.decode_kv);
-        }
     }
 
     /// Holds on `copy` a copy of what this tally holds, and marks each
@@ -370,8 +337,6 @@ impl Credits {
                 row.copy_marked(generation, copy);
             }
         }
-        drop(_notes);
-        copy.decode_kv.copy_from(&self.decode_kv);
     }
 
     /// The row a word handed on lands on ([`Self::copy_told`]): the

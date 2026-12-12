@@ -154,26 +154,7 @@ impl LeastLoad {
         credit_tokens: u64,
         credit_requests: u64,
     ) -> f32 {
-        self.credit_work_reconciled(report, in_flight, credit_tokens, credit_requests, 0)
-    }
-
-    /// [`Self::credit_work`] with `reconciled_requests`, the count of credit
-    /// dispatches already absorbed by a fresher sub-rank's active KV advance
-    /// on a multi-rank decode worker. Flooring `report.running + report.queued`
-    /// at `reconciled_requests` avoids adding a spurious mean-prefill penalty
-    /// for transfer-queue allocations with `running == 0` while keeping older
-    /// uncredited handoffs priced.
-    #[inline(always)]
-    fn credit_work_reconciled(
-        &self,
-        report: &LoadRow,
-        in_flight: u32,
-        credit_tokens: u64,
-        credit_requests: u64,
-        reconciled_requests: u64,
-    ) -> f32 {
-        let reported =
-            (u64::from(report.running) + u64::from(report.queued)).max(reconciled_requests);
+        let reported = u64::from(report.running) + u64::from(report.queued);
         let unaccounted = u64::from(in_flight).saturating_sub(reported + credit_requests);
         unaccounted as f32 * self.mean_prefill_tokens as f32 + credit_tokens as f32
     }
@@ -366,6 +347,7 @@ impl LeastLoad {
             let c = &candidates[i as usize];
             *slot = match load(c) {
                 Some(report) => {
+                    let sent = sends.reported(c);
                     // Decode workers run requests concurrently in a batch, so
                     // their live generation throughput scales with
                     // `num_running_reqs`. Draining them at `default_throughput`
@@ -380,7 +362,6 @@ impl LeastLoad {
                             // releases the dispatches at or before its sample, then
                             // scores as missing so it neither poisons scores nor
                             // disables active KV pricing on healthy decode peers.
-                            let _ = sends.reported(c);
                             walked.pending += 1;
                             PENDING
                         } else {
@@ -388,27 +369,17 @@ impl LeastLoad {
                                 !Self::any_decode_lacks_active_kv(candidates, kept, load)
                             });
                             let active_kv = use_active_kv && report.active_kv_tokens_counted;
-                            let (sent, deducted_tokens, deducted_requests) = if active_kv {
-                                sends.reported_decode(c, report, self.mean_prefill_tokens)
-                            } else {
-                                (sends.reported(c), 0, 0)
-                            };
-                            let tokens = (sent.tokens + u64::from(sent.unsized_requests) * mean)
-                                .saturating_sub(deducted_tokens);
-                            let credit_requests = u64::from(sent.requests)
-                                .saturating_sub(u64::from(deducted_requests));
-                            let work = self.credit_work_reconciled(
+                            let tokens = sent.tokens + u64::from(sent.unsized_requests) * mean;
+                            let work = self.credit_work(
                                 report,
                                 facts.in_flight(c),
                                 tokens,
-                                credit_requests,
-                                u64::from(deducted_requests),
+                                u64::from(sent.requests),
                             );
                             let owed = self.owed_work(report, work, active_kv);
                             self.wait_of(report, owed, self.decode_drain_rate(report))
                         }
                     } else {
-                        let sent = sends.reported(c);
                         let tokens = sent.tokens + u64::from(sent.unsized_requests) * mean;
                         let work = self.credit_work(
                             report,

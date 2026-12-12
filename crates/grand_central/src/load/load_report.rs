@@ -94,8 +94,8 @@ pub(crate) fn load_row_with_options(
     row
 }
 
-/// The summed row with age zero, and the oldest rank sample in the sum. A
-/// decision sets the age later on its own clock.
+/// The summed row with age zero and the oldest sample in the sum.
+/// A decision sets the age later on its own clock.
 pub(crate) fn sampled_row_with_options(
     report: &WorkerLoadResponse,
     role: Role,
@@ -148,7 +148,6 @@ pub(crate) fn sampled_row_with_options(
     if role == Role::Prefill {
         live_rate = prefill_rate.unwrap_or(0.0);
     }
-    let oldest = oldest.unwrap_or(sampled_at);
     let ranks = report.loads.len().max(1) as f64;
     let row = LoadRow {
         running: narrow(running),
@@ -177,7 +176,7 @@ pub(crate) fn sampled_row_with_options(
         source,
         max_running: narrow(max_running),
     };
-    (row, oldest)
+    (row, oldest.unwrap_or(sampled_at))
 }
 
 /// A summed engine count as the row's field: negative reads as none, and a
