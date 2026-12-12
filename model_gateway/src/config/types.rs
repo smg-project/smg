@@ -27,7 +27,7 @@ use smg_worker::{
     },
 };
 
-use super::{validation::ConfigValidator, ConfigError, ConfigResult};
+use super::{bounds, validation::ConfigValidator, ConfigError, ConfigResult};
 use crate::{
     routers::common::pd_admission::DEFAULT_PD_ADMISSION_WAIT_SECS,
     tenant::DEFAULT_TENANT_HEADER_NAME,
@@ -37,7 +37,6 @@ use crate::{
 /// compiles into (see `routers::grpc::regular::symphony`): the same
 /// name for `--tool-call-parser` and `--reasoning-parser`, as vLLM names it.
 pub const TEMPLATE_PARSER: &str = "hf";
-pub(crate) const DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS: i64 = 5;
 
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -695,29 +694,26 @@ pub struct RouterConfig {
     /// When set, wraps all storage backends with hook-based interceptors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_hook_wasm_path: Option<String>,
-    /// Select Grand Central for this process. The classic policies
-    /// are the default. Written where it is on.
+    /// Use Grand Central instead of the default classic policies. Written only when enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grand_central: bool,
-    /// Path to the policy document the controller runs in place of the one
-    /// the routing settings mean. Requires Grand Central.
+    /// Policy file in place of the routing settings. Requires Grand Central.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_spec_path: Option<String>,
-    /// The policy document the controller runs. The builder loads it from
-    /// `policy_spec_path`; a host may set it directly. Requires Grand
-    /// Central.
+    /// Policy from `policy_spec_path` or the host. Requires Grand Central.
     #[serde(skip)]
     pub policy_spec: Option<PolicySpec>,
-    /// The Grand Central controller this gateway is under: the address of
-    /// the controller's gateway listener, as `host:port`. The gateway
+    /// The controller's gateway listeners as a comma-separated list of
+    /// `host:port` addresses in the order to try them. The gateway
     /// follows the controller's worker list in place of workers of its own.
     /// Requires Grand Central.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grand_central_address: Option<String>,
-    /// The PEM file of the root that proves that controller's certificate.
-    /// With it the gateway dials its controller under TLS and trusts that
-    /// root alone. With none the dial is plain. Requires
-    /// `grand_central_address`.
+    /// Milliseconds per controller answer, from 1 to 50. Defaults to 5.
+    #[serde(default = "bounds::default_answer_wait_ms")]
+    #[serde(deserialize_with = "bounds::read_answer_wait_ms")]
+    pub grand_central_answer_wait_ms: i64,
+    /// PEM file with the sole TLS root. Requires `grand_central_address`. Omit for plain text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grand_central_ca_cert_path: Option<String>,
     /// Native Kubernetes Gateway API & GAIE InferencePool gateway mode
@@ -969,10 +965,6 @@ pub struct TokenizerCacheConfig {
     pub l1_max_memory: usize,
 }
 
-fn default_grand_central_answer_wait_ms() -> i64 {
-    DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS
-}
-
 fn default_load_monitor_interval_secs() -> u64 {
     10
 }
@@ -1050,6 +1042,7 @@ const fn default_max_background_responses() -> usize {
     1024
 }
 
+pub(crate) const DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS: i64 = 5;
 pub const DEFAULT_PREFILL_QUEUE_SIZE: usize = 100;
 pub const DEFAULT_PREFILL_QUEUE_TIMEOUT_SECS: u64 = 60;
 
@@ -2211,7 +2204,7 @@ impl Default for RouterConfig {
             policy_spec_path: None,
             policy_spec: None,
             grand_central_address: None,
-            grand_central_answer_wait_ms: default_grand_central_answer_wait_ms(),
+            grand_central_answer_wait_ms: bounds::default_answer_wait_ms(),
             grand_central_ca_cert_path: None,
             #[cfg(feature = "gateway-api")]
             gateway_api: crate::gateway_api::GatewayApiConfig::default(),

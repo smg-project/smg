@@ -2427,8 +2427,9 @@ impl PDRouter {
     ///
     /// `again` asks the pair's decode again once the prefill has answered
     /// ([`AskAgain`]): the decode side goes to the decode that answer names.
-    /// If asked, the controller has up to `--grand-central-answer-wait-ms`
-    /// to answer. With `None`, the decode chosen at selection stands.
+    /// Where the gateway's controller is asked, the dispatch waits for its
+    /// answer there, `--grand-central-answer-wait-ms` at most. `None` where
+    /// the decode the selection named stands whatever happens meanwhile.
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors execute_dual_dispatch_internal's dispatch surface"

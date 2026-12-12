@@ -156,6 +156,10 @@ fn the_controllers_address_reaches_the_router_configuration() {
         config.grand_central_address.as_deref(),
         Some("controller:30100")
     );
+    let wait = ["--grand-central-answer-wait-ms", "50"];
+    let launch = [&["launch"][..], &under, &wait].concat();
+    let config = router_config(&line(&launch)).expect("a gateway under a controller");
+    assert_eq!(config.grand_central_answer_wait_ms, 50);
     let config = router_config(&line(&under[..2])).expect("the binary takes the line");
     assert_eq!(config.grand_central_address, None);
 
@@ -192,7 +196,7 @@ fn the_controller_answer_wait_reaches_both_configurations() {
 #[test]
 fn the_controller_answer_wait_refusal_names_the_range() {
     let flag = "--grand-central-answer-wait-ms";
-    for value in ["-1", "0", "51", "1.5"] {
+    for value in ["-1", "0", "51", "1.5", "1_0", "18446744073709551615"] {
         let argv = ["smg", flag, value].map(str::to_owned);
         let refusal = router_config(&argv).expect_err("the wait is out of range");
         assert!(refusal.contains(flag), "{refusal}");

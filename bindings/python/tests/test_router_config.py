@@ -812,7 +812,7 @@ class TestKeywordOnlyParametersOfTheCliFlags:
         with pytest.raises(ValueError, match=r"grand_central.*other.*expected 'on' or 'off'"):
             _Router(worker_urls=["http://w:8000"], grand_central="other").start()
 
-    @pytest.mark.parametrize(("value", "expected"), [(None, 5), ("1", 1), ("50", 50)])
+    @pytest.mark.parametrize(("value", "expected"), [(None, 5), ("1", 1), ("37", 37), ("50", 50)])
     def test_the_controller_answer_wait_reaches_the_native_router(self, value, expected):
         flags = [] if value is None else ["--grand-central-answer-wait-ms", value]
         args = parse_router_args(flags)
@@ -820,11 +820,24 @@ class TestKeywordOnlyParametersOfTheCliFlags:
             Router.from_args(args)
         assert constructor.call_args.kwargs["grand_central_answer_wait_ms"] == expected
 
-    @pytest.mark.parametrize("wait", [-1, 0, 51])
+    @pytest.mark.parametrize("wait", ["-1", "0", "51", "1.5", "1_0", str(2**64)])
     def test_the_controller_answer_wait_refusal_names_the_range(self, wait, capsys):
         with pytest.raises(SystemExit):
-            parse_router_args(["--grand-central-answer-wait-ms", str(wait)])
-        assert "1 to 50" in capsys.readouterr().err
+            parse_router_args(["--grand-central-answer-wait-ms", wait])
+        assert "1 to 50" in capsys.readouterr().err.splitlines()[-1]
+
+    @pytest.mark.parametrize("wait", [-(2**63) - 1, 2**63, 1.5])
+    def test_the_native_router_names_the_controller_answer_wait_range_on_conversion(self, wait):
+        with pytest.raises(ValueError, match="grand_central_answer_wait_ms.*1 to 50"):
+            _Router(worker_urls=[], grand_central_answer_wait_ms=wait)
+
+    @pytest.mark.parametrize("wait", [-1, 0, 51])
+    def test_the_native_router_checks_the_controller_answer_wait_on_both_paths(self, wait, capfd):
+        router = _Router(worker_urls=[], print_policy_spec=True, grand_central_answer_wait_ms=wait)
+        with pytest.raises(SystemExit) as refused:
+            router.start()
+        assert refused.value.code == 1
+        assert "1 to 50" in capfd.readouterr().err
         with pytest.raises(ValueError, match="grand_central_answer_wait_ms.*1 to 50"):
             _Router(
                 worker_urls=["http://w:8000"],

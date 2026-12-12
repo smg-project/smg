@@ -1488,7 +1488,7 @@ pub(crate) struct Asking {
 impl Asking {
     /// The first half of the asked placement: asks the controller for the
     /// worker of a single request, over the pool's list of the model's
-    /// snapshot as it stands now, and answers the wait ([`single_ask`]).
+    /// snapshot as it stands now, and returns the wait.
     /// The route waits with nothing of its request borrowed, and states the
     /// request again where the answer is placed: its own selection, over
     /// the snapshot it reads behind the wait
@@ -1525,7 +1525,7 @@ impl Asking {
         stated: Stated,
     ) -> Ask<'_> {
         let snapshot = registry.get_routing_snapshot(model_id);
-        single_ask::<true>(self, model_id, &snapshot, pool, None, inputs, stated)
+        self.single_ask::<true>(model_id, &snapshot, pool, None, inputs, stated)
     }
 
     /// [`Self::ask`] over `pool` of a snapshot the caller read something
@@ -1541,7 +1541,31 @@ impl Asking {
         inputs: &PlacementInputs<'_>,
         stated: Stated,
     ) -> Ask<'_> {
-        single_ask::<false>(self, model_id, snapshot, pool, wire, inputs, stated)
+        self.single_ask::<false>(model_id, snapshot, pool, wire, inputs, stated)
+    }
+
+    fn single_ask<const REALTIME: bool>(
+        &self,
+        model_id: &str,
+        snapshot: &ModelWorkerSnapshot,
+        pool: RoutingPool,
+        wire: Option<WireConstraint>,
+        inputs: &PlacementInputs<'_>,
+        stated: Stated,
+    ) -> Ask<'_> {
+        let (engine, under) = (self.engine, &*self.under);
+        let lent = snapshot.lent(pool);
+        let named = named_profile(engine, inputs.headers);
+        let keyed = engine.needs_ring(&[Phase::Single]);
+        // Ring policies send positions so the controller can walk its own ring.
+        let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
+        let asks = |request: &mut PlaceRequest<'_>| {
+            engine.place_asked_overriding(&under.link, &under.objects, request, named, self.wait)
+        };
+        let ask = with_single_request::<REALTIME, _>(
+            engine, model_id, lent, ring, wire, inputs, stated, asks, no_id,
+        );
+        Box::pin(async move { AskedSingle(Box::new(ask.await)) })
     }
 
     /// The gateway's own placer by the engine this asking holds: the
@@ -1598,51 +1622,6 @@ impl From<Unasked> for Option<AskedSingle<'_>> {
 /// hold none: an option of it is one word, and a request that holds none
 /// pays one test of it.
 pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
-
-/// Asks the controller this gateway is under for a single request's worker:
-/// the request is made over the pool's list of `snapshot` and its frame
-/// written, and the wait that is answered holds nothing of the request
-/// ([`InProcess::place_asked_overriding`]). The frame states the profile
-/// the request names, where it names one ([`named_profile`]).
-/// `REALTIME` is the request's one demand more ([`with_single_request`]):
-/// the frame of a realtime session's set-up states it.
-///
-/// Under a document that places a single request by a ring, the request
-/// lends a ring of no worker ([`Unfilled`]). It answers where a routing
-/// value's text and each head of a prompt stand on this gateway's rings.
-/// A place is its own, whatever workers a ring holds, so the model's ring
-/// is not read for it, and its walk names no worker. The frame states the
-/// places the request's profile reads, and the controller walks its lay of
-/// the ring from them: a routing value and a prompt keep the worker this
-/// gateway's ring gives them. The document's word is one word, read with
-/// no counted reference of it ([`InProcess::needs_ring`]). No ring crosses
-/// in a frame, and the model's own is read where the answer is placed.
-fn single_ask<'k, const REALTIME: bool>(
-    asking: &'k Asking,
-    model_id: &str,
-    snapshot: &ModelWorkerSnapshot,
-    pool: RoutingPool,
-    wire: Option<WireConstraint>,
-    inputs: &PlacementInputs<'_>,
-    stated: Stated,
-) -> Ask<'k> {
-    let (engine, under) = (asking.engine, &*asking.under);
-    let lent = snapshot.lent(pool);
-    let named = named_profile(engine, inputs.headers);
-    let keyed = engine.needs_ring(&[Phase::Single]);
-    // A single request's ask lends the lender of no worker too, the one a
-    // model's first requests are lent: the ask reads places and no worker.
-    let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
-    let asks = |request: &mut PlaceRequest<'_>| {
-        engine.place_asked_overriding(&under.link, &under.objects, request, named, asking.wait)
-    };
-    // The ask's frame states the issued id, and its answer is no placed
-    // one yet: nothing is put on it here.
-    let ask = with_single_request::<REALTIME, _>(
-        engine, model_id, lent, ring, wire, inputs, stated, asks, no_id,
-    );
-    Box::pin(async move { AskedSingle(Box::new(ask.await)) })
-}
 
 /// [`OwnPlacer::select_single_of`] by the classic policies, out of line: a
 /// route that read a snapshot of its own calls it, and the call stays small
@@ -3171,8 +3150,9 @@ pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send 
 /// gateway's own engine decides over the same lists, inside the crate's
 /// one placing call ([`InProcess::place_by`]): no second fallback stands
 /// here. A pair that waits on a ticket is not decided so: with no answer
-/// it keeps its ticket or takes one of the gateway's own. Both sides of a
-/// controller's pair count under the profile `controller`.
+/// it keeps its ticket, or takes one of the gateway's own
+/// after the wait. A controller's pair is counted under the profile
+/// `controller` on both sides.
 ///
 /// Under a document that picks the decode with its prefill, the decode
 /// of a controller's pair does not stand chosen, and a route's ask behind
@@ -3229,13 +3209,9 @@ impl AskedPair<'_> {
 }
 
 impl Asking {
-    /// The first half of a pair's placement for a route under a controller:
-    /// the controller is asked for both workers at once, over `pairs` as
-    /// the index stands now, and the wait that is answered holds nothing of
-    /// the request ([`InProcess::place_asked_overriding`]). The frame includes
-    /// the profile if the request names one. The route waits up to the
-    /// configured time and passes the answer to `select_pair`. A pair
-    /// with a ticket waits for the time left on that ticket.
+    /// Ask for both workers together, using the current pair index and
+    /// any profile the request names. The wait borrows nothing from the
+    /// request. A controller ticket extends it if it has more time left.
     ///
     /// It answers `None`, and nothing of the request is stated, for a pair
     /// the index cannot pair at all: the route's own placement refuses it
@@ -4515,8 +4491,8 @@ impl Asking {
     /// controller calls where a gateway under none calls [`decode_again`].
     /// `decode` is the pair's decode as [`select_pair`] answered it, and
     /// `call` states the request again for the call's frame
-    /// ([`PlacementSide::decode_asked`]). The route waits up to the configured
-    /// time for the answer and hands it to the second half
+    /// ([`PlacementSide::decode_asked`]). The route waits for the answer,
+    /// up to the configured limit, and hands it to the second half
     /// ([`Self::decode_placed`]).
     ///
     /// It answers `None`, and states nothing, for a decode that is owed no

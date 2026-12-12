@@ -401,7 +401,7 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
                 "profiles":{{"first":{{"filter":["healthy"],"pick":"random"}},
                     "second":{{"filter":["healthy"],"pick":"passthrough"}}}},
                 "admissions":{{"batch":{{
-                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":2}}],
+                    "load_limits":{{"single":[{{"limit":2,"metrics":[{{"name":"sent.requests"}}]}}]}},
                     "scheduler":{{{mode}"retry_after_s":{{"min":1,"max":2}},
                         "queues":[{{"priority":-1,"size":8,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{bindings}]}}"#
@@ -576,7 +576,7 @@ fn the_engine_says_an_admission_that_is_on_reads_a_band() {
             r#"{{"apiVersion":"smg.policy/v1",
                 "profiles":{{"first":{{"filter":["healthy"],"pick":"random"}}}},
                 "admissions":{{"batch":{{
-                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":2}}],
+                    "load_limits":{{"single":[{{"limit":2,"metrics":[{{"name":"sent.requests"}}]}}]}},
                     "scheduler":{{"retry_after_s":{{"min":1,"max":2}},
                         "queues":[{{"priority":-1,"size":8,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{{"match":{{"model":"*"}},"profile":"first"{name}}}]}}"#

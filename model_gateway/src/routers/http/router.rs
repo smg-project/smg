@@ -629,10 +629,10 @@ impl Router {
     /// of whose targets advertises it is given up: the controller hears
     /// one release, and the gateway's own engine decides among the workers
     /// that advertise the label. That engine decides a set-up whose answer
-    /// came behind the wait too. One that waits on a ticket is not decided
-    /// so: it keeps its ticket or takes one of the gateway's own.
-    /// If the controller sheds the request, the gateway accepts the refusal.
-    /// If it queues the request, the route waits on the ticket and asks again.
+    /// came behind the wait too. A queued request keeps its controller's
+    /// ticket or takes a local one. A controller's shed is the set-up's
+    /// answer: the gateway's own engine is not asked. Its queue holds the
+    /// set-up: the route waits on the ticket and asks again.
     ///
     /// The placement writes no row of the selection metric, whoever
     /// decides it, as the set-up writes none with no engine
@@ -1239,13 +1239,8 @@ impl Router {
     /// attempt's inputs as the lease lends them
     /// ([`Self::with_attempt_inputs`]): the route waits with the lease's
     /// lock let go and nothing of the request held, and the inputs are lent
-    /// again where the answer is placed. The ask and the placing of its
-    /// answer go under `model_id`, the model the placement is asked under
-    /// ([`Self::select_worker_for_attempt`]). Both halves are lent `hold`,
-    /// the route's hold. It keeps the ticket of whoever holds the request:
-    /// the controller's queue, the gateway's own engine where it decides
-    /// for want of the controller's answer, and the ticket a request keeps
-    /// or takes where no answer comes.
+    /// again where the answer is placed. Both halves use `model_id` and
+    /// borrow `hold`, which keeps the queue ticket even if no reply arrives.
     async fn ask_worker_for_attempt<T: TenantCharge>(
         &self,
         attempt: &TypedAttempt<'_, T>,
@@ -11643,10 +11638,10 @@ mod upstream_span_tests {
         net::TcpListener,
     };
     use tracing::Instrument;
-    use tracing_subscriber::{layer::SubscriberExt, Layer, Registry};
+    use tracing_subscriber::Layer;
 
     use super::send_with_stale_conn_retry;
-    use crate::server::http_client;
+    use crate::{observability::logging::test_support::test_subscriber, server::http_client};
 
     /// Counts how often any span is entered on this thread's subscriber.
     struct EnterCounter(Arc<AtomicUsize>);
@@ -11669,9 +11664,7 @@ mod upstream_span_tests {
     #[tokio::test]
     async fn a_connection_created_under_a_request_span_does_not_enter_it_per_chunk() {
         let enters = Arc::new(AtomicUsize::new(0));
-        let _guard = tracing::subscriber::set_default(
-            Registry::default().with(EnterCounter(enters.clone())),
-        );
+        let _subscriber = test_subscriber(EnterCounter(enters.clone()));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("address");
         let chunks = 64usize;

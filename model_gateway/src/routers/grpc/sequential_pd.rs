@@ -1045,11 +1045,10 @@ pub(crate) async fn execute_sequential_pd(
     })
 }
 
-/// After prefill, the gateway asks its controller for the decode worker.
-/// Between `ask_decode` and `decode_placed`, it waits only for the
-/// controller's answer, up to `--grand-central-answer-wait-ms`.
-/// `again` states the request except for its token ids, which come from
-/// `decode_request`.
+/// After prefill, the gateway gives the controller a fresh
+/// `--grand-central-answer-wait-ms` to pick the decode. Nothing else is
+/// awaited between `ask_decode` and `decode_placed`. The token ids come
+/// from `decode_request` and the rest of the request from `again`.
 ///
 /// Answers `decode_request` as it came, and the decode the request moved to
 /// where it moved, as the engine's own call answers it

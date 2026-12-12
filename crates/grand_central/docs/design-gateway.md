@@ -463,7 +463,7 @@ The bar for that change:
 | `--grand-central on\|off` | who decides, for the whole process; default `off` |
 | `--policy-spec FILE` | run this document in place of the one the routing flags mean |
 | `--print-policy-spec` | print the document the routing flags mean, as a gateway's own process runs it, and exit. A controller refuses some prefix rings of it, or keys them short (section 3.3) |
-| `--check-policy-spec` | beside `--policy-spec FILE`: check that document as a start under this command line checks it, say the result in one line, and exit |
+| `--check-policy-spec` | Checks `--policy-spec FILE` as startup would, lists each profile's stages on success, then exits. |
 
 The first three came back with the change (decision 9), and the fourth came later.
 No released version has them.
@@ -567,7 +567,7 @@ The option needs `--grand-central on`, and is refused beside worker URLs, a disc
 
 The regular HTTP router asks the controller for a single request's worker: for a typed request, for one it streams through, for a multipart transcription and for a realtime session's set-up.
 The gateway waits up to `--grand-central-answer-wait-ms` for the answer, 5 ms by default.
-An ask that states its controller's ticket waits as long as that ticket has left.
+A controller ticket extends the wait if the ticket has more time left.
 It takes the first of the answer's targets it can send to, and the request's dispatch and its end then go to the controller on `Session`, as the reports of the answer's lease.
 Where no session stands, where no answer comes in time, or where none of the targets holds, the gateway's own engine decides the request over the followed list, under the document in force on that engine (the last one its controller pushed, else its start's).
 A request that states its controller's ticket is an exception: with no answer it keeps the ticket, waits on it and asks again.

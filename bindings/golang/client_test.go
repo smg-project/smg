@@ -3,6 +3,7 @@ package smg
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -17,6 +18,47 @@ func TestGrandCentralAnswerWaitRejectsOutOfRangeValues(t *testing.T) {
 		if _, err := NewClient(config); err == nil || !strings.Contains(err.Error(), "1 to 50") {
 			t.Errorf("wait %d: expected the allowed range, got %v", wait, err)
 		}
+		if _, err := config.GatewayCommand(t.Context(), "controller:30100"); err == nil || !strings.Contains(err.Error(), "1 to 50") {
+			t.Errorf("gateway wait %d: expected the allowed range, got %v", wait, err)
+		}
+	}
+}
+
+func TestGrandCentralAnswerWaitReachesGatewayLaunch(t *testing.T) {
+	low, custom, high := 1, 37, 50
+	for _, tc := range []struct {
+		wait *int
+		want string
+	}{
+		{nil, ""},
+		{&low, "1"},
+		{&custom, "37"},
+		{&high, "50"},
+	} {
+		config := ClientConfig{GrandCentralAnswerWaitMs: tc.wait}
+		cmd, err := config.GatewayCommand(t.Context(), "controller:30100")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"smg", "launch", "--grand-central", "on", "--grand-central-address", "controller:30100"}
+		if tc.want != "" {
+			want = append(want, "--grand-central-answer-wait-ms", tc.want)
+		}
+		if !slices.Equal(cmd.Args, want) {
+			t.Errorf("gateway arguments = %q, want %q", cmd.Args, want)
+		}
+	}
+}
+
+func TestWorkerClientRejectsGatewayWait(t *testing.T) {
+	wait := 37
+	config := ClientConfig{
+		Endpoint:                 "grpc://localhost:20000",
+		TokenizerPath:            "/path/to/tokenizer",
+		GrandCentralAnswerWaitMs: &wait,
+	}
+	if _, err := NewClient(config); err == nil || !strings.Contains(err.Error(), "GatewayCommand") {
+		t.Errorf("expected a gateway-only setting error, got %v", err)
 	}
 }
 

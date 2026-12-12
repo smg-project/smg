@@ -514,18 +514,22 @@ impl PyPostgresConfig {
     }
 }
 
+fn read_answer_wait_ms(value: &Bound<'_, PyAny>) -> PyResult<i64> {
+    use pyo3::exceptions::PyValueError;
+
+    value.extract().map_err(|_| {
+        PyValueError::new_err("grand_central_answer_wait_ms must be an integer from 1 to 50")
+    })
+}
+
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone, PartialEq)]
 struct Router {
-    // The constructor's positional parameters, in their order.
     worker_urls: Vec<String>,
     policy: Option<PolicyType>,
     host: String,
     port: u16,
-    // The keyword-only parameters, in alphabetical order, as the `#[pyo3(signature)]`
-    // below lists them: a new one goes at its place in each of the four lists (this
-    // struct, the signature, the parameters of `new`, the literal in `new`), never at
-    // the tail, so two additions do not touch the same lines.
+    // Keep keywords alphabetical here, in the PyO3 signature, the parameters and the literal.
     /// The optional fields of the access-log record.
     access_log_fields: Vec<String>,
     admin_host: Option<String>,
@@ -1310,6 +1314,7 @@ impl Router {
         Ok(config::RouterConfig::builder()
             .mode(mode)
             .policy(policy)
+            .grand_central_answer_wait_ms(self.grand_central_answer_wait_ms)
             .cache_boundaries(self.cache_boundaries.clone())
             .connection_mode(self.connection_mode)
             .startup_worker_runtime_type(startup_worker_runtime_type)
@@ -1595,7 +1600,6 @@ impl Router {
             .maybe_mcp_config_path(self.mcp_config_path.as_ref())
             .grand_central(grand_central)
             .maybe_grand_central_address(self.grand_central_address.as_ref())
-            .grand_central_answer_wait_ms(self.grand_central_answer_wait_ms)
             .maybe_grand_central_ca_cert_path(self.grand_central_ca_cert_path.as_ref())
             .maybe_policy_spec_path(self.policy_spec.as_ref())
             .maybe_storage_hook_wasm_path(self.storage_hook_wasm_path.as_deref())
@@ -1667,8 +1671,6 @@ impl Router {
     #[pyo3(signature = (
         worker_urls,
         policy = None,
-        // Every other parameter is keyword-only, in alphabetical order (the struct's
-        // note says where a new one goes).
         host = String::from("0.0.0.0"),
         port = 30000,
         *,
@@ -1995,7 +1997,7 @@ impl Router {
         eviction_interval_secs: u64,
         grand_central: String,
         grand_central_address: Option<String>,
-        grand_central_answer_wait_ms: i64,
+        #[pyo3(from_py_with = read_answer_wait_ms)] grand_central_answer_wait_ms: i64,
         grand_central_ca_cert_path: Option<String>,
         grouped_dp_sticky: String,
         grpc_request_timeout_secs: u64,
@@ -2528,11 +2530,8 @@ impl Router {
             ));
         }
 
-        // A policy document replaces the routing settings, and the
-        // configuration would drop most of them in silence. Each one that is
-        // not at the constructor's own default is refused by name, in one
-        // list, as the launcher refuses it. A policy name has no default, so
-        // one that was given is in the list whatever it names.
+        // Reject the settings a policy document replaces when they differ from
+        // the constructor defaults. An explicit policy name always differs.
         if self.policy_spec.is_some() {
             let plain: Self = py
                 .get_type::<Self>()
@@ -2543,8 +2542,6 @@ impl Router {
                     [$((stringify!($setting), self.$setting != plain.$setting)),*]
                 };
             }
-            // The launcher's list of the settings a document replaces, in its
-            // order.
             let moved: Vec<&str> = moved![
                 policy,
                 cache_threshold,
@@ -2600,9 +2597,7 @@ impl Router {
             }
         }
 
-        // Validated once, by the builder's `build()` inside `to_router_config`;
-        // `startup` validates once more for a library caller that never went
-        // through the builder.
+        // Both the builder and startup validate so library callers can skip the builder.
         let router_config = self.to_router_config().map_err(|e| {
             pyo3::exceptions::PyValueError::new_err(format!("Configuration error: {e}"))
         })?;

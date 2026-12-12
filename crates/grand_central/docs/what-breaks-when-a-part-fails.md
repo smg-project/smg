@@ -15,7 +15,7 @@ A gateway can also run Grand Central by itself, with no controller: [With no con
 
 | What fails | What happens to requests | What to do |
 |---|---|---|
-| The controller does not answer in time | Each gateway decides by itself, under the spec the controller last sent it. It reads no load report, judges no worker overloaded and runs no health check. | Nothing at once. On each gateway, watch the fraction of `smg_worker_selection_total` that counts under `policy="controller"`, and alarm on the controller's `/readiness`. |
+| The controller does not answer in time | The gateway places an unqueued request itself under its current spec. A later decode keeps the first pick. | Watch `smg_policy_placed_without_controller_total{reason="late"}` on each gateway and alert on the controller's `/readiness`. |
 | The controller does not answer a [held request](#a-held-request): a low-priority request that waits in a queue, a *hold*, while the workers are busy | The request keeps waiting at its gateway, which asks again while the wait lasts. For workers reached over gRPC, the request ends once its asks have taken `--queue-timeout-secs` together. | For those workers, keep the hold's longest waits (each queue's `timeout_ms`) under `--queue-timeout-secs`, 60 seconds by default: [A held request](#a-held-request) has the rules. |
 | The controller restarts | Gateways decide most requests themselves while it is down, then until its new worker list is [proven](#the-controller-restarts): at most 120 seconds. A held request waits instead, within its own wait. | Register again each worker that a call registered; discovered ones return by themselves. Without TLS, a second controller that copies the worker list makes a restart a change of leader. |
 | The leader changes | A *standby*, a second controller, takes over. It restores what each gateway tells it: requests in flight, and the worker of each sticky session (requests kept on one worker). | Run a second controller on the same *lease*, the lock a leader holds (`--lease-file` or `--lease-name`). Without TLS, have it copy the leader's worker list: [The leader changes](#the-leader-changes) says how. |
@@ -250,11 +250,11 @@ The controller tells the gateway when a request's turn has come, and the gateway
 | The ticket's wait runs out | The request gets 429 with the code `policy_hold_timeout`, and a `Retry-After` header. |
 | The hold is full, or a queue has as many requests as its `size` allows | The next request that would wait, or that queue's next, gets 429 with the code `policy_hold_full`. |
 
-- For a request that has a ticket, the gateway waits for the controller's answer as long as the ticket has left.
+- A controller ticket extends the wait for an answer if the ticket has more time left.
 - Where the gateway reaches its workers over gRPC, `--queue-timeout-secs` also bounds the request's whole wait for a worker: 60 seconds by default, counted from the request queue's permit.
 - All of the request's asks share that bound: past it with no worker, the request gets 503 with the code `selection_queue_timeout`.
   The time on a ticket between two asks does not count toward it.
-- To avoid that 503, keep each queue's `timeout_ms` under the bound: an ask waits no longer than its ticket has left.
+- To avoid that 503, keep each queue's `timeout_ms` and the gateway's answer wait under the bound.
 - A pick that comes more than 5 seconds after its ask is not used, and the gateway's own engine decides that request.
 - Those 5 seconds are the time for which the controller keeps a pick that is not reported as sent: [A gateway stops](#a-gateway-stops) has that rule.
 - Those 5 seconds are separate from the gateway's `--grand-central-answer-wait-ms`.
