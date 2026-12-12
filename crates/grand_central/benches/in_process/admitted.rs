@@ -1,7 +1,7 @@
 //! `--admission held|unheld|enforced|enforced-unheld|shared|shared-unheld`:
 //! the cell's binding names an admission that is on, under `count-only` but
 //! for the two words of `enforced`. It keeps one load limit a side of the
-//! binding's plan: the side's sends, against a capacity no run reaches, so
+//! binding's plan: the side's sends, against a limit no run reaches, so
 //! its gate stands open. Under `held` the admission holds the band every
 //! request of the bench states, band 0: each request is judged against the
 //! load limits and counted, and placed at once. Under `unheld` it holds the
@@ -26,7 +26,7 @@
 //! `shared`, its request books its part as its pair does. Its admission
 //! keeps a third load limit, for its encoders: that load limit reads the
 //! requests that wait at each encoder, as the reports state them, against a
-//! capacity no run reaches.
+//! limit no run reaches.
 //!
 //! `--admission elsewhere`: the admission is `unheld`'s, and a copy of the
 //! cell's binding under another model's name states it, ahead of the
@@ -49,7 +49,7 @@
 //! plan `pd-pair`, and no encode profile. No binding of the plan `epd` then
 //! names the admission. Beside `--line uncached` the cell counts an encode
 //! request of a document that sizes its pairs alone: it pays one test for
-//! the term.
+//! the metric.
 //!
 //! `--admission beside`: `elsewhere`'s run in an encode request's cell,
 //! where the copy keeps the cell's own model and matches a tenant that no
@@ -57,10 +57,10 @@
 //! admission holds the requests of one alone: the run's requests take the
 //! other. Beside `--line uncached` the cell counts an encode request whose
 //! own binding names no admission, beside a binding of its own model whose
-//! admission reads the term. A cell whose sides read who holds a prompt
+//! admission reads the metric. A cell whose sides read who holds a prompt
 //! takes no such word: a document that tells two bindings of a model apart
 //! by a fact of the request takes no such side, so none of its requests
-//! has an estimate, and each pays one test for the term.
+//! has an estimate, and each pays one test for the metric.
 //!
 //! `--admission elsewhere-asked`: `elsewhere`'s document, with the other
 //! model's own list of the run's workers asked once ahead of the run, by
@@ -200,17 +200,23 @@
 //! costs a request of a band above every reserve.
 //!
 //! `--line tokens|uncached`: each load limit of the run's admission reads
-//! another term of its side's sends than their number. Under `tokens` it
+//! another metric of its side's sends than their number. Under `tokens` it
 //! reads the sends' prompt tokens, each send whole. Under `uncached` it
 //! reads the tokens left to prefill (`sent.uncached_tokens`): a send counts
 //! at its prompt less what its worker holds, and a held request is sized by
 //! its estimate of that, where its decision is handed its named rows. The
-//! count beside the same run under `tokens` is what that term costs a
+//! count beside the same run under `tokens` is what that metric costs a
 //! request of its load limits. Every cell takes `uncached`: a pair is sized
 //! by its prefills' column, and so is an encode request, and their decodes
 //! read whole tokens. A pair or an encode request whose prefill profile
 //! reads no holder is sized whole, ahead of its decision. A run that times a
 //! ticket keeps its load limit of requests.
+//!
+//! `--window 1`: each load limit of the run's admission takes
+//! `limit: load.max_running`, and each worker's label states a window no
+//! run reaches ([`WINDOW`]). The count beside the same run without it is
+//! what the limit's form costs. A single request's cell that times no ticket
+//! takes it, with the load limit of requests and no `--labels`.
 //!
 //! `--limit admission|tenant|no-tenant`: the cell's admission states one
 //! limit, of requests and of tokens. Each request takes its whole decision
@@ -507,7 +513,14 @@ pub(super) fn fits(run: &Run) {
     );
     assert!(
         run.line == Term::Requests || run.ticketed == Ticketed::No,
-        "--line: a run that times a ticket names no term: its load limit counts requests, or tokens under --sizes"
+        "--line: a run that times a ticket names no metric: its load limit counts requests, \
+         or tokens under --sizes"
+    );
+    let windowed = !by_its_file && run.admission.is_some() && run.ticketed == Ticketed::No;
+    assert!(
+        !run.window || (windowed && run.line == Term::Requests && run.labels == 0),
+        "--window: a single request's cell under an admission that times no ticket, with \
+         the load limit of requests and no --labels: each worker states a window"
     );
     assert!(
         !run.bands || !(run.ticketed == Ticketed::No || run.ticketed.by_many()),
@@ -554,7 +567,11 @@ pub(super) fn fits(run: &Run) {
     );
 }
 
-/// The term that each load limit of a run's admission reads of its side's
+/// The window each worker's label states under `--window 1`: the widest a
+/// label states.
+pub(super) const WINDOW: (&str, &str) = ("max_running_requests", "65535");
+
+/// The metric that each load limit of a run's admission reads of its side's
 /// sends.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Term {
@@ -567,17 +584,17 @@ pub(super) enum Term {
 }
 
 impl Term {
-    /// The term `value` names.
+    /// The metric `value` names.
     pub(super) fn named(value: &str) -> Self {
         match value {
             "requests" => Self::Requests,
             "tokens" => Self::Tokens,
             "uncached" => Self::Uncached,
-            other => panic!("no load limit term {other}"),
+            other => panic!("no load limit metric {other}"),
         }
     }
 
-    /// The term, as a load limit's `used` writes it.
+    /// The metric's name as a load limit writes it.
     const fn word(self) -> &'static str {
         match self {
             Self::Requests => "sent.requests",
@@ -587,7 +604,7 @@ impl Term {
     }
 }
 
-/// The term of the run's load limits: what the run states (`--line`), and
+/// The metric of the run's load limits: what the run states (`--line`), and
 /// under `--sizes` the tokens, by which a ticket fits or does not.
 const fn line(run: &Run) -> Term {
     if run.sizes == 0 {
@@ -863,15 +880,15 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     // Whether a load limit reads the encoders' reports: under the plan `epd`.
     let mut gated = false;
     if let Some(held) = run.admission {
-        // One load limit a side of the plan: a single request's one pool, or a
-        // pair's two. A binding of the plan `epd` adds one for its
+        // One load limit for a single request's role or one for each of a
+        // pair's roles. A binding of the plan `epd` adds one for its
         // encoders, which reads what they report: no count takes an
         // encoder's send.
         let plan = binding.plan.unwrap_or_default();
         let pools: &[&str] = if plan == PlanName::Single {
-            &[""]
+            &["single"]
         } else {
-            &[r#""pool":"prefill","#, r#""pool":"decode","#]
+            &["prefill", "decode"]
         };
         // A run that times a ticket keeps a load limit that one request fills:
         // its ceiling, over the list's workers, is a request and a half.
@@ -881,6 +898,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // and half a token.
         // Any other run's load limit no run reaches, in requests or in tokens.
         let capacity = match run.ticketed {
+            _ if run.window => r#""load.max_running""#.to_owned(),
             Ticketed::No if run.line != Term::Requests => "1e12".to_owned(),
             Ticketed::No => "1e9".to_owned(),
             Ticketed::Issue
@@ -898,7 +916,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         };
         let term = line(run).word();
         let load_limit = |pool: &&str| {
-            format!(r#"{{{pool}"used":{{"{term}":1}},"capacity_per_worker":{capacity}}}"#)
+            format!(r#""{pool}":[{{"limit":{capacity},"metrics":[{{"name":"{term}"}}]}}]"#)
         };
         let mut load_limits: Vec<_> = pools.iter().map(load_limit).collect();
         // Under `elsewhere` no request of the run is the admission's: its
@@ -907,7 +925,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         let load_limited = !run.elsewhere || run.elsewhere_encoders;
         gated = plan == PlanName::Epd && load_limited;
         if gated {
-            let encode = r#"{"pool":"encode","used":{"load.queued":1},"capacity_per_worker":1e9}"#;
+            let encode = r#""encode":[{"limit":1e9,"metrics":[{"name":"load.queued"}]}]"#;
             load_limits.push(encode.to_owned());
         }
         if run.shared {
@@ -922,7 +940,8 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // The scheduler's block, under `--refusal-block written`.
         let block = run.block.words();
         written.push(format!(
-            r#""load_limits":[{}],"scheduler":{{{mode}{block}"retry_after_s":{{"min":1,"max":2}},{cap}"queues":[{}]}}"#,
+            r#""load_limits":{{{}}},
+               "scheduler":{{{mode}{block}"retry_after_s":{{"min":1,"max":2}},{cap}"queues":[{}]}}"#,
             load_limits.join(","),
             queues.into_iter().map(|(_, queue)| queue).collect::<Vec<_>>().join(",")
         ));
@@ -1379,6 +1398,7 @@ pub(super) fn word(run: &Run) -> String {
     let load_limit = match (run.admission, line(run)) {
         (Some(_), Term::Tokens) => " load limit=tokens",
         (Some(_), Term::Uncached) => " load limit=uncached",
+        (Some(_), Term::Requests) if run.window => " load limit=window",
         (Some(_), Term::Requests) | (None, _) => "",
     };
     let limit = match run.limit {

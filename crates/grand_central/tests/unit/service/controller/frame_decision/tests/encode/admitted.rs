@@ -40,15 +40,15 @@ fn judged(store: &MemoryStore) -> [u64; 2] {
 /// A frame with items under an `epd` binding whose admission is on. The
 /// service asks the admission once a request, at the deciding thread's
 /// entry, and decides the request for its pair and its item's encoder.
-/// The load limit counts the prefills' sends against a capacity the case does
+/// The load limit counts the prefills' sends against a limit the case does
 /// not reach, so each request is counted `passed`.
 #[test]
 fn an_encode_requests_frame_is_asked_of_its_bindings_admission() {
-    let line = r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
+    let line = r#"{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }"#;
     let binding = r#"{ "plan": "epd", "admission": "batch",
         "profile": { "encode": "p", "prefill": "p", "decode": "p" } }"#;
     let store = Arc::new(MemoryStore::new());
-    let applied = store.apply(admitting(line, binding));
+    let applied = store.apply(admitting("prefill", line, binding));
     applied.expect("above the unbound start");
     let objects = holder(&store);
     let p = member(&store, &objects, "p0", Role::Prefill, PUSHING);
@@ -75,12 +75,16 @@ fn holding_document(capacity: u32) -> PolicySpec {
               "view": {{ "max_report_age_ms": 60000 }},
               "profiles": {{ "p": {{ "pick": "random" }} }},
               "admissions": {{ "batch": {{
-                "load_limits": [
-                  {{ "pool": "prefill", "used": {{ "sent.requests": 1 }},
-                     "capacity_per_worker": {capacity} }},
-                  {{ "pool": "decode", "used": {{ "sent.requests": 1 }},
-                     "capacity_per_worker": {capacity} }}
-                ],
+                "load_limits": {{
+                    "prefill": [{{
+                        "limit": {capacity},
+                        "metrics": [{{ "name": "sent.requests" }}]
+                    }}],
+                    "decode": [{{
+                        "limit": {capacity},
+                        "metrics": [{{ "name": "sent.requests" }}]
+                    }}]
+                }},
                 "scheduler": {{
                   "mode": "enforce",
                   "retry_after_s": {{ "min": 1, "max": 2 }},
@@ -430,10 +434,10 @@ fn a_held_frame_whose_pair_no_prefill_opens_takes_a_ticket_too() {
 fn granting_document() -> PolicySpec {
     let mut document = holding_document(1);
     let written = serde_json::json!({
-        "load_limits": [
-            { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
-            { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
-        ],
+        "load_limits": {
+            "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },

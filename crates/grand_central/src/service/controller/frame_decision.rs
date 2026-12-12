@@ -1325,7 +1325,7 @@ fn decide_named_pair(
     };
     match reached {
         ReachedPair::Places(places) => {
-            let held_to = places.held(&pair);
+            let held_to = pair.held_at(&places);
             let lists = match &three {
                 Some(three) => WorkerLists::Encode(EncodeLists {
                     pair: held_to,
@@ -2180,8 +2180,11 @@ pub(crate) fn issue_decode(
     if let Some(admitted) = stages.admitted().filter(|_| issued.is_ok()) {
         if hears {
             decode_taken(stages, lease);
+            if stages.puts_out() {
+                admitted.counted_side(lease.0, Side::Decode, Some(tokens));
+            }
         }
-        // Under a limit of tokens the charge waits for the pair's next word ([`decode_unasked`]).
+        // Under a limit of tokens the charge waits for the pair's next word.
         // No word of the lease is told between the issue and this move: a decode call runs on its
         // lease file's decider, and no other thread applies a report at that file meanwhile.
         if admitted.trues_up() {
@@ -2197,8 +2200,7 @@ pub(crate) fn issue_decode(
 /// admission: the booking the pair's lease keeps ends on the decodes' load limits, since a count of
 /// sends takes the decode at that issue. A lease that keeps no booking ends nothing. It runs behind
 /// the counts at a pair's filing for a decode issued with its prefill ([`issue_pair`]), at a decode
-/// call's issue for a later decode ([`issue_decode`]), and where a decider takes its own issue back
-/// (`decision_slots::take_back`).
+/// call's issue for a later decode ([`issue_decode`]).
 ///
 /// [`lease_words`]: super::lease_words
 ///
@@ -2208,15 +2210,13 @@ pub(crate) fn issue_decode(
 ///   its dispatch, where a count takes the send and the file's teller ends it ([`lease_words`]).
 /// - An issue taken back, its answer not leaving, books no more: the file tells it as the side's
 ///   release, which ends what a kept side's issue left booked.
-/// - A decider that takes its own issue back tells the file nothing and ends the part here: the
-///   lease may leave the file at that write.
 /// - From there, where the side's stages heard its issue, the decodes' load limits read one decode
 ///   too few until the pair's next decode call or its end.
 /// - A kept side's next issue is counted nowhere and books nothing again: its load limits read one
 ///   too few until that side's dispatch, or the pair's end.
 #[cold]
 #[inline(never)]
-pub(super) fn decode_taken(stages: &Engine, lease: LeaseId) {
+fn decode_taken(stages: &Engine, lease: LeaseId) {
     if let Some(admitted) = stages.admitted().filter(|admitted| admitted.holds()) {
         admitted.unbook(Key::Lease(lease.0), lease_events::DECODE_POOL);
     }
@@ -2232,22 +2232,6 @@ pub(super) fn decode_taken(stages: &Engine, lease: LeaseId) {
 fn stands_chosen(stages: &Engine, lease: LeaseId) {
     if let Some(admitted) = stages.admitted().filter(|on| on.trues_up()) {
         admitted.stands_chosen(Key::Lease(lease.0));
-    }
-}
-
-/// Behind a decider's take-back of its own decode call's issue, under a
-/// document that states a limit of tokens: the decode stands chosen again,
-/// and the word of the pair's charge with it
-/// ([`Admitted::decode_given_up_under`]). The file tells no word of that
-/// take-back, so its teller ends nothing for it
-/// (`decision_slots::take_back`).
-///
-/// [`Admitted::decode_given_up_under`]: crate::engine::framework::admission::Admitted::decode_given_up_under
-#[cold]
-#[inline(never)]
-pub(super) fn decode_unasked(stages: &Engine, lease: LeaseId) {
-    if let Some(admitted) = stages.admitted().filter(|on| on.trues_up()) {
-        admitted.decode_given_up_under(Key::Lease(lease.0));
     }
 }
 

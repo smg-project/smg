@@ -44,7 +44,7 @@ fn single() -> PolicySpec {
 
 /// A load limit that counts sends, each worker holding four.
 fn sends() -> Value {
-    json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }])
+    json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] })
 }
 
 /// What a host that states each request's priority band and holds a
@@ -82,7 +82,8 @@ fn a_count_only_admission_validates_and_asks_its_host_what_its_load_limits_read(
     assert!(counted.engine().admitted().is_some());
     assert!(counted.needs().loads && !counted.needs().prompt_size);
 
-    let by_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 4000 }]);
+    let by_tokens =
+        json!({ "single": [{ "limit": 4000, "metrics": [{ "name": "sent.tokens" }] }] });
     let sized = validated(&admitting(single(), by_tokens)).expect("in this build");
     assert!(sized.needs().loads && sized.needs().prompt_size);
 }
@@ -127,7 +128,7 @@ fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
 }
 
 /// An admission on a binding of the plan `epd` is taken under `count-only`.
-/// Its load limits read the pool of the binding's prefills and of its decodes,
+/// Its load limits read the workers of the prefill and decode roles,
 /// as a pair's do, and the engine keeps them. One that holds requests is
 /// taken under a host that holds requests, and the engine keeps the words
 /// of its hold. A host that holds none is refused `enforce` by the
@@ -135,10 +136,10 @@ fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
 #[test]
 fn an_epd_bindings_admission_holds_requests_under_a_host_that_holds_them() {
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
-    let sides = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let sides = json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let logged = admitting(presets.expect("presets"), sides);
     let taken = validated(&logged).expect("in this build");
     let admitted = taken.engine().admitted().expect("an admission is on");
@@ -167,16 +168,15 @@ fn an_epd_bindings_admission_holds_requests_under_a_host_that_holds_them() {
 
 /// A load limit of the `encode` side is taken on a binding of the plan `epd`
 /// where its sum reads what the encoders report: such a load limit only gates.
-/// The document then asks its host for the load reports. A `sent.` term in
-/// such a load limit is noted by the sum's path, with what this build does not
-/// run.
+/// The document then asks its host for the load reports. A `sent.` metric in
+/// such a load limit is noted at `metrics`, with what this build does not run.
 #[test]
 fn a_load_limit_of_the_encode_side_is_taken_where_it_reads_reports() {
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
-    let sides = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let sides = json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+    });
     let mut gated = admitting(presets.expect("presets"), sides);
     gated.view.max_report_age_ms = Some(15_000);
     let taken = validated(&gated).expect("in this build");
@@ -185,7 +185,7 @@ fn a_load_limit_of_the_encode_side_is_taken_where_it_reads_reports() {
     assert!(taken.needs().loads, "a load limit reads the reports");
 }
 
-/// A load limit that names a signal, in its sum or as its capacity, is
+/// A load limit that names a signal, among its metrics or as its limit, is
 /// built. No stage of the document reads a signal, so it asks its host no
 /// cells beside a decision's rows: a load limit's values come with the load
 /// reports, which the document asks already. So does a document whose load
@@ -203,13 +203,12 @@ fn a_load_limit_that_names_a_signal_is_built() {
         document.signals.insert("held".into(), held);
         document
     };
-    let summed =
-        json!([{ "used": { "sent.requests": 1, "signal.held": 1 }, "capacity_per_worker": 4 }]);
-    let bounded = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": "signal.held" }]);
-    let alone = json!([
-        { "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-        { "used": { "signal.held": 1 }, "capacity_per_worker": "signal.held" },
-    ]);
+    let summed = json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }, { "name": "signal.held" }] }] });
+    let bounded =
+        json!({ "single": [{ "limit": "signal.held", "metrics": [{ "name": "sent.requests" }] }] });
+    let alone = json!({
+        "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }, { "limit": "signal.held", "metrics": [{ "name": "signal.held" }] }],
+    });
     for load_limits in [summed, bounded, alone] {
         let document = declare(admitting(single(), load_limits));
         let built = validated(&document).expect("in this build");
@@ -221,7 +220,7 @@ fn a_load_limit_that_names_a_signal_is_built() {
 
 /// What this build does not run of an admission that is on is refused by
 /// its path, as a thing that is not in this build: a load limit of the `encode`
-/// pool whose sum names a `sent.` term, and two bindings whose profiles
+/// role that names a `sent.` metric, and two bindings whose profiles
 /// keep two counts of sends on one side. A `share` under 1 beside
 /// `count-only` is taken, and a binding that lists labels keeps its
 /// admission.
@@ -230,17 +229,17 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     let on = admitting(single(), sends());
 
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
-    let sides = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-        { "pool": "encode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let sides = json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
     // A load limit of the `encode` side only gates: no count takes an encoder's
-    // send, so a `sent.` term in its sum is refused by the sum's path.
+    // send, so a `sent.` metric is refused at `metrics`.
     let three_sided = admitting(presets.expect("presets"), sides);
     assert_eq!(
         lacks(&three_sided),
         (
-            "admissions.batch.load_limits[1].used".to_owned(),
+            "admissions.batch.load_limits.encode[0].metrics".to_owned(),
             super::ENCODE_LOAD_LIMIT_COUNTS_SENDS
         )
     );
@@ -479,10 +478,10 @@ fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
     );
     // A pair's two pools keep a count each.
     let presets = PolicySpec::pair_presets("round_robin", "round_robin");
-    let sides = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let sides = json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let pair = admitting(presets.expect("the pair presets"), sides);
     assert_eq!(own_counts(&keeps(pair, 0)), 2, "one count a pool");
 }
@@ -498,7 +497,7 @@ fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
 #[cfg(feature = "in-process")]
 #[test]
 fn a_load_limit_of_the_tokens_left_to_prefill_is_built_with_its_sides_floor() {
-    let left = || json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 4000 }]);
+    let left = || json!({ "single": [{ "limit": 4000, "metrics": [{ "name": "sent.uncached_tokens" }] }] });
     let load_limits_of = |applied: &AppliedSpec| {
         let admitted = applied.engine().admitted();
         let admitted = admitted.expect("an admission is on");
@@ -534,7 +533,8 @@ fn a_load_limit_of_the_tokens_left_to_prefill_is_built_with_its_sides_floor() {
         "its own"
     );
 
-    let by_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 4000 }]);
+    let by_tokens =
+        json!({ "single": [{ "limit": 4000, "metrics": [{ "name": "sent.tokens" }] }] });
     let whole = validated(&admitting(single(), by_tokens)).expect("in this build");
     assert!(!load_limits_of(&whole).sized());
     assert!(!whole.engine().credits_a_remainder());
@@ -561,7 +561,7 @@ fn a_pairs_load_limit_of_the_tokens_left_to_prefill_is_built_by_its_side() {
         });
         serde_json::from_value::<PolicySpec>(written).expect("a well-formed document")
     };
-    let left_on = |side: &str| json!({ "pool": side, "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 4000 });
+    let left = json!([{ "limit": 4000, "metrics": [{ "name": "sent.uncached_tokens" }] }]);
     let load_limits_of = |applied: &AppliedSpec| {
         let admitted = applied.engine().admitted();
         let admitted = admitted.expect("an admission is on");
@@ -569,20 +569,20 @@ fn a_pairs_load_limit_of_the_tokens_left_to_prefill_is_built_by_its_side() {
             .load_limits(0, "a-model")
             .expect("the admission's load limits")
     };
-    let prefills = validated(&admitting(pair(), json!([left_on("prefill")])));
+    let prefills = validated(&admitting(pair(), json!({ "prefill": left })));
     let prefills = prefills.expect("in this build");
     assert!(prefills.engine().credits_a_remainder(), "a send's holding");
     let load_limits = load_limits_of(&prefills);
     assert!(load_limits.sized());
     assert_eq!(load_limits.left(4_096, 4_096), 2_048, "the prefills' floor");
 
-    let decodes = validated(&admitting(pair(), json!([left_on("decode")])));
+    let decodes = validated(&admitting(pair(), json!({ "decode": left })));
     let decodes = decodes.expect("in this build");
     assert!(decodes.needs().loads && decodes.needs().prompt_size);
     assert!(!load_limits_of(&decodes).sized(), "a decode sizes whole");
     assert!(!decodes.engine().credits_a_remainder());
 
-    let both = json!([left_on("prefill"), left_on("decode")]);
+    let both = json!({ "prefill": left, "decode": left });
     let both = validated(&admitting(pair(), both)).expect("in this build");
     let load_limits = load_limits_of(&both);
     assert!(load_limits.sized());

@@ -76,7 +76,8 @@ fn held_and_full(engine: &'static InProcess) -> [(Result<(), Unplaced>, Option<R
 /// the headers that the scheduler writes.
 #[test]
 fn a_held_request_and_a_full_queues_refusal_read_the_schedulers_block() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let written = json!({ "status": 529, "headers": { "x-busy": "queue", "x-site": "east" } });
     let document = refusing(holding(stock("round_robin"), 1, load_limits, 1), written);
     let [(waits, of_held), (full, of_full)] = held_and_full(answering(&document));
@@ -104,7 +105,8 @@ fn a_held_request_and_a_full_queues_refusal_read_the_schedulers_block() {
 /// no header, under a host that says no word of blocks.
 #[test]
 fn a_scheduler_with_no_block_answers_by_its_own_status() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 1));
     let [(waits, of_held), (full, of_full)] = held_and_full(engine);
     assert!(matches!(waits, Err(Unplaced::Held(_))), "{waits:?}");

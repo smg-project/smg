@@ -26,6 +26,14 @@ fn kept_document(generation: u64, capacity: u32) -> AppliedSpec {
 /// [`kept_document`] whose admission states `load_limits` in the place
 /// of [`pool_load_limits`].
 fn kept_under(generation: u64, load_limits: serde_json::Value) -> AppliedSpec {
+    holding_with(
+        kept_policy(generation),
+        load_limits,
+        StageRegistry::builtin(),
+    )
+}
+
+fn kept_policy(generation: u64) -> PolicySpec {
     let document = r#"{
       "apiVersion": "smg.policy/v1",
       "generation": 1,
@@ -50,7 +58,7 @@ fn kept_under(generation: u64, load_limits: serde_json::Value) -> AppliedSpec {
     rule.rule_placed = RulePlaced::Untold;
     rule.sides = Some(vec!["decode".to_owned()]);
     document.generation = generation;
-    holding_with(document, load_limits, StageRegistry::builtin())
+    document
 }
 
 /// [`pair_bed`] under [`kept_document`] as its first generation.
@@ -659,15 +667,18 @@ fn a_kept_decode_leaves_the_decodes_load_limit_at_a_hello_that_holds_nothing() {
 /// `sent.tokens` here, and the pair's first frame states none.
 #[test]
 fn a_kept_decode_released_behind_its_dispatch_leaves_by_the_tokens_its_call_stated() {
+    use super::super::put_out::{granting, session_of};
+
     /// The tokens the decode call states.
     const CALLED: u32 = 512;
-    let load_limits = serde_json::json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-        { "pool": "decode", "used": { "sent.tokens": 1 }, "capacity_per_worker": 4096 },
-    ]);
-    let bed = pair_bed(kept_under(1, load_limits));
+    let load_limits = serde_json::json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 256, "metrics": [{ "name": "sent.tokens" }] }],
+    });
+    let bed = pair_bed(granting(kept_policy(1), load_limits, true));
     let (store, objects) = (&bed.0, &bed.1);
     let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
     let decodes = || {
         store.with_snapshot(|world| world.applied().sweep(Instant::now()));
         booked_on(store).0[1]
@@ -689,9 +700,16 @@ fn a_kept_decode_released_behind_its_dispatch_leaves_by_the_tokens_its_call_stat
     let side = store.sides(GATEWAY, pair.id).and_then(|sides| sides.decode);
     let side = side.expect("a pair's lease");
     assert_eq!((side.untold, side.tokens), (true, CALLED));
+    assert_eq!([decodes()], [stood], "the call alone counts no send");
 
     goes(store, &hand, &pair, proto::Side::Decode);
     assert_eq!([decodes()], [stood + f64::from(CALLED)], "the send's size");
+    let _ticket = ticket_of(&pair_answered(&bed, put_out::arrival(3), false));
+    assert_eq!(
+        session.take_named(),
+        [pair.id.0],
+        "only its send frees room"
+    );
 
     let frame = released_side(&pair, proto::Side::Decode);
     lifecycle::released(store, &hand, &frame).expect("the frame reads");

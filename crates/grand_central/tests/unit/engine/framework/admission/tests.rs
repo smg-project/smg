@@ -18,8 +18,8 @@ use smg_worker::{
 };
 
 use super::{
-    AdmissionCount, AdmissionResult, Admitted, BandEntries, Hold, Judged, LoadLimitRule,
-    LoadLimits, Part, Sums, TicketEnd, DECODES, ENDS, FIRST,
+    percent_of, AdmissionCount, AdmissionResult, Admitted, BandEntries, Hold, Judged,
+    LoadLimitRule, LoadLimits, OwnLimit, Part, Sums, TicketEnd, DECODES, ENDS, FIRST,
 };
 use crate::{
     engine::{
@@ -35,13 +35,17 @@ use crate::{
 };
 
 mod charged;
+mod churn;
+mod drift;
 mod follows;
 mod limited;
+pub(super) mod look;
 mod measure;
 mod ranks;
 mod reserved;
 mod shared;
 mod signals;
+mod window;
 
 const MODEL: &str = "model-a";
 const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
@@ -83,7 +87,7 @@ impl Admitted {
     }
 }
 
-/// A load limit of the plan's one pool over `terms`, each worker holding
+/// A load limit of the plan's one role over `terms`, each worker holding
 /// `capacity`.
 fn load_limit(
     terms: &[(CostTerm, f64)],
@@ -91,11 +95,14 @@ fn load_limit(
     sent: Option<&Arc<DispatchCredit>>,
 ) -> LoadLimitRule {
     LoadLimitRule {
+        role: "single",
+        index: 0,
         pool: 0,
         terms: Coefficients::of(terms),
         loads: terms.iter().any(|(term, _)| term.reads_load()),
         bound: capacity,
-        reopen: 0.5,
+        rest: 100,
+        reopen: 50,
         sent: sent.cloned(),
         untold: None,
         uncached: 0.0,
@@ -304,7 +311,7 @@ fn a_load_limit_sums_its_pool_and_a_report_restates_its_own_workers_part() {
     assert_eq!(
         room.first(),
         (3.0, 8.0, 2),
-        "the pool's sum, and two capacities"
+        "the pool's sum, and two workers' limits"
     );
     // The second worker's report is the one it was told: its part stands
     // though the snapshot states another depth under the same sample.
@@ -336,6 +343,116 @@ fn a_load_limit_is_crossed_at_its_ceiling_and_clears_at_its_reopen_mark() {
         "over its reopen mark"
     );
     assert_eq!(judged(2, 3), Some(Judged::Passed), "at its reopen mark");
+}
+
+/// A limit of 100 clears at 29 under a mark of 29 percent, and at 99 under one of 100 percent.
+#[test]
+fn a_crossed_load_limit_is_back_at_its_mark_and_under_its_ceiling() {
+    for (reopen, stays, back) in [(29_u8, 30, 29), (100, 100, 99)] {
+        let rule = LoadLimitRule {
+            reopen,
+            ..load_limit(&[(QUEUED, 1.0)], 100.0, None)
+        };
+        let room = room(vec![rule], 1);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, 1)], start), start);
+        let mut second = 0;
+        let mut open_at = |queued: i32| {
+            second += 1;
+            let at = start + Duration::from_secs(second);
+            room.admitted
+                .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
+            room.load_limits.open()
+        };
+        assert!(!open_at(100), "{reopen}: crossed at its ceiling");
+        assert!(!open_at(stays), "{reopen}: crossed at {stays}");
+        assert!(!open_at(stays), "{reopen}: and at its next report");
+        assert!(open_at(back), "{reopen}: back at {back}");
+    }
+}
+
+/// 0.007 at 100 percent keeps its bits; 29 percent of 100 is 29, where 0.29 times 100 is not.
+#[test]
+fn a_percent_of_a_value_reads_a_whole_true_number_exactly() {
+    let limit = 0.007_f64;
+    assert_eq!(percent_of(limit, 100).to_bits(), limit.to_bits());
+    for (value, percent, result) in [
+        (100.0, 85, 85.0),
+        (625.0, 64, 400.0),
+        (4.0, 25, 1.0),
+        (100.0, 29, 29.0),
+        (90.0, 70, 63.0),
+        (50.0, 58, 29.0),
+        (85.0, 90, 76.5),
+        (400_000_000_000_100.0, 99, 396_000_000_000_099.0),
+        (5e293, 50, 2.5e293),
+        (1e307, 50, 5e306),
+    ] {
+        assert_eq!(percent_of(value, percent), result, "{percent} of {value}");
+    }
+}
+
+/// The slack is one part in two to the 40th of the bound; a size beside a bound takes none.
+#[test]
+fn a_use_within_the_slack_of_a_bound_is_at_it() {
+    let pool = (0..10).fold(0.0, |sum, _| sum + percent_of(3.0, 80));
+    let weighted = 3.0 * 0.99;
+    let ceiling = percent_of(3.0, 99);
+    let level = percent_of(0.31, 60);
+    assert!(pool < 24.0 && weighted < ceiling && level > 0.186);
+    for (used, bound) in [(24.0, pool), (weighted, ceiling), (0.186, level)] {
+        assert!(super::fits(used, bound, 0.0), "{used} fits {bound}");
+        assert!(super::reaches(used, bound, 0.0), "{used} reaches {bound}");
+        assert!(!super::under(used, bound, 0.0), "{used} is at {bound}");
+    }
+    let bound = 2_000_000.0;
+    let near = bound * (1.0 - 1e-9);
+    assert!(super::fits(near, bound, 0.0) && super::under(near, bound, 0.0));
+    assert!(
+        !super::reaches(near, bound, 0.0),
+        "{near} is not at {bound}"
+    );
+    let over = bound * (1.0 + 1e-9);
+    assert!(super::reaches(over, bound, 0.0) && !super::under(over, bound, 0.0));
+    assert!(!super::fits(over, bound, 0.0), "{over} is not at {bound}");
+    assert!(super::fits(0.0, 0.0, 0.0) && super::reaches(0.0, 0.0, 0.0));
+    assert!(!super::under(0.0, 0.0, 0.0) && !super::fits(f64::MIN_POSITIVE, 0.0, 0.0));
+
+    let large = 2.0_f64.powi(41);
+    assert!(!super::reaches(large, 1.0, large) && super::under(large, 1.0, large));
+    assert!(super::fits(large + 1.0, 1.0, large) && !super::fits(large + 2.0, 1.0, large));
+}
+
+/// In ten-thousandths both sides are whole, for 1 to 512 workers and one request either side.
+#[test]
+fn the_tests_of_a_bound_read_sums_and_weighted_uses_as_whole_numbers_do() {
+    for limit in 1..=400_u32 {
+        for rest in 1..=100_u8 {
+            let bound = percent_of(f64::from(limit) / 100.0, rest);
+            for workers in [1_u32, 2, 3, 7, 10, 64, 512] {
+                let ceiling = (0..workers).fold(0.0, |sum, _| sum + bound);
+                let truth = limit * u32::from(rest) * workers;
+                for weight in [1_u32, 7, 25, 62, 99, 100, 150, 240] {
+                    let unit = weight * 100;
+                    let at = truth / unit;
+                    for count in at.saturating_sub(1)..=at + 1 {
+                        let used = f64::from(count) * (f64::from(weight) / 100.0);
+                        let whole = count * unit;
+                        let told = (
+                            super::fits(used, ceiling, 0.0),
+                            super::reaches(used, ceiling, 0.0),
+                            super::under(used, ceiling, 0.0),
+                        );
+                        assert_eq!(
+                            told,
+                            (whole <= truth, whole >= truth, whole < truth),
+                            "{count} at {weight} on {workers} workers, {rest} of {limit}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -529,17 +646,20 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
     assert_eq!(stands("self.holds_booked(part, pools, true, true)"), 1);
     assert_eq!(stands("self.holds_booked(part, pools, false, false)"), 1);
     assert_eq!(stands("self.holds_booked(part, pools, true, false)"), 1);
-    assert_eq!(stands("<= rule.reopen * ceiling"), 1, "one reopen compare");
-    assert_eq!(stands("<= self.hold.share * (ceiling - held)"), 1);
+    let reopen = "super::fits(used + rest, percent_of(ceiling, rule.reopen), 0.0)";
+    assert_eq!(stands(reopen), 1, "one reopen compare");
+    let fit = "super::fits(held + with, ceiling, 0.0)";
+    assert_eq!(stands(fit), 1, "one fit of a room");
     assert_eq!(
-        stands("- (1.0 - share) * sent"),
+        stands("+ (1.0 - share) * sent"),
         1,
         "one bound under a share"
     );
+    assert_eq!(stands("self.own_sides("), 1, "the booking");
     assert_eq!(
-        stands("self.own_bound(room, sent)"),
+        stands("super::share_sides("),
         2,
-        "the booking and the look"
+        "the booking's sides and the look's, at the share it read once"
     );
 }
 
@@ -568,6 +688,83 @@ fn a_look_judges_beside_every_booked_part_and_writes_no_sum() {
     }
     assert!(room.load_limits.book(of(400), FIRST), "no look wrote");
     assert!(!room.load_limits.candidate(of(1), FIRST), "it is full");
+}
+
+/// The part's own size stands on no side of the compare.
+#[test]
+fn a_part_over_the_whole_ceiling_is_judged_beside_what_others_try() {
+    let of = |tokens| Part {
+        tokens,
+        uncached: 0,
+    };
+    for (reopen, holds) in [(50_u8, true), (49, false)] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule = LoadLimitRule {
+            reopen,
+            ..load_limit(&[(CostTerm::SentTokens, 0.1)], 0.2, Some(&tally))
+        };
+        let room = room(vec![rule], 1);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, 0)], start), start);
+        assert!(room.load_limits.book(of(1), FIRST), "{reopen}: one token");
+        let booked = room.load_limits.book(of(40_960), FIRST);
+        assert_eq!(booked, holds, "{reopen}: the others at 0.1");
+    }
+    for (queued, holds) in [(3, false), (2, true)] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let terms = [(QUEUED, 0.25), (CostTerm::SentTokens, 1000.0)];
+        let room = room(vec![load_limit(&terms, 1.0, Some(&tally))], 1);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, queued)], start), start);
+        let large = of(1_000_000_000);
+        let looked = room.load_limits.candidate(large, FIRST);
+        assert_eq!(looked, holds, "{queued} in the queue: the look");
+        let booked = room.load_limits.book(large, FIRST);
+        assert_eq!(booked, holds, "{queued} in the queue: the booking");
+    }
+}
+
+/// Worked as the room's part less the host's sends, the share's bound read a step under 0.
+#[test]
+fn a_host_at_its_share_is_judged_on_two_sums() {
+    let of = |tokens| Part {
+        tokens,
+        uncached: 0,
+    };
+    let shared = |share: f64, weight: f64, limit: f64| {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let sends = Arc::clone(&tally);
+        let hold = Hold {
+            share,
+            ..COUNT_ONLY
+        };
+        let rules = move |_: &mut Admitted| {
+            let terms = [(CostTerm::SentRequests, weight)];
+            vec![load_limit(&terms, limit, Some(&tally))]
+        };
+        let room = room_holding(hold, rules, 1);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, 0)], start), start);
+        (room, sends, start)
+    };
+    let (room, sends, start) = shared(0.75, 0.99, 6.6);
+    let at = start + Duration::from_secs(1);
+    for _ in 0..5 {
+        room.send(&sends, 0, 1, at);
+    }
+    room.admitted.swept(&room.clock, at);
+    assert!(room.load_limits.candidate(of(1), FIRST), "at its share");
+    assert!(room.load_limits.book(of(1), FIRST), "one part over it");
+    assert!(!room.load_limits.candidate(of(1), FIRST), "and no second");
+
+    let (room, _, _) = shared(0.5, 0.1, 0.6);
+    for _ in 0..3 {
+        assert!(room.load_limits.book(of(1), FIRST), "inside its share");
+    }
+    assert!(room.first().0 > 0.3, "their sum reads a step over");
+    assert!(room.load_limits.candidate(of(1), FIRST), "at its share");
+    assert!(room.load_limits.book(of(1), FIRST), "one part over it");
+    assert!(!room.load_limits.candidate(of(1), FIRST), "and no second");
 }
 
 #[test]
@@ -638,7 +835,7 @@ fn ranked(url: &str, rank: Option<usize>, ranks: Option<usize>) -> Arc<dyn Worke
 
 /// A worker object is known by its address and its first rank, as a count
 /// of sends names its rows. Two objects of one address, a rank each, are
-/// two members of a pool: each brings its capacity, and a send to either
+/// two members of a pool: each brings its limit, and a send to either
 /// rank stays counted behind a restate. An object that stands for several
 /// ranks is one member, whichever of its ranks a send names.
 #[test]
@@ -1079,7 +1276,7 @@ fn a_judgment_inside_a_removal_reads_the_sums_that_stood() {
     );
 }
 
-/// A worker that leaves its pool takes its part and its capacity out of the
+/// A worker that leaves its pool takes its part and its limit out of the
 /// sums first, and its sends since its last restate out of the pool's sum
 /// behind them. A request judged between the two reads those sends still,
 /// under the ceiling that counts the worker no more. The other order would
@@ -1379,7 +1576,7 @@ fn a_request_that_finds_a_load_limit_at_its_ceiling_does_not_fit_it() {
         judge(&room.load_limits, &request(-100)),
         Some(Judged::Passed)
     );
-    // The worker's part reaches its capacity, as its restate writes it,
+    // The worker's part reaches its limit, as its restate writes it,
     // and no pass has set the latch yet.
     room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), Some((4.0, 4.0, 0.0)));
     assert_eq!(
@@ -1463,7 +1660,7 @@ fn a_request_that_finds_a_load_limit_at_its_ceiling_books_nothing() {
     let part = Part::of(&request(-100));
     assert!(room.load_limits.book(part, FIRST), "under its ceiling");
     room.load_limits.unbook(part, FIRST);
-    // The worker's part reaches its capacity, as its restate writes it,
+    // The worker's part reaches its limit, as its restate writes it,
     // and no pass has set the latch yet.
     room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), Some((4.0, 4.0, 0.0)));
     assert_eq!(

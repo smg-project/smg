@@ -433,9 +433,9 @@ fn a_kept_pick_told_to_the_engine_before_a_push_counts_under_the_next_one() {
 
 /// The document of the cases of a pair whose sides a sessions rule keeps
 /// from their profiles: the stock pair of `round_robin` under the
-/// generation `number`, with one load limit a pool. The prefills' load
+/// generation `number`, with one load limit per role. The prefills' load
 /// limit reads this host's sends. The decodes' reads them too, or the
-/// workers' reports alone: no term of that pool reads a send then, and the
+/// workers' reports alone: no metric of that role reads a send then, and the
 /// admissions keep no count of their own for it.
 fn keeping_pairs(number: u64, decode_sends: bool) -> PolicySpec {
     let decode = if decode_sends {
@@ -443,10 +443,10 @@ fn keeping_pairs(number: u64, decode_sends: bool) -> PolicySpec {
     } else {
         "load.queued"
     };
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "decode", "used": { decode: 1 }, "capacity_per_worker": 100 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 100, "metrics": [{ "name": decode }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = kept_by(admitting(presets, number, load_limits));
     document.view.max_report_age_ms = Some(15_000);
@@ -517,8 +517,8 @@ fn decodes_use(engine: &InProcess) -> f64 {
 }
 
 /// A pair's side that its sessions rule keeps from the profile leaves
-/// its own pool's load limit at its own end: the admissions' own count of that
-/// pool takes the end, and the other pool's does not move.
+/// its own role's load limit at its own end. The admissions' own count
+/// for that role takes the end, and the other role's does not move.
 #[test]
 fn a_kept_side_of_a_pair_leaves_its_own_pools_load_limit_at_its_own_end() {
     let engine = hosted(&keeping_pairs(1, true));
@@ -686,8 +686,8 @@ fn a_kept_decode_born_ended_stays_ended_across_the_next_push() {
 }
 
 /// A kept decode sent under a document that kept no count of the
-/// admissions' own for its pool ends behind the push that states the
-/// pool's first load limit of sends: no row took its send. Its end takes
+/// admissions' own for its role ends behind the push that states the
+/// role's first load limit of sends: no row took its send. Its end takes
 /// nothing of the row a later kept decode lays for its worker: the load limit
 /// reads on that decode, and the one of the key's first pair, which its
 /// stages heard of.

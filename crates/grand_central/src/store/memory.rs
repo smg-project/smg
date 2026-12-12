@@ -3673,10 +3673,11 @@ impl MemoryStore {
     }
 
     /// Applies the take-back of `issue` handed to the file at `at`
-    /// ([`Self::hand_taken_back`]). Where that issue of the decode side
+    /// ([`Self::hand_taken_back`]) or made by its decider
+    /// ([`Self::unissue_decode`]). Where that issue of the decode side
     /// under `key` is still current, the side returns to chosen and the
-    /// engine hears the decode side's release under `reason`. Where the
-    /// side moved since, nothing moves and nothing is notified.
+    /// engine hears the decode side's release under `reason`: `true`.
+    /// Where the side moved since, nothing moves and nothing is notified.
     #[cfg(feature = "controller")]
     #[cold]
     fn apply_taken_back(
@@ -3687,28 +3688,36 @@ impl MemoryStore {
         issue: DecodeIssue,
         reason: ReleaseReason,
         one: &mut turn::OneLoad,
-    ) {
-        if let Some(found) = leases.taken_back(&key, Some(issue)) {
-            let released = Said::Released(Some(Side::Decode), reason);
-            self.tell(at, one.world(self), &found, released);
-        }
+    ) -> bool {
+        let Some(found) = leases.taken_back(&key, Some(issue)) else {
+            return false;
+        };
+        let released = Said::Released(Some(Side::Decode), reason);
+        self.tell(at, one.world(self), &found, released);
+        true
     }
 
     /// Undoes `issue`, an issue of the decode side of `gateway`'s lease
     /// `lease` whose answer does not leave: the side returns to how the
-    /// issue found it and its booking is freed. `false`, with nothing moved,
-    /// where the side moved since: the caller notifies its engine of a
-    /// release only after `true`.
+    /// issue found it, its booking is freed, and the engine hears the
+    /// side's release under `reason` as a take-back the stream hands
+    /// would tell it. `false`, with nothing moved, where the side moved
+    /// since or another thread is at work at the file.
     #[cfg(feature = "controller")]
+    #[cold]
     pub(crate) fn unissue_decode(
         &self,
         gateway: GatewayId,
         lease: LeaseId,
         issue: DecodeIssue,
+        reason: ReleaseReason,
     ) -> bool {
-        self.turn_of(self.file_of(lease))
-            .taken_back(&(gateway, lease), Some(issue))
-            .is_some()
+        let at = self.file_of(lease);
+        let mut leases = self.files[at].take();
+        let mut one = turn::OneLoad::default();
+        let key = (gateway, lease);
+        self.applied(at, &mut leases)
+            && self.apply_taken_back(at, &mut leases, key, issue, reason, &mut one)
     }
 
     /// The pair of the lease a decode call names ([`HeldPair`]), where the lease still takes a

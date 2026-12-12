@@ -569,70 +569,71 @@ pub(super) fn a_side_reads(
 /// the lists' host masks. Both ascending.
 pub(crate) type SidePlaces<'a> = (Option<&'a [u32]>, &'a [u32]);
 
-/// Whether `found` takes a place of `list` whose worker can be sent to: one among
+/// Whether `found` takes a place of `workers` that can be sent to: one among
 /// `among` (every place for `None`) that `masked` (ascending) does not hold, whose
 /// worker passes `state` and then `admits` (every worker for `None`). Places go to
 /// `found` ascending until it takes one: no worker behind it is read, and the rule
 /// is asked only of a worker that passes `state` at an unmasked place.
 fn any_taking(
     admits: Option<WorkerRule<'_>>,
-    list: LentList<'_>,
+    workers: &[Arc<dyn Worker>],
     (among, masked): SidePlaces<'_>,
     state: impl Fn(&dyn Worker) -> bool,
     mut found: impl FnMut(u32) -> bool,
 ) -> bool {
     let mut ends = |place: u32, worker: &Arc<dyn Worker>| {
         let worker = worker.as_ref();
-        let admitted = || admits.is_none_or(|admits| admits(worker));
-        let takes = masked.binary_search(&place).is_err() && state(worker) && admitted();
-        takes && found(place)
+        masked.binary_search(&place).is_err()
+            && state(worker)
+            && admits.is_none_or(|rule| rule(worker))
+            && found(place)
     };
     match among {
         None => (0..)
-            .zip(&list.workers[..])
+            .zip(workers)
             .any(|(place, worker)| ends(place, worker)),
         // A place past the list's end names no worker.
         Some(among) => among.iter().any(|&place| {
-            let worker = list.workers.get(place as usize);
+            let worker = workers.get(place as usize);
             worker.is_some_and(|worker| ends(place, worker))
         }),
     }
 }
 
-/// The places of `list` whose worker a request can be sent to at this
+/// The places of `workers` a request can be sent to at this
 /// read, ascending: every place of the count's walk ([`any_taking`]),
 /// which ends at none of them. They are kept in a list made once for the
 /// places the count reads on the side, so that no place grows it.
 fn taking(
     admits: Option<WorkerRule<'_>>,
-    list: LentList<'_>,
+    workers: &[Arc<dyn Worker>],
     counted: SidePlaces<'_>,
     state: impl Fn(&dyn Worker) -> bool,
 ) -> Vec<u32> {
-    let mut places = Vec::with_capacity(counted.0.map_or(list.workers.len(), <[u32]>::len));
-    any_taking(admits, list, counted, state, |place| {
+    let mut places = Vec::with_capacity(counted.0.map_or(workers.len(), <[u32]>::len));
+    any_taking(admits, workers, counted, state, |place| {
         places.push(place);
         false
     });
     places
 }
 
-/// The places of `list` the rule takes, masked or not and in any state, then
+/// The places of `workers` the rule takes, masked or not and in any state, then
 /// those of them unmasked whose worker is available, from one walk that asks
 /// the rule once a place.
 fn taking_and_available(
     admits: Option<WorkerRule<'_>>,
-    list: LentList<'_>,
+    workers: &[Arc<dyn Worker>],
     (among, masked): SidePlaces<'_>,
 ) -> (Vec<u32>, Vec<u32>) {
-    let mut taken = Vec::with_capacity(among.map_or(list.workers.len(), <[u32]>::len));
+    let mut taken = Vec::with_capacity(among.map_or(workers.len(), <[u32]>::len));
     let mut available = Vec::new();
     let read = Cell::new(false);
     let state = |worker: &dyn Worker| {
         read.set(worker.is_available());
         true
     };
-    any_taking(admits, list, (among, &[]), state, |place| {
+    any_taking(admits, workers, (among, &[]), state, |place| {
         let open = read.get() && masked.binary_search(&place).is_err();
         taken.push(place);
         if open {
@@ -1014,18 +1015,18 @@ pub(crate) enum PairPlaces {
     Prefill(u32, Vec<u32>),
 }
 
-impl PairPlaces {
+impl PairLists<'_> {
     /// A scorer may use every decode's load to estimate a missing report.
     /// Keep the decodes the route takes even when only the prefill was named.
-    pub(crate) fn held<'a>(&'a self, lists: &PairLists<'a>) -> PairLists<'a> {
-        let (prefill, decodes) = match self {
-            Self::Both(prefill, decode) => (prefill, slice::from_ref(decode)),
-            Self::Prefill(prefill, decodes) => (prefill, decodes.as_slice()),
+    pub(crate) fn held_at<'a>(&'a self, places: &'a PairPlaces) -> PairLists<'a> {
+        let (prefill, decodes) = match places {
+            PairPlaces::Both(prefill, decode) => (prefill, slice::from_ref(decode)),
+            PairPlaces::Prefill(prefill, decodes) => (prefill, decodes.as_slice()),
         };
         PairLists {
             prefill_places: Some(slice::from_ref(prefill)),
             decode_places: Some(decodes),
-            ..*lists
+            ..*self
         }
     }
 }
@@ -1050,12 +1051,13 @@ pub(crate) fn reached_pair(
     steers: impl FnOnce() -> bool,
 ) -> ReachedPair {
     let available = |worker: &dyn Worker| worker.is_available();
+    let workers = lists.decode.workers;
     // A pair held to its prefill alone hands placement every decode the
     // rule takes: placement reads their states and the binding's labels.
     let (mut decodes, routed) = if decode_named {
-        (taking(admits, lists.decode, decode_places, available), None)
+        (taking(admits, workers, decode_places, available), None)
     } else {
-        let (taken, available) = taking_and_available(admits, lists.decode, decode_places);
+        let (taken, available) = taking_and_available(admits, workers, decode_places);
         (available, Some(taken))
     };
     let lifted = decodes.is_empty() && steers();
@@ -1067,13 +1069,13 @@ pub(crate) fn reached_pair(
             Some(taken) => {
                 let unmasked = |place: &u32| decode_places.1.binary_search(place).is_err();
                 let eligible = |place: &u32| {
-                    let worker = lists.decode.workers.get(*place as usize);
+                    let worker = workers.get(*place as usize);
                     worker.is_some_and(|worker| but_overloaded(worker.as_ref()))
                 };
                 let kept = taken.iter().copied().filter(unmasked);
                 kept.filter(eligible).collect()
             }
-            None => taking(admits, lists.decode, decode_places, but_overloaded),
+            None => taking(admits, workers, decode_places, but_overloaded),
         };
     }
     let classes = lists.classes;
@@ -1090,7 +1092,7 @@ pub(crate) fn reached_pair(
             .iter()
             .any(|&decode| partner(prefill, decode, first))
     };
-    let prefills = taking(admits, lists.prefill, prefill_places, available);
+    let prefills = taking(admits, lists.prefill.workers, prefill_places, available);
     // A first partner is looked for where a prefill's class states one:
     // under classes that state none, no decode is read for it.
     let firsts = classes.first();
@@ -1162,7 +1164,7 @@ fn held_pair<'a, B: Beside<'a>>(
         PairPlaces::Both(..) => super::Named::Both,
         PairPlaces::Prefill(..) => super::Named::Prefill,
     };
-    let placed = beside.asks(engine, request, places.held(lists), &mut call);
+    let placed = beside.asks(engine, request, lists.held_at(&places), &mut call);
     placed.map_err(|unplaced| beside.held(unplaced, &call))
 }
 
@@ -1257,12 +1259,13 @@ pub(crate) fn opened(
     lifts: impl FnOnce() -> bool,
 ) -> Option<Vec<u32>> {
     let available = |worker: &dyn Worker| worker.is_available();
-    let decodes = taking(admits, lists.decode, decode_counted, available);
+    let decodes = taking(admits, lists.decode.workers, decode_counted, available);
+    let prefills = lists.prefill.workers;
     let classes = lists.classes;
     let opens = |state: &dyn Fn(&dyn Worker) -> bool| {
         let pairs = |prefill: u32, &decode: &u32| classes.pairs(prefill as usize, decode as usize);
         let partnered = |prefill| decodes.iter().any(|decode| pairs(prefill, decode));
-        any_taking(admits, lists.prefill, prefill_counted, state, partnered)
+        any_taking(admits, prefills, prefill_counted, state, partnered)
     };
     let lifted = |worker: &dyn Worker| worker.routing_state().eligible_ignoring_overload();
     let opened = opens(&available) || (lifts() && opens(&lifted));

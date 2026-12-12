@@ -14,21 +14,21 @@ fn document(age_ms: u64) -> PolicySpec {
             }
         })
     };
-    let sent = json!({ "used": { "sent.requests": 1 }, "capacity_per_worker": 4 });
-    let signal = json!({ "used": { "signal.held": 1 }, "capacity_per_worker": "signal.held" });
+    let sent = json!({ "limit": 4, "metrics": [{ "name": "sent.requests" }] });
+    let signal = json!({ "limit": 4, "metrics": [{ "name": "signal.held" }] });
     let queued =
-        json!({ "used": { "load.queued": 1, "load.running": 1 }, "capacity_per_worker": 4 });
+        json!({ "limit": 4, "metrics": [{ "name": "load.queued" }, { "name": "load.running" }] });
     let mixed =
-        json!({ "used": { "load.running": 1, "sent.requests": 1 }, "capacity_per_worker": 4 });
+        json!({ "limit": 4, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] });
     let spec = json!({
         "apiVersion": "smg.policy/v1",
         "view": { "max_report_age_ms": age_ms },
         "signals": { "held": { "unit": "tokens", "max_age_ms": 1000 } },
         "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
         "admissions": {
-            "batch": admission(json!([sent, signal, queued])),
-            "idle": admission(json!([mixed])),
-            "shared": admission(json!([mixed]))
+            "batch": admission(json!({ "single": [sent, signal, queued] })),
+            "idle": admission(json!({ "single": [mixed] })),
+            "shared": admission(json!({ "single": [mixed] }))
         },
         "bindings": [
             { "match": { "model": "a" }, "profile": "p", "admission": "batch" },
@@ -43,8 +43,8 @@ fn document(age_ms: u64) -> PolicySpec {
 fn each_bound_limit_with_a_load_term_warns_once() {
     let warnings = document(5_000).load_limit_age_warnings(Duration::from_secs(10));
     let paths = [
-        "admissions.batch.load_limits[2]",
-        "admissions.shared.load_limits[0]",
+        "admissions.batch.load_limits.single[2]",
+        "admissions.shared.load_limits.single[0]",
     ];
     assert_eq!(warnings.len(), paths.len(), "{warnings:?}");
     for (warning, path) in warnings.iter().zip(paths) {

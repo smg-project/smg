@@ -368,19 +368,21 @@ fn limited(document: &PolicySpec) -> PolicySpec {
 
 /// `document` under a load limit: its first binding names an admission
 /// that holds every band under zero in one queue, in `enforce`. Its one
-/// load limit reads `term` on the `single` side against [`ROOM`] a worker,
+/// load limit reads `term` on the `single` role against [`ROOM`] a worker,
 /// which no run reaches: every request of the row is booked at its filing
 /// and placed, and none takes a ticket.
 fn sending(document: &PolicySpec, term: &str) -> PolicySpec {
     let mut written = serde_json::to_value(document).expect("the document serializes");
-    let load_limit = serde_json::json!({ "used": { term: 1 }, "capacity_per_worker": ROOM });
+    let load_limit = serde_json::json!({ "limit": ROOM, "metrics": [{ "name": term }] });
     let scheduler = serde_json::json!({
         "mode": "enforce",
         "retry_after_s": { "min": 1, "max": 2 },
         "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
     });
-    written["admissions"] =
-        serde_json::json!({ "batch": { "load_limits": [load_limit], "scheduler": scheduler } });
+    written["admissions"] = serde_json::json!({ "batch": {
+        "load_limits": { "single": [load_limit] },
+        "scheduler": scheduler
+    } });
     written["bindings"][0]["admission"] = "batch".into();
     serde_json::from_value(written).expect("a well-formed document")
 }

@@ -45,7 +45,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use tracing::{info, warn};
 
-use super::{crossed_for, LoadLimits};
+use super::{crossed_for, LoadLimitRule, LoadLimits};
 
 /// What the log last said of one load limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,8 +83,8 @@ pub(super) enum Edge {
 }
 
 impl LoadLimits {
-    /// Tells `each` every turn of a load limit since `said`, by the load
-    /// limit's place in its admission's list, and writes into `said` what
+    /// Tells `each` every turn of a load limit since `said`, with the load
+    /// limit's rule, and writes into `said` what
     /// stands now. A load limit that counts no worker stands crossed, and
     /// that turn alone is told of it: its use is judged again where it
     /// counts a worker, and its clearing is told there or later. A load
@@ -101,10 +101,9 @@ impl LoadLimits {
     ///
     /// [`BandEntries::ceiling_of`]: super::BandEntries::ceiling_of
     /// [`BandEntries::floor_over`]: super::BandEntries::floor_over
-    pub(super) fn edges(&self, said: &mut [Said], mut each: impl FnMut(usize, Edge)) {
+    pub(super) fn edges(&self, said: &mut [Said], mut each: impl FnMut(&LoadLimitRule, Edge)) {
         let entries = &self.hold.entries;
-        let load_limits = self.rules.iter().zip(&self.sums).zip(said).enumerate();
-        for (load_limit, ((rule, sums), said)) in load_limits {
+        for ((rule, sums), said) in self.rules.iter().zip(&self.sums).zip(said) {
             // A load limit that counts nothing in this host has no turn to
             // tell: `said` keeps what stood.
             if self.counts_nothing(rule) {
@@ -119,7 +118,7 @@ impl LoadLimits {
                     (true, false) => Edge::Stale,
                     (false, false) => Edge::Fresh,
                 };
-                each(load_limit, edge);
+                each(rule, edge);
             }
             // The word of a load limit that counts no worker is its crossing's,
             // for every level, save where the load limit closes nothing.
@@ -145,7 +144,7 @@ impl LoadLimits {
                     (Some(under), true) => Edge::ClearedUnder(used, ceiling, under),
                     (Some(under), false) => Edge::CrossedUnder(used, ceiling, under),
                 };
-                each(load_limit, edge);
+                each(rule, edge);
             }
         }
     }
@@ -159,28 +158,34 @@ impl LoadLimits {
     /// bands under a reserve has its own words, and states the least band of
     /// the entry over them as `under`.
     pub(super) fn say(&self, said: &mut [Said], admission: &str, model: &str) {
-        self.edges(said, |load_limit, edge| match edge {
+        self.edges(said, |rule, edge| {
+            let (role, load_limit) = (rule.role, rule.index);
+            match edge {
             Edge::Stale => warn!(
                 %admission,
                 %model,
+                %role,
                 load_limit,
                 "an admission's load limit counts no worker: it stands crossed"
             ),
             Edge::Idle => warn!(
                 %admission,
                 %model,
+                %role,
                 load_limit,
                 "an admission's load limit of the encoders has no list with a worker: it closes nothing"
             ),
             Edge::Fresh => info!(
                 %admission,
                 %model,
+                %role,
                 load_limit,
                 "an admission's load limit counts a worker again"
             ),
             Edge::Crossed(used, ceiling) => info!(
                 %admission,
                 %model,
+                %role,
                 load_limit,
                 used,
                 ceiling,
@@ -189,6 +194,7 @@ impl LoadLimits {
             Edge::Cleared(used, ceiling) => info!(
                 %admission,
                 %model,
+                %role,
                 load_limit,
                 used,
                 ceiling,
@@ -197,6 +203,7 @@ impl LoadLimits {
             Edge::CrossedUnder(used, ceiling, under) => info!(
                 %admission,
                 %model,
+                %role,
                 load_limit,
                 used,
                 ceiling,
@@ -206,12 +213,14 @@ impl LoadLimits {
             Edge::ClearedUnder(used, ceiling, under) => info!(
                 %admission,
                 %model,
+                %role,
                 load_limit,
                 used,
                 ceiling,
                 under,
                 "an admission's load limit cleared for the bands under a reserve"
             ),
+            }
         });
     }
 }

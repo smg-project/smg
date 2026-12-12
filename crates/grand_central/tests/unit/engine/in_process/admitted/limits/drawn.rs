@@ -49,7 +49,8 @@ fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
     assert_eq!(document.single_first, SingleFirst::Drawn);
     // A load limit beside the rate limit: the admission judges, and no draw
     // decides.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let mut both = admitting(stock("power_of_two"), 1, load_limits);
     for admission in both.admissions.values_mut() {
         admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");

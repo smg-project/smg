@@ -1,9 +1,9 @@
-//! A load limit that reads the encoders' pool, under an admission of a binding
+//! A load limit of the `encode` role, under an admission of a binding
 //! of the plan `epd`. Such a load limit only gates: it reads what the encoders
 //! report, and every request of the bands its admission holds reads it,
 //! with an item or with none. No request books on it, and an item adds no
 //! part. A request that lends three lists has the encoders' list asked,
-//! once a list, where its own lines may read their pool.
+//! once a list, where its own load limits may read that role.
 
 use std::collections::HashMap;
 
@@ -39,14 +39,14 @@ pub(super) fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
     stated.map(named).collect()
 }
 
-/// Two load limits: the prefills' counts sends against a capacity no case
+/// Two load limits: the prefills' counts sends against a limit no case
 /// reaches, and the encoders' reads the requests that wait at each
 /// encoder, four an encoder.
 fn gated() -> Value {
-    load_limited(json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
-    ]))
+    load_limited(json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+    }))
 }
 
 /// An engine whose first binding names an admission of those two load limits
@@ -240,8 +240,8 @@ fn a_model_with_no_encoder_has_its_encoders_load_limit_close_nothing() {
     drop((bare, listed));
 }
 
-/// Three lists with no item ask no encoders' list where the request's own
-/// load limits read no pool of theirs, whatever another admission of the
+/// Three lists with no item ask no encoders' list where the request has
+/// no load limit of the `encode` role, whatever another admission of the
 /// document writes. The prefills' list says so from its first request on,
 /// which asks the encoders' list still. Behind it a new list of the
 /// encoders is asked nothing.
@@ -264,7 +264,7 @@ fn a_request_that_reads_no_load_limit_of_the_encoders_asks_no_list_of_theirs() {
     drop(sent(engine, &three, said, None).expect("a placement"));
     assert!(
         !asked(&three),
-        "no load limit of the request reads their pool"
+        "no load limit of the request reads the encode role"
     );
 }
 

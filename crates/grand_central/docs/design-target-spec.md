@@ -266,7 +266,8 @@ The rules:
   It is a number above 0, or `signal.<name>` for a value that each worker reports.
 
 - **The limit may be the worker's own running window.**
-  `limit: load.max_running` reads the most requests that the worker runs at once, as its own report states: a worker that reports 6 has a limit of 6.
+  `limit: load.max_running` reads the most requests that the worker runs at once, as its own report states.
+  With no fresh report, its registration's label states it.
   A worker that states no such number is not bound by that limit.
 
 - **One test: each worker by itself.**
@@ -339,9 +340,9 @@ A load limit has these keys:
 | `limit` | The most for one worker. | A number above 0, `signal.<name>` or `load.max_running`. | Required |
 | `metrics` | What is measured against the limit. | At least one metric. | Required |
 | `metrics[].name` | One value of a worker, or of the request. | One name of the table below. | Required |
-| `metrics[].multiplier` | What one unit of that value counts. | A number above 0. | `1` |
-| `reopen_at_percent` | A worker that reached the limit is overloaded until its load has fallen to this percent of it and is under the limit. | Above 0, at most 100. | `100` |
-| `headroom_percent` | The percent of the limit that is kept free. | 0 to under 100. | `0` |
+| `metrics[].multiplier` | What one unit of that value counts. | A number above 0, at most 1e15. | `1` |
+| `reopen_at_percent` | A worker that reached the limit is overloaded until its load has fallen to this percent of it and is under the limit. | A whole number from 1 to 100. | `100` |
+| `headroom_percent` | The percent of the limit that is kept free. | A whole number from 0 to 99. | `0` |
 
 Small examples for the two percents:
 
@@ -1098,11 +1099,10 @@ The interfaces that a gateway or a plugin builds on stay.
 |---|---|---|
 | Who asks whether a worker is overloaded | Three filters, `not-overloaded`, `has-capacity` and `has-room`, and a binding's `overload` block. | One filter, `has-capacity`. |
 | Where the numbers stand | The gateway's flags or a worker's registration, a rule of `has-room`, and a load limit. | Load limits. Today's two defaults stay built in where a spec writes no limit on a load. |
-| A load limit's form | A map `used` of value name to multiplier, against `capacity_per_worker`, for a `pool`. | A `limit` and a list `metrics`, each a `name` and a `multiplier`, written by role. |
 | A load limit's test | The scheduler adds a pool's workers up, and a filter judges one worker. | One test: each worker by itself. The scheduler holds a request while every worker is overloaded. |
 | A role with two load limits | Requests wait once the role's workers reach a limit together. A limit that few workers reach makes nobody wait. | Each worker is judged under each of its limits, and one that reaches either is overloaded. Requests can wait that never waited. |
 | Load limits and a scheduler | Each needs the other. | Load limits may stand with no scheduler. |
-| Shares of a load limit | Numbers from 0 to 1: `reopen`, 0.9 by default, and `headroom`. | Percents: `reopen_at_percent`, 100 by default, and `headroom_percent`. A written 90 keeps main's rest. |
+| Where a load limit reopens by default | At `reopen_at_percent: 90`. | At `reopen_at_percent: 100`. A written 90 keeps main's rest. |
 | `scheduler.mode` | A scheduler only counts until `mode: enforce` is written. | A scheduler that is written holds requests. |
 | Room for a higher queue | `reserved_share`, written on the queue that gains. | `limit_percent`, written on the queue that is limited. |
 | `starvation_threshold_ms` | Two jobs: it lets a queue's first request go ahead, and every order but `fifo` needs it. | One job, the first. Half of `timeout_ms` bounds the passing inside a queue. |

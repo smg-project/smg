@@ -374,7 +374,7 @@ fn a_controllers_catalog_takes_limits_and_keeps_one_refusal() {
     // halves run.
     let lined = |mode: &str| {
         json!({
-            "load_limits": [{ "used": { "sent.requests": 1.0 }, "capacity_per_worker": 4.0 }],
+            "load_limits": { "single": [{ "limit": 4.0, "metrics": [{ "name": "sent.requests" }] }] },
             "scheduler": {
                 "mode": mode,
                 "retry_after_s": { "min": 1, "max": 2 },

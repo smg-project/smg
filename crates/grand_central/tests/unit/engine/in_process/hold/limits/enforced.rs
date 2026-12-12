@@ -63,7 +63,8 @@ fn over_a_budget(answer: &Result<(), Unplaced>) -> bool {
 fn a_single_request_over_a_budget_takes_no_ticket_and_no_room() {
     // Two workers of one send each: the load limit's ceiling is two. The
     // budget is two requests a minute as well.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&enforcing(stock("round_robin"), load_limits, 4, 2));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -97,10 +98,10 @@ fn a_single_request_over_a_budget_takes_no_ticket_and_no_room() {
 fn a_pair_over_a_budget_takes_no_ticket_and_no_room() {
     // Two prefills of one send each, and two decodes of four: the
     // prefills' load limit holds two pairs. The budget is two pairs a minute.
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&enforcing(presets, load_limits, 4, 2));
     let sides = Sides::two();
@@ -150,10 +151,10 @@ fn shed_over_a_budget(decision: &Decision) -> bool {
 /// decision once the budget is spent.
 #[test]
 fn a_pair_over_a_budget_is_shed_by_a_call_that_passes_no_hold() {
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&enforcing(presets, load_limits, 4, 3));
     let sides = Sides::two();
@@ -218,7 +219,8 @@ fn a_pair_over_a_budget_is_shed_by_a_call_that_passes_no_hold() {
 async fn a_tickets_turn_is_not_judged_again_and_any_other_ticket_is_a_new_arrival() {
     // Two workers of one send each: the load limit's ceiling is two. The
     // budget is three requests a minute.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&enforcing(stock("round_robin"), load_limits, 4, 3));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -266,7 +268,8 @@ async fn a_tickets_turn_is_not_judged_again_and_any_other_ticket_is_a_new_arriva
 async fn a_turn_behind_an_apply_that_renames_the_admission_is_charged_once() {
     // Two workers of one send each: the load limit's ceiling is two. The
     // budget is three requests a minute.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&enforcing(stock("round_robin"), load_limits.clone(), 4, 3));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -315,10 +318,10 @@ async fn a_turn_behind_an_apply_that_renames_the_admission_is_charged_once() {
 #[test]
 fn a_pair_a_controller_asks_for_over_a_budget_takes_no_ticket() {
     // Two prefills of one send each: the prefills' load limit holds two pairs.
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&enforcing(presets, load_limits, 4, 3));
     let sides = Sides::two();
@@ -347,7 +350,8 @@ fn a_pair_a_controller_asks_for_over_a_budget_takes_no_ticket() {
 async fn a_ticket_that_waits_through_an_apply_that_renames_the_admission_is_charged_once() {
     // Two workers of one send each: the load limit's ceiling is two. The
     // budget is three requests a minute.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&enforcing(stock("round_robin"), load_limits.clone(), 4, 3));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -396,10 +400,10 @@ async fn a_ticket_that_waits_through_an_apply_that_renames_the_admission_is_char
 fn a_held_pair_a_controller_asks_for_again_with_its_ticket_is_charged_once() {
     // Two prefills of one send each: the prefills' load limit holds two pairs.
     // The budget is three requests a minute.
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&enforcing(presets, load_limits, 4, 3));
     let sides = Sides::two();
@@ -443,7 +447,8 @@ fn a_held_pair_a_controller_asks_for_again_with_its_ticket_is_charged_once() {
 fn a_held_request_a_controller_asks_for_again_with_its_ticket_is_charged_once() {
     // Two workers of one send each: the load limit's ceiling is two. The
     // budget is three requests a minute.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&enforcing(stock("round_robin"), load_limits, 4, 3));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -490,7 +495,8 @@ fn another_gateways_ticket_leaves_a_request_a_new_arrival_at_the_limits() {
     // Two workers of one send each: the load limit's ceiling is two. The
     // budget is six requests a minute, so a charge shows as one more
     // passed.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&enforcing(stock("round_robin"), load_limits, 4, 6));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));

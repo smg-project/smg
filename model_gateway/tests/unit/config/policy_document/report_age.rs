@@ -16,11 +16,16 @@ fn gateway(age_ms: u64) -> RouterConfig {
         "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
         "admissions": {
             "batch": {
-                "load_limits": [
-                    { "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-                    { "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 4 },
-                    { "used": { "load.running": 1 }, "capacity_per_worker": 4 }
-                ],
+                "load_limits": {
+                    "single": [
+                        { "limit": 4, "metrics": [{ "name": "sent.requests" }] },
+                        {
+                            "limit": 4,
+                            "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }]
+                        },
+                        { "limit": 4, "metrics": [{ "name": "load.running" }] }
+                    ]
+                },
                 "scheduler": {
                     "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
@@ -76,7 +81,7 @@ fn startup_warns_once_per_affected_limit_with_both_values() {
     let lines = warnings(&gateway(5_000), None);
     assert_eq!(lines.len(), 2, "{lines:?}");
     for (index, line) in [1, 2].into_iter().zip(lines) {
-        let path = format!("admissions.batch.load_limits[{index}]");
+        let path = format!("admissions.batch.load_limits.single[{index}]");
         assert!(line.contains(&path), "{line}");
         assert!(line.contains("view.max_report_age_ms (5000 ms)"), "{line}");
         assert!(

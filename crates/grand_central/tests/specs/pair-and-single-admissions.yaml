@@ -1,6 +1,6 @@
 # One model served two ways, beside two admissions that no binding names:
-# one reads the pools of a pair's two sides, and the other a single
-# worker's one pool. Both admissions are off.
+# one reads the prefill and decode roles, and the other the single role.
+# Both admissions are off.
 apiVersion: smg.policy/v1
 generation: 1
 view:
@@ -23,12 +23,12 @@ plans:
 admissions:
   pairs:
     load_limits:
-      - pool: prefill
-        used: { load.queued: 1, sent.requests: 1 }
-        capacity_per_worker: 4
-      - pool: decode
-        used: { sent.requests: 1 }
-        capacity_per_worker: 8
+      prefill:
+        - limit: 4
+          metrics: [{ name: load.queued }, { name: sent.requests }]
+      decode:
+        - limit: 8
+          metrics: [{ name: sent.requests }]
     scheduler:
       retry_after_s: { min: 10, max: 30 }
       queues:
@@ -37,8 +37,9 @@ admissions:
           timeout_ms: 60000
   singles:
     load_limits:
-      - used: { load.queued: 1, sent.requests: 1 }
-        capacity_per_worker: 4
+      single:
+        - limit: 4
+          metrics: [{ name: load.queued }, { name: sent.requests }]
     scheduler:
       retry_after_s: { min: 5, max: 15 }
       queues:

@@ -70,7 +70,7 @@ A binding that names the admission switches both on.
 The spec writes only the words that it needs: [Admissions](policy-spec.md#admissions) shows the block with every word.
 
 An older spec may write words that left this block: it is refused at the first of them, one word at a time.
-[The field reference](spec-field-reference.md#the-seven-words-of-the-old-layout) says where each went.
+[The field reference](spec-field-reference.md#the-six-words-of-the-old-layout) says where each went.
 
 An SMG gateway runs this spec: start it with `--grand-central on --policy-spec FILE`.
 Under a controller the spec goes to the controller instead: [Several gateways](#several-gateways) says how.
