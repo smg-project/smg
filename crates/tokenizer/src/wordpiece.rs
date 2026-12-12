@@ -551,8 +551,8 @@ impl WordPieceEncoder {
     /// marks does not part them, a kept ASCII byte does). The table of
     /// `known` answers the first two under every rule set, a character it
     /// does not hold (itself, or by rule), and for the rules its entries are
-    /// for, what the rules make of a character it holds. Returns where the
-    /// next read starts.
+    /// for, what the rules make of a character it holds; the rest goes to
+    /// `general_path`. Returns where the next read starts.
     fn beyond_ascii(
         &self,
         text: &str,
@@ -607,7 +607,7 @@ impl WordPieceEncoder {
             self.unstripped(c, run);
             return next;
         }
-        self.unknown(text, at, c, entry, segment, run)
+        self.general_path(text, at, c, entry, segment, run)
     }
 
     /// A character beyond ASCII under rules without the strip, which the
@@ -649,14 +649,15 @@ impl WordPieceEncoder {
         });
     }
 
-    /// Under the strip, what the table of `known` does not answer for `c`,
-    /// the character at `at`, of the entry `entry`: one of
-    /// `known::ALONE_IN_RUN` alone in its run, one of `known::STARTERS`, one
-    /// that leaves one character where the lowercase is off, or a run. Kept
-    /// out of the pass, so that the pass reads ASCII as it does without the
-    /// table. Returns where the next read starts.
+    /// The general path, under the strip, for what the table of `known`
+    /// does not answer of `c`, the character at `at`, of the entry `entry`:
+    /// one of `known::ALONE_IN_RUN` alone in its run, one of
+    /// `known::STARTERS`, one that leaves one character where the lowercase
+    /// is off, or else the run from `c` on, normalized whole. Kept out of the
+    /// pass, so that the pass reads ASCII as it does without the table.
+    /// Returns where the next read starts.
     #[inline(never)]
-    fn unknown(
+    fn general_path(
         &self,
         text: &str,
         at: usize,
