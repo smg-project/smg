@@ -672,7 +672,14 @@ fn report_into(
     let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
         return false;
     };
-    let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
+    let (mut load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
+    let expected = stated_ranks(&worker.metadata().spec);
+    let whole_single = report.loads.len() == 1
+        && report.dp_rank_count <= 1
+        && report.loads[0].sampled_at.is_none();
+    if expected > 1 && !whole_single && report.loads.len() < expected {
+        load.mark_partial();
+    }
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;
     true

@@ -10,7 +10,7 @@
 //! what they build, and [`RequestFacts::affinity_at`], which reads one
 //! row through a feed. The view names nothing of this module.
 
-use super::view::{AffinityFacts, AffinityHolder, AffinityRows, RequestFacts};
+use super::view::{AffinityFacts, AffinityHolder, AffinityRows, RequestFacts, SpillStats};
 
 /// A forward cursor over a list its host keeps ascending by row, for one
 /// pass that asks its rows in order: a read is a compare, and each entry is
@@ -106,6 +106,16 @@ impl Feed<'_> {
         match self {
             Self::Column(_) => None,
             Self::Named(named) => named.mean_in_flight,
+        }
+    }
+
+    /// The pool-level spill baselines the engine set behind a draw
+    /// (`AffinityRows::drawn_spill`): the rows named carry them, a column
+    /// carries none.
+    pub(crate) fn drawn_spill(self) -> Option<SpillStats> {
+        match self {
+            Self::Column(_) => None,
+            Self::Named(named) => named.drawn_spill.copied(),
         }
     }
 

@@ -249,6 +249,7 @@ pub fn load_row() -> &'static [&'static str] {
             report_age_ms,
             source,
             max_running,
+            partial_ranks,
         }
     )
 }

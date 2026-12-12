@@ -48,8 +48,8 @@ use crate::{
         explain::shadow::SHADOW_FLOOR,
         sticky_sessions::{self, Claim, SessionRule, SessionTable, SessionVerdict},
         view::{
-            mean_in_flight, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
-            PoolFacts, RequestFacts, Session, WorkerId,
+            spill_cutoff, spill_stats_with, AffinityRows, Candidate, Constraints, LoadReportCutoff,
+            Phase, PoolFacts, RequestFacts, Session, SpillStats, WorkerId,
         },
         warm_up::WarmUpRule,
     },
@@ -707,6 +707,13 @@ pub trait Scorer: Lifecycle + Debug {
         None
     }
 
+    /// Maximum age (in milliseconds) of backend load reports accepted by this
+    /// stage, when wrapped under a profile-configured limit.
+    #[doc(hidden)]
+    fn load_report_max_age_ms(&self) -> Option<u64> {
+        None
+    }
+
     /// As [`Filter::refuses_by_reports`], for a scorer.
     fn refuses_by_reports(&self) -> bool {
         true
@@ -1354,6 +1361,15 @@ impl Profile {
     fn weighs_every_holder(&self) -> bool {
         let mut scorers = self.scorers.iter();
         scorers.any(|stage| stage.scorer.weighs_every_holder())
+    }
+
+    /// Report age cap declared by this profile's scorers, read by
+    /// `order_joined` when computing drawn-row spill baselines.
+    fn spill_max_age_ms(&self) -> Option<u64> {
+        self.scorers
+            .iter()
+            .filter_map(|stage| stage.scorer.load_report_max_age_ms())
+            .min()
     }
 
     /// The cap of each list of rows a host names in the affinity column's
@@ -2447,7 +2463,7 @@ impl Buffers {
     }
 
     /// The rows a host named join the rows kept, which a picker drew
-    /// ([`join_named`]): the drawn rows' mean in flight comes back.
+    /// ([`join_named`]): the drawn rows' spill baselines come back.
     #[inline(always)]
     fn join_named(
         &mut self,
@@ -2455,8 +2471,9 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-    ) -> f32 {
-        join_named(facts, named, candidates, keep, &mut self.kept)
+        max_age_ms: Option<u64>,
+    ) -> SpillStats {
+        join_named(facts, named, candidates, keep, &mut self.kept, max_age_ms)
     }
 
     /// [`Self::join_named`] for a host that may ask to be asked again
@@ -2468,8 +2485,9 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-    ) -> Option<f32> {
-        join_or_none(facts, named, candidates, keep, &mut self.kept)
+        max_age_ms: Option<u64>,
+    ) -> Option<SpillStats> {
+        join_or_none(facts, named, candidates, keep, &mut self.kept, max_age_ms)
     }
 
     /// The rows kept that `keep` keeps, by their numbers: the others leave.
@@ -5572,27 +5590,40 @@ fn draws_first(profile: &Profile) -> bool {
         && (profile.picker.joined_by_named() || !profile.weighs_every_holder())
 }
 
+/// Drawn-row spill baselines captured before named rows join `kept`.
+#[inline(always)]
+fn drawn_spill_stats(
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    kept: &[u32],
+    max_age_ms: Option<u64>,
+) -> SpillStats {
+    let cut = spill_cutoff(facts.now_micros, max_age_ms);
+    spill_stats_with(facts, candidates, kept, |c| cut.load(c))
+}
+
 /// The rows a host named join the rows a picker drew
 /// ([`Picker::joined_by_named`]): each named row every filter keeps is
 /// pushed behind the draw, none twice, the holders before the warming rows.
-/// Returns the mean in flight of the rows drawn, which the spill gate reads
-/// in place of the mean of the rows handed. A named row past the pool names
-/// no candidate and is passed over.
+/// Returns the spill baselines of the rows drawn, which the spill gate reads
+/// in place of the baselines of the rows handed. A named row past the pool
+/// names no candidate and is passed over.
 fn join_named(
     facts: &RequestFacts<'_>,
     named: &AffinityRows<'_>,
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-) -> f32 {
-    let mean = mean_in_flight(facts, candidates, kept);
+    max_age_ms: Option<u64>,
+) -> SpillStats {
+    let stats = drawn_spill_stats(facts, candidates, kept, max_age_ms);
     let holders = named.holders.iter().map(|holder| holder.row);
     for row in holders.chain(named.warming.iter().copied()) {
         if !kept.contains(&row) && candidates.get(row as usize).is_some_and(&mut *keep) {
             kept.push(row);
         }
     }
-    mean
+    stats
 }
 
 /// [`join_named`] for a host that may ask to be asked again
@@ -5611,8 +5642,9 @@ fn join_or_none(
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-) -> Option<f32> {
-    let mean = mean_in_flight(facts, candidates, kept);
+    max_age_ms: Option<u64>,
+) -> Option<SpillStats> {
+    let stats = drawn_spill_stats(facts, candidates, kept, max_age_ms);
     let drawn = kept.len();
     for holder in named.holders {
         let row = holder.row;
@@ -5628,7 +5660,7 @@ fn join_or_none(
             kept.push(row);
         }
     }
-    Some(mean)
+    Some(stats)
 }
 
 /// Whether a row of `kept` is a holder `named` names: the draw itself kept
@@ -5723,17 +5755,19 @@ fn order_joined<const AGAIN: bool>(
     buf: &mut Buffers,
     out: &mut Targets,
 ) {
-    let mean = if AGAIN {
-        let Some(mean) = buf.join_or_none(after, &named, candidates, keep) else {
+    let max_age_ms = profile.spill_max_age_ms();
+    let stats = if AGAIN {
+        let Some(stats) = buf.join_or_none(after, &named, candidates, keep, max_age_ms) else {
             return;
         };
-        mean
+        stats
     } else {
-        buf.join_named(after, &named, candidates, keep)
+        buf.join_named(after, &named, candidates, keep, max_age_ms)
     };
     let joined = RequestFacts {
         named: Some(AffinityRows {
-            mean_in_flight: Some(mean),
+            mean_in_flight: Some(stats.avg_local),
+            drawn_spill: Some(&stats),
             ..named
         }),
         ..*after
@@ -9395,6 +9429,7 @@ fn debug_assert_named(facts: &RequestFacts<'_>, pool: &[Candidate]) {
         facts.named.is_none_or(|named| {
             facts.affinity.is_empty()
                 && named.mean_in_flight.is_none()
+                && named.drawn_spill.is_none()
                 && named.holders.is_sorted_by(|a, b| a.row < b.row)
                 && named.holders.last().is_none_or(|holder| under(holder.row))
                 && named.warming.is_sorted_by(|a, b| a < b)

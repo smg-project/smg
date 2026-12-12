@@ -4348,6 +4348,7 @@ impl Table {
             mean_in_flight: None,
             tree: None,
             cap: Cap::Unsaid,
+            drawn_spill: None,
         }
     }
 

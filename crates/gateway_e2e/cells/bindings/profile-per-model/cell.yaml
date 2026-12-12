@@ -37,11 +37,12 @@ script:
               status, one a line. Then write three tests: one for an empty file,
               one for a file with a bad line, and one for a file of ten lines.
 
-  # Now `code-1` is the busy one, and the repeats return to it all the same.
-  - state_load: { worker: code-1, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  # Now `code-1` is busier than `code-2` (under the spill gate, with no waiting
+  # queue), and the repeats return to it all the same.
+  - state_load: { worker: code-1, load: { num_running_reqs: 2, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - state_load: { worker: code-2, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
-      gateway_reads: { worker: code-1, waiting: 4 }
+      gateway_reads: { worker: code-1, running: 2 }
   - until:
       gateway_reads: { worker: code-2, running: 0, waiting: 0 }
   - send:

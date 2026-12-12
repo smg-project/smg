@@ -1350,6 +1350,7 @@ fn a_shadow_runs_beside_the_rows_a_requests_host_named() {
         mean_in_flight: None,
         tree: Some(TreeMatch::head(matched, 256)),
         cap: Cap::Unsaid,
+        drawn_spill: None,
     };
     let mut asked = request(7);
     asked.facts.named = Some(named(&holders[..1], 64));

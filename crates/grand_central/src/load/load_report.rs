@@ -49,7 +49,6 @@ pub(crate) fn sampled_row(
     sampled_at: Instant,
     source: SignalSource,
 ) -> (LoadRow, Instant) {
-    let mut oldest = None;
     let mut running: i64 = 0;
     let mut queued: i64 = 0;
     let mut uncached: i64 = 0;
@@ -60,6 +59,7 @@ pub(crate) fn sampled_row(
     let complete = report.lists_every_rank();
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
+    let mut oldest: Option<Instant> = None;
     for rank in &report.loads {
         let own = rank.sampled_at.unwrap_or(sampled_at);
         oldest = Some(own.min(oldest.unwrap_or(own)));
@@ -89,6 +89,11 @@ pub(crate) fn sampled_row(
         live_rate = prefill_rate.unwrap_or(0.0);
     }
     let ranks = report.loads.len().max(1) as f64;
+    let rank_complete = if report.loads.is_empty() {
+        report.dp_rank_count <= 0
+    } else {
+        complete
+    };
     let row = LoadRow {
         running: narrow(running),
         queued: narrow(queued),
@@ -108,6 +113,7 @@ pub(crate) fn sampled_row(
         report_age_ms: 0,
         source,
         max_running: narrow(max_running),
+        partial_ranks: !rank_complete,
     };
     (row, oldest.unwrap_or(sampled_at))
 }

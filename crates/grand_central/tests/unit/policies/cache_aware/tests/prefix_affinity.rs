@@ -27,12 +27,21 @@ fn the_affinity_pass_reads_a_kept_rows_entry_once() {
     let reads = std::cell::Cell::new(0u32);
     let mut out = [0.0; 2];
     let feed = Feed::Column(&column);
-    affinity(None).rank(&facts, &rows, &kept(2), &mut out, feed, || {
-        |i: u32| {
-            reads.set(reads.get() + 1);
-            column[i as usize]
-        }
-    });
+    affinity(None).rank(
+        &facts,
+        &rows,
+        &kept(2),
+        &mut out,
+        feed,
+        None,
+        |c| c.load.as_ref(),
+        || {
+            |i: u32| {
+                reads.set(reads.get() + 1);
+                column[i as usize]
+            }
+        },
+    );
     assert_eq!(out, [0.5, 1.0], "the deeper holder leads");
     assert_eq!(reads.get(), 2, "one read a kept row");
 }
@@ -781,4 +790,735 @@ fn behind_a_draw_the_prefix_stage_scores_as_the_whole_pass_does() {
     }
     // The rounds reach every score.
     assert!(reached.iter().all(|&rounds| rounds > 300), "{reached:?}");
+}
+
+fn with_report(
+    mut held: Held,
+    running: u32,
+    queued: u32,
+    waiting_uncached_tokens: u32,
+    sampled_at_micros: u64,
+) -> Held {
+    held.0.load = Some(LoadRow {
+        running,
+        queued,
+        waiting_uncached_tokens,
+        ..LoadRow::default()
+    });
+    held.0.load_sampled_at_micros = sampled_at_micros;
+    held
+}
+
+/// Multi-replica dilution: a holder with zero local in-flight count still
+/// spills when its fresh backend report shows high concurrency across replicas.
+#[test]
+fn a_holder_loaded_across_replicas_spills_from_reported_concurrency() {
+    let now = 10_000_000;
+    let pool = [
+        with_report(candidate(0, 0, 8), 20, 0, 0, now - 100_000),
+        with_report(candidate(1, 0, 0), 0, 0, 0, now - 100_000),
+        with_report(candidate(2, 0, 0), 0, 0, 0, now - 100_000),
+        with_report(candidate(3, 0, 0), 0, 0, 0, now - 100_000),
+    ];
+    let request = RequestFacts {
+        now_micros: now,
+        ..facts(16)
+    };
+    assert_eq!(
+        scores(&affinity(None), &request, &pool),
+        vec![0.0, 0.5, 0.5, 0.5],
+        "reported concurrency of 20 vs mean 5 spills the holder even with local=0"
+    );
+}
+
+/// Queue spill gate: excess waiting token-work past max(held_tokens, 1024)
+/// spills below the count floor, while uniform queues and reqs-only fallback
+/// follow the same token floor.
+#[test]
+fn waiting_queue_gate_spills_excess_backlog_and_preserves_uniform_pools() {
+    let now = 10_000_000;
+    let request = RequestFacts {
+        now_micros: now,
+        prompt_tokens: 4_096,
+        ..facts(16)
+    };
+
+    // Holder holds 16 blocks = 256 tokens (< 1024 floor) and queues 1,500 tokens vs idle peer.
+    let excess = [
+        with_report(candidate(0, 1, 16), 1, 1, 1_500, now - 50_000),
+        with_report(candidate(1, 1, 0), 1, 0, 0, now - 50_000),
+    ];
+    assert_eq!(
+        scores(&affinity(None), &request, &excess),
+        vec![0.0, 0.5],
+        "1,500 waiting tokens over idle peer exceeds 1,024 floor"
+    );
+
+    // Holder holds 128 blocks = 2,048 tokens (> 1,500 waiting tokens): keeps affinity.
+    let deep_prefix = [
+        with_report(candidate(0, 1, 128), 1, 1, 1_500, now - 50_000),
+        with_report(candidate(1, 1, 0), 1, 0, 0, now - 50_000),
+    ];
+    assert_eq!(
+        scores(&affinity(None), &request, &deep_prefix),
+        vec![1.0, 0.5],
+        "held prefix of 2,048 tokens absorbs 1,500 waiting tokens"
+    );
+
+    // Uniformly queued pool: excess is 0, so affinity stays intact.
+    let uniform = [
+        with_report(candidate(0, 1, 16), 1, 4, 8_000, now - 50_000),
+        with_report(candidate(1, 1, 0), 1, 4, 8_000, now - 50_000),
+    ];
+    assert_eq!(
+        scores(&affinity(None), &request, &uniform),
+        vec![1.0, 0.5],
+        "uniformly queued pool does not thrash cache affinity"
+    );
+
+    // Reqs-only backend (waiting_uncached_tokens == 0): queued=2 prices at 2,048 tokens.
+    let reqs_only = [
+        with_report(candidate(0, 1, 16), 1, 2, 0, now - 50_000),
+        with_report(candidate(1, 1, 0), 1, 0, 0, now - 50_000),
+    ];
+    assert_eq!(
+        scores(&affinity(None), &request, &reqs_only),
+        vec![0.0, 0.5],
+        "reqs-only queued=2 prices as 2,048 tokens and spills over 1,024 floor"
+    );
+}
+
+/// Decode requests do not widen the queue spill floor by held prefix tokens.
+#[test]
+fn decode_phase_does_not_widen_queue_gate_by_held_prefix() {
+    let now = 10_000_000;
+    let pool = [
+        with_report(candidate(0, 1, 128), 1, 1, 1_500, now - 50_000),
+        with_report(candidate(1, 1, 0), 1, 0, 0, now - 50_000),
+    ];
+    let prefill = RequestFacts {
+        now_micros: now,
+        prompt_tokens: 4_096,
+        phase: Phase::Prefill,
+        ..facts(16)
+    };
+    let decode = RequestFacts {
+        phase: Phase::Decode,
+        ..prefill
+    };
+    assert_eq!(scores(&affinity(None), &prefill, &pool), vec![1.0, 0.5]);
+    assert_eq!(
+        scores(&affinity(None), &decode, &pool),
+        vec![0.0, 0.5],
+        "decode ignores held_tokens in queue gate and spills at 1,500 > 1,024"
+    );
+}
+
+/// Reports older than SPILL_REPORT_MAX_AGE_MS (6 s) fall back to local
+/// in-flight counts (while 5 s idle heartbeats remain fresh), and a stricter
+/// profile age limit applies to score, score_front, and said alike.
+#[test]
+fn stale_reports_fall_back_to_local_and_profile_age_limit_governs_said() {
+    use crate::stages::scorers::with_load_report_age_limit;
+
+    let now = 10_000_000;
+    // 5.0 s old report: still fresh under the 6 s spill cap (covers 5 s idle
+    // heartbeat backoff), so reported load trips the gate.
+    let heartbeat_pool = [
+        with_report(candidate(0, 0, 8), 20, 4, 8_000, now - 5_000_000),
+        with_report(candidate(1, 0, 0), 0, 0, 0, now - 5_000_000),
+    ];
+    let request = RequestFacts {
+        now_micros: now,
+        ..facts(16)
+    };
+    assert_eq!(
+        scores(&affinity(None), &request, &heartbeat_pool),
+        vec![0.0, 0.5],
+        "5 s report stays fresh under the 6 s spill cap"
+    );
+
+    // 6.5 s old report: stale for the 6 s spill cap, so local=0 keeps affinity.
+    let stale_pool = [
+        with_report(candidate(0, 0, 8), 20, 4, 8_000, now - 6_500_000),
+        with_report(candidate(1, 0, 0), 0, 0, 0, now - 6_500_000),
+    ];
+    assert_eq!(
+        scores(&affinity(None), &request, &stale_pool),
+        vec![1.0, 0.5],
+        "report older than 6 s falls back to local in_flight"
+    );
+
+    // 1.0 s old report: fresh under 2 s, but stale under a 500 ms profile cutoff.
+    // Under the 1 s report (waiting_uncached_tokens=4096 on holder), the queue
+    // gate would spill the holder (margin_held=false). Under the 500 ms cutoff,
+    // the report is dropped and local=[12, 0] keeps the holder only through the
+    // priced prefix margin (avg=6, swing limit=11 < 12 <= priced limit=22).
+    let params = PrefixAffinityParams {
+        spill: Some(SpillParams {
+            rel: Some(1.1),
+            abs: Some(64),
+            prefix_margin_tokens: Some(8),
+            ..SpillParams::default()
+        }),
+        ..PrefixAffinityParams::default()
+    };
+    let wrapped = with_load_report_age_limit(
+        PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16))),
+        Some(500),
+    );
+    let age_pool = [
+        with_report(candidate(0, 12, 8), 12, 4, 4_096, now - 1_000_000),
+        with_report(candidate(1, 0, 0), 0, 0, 0, now - 1_000_000),
+    ];
+    let (rows, column) = (rows(&age_pool), column(&age_pool));
+    let req = RequestFacts {
+        now_micros: now,
+        affinity: &column,
+        ..facts(16)
+    };
+    let mut out = [0.0; 2];
+    forget_prefix_pass();
+    wrapped.score(&req, &rows, &[0, 1], &mut out);
+    assert_eq!(
+        out,
+        [1.0, 0.5],
+        "500 ms cutoff drops 1 s report so holder stays under priced local margin"
+    );
+    assert!(
+        wrapped.said(&req, &rows, 0).margin_held,
+        "said must apply the same 500 ms cutoff; ignoring it would fail on the stale queue"
+    );
+}
+
+/// Mixed reporting fleets separate reported and local baselines, and judge
+/// reporting candidates against both when any peer lacks a fresh report.
+#[test]
+fn mixed_reporting_fleet_separates_reported_and_local_baselines() {
+    let now = 10_000_000;
+    // Worker 0 reports running=11 (local=11); worker 1 has no report (local=0).
+    // avg_reported = 11, avg_local = 5.5 -> swing limit = 10 (< 11) -> spills.
+    let pool = [
+        with_report(candidate(0, 11, 8), 11, 0, 0, now - 50_000),
+        candidate(1, 0, 0),
+    ];
+    let request = RequestFacts {
+        now_micros: now,
+        ..facts(16)
+    };
+    assert_eq!(
+        scores(&affinity(None), &request, &pool),
+        vec![0.0, 0.5],
+        "mixed fleet still spills reporting holder loaded above local mean"
+    );
+}
+
+/// Completed bursts drop out immediately as `in_flight` decrements: six
+/// requests running at the sample with six older local requests still in
+/// flight read `eff = max(6, 6) = 6` rather than double-counting completed
+/// dispatches into a false spill.
+#[test]
+fn completed_bursts_do_not_trigger_false_spill_while_older_requests_remain_in_flight() {
+    let now = 10_000_000;
+    // Worker 0 had 6 running at the sample and still has 6 in flight locally
+    // (after an additional burst already finished); peer is idle.
+    // eff = max(6, 6) = 6, avg_reported = 3, swing limit = 7 -> keeps affinity.
+    let pool = [
+        with_report(candidate(0, 6, 8), 6, 0, 0, now - 100_000),
+        with_report(candidate(1, 0, 0), 0, 0, 0, now - 100_000),
+    ];
+    let req = RequestFacts {
+        now_micros: now,
+        ..facts(16)
+    };
+    assert_eq!(
+        scores(&affinity(None), &req, &pool),
+        vec![1.0, 0.5],
+        "eff = max(local=6, reported=6) stays under swing limit 7"
+    );
+}
+
+/// Partial DP reports stay out of pool baselines (`min_backlog`, `avg_reported`)
+/// so they cannot lower the pool's minimum backlog to zero, while complete
+/// reports enter the baseline.
+#[test]
+fn partial_dp_reports_do_not_lower_pool_baseline() {
+    let now = 10_000_000;
+    let req = RequestFacts {
+        now_micros: now,
+        ..facts(16)
+    };
+
+    // Holder (worker 0) has 2,000 queued tokens; peer (worker 1) reports 0
+    // queued tokens on a partial DP report (only 1 of 4 ranks). Because the
+    // partial peer is excluded from `min_backlog`, the pool's minimum backlog
+    // stays at worker 0's 2,000 (excess 0), so the holder keeps affinity.
+    let mut partial_peer = with_report(candidate(1, 0, 0), 0, 0, 0, now - 50_000);
+    partial_peer.0.load.as_mut().expect("load").mark_partial();
+    let pool_with_partial = [
+        with_report(candidate(0, 1, 8), 1, 2, 2_000, now - 50_000),
+        partial_peer,
+    ];
+    assert_eq!(
+        scores(&affinity(None), &req, &pool_with_partial),
+        vec![1.0, 0.5],
+        "partial idle DP peer must not lower min_backlog to 0 and spill holder"
+    );
+
+    // Same setup with a complete whole-worker idle peer lowers min_backlog to 0
+    // and spills the 2,000-token queued holder.
+    let pool_with_complete = [
+        with_report(candidate(0, 1, 8), 1, 2, 2_000, now - 50_000),
+        with_report(candidate(1, 0, 0), 0, 0, 0, now - 50_000),
+    ];
+    assert_eq!(
+        scores(&affinity(None), &req, &pool_with_complete),
+        vec![0.0, 0.5],
+        "complete idle peer lowers min_backlog to 0 and spills holder"
+    );
+
+    // Conversely, a busy partial holder whose reported rank is fresh still
+    // spills against a complete fresh idle peer.
+    let mut busy_partial = with_report(candidate(0, 1, 8), 1, 2, 2_000, now - 50_000);
+    busy_partial.0.load.as_mut().expect("load").mark_partial();
+    let pool_busy_partial = [
+        busy_partial,
+        with_report(candidate(1, 0, 0), 0, 0, 0, now - 50_000),
+    ];
+    assert_eq!(
+        scores(&affinity(None), &req, &pool_busy_partial),
+        vec![0.0, 0.5],
+        "busy partial holder with fresh rank still spills against complete idle peer"
+    );
+}
+
+/// A stale rank's queue summed into a multi-rank `LoadRow` must not spill an
+/// idle holder whose only fresh rank is idle, and a stricter profile
+/// `load_report_max_age_ms` must govern oldest-rank freshness on full-pool
+/// scoring (`score` and `score_front`).
+#[cfg(feature = "in-process")]
+#[test]
+fn stale_rank_queue_does_not_false_spill_and_profile_age_limit_governs_oldest_rank() {
+    use std::time::{Duration, Instant};
+
+    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    use crate::{
+        engine::view::{LoadReportCutoff, Role, SignalSource},
+        load::load_report::{load_row, sampled_row},
+        stages::scorers::with_load_report_age_limit,
+    };
+
+    let origin = Instant::now();
+    let stale_at = origin + Duration::from_secs(1);
+    let fresh_at = origin + Duration::from_secs(10);
+    let decision_now = origin + Duration::from_secs(11);
+
+    // Rank 0 is fresh and idle (10 s); rank 1 went silent 9 s earlier with
+    // 3,000 waiting tokens (1 s). Because `sampled_row` stamps the sum by its
+    // oldest rank, the 6 s spill cap rejects the mixed sum so the holder does
+    // not false-spill.
+    let mixed_report = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(fresh_at),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                num_waiting_uncached_tokens: 0,
+                sampled_at: Some(fresh_at),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 1,
+                num_waiting_reqs: 3,
+                num_waiting_uncached_tokens: 3_000,
+                sampled_at: Some(stale_at),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let (mixed_row, mixed_oldest) =
+        sampled_row(&mixed_report, Role::Single, fresh_at, SignalSource::Poll);
+    assert_eq!(mixed_oldest, stale_at);
+    assert_eq!(
+        load_row(
+            &mixed_report,
+            Role::Single,
+            decision_now,
+            fresh_at,
+            SignalSource::Poll,
+        )
+        .report_age_ms,
+        10_000
+    );
+
+    let mut mixed_holder = candidate(0, 0, 8);
+    mixed_holder.0.load = Some(mixed_row);
+    mixed_holder.0.load_sampled_at_micros = mixed_oldest.duration_since(origin).as_micros() as u64;
+    let six_sec = LoadReportCutoff::new(11_000_000, 6_000);
+    assert!(six_sec.load(&mixed_holder.0).is_none());
+    let mixed_pool = [
+        mixed_holder,
+        with_report(candidate(1, 0, 0), 0, 0, 0, 10_000_000),
+    ];
+    let mixed_req = RequestFacts {
+        now_micros: 11_000_000,
+        ..facts(16)
+    };
+    assert_eq!(
+        scores(&affinity(None), &mixed_req, &mixed_pool),
+        vec![1.0, 0.5],
+        "stale rank queue must not spill an idle holder"
+    );
+
+    // Stricter 500 ms profile cutoff on full-pool scoring: peer has newest rank
+    // 100 ms old and older rank 1,000 ms old. Under 500 ms cutoff, the peer's
+    // oldest rank is stale, so the peer cannot lower `min_backlog` to zero and
+    // falsely spill the holder (which carries 2,000 waiting tokens).
+    let skewed_peer_report = WorkerLoadResponse {
+        dp_rank_count: 2,
+        sampled_at: Some(origin + Duration::from_millis(9_900)),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                sampled_at: Some(origin + Duration::from_millis(9_900)),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                sampled_at: Some(origin + Duration::from_millis(9_000)),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let (skewed_peer_row, skewed_oldest) = sampled_row(
+        &skewed_peer_report,
+        Role::Single,
+        origin + Duration::from_millis(9_900),
+        SignalSource::Poll,
+    );
+    assert_eq!(skewed_oldest, origin + Duration::from_millis(9_000));
+
+    let mut skewed_peer = candidate(1, 0, 0);
+    skewed_peer.0.load = Some(skewed_peer_row);
+    skewed_peer.0.load_sampled_at_micros = skewed_oldest.duration_since(origin).as_micros() as u64;
+    let age_pool = [
+        with_report(candidate(0, 1, 8), 1, 2, 2_000, 9_900_000),
+        skewed_peer,
+    ];
+    let (rows, column) = (rows(&age_pool), column(&age_pool));
+    let req = RequestFacts {
+        now_micros: 10_000_000,
+        affinity: &column,
+        ..facts(16)
+    };
+    let wrapped = with_load_report_age_limit(affinity(None), Some(500));
+    let mut out = [0.0; 2];
+    wrapped.score(&req, &rows, &[0, 1], &mut out);
+    assert_eq!(
+        out,
+        [1.0, 0.5],
+        "500 ms profile cutoff must reject peer's 1 s old rank from lowering min_backlog"
+    );
+    let mut front_out = [0.0; 2];
+    wrapped.score_front(&req, &rows, &[0, 1], &[0, 1], &mut front_out);
+    assert_eq!(
+        front_out,
+        [1.0, 0.5],
+        "score_front must apply the same 500 ms profile cutoff to oldest rank"
+    );
+}
+
+/// Behind a draw (`order_joined`), drawn spill baselines preserve full `u64`
+/// `min_backlog` above `u32::MAX` and do not read a private `LeastLoad` tally.
+#[test]
+fn drawn_spill_baselines_preserve_u64_backlog_and_ignore_private_least_load_tally() {
+    use crate::{
+        engine::{
+            decision::Target,
+            framework::{Binding, Profile, WeightedScorer},
+        },
+        policies::least_load::LeastLoad,
+        stages::pickers::SampledBest,
+        tracking::lease::{Lease, LeaseId, Side},
+    };
+
+    // Huge uniform backlog (> u32::MAX): queued = 4_200_000 -> 4_300_800_000 tokens.
+    let now = 10_000_000;
+    let pool: Vec<Candidate> = (0..20u32)
+        .map(|i| with_report(candidate(i, 0, 0), 0, 4_200_000, 0, now - 50_000).0)
+        .collect();
+    let holders = [holder(0, 8)];
+    let mut profile = Profile::of("drawn".into(), Box::new(SampledBest::new(4)));
+    profile.scorers.push(WeightedScorer::of(
+        Box::new(PrefixAffinity::new(
+            &PrefixAffinityParams::default(),
+            Gates::of(None, None, Some(16)),
+        )),
+        4.0,
+    ));
+    let ll = LeastLoad::new(0.0, 1024, 1000.0);
+    let lease = Lease {
+        id: LeaseId(1),
+        issued_micros: now - 10_000,
+        tokens: 20_000,
+        ..Lease::default()
+    };
+    let target = Target {
+        id: WorkerId(1),
+        ..Target::default()
+    };
+    ll.on_dispatched(&lease, &target, Side::Single, 0);
+    profile.scorers.push(WeightedScorer::of(Box::new(ll), 1.0));
+
+    let engine = Engine::new(
+        vec![profile],
+        vec![Binding::of("*".into(), 0)],
+        1,
+        Needs::default(),
+    );
+    let mut scratch = Scratch::new();
+    let req = RequestFacts {
+        now_micros: now,
+        named: Some(named(&holders, &[], false)),
+        ..facts(16)
+    };
+    let decision = engine.decide(
+        &req,
+        &PoolFacts {
+            pool_size: pool.len() as u32,
+            ..PoolFacts::default()
+        },
+        &pool,
+        &Constraints::default(),
+        &mut scratch,
+    );
+    assert_eq!(
+        decision.pick().expect("routes").targets.as_slice()[0].id,
+        WorkerId(1),
+        "uniform 4.3B-token backlog must not clamp min_backlog to u32::MAX and spill holder 0"
+    );
+}
+
+/// WarmupSlice skips a warming candidate that trips the backend concurrency
+/// or waiting-queue spill gate.
+#[test]
+fn warmup_slice_skips_warming_worker_over_backend_spill_gate() {
+    let now = 10_000_000;
+    let slice = WarmupSlice::new(
+        &WarmupSliceParams {
+            share: Some(1.0),
+            ..WarmupSliceParams::default()
+        },
+        Gates::of(None, None, Some(16)),
+    );
+    let mut warm = with_report(candidate(0, 0, 0), 0, 4, 4_096, now - 50_000);
+    warm.1.indexed_blocks = 0;
+    let mut peer = with_report(candidate(1, 0, 0), 0, 0, 0, now - 50_000);
+    peer.1.indexed_blocks = 1_000;
+    let pool = [warm, peer];
+    let req = RequestFacts {
+        now_micros: now,
+        ..facts(16)
+    };
+    assert_eq!(
+        scores(&slice, &req, &pool),
+        vec![1.0, 1.0],
+        "queued warming worker trips queue spill gate so warmup slice stands neutral"
+    );
+}
+
+/// The packed leaf fast path (`Scorer::score`) matches `rank_general`
+/// (`ReadsLoad::score_with` with `spill_cut = None`) score-for-score and on
+/// `said(..).margin_held`, across sources, phases, pricing modes, block sizes,
+/// and loads spanning below and above the 8-bit packed range.
+#[test]
+fn packed_fast_path_matches_general_scoring_and_margin_held() {
+    let now = 10_000_000u64;
+    let make_stage = |source, rel, prefix_margin_tokens, block_size| {
+        let params = PrefixAffinityParams {
+            source: Some(source),
+            spill: Some(SpillParams {
+                rel,
+                prefix_margin_tokens,
+                ..SpillParams::default()
+            }),
+            ..PrefixAffinityParams::default()
+        };
+        PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(block_size)))
+    };
+    let stages = [
+        make_stage(AffinitySource::Index, None, None, 16),
+        make_stage(AffinitySource::Index, Some(1.1), Some(64), 64),
+        make_stage(AffinitySource::Merged, None, None, 16),
+        make_stage(AffinitySource::Merged, Some(1.2), Some(256), 128),
+    ];
+    let mut state = 0xd1b5_4a32_d192_ed03u64;
+    let mut next = |below: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % below
+    };
+    let mut reached_wide = 0u32;
+    let mut reached_packed = 0u32;
+    for round in 0..2_000u32 {
+        let n = 1 + next(16) as u32;
+        let wide = round % 7 == 0;
+        let mut pool = Vec::with_capacity(n as usize);
+        let mut column = Vec::with_capacity(n as usize);
+        for row in 0..n {
+            let max_load = if wide { 320 } else { 40 };
+            let local = next(max_load) as u32;
+            let running = next(max_load) as u32;
+            let queued = next(if wide { 80 } else { 12 }) as u32;
+            let overlap = if round % 5 == 0 { 0 } else { next(120) as u32 };
+            let predicted = if round % 9 == 0 {
+                next(140) as u32
+            } else {
+                next(u64::from(overlap) + 1) as u32
+            };
+            let mut held = with_report(
+                candidate(row, local, overlap),
+                running,
+                queued,
+                0,
+                now - 50_000,
+            );
+            held.1.predicted_blocks = predicted;
+            pool.push(held.0);
+            column.push(held.1);
+        }
+        if wide {
+            reached_wide += 1;
+        } else {
+            reached_packed += 1;
+        }
+        let kept_rows: Vec<u32> = (0..n).filter(|&r| r == 0 || next(4) != 0).collect();
+        let stage = &stages[round as usize % stages.len()];
+        let req = RequestFacts {
+            now_micros: now,
+            affinity: &column,
+            phase: if round % 4 == 0 {
+                Phase::Decode
+            } else {
+                Phase::Single
+            },
+            prompt_tokens: 16_384,
+            ..facts(64)
+        };
+        let mut packed_out = vec![0.0; kept_rows.len()];
+        let mut general_out = vec![0.0; kept_rows.len()];
+        stage.score(&req, &pool, &kept_rows, &mut packed_out);
+        let packed_margin = stage.said(&req, &pool, kept_rows[0]).margin_held;
+        stage.score_with(&req, &pool, &kept_rows, &mut general_out, |c| {
+            c.load.as_ref()
+        });
+        let general_margin = stage
+            .said_with(&req, &pool, kept_rows[0], |c| c.load.as_ref())
+            .margin_held;
+        assert_eq!(
+            packed_out, general_out,
+            "round {round}: packed vs general scores diverged"
+        );
+        assert_eq!(
+            packed_margin, general_margin,
+            "round {round}: packed vs general margin_held diverged"
+        );
+    }
+    assert!(reached_packed > 1_000 && reached_wide > 200);
+}
+
+/// Empty-column (`facts.affinity.is_empty()`) fast paths (`under_empty_small`,
+/// `pack_empty`, `pack_empty_tail`, `score_packed_empty_queue`, and
+/// `score_packed_empty::<0>`) match `rank_general` score-for-score and on
+/// `ScoreFront` across small, packed, tail, and wide pools.
+#[test]
+fn empty_column_fast_paths_match_general_scoring() {
+    let now = 10_000_000u64;
+    let make_stage = |rel, prefix_margin_tokens| {
+        let params = PrefixAffinityParams {
+            spill: Some(SpillParams {
+                rel,
+                prefix_margin_tokens,
+                ..SpillParams::default()
+            }),
+            ..PrefixAffinityParams::default()
+        };
+        PrefixAffinity::new(&params, Gates::of(Some(&params), None, Some(16)))
+    };
+    let stages = [
+        make_stage(None, None),
+        make_stage(Some(1.1), None),
+        make_stage(Some(1.5), Some(128)),
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |below: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % below
+    };
+    for round in 0..1_200u32 {
+        let n = if round % 3 == 0 {
+            1 + next(16) as u32
+        } else {
+            17 + next(32) as u32
+        };
+        let wide = round % 9 == 0;
+        let force_zero_bl = round % 4 == 0;
+        let mut pool = Vec::with_capacity(n as usize);
+        for row in 0..n {
+            let max_load = if wide { 320 } else { 32 };
+            let running = next(max_load) as u32;
+            let (local, queued) = if force_zero_bl && row == 0 {
+                (running, 0)
+            } else {
+                (
+                    next(max_load) as u32,
+                    next(if wide { 40 } else { 8 }) as u32,
+                )
+            };
+            pool.push(with_report(candidate(row, local, 0), running, queued, 0, now - 50_000).0);
+        }
+        let kept_rows: Vec<u32> = (0..n).filter(|&r| r == 0 || next(4) != 0).collect();
+        let stage = &stages[round as usize % stages.len()];
+        let req = RequestFacts {
+            now_micros: now,
+            affinity: &[],
+            ..facts(16)
+        };
+        let mut fast_out = vec![0.0; kept_rows.len()];
+        let mut general_out = vec![0.0; kept_rows.len()];
+        stage.score(&req, &pool, &kept_rows, &mut fast_out);
+        stage.score_with(&req, &pool, &kept_rows, &mut general_out, |c| {
+            c.load.as_ref()
+        });
+        assert_eq!(
+            fast_out, general_out,
+            "round {round} (n={n}): empty-column score diverged from rank_general"
+        );
+        let mut front_fast = vec![0.0; kept_rows.len()];
+        let mut front_general = vec![0.0; kept_rows.len()];
+        let (_, said_fast) =
+            stage.score_front(&req, &pool, &kept_rows, &kept_rows, &mut front_fast);
+        let (_, said_general) = stage.score_front_with(
+            &req,
+            &pool,
+            &kept_rows,
+            &kept_rows,
+            &mut front_general,
+            |c| c.load.as_ref(),
+        );
+        assert_eq!(
+            (front_fast, said_fast),
+            (front_general, said_general),
+            "round {round} (n={n}): empty-column score_front diverged from rank_general"
+        );
+    }
 }

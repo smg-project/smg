@@ -76,13 +76,13 @@ fn a_backlog_divides_a_holders_match_and_the_highest_decayed_match_leads() {
     // every holder decays nobody, whatever a row that holds nothing waits
     // on.
     let level = [
-        waiting(0, 0, 8, 4_096),
-        waiting(1, 0, 6, 4_096),
+        waiting(0, 0, 8, 512),
+        waiting(1, 0, 6, 512),
         waiting(2, 0, 0, 0),
     ];
     assert_eq!(scores(&half, &request, &level), [1.0, 0.5, 0.5]);
     // A lone holder is its own floor.
-    let lone = [waiting(0, 0, 8, u32::MAX), waiting(1, 0, 0, 0)];
+    let lone = [waiting(0, 0, 8, 1_024), waiting(1, 0, 0, 0)];
     assert_eq!(
         scores(&decayed(8.0, None, None), &request, &lone),
         [1.0, 0.5]
@@ -265,14 +265,14 @@ fn the_rows_a_trees_match_named_decay_from_one_standing() {
     assert_eq!(plain, [1.0, 1.0, 0.5, 1.0]);
 }
 
-/// The stage under a decay reads each holder's report, and says so. The
-/// stage with none reads no report where no KV gate is configured.
+/// Prefix affinity always reads backend loads for its spill gate, whether
+/// or not a decay or KV gate is configured.
 #[test]
 fn a_stage_under_a_decay_declares_the_loads_it_reads() {
     assert!(decayed(0.5, None, None).needs().loads);
-    assert!(!decayed(0.0, None, None).needs().loads);
-    assert!(!affinity(None).needs().loads);
-    assert!(!tempered(1.0, None).needs().loads);
+    assert!(decayed(0.0, None, None).needs().loads);
+    assert!(affinity(None).needs().loads);
+    assert!(tempered(1.0, None).needs().loads);
 }
 
 /// A decay weighs every holder of the request, as the classic policy
