@@ -1019,36 +1019,41 @@ fn the_print_holds_the_caps_that_a_starts_document_takes() {
     let text = "tenant_policies:\n  \"auth:acme\":\n    max_class: system\n  \"header:team\":\n    max_class: bulk\n";
     fs::write(file.path(), text).expect("the file's text");
     let path = file.path().display().to_string();
-    let line = [
-        "smg",
-        "--priority-scheduler-default-max-class",
-        "interactive",
-        "--priority-scheduler-config",
-        path.as_str(),
-        "--trust-tenant-header",
-    ];
-    let argv: Vec<String> = line.iter().map(|word| (*word).to_string()).collect();
-    let start = router_config(&argv).expect("the start's configuration");
-    let start = start.policy_document();
-    assert_eq!(one_routing_part(&argv, &start), Ok(()));
+    // Without the trusted header no request reaches `header:team`: the start
+    // and the print skip it.
+    for trusted in [true, false] {
+        let mut line = vec![
+            "smg",
+            "--priority-scheduler-default-max-class",
+            "interactive",
+            "--priority-scheduler-config",
+            path.as_str(),
+        ];
+        if trusted {
+            line.push("--trust-tenant-header");
+        }
+        let argv: Vec<String> = line.iter().map(|word| (*word).to_string()).collect();
+        let start = router_config(&argv).expect("the start's configuration");
+        let start = start.policy_document();
+        assert_eq!(one_routing_part(&argv, &start), Ok(()));
 
-    let mut asked = line.to_vec();
-    asked.push("--print-policy-spec");
-    let answer = printed(&asked);
-    assert_eq!(answer.refusal(), None, "{answer:?}");
-    let document = read_back(&answer);
-    assert_eq!(Ok(&document), start.as_ref());
-    let caps: Vec<_> = document
-        .tenants
-        .iter()
-        .map(|(tenant, entry)| (tenant.as_str(), entry.max_priority))
-        .collect();
-    let said = [
-        ("*", Some(100)),
-        ("auth:acme", Some(200)),
-        ("header:team", Some(-100)),
-    ];
-    assert_eq!(caps, said);
+        let mut asked = line.clone();
+        asked.push("--print-policy-spec");
+        let answer = printed(&asked);
+        assert_eq!(answer.refusal(), None, "{answer:?}");
+        let document = read_back(&answer);
+        assert_eq!(Ok(&document), start.as_ref());
+        let caps: Vec<_> = document
+            .tenants
+            .iter()
+            .map(|(tenant, entry)| (tenant.as_str(), entry.max_priority))
+            .collect();
+        let mut said = vec![("*", Some(100)), ("auth:acme", Some(200))];
+        if trusted {
+            said.push(("header:team", Some(-100)));
+        }
+        assert_eq!(caps, said, "trusted: {trusted}");
+    }
 }
 
 /// The reader of `--policy-spec` takes a file of 131,072 bytes at the
