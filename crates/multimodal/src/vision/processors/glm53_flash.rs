@@ -435,12 +435,21 @@ fn glm_pixel_norm(
         "GLM channel block",
     )?;
     let norm = pixel_norm(config, params.mean, params.std, channel_block);
-    norm.table_f32()
-        .iter()
-        .flatten()
-        .all(|value| value.is_finite())
-        .then_some(norm)
-        .ok_or_else(|| shape("GLM pixel transform overflow"))
+    // A std finite as `f64` can pass `f32` as the divisor: divided by
+    // infinity, every value of its channel would be zero.
+    let divisors = !do_normalize
+        || norm
+            .divisor
+            .iter()
+            .all(|divisor| divisor.is_finite() && *divisor != 0.0);
+    (divisors
+        && norm
+            .table_f32()
+            .iter()
+            .flatten()
+            .all(|value| value.is_finite()))
+    .then_some(norm)
+    .ok_or_else(|| shape("GLM pixel transform overflow"))
 }
 
 /// The pixel pipeline a config sets: whether frames are resized, the filter

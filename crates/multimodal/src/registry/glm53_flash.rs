@@ -568,7 +568,8 @@ mod tests {
     /// loads, for image and video, as the registry's own error: where
     /// normalization is on, a mean or std of other than three channels, and
     /// a table with a value that is not finite (a zero std, a std too small,
-    /// a mean past `f32`). Where normalization is off, a mean or std of any
+    /// a mean past `f32`, a std whose divisor passes `f32`). Where
+    /// normalization is off, a mean or std of any
     /// length loads, and an image's bytes are those of the same config
     /// without it.
     ///
@@ -605,6 +606,10 @@ mod tests {
             ),
             (
                 json!({ "image_mean": [0.5, 1e39, 0.5] }),
+                "GLM pixel transform overflow",
+            ),
+            (
+                json!({ "image_std": [1e39, 0.5, 0.5] }),
                 "GLM pixel transform overflow",
             ),
             (
@@ -685,6 +690,11 @@ mod tests {
                 modality == Modality::Video || read == top,
                 "the top level wins"
             );
+        }
+        // A std whose divisor (the std over the rescale factor) is just inside
+        // `f32` loads.
+        for modality in [Modality::Image, Modality::Video] {
+            bytes(json!({ "image_std": [1e35, 0.5, 0.5] }), modality);
         }
         let usable = json!({ "image_mean": [0.25, 0.5, 0.75], "image_std": [0.1, 0.1, 0.1] });
         let usable: PreProcessorConfig = serde_json::from_value(usable).unwrap();
