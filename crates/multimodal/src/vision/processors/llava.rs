@@ -643,7 +643,8 @@ impl LlavaNextProcessor {
     }
 
     /// Refuse a size of zero the token count, the anyres grid or the sample
-    /// crops divide by.
+    /// crops divide by, and a sample whose float tensor has more bytes than
+    /// `usize` holds.
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
         self.base.validate()?;
         let crop = self.sample_crop();
@@ -652,7 +653,19 @@ impl LlavaNextProcessor {
         } else if crop.0 == 0 || crop.1 == 0 {
             "crop_size (or size, when it is absent)"
         } else {
-            return Ok(());
+            // Every patch of a batch has the sample's size (a patch of another
+            // shape is refused), so a batch's size can then overflow only
+            // through its patch count, which `batch_len` checks.
+            let (height, width) = self.sample_size();
+            let bytes = [3, height as usize, width as usize, size_of::<f32>()]
+                .iter()
+                .try_fold(1_usize, |n, &d| n.checked_mul(d));
+            return match bytes {
+                Some(_) => Ok(()),
+                None => Err(TransformError::ShapeError(format!(
+                    "LLaVA-NeXT sample of {height}x{width} has more bytes than usize holds"
+                ))),
+            };
         };
         Err(TransformError::ShapeError(format!(
             "LLaVA-NeXT {zero} must be positive"
@@ -1198,10 +1211,15 @@ fn batch_patches<'a>(
     let Some((w, h)) = first.as_ref().map(|patch| patch.dimensions()) else {
         return Err(TransformError::EmptyBatch);
     };
+    let shape = [num_images, max_patches, 3, h as usize, w as usize];
+    let len = batch_len(&shape, 1)?;
+    // A factor of `len`, which fits: both counts are at least one.
     let patch_len = 3 * h as usize * w as usize;
     // From the float pool: the batch is sent from another thread than this
     // one, and its storage comes round by the pool's shelf.
-    let mut data = scratch::take_f32_cap(num_images * max_patches * patch_len);
+    let mut data = scratch::try_take_f32_cap(len).map_err(|error| {
+        TransformError::ReserveRefused(format!("cannot reserve LLaVA-NeXT patch output: {error}"))
+    })?;
     for samples in samples_per_image {
         for sample in samples {
             // The first patch's pixels are the ones its shape was read from.
@@ -1218,7 +1236,6 @@ fn batch_patches<'a>(
         }
         data.resize(data.len() + (max_patches - samples.len()) * patch_len, 0.0);
     }
-    let shape = (num_images, max_patches, 3, h as usize, w as usize);
     #[expect(
         clippy::expect_used,
         reason = "data holds num_images * max_patches * 3 * h * w elements by construction"
@@ -1245,15 +1262,9 @@ fn batch_patches_into_wire<'a>(
         return Err(TransformError::EmptyBatch);
     };
     let shape = [num_images, max_patches, 3, h as usize, w as usize];
+    let len = batch_len(&shape, writer.element_size())?;
+    // A factor of `len`, which fits: both counts are at least one.
     let plane_bytes = h as usize * w as usize * writer.element_size();
-    let len = shape
-        .iter()
-        .try_fold(writer.element_size(), |n, &d| n.checked_mul(d))
-        .ok_or_else(|| {
-            TransformError::ReserveRefused(format!(
-                "cannot reserve LLaVA-NeXT patch output: {shape:?} overflows usize"
-            ))
-        })?;
     // A pooled buffer: its bytes are a previous request's until the planes
     // and the padding are written, and the two cover it.
     let mut wire = buffer_pool::try_take(len).map_err(|error| {
@@ -1281,6 +1292,21 @@ fn batch_patches_into_wire<'a>(
         }
     }
     Ok((wire, shape))
+}
+
+/// The length of a batch buffer of `shape`'s elements, `element_size` units
+/// each: the float tensor in elements (`1`), the wire in bytes. The reserve's
+/// refusal when `usize` cannot count it: a wrapped length would reserve less
+/// than the patches written.
+fn batch_len(shape: &[usize; 5], element_size: usize) -> Result<usize, TransformError> {
+    shape
+        .iter()
+        .try_fold(element_size, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| {
+            TransformError::ReserveRefused(format!(
+                "cannot reserve LLaVA-NeXT patch output: {shape:?} overflows usize"
+            ))
+        })
 }
 
 #[cfg(test)]
@@ -2016,6 +2042,47 @@ mod tests {
         assert!(processor
             .preprocess_wire(&[&image], EncoderDtype::Uint8)
             .is_none());
+    }
+
+    /// A sample whose float tensor has more bytes than `usize` holds is
+    /// refused when the processor is made. `batch_len`, which sizes the float
+    /// tensor and the wire, refuses a batch whose elements fit `usize` while
+    /// its bytes in two- or four-byte words do not, and one whose elements do
+    /// not fit through its image count or its patch count; it counts the
+    /// largest batch of 336x336 patches whose `float32` bytes fit. The test
+    /// holds that length alone: it cannot see a path that sizes its buffer
+    /// some other way.
+    #[test]
+    fn the_batch_length_refuses_a_size_that_overflows() {
+        let crop =
+            |side| LlavaNextProcessor::new().with_preprocessor_config(&crop_config(side, side));
+        assert!(crop(336).validate().is_ok());
+        let refusal = crop(u32::MAX).validate().unwrap_err().to_string();
+        assert!(refusal.contains("more bytes than usize holds"), "{refusal}");
+
+        let patch = 3 * 336 * 336;
+        let refused = |result: Result<usize, TransformError>| {
+            matches!(
+                result,
+                Err(TransformError::ReserveRefused(reason)) if reason.contains("overflows usize")
+            )
+        };
+        // Elements that fit `usize`, and two bytes each that do not.
+        let images = usize::MAX / (patch * 2) + 1;
+        let shape = [images, 1, 3, 336, 336];
+        assert_eq!(batch_len(&shape, 1).ok(), Some(images * patch));
+        for element_size in [2, 4] {
+            assert!(refused(batch_len(&shape, element_size)), "{element_size}");
+        }
+        // Elements that do not fit, by the images and by the patches.
+        let over = usize::MAX / patch + 1;
+        assert!(refused(batch_len(&[over, 1, 3, 336, 336], 1)));
+        assert!(refused(batch_len(&[1, over, 3, 336, 336], 1)));
+        let most = usize::MAX / (patch * 4);
+        assert_eq!(
+            batch_len(&[1, most, 3, 336, 336], 4).ok(),
+            Some(most * patch * 4)
+        );
     }
 
     fn reference_config() -> PreProcessorConfig {
