@@ -742,8 +742,8 @@ fn a_tenant_added_by_a_key_reload_keeps_its_priority_override() {
     };
     let auth = AuthConfig::with_tenant_keys(None, &config.tenant_api_keys);
     let policies = PolicyRegistry::of_config(&config);
+    policies.callers().follow_serving_keys(auth.clone());
     engine_on(&policies, queued(&["before_reload"], &CUT, 1).1);
-    logs_assert(|lines| check_warnings(lines, [("before_reload", Some("above 0"))]));
 
     auth.replace(AuthConfig::key_map(None, &tenant_keys(&["acme"])));
     let mut headers = asking("system");
@@ -757,6 +757,14 @@ fn a_tenant_added_by_a_key_reload_keeps_its_priority_override() {
         .callers()
         .states(Stated::nothing(), Some(&headers), Some(&caller));
     assert_eq!(stated.priority, Class::Interactive.band());
+
+    // The next spec is checked against the keys the reload put in force.
+    let engine = policies.engine().expect("the engine of the start");
+    let (document, spec) = queued(&["after_reload"], &CUT, 2);
+    let put = policies.put_pushed(engine, &WorkerRegistry::new(), document, spec);
+    assert!(put.is_ok(), "the engine's next number");
+    let expected = [("before_reload", Some("above 0")), ("after_reload", None)];
+    logs_assert(|lines| check_warnings(lines, expected));
 }
 
 /// A key no tenant resolves to, as `"*"`.
@@ -824,7 +832,7 @@ fn every_spec_with_a_queue_out_of_reach_is_warned_with_its_reason() {
                 .filter(|line| line.contains(&named))
                 .collect();
             let scope = "no new request reaches under this spec";
-            let identities = "serving identities configured at startup";
+            let identities = "serving identities in force";
             let above = format!("above {band}");
             match (cut, &said[..]) {
                 (false, []) => {}

@@ -8,15 +8,11 @@ use std::{
     sync::Arc,
 };
 
-use sha2::{Digest, Sha256};
-
 use super::{Class, SchedulerSettings};
 use crate::{
     config::RouterConfig,
-    tenant::{
-        authenticated_tenant_key_from_sha256, is_canonical_serving_tenant_key, TenantIdentity,
-        TenantKey, MAX_TENANT_ID_LEN,
-    },
+    middleware::auth::AuthConfig,
+    tenant::{is_canonical_serving_tenant_key, TenantKey, MAX_TENANT_ID_LEN},
 };
 
 /// Per-tenant policy. The single field today is [`Self::max_class`]; future
@@ -87,8 +83,9 @@ impl TenantPolicyResolver for StaticTenantPolicyResolver {
     }
 }
 
-/// The serving identities configured at startup. A key reload can change them,
-/// so the request path keeps every scheduler override.
+/// The serving identities of one set of keys: the configuration's, or the
+/// ones in force after a reload. The request path keeps every scheduler
+/// override.
 #[derive(Default)]
 pub(crate) struct ServingTenants {
     authenticated: HashSet<TenantKey>,
@@ -97,17 +94,18 @@ pub(crate) struct ServingTenants {
 
 impl ServingTenants {
     pub(crate) fn from_config(config: &RouterConfig) -> Self {
-        let named = config
-            .tenant_api_keys
-            .iter()
-            .map(|entry| TenantIdentity::Authenticated(entry.tenant_id.as_str().into()).into_key());
-        let shared = config
-            .api_key
-            .as_ref()
-            .map(|key| authenticated_tenant_key_from_sha256(Sha256::digest(key.as_bytes()).into()));
+        let keys = AuthConfig::with_tenant_keys(config.api_key.clone(), &config.tenant_api_keys);
         Self {
-            authenticated: named.chain(shared).collect(),
+            authenticated: keys.tenant_keys(),
             trust_header: config.tenant_resolution.trust_tenant_header,
+        }
+    }
+
+    /// These tenants with the authenticated ones `keys` hold now.
+    pub(crate) fn served_by(&self, keys: &AuthConfig) -> Self {
+        Self {
+            authenticated: keys.tenant_keys(),
+            trust_header: self.trust_header,
         }
     }
 

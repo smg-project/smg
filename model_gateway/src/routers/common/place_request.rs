@@ -48,10 +48,11 @@ use super::placement::{was_tried, PipelinePin, PlacementInputs, Stated, WireCons
 use crate::{
     config::RouterConfig,
     middleware::{
+        auth::AuthConfig,
         request_id,
         scheduler::{
-            policy::ServingTenants, state::settings_for_runtime, Class,
-            StaticTenantPolicyResolver, TenantPolicyResolver, PRIORITY_HEADER,
+            policy::ServingTenants, state::settings_for_runtime, Class, StaticTenantPolicyResolver,
+            TenantPolicyResolver, PRIORITY_HEADER,
         },
     },
     policies::{CacheNamespace, PolicyRegistry},
@@ -94,6 +95,9 @@ pub(crate) struct Callers {
     /// scheduler on or off.
     classes: OnceLock<StaticTenantPolicyResolver>,
     tenants: ServingTenants,
+    /// The serving keys in force, which a reload swaps; until set, the
+    /// keys of the configuration.
+    serving_keys: OnceLock<AuthConfig>,
 }
 
 impl Callers {
@@ -142,10 +146,15 @@ impl Callers {
     /// waiting tickets by their original band, so the warning covers new requests.
     fn warn_of_queue_out_of_reach(&self, spec: &AppliedSpec) {
         let classes = self.classes.get();
-        let (unlisted, keys) = self.tenants.candidates(classes);
+        let in_force = self
+            .serving_keys
+            .get()
+            .map(|keys| self.tenants.served_by(keys));
+        let tenants = in_force.as_ref().unwrap_or(&self.tenants);
+        let (unlisted, keys) = tenants.candidates(classes);
         let (band, cut) = spec
             .engine()
-            .queues_out_of_reach(unlisted, keys, |key| self.tenants.band_for(classes, key));
+            .queues_out_of_reach(unlisted, keys, |key| tenants.band_for(classes, key));
         let cut: Vec<&str> = cut.collect();
         if cut.is_empty() {
             return;
@@ -158,13 +167,23 @@ impl Callers {
                  tenant's max_priority in the spec, or lower the priority of the queue that takes band {band}."
             )
         } else {
-            "The priority scheduler's settings were not read. Fix the setting the warning at start names and restart the gateway.".to_owned()
+            format!(
+                "The priority scheduler's settings were not read. Fix the setting the warning at \
+                 start names and restart the gateway, or raise the tenant's max_priority in the \
+                 spec, or lower the priority of the queue that takes band {band}."
+            )
         };
         warn!(
-            "Grand Central: with the serving identities configured at startup, the admissions `{cut}` \
+            "Grand Central: with the serving identities in force, the admissions `{cut}` \
              each have a priority queue that no new request reaches under this spec. \
              The priority caps rule out bands above {band}. {advice}"
         );
+    }
+
+    /// Checks each later spec against the tenants of `keys`, the serving
+    /// keys a reload swaps. Taken once: a second one is not taken.
+    pub(crate) fn follow_serving_keys(&self, keys: AuthConfig) {
+        let _ = self.serving_keys.set(keys);
     }
 
     /// Takes the priority scheduler's word of each tenant's highest class,
