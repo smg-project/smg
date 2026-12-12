@@ -1547,6 +1547,56 @@ fn a_labelled_pairs_number_counts_the_workers_its_labels_leave_out() {
     }
 }
 
+/// A pair that names its prefill alone goes where the same pair held to that prefill goes,
+/// though its labels' one decode is masked by its host and one they leave out is not.
+#[test]
+fn a_named_prefill_keeps_the_labelled_decode_its_host_masks() {
+    let engine = gold("consistent_hashing", "round_robin");
+    let lists = carrying([&[true], &[false, true]]);
+    let classes = lists.every();
+    let masked = || PairLists {
+        decode_stalled: &[1],
+        ..lists.under(&classes, &Open)
+    };
+    let held = PlaceRequest::of(
+        MODEL,
+        WorkerLists::Pair(PairLists {
+            prefill_places: Some(&[0][..]),
+            ..masked()
+        }),
+    );
+    let unnamed = placed(engine, &lists, &held);
+    assert_eq!(unnamed, Ok((0, 1)), "held to the prefill");
+    assert_eq!(named(engine, &lists, masked(), "0"), unnamed);
+}
+
+/// The count of a pair that names its prefill alone asks the rule once of each decode,
+/// though every decode is over its thresholds: a decode it refused at its first ask is
+/// not counted as the prefill's partner.
+#[test]
+fn a_named_prefills_count_asks_the_rule_once_of_a_decode_over_its_thresholds() {
+    let engine = stock("consistent_hashing", "round_robin");
+    let lists = Lists::of(1, 1);
+    let classes = lists.every();
+    assert!(lists.decodes[0].set_overloaded(true));
+    let decode = lists.decodes[0].url();
+    let asked = Cell::new(0_u32);
+    let rule = |worker: &dyn Worker| {
+        if worker.url() != decode {
+            return true;
+        }
+        asked.set(asked.get() + 1);
+        asked.get() > 1
+    };
+    let headers = [(TARGET, "0")];
+    let request = PlaceRequest {
+        headers: &headers,
+        admits: Some(&rule),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    assert_eq!(placed(engine, &lists, &request), Ok((0, 0)));
+}
+
 /// A pair that names its prefill alone keeps the decodes its labels take for placement,
 /// though the one that carries them is over its thresholds and one they leave out is not.
 #[test]

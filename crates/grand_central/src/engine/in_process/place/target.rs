@@ -617,22 +617,25 @@ fn taking(
     places
 }
 
-/// The places of `list` the rule takes, in any state, then those of them
-/// whose worker is available, from one walk that asks the rule once a place.
+/// The places of `list` the rule takes, masked or not and in any state, then
+/// those of them unmasked whose worker is available, from one walk that asks
+/// the rule once a place.
 fn taking_and_available(
     admits: Option<WorkerRule<'_>>,
     list: LentList<'_>,
-    counted: SidePlaces<'_>,
+    (among, masked): SidePlaces<'_>,
 ) -> (Vec<u32>, Vec<u32>) {
-    let (mut taken, mut available) = (Vec::new(), Vec::new());
+    let mut taken = Vec::with_capacity(among.map_or(list.workers.len(), <[u32]>::len));
+    let mut available = Vec::new();
     let read = Cell::new(false);
     let state = |worker: &dyn Worker| {
         read.set(worker.is_available());
         true
     };
-    any_taking(admits, list, counted, state, |place| {
+    any_taking(admits, list, (among, &[]), state, |place| {
+        let open = read.get() && masked.binary_search(&place).is_err();
         taken.push(place);
-        if read.get() {
+        if open {
             available.push(place);
         }
         false
@@ -1059,7 +1062,19 @@ pub(crate) fn reached_pair(
     if lifted {
         let but_overloaded =
             |worker: &dyn Worker| worker.routing_state().eligible_ignoring_overload();
-        decodes = taking(admits, lists.decode, decode_places, but_overloaded);
+        decodes = match &routed {
+            // The walk above asked the rule of every place it holds.
+            Some(taken) => {
+                let unmasked = |place: &u32| decode_places.1.binary_search(place).is_err();
+                let eligible = |place: &u32| {
+                    let worker = lists.decode.workers.get(*place as usize);
+                    worker.is_some_and(|worker| but_overloaded(worker.as_ref()))
+                };
+                let kept = taken.iter().copied().filter(unmasked);
+                kept.filter(eligible).collect()
+            }
+            None => taking(admits, lists.decode, decode_places, but_overloaded),
+        };
     }
     let classes = lists.classes;
     let partner = |prefill: u32, decode: u32, first: bool| {
