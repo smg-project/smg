@@ -1033,9 +1033,9 @@ tenants:
 - The gateway's own bound stays.
   The band it states is the request's class under its tenant's `max_class`, so the lower of the two bounds holds.
 
-- The section alone does not stop a start where the priority scheduler's settings are at fault.
-  Such a gateway says one warning and states band 0 for every request, so the section cuts from 0.
-  [The tenant and the priority band](#the-tenant-and-the-priority-band) names the settings.
+- This section alone does not require valid [priority settings](#the-tenant-and-the-priority-band) at startup.
+  When the gateway warns about unreachable `tenant_policies` keys, valid caps and the configured default still apply.
+  If the settings fail to load, the gateway warns and states band 0 before applying this section.
 
 The engine counts each request whose stated band stood above its tenant's highest.
 [A tenant's highest band](metrics.md#a-tenants-highest-band) has the counter.
@@ -1340,13 +1340,13 @@ Each refusal names the field's path, its value and the reason.
 
 Each id of a canary's `tenants` is held to the first two rules, under the path `canary.tenants`.
 
-The gateway reads a band's class by the priority scheduler's settings: `--priority-scheduler-default-max-class`, and the file that `--priority-scheduler-config` names.
-Where one of the two is at fault, as a file that cannot be read, its start refuses a spec that judges or matches by a band.
-Such a spec has an admission that is on and states a load limit, under `count-only` too, or a binding with a `match.priority`.
-The refusal names that field, the setting, its file and the reason.
+The gateway matches `tenant_policies` in the `--priority-scheduler-config` file by exact tenant key and accepts `header:` keys only with `--trust-tenant-header`.
+The key `"*"` matches no caller, so use `--priority-scheduler-default-max-class` for unlisted tenants.
+Startup requires valid settings with `--priority-scheduler-enabled` or when a binding uses `match.priority` or names an admission with load limits, even under `count-only`.
+The refusal names the field, the setting, the file if any and the reason.
 
-Under any other spec the gateway starts and says one warning.
-A spec its controller pushes later is not held to the refusal: every request is in band 0 under it.
+On optional loads and rereads, the gateway warns and skips unreachable keys, keeping valid caps and the default even for later specs.
+If the settings fail to load, the gateway warns that every request stays in band 0 until restart.
 
 Four limits stand.
 
