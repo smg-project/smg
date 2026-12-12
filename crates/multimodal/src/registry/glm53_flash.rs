@@ -575,11 +575,14 @@ mod tests {
     ///
     /// The same for a mean or std nested under `media_proc_cfg`, read where
     /// the top level has none: where normalization is on, a nested mean
-    /// `[0.1, "bad", 0.3]` and a nested std that is a string are refused,
-    /// and where it is off both load. A usable nested mean and std are used:
-    /// an image's bytes equal those of the same values at the top level and
-    /// differ from the default's. A usable top-level mean beside a malformed
-    /// nested one loads with the top-level values.
+    /// `[0.1, "bad", 0.3]` and a nested std that is a string, which cannot be
+    /// read as lists of numbers, are refused, and where it is off both load.
+    /// A usable nested mean and std are used: an image's bytes equal those of
+    /// the same values at the top level and differ from the default's. A
+    /// usable top-level mean beside a malformed nested one loads with the
+    /// top-level values. Built by hand without the nested object applied
+    /// (typed field empty, the nested value in `extra`), a nested list of
+    /// numbers loads and an unreadable nested value is refused.
     #[test]
     fn a_config_with_no_usable_normalization_is_refused_at_load() {
         let config = json!({"model_type":"glm53_flash", "image_token_id":IMAGE_ID});
@@ -690,6 +693,32 @@ mod tests {
                 modality == Modality::Video || read == top,
                 "the top level wins"
             );
+        }
+        for key in ["image_mean", "image_std"] {
+            let by_hand = |nested: Value| {
+                let mut read = PreProcessorConfig::default();
+                read.extra
+                    .insert("media_proc_cfg".to_string(), json!({ key: nested }));
+                read
+            };
+            let readable = by_hand(json!([0.25, 0.5, 0.75]));
+            let unreadable = by_hand(json!([0.1, "bad", 0.3]));
+            for modality in [Modality::Image, Modality::Video] {
+                assert!(
+                    Glm53FlashSpec
+                        .vision_processor(&config, &readable, modality)
+                        .is_ok(),
+                    "{key} {modality}: a nested list of numbers loads"
+                );
+                assert!(
+                    matches!(
+                        Glm53FlashSpec.vision_processor(&config, &unreadable, modality),
+                        Err(ModelRegistryError::InvalidPreprocessorConfig { reason, .. })
+                            if reason.contains("cannot be read as a list of numbers")
+                    ),
+                    "{key} {modality}"
+                );
+            }
         }
         // A std whose divisor (the std over the rescale factor) is just inside
         // `f32` loads.

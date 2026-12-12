@@ -158,21 +158,30 @@ impl Params {
         // read as the default. Where it is off nothing reads them, and they
         // are read as before: the first three values, or the default.
         let normalize = config.do_normalize.unwrap_or(true);
-        // A mean or std the top level lacks is read from `media_proc_cfg`,
-        // and one there that cannot be read is dropped as if absent; where
-        // normalization is on, it is refused instead of read as the default.
+        // A mean or std the top level lacks is read from `media_proc_cfg`
+        // when the file is parsed, and one there that the parser's conversion
+        // cannot read is dropped as if absent; where normalization is on, it
+        // is refused instead of read as the default. A nested value that
+        // reads is no refusal, also beside a typed field left empty by a
+        // config read without the nested object applied (a worker's
+        // `mm_processor_kwargs` overlay of `null`); the values used are those
+        // of the typed fields, as before.
         if normalize {
             let nested = config.extra.get("media_proc_cfg");
             for (key, typed) in [
                 ("image_mean", &config.image_mean),
                 ("image_std", &config.image_std),
             ] {
-                let present = nested
+                let unreadable = nested
                     .and_then(|nested| nested.get(key))
-                    .is_some_and(|value| !value.is_null());
-                if typed.is_none() && present {
+                    .filter(|value| !value.is_null())
+                    // The conversion `apply_nested_media_cfg` reads it with.
+                    .is_some_and(|value| {
+                        serde_json::from_value::<Vec<f64>>(value.clone()).is_err()
+                    });
+                if typed.is_none() && unreadable {
                     return Err(shape(format!(
-                        "GLM media_proc_cfg.{key} must be a list of three numbers"
+                        "GLM media_proc_cfg.{key} cannot be read as a list of numbers"
                     )));
                 }
             }
