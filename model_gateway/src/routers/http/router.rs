@@ -1296,15 +1296,19 @@ impl Router {
         refusal
     }
 
-    /// The worker a typed request's placement answered, or the refusal this
-    /// router answers when the pool has none to give. `function` names the
-    /// route in the refusal's line. `model_id` is the route's id: the
-    /// refusal's line keeps it, and so do its words but for one refusal.
-    /// `drew_from` is the model the placement was asked under: the same
-    /// id, but for a request that names no model under an engine
-    /// ([`Self::select_worker_for_attempt`]). Its pool judges the
-    /// refusal's kind, and the 501 of a model no plan binds names it: the
-    /// spec was searched under that model.
+    fn selection_candidates(
+        &self,
+        model_id: &str,
+        scope: Option<&InferencePoolScope>,
+    ) -> placement::Candidates {
+        let pool = RoutingPool::HttpRegular;
+        let drawn = placement::candidates(&self.worker_registry, model_id, pool, None);
+        let scoped = scope.and_then(|scope| {
+            placement::accepted_by(drawn.as_slice(), Some(&|worker| scope.accepts(worker)))
+        });
+        scoped.map_or(drawn, placement::Candidates::Pinned)
+    }
+
     fn selected_or_refusal(
         &self,
         function: &'static str,
@@ -1313,65 +1317,78 @@ impl Router {
         scope: Option<&InferencePoolScope>,
         selected: Result<placement::Placed, placement::SingleMiss>,
     ) -> Result<placement::Placed, Response> {
-        match selected {
-            Ok(placed) => Ok(placed),
-            Err(miss) => {
-                // The verdict is judged from what the placement said of the
-                // miss, and from exactly the pool selection drew from,
-                // wildcard model included: that is what makes the shed
-                // fire for a model-less `/generate` and for a model that is
-                // also served over gRPC.
-                const UNAVAILABLE: &str =
-                    "All workers are unavailable (circuit breaker open or unhealthy)";
-                let registry = &self.worker_registry;
-                let pool = RoutingPool::HttpRegular;
-                let drawn = placement::candidates(registry, drew_from, pool, None);
-                let scoped_drawn: Option<Vec<Arc<dyn Worker>>> = if let Some(scope) = scope {
-                    let filtered: Vec<Arc<dyn Worker>> = drawn
-                        .as_slice()
-                        .iter()
-                        .filter(|w| scope.accepts(w.as_ref()))
-                        .cloned()
-                        .collect();
-                    if filtered.is_empty() {
-                        let refusal = pool_unavailable(format!(
-                            "No eligible workers in InferencePool {scope} for model '{model_id}'"
-                        ));
-                        return Err(self.report_refusal(function, model_id, refusal));
-                    }
-                    Some(filtered)
-                } else {
-                    None
-                };
-                let candidates = scoped_drawn.as_deref().unwrap_or_else(|| drawn.as_slice());
-                let shedding = registry.overload_shed_enabled();
-                // A model no plan binds is a verdict on the spec, which was
-                // searched under the model the placement drew from.
-                let unbound = placement::SingleMiss::Unnamed(placement::Unnamed::Unbound);
-                let named = if miss == unbound { drew_from } else { model_id };
-                let failure = placement::miss_failure(miss, candidates, named, shedding);
-                let refusal = match failure {
-                    PlacementFailure::NoCandidates => error::model_not_found(model_id),
-                    PlacementFailure::AllOverloaded(refusal)
-                    | PlacementFailure::NoPlanBound(refusal)
-                    | PlacementFailure::DecisionFailed(refusal)
-                    | PlacementFailure::Refused(refusal) => refusal,
-                    // The client's words stay, and the line names the
-                    // engine's word.
-                    PlacementFailure::ShedUnder(name) => placement::no_available_workers_because(
-                        UNAVAILABLE,
-                        placement::shed_under(name, None),
-                    ),
-                    PlacementFailure::Unavailable
-                    | PlacementFailure::PolicyDeclined(_)
-                    | PlacementFailure::NoCompatiblePair { .. }
-                    | PlacementFailure::PrefillAtCapacity => {
-                        placement::no_available_workers(UNAVAILABLE)
-                    }
-                };
-                Err(self.report_refusal(function, model_id, refusal))
-            }
+        selected.map_err(|miss| {
+            let pool = self.selection_candidates(drew_from, scope);
+            let shedding = self.worker_registry.overload_shed_enabled();
+            // A missing binding names the model we looked up, even when the route names none.
+            let unbound = placement::SingleMiss::Unnamed(placement::Unnamed::Unbound);
+            let named = if miss == unbound { drew_from } else { model_id };
+            let failure = placement::miss_failure(miss, pool.as_slice(), named, shedding);
+            self.placement_refusal(function, model_id, scope, failure)
+        })
+    }
+
+    fn streamed_refusal(
+        &self,
+        model: &str,
+        scope: Option<&InferencePoolScope>,
+        miss: placement::SingleMiss,
+        waited: bool,
+    ) -> Option<StreamedRefusal> {
+        use placement::{SingleMiss, Unnamed};
+
+        let must_answer = waited || matches!(miss, SingleMiss::Unnamed(Unnamed::Typed(..)));
+        let shedding = self.worker_registry.overload_shed_enabled();
+        let check_overload = shedding && matches!(miss, SingleMiss::Shed(_));
+        if !must_answer && !check_overload {
+            return None;
         }
+        let pool = self.selection_candidates(model, scope);
+        let candidates = pool.as_slice();
+        // Classify without counting a shed until the model is confirmed.
+        let failure = placement::miss_failure(miss, candidates, model, false);
+        let unavailable = matches!(
+            failure,
+            PlacementFailure::Unavailable | PlacementFailure::ShedUnder(_)
+        );
+        if unavailable && shedding && overload::all_overloaded(candidates) {
+            return Some(StreamedRefusal::AllOverloaded);
+        }
+        must_answer.then(|| {
+            let site = "Router::route_streaming_request";
+            StreamedRefusal::Ready(self.placement_refusal(site, model, scope, failure))
+        })
+    }
+
+    fn placement_refusal(
+        &self,
+        function: &'static str,
+        model_id: &str,
+        scope: Option<&InferencePoolScope>,
+        failure: PlacementFailure,
+    ) -> Response {
+        const UNAVAILABLE: &str = "All workers are unavailable (circuit breaker open or unhealthy)";
+        let refusal = match failure {
+            PlacementFailure::NoCandidates => match scope {
+                Some(scope) => pool_unavailable(format!(
+                    "No eligible workers in InferencePool {scope} for model '{model_id}'"
+                )),
+                None => error::model_not_found(model_id),
+            },
+            PlacementFailure::AllOverloaded(refusal)
+            | PlacementFailure::NoPlanBound(refusal)
+            | PlacementFailure::DecisionFailed(refusal)
+            | PlacementFailure::Refused(refusal) => refusal,
+            PlacementFailure::ShedUnder(name) => placement::no_available_workers_because(
+                UNAVAILABLE,
+                placement::shed_under(name, None),
+            ),
+            PlacementFailure::Unavailable
+            | PlacementFailure::PolicyDeclined(_)
+            | PlacementFailure::NoCompatiblePair { .. }
+            | PlacementFailure::PrefillAtCapacity => placement::no_available_workers(UNAVAILABLE),
+        };
+        self.report_refusal(function, model_id, refusal)
     }
 
     /// One attempt's inputs for the placement, lent to `place` with the
@@ -3145,18 +3162,30 @@ fn build_transcription_form(
     Ok(form)
 }
 
-/// A refusal the streamed path decided under `model` for a request it hands
-/// back unread: the typed route answers it where the body names that model,
-/// so the request is decided, and waits, once.
+enum StreamedRefusal {
+    Ready(Response),
+    // Building the 503 counts a shed. The body may still name another model.
+    AllOverloaded,
+}
+
+impl StreamedRefusal {
+    fn answer(self, model: &str) -> Response {
+        match self {
+            Self::Ready(response) => response,
+            Self::AllOverloaded => overload::selection_shed(model),
+        }
+    }
+}
+
+/// The typed route reuses the refusal only if the body names the same model.
 #[derive(Clone)]
 struct HandedBackRefusal {
     model: Arc<str>,
-    refusal: Arc<parking_lot::Mutex<Option<Response>>>,
+    refusal: Arc<parking_lot::Mutex<Option<StreamedRefusal>>>,
 }
 
 impl HandedBackRefusal {
-    /// Puts `refusal` on `req`'s caller, where the typed route reads it.
-    fn carry(req: &mut Request<Body>, model: &str, refusal: Response) {
+    fn carry(req: &mut Request<Body>, model: &str, refusal: StreamedRefusal) {
         if let Some(caller) = req.extensions_mut().get_mut::<TenantRequestMeta>() {
             let refusal = Arc::new(parking_lot::Mutex::new(Some(refusal)));
             caller.insert_extension(Self {
@@ -3166,12 +3195,12 @@ impl HandedBackRefusal {
         }
     }
 
-    /// The carried refusal, once, where it was decided under `model`. A
-    /// refusal of another model is dropped.
     fn take(caller: Option<&TenantRequestMeta>, model: &str) -> Option<Response> {
         let handed = caller?.extension::<Self>()?;
         let refusal = handed.refusal.lock().take();
-        refusal.filter(|_| *handed.model == *model)
+        refusal
+            .filter(|_| *handed.model == *model)
+            .map(|refusal| refusal.answer(model))
     }
 }
 
@@ -3796,24 +3825,15 @@ impl Router {
             ..Default::default()
         };
         let scope = scope_of_extensions(req.extensions());
-        // No body is parsed on this path: nothing is stated.
         let stated = placement::Stated::nothing;
-        // Who decides is read under an engine alone, as the typed route
-        // reads it.
         let own = placement::OwnPlacer(self.policy_registry.engine());
         let mut served = model_id;
         let named_by;
-        // A miss is `None`, handed back to the buffered path; a refusal is
-        // answered here.
         let selected = if own.0.is_none() {
             let selected = self.select_worker_for_model(own, model_id, inputs, scope, stated);
             selected.map_err(|_| None)
         } else {
-            // Under an engine the request states its caller alone, read
-            // here as a value. Under a limit of tokens it cannot stream:
-            // the limit charges the body's own size, whatever a tokens hint
-            // says, so the request goes back to be read. The spec needs
-            // the body, and the path's reason says so.
+            // A token limit needs the body's size even with a routing hint.
             let Some(stated) = self.streamed_caller(&req) else {
                 Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_POLICY_NEEDS_TEXT);
                 return Err(req);
@@ -3825,9 +3845,7 @@ impl Router {
                 .as_deref()
                 .map_or(model_id, |worker| worker.model_id());
             let decider = own.decider(&self.policy_registry);
-            // A request an admission holds waits for its turn here, whoever
-            // decides, with no byte of its body read, and is asked again
-            // with its ticket: no borrow of the body stands across a wait.
+            // Wait without reading the body, then ask again with the ticket.
             let mut hold = placement::RequestHold::default();
             let mut stated = stated;
             let mut waited = false;
@@ -3840,11 +3858,7 @@ impl Router {
                     placement::Decider::Here(own) => {
                         self.select_worker_for_model(*own, served, inputs, scope, move || stated)
                     }
-                    // A gateway under a controller asks it, and waits for
-                    // its answer here and nowhere else. The ask states the
-                    // caller as a value. The selection states it again
-                    // where it places the answer, under the spec in force
-                    // behind the wait.
+                    // The spec that reads the caller may change during the wait.
                     placement::Decider::Controller(asking) => {
                         let ask = self.ask_worker(asking, served, &inputs, scope, stated);
                         let asked = ask.await;
@@ -3855,45 +3869,21 @@ impl Router {
                     }
                 };
                 let Some(turn) = placement::turn(hold, &self.policy_registry) else {
-                    let typed = matches!(
-                        selected,
-                        Err(placement::SingleMiss::Unnamed(placement::Unnamed::Typed(
-                            ..
-                        )))
-                    );
-                    if !waited && !typed {
-                        break selected.map_err(|_| None);
-                    }
-                    // A request that waited, and one the engine refused by
-                    // its typed word, is judged here where it misses, as the
-                    // typed route judges one. The refusal names the model it
-                    // was placed under: no body is read. The buffered path
-                    // would ask under a new hold, for a second whole wait,
-                    // and decide a refused request a second time.
-                    let site = "Router::route_streaming_request";
-                    break self
-                        .selected_or_refusal(site, served, served, scope, selected)
-                        .map_err(Some);
+                    break selected
+                        .map_err(|miss| self.streamed_refusal(served, scope, miss, waited));
                 };
                 drop(selected);
                 hold = match turn.await {
                     Ok(hold) => hold,
-                    Err(refusal) => break Err(Some(refusal)),
+                    Err(refusal) => break Err(Some(StreamedRefusal::Ready(refusal))),
                 };
                 waited = true;
-                // The next ask states the caller again, under the spec in
-                // force behind the wait. A limit of tokens that came in
-                // force during the wait is not read here: the request
-                // states what its first ask stated.
+                // Keep the earlier statement if a new token limit would require a body read.
                 stated = self.streamed_caller(&req).unwrap_or(stated);
             }
         };
-        // Guard the registration races the decision left open: a second
-        // model appearing re-opens wrong-model selection, whether the
-        // placement forwarded or refused, and a mutating worker that joined
-        // after the fleet check must not receive an unmutated stream. An
-        // alias registered after the decision is not re-checked: the
-        // request named a name that did not exist when its path was decided.
+        // A second model makes even a refusal ambiguous. A new worker may need
+        // a body edit. We do not recheck aliases added after the body path was chosen.
         if self.worker_registry.model_count() > 1 {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_MODEL_AMBIGUOUS);
             if let Err(Some(refusal)) = selected {
@@ -3903,7 +3893,9 @@ impl Router {
         }
         let placed = match selected {
             Ok(placed) => placed,
-            Err(Some(refusal)) => return Ok(self.refused_unread(route, stream_reason, refusal)),
+            Err(Some(refusal)) => {
+                return Ok(self.refused_unread(route, stream_reason, refusal.answer(served)));
+            }
             // Any other miss is answered on the buffered path, which asks
             // the placement again and judges what it says of it.
             Err(None) => {

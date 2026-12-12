@@ -85,15 +85,16 @@ pub fn shed_if_all_overloaded(
     model_id: &str,
     shedding: bool,
 ) -> Option<Response> {
-    if !shedding || !all_overloaded(candidates) {
-        return None;
-    }
-    Some(shed(
+    (shedding && all_overloaded(candidates)).then(|| selection_shed(model_id))
+}
+
+pub(crate) fn selection_shed(model_id: &str) -> Response {
+    shed(
         BRANCH_ALL_OVERLOADED_SHED,
         STAGE_SELECTION,
         "none",
         format!("All workers for model '{model_id}' are overloaded"),
-    ))
+    )
 }
 
 /// Whether every otherwise-routable worker in a non-empty pool is vetoed, by

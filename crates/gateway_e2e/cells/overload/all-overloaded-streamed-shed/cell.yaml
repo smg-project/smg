@@ -1,0 +1,43 @@
+shows: When every worker is overloaded, the gateway sheds a streamed request once and answers 503 with Retry-After.
+
+workers:
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "3000"]
+  - name: b
+
+script:
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      gateway_reads: { worker: b, running: 1, waiting: 8 }
+  - until:
+      gateway_reads: { worker: a, running: 0 }
+  # An open send turns retries off, so the next request also streams.
+  - send:
+      as: held-on-a
+      open: true
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 2 }
+  - send: { as: over }
+
+expect:
+  - answers:
+      of: over
+      status: 503
+      code: worker_overload_protection_shed
+      headers:
+        retry-after: "1"
+  - received: { a: 1, b: 0 }
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed }
+      is: 2
+  - metric:
+      name: smg_policy_sheds_total
+      labels: { reason: saturated, name: not-overloaded }
+      is: 1
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 1
