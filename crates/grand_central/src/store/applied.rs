@@ -2,7 +2,7 @@
 //! it.
 //!
 //! A host that decides over worker lists decides by the engine's in-process
-//! front ([`InProcess`]), which owns the state of its documents' stages.
+//! front (`InProcess`), which owns the state of its documents' stages.
 //! A store tells those stages the words of a lease it files: its issue,
 //! its dispatch and its end. So a build that holds that front keeps one
 //! engine object for the store's life, and a store's applied document is
@@ -11,17 +11,17 @@
 //!
 //! A new document is put in force on that engine ([`Applied::next`]), by
 //! the call a host that decides in its own process makes
-//! ([`InProcess::apply`]). So the session table, the records of sent
+//! (`InProcess::apply`). So the session table, the records of sent
 //! prefixes and the stages of each profile that did not change stand
 //! across it, by that call's own rules and no rule of the store's. Each
 //! world holds the document it was published under, and a decision runs
-//! under its world's ([`Applied::front`]).
+//! under its world's (`Applied::front`).
 //!
 //! The front a store builds runs no task of its own. The store tells it
 //! each word of its membership ([`Applied::on_membership`]). The store's
-//! host runs its upkeep on a tick of its own ([`Applied::sweep`]), and
+//! host runs its upkeep on a tick of its own (`Applied::sweep`), and
 //! tells it each snapshot its load monitor publishes
-//! ([`Applied::reported`]).
+//! (`Applied::reported`).
 //!
 //! The engine reads the store's own clock: the store hands it its origin,
 //! and a lease is dated where the store reads its file. One instant reads
@@ -120,7 +120,7 @@ impl Applied {
     /// `spec` as the store holds it behind the apply that puts it in place
     /// of this document, the one the store runs. Where the build holds the
     /// front, `spec` is put in force on the store's engine
-    /// ([`InProcess::apply`]): what stands across that call stands
+    /// (`InProcess::apply`): what stands across that call stands
     /// here, and a decision that reads the engine's document meets the new
     /// one from this call on. Its caller holds the store's two locks, and
     /// calls it behind the last word that may refuse the generation: a
@@ -163,7 +163,7 @@ impl Applied {
     /// of its members through this at the document's apply, while the
     /// document is the one in force. Where the build holds the front, the
     /// front tells it, under its catch of a store's word
-    /// ([`InProcess::on_membership_built_new`]): a stage that panics at
+    /// (`InProcess::on_membership_built_new`): a stage that panics at
     /// the list is held and counted, and the apply goes on. A build without
     /// the front kept nothing: every stage is told, under no catch.
     pub(crate) fn tell_built_new(&self, word: &Membership<'_>) {
@@ -212,9 +212,9 @@ impl Applied {
     /// One word of the store's membership to the engine, said under the
     /// store's lock of its workers. Where the build holds the front, the
     /// front hears it: its records of sent prefixes, then the engine of
-    /// the document in force ([`InProcess::on_membership`]), whichever
+    /// the document in force (`InProcess::on_membership`), whichever
     /// document this value holds. The front holds a stage's panic at the
-    /// word and counts it ([`InProcess::unheard`]): the store's write
+    /// word and counts it (`InProcess::unheard`): the store's write
     /// goes on. Else this document's engine hears it alone, under no
     /// catch.
     pub(crate) fn on_membership(&self, word: &Membership<'_>) {
@@ -258,8 +258,9 @@ impl Applied {
     /// page, less the two of the spec ([`InProcess::render_admissions`]):
     /// a controller's recorder writes those two names, of the spec its
     /// source keeps. They are the families of the admissions that are on
-    /// in the document in force, whichever document this value holds, and
-    /// the sheds the engine answered.
+    /// in the document in force, whichever document this value holds, the
+    /// sheds the engine answered, and the count of hosts that the engine
+    /// was told last ([`InProcess::render_hosts`]).
     #[cfg(feature = "in-process")]
     #[cfg_attr(
         not(feature = "controller"),
@@ -267,6 +268,7 @@ impl Applied {
     )]
     pub(crate) fn render_series(&self, out: &mut String) {
         self.engine.render_admissions(out);
+        self.engine.render_hosts(out);
     }
 }
 

@@ -14,6 +14,7 @@ use crate::{
 mod by_request;
 mod lost;
 mod met_demand;
+mod unmet_demand;
 
 /// A picker that places by itself and takes turns of the pool's word: each
 /// pick alone steps the word once, whether or not it keeps a worker, and

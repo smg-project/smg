@@ -26,15 +26,15 @@
 //!   text). A block under the mark `<!-- a host that states tenants -->`
 //!   turns on a limit by tenant: it runs over a catalog that states each
 //!   request's tenant, as an SMG gateway's does, and the stock catalog
-//!   refuses it at the limit's `by`. A block under the mark
+//!   refuses it at the limit's `shared`. A block under the mark
 //!   `<!-- a host that holds requests -->` turns on a hold: it runs over a
 //!   catalog that states each request's priority band and holds requests,
 //!   as an SMG gateway's does with its priority scheduler off, and the
 //!   stock catalog refuses it at the admission's name;
 //! - a `yaml` block of any page under the mark `<!-- refused -->` is a
 //!   document the validator refuses, and the fenced text after it ends with
-//!   the validator's words: the guarantees page shows two, the policy
-//!   spec's page four and the page of rate limits by tenant one;
+//!   the validator's words. The guarantees page shows two and the policy
+//!   spec's page shows four.
 //! - the three stage tables of the stages' page and of the page of
 //!   reference tables, each between its `begin` and `end` marks, name the
 //!   catalog's filters, scorers and pickers: every name, no other, in the
@@ -249,7 +249,7 @@ const SHOWS: &str = "<!-- documents: ";
 
 /// The mark on the line before a document that turns on a limit by tenant.
 /// It runs under a host that states each request's tenant, as an SMG
-/// gateway does, and the stock catalog refuses it at the limit's `by`.
+/// gateway does, and the stock catalog refuses it at the limit's `shared`.
 const TENANTS: &str = "<!-- a host that states tenants -->";
 
 /// The documents the pages show under that mark: the two worked examples of
@@ -276,14 +276,13 @@ const README_COMMANDS: usize = 1;
 const REFERENCE_COMMANDS: usize = 1;
 
 /// The commands the service's page shows, counted the same way: the
-/// service's build and its start, the build with discovery and a start that
-/// reads a file of workers.
-const SERVICE_COMMANDS: usize = 4;
+/// service's build and its start, the build with discovery, a start that
+/// reads a file of workers and the run of the example of a program's own
+/// client.
+const SERVICE_COMMANDS: usize = 5;
 
-/// The documents the pages show refused: two stand on the guarantees page,
-/// four on the policy spec's page and one on the page of rate limits by
-/// tenant, an admission of the old layout that wrote `enabled: false`.
-const REFUSALS: usize = 7;
+/// The guarantees page shows two refused documents and the policy spec's page shows four.
+const REFUSALS: usize = 6;
 
 /// The flags the standalone binary declares, at the least: a walk that
 /// finds fewer has lost the shape of a source file, and a change that
@@ -615,12 +614,10 @@ fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
                 continue;
             }
             shown += 1;
-            // The stock catalog states no tenant: it refuses the limit at
-            // its `by`.
             let words = refusal(&block.body);
             assert!(
                 words.as_deref().is_some_and(|words| words.ends_with(
-                    ".by: a rate limit by tenant, under a host that states no tenant is not in this build"
+                    ".shared: a rate limit by tenant, under a host that states no tenant is not in this build"
                 )),
                 "the stock catalog on a document by tenant of the {name} says {words:?}"
             );

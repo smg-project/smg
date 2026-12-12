@@ -472,7 +472,7 @@ fn a_labelled_pair_that_states_a_hard_demand_is_answered_as_on_the_plain_road() 
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     document.generation = 1;
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     document.bindings[0].overload = Some(OverloadSpec {
         shed_when_all_vetoed: true,
         ..OverloadSpec::default()

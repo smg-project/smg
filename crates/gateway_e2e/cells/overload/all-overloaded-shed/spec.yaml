@@ -1,0 +1,12 @@
+# Every request goes to one of two workers in turn, among those under the
+# host's overload thresholds.
+# Where every worker is over the overload thresholds, the request is refused.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default
+    overload: { shed_when_all_vetoed: true }

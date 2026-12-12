@@ -214,7 +214,7 @@ fn a_send_kept_from_the_profile_that_booked_no_part_is_told_alike_beside_a_booki
         let mut document = admitted_at(share, AdmissionMode::CountOnly);
         document.view.headers = vec!["x-talk".to_owned()];
         let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-        document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+        document.set_rule(0, Some(rule.expect("a sessions rule")));
         let (engine, list, members) = hosting(&document, AdmissionMode::CountOnly);
         let talks = [("x-talk", "talk-1")];
         let follows = || {

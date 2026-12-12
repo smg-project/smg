@@ -317,9 +317,11 @@ fn the_summary_tells_each_role_and_each_flag_apart() {
             "decode": { "filter": ["media"], "pick": "random" },
             "quiet": { "pick": "random" }
           },
+          "sessions": { "sticky": { "sticky_header": "x-session-id", "ttl_s": 600 } },
           "bindings": [
-            { "match": { "model": "pd/*", "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "prefill", "decode": "decode" } },
-            { "match": { "model": "chat/*" }, "profile": "quiet", "sessions": { "sticky_header": "x-session-id", "ttl_s": 600 } },
+            { "match": { "model": "pd/*" }, "plan": "pd-pair",
+              "profile": { "prefill": "prefill", "decode": "decode" } },
+            { "match": { "model": "chat/*" }, "profile": "quiet", "sessions": "sticky" },
             { "match": { "model": "*" }, "profile": "quiet" }
           ]
         }"#;
@@ -1345,6 +1347,10 @@ fn a_limits_shed_names_the_amount_with_no_room() {
         (
             decision::LimitAmount::CachedTokens,
             proto::LimitAmount::CachedTokens,
+        ),
+        (
+            decision::LimitAmount::InputTokens,
+            proto::LimitAmount::InputTokens,
         ),
     ] {
         let limited = Decision::Shed(Shed {

@@ -3,7 +3,7 @@
 //! A request's host can hold it to a part of its pool: the one worker a
 //! request names, the workers that meet its route's rule. The engine over
 //! worker lists holds a request so itself, to the workers that carry the
-//! labels its binding lists (`match.labels`). A retry's
+//! `labels` its binding lists. A retry's
 //! history is not stated so: it is the workers the request tried. The
 //! places are the request's own fact
 //! ([`Constraints::places`]) and no veto of a worker. A document chooses
@@ -80,6 +80,13 @@ use crate::engine::view::{Candidate, Constraints};
 #[inline]
 pub(super) const fn stated(cx: &Constraints<'_>) -> bool {
     cx.places.is_some()
+}
+
+/// How many places the request's host states: the most rows a pass over
+/// the rows at them ([`held`]) can keep. None where it states no places.
+#[inline]
+pub(super) fn count(cx: &Constraints<'_>) -> usize {
+    cx.places.map_or(0, <[u32]>::len)
 }
 
 /// The rows the request may take, in the pool's order: every row, or the

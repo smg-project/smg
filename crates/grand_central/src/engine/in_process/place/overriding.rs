@@ -164,6 +164,8 @@ impl InProcess {
             None => placed_under(own, request),
             Some(held) => placed_by_count(own, request, held),
         };
+        #[cfg(feature = "follower")]
+        let placed = self.marked(request.without_controller, placed);
         // One match takes the placement out, as the `?` it stands for did.
         // The call's answer is final on its other arm, where a shed is
         // counted by what it states: a request that is placed runs none of
@@ -275,7 +277,7 @@ impl InProcess {
     /// placing states it and takes none ([`placed_by_count`]): one
     /// estimate a call. None where the lookup took none: under a document
     /// that matches by no estimate, and for a request estimated whole. A
-    /// request that carries its binding's number is asked no list, and
+    /// request that names its worker by number is asked no list, and
     /// its count is zero (`Made::held_blocks`): the binding that its whole
     /// prompt finds is the one whose word counts for its name.
     ///
@@ -333,7 +335,7 @@ impl InProcess {
 /// No one binding takes its model's every request, so its model names no
 /// place, and each of those asks hands such a request on to its decision.
 ///
-/// A request that carries a number under its binding's target source
+/// A request that names its worker by the spec's target source
 /// ([`target::number`](super::target::number)) is [`placed_under`]'s,
 /// which reads a named worker first. The lookup of its name took no
 /// estimate of it, and no statement of its call takes one

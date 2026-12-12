@@ -368,7 +368,7 @@ async fn a_ticketed_request_of_a_pinned_key_renews_no_pin() {
         let idle = || {
             let document = engine.in_force();
             let sessions = document.spec.engine().sessions();
-            let told = sessions.told_at(key.session(), from);
+            let told = sessions.pins_and_idle_at(key.session(), from);
             told.expect("the key's pin").1
         };
 
@@ -495,7 +495,7 @@ fn reading_no_holder(mut document: PolicySpec) -> PolicySpec {
     let plain = serde_json::from_value(plain).expect("a well-formed profile");
     document.profiles.clear();
     document.profiles.insert("plain".to_owned(), plain);
-    document.bindings[0].profile = Some("plain".to_owned());
+    document.bindings[0].profile = Some("plain".into());
     document
 }
 
@@ -673,12 +673,11 @@ fn a_pin_followed_ahead_for_a_request_named_no_holder_leaves_no_entry_of_its_pro
 
 /// A request that its ring's walk places ahead is such a request too, where
 /// its ring profile reads no holder beside a profile of its model that
-/// reads them. A host that keys a request by its own binding takes that
-/// document: the ring's binding states the routing key. The walk's answer
-/// is returned as it stands, as the whole pass's pick is for the same
-/// request lent no ring: the tree that its host lends holds nothing of the
-/// prompt behind either send, and the model's other profile is named no
-/// holder of it.
+/// reads them. The view names the routing key for both profiles. The
+/// walk's answer is returned as it stands, as the whole pass's pick is
+/// for the same request lent no ring: the tree that its host lends holds
+/// nothing of the prompt behind either send, and the model's other
+/// profile is named no holder of it.
 #[test]
 fn a_ring_walked_request_named_no_holder_leaves_no_entry_of_its_prompt() {
     let reader = stock("cache_aware");
@@ -687,9 +686,9 @@ fn a_ring_walked_request_named_no_holder_leaves_no_entry_of_its_prompt() {
     document.profiles.extend(reader.profiles);
     let bound = serde_json::from_value(json!({ "min": PROMPT }));
     document.bindings[0].matcher.prompt_tokens = Some(bound.expect("a well-formed bound"));
-    // Beside a match by a fact of the request the key is read off headers:
-    // the preset's target source is not in this build there.
-    let key = document.bindings[0].routing_key.as_mut();
+    // The ring's key less its target source: a spec that names one asks a
+    // request's number first, ahead of the walk this case is about.
+    let key = document.view.routing_key.as_mut();
     key.expect("the preset's key")
         .sources
         .retain(|source| !source.target);
@@ -926,9 +925,9 @@ async fn a_reserve_holds_a_band_at_its_ceiling_of_the_tokens_left_to_prefill() {
     // reserve a quarter of it: the bands under them read two prompts and a
     // quarter.
     let queues = json!([
-        { "priority": { "max": -11 }, "size": 8, "timeout_ms": 1000 },
+        { "priority": -11, "size": 8, "timeout_ms": 1000 },
         {
-            "priority": { "min": -10, "max": -1 },
+            "priority": -1,
             "size": 8,
             "timeout_ms": 1000,
             "reserved_share": 0.25,
@@ -1178,7 +1177,7 @@ fn a_match_by_the_estimate_stands_beside_a_load_limit_of_the_term() {
         "admissions":{"batch":{
           "load_limits":[{"used":{"sent.uncached_tokens":1},"capacity_per_worker":6144}],
           "scheduler":{"retry_after_s":{"min":1,"max":2},
-            "queues":[{"priority":{"max":-1},"size":8,"timeout_ms":1000}]}}},
+            "queues":[{"priority":-1,"size":8,"timeout_ms":1000}]}}},
         "bindings":[
           {"match":{"model":"*","uncached_tokens":{"min":4096}},"profile":"cold",
            "admission":"batch"},
@@ -2176,10 +2175,10 @@ fn pair_under_sessions(kept: RulePlaced) -> PolicySpec {
     let mut document = pair_presets();
     let manual = stock("manual");
     document.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("the stock rule");
+    let mut rule = manual.rule(0).cloned().expect("the stock rule");
     (rule.assignment, rule.inflight_cap) = (Assignment::Delegate, u16::MAX);
     rule.rule_placed = kept;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     document
 }
 
@@ -2219,7 +2218,7 @@ async fn a_ticketed_pair_of_a_pinned_key_renews_no_pin() {
                 };
                 let document = engine.in_force();
                 let sessions = document.spec.engine().sessions();
-                let told = sessions.told_at(key.session(), from);
+                let told = sessions.pins_and_idle_at(key.session(), from);
                 told.expect("the side's pin").1
             })
         };

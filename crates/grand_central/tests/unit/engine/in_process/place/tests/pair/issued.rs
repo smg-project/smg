@@ -39,7 +39,7 @@ fn one_own_id_is_one_session_id_at_a_pairs_two_decisions() {
     let rule = serde_json::from_str(
         r#"{"sticky_header":"x-session-id","inflight_cap":65535,"issue_session_id":true}"#,
     );
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let catalog = StageRegistry::builtin()
         .asking_by_placing_calls()
         .issuing_session_ids();

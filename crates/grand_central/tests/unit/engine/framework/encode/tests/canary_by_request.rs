@@ -123,8 +123,8 @@ fn shown(decision: &Decision, placed: &EncodePlaced) -> (bool, u16, u32, u32) {
 /// prompt runs it. The two bindings stand in either order.
 #[test]
 fn an_encode_request_is_asked_the_canary_of_the_binding_it_takes() {
-    let encodes = format!(r#""profiles":{{"encode":"next-encode"}},{BY_HEADER}"#);
-    let prefills = format!(r#""profiles":{{"prefill":"next-prefill"}},{EVERY}"#);
+    let encodes = format!(r#""profile":{{"encode":"next-encode"}},{BY_HEADER}"#);
+    let prefills = format!(r#""profile":{{"prefill":"next-prefill"}},{EVERY}"#);
     let bed = two_of_each();
     let (facts, pool) = bed.asked();
     // A prompt's size and whether it carries the header, then whether a
@@ -175,7 +175,7 @@ fn an_encode_request_is_asked_the_canary_of_the_binding_it_takes() {
 #[cfg(feature = "in-process")]
 #[test]
 fn a_held_encode_requests_later_decode_follows_its_pair_under_each_binding() {
-    let decodes = format!(r#""profiles":{{"decode":"next-decode"}},{EVERY}"#);
+    let decodes = format!(r#""profile":{{"decode":"next-decode"}},{EVERY}"#);
     let bed = two_of_each();
     let (facts, pool) = bed.asked();
     let sized = |tokens| RequestFacts {
@@ -223,8 +223,8 @@ fn a_held_encode_requests_later_decode_follows_its_pair_under_each_binding() {
 /// binding's own. A call with no key and no seed is its binding's own.
 #[test]
 fn a_call_that_holds_no_pair_asks_the_canary_of_the_epd_binding_its_request_finds() {
-    let every = format!(r#""profiles":{{"decode":"next-decode"}},{EVERY}"#);
-    let by_header = format!(r#""profiles":{{"decode":"next-decode"}},{BY_HEADER}"#);
+    let every = format!(r#""profile":{{"decode":"next-decode"}},{EVERY}"#);
+    let by_header = format!(r#""profile":{{"decode":"next-decode"}},{BY_HEADER}"#);
     let bed = two_of_each();
     let (facts, pool) = bed.asked();
     let sized = |tokens| RequestFacts {
@@ -290,7 +290,7 @@ fn a_call_that_holds_no_pair_asks_the_canary_of_the_epd_binding_its_request_find
 /// take, each with its canary.
 #[test]
 fn a_models_encode_reads_hold_what_each_epd_bindings_canary_reads() {
-    let encodes = format!(r#""profiles":{{"encode":"next-encode"}},{EVERY}"#);
+    let encodes = format!(r#""profile":{{"encode":"next-encode"}},{EVERY}"#);
     let reads = |long: &str, rest: &str, long_first: bool| {
         let engine = built(&canaried(long, rest, long_first));
         assert!(engine.binding("m", Phase::Prefill).is_none());

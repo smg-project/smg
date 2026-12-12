@@ -108,10 +108,24 @@ fn door_of(
     Arc<Objects<Members>>,
     Arc<dyn MembershipWriter>,
 ) {
+    let overload = Config::DEFAULT_WORKER_OVERLOAD;
+    door_over(leads, |store| {
+        WorkerObjects::stating(store, overload, found)
+    })
+}
+
+/// [`door`] over the holder `build` makes of the door's store.
+fn door_over(
+    leads: bool,
+    build: impl FnOnce(Arc<MemoryStore>) -> WorkerObjects,
+) -> (
+    Arc<MemoryStore>,
+    Arc<Objects<Members>>,
+    Arc<dyn MembershipWriter>,
+) {
     let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     MemoryStore::set_term(store.as_ref(), TERM);
-    let overload = Config::DEFAULT_WORKER_OVERLOAD;
-    let objects = WorkerObjects::stating(Arc::clone(&store), overload, found).holder();
+    let objects = build(Arc::clone(&store)).holder();
     let calls = MembershipCalls::based(Arc::clone(&store), log, 0, Arc::clone(&objects));
     let leading = move || {
         if leads {
@@ -141,6 +155,7 @@ fn found(url: &str) -> WorkerJob {
         spec: Box::new(WorkerSpec::new(url)),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
     }
 }
 
@@ -805,6 +820,7 @@ async fn an_engine_with_no_info_call_takes_a_changed_spec_and_keeps_its_row_behi
         spec: Box::new(spec),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
     };
     queue
         .submit_and_wait(changed, WAIT)
@@ -899,6 +915,7 @@ async fn a_first_registration_of_an_engine_with_no_model_info_stands_as_it_was_r
         spec: Box::new(spec),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
     };
     queue
         .submit_and_wait(stated, WAIT)
@@ -966,6 +983,7 @@ async fn a_changed_spec_whose_engine_fails_an_info_call_leaves_the_standing_row(
             spec: Box::new(spec),
             mode: WorkerRegistrationMode::Upsert,
             asker: WorkerJobAsker::Discovery,
+            expected_pool_tls_digest: None,
         }
     };
 
@@ -1044,6 +1062,7 @@ async fn a_first_registration_over_http_tells_a_refused_route_from_one_not_offer
             spec: Box::new(spec),
             mode: WorkerRegistrationMode::Upsert,
             asker: WorkerJobAsker::Discovery,
+            expected_pool_tls_digest: None,
         }
     }
 
@@ -1138,6 +1157,7 @@ async fn a_first_registration_whose_engine_hangs_on_a_route_ends_in_the_steps_se
         spec: Box::new(spec),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
     };
     let (store, jobs, queue) = queue(true);
     let written = store.epoch();
@@ -1194,8 +1214,8 @@ async fn a_registration_asks_the_clients_its_rows_object_holds() {
     // No identity and no CA: the holder's own clients.
     let (store, objects, writer) = door(true);
     let jobs = jobs_over(&objects, writer, &ClientTls::default());
-    let own = objects.http_clients().expect("the replica's own clients");
-    assert!(Arc::ptr_eq(&jobs.clients, own));
+    let own = objects.registration_clients(false, || panic!("the replica's own clients"));
+    assert!(Arc::ptr_eq(&jobs.clients, &own));
     let stated = WorkerFacts {
         key: URL.to_string(),
         engine: URL.to_string(),
@@ -1230,6 +1250,51 @@ async fn a_registration_asks_the_clients_its_rows_object_holds() {
     // The same CA, and a holder that was handed none: the jobs' own.
     let (_store, objects, writer) = door(true);
     let jobs = jobs_over(&objects, writer, &dial);
-    let own = objects.http_clients().expect("the replica's own clients");
-    assert!(!Arc::ptr_eq(&jobs.clients, own));
+    let own = objects.registration_clients(false, || panic!("the replica's own clients"));
+    assert!(!Arc::ptr_eq(&jobs.clients, &own));
+}
+
+/// A registration dials through the connector the replica's holder builds
+/// each row's object with. Under a stock bind that is the engine clients'
+/// own. Where a bind stated a host's connector, it is that one
+/// (`Controller::bind_dialing`).
+#[tokio::test]
+async fn a_registration_dials_through_the_connector_its_rows_object_dials_through() {
+    use smg_worker::{connection::engine::EngineConnector, workflow::WorkflowHost};
+
+    use super::super::tests::client::Lines;
+
+    let jobs_over = |objects: &Arc<Objects<Members>>, writer| {
+        let (overload, timing) = (Config::DEFAULT_WORKER_OVERLOAD, StartTiming::default());
+        let dial = ClientTls::default();
+        let owed = Arc::default();
+        let jobs = Jobs::swept(
+            objects,
+            writer,
+            overload,
+            timing,
+            &dial,
+            owed,
+            ENDED_RUN_KEPT,
+        );
+        jobs.expect("the two definitions")
+    };
+
+    // A stock holder: the engine clients' connector, its objects' own.
+    let (_store, objects, writer) = door(true);
+    let jobs = jobs_over(&objects, writer);
+    // Two asks answer one allocation: the stock holder was handed it.
+    let held = objects.registration_connector();
+    assert_eq!(format!("{held:?}"), "GrpcConnector");
+    assert!(Arc::ptr_eq(&jobs.engine_connector(), &held));
+
+    // A holder that a bind handed a host's connector.
+    let handed: Arc<dyn EngineConnector> = Arc::new(Lines);
+    let (_store, objects, writer) = door_over(true, |store| {
+        let overload = Config::DEFAULT_WORKER_OVERLOAD;
+        let found = FoundDial::default();
+        WorkerObjects::with_connector(store, Arc::clone(&handed), overload, found)
+    });
+    let jobs = jobs_over(&objects, writer);
+    assert!(Arc::ptr_eq(&jobs.engine_connector(), &handed));
 }

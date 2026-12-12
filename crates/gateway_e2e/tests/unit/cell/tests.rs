@@ -1,0 +1,1111 @@
+use serde_json::json;
+
+use super::*;
+
+/// A cell file that uses every word once.
+const CELL: &str = r#"
+shows: A sentence that says what the cell shows.
+gateway:
+  args: [--log-level, debug]
+workers:
+  - name: idle
+  - name: busy
+    args: [--engine, realistic]
+script:
+  - send: { as: backlog, to: busy, count: 6, prompt_tokens: 16000, open: true }
+  - until:
+      gateway_reads: { worker: busy, running: 1, waiting: { min: 5 } }
+      within_ms: 2000
+  - wait: { ms: 5 }
+  - send:
+      as: burst
+      count: 20
+      at_once: true
+      path: /v1/completions
+      headers: { x-key: "key-${n}" }
+      body: { model: mock-model, prompt: "to ${busy}" }
+expect:
+  - answers:
+      of: burst
+      status: { 200: 18, 429: { max: 2 } }
+      code: rate_limited
+      headers: { retry-after: { min: 1, max: 15 }, x-smg-preempted: "true" }
+      worker: { idle: { min: 18 } }
+      one_worker: true
+      took_ms: { max: 500 }
+  - received: { idle: 20 }
+  - metric: { name: smg_worker_requests_total, labels: { worker: "${idle}" }, is: 20 }
+"#;
+
+/// The cell file with one text of it replaced.
+fn edited(from: &str, to: &str) -> String {
+    assert!(CELL.contains(from), "the cell file holds no `{from}`");
+    CELL.replacen(from, to, 1)
+}
+
+/// The refusal of a cell file, as one line.
+fn refusal(text: &str) -> String {
+    format!("{:#}", parse(text).expect_err("the cell file is refused"))
+}
+
+#[test]
+fn a_cell_file_reads_into_its_words() {
+    let cell = parse(CELL).unwrap();
+    assert_eq!(cell.gateway.args, ["--log-level", "debug"]);
+    assert_eq!(cell.workers[1].args, ["--engine", "realistic"]);
+    assert_eq!(
+        cell.script[0],
+        Step::Send(SendStep {
+            name: "backlog".to_string(),
+            to: Some("busy".to_string()),
+            count: 6,
+            at_once: false,
+            open: true,
+            held: false,
+            path: None,
+            headers: BTreeMap::new(),
+            prompt_tokens: Some(16000),
+            body: None,
+        })
+    );
+    assert_eq!(
+        cell.script[1],
+        Step::Until(Until {
+            condition: Condition::GatewayReads(LoadRead {
+                worker: "busy".to_string(),
+                running: Some(Bound::exactly(1)),
+                waiting: Some(Bound {
+                    min: Some(5),
+                    max: None
+                }),
+            }),
+            within_ms: 2000,
+        })
+    );
+    assert_eq!(cell.script[2], Step::Wait(Wait { ms: 5 }));
+    let stated = edited(
+        "- wait: { ms: 5 }",
+        "- state_load: { worker: busy, load: { num_waiting_reqs: 8 } }",
+    );
+    let stated = parse(&stated).unwrap();
+    let Step::StateLoad(state) = &stated.script[2] else {
+        panic!("the third step states a load");
+    };
+    assert_eq!(state.worker, "busy");
+    assert_eq!(state.load["num_waiting_reqs"], 8);
+    let Step::Send(burst) = &cell.script[3] else {
+        panic!("the fourth step is a send");
+    };
+    assert!(burst.at_once && !burst.open);
+    assert_eq!(burst.path.as_deref(), Some("/v1/completions"));
+    assert_eq!(burst.headers["x-key"], "key-${n}");
+    assert_eq!(
+        burst.body,
+        Some(json!({ "model": "mock-model", "prompt": "to ${busy}" }))
+    );
+    let Expectation::Answers(answers) = &cell.expect[0] else {
+        panic!("the first expectation is of answers");
+    };
+    assert_eq!(
+        answers.status,
+        Statuses::Counted(BTreeMap::from([
+            (200, Bound::exactly(18)),
+            (
+                429,
+                Bound {
+                    min: None,
+                    max: Some(2)
+                }
+            ),
+        ]))
+    );
+    assert_eq!(answers.code.as_deref(), Some("rate_limited"));
+    assert_eq!(
+        answers.headers["retry-after"],
+        HeaderRule::Loose(LooseHeader {
+            present: None,
+            min: Some(1.0),
+            max: Some(15.0)
+        })
+    );
+    assert_eq!(
+        answers.headers["x-smg-preempted"],
+        HeaderRule::Is("true".to_string())
+    );
+    assert!(answers.one_worker);
+    assert_eq!(
+        cell.expect[1],
+        Expectation::Received(BTreeMap::from([("idle".to_string(), Bound::exactly(20))]))
+    );
+    let Expectation::Metric(metric) = &cell.expect[2] else {
+        panic!("the third expectation is of a metric");
+    };
+    assert_eq!(metric.labels["worker"], "${idle}");
+    assert_eq!(
+        (metric.is, metric.min, metric.max),
+        (Some(20.0), None, None)
+    );
+}
+
+#[test]
+fn what_a_send_leaves_unwritten_has_its_default() {
+    let text = "
+shows: The smallest cell.
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    let cell = parse(text).unwrap();
+    assert_eq!(cell.gateway, Gateway::default());
+    assert!(cell.workers[0].args.is_empty());
+    let Step::Send(send) = &cell.script[0] else {
+        panic!("the step is a send");
+    };
+    assert_eq!((send.count, send.at_once, send.open), (1, false, false));
+    assert_eq!(
+        (&send.to, &send.path, &send.body, send.prompt_tokens),
+        (&None, &None, &None, None)
+    );
+    let Expectation::Answers(answers) = &cell.expect[0] else {
+        panic!("the expectation is of answers");
+    };
+    assert_eq!(answers.status, Statuses::Every(200));
+
+    // A body that is written is sent as written, a `null` among them: the
+    // default chat stands for a body that is not written, and for no other.
+    let written = parse(&text.replace("as: one }", "as: one, body: null }")).unwrap();
+    let Step::Send(send) = &written.script[0] else {
+        panic!("the step is a send");
+    };
+    assert_eq!(send.body, Some(Value::Null));
+}
+
+#[test]
+fn a_word_the_file_format_does_not_have_is_refused_by_name() {
+    for (from, to, named) in [
+        ("count: 6", "cuont: 6", "cuont"),
+        ("shows:", "show:", "show"),
+        ("within_ms: 2000", "within: 2000", "within"),
+        ("one_worker: true", "same_worker: true", "same_worker"),
+        ("- wait: { ms: 5 }", "- sleep: { ms: 5 }", "sleep"),
+        ("- received: { idle: 20 }", "- sent: { idle: 20 }", "sent"),
+        (
+            "waiting: { min: 5 }",
+            "waiting: { least: 5 }",
+            "a count, or a map of `min` and `max`",
+        ),
+        (
+            "x-smg-preempted: \"true\"",
+            "x-smg-preempted: true",
+            "a header's value in quotes",
+        ),
+    ] {
+        let refusal = refusal(&edited(from, to));
+        assert!(refusal.contains(named), "{to}: {refusal}");
+    }
+}
+
+#[test]
+fn a_step_or_an_expectation_of_two_kinds_or_of_none_is_refused() {
+    for (from, to, said) in [
+        (
+            "- wait: { ms: 5 }",
+            "- { wait: { ms: 5 }, send: { as: two } }",
+            "a step is one of `send`, `wait`, `until` and `state_load`",
+        ),
+        ("- wait: { ms: 5 }", "- {}", "a step is one of"),
+        (
+            "- received: { idle: 20 }",
+            "- {}",
+            "an expectation is one of `answers`, `received` and `metric`",
+        ),
+    ] {
+        let refusal = refusal(&edited(from, to));
+        assert!(refusal.contains(said), "{to}: {refusal}");
+    }
+}
+
+#[test]
+fn a_name_that_nothing_defines_is_refused_where_it_stands() {
+    for (from, to, said) in [
+        (
+            "to: busy",
+            "to: gone",
+            "step 1 of the script: no worker is named `gone`",
+        ),
+        (
+            "gateway_reads: { worker: busy,",
+            "gateway_reads: { worker: gone,",
+            "step 2 of the script: no worker is named `gone`",
+        ),
+        (
+            "- wait: { ms: 5 }",
+            "- state_load: { worker: gone, load: { num_waiting_reqs: 8 } }",
+            "step 3 of the script: no worker is named `gone`",
+        ),
+        (
+            "of: burst",
+            "of: gone",
+            "entry 1 of the expected answers: no send is named `gone`",
+        ),
+        (
+            "of: burst",
+            "of: backlog",
+            "the send `backlog` stays open, and no answer of it is read",
+        ),
+        (
+            "worker: { idle: { min: 18 } }",
+            "worker: { gone: 1 }",
+            "no worker is named `gone`",
+        ),
+        (
+            "- received: { idle: 20 }",
+            "- received: { gone: 20 }",
+            "no worker is named `gone`",
+        ),
+        (
+            "prompt: \"to ${busy}\"",
+            "prompt: \"to ${gone}\"",
+            "the placeholder `${gone}`",
+        ),
+        ("key-${n}", "key-${gone}", "the placeholder `${gone}`"),
+        // A request's number fills a request's own text, and no label of a metric.
+        (
+            "worker: \"${idle}\" }, is: 20",
+            "worker: \"${n}\" }, is: 20",
+            "the placeholder `${n}`",
+        ),
+    ] {
+        let refusal = refusal(&edited(from, to));
+        assert!(refusal.contains(said), "{to}: {refusal}");
+    }
+}
+
+#[test]
+fn a_cell_that_cannot_mean_what_it_says_is_refused() {
+    for (from, to, said) in [
+        (
+            "shows: A sentence that says what the cell shows.",
+            "shows: \" \"",
+            "`shows` says nothing",
+        ),
+        (
+            "- name: idle",
+            "- name: Idle",
+            "not small letters, digits and dashes",
+        ),
+        (
+            "- name: idle",
+            "- name: n",
+            "the placeholder of a request's number",
+        ),
+        (
+            "- name: idle",
+            "- name: busy",
+            "two workers are named `busy`",
+        ),
+        ("as: burst", "as: backlog", "two sends are named `backlog`"),
+        ("count: 20", "count: 0", "a send of no request"),
+        (
+            "prompt_tokens: 16000",
+            "prompt_tokens: 0",
+            "a prompt of no token",
+        ),
+        (
+            "to: busy, count: 6, prompt_tokens: 16000",
+            "to: busy, count: 6, prompt_tokens: 16000, body: {}",
+            "`body` or `prompt_tokens`, not both",
+        ),
+        (
+            "gateway_reads: { worker: busy, running: 1, waiting: { min: 5 } }",
+            "gateway_reads: { worker: busy }",
+            "neither `running` nor `waiting`",
+        ),
+        (
+            "- received: { idle: 20 }",
+            "- received: {}",
+            "it names no worker",
+        ),
+        (", is: 20 }", " }", "has none of `is`, `min` and `max`"),
+        (
+            "prompt_tokens: 16000, open: true",
+            "prompt_tokens: 16000, open: true, held: true",
+            "a send `held` is open and goes to the gateway",
+        ),
+        (
+            "      at_once: true",
+            "      at_once: true\n      held: true",
+            "a send `held` is open and goes to the gateway",
+        ),
+        (
+            "- wait: { ms: 5 }",
+            "- state_load: { worker: busy, load: { num_waiting_req: 8 } }",
+            "`state_load` states `num_waiting_req`, which a mock worker's load does not have",
+        ),
+        (
+            "- wait: { ms: 5 }",
+            "- state_load: { worker: busy, load: {} }",
+            "`state_load` states no field",
+        ),
+        (
+            "of: burst\n",
+            "of: burst\n      only: 200\n",
+            "the entry reads the answers of status 200 alone, and its `status` names another",
+        ),
+        (
+            "gateway_reads: { worker: busy, running: 1, waiting: { min: 5 } }",
+            "metric: { name: smg_held }",
+            "step 2 of the script: the metric `smg_held` has none of `is`, `min` and `max`",
+        ),
+        (
+            "gateway_reads: { worker: busy, running: 1, waiting: { min: 5 } }",
+            "gateway_reads: { worker: busy, running: 1 }\n      metric: { name: smg_held, is: 1 }",
+            "`until` waits for one of `gateway_reads` and `metric`",
+        ),
+        (
+            ", is: 20 }",
+            ", is: .nan }",
+            "expects a value that is no number",
+        ),
+        (
+            "retry-after: { min: 1, max: 15 }",
+            "retry-after: { min: .nan }",
+            "the header `retry-after` is bound by a value that is no number",
+        ),
+        // An expectation that holds of every answer: a count with no side,
+        // wherever a count stands, and a header's rule of no word.
+        (
+            "worker: { idle: { min: 18 } }",
+            "worker: { idle: {} }",
+            "a count with neither `min` nor `max` holds of every number",
+        ),
+        (
+            "- received: { idle: 20 }",
+            "- received: { idle: {} }",
+            "a count with neither `min` nor `max` holds of every number",
+        ),
+        // A count of answers from none up holds of every number too.
+        (
+            "- received: { idle: 20 }",
+            "- received: { idle: { min: 0 } }",
+            "the count of `idle` holds of every number",
+        ),
+        (
+            "worker: { idle: { min: 18 } }",
+            "worker: { idle: { min: 0 } }",
+            "the count of `idle` holds of every number",
+        ),
+        (
+            "took_ms: { max: 500 }",
+            "took_ms: { min: 0 }",
+            "`took_ms` holds of every time",
+        ),
+        (
+            "took_ms: { max: 500 }",
+            "took_ms: {}",
+            "a count with neither `min` nor `max` holds of every number",
+        ),
+        (
+            "gateway_reads: { worker: busy, running: 1, waiting: { min: 5 } }",
+            "gateway_reads: { worker: busy, running: {} }",
+            "a count with neither `min` nor `max` holds of every number",
+        ),
+        (
+            "status: { 200: 18, 429: { max: 2 } }",
+            "status: { 200: {} }",
+            "one status for every answer, or a map of a status to a count",
+        ),
+        (
+            "retry-after: { min: 1, max: 15 }",
+            "retry-after: {}",
+            "the rule of the header `retry-after` has none of `present`, `min` and `max`",
+        ),
+        // A path that would name another host behind the worker's address.
+        (
+            "path: /v1/completions",
+            "path: \"@other.example/v1/completions\"",
+            "does not begin with `/`",
+        ),
+        // A header that no request can carry, by its name: such a request
+        // would never leave.
+        (
+            "headers: { x-key: \"key-${n}\" }",
+            "headers: { \"x key\": \"key-${n}\" }",
+            "`x key` is no name a header can carry",
+        ),
+    ] {
+        let refusal = refusal(&edited(from, to));
+        assert!(refusal.contains(said), "{to}: {refusal}");
+    }
+    // And by its value, which the refusal does not repeat: it may be a
+    // credential.
+    let by_value = refusal(&edited(
+        "headers: { x-key: \"key-${n}\" }",
+        "headers: { authorization: \"a word kept close\\n\" }",
+    ));
+    assert!(
+        by_value.contains("the value of the header `authorization` is none a request can carry"),
+        "{by_value}"
+    );
+    assert!(!by_value.contains("kept close"), "{by_value}");
+    // An entry that states no status would pass whatever the answers carry,
+    // and so would a read send that no entry reads.
+    let no_status = "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: one } }, { send: { as: two } }]
+expect: [{ answers: { of: one, one_worker: true } }, { answers: { of: two, status: 200 } }]
+";
+    let refused = refusal(no_status);
+    assert!(refused.contains("missing field `status`"), "{refused}");
+    let unread = no_status.replace("{ answers: { of: one, one_worker: true } }, ", "");
+    let refused = refusal(&unread);
+    assert!(
+        refused.contains("no entry of the expected answers reads the send `one`"),
+        "{refused}"
+    );
+    let no_expectation = unread.replace("[{ answers: { of: two, status: 200 } }]", "[]");
+    assert!(refusal(&no_expectation).contains("`expect` expects nothing"));
+}
+
+#[test]
+fn a_send_to_a_worker_and_a_count_stand_behind_an_open_send_to_the_gateway() {
+    // An open send's step ends when its requests have arrived, so nothing
+    // of the gateway is on its way behind it: a worker's count tells the
+    // script's own requests, and what the script's end reads has settled.
+    // So the cell file asks for no step between them.
+    let text = "
+shows: A cell.
+gateway: { args: [--log-level, debug] }
+workers: [{ name: only }]
+script:
+  - send: { as: held, count: 2, open: true }
+  - send: { as: direct, to: only }
+expect:
+  - answers: { of: direct, status: 200 }
+  - received: { only: 2 }
+  - metric: { name: smg_worker_requests_total, min: 2 }
+";
+    let cell = parse(text).unwrap();
+    assert_eq!((cell.script.len(), cell.expect.len()), (2, 3));
+
+    // The arrival of such requests is read off the workers' counts, where
+    // a request tried again at a second worker would count twice: the
+    // harness holds the gateway of this cell to one attempt itself. The
+    // cell may turn the retries off in the gateway's other word, and it
+    // names no attempt limit of its own, which would stand there twice.
+    assert!(cell.opens_to_gateway());
+    let with = |words: &str| text.replace("--log-level, debug", words);
+    assert!(parse(&with("--disable-retries"))
+        .unwrap()
+        .opens_to_gateway());
+    for words in ["--retry-max-retries, \"3\"", "--retry-max-retries=1"] {
+        let refused = refusal(&with(words));
+        assert!(
+            refused.contains(
+                "`gateway.args` names `--retry-max-retries`, which the harness sets for a cell \
+                 with open requests to the gateway"
+            ),
+            "{words}: {refused}"
+        );
+        // A cell whose open requests go to a worker itself keeps the
+        // retries its own words name.
+        let to_a_worker = with(words).replace("count: 2, open", "to: only, count: 2, open");
+        assert!(!parse(&to_a_worker).unwrap().opens_to_gateway(), "{words}");
+    }
+}
+
+#[test]
+fn a_count_from_none_up_is_read_where_it_says_something() {
+    // Among a send's statuses it says that a status may be carried, and in
+    // a step that waits it says that a report was read.
+    let cell = parse(
+        "
+shows: A cell.
+workers: [{ name: only }]
+script:
+  - until: { gateway_reads: { worker: only, running: { min: 0 } } }
+  - send: { as: mixed, count: 8 }
+expect:
+  - answers: { of: mixed, status: { 200: { min: 0 }, 429: { min: 0 } } }
+",
+    )
+    .unwrap();
+    let Expectation::Answers(answers) = &cell.expect[0] else {
+        panic!("the entry is one of answers");
+    };
+    let Statuses::Counted(statuses) = &answers.status else {
+        panic!("the statuses are counted");
+    };
+    assert!(statuses[&200].holds(0) && statuses[&429].holds(8));
+}
+
+#[test]
+fn a_bound_is_a_count_or_a_range_and_says_which() {
+    let exactly = Bound::exactly(3);
+    assert!(exactly.holds(3) && !exactly.holds(2) && !exactly.holds(4));
+    let least = Bound {
+        min: Some(2),
+        max: None,
+    };
+    assert!(least.holds(2) && least.holds(900) && !least.holds(1));
+    let most = Bound {
+        min: None,
+        max: Some(2),
+    };
+    assert!(most.holds(0) && most.holds(2) && !most.holds(3));
+    let between = Bound {
+        min: Some(2),
+        max: Some(4),
+    };
+    let any = Bound {
+        min: None,
+        max: None,
+    };
+    let said: Vec<String> = [exactly, least, most, between, any]
+        .iter()
+        .map(Bound::to_string)
+        .collect();
+    assert_eq!(
+        said,
+        ["3", "2 or more", "2 or fewer", "2 to 4", "any number"]
+    );
+}
+
+#[test]
+fn the_placeholders_of_a_text_are_read_in_order() {
+    assert_eq!(placeholders("a ${one} b ${two}${n}"), ["one", "two", "n"]);
+    assert!(placeholders("no placeholder, and an open ${one").is_empty());
+}
+
+#[test]
+fn the_cells_of_a_folder_are_found_at_any_depth_and_read_with_their_spec() {
+    let root = tempfile::tempdir().unwrap();
+    let cell_file = "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    for dir in ["plans/single", "plans/pair", "limits/deep/one"] {
+        let dir = root.path().join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CELL_FILE), cell_file).unwrap();
+    }
+    fs::create_dir_all(root.path().join("no-cell-here")).unwrap();
+    let found = find(root.path()).unwrap();
+    let names: Vec<_> = found
+        .iter()
+        .map(|dir| dir.strip_prefix(root.path()).unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(names, ["limits/deep/one", "plans/pair", "plans/single"]);
+
+    // A cell with no spec beside it is refused; with one it is read, under its folder's name.
+    let single = root.path().join("plans/single");
+    let refusal = format!("{:#}", load(root.path(), &single).unwrap_err());
+    assert!(
+        refusal.contains("the spec.yaml of the cell plans/single: reading"),
+        "{refusal}"
+    );
+    fs::write(single.join(SPEC_FILE), "apiVersion: smg.policy/v1\n").unwrap();
+    let loaded = load(root.path(), &single).unwrap();
+    assert_eq!(loaded.name, "plans/single");
+    assert_eq!(loaded.spec(), single.join(SPEC_FILE));
+
+    // A cell file that is refused is named by its path.
+    fs::write(single.join(CELL_FILE), "shows: 1\nworkers: []\n").unwrap();
+    let refusal = format!("{:#}", load(root.path(), &single).unwrap_err());
+    assert!(refusal.contains("plans/single/cell.yaml"), "{refusal}");
+}
+
+/// A cell file that stands but is no file to read fails the search by its
+/// path: a link that leads to nothing, and a folder of that name. Left out,
+/// its cell would be missing from a run of every cell, and the run would
+/// pass.
+#[test]
+fn a_cell_file_that_cannot_be_read_fails_the_search_by_its_path() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let broken = root.path().join("plans/broken");
+    fs::create_dir_all(&broken).unwrap();
+    symlink(root.path().join("nowhere.yaml"), broken.join(CELL_FILE)).unwrap();
+    let refusal = format!("{:#}", find(root.path()).unwrap_err());
+    let file = broken.join(CELL_FILE);
+    assert!(
+        refusal.starts_with(&format!("reading {}: ", file.display())),
+        "{refusal}"
+    );
+
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    let refusal = format!("{:#}", find(root.path()).unwrap_err());
+    assert_eq!(
+        refusal,
+        format!("the cell file {} is no file", file.display())
+    );
+
+    // With the folder gone, nothing stands there: the folder holds no cell.
+    fs::remove_dir(&file).unwrap();
+    assert!(find(root.path()).unwrap().is_empty());
+}
+
+/// A link that leads to nothing where a cell folder could stand fails the
+/// search by its path: a run of every cell would leave out what it stands
+/// for. A link that leads to a file is no folder, and is passed over.
+#[test]
+fn a_link_to_nothing_among_the_cell_folders_fails_the_search_by_its_path() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let plans = root.path().join("plans");
+    fs::create_dir_all(&plans).unwrap();
+    fs::write(root.path().join("notes.txt"), "").unwrap();
+    symlink(root.path().join("notes.txt"), plans.join("notes")).unwrap();
+    assert!(find(root.path()).unwrap().is_empty());
+
+    let gone = plans.join("gone");
+    symlink(root.path().join("nowhere"), &gone).unwrap();
+    let refusal = format!("{:#}", find(root.path()).unwrap_err());
+    assert!(
+        refusal.starts_with(&format!("reading {}: ", gone.display())),
+        "{refusal}"
+    );
+}
+
+/// A link to a folder above it would have the search find the same cells
+/// again and again: the search fails and names the folder.
+#[test]
+fn a_link_that_leads_back_up_its_own_path_fails_the_search() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let single = root.path().join("plans/single");
+    fs::create_dir_all(&single).unwrap();
+    fs::write(single.join(CELL_FILE), "shows: A cell.\n").unwrap();
+    let back = root.path().join("plans/back");
+    symlink(root.path(), &back).unwrap();
+    let refusal = format!("{:#}", find(root.path()).unwrap_err());
+    assert_eq!(
+        refusal,
+        format!(
+            "the folder {} is a folder above it: a link on its path leads back",
+            back.display()
+        )
+    );
+
+    // A link to a folder beside its path is no cycle: the search ends.
+    fs::remove_file(&back).unwrap();
+    symlink(&single, root.path().join("again")).unwrap();
+    assert_eq!(find(root.path()).unwrap().len(), 2);
+}
+
+#[test]
+fn a_cells_folder_that_is_itself_a_cell_names_the_cell_by_the_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let only = root.path().join("only-cell");
+    fs::create_dir_all(&only).unwrap();
+    let cell_file = "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(only.join(CELL_FILE), cell_file).unwrap();
+    fs::write(only.join(SPEC_FILE), "apiVersion: smg.policy/v1\n").unwrap();
+
+    // The folder is found as itself. Its cell has the folder's own name and
+    // never an empty one, which would make the run folder the cell's own.
+    assert_eq!(find(&only).unwrap(), std::slice::from_ref(&only));
+    assert_eq!(load(&only, &only).unwrap().name, "only-cell");
+    let dotted = only.join(".");
+    assert_eq!(load(&dotted, &dotted).unwrap().name, "only-cell");
+
+    // A folder outside the cells folder has no name under it.
+    let refusal = format!("{:#}", load(&only.join("deeper"), &only).unwrap_err());
+    assert!(refusal.contains("is not under"), "{refusal}");
+}
+
+#[test]
+fn every_cell_of_the_crate_reads_and_checks() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells");
+    let found = find(&root).unwrap();
+    assert!(!found.is_empty(), "the crate holds a cell");
+    for dir in found {
+        let loaded = load(&root, &dir).unwrap_or_else(|error| panic!("{error:#}"));
+        assert!(
+            loaded.cell.shows.trim().ends_with('.'),
+            "{}: `shows` is one sentence",
+            loaded.name
+        );
+    }
+}
+
+/// A rule of an answer's header whose name no header can carry: no answer
+/// holds such a header, so a rule that asks for none would hold of every
+/// answer.
+#[test]
+fn an_answers_header_that_no_answer_can_carry_is_refused() {
+    for rule in ["{ present: false }", "\"1\""] {
+        let refused = refusal(&edited(
+            "headers: { retry-after: { min: 1, max: 15 }, x-smg-preempted: \"true\" }",
+            &format!("headers: {{ \"retry after\": {rule} }}"),
+        ));
+        assert!(
+            refused.contains("`retry after` is no name a header can carry"),
+            "{rule}: {refused}"
+        );
+    }
+}
+
+/// A header that must be absent and is bound by a number: the bound would
+/// never be read.
+#[test]
+fn an_absent_header_bound_by_a_number_is_refused() {
+    for bound in ["min: 1", "max: 15"] {
+        let refused = refusal(&edited(
+            "retry-after: { min: 1, max: 15 }",
+            &format!("retry-after: {{ present: false, {bound} }}"),
+        ));
+        assert!(
+            refused.contains("the header `retry-after` is to be absent and bound by a number"),
+            "{bound}: {refused}"
+        );
+    }
+    // Absence alone, and a number alone, stand.
+    parse(&edited(
+        "retry-after: { min: 1, max: 15 }",
+        "retry-after: { present: false }",
+    ))
+    .unwrap();
+    parse(&edited(
+        "retry-after: { min: 1, max: 15 }",
+        "retry-after: { present: true, min: 1 }",
+    ))
+    .unwrap();
+}
+
+/// A worker's `args` may not name a flag the harness sets for it: the mock
+/// worker takes the last value of a flag, so the cell's would replace the
+/// harness's address, ports or listener count.
+#[test]
+fn a_workers_args_that_name_a_flag_the_harness_sets_are_refused() {
+    for flag in ["--host", "--http-base-port", "--http-count", "--admin-port"] {
+        let refused = refusal(&edited(
+            "args: [--engine, realistic]",
+            &format!("args: [--engine, realistic, {flag}, \"2\"]"),
+        ));
+        assert!(
+            refused.contains("the worker `busy` names in its `args`"),
+            "{flag}: {refused}"
+        );
+    }
+}
+
+/// A cell file over the size the harness reads whole is refused, though
+/// what it holds would parse.
+#[test]
+fn a_cell_file_over_the_size_the_harness_reads_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let padded = format!("{CELL}#{}\n", "x".repeat(128 * 1024));
+    parse(&padded).unwrap();
+    fs::write(root.path().join(CELL_FILE), padded).unwrap();
+    fs::write(root.path().join(SPEC_FILE), "apiVersion: smg.policy/v1\n").unwrap();
+    let refused = format!("{:#}", load(root.path(), root.path()).unwrap_err());
+    assert!(refused.contains("over 131072 bytes"), "{refused}");
+    fs::write(root.path().join(CELL_FILE), CELL).unwrap();
+    let spec = format!("apiVersion: smg.policy/v1\n#{}\n", "x".repeat(128 * 1024));
+    fs::write(root.path().join(SPEC_FILE), spec).unwrap();
+    let refused = format!("{:#}", load(root.path(), root.path()).unwrap_err());
+    assert!(refused.contains("the spec.yaml of the cell"), "{refused}");
+    assert!(refused.contains("over 131072 bytes"), "{refused}");
+}
+
+/// A worker's `args` may not open a listener of its own or move one: its
+/// address, ports and listeners are the harness's.
+#[test]
+fn a_workers_args_that_open_or_move_a_listener_are_refused() {
+    for flag in [
+        "--grpc-count",
+        "--grpc-base-port",
+        "--zmq-count",
+        "--kv-events-zmq-base-port",
+        "--bootstrap-base-port",
+    ] {
+        let refused = refusal(&edited(
+            "args: [--engine, realistic]",
+            &format!("args: [--engine, realistic, {flag}, \"2\"]"),
+        ));
+        assert!(
+            refused.contains("the worker `busy` names in its `args`"),
+            "{flag}: {refused}"
+        );
+    }
+}
+
+/// A step or an expectation that names a second kind as null is refused:
+/// the file would read as one of the two kinds alone.
+#[test]
+fn a_second_kind_written_as_null_is_refused() {
+    let refused = refusal(&edited(
+        "  - wait: { ms: 5 }",
+        "  - { wait: { ms: 5 }, send: null }",
+    ));
+    assert!(refused.contains("a step is one of"), "{refused}");
+    let refused = refusal(&edited(
+        "  - received: { idle: 20 }",
+        "  - { received: { idle: 20 }, metric: null }",
+    ));
+    assert!(refused.contains("an expectation is one of"), "{refused}");
+}
+
+/// A cell's name that is no UTF-8 is refused with its path: two such names
+/// would read as one.
+#[test]
+fn a_cell_name_that_is_no_utf8_is_refused() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let root = Path::new("/cells");
+    let dir = root.join(OsStr::from_bytes(b"plans/\xff"));
+    let refused = format!("{:#}", name_of(root, &dir).unwrap_err());
+    assert!(refused.contains("is not UTF-8"), "{refused}");
+}
+
+/// A spec that is no file, a pipe here, is refused at load and does not
+/// hold the load: a pipe's open would wait for a writer.
+#[test]
+fn a_spec_that_is_a_pipe_is_refused_without_a_wait() {
+    use std::{process::Command, sync::mpsc, thread, time::Duration};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().to_path_buf();
+    fs::write(dir.join(CELL_FILE), CELL).unwrap();
+    let made = Command::new("mkfifo").arg(dir.join(SPEC_FILE)).status();
+    assert!(made.unwrap().success());
+    let (sent, loaded) = mpsc::channel();
+    thread::spawn(move || sent.send(load(&dir, &dir).map(|_| ())));
+    let refused = loaded.recv_timeout(Duration::from_secs(5));
+    let refused = format!(
+        "{:#}",
+        refused.expect("the load waited on the pipe").unwrap_err()
+    );
+    assert!(refused.contains("is no file"), "{refused}");
+}
+
+/// `in_turn` reads the order of answers sent one after another: answers of
+/// a send at once come in no order, and the rule is refused there.
+#[test]
+fn in_turn_of_a_send_at_once_is_refused() {
+    let text = edited("      one_worker: true\n", "      in_turn: true\n");
+    assert_eq!(
+        refusal(&text),
+        "entry 1 of the expected answers: the send `burst` goes at once, so its answers are in \
+         no order for `in_turn`"
+    );
+    let one_by_one = text.replace("      at_once: true\n", "");
+    parse(&one_by_one).unwrap();
+}
+
+#[test]
+fn a_held_send_is_followed_by_a_wait_for_a_metric() {
+    let text = |next: &str| {
+        format!(
+            "
+shows: A cell.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: queued, count: 2, open: true, held: true }}
+{next}
+expect:
+  - metric: {{ name: smg_policy_admission_requests_total, is: 2 }}
+"
+        )
+    };
+    let waited = "  - until: { metric: { name: smg_policy_admission_held, is: 2 } }";
+    parse(&text(waited)).unwrap();
+    let said = "step 1 of the script: the send `queued` is held, and the next step is no \
+                `until` of a metric that waits for its requests";
+    for next in [
+        "",
+        "  - wait: { ms: 5 }",
+        "  - until: { gateway_reads: { worker: only, running: 0 } }",
+    ] {
+        let refused = refusal(&text(next));
+        assert!(refused.contains(said), "{next}: {refused}");
+    }
+}
+
+#[test]
+fn an_entry_of_one_status_reads_no_send_alone() {
+    let text = |entries: &str| {
+        format!(
+            "
+shows: A cell.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: burst, count: 2 }}
+expect:
+{entries}"
+        )
+    };
+    let refused = refusal(&text(
+        "  - answers: { of: burst, status: 429, only: 429 }\n",
+    ));
+    assert!(
+        refused.contains("no entry of the expected answers reads the send `burst`"),
+        "{refused}"
+    );
+    parse(&text(
+        "  - answers: { of: burst, status: { 200: 1, 429: 1 } }\n  - answers: { of: burst, \
+         status: 429, only: 429 }\n",
+    ))
+    .unwrap();
+}
+
+#[test]
+fn no_step_counts_arrivals_behind_a_held_send() {
+    // A held request may reach a worker at any later step, so a count read
+    // behind it could hold that request and not the step's own.
+    let text = |later: &str| {
+        format!(
+            "
+shows: A cell.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: queued, open: true, held: true }}
+  - until: {{ metric: {{ name: smg_policy_admission_held, is: 1 }} }}
+{later}
+expect:
+  - metric: {{ name: smg_policy_admission_requests_total, is: 1 }}
+"
+        )
+    };
+    parse(&text(
+        "  - send: { as: more, open: true, held: true }\n  - until: { metric: { name: \
+                 smg_policy_admission_held, is: 2 } }",
+    ))
+    .unwrap();
+    for (later, name) in [
+        ("  - send: { as: later, open: true }", "later"),
+        ("  - send: { as: direct, to: only }", "direct"),
+    ] {
+        let refused = refusal(&text(later));
+        let said = format!(
+            "step 3 of the script: the send `{name}` counts arrivals at a worker, and the held \
+             requests of step 1 may arrive at any time"
+        );
+        assert!(refused.contains(&said), "{later}: {refused}");
+    }
+    let counted = text("").replace("expect:\n", "expect:\n  - received: { only: 1 }\n");
+    let refused = refusal(&counted);
+    assert!(
+        refused.contains(
+            "entry 1 of the expected answers: a worker's count is read at the script's end, and \
+             the held requests of step 1 may arrive at any time"
+        ),
+        "{refused}"
+    );
+}
+
+#[test]
+fn behind_a_held_send_expect_reads_only_what_a_decision_counts() {
+    // Three shapes in which a wait does not order the read at the end.
+    let text = |steps: &str, read: &str| {
+        format!(
+            "
+shows: A cell.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: queued, open: true, held: true }}
+  - until: {{ metric: {{ name: smg_policy_admission_held, is: 8 }} }}
+{steps}
+expect:
+  - metric: {read}
+"
+        )
+    };
+    let streamed =
+        "  - until: { metric: { name: smg_router_request_body_path_total, labels: { path: \
+                    streamed }, is: 1 } }";
+    let tenth = "  - until: { metric: { name: smg_router_request_body_path_total, is: 1 } }\n  - \
+                 send: { as: tenth, open: true, held: true }\n  - until: { metric: { name: \
+                 smg_policy_admission_held, is: 9 } }";
+    for (steps, read, name) in [
+        (
+            "",
+            "{ name: smg_policy_admission_held, is: 0 }",
+            "smg_policy_admission_held",
+        ),
+        (
+            streamed,
+            "{ name: smg_router_request_body_path_total, labels: { path: buffered }, is: 1 }",
+            "smg_router_request_body_path_total",
+        ),
+        (
+            tenth,
+            "{ name: smg_router_request_body_path_total, is: 1 }",
+            "smg_router_request_body_path_total",
+        ),
+    ] {
+        let refused = refusal(&text(steps, read));
+        let said = format!(
+            "entry 1 of the expected answers: `{name}` can move when a held request of step 1 is \
+             placed, after the script's end: read it in an `until`"
+        );
+        assert!(refused.contains(&said), "{read}: {refused}");
+    }
+    parse(&text(
+        "",
+        "{ name: smg_policy_admission_requests_total, labels: { result: held }, is: 1 }",
+    ))
+    .unwrap();
+}
+
+#[test]
+fn a_cell_with_no_held_send_reads_a_placed_total_at_the_end() {
+    parse(
+        "
+shows: A cell.
+workers: [{ name: only }]
+script:
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+  - metric: { name: smg_router_request_body_path_total, is: 1 }
+",
+    )
+    .unwrap();
+}
+
+#[test]
+fn behind_a_held_send_expect_reads_no_gauge_that_moves_with_time() {
+    // A gauge can fall with no request: a budget refills, a report ages.
+    for name in [
+        "smg_policy_admission_rate_limit_counters",
+        "smg_policy_admission_load_limit_workers",
+    ] {
+        let refused = refusal(&format!(
+            "
+shows: A cell.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: queued, open: true, held: true }}
+  - until: {{ metric: {{ name: smg_policy_admission_held, is: 1 }} }}
+expect:
+  - metric: {{ name: {name}, is: 1 }}
+"
+        ));
+        assert!(
+            refused.contains(&format!("`{name}` can move")),
+            "{name}: {refused}"
+        );
+    }
+    let gauges = COUNTED_AT_DECISION
+        .iter()
+        .filter(|name| !name.ends_with("_total"));
+    assert_eq!(
+        gauges.collect::<Vec<_>>(),
+        Vec::<&&str>::new(),
+        "only counters"
+    );
+}

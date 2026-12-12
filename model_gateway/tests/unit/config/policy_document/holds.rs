@@ -15,7 +15,7 @@ fn holding(admissions: &[(&str, &str, u16)]) -> PolicySpec {
             r#""{name}":{{
                 "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":4}}],
                 "scheduler":{{"mode":"{mode}","retry_after_s":{{"min":1,"max":2}},
-                    "queues":[{{"priority":{{"max":-1}},"size":{cap},"timeout_ms":1000}}]}}}}"#
+                    "queues":[{{"priority":-1,"size":{cap},"timeout_ms":1000}}]}}}}"#
         )
     };
     let binding = |&(name, ..): &(&str, &str, u16)| {
@@ -142,7 +142,7 @@ fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
                 "admissions":{{"batch":{{
                     "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":1}}],
                     "scheduler":{{"mode":"{mode}","retry_after_s":{{"min":3,"max":3}},
-                        "queues":[{{"priority":{{"max":0}},"size":1,"timeout_ms":1000}}]}}}}}},
+                        "queues":[{{"priority":0,"size":1,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#
         );
         serde_json::from_str(&text).expect("a policy spec")

@@ -52,11 +52,10 @@ runs:
         #   minutes, main's included.
         # A pull request's run restores the newest entry main saved under the
         # same key (the restore keys match on the prefix, so a different
-        # lockfile still restores). For the rust-lint and rust-tests jobs that
-        # entry comes from the Rust Cache Warmer workflow
-        # (rust-cache-warmer.yml), which builds every test shard and lint leg
-        # under the key `unit-tests` on a schedule, since main's own jobs
-        # seldom complete between merges.
+        # lockfile still restores). A job that restores its exact key saves
+        # nothing, so the first job on main to finish under a new lockfile
+        # decides the entry until the lockfile changes again: jobs that share
+        # a key have to build the same thing.
         cache-on-failure: false
         save-if: ${{ github.ref == 'refs/heads/main' }}
 

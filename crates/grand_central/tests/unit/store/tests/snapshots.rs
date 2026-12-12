@@ -423,6 +423,11 @@ impl Journal for WaitsAtRestart {
         None
     }
 
+    fn led(&self) -> Option<u64> {
+        // It keeps no log, so it tracks no take.
+        None
+    }
+
     fn restart(&self, _: Position) -> bool {
         // A case that is gone is waited for no longer.
         let _ = self.reached.send(());

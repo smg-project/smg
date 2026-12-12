@@ -1,5 +1,5 @@
 //! The cut of a list by the labels a binding of its document holds its
-//! workers to (`match.labels`).
+//! workers to (`labels`).
 
 use super::*;
 use crate::stages::registry::StageRegistry;
@@ -30,9 +30,9 @@ fn a_list_cuts_the_places_of_the_rows_that_carry_each_bindings_labels() {
         "view":{"labels":["tier=gold","zone","pool=fast"]},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"model":"gold-*","labels":["tier=gold"]},"profile":"turns"},
-          {"match":{"model":"zoned-*","labels":["zone","tier=gold"]},"profile":"turns"},
-          {"match":{"model":"fast-*","labels":["pool=fast"]},"profile":"turns"},
+          {"match":{"model":"gold-*"},"labels":["tier=gold"],"profile":"turns"},
+          {"match":{"model":"zoned-*"},"labels":["zone","tier=gold"],"profile":"turns"},
+          {"match":{"model":"fast-*"},"labels":["pool=fast"],"profile":"turns"},
           {"match":{"model":"*"},"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let catalog = StageRegistry::builtin().holding_labels();

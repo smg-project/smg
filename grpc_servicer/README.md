@@ -198,12 +198,19 @@ media:
   `SMG_VLLM_MM_VIDEO_FETCH_TIMEOUT_MS`, `SMG_VLLM_MM_FETCH_MAX_RETRIES`,
   `SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS`, and
   `SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS` as environment fallbacks.
+- **SGLang Rust media worker** (`SMG_SGLANG_MM_PROCESSOR=smg`) and **managed
+  EPD encoder**: configured via `SMG_SGLANG_MM_FETCH_TIMEOUT_MS`,
+  `SMG_SGLANG_MM_VIDEO_FETCH_TIMEOUT_MS`, `SMG_SGLANG_MM_FETCH_MAX_RETRIES`,
+  `SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS`, and
+  `SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS`, falling back to the corresponding
+  `SMG_MM_FETCH_*` variables when unset or blank.
 
 An explicit flag takes precedence over its environment variable. Unset
 values retain the defaults above. These settings do not change downloads
 performed by vLLM's own `inprocess` or `redis` processors; configure those
-through the engine's media loader settings. SGLang and TokenSpeed currently
-use the Router's media pipeline, so set the budgets on the Router for them.
+through the engine's media loader settings. Default SGLang workers (without
+`SMG_SGLANG_MM_PROCESSOR=smg` or managed EPD) and TokenSpeed use the Router's
+media pipeline, so set the budgets on the Router for them.
 
 Media the request got wrong as it sent it (a data URL that is malformed or not
 base64, a payload that is not the media it claims to be, a URL that does not
@@ -1608,9 +1615,14 @@ frontend dispatches to the encoders the plan ends its shapes with one image
 through them (the prompt the model's chat template renders around the
 engine's own minimal warm-up image; a template without an image placeholder
 leaves the media step out, a media step the encoders cannot serve yet is a logged step), so
-the scheduler's first media forward is paid before SERVING too; under
-data parallelism the servicer routes a request by load, not by rank, so each
-prefill shape warms one rank and the log says so),
+the scheduler's first media forward is paid before SERVING too — except on managed EPD
+Prefill/Decode workers, which have no frontend encoder dispatch and whose managed fence
+refuses raw `mm_inputs`, so they plan text-only stand-in warm-up; a managed
+encoder (`--encoder-only`) runs one minimal image through Rust preprocessing
+and the encoder forward before SERVING under the same knob; under
+data parallelism the Rust path (including managed EPD) pins each shape to every rank
+(dividing `--max-running-requests` by the attention-DP width), whereas the Python servicer
+routes a request by load, not by rank, so each prefill shape warms one rank and the log says so),
 `SMG_SGLANG_SERVICER_STARTUP_TIMEOUT_SECS` (default 1800) and
 `SMG_SGLANG_SERVICER_STARTUP_CEILING_SECS` (default 14400; the two startup
 bounds as for vLLM above: the launcher reports the scheduler process alive each

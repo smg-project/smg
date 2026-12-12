@@ -10,8 +10,8 @@
 //! asked. Every other item is placed as with no ring lent: an encode
 //! profile's stage that places by a ring places it by its own.
 //!
-//! **A binding's labels.** A request whose binding lists labels
-//! (`match.labels`) is held to them a list at a time, ahead of its demand
+//! **A binding's labels.** A request whose binding lists `labels`
+//! is held to them a list at a time, ahead of its demand
 //! and of the engine's pass ([`EncodeLists::held_to_labels`]): each side
 //! of its pair as a pair's own is ([`PairLists::carrying`]), and its
 //! encoders to the places of their list whose worker carries every label.
@@ -1024,15 +1024,14 @@ impl EncodeLists<'_> {
                 // The places a number counts on the labels' road: the
                 // decodes its host lent that meet the decode side's part of
                 // the demand, whatever their labels, written where the
-                // decision reads them ([`Scratch::counted_places`]). The
+                // decision reads them ([`Scratch::count_meeting`]). The
                 // pass holds them to the decodes it admits.
                 if let Some(demands) = counting {
                     let places = pair.decode_places.unwrap_or_default();
                     if demands.is_none() {
                         scratch.count_among(places);
                     } else {
-                        let list = scratch.counted_places();
-                        let _ = decode_records.meeting(demands, Some(places), list);
+                        scratch.count_meeting(decode_records, demands, places);
                     }
                 }
                 let mut placed = placed.borrow_mut();

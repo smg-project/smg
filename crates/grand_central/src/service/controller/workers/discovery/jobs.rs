@@ -43,7 +43,6 @@ use std::{
 };
 
 use async_trait::async_trait;
-use smg_grpc_client::engine_port::GrpcConnector;
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::overload::OverloadThresholds,
@@ -61,9 +60,10 @@ use smg_worker::{
     },
     worker::{ConnectionMode, HealthCheckConfig, WorkerSpec},
     workflow::{
-        discover_engine_labels, find_workers_by_url, require_host, RegistrationGates, WorkerKind,
-        WorkerRegistrationWorkflowData, WorkerRemovalRequest, WorkerRemovalWorkflowData,
-        WorkflowHost, DISCOVER_DP_STEP, WORKER_REGISTRATION_WORKFLOW, WORKER_REMOVAL_WORKFLOW,
+        discover_engine_labels_guarded, find_workers_by_url, require_host, RegistrationGates,
+        WorkerKind, WorkerRegistrationWorkflowData, WorkerRemovalRequest,
+        WorkerRemovalWorkflowData, WorkflowHost, DISCOVER_DP_STEP, WORKER_REGISTRATION_WORKFLOW,
+        WORKER_REMOVAL_WORKFLOW,
     },
 };
 use wfaas::{
@@ -185,11 +185,25 @@ impl StepExecutor<Registration> for ConfirmEngineRead {
         };
         let detected = data.detected_runtime_type.clone();
         let runtime = detected.unwrap_or_else(|| data.config.runtime_type.to_string());
-        let client = data.http_client(CONFIRM_ENGINE_READ_STEP)?;
+        let (client, request_base_url, policy_guard) =
+            data.http_target_with_guard(CONFIRM_ENGINE_READ_STEP)?;
+        let request_url = if mode == ConnectionMode::Http {
+            request_base_url.as_deref().unwrap_or(url.as_str())
+        } else {
+            url.as_str()
+        };
         let connector = host.engine_connector();
         let key = data.config.api_key.as_deref();
-        let read =
-            discover_engine_labels(&client, connector.as_ref(), url, mode, &runtime, key, true);
+        let read = discover_engine_labels_guarded(
+            &client,
+            connector.as_ref(),
+            request_url,
+            mode,
+            &runtime,
+            key,
+            true,
+            policy_guard.as_ref(),
+        );
         let confirmed = async {
             match read.await {
                 Ok((strict, _)) => Ok(Some(strict)),
@@ -408,14 +422,10 @@ impl Jobs {
         // found ones where the start gave an identity or a CA, else its
         // own. A holder that was handed none leaves the jobs a cache of
         // `dial`'s.
-        let held = if dial.is_empty() {
-            objects.http_clients()
-        } else {
-            objects.found_http_clients()
-        };
+        let held = objects.registration_clients(!dial.is_empty(), || clients(dial));
         Ok(Arc::new(Self {
             registry: Arc::clone(objects.registry()),
-            clients: held.map_or_else(|| Arc::new(clients(dial)), Arc::clone),
+            clients: held,
             settings,
             registration,
             removal,
@@ -542,9 +552,14 @@ impl WorkflowHost for Jobs {
         &self.settings
     }
 
-    // The connector each of the replica's worker objects dials through.
+    // The connector each of the replica's worker objects dials through,
+    // which its holder was handed: the engine clients' own under a stock
+    // bind, and a host's where the bind stated one
+    // (`Controller::bind_dialing`). So a registration's reads of a worker
+    // and that worker's object dial through one connector. A holder that
+    // was handed none leaves the jobs the engine clients' own.
     fn engine_connector(&self) -> Arc<dyn EngineConnector> {
-        Arc::new(GrpcConnector)
+        self.objects.registration_connector()
     }
 }
 
@@ -555,7 +570,9 @@ impl JobHost for Jobs {
 
     async fn execute(self: &Arc<Self>, job: &WorkerJob, _: &JobRun<'_>) -> Result<String, String> {
         match job {
-            WorkerJob::Add { spec, mode, asker } => {
+            WorkerJob::Add {
+                spec, mode, asker, ..
+            } => {
                 // What a pass asked for the address is answered by this job,
                 // however it ends.
                 let behind_a_return = self.owed.answer(&spec.url);

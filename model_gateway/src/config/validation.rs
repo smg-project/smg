@@ -495,11 +495,10 @@ impl ConfigValidator {
     /// The validator's checks of the routing part, in a start's order: its
     /// shapes, the overload thresholds, the tenant header's name, the
     /// discovery settings, then the fit of the policies to the pools. A
-    /// start runs them among its other checks ([`Self::validate`]), and
-    /// then resolves a discovery provider's runtime settings. Consul's
-    /// address syntax and environment are checked during that resolution.
-    /// `--print-policy-spec` runs these alone, over a configuration that
-    /// holds the routing part alone. None reads a file.
+    /// start runs them first in [`Self::validate`], then resolves a discovery
+    /// provider's runtime settings, which checks Consul's address syntax and
+    /// environment. `--print-policy-spec` runs these alone, over a
+    /// configuration that holds the routing part alone. None reads a file.
     pub(crate) fn validate_routing(config: &RouterConfig) -> ConfigResult<()> {
         Self::validate_routing_shapes(config)?;
         Self::validate_overload_thresholds(config)?;
@@ -511,14 +510,15 @@ impl ConfigValidator {
     }
 
     pub(crate) fn validate(config: &RouterConfig) -> ConfigResult<()> {
-        Self::validate_routing_shapes(config)?;
+        // Refuses an unloaded spec path before validate_scheduler_beside_a_waiting_pair reads it.
+        Self::validate_routing(config)?;
         Self::validate_server_settings(config)?;
+        Self::validate_server_tls(config)?;
         Self::validate_cors_allowed_origins(config)?;
         Self::validate_value_shapes(config)?;
         Self::validate_log_dir(config)?;
         Self::validate_access_log_fields(config)?;
         Self::validate_storage_context_headers(config)?;
-        Self::validate_tenant_resolution(config)?;
         Self::validate_tenant_api_keys(config)?;
         Self::validate_memory_history(config)?;
         Self::validate_model_aliases(config)?;
@@ -529,12 +529,10 @@ impl ConfigValidator {
         .map_err(|error| ConfigError::ValidationFailed {
             reason: error.to_string(),
         })?;
+        Self::validate_scheduler_beside_a_waiting_pair(config)?;
         Self::validate_rl(config)?;
         Self::validate_prefill_admission(config)?;
         Self::validate_priority_scheduler(config)?;
-        if let Some(discovery) = &config.discovery {
-            Self::validate_discovery(discovery, &config.mode)?;
-        }
 
         if let Some(metrics) = &config.metrics {
             Self::validate_metrics(metrics)?;
@@ -543,8 +541,6 @@ impl ConfigValidator {
         if let Some(trace_config) = &config.trace_config {
             Self::validate_trace(trace_config)?;
         }
-
-        Self::validate_compatibility(config)?;
 
         let retry_cfg = config.effective_retry_config();
         let cb_cfg = config.effective_circuit_breaker_config();
@@ -597,6 +593,121 @@ impl ConfigValidator {
         Self::validate_tokenizer_sources(config)?;
 
         Ok(())
+    }
+
+    /// Validates inbound server TLS / mTLS configuration regardless of how
+    /// `RouterConfig` was constructed (CLI, Python binding, or Rust library).
+    fn validate_server_tls(config: &RouterConfig) -> ConfigResult<()> {
+        let has_cert = config.server_cert.is_some();
+        let has_key = config.server_key.is_some();
+        if has_cert != has_key {
+            return Err(ConfigError::ValidationFailed {
+                reason: "Both --tls-cert-path and --tls-key-path must be specified together"
+                    .to_string(),
+            });
+        }
+        let has_server_tls = has_cert && has_key;
+        if let Some(client_tls) = config.server_client_tls.as_deref() {
+            if !client_tls.ca_paths.is_empty() && client_tls.ca_certs.is_empty() {
+                return Err(ConfigError::ValidationFailed {
+                    reason:
+                        "--tls-client-ca-paths was specified without loaded client CA certificates"
+                            .to_string(),
+                });
+            }
+            if !client_tls.ca_certs.is_empty() && !has_server_tls {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--tls-client-ca-paths requires --tls-cert-path and --tls-key-path"
+                        .to_string(),
+                });
+            }
+            if client_tls.auth_mode.is_some() && client_tls.ca_certs.is_empty() {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--tls-client-auth requires --tls-client-ca-paths".to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The refusal of the priority scheduler's switch beside Grand Central
+    /// (`--priority-scheduler-enabled` with `--grand-central on`) where this
+    /// gateway's flags make a pair wait. It reads the configuration alone,
+    /// and no file.
+    ///
+    /// The switch is refused where all three hold:
+    ///
+    /// - Grand Central places this gateway's requests by the document that
+    ///   its own flags mean (`RouterConfig::engine_decides`): no policy
+    ///   spec is loaded, and the gateway follows no controller. A path
+    ///   whose document was never loaded runs the flags' document too
+    ///   ([`Self::validate_policy_document`]).
+    /// - That document plans a pair: the gateway is in a pair mode, or it
+    ///   is one of many routers.
+    /// - A pair can wait: a prefill cap is set, or the decode admission
+    ///   holds a dispatch. A cap holds a pair in a pair mode and in a
+    ///   gateway of many routers, whose pair routers take the cap's queue.
+    ///   The decode admission holds for a pair over gRPC or ZMQ and in a
+    ///   gateway of many routers, unless `disable_pd_admission` is set or
+    ///   `pd_admission_wait_secs` is zero: with no wait the admission
+    ///   refuses at a full window and holds nobody.
+    ///
+    /// A request waits in one hold alone, and the scheduler holds it for
+    /// its class already: the reason a document's holding admission is
+    /// refused beside the scheduler (`RouterConfig::stage_table`). The
+    /// refusal names the flag that makes the pair wait, and three ways out.
+    ///
+    /// Every other gateway starts as it did. A gateway of single workers
+    /// takes both switches, and so does a pair gateway with no cap and no
+    /// decode admission that waits. Beside a loaded policy spec this rule
+    /// reads nothing, and under a controller's address neither: this
+    /// gateway's flags write no document there. Its decode admission still
+    /// runs by its flags beside either, so a request can wait twice there:
+    /// that is no part of this rule. With Grand Central off it reads
+    /// nothing either, and a prefill cap beside the scheduler keeps the
+    /// prefill admission's own refusal
+    /// ([`Self::validate_prefill_admission`]). This rule stands ahead of
+    /// that one, so under Grand Central a cap that holds a pair is refused
+    /// by this rule.
+    pub(crate) fn validate_scheduler_beside_a_waiting_pair(
+        config: &RouterConfig,
+    ) -> ConfigResult<()> {
+        // Where a spec is loaded, or a controller holds one, this gateway's
+        // flags write no document. A path alone leaves the flags' document
+        // in force.
+        let from_elsewhere = config.policy_spec.is_some() || config.grand_central_address.is_some();
+        if !config.priority_scheduler_enabled || from_elsewhere || !config.engine_decides() {
+            return Ok(());
+        }
+        let pair_mode = matches!(
+            config.mode,
+            RoutingMode::PrefillDecode { .. } | RoutingMode::EncodePrefillDecode { .. }
+        );
+        if !pair_mode && !config.enable_igw {
+            return Ok(());
+        }
+        let decodes_wait = !config.disable_pd_admission
+            && config.pd_admission_wait_secs > 0
+            && (config.enable_igw || config.connection_mode != ConnectionMode::Http);
+        let capped = config.prefill_max_inflight_requests_per_worker > 0;
+        // The start builds a cap's queue in every mode, and the pair routers
+        // of a gateway of many routers hold a pair in it. Outside a pair
+        // mode the decode admission is named first where it holds: the
+        // prefill admission refuses a cap in that mode by itself.
+        let waits = if capped && (pair_mode || !decodes_wait) {
+            "--prefill-max-inflight-requests-per-worker sets a prefill cap"
+        } else if decodes_wait {
+            "the decode admission holds a dispatch for --pd-admission-wait-secs, as it does for a pair over gRPC or ZMQ and in a gateway of many routers"
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::invalid_value(
+            "priority_scheduler_enabled",
+            true,
+            format!(
+                "--priority-scheduler-enabled is refused together with --grand-central on where this gateway's flags make a pair wait, and here {waits}. A request waits in one hold alone. Switch the scheduler off; or set no prefill cap and state --disable-pd-admission or --pd-admission-wait-secs 0; or write a policy spec (--policy-spec) whose admission holds requests by priority in its `queues`, in the scheduler's place"
+            ),
+        ))
     }
 
     fn validate_prefill_admission(config: &RouterConfig) -> ConfigResult<()> {
@@ -1449,8 +1560,6 @@ impl ConfigValidator {
             ));
         }
 
-        Self::validate_overload_thresholds(config)?;
-
         require_positive("request_timeout_secs", config.request_timeout_secs)?;
 
         // The connection limit is a semaphore's permit count, and the
@@ -2209,5 +2318,13 @@ impl ConfigValidator {
 mod tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/config/validation/scheduler_beside_a_waiting_pair.rs"]
+mod scheduler_beside_a_waiting_pair;
+
+#[cfg(test)]
 #[path = "../../tests/unit/config/validation/grand_central_address.rs"]
 mod grand_central_address;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/validation/routing_checks.rs"]
+mod routing_checks;

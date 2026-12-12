@@ -24,7 +24,7 @@ use std::{cell::Cell, fmt, sync::OnceLock};
 use smg_worker::identity::basic::Worker;
 
 use self::issued::IssuedSession;
-use super::WorkerLists;
+use super::{refusal::RefusalBlock, WorkerLists};
 use crate::{
     document::spec::{
         routing_key::{issued_under, KeptName, SourceRead},
@@ -162,7 +162,7 @@ pub(super) fn shown<'a>(
     spec: &AppliedSpec,
     read: &'a dyn HeaderRead,
     own: impl Fn(&str) -> Option<&'a str>,
-) -> Vec<Header<'a>> {
+) -> ShownHeaders<'a> {
     let stated = |((name, kept), at): ((&str, &KeptName), u8)| {
         let value = match own(name) {
             Some(text) => text,
@@ -172,6 +172,52 @@ pub(super) fn shown<'a>(
     };
     let listed = spec.view_headers_kept().zip(0..=u8::MAX);
     listed.filter_map(stated).collect()
+}
+
+/// How many of a request's [`shown`] headers are kept without an allocation.
+const HEADERS_KEPT_INLINE: usize = 4;
+
+/// The headers [`shown`] finds, in the view's order: up to
+/// [`HEADERS_KEPT_INLINE`] kept in place, and all of them on the heap past
+/// that, in one allocation for up to twice as many.
+#[derive(Debug)]
+pub(super) enum ShownHeaders<'a> {
+    Inline {
+        len: usize,
+        headers: [Header<'a>; HEADERS_KEPT_INLINE],
+    },
+    Spilled(Vec<Header<'a>>),
+}
+
+impl<'a> ShownHeaders<'a> {
+    pub(super) fn as_slice(&self) -> &[Header<'a>] {
+        match self {
+            Self::Inline { len, headers } => &headers[..*len],
+            Self::Spilled(headers) => headers,
+        }
+    }
+}
+
+impl<'a> FromIterator<Header<'a>> for ShownHeaders<'a> {
+    fn from_iter<I: IntoIterator<Item = Header<'a>>>(found: I) -> Self {
+        let mut found = found.into_iter();
+        let mut headers = [Header::default(); HEADERS_KEPT_INLINE];
+        for (len, slot) in headers.iter_mut().enumerate() {
+            match found.next() {
+                Some(header) => *slot = header,
+                None => return Self::Inline { len, headers },
+            }
+        }
+        let Some(past_inline) = found.next() else {
+            let len = HEADERS_KEPT_INLINE;
+            return Self::Inline { len, headers };
+        };
+        let mut spilled = Vec::with_capacity(2 * HEADERS_KEPT_INLINE);
+        spilled.extend_from_slice(&headers);
+        spilled.push(past_inline);
+        spilled.extend(found);
+        Self::Spilled(spilled)
+    }
 }
 
 /// A prompt's entry in a tree its caller lends, as the caller names it: the
@@ -329,10 +375,10 @@ pub struct PlaceRequest<'a> {
     pub explain_id_header: Option<&'a str>,
     /// The value a host that issues session ids lends the request
     /// ([`IssuedSession`]). The engine asks it for an id at one place
-    /// alone: where the request's binding says `issue_session_id` and no
-    /// source of its key holds a value. The id is then the request's
-    /// routing key. `None` lends none: there the request is issued no id
-    /// and stays keyless, as under a rule that issues none.
+    /// alone: where the rule of the request's binding says
+    /// `issue_session_id` and no source of its key holds a value. The id is
+    /// then the request's routing key. `None` lends none: there the request
+    /// is issued no id and stays keyless, as under a rule that issues none.
     pub issued_session: Option<&'a IssuedSession<'a>>,
     /// The tenant the request is of.
     pub tenant: Option<&'a str>,
@@ -405,6 +451,11 @@ pub struct PlaceRequest<'a> {
     /// prefill's room: the engine then charges no limit, judges and
     /// counts the request against no admission, and holds it nowhere.
     pub asked_again: bool,
+    /// The miss of the host's asked call this ask follows: a placement it
+    /// answers counts under it where its request is sent
+    /// ([`WithoutController`](super::series::WithoutController)).
+    #[cfg(feature = "follower")]
+    pub without_controller: Option<super::series::ByHost>,
     /// Whether the caller asks a pair's decode again behind its prefill's
     /// answer. Where the document picks the decode after the prefill, such
     /// a request's first decision books the prefill alone. A caller that
@@ -545,8 +596,8 @@ pub struct PlaceRequest<'a> {
     /// decision refuses it by its own word, as it refuses one with no
     /// rule. The time those calls take is counted in the request's
     /// budget ([`Self::budget_micros`]). A request of a model whose first
-    /// binding asks a fact of the request is not held so, whatever its
-    /// stages: its rule is asked of its picks.
+    /// binding asks a fact of the request is held by the word of its own
+    /// binding's profile, and is decided whole among its rule's workers.
     ///
     /// One request that such a scorer holds is asked its rule of no list:
     /// a first attempt that states no demand and no budget, under a
@@ -582,17 +633,22 @@ pub struct PlaceRequest<'a> {
     /// and sizes named here are the engine's own tuning: they may change
     /// with no word of a break.
     ///
-    /// Where a picker that may decide a side of its pair takes turns,
-    /// the rule of a pair or of an encode request that names no worker
-    /// is asked of both of the pair's lists ahead of the call's first
-    /// decision. Such a picker is either picker of a pair binding the
-    /// model's requests can take, or of that binding's canary. The rule
+    /// Where a profile that may decide a side of its pair holds it, the
+    /// rule of a pair or of an encode request that names no worker is
+    /// asked of both of the pair's lists ahead of the call's first
+    /// decision. A profile holds it where its picker takes turns, or where
+    /// a scorer orders that side by its rows
+    /// ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows))
+    /// under a picker that draws no two rows. Such a profile is either
+    /// profile of a pair binding the model's requests can take, or of
+    /// that binding's canary. The rule
     /// is asked of every prefill and then of every decode,
     /// among the places the caller states for each, ready or not, and of
     /// each pick's two workers behind that. A list of which it refuses a
     /// worker and takes another is decided among the workers it takes, at
     /// every decision of the call: the request's turn of that list goes
-    /// among them. A list of which it refuses no worker takes the turn a
+    /// among them, and such a scorer's figure counts them alone. A list of
+    /// which it refuses no worker takes the turn a
     /// request with no rule takes. Where it takes a worker of each list,
     /// a first decision that sheds the request or says its wait answers
     /// the call: it judged the rule's workers alone, and the rule is
@@ -614,11 +670,15 @@ pub struct PlaceRequest<'a> {
     /// decision too, of each available worker the request's number counts.
     /// For a pair that names its worker it is asked there too, in each
     /// list's order, of workers that meet the request's hard demands at
-    /// places the caller states for the list and does not mask. Where the
-    /// prefill's side reads the name, they are the available workers of
-    /// the two lists and, where the rule takes no available decode under
-    /// a binding that steers a pool all over its thresholds, the decodes
-    /// that pass every veto but the overload one. Where the decode's side
+    /// places the caller states for the list and, but for the decodes where
+    /// the prefill's side alone reads the name, does not mask. Where both
+    /// sides read the name, they are the available workers of the two
+    /// lists and, where the rule takes no available decode under a binding
+    /// that steers a pool all over its thresholds, the decodes that pass
+    /// every veto but the overload one. Where the prefill's side alone
+    /// reads it, they are the available prefills and every decode at the
+    /// places the caller states, masked or not and in any state, each asked
+    /// once. Where the decode's side
     /// alone reads the name, they are the available decodes, and the
     /// available prefills as far as the first that opens the pair: the
     /// rule is asked of no prefill behind that one. Where none of them
@@ -698,6 +758,17 @@ pub struct PlaceRequest<'a> {
     /// writes nothing there. `None`, as a request is made: the call then
     /// writes the amount nowhere.
     pub would_refuse_kept: Option<&'a Cell<Option<LimitAmount>>>,
+    /// The cell the host lends for the `refusal` block that answers the
+    /// request where a place of the spec in force refuses it
+    /// ([`Self::refusal_block`]): a rate limit, or an admission's
+    /// scheduler. The call writes there at such a refusal, and where an
+    /// admission holds the request, so that a wait that runs out is
+    /// answered by the block of the scheduler that held it. It writes
+    /// there at no other answer, and it clears no cell: a host lends one
+    /// that holds none. A request that is placed pays nothing for it.
+    /// `None`, as a request is made: the call then writes the block
+    /// nowhere, and the host reads none.
+    pub refusal_block_kept: Option<&'a Cell<Option<RefusalBlock>>>,
     /// Whether [`Self::priority`] is cut to the highest band of the
     /// request's tenant already: the engine's own word, on the copy of a
     /// request that a placing call goes on with under a document that
@@ -746,6 +817,8 @@ impl<'a> PlaceRequest<'a> {
             tried: &[],
             budget_micros: 0,
             asked_again: false,
+            #[cfg(feature = "follower")]
+            without_controller: None,
             decode_again: false,
             counted_on_decode: false,
             ring: None,
@@ -755,9 +828,52 @@ impl<'a> PlaceRequest<'a> {
             unjudged: false,
             refusal_amount_kept: None,
             would_refuse_kept: None,
+            refusal_block_kept: None,
             band_cut: false,
             passed: false,
         }
+    }
+
+    /// The `refusal` block that answers this request's refusal, read in
+    /// the cell the host lent ([`Self::refusal_block_kept`]): the status
+    /// and the headers that the place which refused it states, a rate
+    /// limit or an admission's scheduler. `None` where the host lent no
+    /// cell, and where no such place refused or held the request by a
+    /// call that the cell was lent to.
+    ///
+    /// A caller reads it beside the call's refusal: a limit's
+    /// ([`Refusal::Limit`]), a full hold's ([`Refusal::Full`]), and,
+    /// kept from the call that held the request ([`Unplaced::Held`]), a
+    /// wait that ran out ([`Turn::Waited`]). The block is the one of the
+    /// request's admission under the document in force at that call, and
+    /// a limit's is found by the amount that its refusal names
+    /// ([`Self::refusal_amount`]). A request that is held again under a
+    /// later document reads that document's block.
+    ///
+    /// The host's own engine names the block. A call that asks a
+    /// controller (`InProcess::place_asked`) writes none of its
+    /// controller's answer, a refusal or a ticket that the request keeps.
+    /// Where its controller gives no answer, the host answers the request
+    /// itself, by a ticket of its own or by a shed at the admission's cap,
+    /// and that call names the scheduler's block.
+    ///
+    /// No other answer writes in the cell, and no call clears it, as the
+    /// cell of a refusal's amount is left ([`Self::refusal_amount_kept`]).
+    /// So a host lends each call a cell that holds none, and reads the
+    /// block beside a refusal that one answers: a cell that an earlier
+    /// call wrote in keeps that block behind any other answer. The read
+    /// leaves the block in the cell.
+    ///
+    /// [`Refusal::Full`]: super::unplaced::Refusal::Full
+    /// [`Refusal::Limit`]: super::unplaced::Refusal::Limit
+    /// [`Turn::Waited`]: super::unplaced::Turn::Waited
+    /// [`Unplaced::Held`]: super::unplaced::Unplaced::Held
+    #[must_use]
+    pub fn refusal_block(&self) -> Option<RefusalBlock> {
+        let kept = self.refusal_block_kept?;
+        let block = kept.take();
+        kept.set(block.clone());
+        block
     }
 
     /// The amount that the refusal of this request's placing call names,
@@ -958,7 +1074,8 @@ pub(super) type Taken = Option<Box<[u32]>>;
 /// the next lists beside an empty cell.
 ///
 /// The cell is read for a pair and for an encode request that names no
-/// worker, under a pair binding either of whose pickers takes turns,
+/// worker, under a pair binding either of whose profiles holds a pair
+/// ([`PlaceRequest::admits`]),
 /// where the caller states no place of either list
 /// ([`PairLists::prefill_places`], [`PairLists::decode_places`]): there
 /// the rule is asked of both lists ahead of the call's first decision

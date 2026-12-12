@@ -691,12 +691,12 @@ fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
     });
     let whole: Admission = serde_json::from_value(whole).expect("a well-formed admission");
     document.admissions.insert("whole".to_owned(), whole);
-    document.bindings[1].admission = Some(BindingAdmission::Named("whole".to_owned()));
+    document.bindings[1].admission = Some("whole".to_owned());
     let engine = kept(InProcess::new(validated(&document)));
     assert!(engine.in_force().sizes_encode, "the other model's names it");
     let three = Three::new();

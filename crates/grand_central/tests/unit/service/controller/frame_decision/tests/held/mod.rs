@@ -27,7 +27,7 @@ mod sends;
 /// The term the cases' requests are judged under.
 const TERM: u64 = 3;
 
-/// [`held_under`] the `round_robin` preset, whose binding names no target
+/// [`held_under`] the `round_robin` preset, whose view names no target
 /// source.
 fn holding() -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
     held_under("round_robin")
@@ -173,7 +173,7 @@ fn a_frame_that_states_no_hold_is_shed_where_it_would_be_held() {
 }
 
 /// A frame that names its worker is held at its gateway's word on each
-/// road such a frame is decided by. Under a binding that names no target
+/// road such a frame is decided by. Under a view that names no target
 /// source its number is not read. Under the hash ring document it is held
 /// to the place its number reaches, and it leaves that hold where every
 /// worker is over its thresholds.

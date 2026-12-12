@@ -1,4 +1,5 @@
-//! `WatchWorkers` (design 5.2): the store's membership as one history. A
+//! `WatchWorkers` (`docs/design-controller.md`, "On main, call by call"):
+//! the store's membership as one history. A
 //! watcher is sent the rows as one write of the log left them, then every
 //! membership and status event after that write in the log's order, or it
 //! is told to start again: never a gap, never a replay.
@@ -56,7 +57,8 @@
 //! A step that finds its own replica's fence leading stands under that
 //! term from there, and ends as a watch opened there does. A step between
 //! that replica's take and the opening of its fence ends the watch: the
-//! standby's loop forgets its frame once the replica holds the lease.
+//! take's write tells the lag this replica's own take, for which no frame
+//! of the last leader counts.
 //!
 //! No write wakes a watcher either. A stream the log holds nothing for
 //! parks its waker with the feed. A watched write wakes one task of the
@@ -172,6 +174,7 @@ pub(crate) struct Feed {
     /// The wake of the feed's one task: one a watched write, issued once
     /// the store has let the write's locks go.
     landed: Arc<Notify>,
+    moved: Arc<watch::Sender<()>>,
     /// The streams that wait on the log: that task wakes them.
     parked: Arc<Mutex<Parked>>,
     /// The feed's one task ([`Feed::start`]), ended with the last feed.
@@ -198,11 +201,17 @@ impl Feed {
         Self {
             log,
             landed,
+            moved: Arc::default(),
             parked: Arc::default(),
             teller: Arc::default(),
             unwired: Arc::default(),
             rows: Arc::default(),
         }
+    }
+
+    /// Told by the feed's task at each watched write, off the writer's thread.
+    pub(crate) fn moved(&self) -> watch::Receiver<()> {
+        self.moved.subscribe()
     }
 
     /// Starts the feed's one task where none lives. The serve starts it
@@ -251,6 +260,7 @@ impl Feed {
             return;
         }
         let (landed, parked) = (Arc::clone(&self.landed), Arc::clone(&self.parked));
+        let moved = Arc::clone(&self.moved);
         teller.spawn(async move {
             // The wakers of one turn, and whether the role is told still.
             let (mut woken, mut told) = (Vec::new(), true);
@@ -266,7 +276,9 @@ impl Feed {
                 // behind this task's last wake is woken by it.
                 let unproven = store.list_owes_a_look();
                 tokio::select! {
-                    () = landed.notified() => {}
+                    () = landed.notified() => {
+                        moved.send_replace(());
+                    }
                     word = role.changed(), if told => told = word.is_ok(),
                     () = time::sleep(LOOK), if unproven => looks.look(&store, now()),
                 }

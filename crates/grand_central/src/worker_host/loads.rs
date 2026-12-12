@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use smg_worker::{
     identity::basic::Worker,
-    load::monitor::{LoadConsumer, WorkerMonitor},
+    load::monitor::{LoadConsumer, WorkerMonitor, LEAST_POLL_INTERVAL},
     registry::Generation,
 };
 
@@ -42,8 +42,12 @@ impl<G: Generation> LoadConsumer for SnapshotReaders<G> {
 /// The worker crate's own load monitor over the holder's registry, for a
 /// host whose decisions read the monitor's snapshot.
 ///
-/// It polls every `Ready` object its host dials each `every`, cut to whole
-/// seconds: the monitor takes one second for less. An object whose load
+/// It polls every `Ready` object its host dials each `every`, as stated,
+/// a part of a second too ([`WorkerMonitor::with_interval`]), from 100
+/// milliseconds up, the worker crate's floor. Under that floor, and with
+/// no interval at all, it polls every second, as it did before it took a
+/// part of a second: no host is polled faster for an interval the monitor
+/// does not poll at. An object whose load
 /// stream pushed a record within that time on every rank that pushes is
 /// not polled. An object built for a
 /// row that one gateway alone reaches is asked for no load, where the
@@ -79,7 +83,7 @@ pub fn load_monitor<G: Generation>(
     objects: &Arc<Objects<G>>,
     every: Duration,
 ) -> Arc<WorkerMonitor<G>> {
-    Arc::new(WorkerMonitor::new(
+    let monitor = WorkerMonitor::new(
         Arc::clone(objects.registry()),
         Arc::new(SnapshotReaders(Arc::clone(objects))),
         every.as_secs(),
@@ -87,7 +91,16 @@ pub fn load_monitor<G: Generation>(
         // need: every group is polled.
         false,
         false,
-    ))
+    );
+    // The monitor's maker takes whole seconds, one for less. An interval
+    // the monitor polls at is said again as the host stated it, ahead of
+    // the monitor's first share. One under the floor keeps the maker's
+    // second.
+    Arc::new(if every < LEAST_POLL_INTERVAL {
+        monitor
+    } else {
+        monitor.with_interval(every)
+    })
 }
 
 #[cfg(test)]

@@ -7,6 +7,9 @@
 //! one waits. Under `best-fit` the request that leaves the least room is
 //! placed past its band's first one. Under `tenant-fair` another tenant's
 //! request is placed while a tenant's second one waits.
+//!
+//! Each case runs twice: for a single request, and for a pair on a
+//! `pd-pair` binding whose load limit reads the prefill pool.
 
 use futures::FutureExt;
 
@@ -17,17 +20,42 @@ use crate::routers::common::placement::hold::banded_spec;
 /// waits.
 const HELD: Duration = Duration::from_millis(300);
 
-/// A controller that serves `spec` and is told one regular gRPC worker of
-/// [`MODEL`] at `url`, with a gateway under it and that gateway's stage of
-/// the single mode ([`stage_under`]).
-async fn stage_holding(spec: PolicySpec, url: &str) -> (Served, AppContext, WorkerSelectionStage) {
+/// `spec` on a `pd-pair` binding: its bindings are the pair's of
+/// [`holding_spec`], and its load limit reads the prefill pool.
+fn on_a_pair(mut spec: PolicySpec) -> PolicySpec {
+    spec.bindings = holding_spec(60_000, true).bindings;
+    let batch = spec.admissions.get_mut("batch");
+    let batch = batch.expect("the spec's admission");
+    batch.load_limits[0].pool = Some("prefill".to_owned());
+    spec
+}
+
+/// A controller that serves `spec` for a stage of `mode`, with a gateway
+/// under it and that gateway's stage of that mode ([`stage_under`]). In
+/// the single mode the controller is told one regular gRPC worker of
+/// [`MODEL`] at the first of `urls`. In the pair mode it serves the spec
+/// on a `pd-pair` binding ([`on_a_pair`]), and is told a prefill at the
+/// first of `urls` and a decode at the second.
+async fn stage_holding(
+    spec: PolicySpec,
+    mode: WorkerSelectionMode,
+    [first, decode]: [&str; 2],
+) -> (Served, AppContext, WorkerSelectionStage) {
+    let pair = !matches!(mode, WorkerSelectionMode::Regular);
+    let spec = if pair { on_a_pair(spec) } else { spec };
     let pushed = spec.digest().expect("the spec's digest");
     let served = served_under(spec).await;
     let (store, holder) = (&served.store, &served.holder);
-    tell_over(store, holder, url, Role::Single, MODEL, WireModes::GRPC);
-    let mode = WorkerSelectionMode::Regular;
+    let tell = |url, role| tell_over(store, holder, url, role, MODEL, WireModes::GRPC);
+    if pair {
+        tell(first, Role::Prefill);
+        tell(decode, Role::Decode);
+    } else {
+        tell(first, Role::Single);
+    }
     let settings = RouterConfig::default();
-    let (app, stage) = stage_under(&served, settings, pushed, 1, mode).await;
+    let told = if pair { 2 } else { 1 };
+    let (app, stage) = stage_under(&served, settings, pushed, told, mode).await;
     (served, app, stage)
 }
 
@@ -122,11 +150,13 @@ where
 /// while the higher band's request still waits. The controller's page
 /// counts that ticket's end once under `aged`. The higher band's request
 /// is placed once the starved one is let go.
-#[tokio::test]
-async fn a_starved_ticket_of_its_controller_takes_the_room_ahead_of_a_higher_band() {
+///
+/// In the pair mode each request is a pair, and the one send is its
+/// prefill's.
+async fn a_starved_ticket_takes_the_room_ahead_of_a_higher_band(mode: WorkerSelectionMode) {
     let words = serde_json::json!({ "starvation_threshold_ms": 2_000 });
-    let url = "grpc://127.0.0.1:8447";
-    let (served, app, stage) = Box::pin(stage_holding(banded_spec(words), url)).await;
+    let urls = ["grpc://127.0.0.1:8447", "grpc://127.0.0.1:8461"];
+    let (served, app, stage) = Box::pin(stage_holding(banded_spec(words), mode, urls)).await;
     let in_class = |class| Box::pin(kept_turn(&stage, accepted_now(&app), class, 3));
     let (ahead, placed) = in_class(Some("bulk")).await;
     assert!(placed, "the first request takes the worker's one send");
@@ -168,6 +198,18 @@ async fn a_starved_ticket_of_its_controller_takes_the_room_ahead_of_a_higher_ban
     served.stopped().await;
 }
 
+#[tokio::test]
+async fn a_starved_ticket_of_its_controller_takes_the_room_ahead_of_a_higher_band() {
+    let mode = WorkerSelectionMode::Regular;
+    Box::pin(a_starved_ticket_takes_the_room_ahead_of_a_higher_band(mode)).await;
+}
+
+#[tokio::test]
+async fn a_starved_pair_of_its_controller_takes_the_room_ahead_of_a_higher_band() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(a_starved_ticket_takes_the_room_ahead_of_a_higher_band(mode)).await;
+}
+
 /// [`banded_spec`] whose load limit sizes a request by its tokens, ten
 /// tokens a worker in the place of one send, on eight tickets a queue.
 /// Its queue of the band -100 says `order` as its order, under a
@@ -204,10 +246,12 @@ fn sized_spec(order: &str) -> PolicySpec {
 /// the small request alone. The controller turns its ticket past the
 /// band's first one, and the small request is placed while the large one
 /// still waits. The large one is placed once the other two are let go.
-#[tokio::test]
-async fn under_first_fit_its_controller_places_a_small_request_while_a_large_one_waits() {
-    let url = "grpc://127.0.0.1:8448";
-    let (served, app, stage) = Box::pin(stage_holding(sized_spec("first-fit"), url)).await;
+///
+/// In the pair mode each request is a pair, and the load limit reads the
+/// prefill pool.
+async fn first_fit_places_a_small_request_past_a_large_one(mode: WorkerSelectionMode) {
+    let urls = ["grpc://127.0.0.1:8448", "grpc://127.0.0.1:8462"];
+    let (served, app, stage) = Box::pin(stage_holding(sized_spec("first-fit"), mode, urls)).await;
     let sized = |size| Box::pin(kept_turn(&stage, accepted_now(&app), Some("bulk"), size));
     let (stays, placed) = sized(5).await;
     assert!(placed, "the load limit has room for five tokens");
@@ -240,6 +284,18 @@ async fn under_first_fit_its_controller_places_a_small_request_while_a_large_one
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;
+}
+
+#[tokio::test]
+async fn under_first_fit_its_controller_places_a_small_request_while_a_large_one_waits() {
+    let mode = WorkerSelectionMode::Regular;
+    Box::pin(first_fit_places_a_small_request_past_a_large_one(mode)).await;
+}
+
+#[tokio::test]
+async fn under_first_fit_its_controller_places_a_small_pair_while_a_large_one_waits() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(first_fit_places_a_small_request_past_a_large_one(mode)).await;
 }
 
 /// The tenant whose two requests come first in the case of `tenant-fair`.
@@ -285,10 +341,12 @@ async fn until_held<F: Future + Unpin>(served: &Served, filed: u64, waiting: &mu
 ///
 /// The stage reads each request's tenant from the request and tells the
 /// controller, which keeps a line of tickets for each tenant it is told.
-#[tokio::test]
-async fn under_tenant_fair_its_controller_places_another_tenant_past_a_tenants_second_request() {
-    let url = "grpc://127.0.0.1:8449";
-    let (served, app, stage) = Box::pin(stage_holding(sized_spec("tenant-fair"), url)).await;
+///
+/// In the pair mode each request is a pair, and the load limit reads the
+/// prefill pool.
+async fn tenant_fair_turns_another_tenant_past_a_tenants_second(mode: WorkerSelectionMode) {
+    let urls = ["grpc://127.0.0.1:8449", "grpc://127.0.0.1:8463"];
+    let (served, app, stage) = Box::pin(stage_holding(sized_spec("tenant-fair"), mode, urls)).await;
     let sized = |size| Box::pin(kept_turn(&stage, accepted_now(&app), Some("bulk"), size));
     let (stays, placed) = sized(5).await;
     assert!(placed, "the load limit has room for five tokens");
@@ -332,6 +390,18 @@ async fn under_tenant_fair_its_controller_places_another_tenant_past_a_tenants_s
     served.stopped().await;
 }
 
+#[tokio::test]
+async fn under_tenant_fair_its_controller_places_another_tenant_past_a_tenants_second_request() {
+    let mode = WorkerSelectionMode::Regular;
+    Box::pin(tenant_fair_turns_another_tenant_past_a_tenants_second(mode)).await;
+}
+
+#[tokio::test]
+async fn under_tenant_fair_its_controller_places_another_tenants_pair_past_a_tenants_second_one() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(tenant_fair_turns_another_tenant_past_a_tenants_second(mode)).await;
+}
+
 /// Under `best-fit` its controller places the request that leaves the
 /// least room, past its band's first one. The controller's spec sizes a
 /// request by its tokens on a load limit of ten tokens a worker, and its
@@ -346,10 +416,12 @@ async fn under_tenant_fair_its_controller_places_another_tenant_past_a_tenants_s
 /// The controller turns the later one's ticket past the band's first one,
 /// and that request is placed while the first still waits: no room is
 /// left. The first is placed once the other two are let go.
-#[tokio::test]
-async fn under_best_fit_its_controller_places_the_request_that_leaves_the_least_room() {
-    let url = "grpc://127.0.0.1:8450";
-    let (served, app, stage) = Box::pin(stage_holding(sized_spec("best-fit"), url)).await;
+///
+/// In the pair mode each request is a pair, and the load limit reads the
+/// prefill pool.
+async fn best_fit_places_the_request_that_leaves_the_least_room(mode: WorkerSelectionMode) {
+    let urls = ["grpc://127.0.0.1:8450", "grpc://127.0.0.1:8464"];
+    let (served, app, stage) = Box::pin(stage_holding(sized_spec("best-fit"), mode, urls)).await;
     let sized = |size| Box::pin(kept_turn(&stage, accepted_now(&app), Some("bulk"), size));
     let (stays, placed) = sized(5).await;
     assert!(placed, "the load limit has room for five tokens");
@@ -375,4 +447,16 @@ async fn under_best_fit_its_controller_places_the_request_that_leaves_the_least_
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;
+}
+
+#[tokio::test]
+async fn under_best_fit_its_controller_places_the_request_that_leaves_the_least_room() {
+    let mode = WorkerSelectionMode::Regular;
+    Box::pin(best_fit_places_the_request_that_leaves_the_least_room(mode)).await;
+}
+
+#[tokio::test]
+async fn under_best_fit_its_controller_places_the_pair_that_leaves_the_least_room() {
+    let mode = WorkerSelectionMode::PrefillDecode;
+    Box::pin(best_fit_places_the_request_that_leaves_the_least_room(mode)).await;
 }

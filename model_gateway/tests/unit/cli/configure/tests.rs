@@ -13,7 +13,7 @@ use smg_grand_central::document::{PolicySpec, RoutingSettingsError, SpecError, P
 use smg_worker::identity::basic::ConnectionMode;
 
 use super::{
-    super::{url_port::CommandLine, Cli, CliArgs, Commands},
+    super::{url_port::CommandLine, Cli, CliArgs},
     PolicySpecPrint,
 };
 use crate::config::{validation::ConfigValidator, RouterConfig, RoutingMode};
@@ -22,16 +22,11 @@ use crate::config::{validation::ConfigValidator, RouterConfig, RoutingMode};
 /// bootstrap port.
 type Urls = Vec<(String, Option<u16>)>;
 
-/// A command line parsed by the binary's own steps: the url and port
-/// occurrences split off, then clap. The prefill and the encode urls come
-/// beside the arguments.
+/// Parse a gateway launch after splitting out the prefill and encode URLs.
 fn parsed(argv: &[String]) -> Result<(CliArgs, Urls, Urls), String> {
     let line = CommandLine::split(argv);
     let cli = Cli::try_parse_from(line.clap_args).map_err(|err| err.to_string())?;
-    let args = match cli.command {
-        Some(Commands::Launch { args }) => args,
-        None => cli.router_args,
-    };
+    let args = cli.launch_args().map_err(|err| err.to_string())?;
     Ok((args, line.prefill_urls, line.encode_urls))
 }
 
@@ -464,7 +459,7 @@ fn each_policy_name_on_a_bare_command_line_is_its_preset() {
             // The command line has one eviction interval, 120 seconds, and
             // it is the manual policy's sweep. The preset stands for the
             // configuration's own default of 60.
-            let rule = preset.bindings[0].sessions.as_mut();
+            let rule = preset.sessions.get_mut("manual");
             rule.expect("the manual preset's session rule").sweep_s = 120;
         }
         assert_eq!(document(&line, &[]), Ok(Ok(preset)), "{name}");
@@ -810,6 +805,19 @@ fn read_back(answer: &PolicySpecPrint) -> PolicySpec {
 }
 
 #[test]
+fn the_print_propagates_a_failure_to_flush_the_document() {
+    use std::io::{BufWriter, ErrorKind};
+
+    let answer = PolicySpecPrint::Document("profiles: {}\n".to_owned());
+    let mut storage = [];
+    let buffered = BufWriter::with_capacity(64, storage.as_mut_slice());
+    let error = answer
+        .write_document(buffered)
+        .expect_err("the document fits the buffer but cannot be flushed");
+    assert_eq!(error.kind(), ErrorKind::WriteZero);
+}
+
+#[test]
 fn the_print_option_answers_with_the_document_a_command_line_means() {
     let answer = printed(&[
         "smg",
@@ -949,6 +957,7 @@ fn a_start_takes_a_mixed_pairs_document_over_each_connection_mode() {
         let document = config.policy_document().expect("the start's document");
         assert_eq!(document.bindings.len(), bindings, "{prefill}");
         let rule = document.bindings[0].sessions.as_ref();
+        let rule = rule.and_then(|name| document.sessions.get(name));
         let sides = rule.and_then(|rule| rule.sides.clone());
         assert_eq!(sides, Some(vec!["decode".to_string()]), "{prefill}");
         let hosted = config.hosted_policy(
@@ -1206,4 +1215,64 @@ fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
     let err = router_config(&argv(&["--gateway-api", "--admin-port", "9001"]))
         .expect_err("ConfigValidator rejects missing --gateway-name");
     assert!(err.contains("--gateway-name"), "{err}");
+}
+
+#[test]
+fn tls_client_ca_paths_rejects_empty_flag_and_accepts_repeated_paths() {
+    let argv = |args: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(args.iter().copied())
+            .map(String::from)
+            .collect()
+    };
+
+    // Bare `--tls-client-ca-paths` with no value must fail CLI parsing rather
+    // than silently disabling inbound mTLS.
+    assert!(
+        parsed(&argv(&["--tls-client-ca-paths"])).is_err(),
+        "empty --tls-client-ca-paths must be rejected"
+    );
+    assert!(
+        parsed(&argv(&[
+            "--tls-cert-path",
+            "server.crt",
+            "--tls-key-path",
+            "server.key",
+            "--tls-client-ca-paths",
+        ]))
+        .is_err(),
+        "empty --tls-client-ca-paths alongside server TLS flags must be rejected"
+    );
+    assert!(
+        parsed(&argv(&["--tls-client-ca-paths", "--port", "8080"])).is_err(),
+        "empty --tls-client-ca-paths before another flag must be rejected"
+    );
+
+    // Absent flag keeps ordinary HTTPS valid with an empty path list.
+    let (absent, _, _) = parsed(&argv(&[
+        "--tls-cert-path",
+        "server.crt",
+        "--tls-key-path",
+        "server.key",
+    ]))
+    .expect("HTTPS without --tls-client-ca-paths parses");
+    assert!(absent.integrations.tls_client_ca_paths.is_empty());
+
+    // Multi-value and repeated flags both compose in order.
+    let (repeated, _, _) = parsed(&argv(&[
+        "--tls-client-ca-paths",
+        "/ca/a.pem",
+        "/ca/b.pem",
+        "--tls-client-ca-paths",
+        "/ca/c.pem",
+    ]))
+    .expect("non-empty repeated --tls-client-ca-paths parses");
+    assert_eq!(
+        repeated.integrations.tls_client_ca_paths,
+        vec![
+            "/ca/a.pem".to_string(),
+            "/ca/b.pem".to_string(),
+            "/ca/c.pem".to_string(),
+        ]
+    );
 }

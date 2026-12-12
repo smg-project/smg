@@ -49,7 +49,7 @@ pub(super) struct Loads {
     feed: Mutex<(u64, Option<LoadReceiver>)>,
     /// The newest snapshot the engine's task kept at hand, behind its
     /// telling to the stages that keep reports. The task alone writes it
-    /// ([`InProcess::run`]).
+    /// ([`InProcess::run`]), whatever the document in force.
     newest: ArcSwapOption<LoadSnapshot>,
 }
 
@@ -64,8 +64,7 @@ impl fmt::Debug for Loads {
 
 impl Loads {
     /// The newest snapshot the task has at hand: none where the host handed
-    /// no channel, the document in force has no use for one, or the task
-    /// has not read it yet.
+    /// no channel, or the task has not read it yet.
     #[inline]
     pub(super) fn newest(&self) -> Guard<Option<Arc<LoadSnapshot>>> {
         self.newest.load()
@@ -86,7 +85,11 @@ impl Loads {
 
     /// Keeps the newest snapshot of `feed` at hand, behind `tell`, which
     /// is handed it first: a decision reads no report of it in the
-    /// engine's snapshot until `tell` has ended.
+    /// engine's snapshot until `tell` has ended. A list first asked
+    /// between the telling and the keep enters its workers in its load
+    /// limits' pool with the reports of the snapshot before. They read the
+    /// newer reports at the next telling: as a rule the monitor's next
+    /// publication.
     fn keep(&self, feed: Option<&mut LoadReceiver>, tell: impl FnOnce(&LoadSnapshot)) {
         if let Some(feed) = feed {
             let newest = Arc::clone(&feed.borrow_and_update());
@@ -131,17 +134,18 @@ impl InProcess {
     /// subscription. A host hands it at its start, and again where it
     /// builds another monitor: a channel ends with its monitor. Of two
     /// hand-overs the newest stands: a later one replaces the one before.
-    /// The engine keeps the channel whatever its document, so a document
-    /// put in force later reads it ([`Self::apply`]). What the task does
-    /// with it is read of the document in force. Under a document that
-    /// reads no load report
+    /// The engine keeps the channel whatever its document, and its task
+    /// keeps the channel's newest snapshot at hand whatever the document
+    /// ([`Self::run`]). So a document put in force later finds the last
+    /// report at hand from its first decision ([`Self::apply`]). Who
+    /// reads the snapshot is read of the document in force. Under a
+    /// document that reads no load report
     /// ([`Needs::loads`](crate::document::spec::Needs::loads)) and no named
     /// signal
     /// ([`Needs::signal_cells`](crate::document::spec::Needs::signal_cells))
-    /// the task keeps a snapshot only for the stages that keep reports
-    /// ([`Lifecycle::keeps_loads`]), which it tells them ([`Self::run`]),
-    /// and none where the document has no such stage. No decision under
-    /// such a document reads a report. A named signal's values stand in
+    /// no decision reads it. The task tells its reports to the stages
+    /// that keep them ([`Lifecycle::keeps_loads`]), and to nobody where
+    /// such a document has no such stage. A named signal's values stand in
     /// the same reports, so a document that reads one reads the channel as
     /// one that reads a report does.
     ///
@@ -168,14 +172,16 @@ impl InProcess {
     ///   run by the runtime's clock. A task that was not run for a while
     ///   runs it once for the seconds it missed. A panic in it is held and
     ///   counted ([`Self::upkeep_faults`]): the task goes on.
-    /// - The newest load snapshot kept at hand: read from the host's
-    ///   channel at the first upkeep behind its hand-over, so within a
-    ///   second of it, and swapped when the load monitor publishes one.
-    ///   The channel is taken again at the first upkeep behind a new
-    ///   document ([`Self::apply`]).
-    ///   Until then, and for an engine handed no channel, a decision whose
-    ///   request gives no snapshot reads no report. A monitor that ended
-    ///   leaves its last snapshot standing until another is handed.
+    /// - The newest load snapshot kept at hand, under every document: read
+    ///   from the host's channel at the first upkeep behind its hand-over,
+    ///   so within a second of it, and swapped when the load monitor
+    ///   publishes one. Until that upkeep, and for an engine handed no
+    ///   channel, a decision whose request gives no snapshot reads no
+    ///   report. The channel is taken again at the first upkeep behind a
+    ///   new document ([`Self::apply`]). A decision ahead of that upkeep
+    ///   reads the snapshot the task kept last, whatever the document
+    ///   before it read. A monitor that ended leaves its last snapshot
+    ///   standing until another is handed.
     /// - Each worker's new load report told to the stages that keep them
     ///   ([`Lifecycle::keeps_loads`]), ahead of the snapshot that holds it
     ///   being kept at hand: for the workers the task told them as joined,
@@ -188,8 +194,11 @@ impl InProcess {
     ///   keeps one snapshot, so of two reports of one worker the task took
     ///   no snapshot between, the earlier is told to no stage. A request
     ///   that gives a snapshot of its own can show its decision a report
-    ///   ahead of the telling. A stage's panic at a report, and a report's
-    ///   conversion that panics, are held and counted
+    ///   ahead of the telling. So can a document that comes in force
+    ///   behind a snapshot the task kept ([`Self::apply`]): the stages it
+    ///   built new hear the reports at the task's next upkeep. A stage's
+    ///   panic at a report, and a report's conversion that panics, are
+    ///   held and counted
     ///   ([`Self::upkeep_faults`]): that report counts as told, for that
     ///   stage or for all, and the task goes on. A stage that waits at a
     ///   report holds back the task's other work.
@@ -304,10 +313,12 @@ impl InProcess {
         }
     }
 
-    /// Keeps the channel's newest snapshot and tells it to the stages that
-    /// keep reports, where the document in force has a use for it: it
-    /// reads a load report or a named signal, or a stage of it keeps
-    /// reports. Under any other document the task keeps no snapshot.
+    /// Keeps the channel's newest snapshot at hand, whatever the document
+    /// in force, and tells it first where that document has a use for it
+    /// ([`Self::uses_loads`]). Under any other document the snapshot is
+    /// kept untold: no decision reads it and no stage hears it. It stands
+    /// for a document that comes in force later, whose first decision
+    /// finds the last report at hand ([`Self::apply`]).
     /// `told` is the row a telling states a report's named values in.
     fn keep_loads(
         &self,
@@ -315,14 +326,21 @@ impl InProcess {
         told: &mut SignalCells,
         feed: Option<&mut LoadReceiver>,
     ) {
+        let uses = self.uses_loads();
+        let tell = |newest: &_| {
+            if uses {
+                self.tell_loads(members, told, newest);
+            }
+        };
+        self.loads.keep(feed, tell);
+    }
+
+    /// Whether the document in force has a use for a load snapshot: it
+    /// reads a load report or a named signal, or a stage of it keeps
+    /// reports.
+    fn uses_loads(&self) -> bool {
         let document = self.document.load();
-        if document.reads_loads || document.spec.engine().keeps_loads() {
-            drop(document);
-            let tell = |newest: &_| self.tell_loads(members, told, newest);
-            self.loads.keep(feed, tell);
-        } else {
-            self.loads.newest.store(None);
-        }
+        document.reads_loads || document.spec.engine().keeps_loads()
     }
 
     /// One upkeep of the task, at its first poll and then once a second:
@@ -338,9 +356,10 @@ impl InProcess {
     /// in that read, the hand-over was told ahead of it: an upkeep behind
     /// one that owed the read and did not make it tells the snapshot at
     /// hand, so the workers the read tells as joined hear their reports at
-    /// its upkeep and not at the monitor's next publication. `told` is the
-    /// row the task keeps for the named values of the report a telling
-    /// tells.
+    /// its upkeep and not at the monitor's next publication. It tells
+    /// where the document in force has a use for the snapshot
+    /// ([`Self::uses_loads`]), as a keep does. `told` is the row the task
+    /// keeps for the named values of the report a telling tells.
     fn step(
         &self,
         upkeep: &impl Fn(Instant),
@@ -359,7 +378,7 @@ impl InProcess {
         if let Some(handed) = handed {
             (*taken, *feed) = handed;
             self.keep_loads(members, told, feed.as_mut());
-        } else if again {
+        } else if again && self.uses_loads() {
             if let Some(newest) = self.loads.newest.load_full() {
                 self.tell_loads(members, told, &newest);
             }

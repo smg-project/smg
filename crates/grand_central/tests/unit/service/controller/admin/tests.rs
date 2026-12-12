@@ -264,7 +264,7 @@ async fn the_scrape_shows_the_families_of_an_admission_that_is_on() {
 /// The scrape appends what the store's engine keeps of its admissions, by
 /// the text a gateway's endpoint shows it under. Under a document whose
 /// admission states a limit the endpoint shows the limit's two families
-/// from the first scrape. A document with no admission adds no row.
+/// from the first scrape. A document with no admission adds no such row.
 #[tokio::test]
 async fn the_scrape_shows_the_limits_the_stores_engine_counts() {
     let (_elector, _phase, _steps, reader) = fenced();

@@ -115,7 +115,7 @@ fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
         "load_limits": lines,
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
     });
     let admission = serde_json::from_value(written).expect("a well-formed admission");
@@ -125,7 +125,7 @@ fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
     document.bindings[0].admission = Some(named.expect("an admission's name"));
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let catalog = StageRegistry::builtin().stating_priorities();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("a valid document");
     let engine = spec.engine();

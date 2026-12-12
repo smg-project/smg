@@ -114,7 +114,12 @@ The load monitor polls each worker (every 10 seconds by the gateway's default, a
 A worker whose pushed records are fresh is not polled.
 A new snapshot is published after each poll, and for pushed records at most once in 20 ms.
 A snapshot is never changed after it is published.
-Where a worker's load call fails, the next snapshot holds no entry of it, and its last report is kept beside the entries, for `LoadSnapshot::report_or_kept` alone: where it states a running or waiting request, and no further than the first poll that finds its sample 30 seconds old (decision 12).
+
+After a failed load call, the next snapshot omits the worker's entry.
+The monitor keeps the last report separately if it shows running or waiting requests.
+It drops that report no later than the first poll that finds the sample 30 seconds old (decision 12).
+`LoadSnapshot::report_or_kept` reads the live or retained report by URL.
+Controller metrics use `LoadSnapshot::report_or_kept_for` to check that the registered worker produced it.
 
 **Who opens the stream.**
 A worker pushes on a stream that its host opens to it.
@@ -262,6 +267,7 @@ That record has three faults, each seen on a cluster (section 13.3):
 
    So under a tree index a side's column holds what its own side sent, and nothing of a request of its phase that was asked alone and named its rows.
    One that was handed its column whole can write the model's record as the side can, and the side's column can read it.
+   Where both are decided inside the token tree lent for the side's phase, each reads there what the other sent, and neither writes the record.
 
    Under either kind of index the record keys nothing of a request of token ids that holds no whole block.
    Such a request is named nobody and written for nobody.
@@ -422,7 +428,8 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   A host of its own that asks a side's phase alone is named by its index or by the tree it lends for that phase, else by nobody.
 
   A side of a pair that walks the token tree its host lends no longer uses the hash table, two items below, and every other side of a pair still does.
-  So does a single decision whose profile is named no row and is handed its column whole: a tree's match fills the column of a pair's side alone.
+  A single decision whose profile is named no row and reads the hash table is decided inside its lent token tree for a request that carries no list of hashes, below.
+  Every other decision that is handed its column whole still uses the hash table.
   Under a hash index it left a single request that is decided inside a placement map its host lends (above).
   Another decision can still read it there: where the host lends no map, at a phase other than the single one, or for a profile that is handed its column whole.
 - **[built]** A prefill-decode pair decided over worker lists reads the host's index of cache events and the hash table for each side, by the side's own list: the index, where the request has token ids, for the workers it holds a block for, and the hash table for the others.
@@ -443,6 +450,16 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   A host lends a side its tree from the start.
   Where a list's table was read with none lent, the decision that reads the first table lent one still reads the hash table.
   The one call (`InProcess::place`) hashes no block of a pair's prompt where both of its lists hold such a tree: a side that walks reads no hash, and a side that walks no tree after all has them hashed for its read of the hash table. **[planned]** A side's string tree, for a request given as text: such a request reads the hash table on both sides.
+- **[built]** A single decision that is handed its column whole reads the token tree lent for its place.
+  Its profile is named no row and reads the hash table.
+  Its request has token ids and carries no list of hashes, its host names its entry, and the model's index holds no block.
+  The match fills its column, in whole blocks, and the same walk stores the request for the worker of the first target its caller sends to.
+  The hash table is neither read nor written for that request, and the one call hashes no block of its prompt.
+  At a side's phase the tree is the side's own: such a request asked alone and the pair's side read there what the other sent.
+  Every other request of such a profile keeps its road: one that carries its list of hashes, a request given as text, one whose host names no entry, and each beside an index that holds a block.
+  The road follows what the request carries: a host that hashed ahead reads the hash table by its hashes, and one that hashed nothing pays the tree's walk.
+  So a host that hashes ahead keeps two stores, and its hash table still knows a prompt by its first 256 blocks.
+  The crate's controller is such a host: every frame carries its block hashes.
 
 A decision of the engine publishes no insert to other gateways.
 
@@ -456,6 +473,7 @@ Section 14's entry of `cache_aware` holds the cases of a single request that fol
 On main it lends both trees to a single request, and a token tree of its own to each side of a pair, under a document that reads the prefixes sent to each worker (section 9.2).
 A single request with token ids is decided inside its token tree, by classic's own key.
 That holds where its model has no index of cache events, or one that holds no block, and its profile reads sent prefixes and names the holders' rows.
+It holds too for a profile that is handed its column whole, where the request carries no list of hashes: the built item above has the rule.
 A request the gateway holds as text alone is decided inside its string tree, by classic's own key, under such a profile and whatever the model's index holds.
 Under a tree index a single request with token ids of a model whose index holds a block reads the index alone, where the table its decision takes read the index as holding one and a prefix stage of its profile reads cache events.
 Where that stage writes an accounting time (`accounting_ttl_ms`), such a request reads the engine's record of sent prefixes beside the index, and its pick is written there: a placement names its worker for that many milliseconds after its last send, as the classic policy's booked dispatch does beside its index of cache events.
@@ -496,8 +514,19 @@ It holds each model's tree to that model's `index` entry: `max_size`, in tokens 
 A page counts there as one block of the spec's size: the tree is held to `max_size` divided by that size, in pages, and to one page at least.
 The hash table is held by the same rule under a tree index, over the block size its model's workers registered where they registered one.
 Between two passes a tree grows past it, and at the longest `sweep_s`, 4294967295, no pass starts ([`index`](policy-spec.md#index)): that tree is held to no size, as a gateway's is.
-It takes a worker that left out of every tree, by the worker's address.
+It takes a removed worker out of every tree, by the worker's address.
 Both run on the tick of its presence sweep, on a thread that may block: no decision runs either.
+A worker's next life at its address is no removal where it is its old life's worker with models added: its entries stay.
+It serves every model of its old life, and its row states every other fact as before.
+A standby's restore is the exception: it ends the worker that stands at such an address first, and that address's entries leave at the next pass.
+A next life that left a model or changed its role is taken out of every tree, as a removed worker is.
+Entries of a worker that left a tree's list would hide another worker's shorter match there.
+The old life's models are the ones its row stated: a refresh of a worker's cards moves no list.
+A worker that stated no model left no list by stating its first: its entries stay.
+A next life whose row moves any other fact is taken out too: a wire, who dials it, what it states for a hard demand, a label.
+A request that took the old life could find its entries there and no place.
+An engine id with a value, which a health loop writes among the labels, is not compared: a worker's object holds it as no label.
+An engine id with no value is a label like any other, and is compared.
 A spec that changes a model's `index` entry changes what the tree that stands is held to from its next pass on, and nothing leaves at the apply.
 A replica that stops leading keeps its trees, and one that leads again reads what it wrote before.
 
@@ -510,7 +539,8 @@ A served text request's match is whole windows in bytes, where a gateway's strin
 A frame that names its worker writes no entry.
 An entry is written at the decision, for the answer's first target: an answer that does not leave has written it, and a gateway that sends to a later target leaves the tree naming the first.
 A replica's trees are its own: one that takes the lead holds nothing of what the leader before it sent.
-A worker's entries leave at the pass behind its leave, so a next life that took its address ahead of that pass loses what it was sent by then.
+A worker's entries leave at the pass behind its removal, so a worker registered at that address ahead of the pass loses what it was sent by then.
+An engine that restarted into its next life is read as warm until each prefix is sent again: one cold run a prefix.
 A frame that holds no whole block names no entry: it carries one hash and states fewer tokens than one block, as the hash table keys nothing of it under a tree index.
 The tree's limit is the hash table's on a pair's side: an entry holds the blocks its gateway hashed, at the size its workers registered, where classic's tree reads the configured page.
 So the two answers part where those sizes differ.

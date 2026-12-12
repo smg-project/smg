@@ -764,11 +764,11 @@ impl<'a> AffinityRows<'a> {
     /// ([`Cap::Filled`]). A draw that keeps none of the holders named
     /// then makes no decision. It answers a pick of no target that names
     /// its profile
-    /// ([`Decision::again_under`](super::Decision::again_under)): the
+    /// (`Decision::again_under`): the
     /// profile's filters refused each holder. Every other road answers a
     /// pick of no target before it reads a row
-    /// ([`Decision::again`](super::Decision::again)). The host names past
-    /// the holders refused and asks once more ([`Self::asked_again`]).
+    /// (`Decision::again`). The host names past
+    /// the holders refused and asks once more (`Self::asked_again`).
     ///
     /// A decision whose host is not ready for that answer is handed no
     /// word of the cap: the host holds such a naming to the pass's test
@@ -1369,7 +1369,7 @@ pub struct RequestFacts<'a> {
     /// frame keeps `0` under every exposure.
     pub client_key: u64,
     /// The request's own id handed [`Self::session_key`]: a `rid` source
-    /// of the binding's `routing_key` block, and no header. The prefix
+    /// of the spec's `view.routing_key` block, and no header. The prefix
     /// form of a ring places no request by such a key. It names the
     /// session alone: a sessions rule pins it, and the ring places the
     /// request by its prompt, as one that carries no routing key. The
@@ -1810,8 +1810,7 @@ pub struct Constraints<'a> {
     pub target_worker: Option<u32>,
     /// Whether a decode's number counts ([`Self::target_worker`]) more
     /// places than the side may take: the places the decision's scratch
-    /// keeps for the count
-    /// ([`Scratch::count_among`](crate::engine::Scratch::count_among)),
+    /// keeps for the count (`Scratch::count_among`),
     /// ascending, each once, with every place of [`Self::places`] among
     /// them. The number then counts the rows at those places that the
     /// side's classes keep, and reaches a row only at a place the side may

@@ -1,5 +1,5 @@
 //! The order `smallest-first` in a host's own process, from the document
-//! to the turn: where room opens, the smallest waiting request of a band
+//! to the turn. Where room opens, the smallest waiting request in a queue
 //! that fits takes it, ahead of an earlier and larger one.
 
 use super::*;
@@ -12,15 +12,15 @@ fn ordered(order: &str) -> &'static InProcess {
     // The queue's own longest wait leaves its threshold far off: no
     // ticket of a case turns starved while the case runs.
     let queues = json!([
-        { "priority": { "max": -101 }, "size": 3, "timeout_ms": 1000 },
+        { "priority": -101, "size": 3, "timeout_ms": 1000 },
         {
-            "priority": { "min": -100, "max": -100 },
+            "priority": -100,
             "size": 3,
             "timeout_ms": 600_000,
             "starvation_threshold_ms": 599_999,
             "order": order,
         },
-        { "priority": { "min": -99, "max": -1 }, "size": 3, "timeout_ms": 1000 },
+        { "priority": -1, "size": 3, "timeout_ms": 1000 },
     ]);
     let document = queued(holding(stock("round_robin"), 1, load_limits, 3), queues);
     hosted(&document)

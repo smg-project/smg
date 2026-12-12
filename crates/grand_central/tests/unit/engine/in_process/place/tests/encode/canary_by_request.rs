@@ -54,7 +54,7 @@ fn epds_by_size(both: bool) -> (PolicySpec, StageRegistry) {
     for (at, of) in ["long", "short"].into_iter().enumerate() {
         if at == 0 || both {
             let sides = format!(r#"{{ "decode": "{of}-decode", "encode": "{of}-encode" }}"#);
-            let canary = format!(r#"{{ "profiles": {sides}, "percent": 100 }}"#);
+            let canary = format!(r#"{{ "profile": {sides}, "percent": 100 }}"#);
             document.bindings[at].canary = serde_json::from_str(&canary).ok();
             assert!(document.bindings[at].canary.is_some(), "{canary}");
         }

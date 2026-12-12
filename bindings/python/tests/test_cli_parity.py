@@ -12,6 +12,7 @@ each listed difference still has to occur.
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,7 +57,6 @@ def test_the_executable_takes_the_stock_allocator_in_one_line():
 
 # Flags of the Rust CLI the launcher does not take, with the reason.
 CLI_ONLY = {
-    "--check-policy-spec": "the binary checks its policy spec file and exits; the launcher does not",
     "--disable-audit-logging": "the launcher's switch is --control-plane-audit-enabled",
     "--gateway-address": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-api": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
@@ -67,7 +67,6 @@ CLI_ONLY = {
     "--gateway-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-watch-backend-tls": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-watch-secrets": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
-    "--print-policy-spec": "the binary prints its policy document and exits; the launcher does not",
 }
 
 # Options of the launcher with no Rust CLI flag of that spelling, with the reason.
@@ -583,6 +582,8 @@ def test_every_option_has_its_router_prefixed_spelling():
     for option in plain:
         if option in ("--host", "--port"):
             continue  # inherited from the serving command when embedded
+        if option in ("--check-policy-spec", "--print-policy-spec"):
+            continue  # the launcher's alone: the serving command starts workers first
         expected = (
             "--no-router-" + option[5:] if option.startswith("--no-") else "--router-" + option[2:]
         )
@@ -617,6 +618,17 @@ def test_the_launcher_grand_central_choices_are_the_cli_choices(launcher):
     assert list(launcher["--grand-central"].choices) == re.findall(
         r'"([a-z]+)"', attribute.group(1)
     )
+
+
+def test_the_launcher_tls_client_auth_choices_are_the_cli_choices(launcher):
+    attribute = re.search(
+        r"value_parser\s*=\s*\[([^\]]+)\][^\]]*\)\]\s*tls_client_auth: Option<String>,",
+        cli_source(),
+    )
+    assert attribute, "the CLI's --tls-client-auth choices are missing"
+    rust_choices = ast.literal_eval(f"[{attribute.group(1)}]")
+    assert isinstance(rust_choices, list) and all(isinstance(c, str) for c in rust_choices)
+    assert list(launcher["--tls-client-auth"].choices) == rust_choices
 
 
 def test_the_launchers_leave_policy_unset_and_describe_the_same_default(rust, launcher):

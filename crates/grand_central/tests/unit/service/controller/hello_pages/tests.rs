@@ -13,7 +13,9 @@ use super::{asserted, by_key, restore_pins, Asserted, KeysRead, Pages, Pinned, L
 use crate::{
     document::{AppliedSpec, PolicySpec},
     engine::{
-        sticky_sessions::{SessionExpiry, SessionPins, SessionRule, SessionTable, SessionVerdict},
+        sticky_sessions::{
+            Claim, SessionExpiry, SessionPins, SessionRule, SessionTable, SessionVerdict,
+        },
         view::{fingerprint, Session, WorkerId},
     },
     service::{proto, protocol::frame_ranges::MAX_REQUEST_ID},
@@ -478,7 +480,7 @@ fn pinned(pins: Vec<proto::Pin>) -> Pages {
 pub(crate) fn keyed_document(ttl_s: u32, sweep_s: u32) -> PolicySpec {
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the preset's rule");
     (rule.ttl_s, rule.sweep_s) = (ttl_s, sweep_s);
     document
@@ -584,7 +586,7 @@ fn a_listed_pin_returns_to_its_key_with_the_idle_time_it_has_left() {
     let read = rule(&store);
     let (told, followed) = store.with_snapshot(|world| {
         let table = world.spec().engine().sessions();
-        let told = table.told_at(key, at);
+        let told = table.pins_and_idle_at(key, at);
         (told, table.lookup(key, at + 10 * SECOND, &read))
     });
     assert_eq!(
@@ -634,9 +636,11 @@ fn a_restored_pin_ends_by_the_shortest_idle_time_among_the_documents_rules() {
     let mut document = keyed_document(3_600, 120);
     let mut short = document.bindings[0].clone();
     short.matcher.model = "short".to_owned();
-    let stated = short.sessions.as_mut().expect("the preset's rule");
+    let mut stated = document.rule(0).cloned().expect("the preset's rule");
     (stated.ttl_s, stated.sweep_s) = (600, 60);
+    short.sessions = Some("short".to_owned());
     document.bindings.insert(0, short);
+    document.set_rule(0, Some(stated));
     let store = running(&document);
     let now = late();
     let at = store.micros(now);
@@ -728,15 +732,29 @@ fn a_stated_pin_is_written_where_no_life_a_decision_began_stands() {
     assert!(table.restored(key(2), seven, 0, past, ends));
     assert_eq!(pins(2), Some([seven, NONE]));
 
-    // A claim in an entry no read began.
-    let _ = table.claim(key(3), [NONE; 2], nine, now, &read);
-    assert!(!table.restored(key(3), seven, 0, now + SECOND, ends));
-    assert_eq!(pins(3), Some([nine, NONE]));
-    // The claim made that entry, with the end its rule gives. Once a
-    // dispatch confirmed the claim it stands as a pin stated at the
-    // claim's instant: a pin stated for an earlier request changes
-    // nothing, and one for a later request is written over it.
-    assert_eq!(forgets(3), Some(SessionExpiry::At(now + 600 * SECOND)));
+    // Restore can create an entry itself. Check the claim and its end first.
+    let expiry = SessionExpiry::At(now + 600 * SECOND);
+    for (number, at, restored, pin) in [(3, now + SECOND, false, nine), (6, past, true, seven)] {
+        let session = key(number);
+        assert_eq!(
+            table.claim(session, [NONE; 2], nine, now, &read),
+            Claim::Made(nine),
+            "key {number}"
+        );
+        assert_eq!(
+            table.held(session),
+            Some(([nine, NONE], expiry)),
+            "key {number}"
+        );
+        assert_eq!(
+            table.restored(session, seven, 0, at, ends),
+            restored,
+            "key {number}"
+        );
+        assert_eq!(pins(number), Some([pin, NONE]), "key {number}");
+    }
+    assert_eq!(forgets(3), Some(expiry));
+    // A confirmed pin keeps the claim's date, so only a later request can replace it while live.
     table.dispatched(key(3), SessionVerdict::Claimed(nine), nine, now);
     assert!(!table.restored(key(3), seven, 2 * SECOND, now + SECOND, ends));
     assert_eq!(pins(3), Some([nine, NONE]));
@@ -769,7 +787,7 @@ fn a_stated_pin_is_written_where_no_life_a_decision_began_stands() {
     // No key and no worker name none.
     assert!(!table.restored(key(0), seven, 0, now, ends));
     assert!(!table.restored(key(4), NONE, 0, now, ends));
-    assert_eq!(table.len(), 4);
+    assert_eq!(table.len(), 5);
 }
 
 /// A stated pin's entry gives no room back under a rule with no idle

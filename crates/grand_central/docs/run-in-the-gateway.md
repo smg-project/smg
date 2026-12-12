@@ -27,7 +27,7 @@ The same line with other `--policy` values prints these profiles:
 | `least_load` | `least-load` | `best` | |
 | `power_of_two` | `least-load` | `power-of-two` | |
 | `bucket` | `bucket` | `best` | |
-| `consistent_hashing` | `consistent-hash` | `best` | The binding gains a `routing_key` block of four header sources. |
+| `consistent_hashing` | `consistent-hash` | `best` | `view.routing_key` lists four header sources. |
 
 Each profile keeps the same three filters: `healthy`, `not-overloaded` and `not-tried`.
 Each spec has one binding, which sends every request that one worker answers alone to its one profile, whatever its model.
@@ -54,6 +54,12 @@ The command line refuses it together with `--policy-spec`.
 
 `--check-policy-spec` needs `--policy-spec`, and the command line refuses it together with `--print-policy-spec`.
 [Check the file before a start](#check-the-file-before-a-start) shows it.
+
+The Python launcher takes both switches too: `smg launch` after `pip install smg`, and the image's start command.
+It gives the binary's own answers and exit codes, with one difference.
+A refusal keeps the launcher's frame: a usage error in its parser's words, and a start's refusal behind a Python traceback that ends in the start's sentence.
+Its print reads the routing part of the line alone: no secret, no store setting and no `--schema-config` file.
+As with the binary, `--worker-urls` beside a discovery provider register first, and the discovered workers join them.
 
 A gateway that only forwards to an outside provider (`--backend openai`, `anthropic` or `gemini`, without `--enable-igw`) starts no Grand Central even with `on`, and says so in one log line.
 Add `--policy-spec`, and such a gateway refuses to start: no routing policy places its requests, so the spec would go unused.
@@ -107,6 +113,16 @@ Some facts about the file:
 - Once the gateway has taken the spec, one log line says `Grand Central decides in process, by the policy spec policy.yaml`.
 - Under `--enable-igw`, or a discovery flag that turns IGW mode on, the start prints no `Policy:` line.
 
+## Upgrade a saved ring
+
+Keep the saved `smg.policy/v1` file during a rolling upgrade.
+With the setting omitted, a lone plain `consistent-hash` under bare `best` still [keeps a session on its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) while the binding steers.
+
+Upgrade every gateway and controller that reads the file before printing it again or adding `session_key_keeps_overloaded_owner`.
+Older builds reject either value.
+The `consistent_hashing` preset prints `true`.
+Set `false` to make a session follow `not-overloaded` like a client key.
+
 ## Check the file before a start
 
 Add `--check-policy-spec` to your start line, and the gateway checks the file without a start:
@@ -145,20 +161,30 @@ It holds no time, no level and no source file, and a warning is one row: a line 
 
 The check prints such a row for each line that a start logs at the warning level or above while it checks the spec.
 A line at the error level is a `WARNING:` row too.
-A start's warning outside that check is not printed, but for the two below.
+A start's warning outside that check is not printed, but for the three below.
 A warning about the command line itself, such as a flag that the line ignores, still goes to stderr, as at a start.
 
-A start says two warnings more where it takes a spec, and the check prints each as one row once the spec passes.
+A start says three warnings more where it takes a spec, and the check prints each as one row once the spec passes.
 One is for [a hash ring that no request can key](policy-spec.md#the-requests-key): its row names the spec's generation and each such binding by its place.
-The other is for [a spec that reads the estimate](policy-spec.md#the-estimated-uncached-tokens) at a depth of 256 blocks or fewer.
+One is for [a spec that reads the estimate](policy-spec.md#the-estimated-uncached-tokens) at a depth of 256 blocks or fewer.
 A spec that a start would refuse prints its `Error:` line alone.
+
+The third is for a `pd-pair` or `epd` binding that stands behind a `single` binding which shares a model with it.
+A pair's request that the `single` binding matches is declined, and the pair's binding is not reached.
+No row is written where a binding ahead of the `single` one takes those pairs first.
+The row names both bindings by their places, and says to write the pair's bindings first.
 
 ## Edit the file while the gateway runs
 
 A gateway that runs alone watches its spec file, and an edit takes force with no restart.
-The gateway looks at the file once a second, and reads it once it has stood still for one look.
-So an edit takes force about two seconds after the file is written, and a file caught half written is not read.
+The file system tells the gateway when the file changes, and the gateway reads the file once it has stood still for a second.
+So an edit takes force about a second after the file is written, and a file caught half written is not read.
 A file that a mounted volume swaps, such as a ConfigMap's, is read at the swap.
+
+The gateway also looks at the file every 30 seconds, for a file system that tells nothing: there an edit takes force within about half a minute.
+A file that is mounted alone into a container tells nothing either: mount its directory instead.
+Nor does a link whose target changes in another directory.
+Where the gateway cannot watch the file's directory it says so in one warning, and looks at the file once a second.
 
 The start says that the file is watched, and each edit that takes force is one log line:
 
@@ -244,6 +270,18 @@ It then refuses every single request: the answer is a 501 with the code `no_poli
 A prefill-decode gateway serves a request by a *pair* of workers: one reads the prompt (prefill) and another writes the answer (decode).
 Over HTTP, the token-count request of such a gateway (`/v1/messages/count_tokens`, which counts a prompt's tokens) is a single request, and it is refused too.
 
+With no `--policy-spec` and under no controller, the start also refuses `--priority-scheduler-enabled` where your other flags make a pair wait.
+A request waits in one hold alone, and the priority scheduler holds it already.
+A pair waits where `--prefill-max-inflight-requests-per-worker` sets a prefill cap, in a pair gateway or under `--enable-igw`.
+
+A pair also waits where the decode admission holds a dispatch: the gateway's limit on what a decode worker runs at once.
+The decode admission holds one for a pair over gRPC or ZMQ and under `--enable-igw`.
+It holds none where you state `--disable-pd-admission`, or `--pd-admission-wait-secs 0`: with no wait it refuses at a full worker.
+
+The refusal names three ways out.
+Switch the scheduler off; or set no prefill cap and state `--disable-pd-admission` or `--pd-admission-wait-secs 0`; or hold requests by priority in the queues of a spec's [admission](glossary.md#holding-requests).
+A gateway of single workers without `--enable-igw` starts with both flags, as before.
+
 ## What changes for your metrics
 
 Most of the gateway's metrics keep their names, and the shipped dashboard reads those names.
@@ -259,7 +297,9 @@ Some families are new with Grand Central:
 | `smg_policy_faults_total` | Panics that Grand Central held and counted. |
 | `smg_policy_admission_*` | What a spec's admissions count. |
 | `smg_policy_sheds_total` | Refusals that Grand Central answered, by reason and name. |
+| `smg_policy_placed_without_controller_total` | Requests a gateway under a controller placed by itself, by why. |
 | `smg_policy_spec_generation`, `smg_policy_spec_apply_total` | The number of the spec the gateway's own engine runs, and the specs it took or refused. |
+| `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by. The gateway states none of its own in this build: it reads its controller's count, and 0 with none. |
 
 Eight families stop, since the built-in policies alone write them.
 Four are the per-policy branch counters of `cache_aware`, `manual`, `consistent_hashing` and `prefix_hash`.

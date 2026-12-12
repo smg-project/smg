@@ -1698,3 +1698,159 @@ mod under_a_controller {
         turned.await.expect("a checkpoint reads the pushed words");
     }
 }
+
+/// Compile-time assertion that `startup` and `startup_with` futures remain
+/// `Send` so embedding callers can drive them inside `tokio::spawn`.
+#[test]
+fn startup_with_future_is_send() {
+    use crate::server::{startup, startup_with, Extensions, ServerConfig};
+
+    fn assert_send<T: Send>(_: &T) {}
+
+    let s = startup(ServerConfig::minimal(RouterConfig::default()));
+    assert_send(&s);
+    let sw = startup_with(
+        ServerConfig::minimal(RouterConfig::default()),
+        Extensions::new(),
+    );
+    assert_send(&sw);
+}
+
+/// On a `current_thread` Tokio runtime (default for `#[tokio::test]`),
+/// holding the data port open so `startup_with` fails at `bind_listeners`
+/// must shut down and join BOTH the metrics server and the dedicated probe
+/// listener before returning `Err`, allowing immediate synchronous rebinding
+/// of both ports with zero sleep.
+#[tokio::test]
+async fn startup_with_bind_failure_releases_metrics_and_probe_ports_for_immediate_rebind() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::{
+        observability::metrics::PrometheusConfig,
+        server::{startup_with_metrics_handle, Extensions, ServerConfig},
+    };
+
+    let reserve_port = || -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind ephemeral port")
+            .local_addr()
+            .expect("local addr")
+            .port()
+    };
+
+    // Hold the data port open so `startup_with` reaches `start_observability`,
+    // binds the metrics and probe ports, and then fails at `bind_listeners`.
+    let occupied_data = std::net::TcpListener::bind("127.0.0.1:0").expect("bind data port");
+    let data_addr = occupied_data.local_addr().expect("data addr");
+    let data_port = data_addr.port();
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let expected_http_err = format!("Failed to bind the HTTP listener on {data_addr}");
+
+    let (metrics_port, probe_port) = {
+        let mut tries = 0u8;
+        loop {
+            let mut m_port = reserve_port();
+            while m_port == data_port {
+                m_port = reserve_port();
+            }
+            let mut p_port = reserve_port();
+            while p_port == data_port || p_port == m_port {
+                p_port = reserve_port();
+            }
+
+            let router_config = RouterConfig {
+                host: "127.0.0.1".to_string(),
+                port: data_port,
+                health_check_port: Some(p_port),
+                disable_tokenizer_autoload: true,
+                ..RouterConfig::default()
+            };
+            let config = ServerConfig {
+                prometheus_config: Some(PrometheusConfig {
+                    host: "127.0.0.1".to_string(),
+                    port: m_port,
+                    duration_buckets: None,
+                }),
+                ..ServerConfig::minimal(router_config)
+            };
+
+            let err =
+                startup_with_metrics_handle(config, Extensions::new(), Some(recorder.handle()))
+                    .await
+                    .expect_err("startup_with must fail when data port is already occupied");
+            let msg = err.to_string();
+            if msg.contains(&expected_http_err) {
+                break (m_port, p_port);
+            }
+            // Retry with fresh ephemeral ports if a side listener hit a
+            // transient port collision before reaching HTTP listener bind.
+            let is_side_port_collision = msg.contains("failed to bind metrics server")
+                || msg.contains("failed to bind probe listener");
+            tries += 1;
+            assert!(
+                is_side_port_collision && tries < 8,
+                "expected HTTP listener bind failure ({expected_http_err}), got: {msg}"
+            );
+        }
+    };
+
+    // Immediately rebind BOTH observability ports synchronously (zero sleep).
+    std::net::TcpListener::bind(("127.0.0.1", metrics_port))
+        .expect("metrics port must be immediately rebindable after startup_with fails");
+    std::net::TcpListener::bind(("127.0.0.1", probe_port))
+        .expect("probe port must be immediately rebindable after startup_with fails");
+
+    drop(occupied_data);
+}
+
+#[tokio::test]
+async fn startup_with_rejects_unmatched_ca_source_digest_before_prometheus_init() {
+    use smg_test_harness::test_certs::TestCertificates;
+
+    use crate::{
+        config::RouterConfigBuilder,
+        observability::metrics::PrometheusConfig,
+        server::{startup_with_metrics_handle, Extensions, ServerConfig},
+    };
+
+    let certs1 = TestCertificates::generate().expect("certs1");
+    let certs2 = TestCertificates::generate().expect("certs2");
+    let ca1 = std::fs::read(&certs1.ca_cert_path).expect("ca1");
+    let ca2 = std::fs::read(&certs2.ca_cert_path).expect("ca2");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ca_path = dir.path().join("early-validate-ca.crt");
+    let ca_path_str = ca_path.to_str().expect("utf8").to_string();
+    std::fs::write(&ca_path, &ca1).expect("write ca1");
+
+    let mut router_config = RouterConfigBuilder::default()
+        .add_ca_certificates(vec![ca_path_str.clone()])
+        .build()
+        .expect("build RouterConfig");
+    router_config.ca_certificates[0] = ca2;
+
+    // Leave `prebuilt_metrics_handle` as `None` while enabling
+    // `prometheus_config`: if CA digest validation ran after Prometheus
+    // recorder installation, a second call would panic in `set_global_recorder`.
+    let make_config = || ServerConfig {
+        secrets_auto_reload: true,
+        prometheus_config: Some(PrometheusConfig {
+            host: "127.0.0.1".to_string(),
+            port: 29001,
+            duration_buckets: None,
+        }),
+        ..ServerConfig::minimal(router_config.clone())
+    };
+
+    for attempt in 0..2 {
+        let err = startup_with_metrics_handle(make_config(), Extensions::new(), None)
+            .await
+            .expect_err("unmatched CA source digest must fail startup");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&ca_path_str),
+            "attempt {attempt} must name mismatched CA source path ({ca_path_str}), got: {msg}"
+        );
+    }
+}

@@ -521,14 +521,72 @@ engines do not expose:
   gateway's response `id`. `injected_failures` beside the records counts, per
   worker, the requests the `fail` hook answered before admission (they left no
   record) and the streams it cut;
+- `GET /admin/received/{worker}?since=<seq>&limit=<n>` — one receipt for each
+  generation request that reached the worker (`all`: every worker), filed
+  as the request arrives, by the counting rule of `requests` below. The two
+  agree but for one case: on the TokenSpeed wire a prefill request waits for
+  its encode side ahead of its count, so a request that the wait ends has a
+  receipt and no count. `records` holds the receipts with `seq` greater than
+  `since` (default 0), oldest first, up to `limit` (default 100,000). Pass
+  `next` as the next `since`. The process keeps the newest 500,000
+  receipts. A ZMQ rank counts no `requests` and has no receipts;
 - `GET /admin/cache/{worker}` — the worker's cached block keys;
 - `GET /admin/ops/{worker}` — what the gateway's admin fan-out reached on the
   worker: `flushes`, `profiles_started`, `profiles_stopped`, whether a run is
   `profiling`, the `last_trace` written, and beside them `requests`, the
-  generation requests the worker received, in either engine mode (`all`:
+  generation requests the worker received, in either engine mode, and
+  `aborts`, the requests it was told to stop: their `count` and the newest
+  256 `request_ids`, oldest first. Each id a gRPC `Abort` names counts
+  once, whether or not the worker still serves it. An HTTP request counts
+  when its client closes the connection before the answer's end, under the
+  body's `rid`, else its `x-request-id` header, else an empty string (`all`:
   every worker);
+- `POST /admin/load/{worker}` — state the worker's load: the fields of a
+  JSON object stand in every load report of the worker, in the place of its
+  own counts, until a later statement replaces them all or `DELETE` clears
+  them. It takes `num_running_reqs`, `num_waiting_reqs`,
+  `num_waiting_uncached_tokens`, `num_used_tokens`, `max_total_num_tokens`,
+  `max_running_requests`, `token_usage`, `active_token_usage`,
+  `num_resident_tokens` and `values`. Each named value has a `name` and a
+  `value`, with an optional `unit` and `age_ms`. Common fields apply to
+  every rank. An optional `ranks` array has one object per rank, in order,
+  whose fields take precedence on that rank. A count is not negative. A
+  body it cannot read is answered 400 with the field's name, and what was
+  stated stands. The name is known while the worker serves;
+- `GET /admin/load/{worker}` — read the worker's name and its `stated` body,
+  or `null` when clear. All three calls answer in this shape and accept
+  `all` for an array of these objects under `workers`;
+- `DELETE /admin/load/{worker}` — clear the statement so each report carries
+  the worker's own figures again;
 - `POST /admin/reset[/{worker}]` — clear caches and publish `AllBlocksCleared`
   (an engine restart, to the index).
+
+A test reads the receipts to see which worker received each request and in
+what order. Each receipt names the `worker` and its `role` (null on a regular
+worker). The `request_id` holds the gRPC id with its pair suffix or the HTTP
+body's `rid` (empty when absent). The HTTP header is in `x_request_id`,
+null when absent and on gRPC.
+Use `seq` within a process and compare `arrived_unix_ns` across the processes
+of a prefill and a decode worker.
+
+A test's script can make workers report full, then free, at moments of its
+own choosing. Each wire reports the stated fields it carries. Fields the
+script leaves out follow the worker's own load and its configured named values.
+A statement is laid over the report the load hooks leave: a stated field
+shows at once under `load-lag` and `load-freeze`, while `load-fail` still
+fails a poll and `load-mute` still stops the pushed reports. A ZMQ rank
+states its load on its request outputs alone. A canned rank sends no stats
+until a test first states its load. From then on every output of a rank
+carries its stats, the stated fields over its own counts, also after
+`DELETE`: a gateway keeps a rank's last stats until the next ones come. An
+output states what stands as it goes out, on a rank that sends in steps as
+each step does. A canned rank counts a request as running from the moment
+its add reaches the rank (behind `--zmq-add-delay-ms`, if set) through its
+last output. A prefill rank answers as it reads the add, so its answer
+counts the request only where it goes out behind that delay. The gateway's
+ZMQ client zeroes a rank's running and waiting counts once none of its
+requests is open there, so a test reads those two while a request is still
+open on the rank.
 
 **Tokenizer note (gRPC):** the gateway tokenizes prompts before routing, so it
 needs a real tokenizer for the model. Register each worker with a tokenizer

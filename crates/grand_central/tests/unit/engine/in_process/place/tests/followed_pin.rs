@@ -51,12 +51,7 @@ fn held(engine: &InProcess) -> Option<(SessionPins, SessionExpiry)> {
 fn manual(edit: impl FnOnce(&mut SessionsSpec)) -> &'static InProcess {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    edit(
-        document.bindings[0]
-            .sessions
-            .as_mut()
-            .expect("the stock rule"),
-    );
+    edit(document.rule_mut(0).expect("the stock rule"));
     hosted(engine_of(&document))
 }
 
@@ -170,16 +165,16 @@ fn a_keyed_request_follows_its_settled_pin_under_no_lease() {
 
 /// A placement names the routing value its document derived in the clear,
 /// and a request that follows its key's pin with none made names it too.
-/// Here the binding takes the key from the request's own id, which leaves
+/// Here the view takes the key from the request's own id, which leaves
 /// so: the first request, made and leased, and each one that follows the
 /// pin name the one value.
 #[test]
 fn a_followed_pin_names_the_key_its_document_derived() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the stock rule").sticky_header = String::new();
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             rid: true,
             ..KeySourceSpec::default()
@@ -430,7 +425,7 @@ fn a_keyed_request_beside_a_labelled_place_is_made_and_leased() {
     let filters = ["healthy", "not-overloaded", "not-tried"];
     document["profiles"]["gold"] = serde_json::json!({"filter": filters, "pick": "round-robin"});
     let gold = serde_json::json!({
-        "match": {"model": "gold-*", "labels": ["tier=gold"]},
+        "match": {"model": "gold-*"}, "labels": ["tier=gold"],
         "profile": "gold",
     });
     let bindings = document["bindings"].as_array_mut();

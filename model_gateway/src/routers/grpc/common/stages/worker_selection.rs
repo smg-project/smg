@@ -72,6 +72,10 @@ use crate::{
             },
             multimodal::{self, pipeline_admits},
         },
+        inference_pool::{
+            backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
+            InferencePoolScope,
+        },
         prefill_queue_full, prefill_queue_timeout,
     },
 };
@@ -677,6 +681,7 @@ impl<'a> SelectionInputs<'a> {
             tried: &[],
             hold: None,
             asked_again: false,
+            missed: None,
         }
     }
 }
@@ -691,6 +696,18 @@ impl WorkerSelectionStage {
     /// is checked against the request's modalities and media references before
     /// it is stored.
     async fn select(&self, ctx: &mut RequestContext) -> Result<(), Response> {
+        if let Some(scope) = scope_of_meta(ctx.input.tenant_request_meta.as_ref()) {
+            if self.mode != WorkerSelectionMode::Regular {
+                return Err(pool_unsupported_mode(format!(
+                    "Disaggregated gRPC routing is not supported for InferencePool {scope}"
+                )));
+            }
+            if scope.has_tls() {
+                return Err(backend_tls_unsupported(format!(
+                    "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
+                )));
+            }
+        }
         let mut accepted = self.acceptance_for_selection(ctx);
         if let Some(refused) = accepted.and_then(|accepted| self.refuse_if_expired(ctx, accepted)) {
             return Err(refused);
@@ -771,6 +788,7 @@ impl WorkerSelectionStage {
                         inputs.context_requirements,
                         inputs.media,
                         admits,
+                        scope_of_meta(ctx.input.tenant_request_meta.as_ref()),
                         inputs.text,
                         inputs.tokens(),
                         inputs.headers,
@@ -832,6 +850,7 @@ impl WorkerSelectionStage {
                             inputs.context_requirements,
                             inputs.media,
                             admits,
+                            scope_of_meta(ctx.input.tenant_request_meta.as_ref()),
                             inputs.text,
                             inputs.tokens(),
                             inputs.headers,
@@ -889,8 +908,30 @@ impl WorkerSelectionStage {
                     }
                 };
                 match selected {
-                    Ok(w) => (WorkerSelection::Single { worker: w }, None),
+                    Ok(w) => {
+                        if let Some(pool) = scope_of_meta(ctx.input.tenant_request_meta.as_ref()) {
+                            if !pool.accepts(w.worker().as_ref()) {
+                                return Err(pool_unavailable(format!(
+                                    "Selected worker is outside InferencePool {pool}"
+                                )));
+                            }
+                        }
+                        (WorkerSelection::Single { worker: w }, None)
+                    }
                     Err(miss) => {
+                        let scope = scope_of_meta(ctx.input.tenant_request_meta.as_ref());
+                        if let Some(pool) = scope {
+                            let drawn = self.worker_registry.get_routing_pool(
+                                inputs.model_id,
+                                RoutingPool::GrpcPipelineRegular,
+                            );
+                            if !drawn.iter().any(|w| pool.accepts(w.as_ref())) {
+                                return Err(pool_unavailable(format!(
+                                    "No eligible workers in InferencePool {pool} for model '{}'",
+                                    inputs.model_id
+                                )));
+                            }
+                        }
                         return Err(self.context_selection_failure(
                             inputs.model_id,
                             inputs.wire,
@@ -898,6 +939,7 @@ impl WorkerSelectionStage {
                             inputs.partition,
                             inputs.context_requirements,
                             miss,
+                            scope,
                         ));
                     }
                 }
@@ -910,11 +952,11 @@ impl WorkerSelectionStage {
                 let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
                 let (pair, guard) = loop {
-                    // Made of the request's inputs for each ask, with who
-                    // lends the hold: the stage's future keeps no copy of
-                    // them across a wait.
-                    let placement = PlacementInputs {
-                        hold: self.lends_a_pair_hold().then_some(&hold),
+                    // Borrow the selection's inputs across the wait. Each
+                    // pass builds its own view with the same hold.
+                    let lent = self.lends_a_pair_hold().then_some(&hold);
+                    let placement = || PlacementInputs {
+                        hold: lent,
                         ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
                     };
                     let admitted = self
@@ -988,15 +1030,13 @@ impl WorkerSelectionStage {
                 // for its turn here as the pair mode's does, and is asked
                 // again with its ticket. An admission of an `epd` binding
                 // holds a request the same way, with an item or with none.
-                // Each ask reads the request, its key and who lends
-                // the hold anew: the stage's future keeps none of them
-                // across a wait.
                 let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
                 let ((encode_assignments, prefill, decode, runtime_type), guard) = loop {
                     let request: &RequestContext = ctx;
-                    let placement = PlacementInputs {
-                        hold: self.lends_a_pair_hold().then_some(&hold),
+                    let lent = self.lends_a_pair_hold().then_some(&hold);
+                    let placement = || PlacementInputs {
+                        hold: lent,
                         ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
                     };
                     let admitting = self.admit_selection_within_budget(
@@ -1145,6 +1185,18 @@ impl WorkerSelectionStage {
         ctx: &mut DispatchContext,
         plan: &ExecutionPlan,
     ) -> Result<(), Response> {
+        if let Some(scope) = scope_of_meta(ctx.caller.as_ref()) {
+            if self.mode != WorkerSelectionMode::Regular {
+                return Err(pool_unsupported_mode(format!(
+                    "Disaggregated gRPC routing is not supported for InferencePool {scope}"
+                )));
+            }
+            if scope.has_tls() {
+                return Err(backend_tls_unsupported(format!(
+                    "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
+                )));
+            }
+        }
         if plan.replays_replica_bound_handoff(PdProtocol::encode_handoff(ctx.wire.runtime)) {
             let mut response = error::bad_gateway(
                 "ec_retry_unsupported",
@@ -1223,6 +1275,7 @@ impl WorkerSelectionStage {
                             tried: &ctx.tried,
                             hold: None,
                             asked_again: false,
+                            missed: None,
                         };
                         let ask = asking.ask(
                             &self.worker_registry,
@@ -1237,6 +1290,7 @@ impl WorkerSelectionStage {
                     // Under no controller nobody is asked.
                     Some(placement::Decider::Here(_)) | None => None,
                 };
+                let scope = scope_of_meta(ctx.caller.as_ref());
                 // The one selection, handed the answer where one
                 // stands: it holds the answer to the retry's own rules
                 // over the pool as it stands behind the wait.
@@ -1245,6 +1299,7 @@ impl WorkerSelectionStage {
                     context_requirements,
                     media,
                     Some(&admits),
+                    scope,
                     text,
                     tokens,
                     headers,
@@ -1258,8 +1313,27 @@ impl WorkerSelectionStage {
                     answer,
                     None,
                 ) {
-                    Ok(w) => WorkerSelection::Single { worker: w },
+                    Ok(w) => {
+                        if let Some(pool) = scope {
+                            if !pool.accepts(w.worker().as_ref()) {
+                                return Err(pool_unavailable(format!(
+                                    "Selected worker is outside InferencePool {pool}"
+                                )));
+                            }
+                        }
+                        WorkerSelection::Single { worker: w }
+                    }
                     Err(miss) => {
+                        if let Some(pool) = scope {
+                            let drawn = self
+                                .worker_registry
+                                .get_routing_pool(model_id, RoutingPool::GrpcPipelineRegular);
+                            if !drawn.iter().any(|w| pool.accepts(w.as_ref())) {
+                                return Err(pool_unavailable(format!(
+                                    "No eligible workers in InferencePool {pool} for model '{model_id}'"
+                                )));
+                            }
+                        }
                         return Err(self.context_selection_failure(
                             model_id,
                             wire,
@@ -1267,7 +1341,8 @@ impl WorkerSelectionStage {
                             partition,
                             context_requirements,
                             miss,
-                        ))
+                            scope,
+                        ));
                     }
                 }
             }
@@ -1296,6 +1371,7 @@ impl WorkerSelectionStage {
                     tried: &ctx.tried,
                     hold: None,
                     asked_again: false,
+                    missed: None,
                 };
                 // What the attempt before stated to Grand Central of its
                 // body, as its decode's answer kept it. The body dropped at
@@ -1319,7 +1395,7 @@ impl WorkerSelectionStage {
                 let (pair, guard) = self
                     .admit_pd_pair(
                         model_id,
-                        inputs,
+                        || inputs,
                         ctx.sticky_key.as_deref(),
                         wire,
                         media,
@@ -1568,6 +1644,7 @@ impl WorkerSelectionStage {
             tried: request.tried,
             hold: None,
             asked_again: false,
+            missed: None,
         };
         let answer = call(placement::DecodeCall {
             registry: &self.worker_registry,
@@ -1657,10 +1734,10 @@ impl WorkerSelectionStage {
         clippy::too_many_arguments,
         reason = "the pair selection's own arguments, and a retry's call"
     )]
-    async fn admit_pd_pair(
+    async fn admit_pd_pair<'a>(
         &self,
         model_id: &str,
-        inputs: PlacementInputs<'_>,
+        inputs: impl Fn() -> PlacementInputs<'a> + Send + Sync,
         sticky_key: Option<&str>,
         wire: Option<WireConstraint>,
         media: MediaDemands,
@@ -1671,30 +1748,27 @@ impl WorkerSelectionStage {
         // Who decides is read ahead of the admission and held to its end:
         // an answer borrows its asking.
         let decider = self.pair_decider();
+        let mut ran = placement::Runs::default();
         let asked = if let Some(placement::Decider::Controller(asking)) = &decider {
             let stated = demand.stated(restated);
-            match self.ask_pd_pair(asking, model_id, inputs, wire, stated) {
+            match self.ask_pd_pair(asking, model_id, inputs().at_ask(&ran), wire, stated) {
                 Some(ask) => Some((ask.await, stated)),
                 None => None,
             }
         } else {
             None
         };
-        // The selection borrows what this admission holds, as it did before
-        // it took a call, and takes the call itself by value: a first
-        // selection's is one reference.
+        // Keep one copy of the inputs across the wait for a slot.
         let (stage, model, inputs, wire, demand) = (self, &model_id, &inputs, &wire, &demand);
-        // The admission's first pass places the answer, where a controller
-        // gave one. A pair that waits for a slot is the gateway's own: every
-        // later pass runs the selection as it stood, and says that it asks
-        // the engine again.
-        let (mut held, mut ran) = (asked, false);
+        // Only the first pass can use the controller's answer. At the
+        // queue head the gateway selects again under the first miss.
+        let mut held = asked;
         let admitted = acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
             |(prefill, _, _): &PlacedPdPair| prefill,
             move |capacity| {
-                let inputs = inputs.at_run(&mut ran);
+                let inputs = inputs().at_run(&mut ran);
                 match held.take() {
                     Some((answer, stated)) => stage.placed_pd_pair_asked(
                         model, inputs, *wire, capacity, *demand, stated, answer,
@@ -1704,19 +1778,17 @@ impl WorkerSelectionStage {
                     }),
                 }
             },
-            // The prefill's worker goes on behind its load, and what its
-            // answer owes its send goes with that load. The dispatch makes
-            // the decode's guard from its answer.
+            // The count follows the prefill's load until dispatch.
             |(prefill, decode, runtime)| {
-                let (prefill, unsent) = prefill.unsent();
-                ((prefill, decode, runtime), unsent)
+                let (prefill, unsent, count) = prefill.unsent();
+                ((prefill, decode, runtime), unsent, count)
             },
         )
         .await;
         admitted.map_err(|error| {
             // A pair an admission holds is judged by nobody here: its
             // route reads the hold, and sends no word of this answer.
-            if inputs.hold.is_some_and(placement::RequestHold::waits) {
+            if inputs().hold.is_some_and(placement::RequestHold::waits) {
                 return placement::decision_failed(model_id);
             }
             Self::acquire_failure(model_id, error, |failure| {
@@ -1816,10 +1888,10 @@ impl WorkerSelectionStage {
     /// a classic pair does at the pair stage ([`Self::pair_decider`]). A
     /// classic request pinned to a wire reads the cell and nothing more of
     /// who decides.
-    async fn admit_encode_prefill_decode_workers(
+    async fn admit_encode_prefill_decode_workers<'a>(
         &self,
         model_id: &str,
-        inputs: PlacementInputs<'_>,
+        inputs: impl Fn() -> PlacementInputs<'a> + Send + Sync,
         sticky_key: Option<&str>,
         encode_item_hashes: &[Vec<u8>],
         demand: EpdDemands,
@@ -1829,29 +1901,25 @@ impl WorkerSelectionStage {
         // the ask borrows it.
         let decider;
         let mut answer = None;
+        // The ask and each pass through admission share the first miss.
+        let mut ran = placement::Runs::default();
         let own = placement::OwnPlacer(self.policy_registry.engine());
         if demand.wire.is_none() || own.0.is_some() {
             decider = own.decider(&self.policy_registry);
             if let placement::Decider::Controller(asking) = &decider {
+                let asked = inputs().at_ask(&ran);
                 let ask = if encode_item_hashes.is_empty() {
-                    self.ask_pd_pair(asking, model_id, inputs, demand.wire, stated().stated)
+                    let stated = stated().stated;
+                    self.ask_pd_pair(asking, model_id, asked, demand.wire, stated)
                 } else {
-                    self.ask_encode(
-                        asking,
-                        model_id,
-                        inputs,
-                        encode_item_hashes,
-                        demand,
-                        stated(),
-                    )
+                    let items = encode_item_hashes;
+                    self.ask_encode(asking, model_id, asked, items, demand, stated())
                 };
                 if let Some(ask) = ask {
                     answer = Some(ask.await);
                 }
             }
         }
-        // A selection made again behind a wait for a slot says so.
-        let mut ran = false;
         acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
@@ -1859,7 +1927,7 @@ impl WorkerSelectionStage {
             |capacity| {
                 self.placed_encode_prefill_decode_workers(
                     model_id,
-                    inputs.at_run(&mut ran),
+                    inputs().at_run(&mut ran),
                     encode_item_hashes,
                     demand,
                     capacity,
@@ -1867,12 +1935,9 @@ impl WorkerSelectionStage {
                     answer.take(),
                 )
             },
-            // As for a PD pair: what the prefill's answer owes its send goes
-            // with its load, and the dispatch makes the decode's guard from
-            // its answer.
             |(assignments, prefill, decode, runtime)| {
-                let (prefill, unsent) = prefill.unsent();
-                ((assignments, prefill, decode, runtime), unsent)
+                let (prefill, unsent, count) = prefill.unsent();
+                ((assignments, prefill, decode, runtime), unsent, count)
             },
         )
         .await
@@ -2590,6 +2655,7 @@ impl WorkerSelectionStage {
         model_id: &str,
         wire: Option<WireConstraint>,
         media: MediaDemands,
+        scope: Option<&InferencePoolScope>,
     ) -> Vec<Arc<dyn Worker>> {
         placement::candidates(
             &self.worker_registry,
@@ -2599,7 +2665,9 @@ impl WorkerSelectionStage {
         )
         .as_slice()
         .iter()
-        .filter(|worker| media.accepts(worker.as_ref()))
+        .filter(|worker| {
+            scope.is_none_or(|pool| pool.accepts(worker.as_ref())) && media.accepts(worker.as_ref())
+        })
         .cloned()
         .collect()
     }
@@ -2612,6 +2680,10 @@ impl WorkerSelectionStage {
     /// context, keeps its rank ahead of what the placement said of the miss
     /// (`miss`), which is judged with the fitting workers
     /// ([`placement::miss_failure`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "propagates the same selection demand parameters plus optional InferencePoolScope without allocating a wrapper"
+    )]
     fn context_selection_failure(
         &self,
         model_id: &str,
@@ -2620,11 +2692,18 @@ impl WorkerSelectionStage {
         partition: CachePartitionDemand,
         context: ContextRequirements,
         miss: placement::SingleMiss,
+        scope: Option<&InferencePoolScope>,
     ) -> Response {
         let media = media.with_wire(wire);
-        let mut capable = self.capable_regular(model_id, wire, media);
+        let mut capable = self.capable_regular(model_id, wire, media, scope);
         if capable.is_empty() {
-            return self.selection_failure(model_id, &[WorkerType::Regular], wire, media);
+            return self.selection_failure_scoped(
+                model_id,
+                &[WorkerType::Regular],
+                wire,
+                media,
+                scope,
+            );
         }
         capable.retain(|worker| partition.met_by(worker.as_ref()));
         if capable.is_empty() {
@@ -2668,7 +2747,7 @@ impl WorkerSelectionStage {
     /// the retry path: a drained pinned pool must not answer 404 just because
     /// other runtimes still serve the model.
     /// `media` are the request's media demands: a role with candidates but
-    /// none meeting them is a capability verdict ([`Self::media_failure`]).
+    /// none meeting them is a capability verdict ([`Self::media_failure_scoped`]).
     fn selection_failure(
         &self,
         model_id: &str,
@@ -2676,9 +2755,20 @@ impl WorkerSelectionStage {
         wire: Option<WireConstraint>,
         media: MediaDemands,
     ) -> Response {
+        self.selection_failure_scoped(model_id, roles, wire, media, None)
+    }
+
+    fn selection_failure_scoped(
+        &self,
+        model_id: &str,
+        roles: &[WorkerType],
+        wire: Option<WireConstraint>,
+        media: MediaDemands,
+        scope: Option<&InferencePoolScope>,
+    ) -> Response {
         let media = media.with_wire(wire);
         if media.any() {
-            return self.media_failure(model_id, roles, wire, media);
+            return self.media_failure_scoped(model_id, roles, wire, media, scope);
         }
         let mut unavailable = false;
         let mut missing: Vec<&'static str> = Vec::new();
@@ -2689,13 +2779,35 @@ impl WorkerSelectionStage {
                 // judged where the regular mode answers it
                 // (`context_selection_failure`): this verdict is of a pool
                 // nobody capable is in.
-                WorkerType::Regular => placement::single_failure(
-                    &self.worker_registry,
-                    model_id,
-                    role_pool(WorkerType::Regular),
-                    wire,
-                    placement::SingleMiss::UNSAID,
-                ),
+                WorkerType::Regular => {
+                    if let Some(pool) = scope {
+                        let drawn = placement::candidates(
+                            &self.worker_registry,
+                            model_id,
+                            role_pool(WorkerType::Regular),
+                            wire,
+                        );
+                        let scoped: Vec<Arc<dyn Worker>> = drawn
+                            .as_slice()
+                            .iter()
+                            .filter(|w| pool.accepts(w.as_ref()))
+                            .cloned()
+                            .collect();
+                        placement::failure_from(
+                            &scoped,
+                            model_id,
+                            self.worker_registry.overload_shed_enabled(),
+                        )
+                    } else {
+                        placement::single_failure(
+                            &self.worker_registry,
+                            model_id,
+                            role_pool(WorkerType::Regular),
+                            wire,
+                            placement::SingleMiss::UNSAID,
+                        )
+                    }
+                }
                 WorkerType::Prefill | WorkerType::Decode | WorkerType::Encode => {
                     self.disaggregated_role_verdict(model_id, role_pool(*role), wire)
                 }
@@ -2746,18 +2858,29 @@ impl WorkerSelectionStage {
     /// capable one is a capability verdict. The vision encoder is judged
     /// first: a pool with no worker that can take the request's pixels is
     /// the request's own 400, whichever workers process references.
-    fn media_failure(
+    fn media_failure_scoped(
         &self,
         model_id: &str,
         roles: &[WorkerType],
         wire: Option<WireConstraint>,
         media: MediaDemands,
+        scope: Option<&InferencePoolScope>,
     ) -> Response {
         let mut unavailable = false;
         for role in roles {
             let candidates =
                 placement::candidates(&self.worker_registry, model_id, role_pool(*role), wire);
-            let candidates = candidates.as_slice();
+            let scoped_candidates: Option<Vec<Arc<dyn Worker>>> = scope.map(|pool| {
+                candidates
+                    .as_slice()
+                    .iter()
+                    .filter(|w| pool.accepts(w.as_ref()))
+                    .cloned()
+                    .collect()
+            });
+            let candidates = scoped_candidates
+                .as_deref()
+                .unwrap_or_else(|| candidates.as_slice());
             if candidates.is_empty() {
                 continue;
             }
@@ -3168,6 +3291,7 @@ impl WorkerSelectionStage {
         context: ContextRequirements,
         media: MediaDemands,
         admits: Option<CandidateFilter<'_>>,
+        scope: Option<&InferencePoolScope>,
         text: Option<&str>,
         tokens: Option<&[u32]>,
         headers: Option<&HeaderMap>,
@@ -3187,16 +3311,20 @@ impl WorkerSelectionStage {
         // Central is told.
         let left = context.left_by(&snapshot, &[RoutingPool::GrpcPipelineRegular], model_id);
         let accepts = |worker: &dyn Worker| {
-            admits.is_none_or(|admits| admits(worker))
+            scope.is_none_or(|pool| pool.accepts(worker))
+                && admits.is_none_or(|admits| admits(worker))
                 && media.accepts(worker)
                 && left.admits(worker, model_id)
         };
-        let candidate_filter: Option<CandidateFilter<'_>> =
-            if admits.is_none() && media == MediaDemands::NONE && left.binds_nobody() {
-                None
-            } else {
-                Some(&accepts)
-            };
+        let candidate_filter: Option<CandidateFilter<'_>> = if scope.is_none()
+            && admits.is_none()
+            && media == MediaDemands::NONE
+            && left.binds_nobody()
+        {
+            None
+        } else {
+            Some(&accepts)
+        };
         self.select_single_worker_for_attempt(
             &snapshot,
             model_id,
@@ -3324,6 +3452,7 @@ impl WorkerSelectionStage {
                 tried,
                 hold,
                 asked_again: false,
+                missed: None,
             },
             stated,
             answer,
@@ -3346,7 +3475,7 @@ impl WorkerSelectionStage {
 
     /// The placement's verdict for a failed pair, unless the failing role's
     /// pool explains it by the request's media, narrowed as
-    /// [`Self::media_failure`] narrows a pool: no worker of the role
+    /// [`Self::media_failure_scoped`] narrows a pool: no worker of the role
     /// processes references, none of those that do is on the side of the
     /// plan's pipeline pin, or none of those applies the per-item hints the
     /// references carry. Each is the request's own 400, as the regular path
@@ -3921,6 +4050,13 @@ impl WorkerSelectionStage {
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+        // A retry carries the first miss to the send. A pair selected
+        // only to diagnose an encoder failure never reaches that send.
+        let local = OnceLock::new();
+        let inputs = PlacementInputs {
+            missed: Some(inputs.missed.unwrap_or(&local)),
+            ..inputs
+        };
         // The three rules of this route the engine's encode pass does not
         // hold a pair to, in the request's filter's place.
         let serving = snapshot.pool(RoutingPool::GrpcEncode);
@@ -5016,6 +5152,7 @@ impl SelectionBench {
                 media,
                 admits,
                 None,
+                None,
                 tokens,
                 None,
                 None,
@@ -5100,7 +5237,7 @@ impl SelectionBench {
         };
         let admitted = self.stage.admit_encode_prefill_decode_workers(
             &self.model,
-            PlacementInputs::default(),
+            PlacementInputs::default,
             None,
             items,
             demand,
@@ -5121,6 +5258,10 @@ impl SelectionBench {
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/callers.rs"]
 mod callers;
 
+#[cfg(all(test, feature = "gateway-api"))]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/inference_pool.rs"]
+mod inference_pool;
+
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/holds.rs"]
 mod holds;
@@ -5139,6 +5280,7 @@ mod encode_callers;
 
 #[cfg(test)]
 mod tests {
+    mod counted_at_send;
     mod hints;
     mod lora;
     mod partition;
@@ -5321,7 +5463,7 @@ mod tests {
         let ((prefill, selected_decode, _), guard) = stage
             .admit_pd_pair(
                 model_id,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 None,
                 MediaDemands::NONE,
@@ -5383,7 +5525,7 @@ mod tests {
                 stage
                     .admit_pd_pair(
                         model_id,
-                        inputs,
+                        || inputs,
                         None,
                         None,
                         MediaDemands::NONE,
@@ -5450,7 +5592,7 @@ mod tests {
         let response = stage
             .admit_pd_pair(
                 model_id,
-                inputs,
+                || inputs,
                 None,
                 None,
                 MediaDemands::NONE,
@@ -6202,6 +6344,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 rid,
                 None,
                 None,
@@ -6222,7 +6365,7 @@ mod tests {
         use std::sync::mpsc;
 
         use smg_grand_central::{
-            document::{DecodePick, PolicySpec},
+            document::{DecodePick, PolicySpec, ProfileNames},
             engine::{Role, WireModes, WorkerId},
             service::{
                 client::KEEPALIVE,
@@ -7573,7 +7716,7 @@ mod tests {
                 "scheduler": {
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{
-                        "priority": { "min": 0, "max": 0 },
+                        "priority": 0,
                         "size": 8,
                         "timeout_ms": 60000,
                     }],
@@ -7581,8 +7724,7 @@ mod tests {
             });
             let judging = serde_json::from_value(judging).expect("an admission");
             spec.admissions.insert("batch".to_owned(), judging);
-            let named = smg_grand_central::document::BindingAdmission::Named("batch".to_owned());
-            spec.bindings[0].admission = Some(named);
+            spec.bindings[0].admission = Some("batch".to_owned());
             let written = serde_json::to_string(&spec).expect("the spec's text");
             (spec, written)
         }
@@ -7871,9 +8013,11 @@ mod tests {
             let mut long = spec.bindings[0].clone();
             let sized = serde_json::json!({ "min": 8 });
             long.matcher.prompt_tokens = serde_json::from_value(sized).expect("a size's bounds");
-            long.profiles
-                .insert("decode".to_owned(), "long-d".to_owned());
-            let canary = serde_json::json!({ "profiles": { "decode": "next-d" }, "percent": 100 });
+            let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+                panic!("a pair binding names its profiles by side");
+            };
+            sides.insert("decode".to_owned(), "long-d".to_owned());
+            let canary = serde_json::json!({ "profile": { "decode": "next-d" }, "percent": 100 });
             long.canary = Some(serde_json::from_value(canary).expect("a canary"));
             spec.bindings.insert(0, long);
             let written = serde_json::to_string(&spec).expect("the spec's text");
@@ -7957,7 +8101,7 @@ mod tests {
             let mut long = spec.bindings[0].clone();
             let sized = serde_json::json!({ "min": 8 });
             long.matcher.prompt_tokens = serde_json::from_value(sized).expect("a size's bounds");
-            long.matcher.labels = gold;
+            long.labels = gold;
             spec.bindings.insert(0, long);
             let written = serde_json::to_string(&spec).expect("the spec's text");
             let (controller, _spec) = controller_holding(&written).await;
@@ -8933,6 +9077,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     &[],
                     placement::Stated::nothing,
                     placement::OwnPlacer(stage.policy_registry.engine()),
@@ -8985,7 +9130,7 @@ mod tests {
         let mut document = PolicySpec::preset("consistent_hashing").expect("a stock preset");
         let mut source = KeySourceSpec::default();
         source.rid = true;
-        document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
+        document.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
         let spec = AppliedSpec::validate(&document);
         engine_on(&policies, spec.expect("a valid document"));
 
@@ -10516,7 +10661,7 @@ mod tests {
         let ((encoders, prefill, decode, _), _ahead) = stage
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &item,
                 demand(true),
@@ -10642,7 +10787,7 @@ mod tests {
         let refusal = stage
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &[vec![1]],
                 demand,
@@ -10661,7 +10806,7 @@ mod tests {
         assert_eq!(retry_after(&refusal), None);
         assert_eq!(
             placement::refusal_reason(&refusal),
-            Some("the policy spec in force binds no encode plan for model 'epd-unbound'")
+            Some("the policy spec in force binds no encode plan for model 'epd-unbound'. Where an epd binding of the model stands behind a single binding that matches it, write the epd binding first")
         );
         // The stage's entry point reports it: under the case's own
         // allowance here.
@@ -10806,7 +10951,7 @@ mod tests {
         let refusal = stage
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &[vec![1]],
                 demand(true),
@@ -10933,7 +11078,7 @@ mod tests {
         let refusal = stage
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &[vec![1]],
                 demand(true),
@@ -11041,7 +11186,7 @@ mod tests {
             let refusal = alone
                 .admit_encode_prefill_decode_workers(
                     model,
-                    PlacementInputs::default(),
+                    PlacementInputs::default,
                     None,
                     &[vec![1]],
                     demand,
@@ -11371,7 +11516,7 @@ mod tests {
             let refusal = stage
                 .admit_encode_prefill_decode_workers(
                     model,
-                    inputs,
+                    || inputs,
                     None,
                     &[vec![1]],
                     one_image(false),
@@ -11572,7 +11717,7 @@ mod tests {
                 let refusal = stage
                     .admit_encode_prefill_decode_workers(
                         model,
-                        inputs,
+                        || inputs,
                         None,
                         &[vec![1]],
                         asks(),
@@ -11781,7 +11926,7 @@ mod tests {
         let refusal = stage(false)
             .admit_encode_prefill_decode_workers(
                 model,
-                inputs,
+                || inputs,
                 None,
                 &[vec![1]],
                 one_image(false),
@@ -11896,7 +12041,7 @@ mod tests {
             let refusal = stage
                 .admit_encode_prefill_decode_workers(
                     model,
-                    PlacementInputs::default(),
+                    PlacementInputs::default,
                     None,
                     items,
                     demand(true),
@@ -12450,7 +12595,7 @@ mod tests {
         let refusal = stage(true, false)
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &[vec![1]],
                 one_image(false),
@@ -12703,7 +12848,7 @@ mod tests {
             let refusal = doubted_pair_stage(model, engine, false)
                 .admit_encode_prefill_decode_workers(
                     model,
-                    PlacementInputs::default(),
+                    PlacementInputs::default,
                     None,
                     &[vec![1]],
                     image_for_a_seeing_decode(),
@@ -12759,7 +12904,7 @@ mod tests {
         let refusal = stage
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &[vec![1]],
                 image_for_a_seeing_decode(),
@@ -12917,7 +13062,7 @@ mod tests {
                 let refusal = stage(engine)
                     .admit_encode_prefill_decode_workers(
                         model,
-                        inputs,
+                        || inputs,
                         None,
                         &[vec![1]],
                         image_reference(true),
@@ -13091,7 +13236,7 @@ mod tests {
                     let admitted = stage
                         .admit_encode_prefill_decode_workers(
                             model,
-                            PlacementInputs::default(),
+                            PlacementInputs::default,
                             None,
                             &[vec![1]],
                             demand,
@@ -13582,7 +13727,7 @@ mod tests {
         let sides = |prefill: &str| {
             let profiles =
                 format!(r#"{{"encode":"items","prefill":"{prefill}","decode":"later"}}"#);
-            format!(r#""plan":"epd","profiles":{profiles}"#)
+            format!(r#""plan":"epd","profile":{profiles}"#)
         };
         let turns = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
         let document = |first: &str| -> PolicySpec {
@@ -13710,13 +13855,13 @@ mod tests {
 
         let turns = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
         let document = |by: &str| -> PolicySpec {
-            let canary = format!(r#"{{"profiles":{{"prefill":"next","decode":"after"}},{by}}}"#);
+            let canary = format!(r#"{{"profile":{{"prefill":"next","decode":"after"}},{by}}}"#);
             let text = format!(
                 r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-canary"]}},
                     "profiles":{{"after":{turns},"items":{turns},"later":{turns},
                                  "live":{turns},"next":{turns}}},
                     "bindings":[{{"plan":"epd","canary":{canary},
-                      "profiles":{{"encode":"items","prefill":"live","decode":"later"}}}}]}}"#
+                      "profile":{{"encode":"items","prefill":"live","decode":"later"}}}}]}}"#
             );
             serde_json::from_str(&text).expect("the spec parses")
         };
@@ -14631,7 +14776,7 @@ mod tests {
                 let admitted = stage
                     .admit_encode_prefill_decode_workers(
                         model,
-                        PlacementInputs::default(),
+                        PlacementInputs::default,
                         None,
                         &[vec![item]],
                         demand,
@@ -14732,7 +14877,7 @@ mod tests {
                 let refusal = stage
                     .admit_encode_prefill_decode_workers(
                         model,
-                        PlacementInputs::default(),
+                        PlacementInputs::default,
                         None,
                         &[vec![1]],
                         demand,
@@ -16029,6 +16174,7 @@ mod tests {
                         model_id,
                         ContextRequirements::default(),
                         media,
+                        None,
                         None,
                         None,
                         None,
@@ -20849,7 +20995,7 @@ mod tests {
         assert!(!is_retryable_response(&refused));
         assert_eq!(
             placement::refusal_reason(&refused),
-            Some("the policy spec in force binds no pair plan for model 'test-model'")
+            Some("the policy spec in force binds no pair plan for model 'test-model'. Where a pair's binding of the model stands behind a single binding that matches it, write the pair's binding first")
         );
         assert!(
             refused.extensions().get::<ReportedRefusal>().is_some(),
@@ -21427,8 +21573,8 @@ mod tests {
             Some("key"),
             |pair: &PlacedPair| &pair.prefill,
             |pair: PlacedPair| {
-                let (prefill, unsent) = pair.prefill.unsent();
-                ((prefill, pair.decode), unsent)
+                let (prefill, unsent, count) = pair.prefill.unsent();
+                ((prefill, pair.decode), unsent, count)
             },
         );
         let workers = WorkerSelection::Disaggregated {

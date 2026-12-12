@@ -1,0 +1,26 @@
+# One worker may carry one request. Two queues: one holds the default band
+# and those under it, the top queue every band above it.
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      - used: { load.running: 1, sent.requests: 1 }
+        capacity_per_worker: 1
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - priority: 0
+          size: 4
+          timeout_ms: 60000
+        - size: 4
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

@@ -156,6 +156,12 @@ pub trait Journal: Send + Sync {
     /// follows another history. A take that starts no term changes nothing.
     fn followed(&self) -> Option<u64>;
 
+    /// The highest term a rise started here ([`Journal::term_rose`]); `None` where it is not
+    /// tracked.
+    fn led(&self) -> Option<u64> {
+        None
+    }
+
     /// The store has let go of every lock of a journaled write: the one
     /// call that arrives under no lock of the store. It follows
     /// each such write, and a call that wrote nothing may be followed by

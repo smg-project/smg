@@ -1637,6 +1637,11 @@ pub fn register(worker: &str) {
     store().start(worker);
 }
 
+/// Whether a name addresses a registered worker or the whole fleet.
+pub(crate) fn knows(worker: &str) -> bool {
+    store().knows(worker)
+}
+
 /// The workers that started in this process, by name, sorted: every listener
 /// on every wire, canned or realistic. The admin fleet list walks them and
 /// joins the engines a realistic worker spawned.

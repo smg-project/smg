@@ -136,6 +136,7 @@ fn sight(elector: &Elector, feed: &Feed, within: Duration) -> Sight {
         Arc::clone(&feed.log),
     );
     let (lag, lagged) = Lag::new(within);
+    lag.of_one_take();
     let sync = Follows::of(lead, Arc::clone(&lagged));
     Sight {
         standing,

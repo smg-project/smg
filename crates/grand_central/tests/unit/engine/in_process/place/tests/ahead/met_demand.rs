@@ -3,9 +3,12 @@
 //! that asks a plain request no decision first, it lands where its
 //! decision landed it and where a request that states no demand lands, and
 //! no decision is made for it once the list's records stand, whatever the
-//! kind of its demand. One that states a key follows the key. A request
-//! whose demand a worker of its list fails is asked its decision, as it
-//! was, and so is a retry.
+//! kind of its demand. One that states a key follows the key. A retry is
+//! asked its decision, as it was. So is a request whose demand a worker of
+//! its list fails, under any picker but the crate's own rotation: that
+//! rotation's cases stand apart ([`unmet_demand`]).
+//!
+//! [`unmet_demand`]: super::unmet_demand
 
 use super::*;
 use crate::{
@@ -14,7 +17,7 @@ use crate::{
 };
 
 /// The runtime each case's request is held to.
-const HELD: u32 = 7;
+pub(super) const HELD: u32 = 7;
 
 /// The presets that ask a plain single request no decision first and name
 /// it no target: its place, its draw, or whether it states a key.
@@ -28,7 +31,7 @@ const AHEAD: [&str; 5] = [
 
 /// A list of `size` workers as a host publishes it with the facts of
 /// each: `facts_at` writes what the worker at a place states.
-fn stating_facts(
+pub(super) fn stating_facts(
     size: usize,
     facts_at: impl Fn(usize, &mut FixedFacts),
 ) -> (Arc<[Arc<dyn Worker>]>, PublishedList) {
@@ -44,7 +47,7 @@ fn stating_facts(
 
 /// A list of `size` workers as a host publishes it with a fact of each:
 /// the worker at a place states the runtime `runtime_at` names for it.
-fn stating(
+pub(super) fn stating(
     size: usize,
     runtime_at: impl Fn(usize) -> u32,
 ) -> (Arc<[Arc<dyn Worker>]>, PublishedList) {
@@ -54,7 +57,7 @@ fn stating(
 /// A demand a decision judges behind a request's runtime: its name, the
 /// demand, what a worker that meets it states, and what one that fails it
 /// states.
-type Kind = (
+pub(super) type Kind = (
     &'static str,
     Demands,
     fn(&mut FixedFacts),
@@ -65,7 +68,7 @@ type Kind = (
 /// them. A worker that states nothing fails each but the window's: it
 /// takes a request of any size, so the worker that fails that demand
 /// states a window narrower than the request's input.
-fn kinds() -> [Kind; 5] {
+pub(super) fn kinds() -> [Kind; 5] {
     let none = Demands::default();
     let nothing: fn(&mut FixedFacts) = |_| {};
     [
@@ -120,7 +123,7 @@ fn kinds() -> [Kind; 5] {
 
 /// A request over `members`: held to [`HELD`], or one that states no
 /// demand.
-fn over(members: &PublishedList, held: bool) -> PlaceRequest<'_> {
+pub(super) fn over(members: &PublishedList, held: bool) -> PlaceRequest<'_> {
     PlaceRequest {
         demands: Demands {
             runtime: if held { HELD } else { 0 },
@@ -236,15 +239,17 @@ fn a_met_demand_is_placed_under_each_stock_preset() {
     }
 }
 
-/// A request whose demand a worker of its list fails is asked its
-/// decision, as it was. Over a list of four whose first worker states
-/// another runtime, held requests under each stock preset land on the
-/// three others alone: forty under each preset that asks a plain request
-/// no decision first, where a pick that read no demand would take the
-/// first worker. Under the picker that notes each whole decision, each of
-/// twelve such requests is one, and none steps the list's word.
+/// A request whose demand a worker of its list fails goes to no such
+/// worker, under any stock preset. Over a list of four whose first worker
+/// states another runtime, held requests under each stock preset land on
+/// the three others alone: forty under each preset that asks a plain
+/// request no decision first, where a pick that read no demand would take
+/// the first worker. Under a host's own picker that takes turns, which
+/// notes each whole decision, each of twelve such requests is one, as it
+/// was, and none steps the list's word: the pick among the workers that
+/// meet a demand is the crate's own rotation's alone.
 #[test]
-fn a_demand_a_worker_fails_is_decided_as_it_was() {
+fn a_demand_a_worker_fails_keeps_its_request_from_that_worker() {
     let other = |at: usize| if at == 0 { HELD + 1 } else { HELD };
     for name in PRESETS {
         let engine = hosted(preset(name));
@@ -415,11 +420,12 @@ fn each_kind_of_met_demand_is_asked_no_decision() {
     assert_eq!(engine.faults(), 0);
 }
 
-/// Each kind of demand behind a request's runtime is decided, as it was,
-/// where a worker of the list fails it. Under the picker that notes each
-/// whole decision, the first worker of a list of four fails the demand and
-/// the list's records stand: each of eight requests of a kind is one
-/// decision that lands on another worker, and none steps the list's word.
+/// Under a host's own picker, each kind of demand behind a request's
+/// runtime is decided, as it was, where a worker of the list fails it.
+/// Under the picker that notes each whole decision, the first worker of a
+/// list of four fails the demand and the list's records stand: each of
+/// eight requests of a kind is one decision that lands on another worker,
+/// and none steps the list's word.
 #[test]
 fn a_demand_a_worker_fails_behind_the_runtime_is_decided() {
     let (engine, budgets) = by_turn(EventSet::NONE, false);

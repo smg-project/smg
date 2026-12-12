@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use axum::http::{HeaderMap, HeaderValue};
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use smg_grand_central::{
-    document::{Admission, BindingAdmission, PolicySpec},
+    document::{Admission, PolicySpec},
     engine::{fingerprint, Candidate, Constraints, Filter, RequestFacts, WorkerId},
     stages::StageRegistry,
 };
@@ -196,7 +196,7 @@ const TENANT: &str = "auth:acme";
 /// binding matches by `matcher`, with its priority scheduler on or off.
 /// By the scheduler's settings every tenant's highest class is `system`.
 fn matching(matcher: serde_json::Value, scheduler: bool) -> RouterConfig {
-    let document: PolicySpec = serde_json::from_value(serde_json::json!({
+    let mut document: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
         "profiles": { "default": { "pick": "random" } },
@@ -206,6 +206,9 @@ fn matching(matcher: serde_json::Value, scheduler: bool) -> RouterConfig {
         ],
     }))
     .expect("a policy spec");
+    if let Some(tenant) = &document.bindings[0].matcher.tenant {
+        document.tenants.entry(tenant.clone()).or_default();
+    }
     RouterConfig {
         grand_central: true,
         policy_spec: Some(document),
@@ -250,33 +253,31 @@ async fn the_start_takes_a_spec_that_matches_by_a_tenant() {
     }
 }
 
-/// The gateway's catalog says the sum of the placing calls, which read a
-/// request's key off the binding that takes the request. So the start
-/// takes a spec that names a routing key, a sessions rule and a shadow
-/// beside a match on the request, over the stock table and over a host's
-/// own. A request is placed by the binding its prompt's size names: the
-/// first binding's shadow is counted once for each long prompt, and never
-/// for a short one. The start takes a target source beside such a match
-/// too. A long prompt goes to the worker its number counts, each time, and
-/// a number past the workers places it nowhere. A short prompt's binding
-/// names no target source: its number is not read.
+/// The gateway starts with a routing key in the view and a sessions rule
+/// and shadow on the long prompts' binding. It accepts the spec over
+/// both the stock table and a host's own. The first binding's shadow is
+/// counted once per long prompt and never for a short one. The start
+/// also takes a target source, read under a profile of the plain hash
+/// ring. A prompt of either size goes to the worker its number counts.
+/// A number past the workers places a long prompt nowhere.
 #[tokio::test]
 async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
     const KEY: &str = "x-smg-routing-key";
-    let keyed = |sources: serde_json::Value| {
+    let keyed = |sources: serde_json::Value, default: serde_json::Value| {
         let document: PolicySpec = serde_json::from_value(serde_json::json!({
             "apiVersion": "smg.policy/v1",
             "generation": 1,
+            "view": { "routing_key": { "sources": sources } },
             "profiles": {
-                "default": { "pick": "random" },
+                "default": default,
                 "twin": { "pick": "round-robin" },
             },
+            "sessions": { "sticky": { "ttl_s": 600 } },
             "bindings": [
                 {
                     "match": { "model": "*", "prompt_tokens": { "min": 8 } },
                     "profile": "default",
-                    "routing_key": { "sources": sources },
-                    "sessions": { "ttl_s": 600 },
+                    "sessions": "sticky",
                     "shadow": "twin",
                 },
                 { "match": { "model": "*" }, "profile": "default" },
@@ -290,10 +291,11 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
         }
     };
     for host in tables() {
-        let config = keyed(serde_json::json!([{ "header": KEY }]));
+        let random = serde_json::json!({ "pick": "random" });
+        let config = keyed(serde_json::json!([{ "header": KEY }]), random);
         let app = build_app_context(&ServerConfig::minimal(config), host)
             .await
-            .expect("the gateway keys a request by its binding");
+            .expect("the gateway accepts the view's key beside the shadow");
         let engine = app.policy_registry.engine().expect("the engine started");
         register_workers(&app);
         let shadowed = || {
@@ -332,10 +334,12 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
         { "header": "x-smg-target-worker", "target": true },
     ]);
     for host in tables() {
-        let config = keyed(named.clone());
+        // The number holds a request whose profile is the plain hash ring.
+        let ring = serde_json::json!({ "score": ["consistent-hash"], "pick": "best" });
+        let config = keyed(named.clone(), ring);
         let app = build_app_context(&ServerConfig::minimal(config), host)
             .await
-            .expect("the gateway reads a number off the request's binding");
+            .expect("the gateway reads the view's target source");
         register_workers(&app);
         let tokens = [7_u32; 8];
         // The worker a prompt that names `number` goes to, by its address.
@@ -364,13 +368,15 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
             for _ in 0..8 {
                 assert_eq!(placed(&tokens, number).as_ref(), Some(&first), "{number}");
             }
+            assert_eq!(
+                placed(&tokens[..7], number).as_ref(),
+                Some(&first),
+                "{number}"
+            );
             reached.insert(first);
         }
         assert_eq!(reached.len(), WORKERS.len(), "each number its own worker");
         assert_eq!(placed(&tokens, "3"), None, "a number past the workers");
-        let short = (0..32).map(|_| placed(&tokens[..7], "0"));
-        let short: std::collections::BTreeSet<_> = short.collect();
-        assert!(short.len() > 1, "a short prompt names no worker");
     }
 }
 
@@ -818,7 +824,7 @@ fn admission() -> Admission {
         "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }],
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
     });
     serde_json::from_value(admission).expect("an admission")
@@ -836,8 +842,7 @@ fn admitting(named: bool, matcher: serde_json::Value, file: &str) -> RouterConfi
         .admissions
         .insert(ADMISSION.to_owned(), admission());
     if named {
-        let name = BindingAdmission::Named(ADMISSION.to_owned());
-        document.bindings[0].admission = Some(name);
+        document.bindings[0].admission = Some(ADMISSION.to_owned());
     }
     config.priority_scheduler_config = Some(file.to_owned());
     config
@@ -856,8 +861,7 @@ async fn the_start_states_a_band_to_an_admission_that_is_on() {
         let document = config.policy_spec.as_mut().expect("a supplied spec");
         document.bindings.truncate(1);
         if named {
-            let name = BindingAdmission::Named(ADMISSION.to_owned());
-            document.bindings[0].admission = Some(name);
+            document.bindings[0].admission = Some(ADMISSION.to_owned());
         }
         document
             .admissions

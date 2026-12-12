@@ -9,17 +9,26 @@
 //! - Every watch is restricted to the target Gateway's namespace, so HTTPRoutes,
 //!   Services, and EndpointSlices in other namespaces are ignored.
 //! - Requests are matched only against the target Gateway's listeners.
-//! - `InferencePool` backends fail closed (`503`) until pool-scoped worker
-//!   selection is wired into the inference router.
+//! - `InferencePool` backends route through an allow-listed view of the
+//!   gateway's data-plane router when [`InferencePoolIntegration`] is supplied,
+//!   and fail closed (`503`) otherwise.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
 
-use axum::{body::Body, extract::Extension, http::Request, routing::any, Router};
+use axum::{
+    body::Body,
+    extract::Extension,
+    http::{Method, Request},
+    middleware::{from_fn, Next},
+    response::Response,
+    routing::any,
+    Router,
+};
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::Service;
 use kube::{
@@ -27,7 +36,10 @@ use kube::{
     Api, Client,
 };
 use smg_gateway_api::{
-    compiler::{CompiledGatewayState, CompilerConfig, SelfEndpointPicker, SMG_CONTROLLER_NAME},
+    compiler::{
+        BackendTlsResolution, BackendTlsTargetKey, CompiledBackendTls, CompiledGatewayState,
+        CompiledInferencePool, CompilerConfig, SelfEndpointPicker, SMG_CONTROLLER_NAME,
+    },
     crds::GatewayStatusAddress,
     matcher::{
         AppProtocol, CompiledListener, ListenerProtocol as RouteListenerProtocol, RouteTable,
@@ -36,10 +48,14 @@ use smg_gateway_api::{
     GatewaySnapshotPublisher, LeaseConfigError, LeaseElector, LeaseElectorConfig, ObjectKey,
 };
 use smg_service_discovery::{
-    watch_endpoint_slices, EndpointSliceStore, InferencePoolTarget, H2C_APP_PROTOCOL,
+    run_inference_pool_discovery, watch_endpoint_slices, DiscoveryHost, EndpointSliceStore,
+    InferencePoolDiscoveryConfig, InferencePoolTarget, PoolTransport, H2C_APP_PROTOCOL,
     HTTP_APP_PROTOCOL,
 };
-use smg_worker::inference_pool::InferencePoolKey;
+use smg_worker::{
+    connection::backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry},
+    inference_pool::InferencePoolKey,
+};
 use thiserror::Error;
 use tokio::{
     sync::watch,
@@ -55,7 +71,8 @@ use crate::{
     gateway_api::{
         config::DEFAULT_LEASE_NAME_PREFIX,
         dispatcher::{
-            GatewayApiDispatcher, GatewayApiDispatcherConfig, ServicePort, ServicePortStore,
+            has_section_scoped_pool_tls_policy, to_worker_tls_policy, GatewayApiDispatcher,
+            GatewayApiDispatcherConfig, ServicePort, ServicePortStore,
         },
         listeners::{
             normalize_pattern, DynamicSniResolver, ListenerBinding, ListenerError, ListenerManager,
@@ -64,6 +81,7 @@ use crate::{
         },
         service_proxy::{ListenerScheme, ServiceProxy, ServiceProxyConfig},
     },
+    routers::inference_pool::pool_route_not_available,
     server::{connection_timeouts::ConnectionTimeouts, install_crypto_provider},
 };
 
@@ -109,7 +127,9 @@ pub struct GatewayApiRuntimeOptions {
     pub lease_namespace: Option<String>,
     /// Opt-in watch for TLS `Secret` resources (listener certs and backend client certs).
     pub watch_secrets: bool,
-    /// Opt-in watch for `BackendTLSPolicy` and CA `ConfigMap` resources.
+    /// Opt-in watch for `BackendTLSPolicy` and CA `ConfigMap` resources (used
+    /// by both `BackendTLSPolicy` and `Gateway.spec.tls.frontend` client-cert
+    /// validation).
     pub watch_backend_tls: bool,
     /// Opt-in watch for cluster `Namespace` labels (`allowedRoutes.namespaces.from: Selector`).
     pub watch_namespace_labels: bool,
@@ -128,6 +148,12 @@ pub struct GatewayApiRuntimeOptions {
     pub dispatcher_config: GatewayApiDispatcherConfig,
     /// Generic service reverse proxy configuration.
     pub service_proxy_config: ServiceProxyConfig,
+    /// Process-local registry supplying compiled `BackendTLSPolicy` configs to
+    /// worker registration probes, health checks, and load reads.
+    ///
+    /// Populated atomically on every snapshot change before updated
+    /// [`InferencePoolTarget`]s are published to discovery.
+    pub pool_backend_tls: Arc<PoolBackendTlsRegistry>,
 }
 
 impl Default for GatewayApiRuntimeOptions {
@@ -149,6 +175,7 @@ impl Default for GatewayApiRuntimeOptions {
             listener_config: ListenerSetConfig::default(),
             dispatcher_config: GatewayApiDispatcherConfig::default(),
             service_proxy_config: ServiceProxyConfig::default(),
+            pool_backend_tls: Arc::new(PoolBackendTlsRegistry::new()),
         }
     }
 }
@@ -219,6 +246,7 @@ impl GatewayApiRuntimeOptions {
             },
             dispatcher_config: GatewayApiDispatcherConfig::default(),
             service_proxy_config: ServiceProxyConfig::default(),
+            pool_backend_tls: Arc::new(PoolBackendTlsRegistry::new()),
         })
     }
 
@@ -234,7 +262,8 @@ impl GatewayApiRuntimeOptions {
                 self_endpoint_picker: self.self_endpoint_picker.clone(),
                 gateway_addresses: self.gateway_addresses.clone(),
                 require_secret_objects: self.watch_secrets,
-                ..CompilerConfig::default()
+                config_maps_watched: self.watch_backend_tls,
+                backend_tls_policies_watched: self.watch_backend_tls,
             },
             namespace: self.namespace.clone(),
             gateway: self.target_gateway.clone(),
@@ -358,12 +387,92 @@ pub fn snapshot_to_listener_set(
     (config, snapshot_to_listener_bindings(state))
 }
 
-/// Converts valid compiled `InferencePool`s from a snapshot into
-/// [`InferencePoolTarget`] specs for Kubernetes Pod/EndpointSlice projection.
-pub fn snapshot_to_inference_pool_targets(
+fn resolve_pool_backend_tls(
     state: &CompiledGatewayState,
-) -> Vec<InferencePoolTarget> {
+    pool_key: &ObjectKey,
+    pool: &CompiledInferencePool,
+    target_gateway: Option<&ObjectKey>,
+) -> BackendTlsResolution {
+    if has_section_scoped_pool_tls_policy(state, &pool_key.namespace, &pool_key.name) {
+        return BackendTlsResolution::Invalid(
+            "per-port (sectionName) BackendTLSPolicy on InferencePool is not yet supported"
+                .to_owned(),
+        );
+    }
+    let tls_key = BackendTlsTargetKey::inference_pool(&pool_key.namespace, &pool_key.name, None);
+    if let Some(gateway) = target_gateway {
+        return state.backend_tls_for(gateway, &tls_key);
+    }
+
+    // Without an explicit target_gateway (for example in-process tests),
+    // resolve across every candidate Gateway and fail closed if any is invalid
+    // or if multiple Gateways disagree on the effective TLS policy (such as
+    // distinct GEP-3155 client certificates).
+    let candidates: Vec<&ObjectKey> = if pool.referenced_by.is_empty() {
+        state.gateways.iter().map(|gw| &gw.key).collect()
+    } else {
+        pool.referenced_by.iter().collect()
+    };
+    if candidates.is_empty() {
+        return state.backend_tls_for(&ObjectKey::new("", ""), &tls_key);
+    }
+
+    let mut resolved: Option<Arc<CompiledBackendTls>> = None;
+    let mut saw_plaintext = false;
+    for gateway in candidates {
+        match state.backend_tls_for(gateway, &tls_key) {
+            BackendTlsResolution::Invalid(reason) => return BackendTlsResolution::Invalid(reason),
+            BackendTlsResolution::Plaintext => saw_plaintext = true,
+            BackendTlsResolution::Configured(compiled) => {
+                if let Some(prev) = &resolved {
+                    if prev.digest != compiled.digest {
+                        return BackendTlsResolution::Invalid(
+                            "multiple Gateways resolve conflicting BackendTLSPolicy \
+                             configurations for InferencePool without target_gateway"
+                                .to_owned(),
+                        );
+                    }
+                } else {
+                    resolved = Some(compiled);
+                }
+            }
+        }
+    }
+    match (resolved, saw_plaintext) {
+        (Some(compiled), false) => BackendTlsResolution::Configured(compiled),
+        (None, _) => BackendTlsResolution::Plaintext,
+        (Some(_), true) => BackendTlsResolution::Invalid(
+            "multiple Gateways disagree on BackendTLSPolicy for InferencePool without \
+             target_gateway"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Computes both the desired [`InferencePoolTarget`]s and the active
+/// process-local [`BackendTlsPolicyConfig`] map for [`PoolBackendTlsRegistry`]
+/// in a single pass over `state`.
+///
+/// Fail-closed invariants:
+/// - Any per-port (`sectionName`) `BackendTLSPolicy` targeting an
+///   `InferencePool` marks the pool [`PoolTransport::Invalid`] with a warning
+///   and omits it from the policy map.
+/// - Any invalid or unresolved `BackendTLSPolicy` (or broken Gateway
+///   `spec.tls.backend.clientCertificateRef`) marks the pool
+///   [`PoolTransport::Invalid`] and omits it from the policy map.
+/// - A valid `BackendTLSPolicy` sets [`PoolTransport::Tls`] with the compiled
+///   policy digest; for HTTP pools it inserts the converted
+///   [`BackendTlsPolicyConfig`] into the returned policy map (gRPC pools fail
+///   closed during endpoint projection until gRPC backend TLS is supported).
+pub fn plan_inference_pools(
+    state: &CompiledGatewayState,
+    target_gateway: Option<&ObjectKey>,
+) -> (
+    Vec<InferencePoolTarget>,
+    HashMap<InferencePoolKey, Arc<BackendTlsPolicyConfig>>,
+) {
     let mut targets = Vec::with_capacity(state.inference_pools.len());
+    let mut policies = HashMap::new();
     for (key, pool) in &state.inference_pools {
         let pool_key = match InferencePoolKey::new(&key.namespace, &key.name) {
             Ok(pool_key) => pool_key,
@@ -376,14 +485,74 @@ pub fn snapshot_to_inference_pool_targets(
             AppProtocol::Http => Some(HTTP_APP_PROTOCOL),
             AppProtocol::H2c => Some(H2C_APP_PROTOCOL),
         };
-        match InferencePoolTarget::new(pool_key, &pool.selector, &pool.target_ports, app_protocol) {
-            Ok(target) => targets.push(target),
+        let mut target = match InferencePoolTarget::new(
+            pool_key.clone(),
+            &pool.selector,
+            &pool.target_ports,
+            app_protocol,
+        ) {
+            Ok(target) => target,
             Err(err) => {
                 warn!(pool = %key, error = %err, "skipping invalid InferencePool target");
+                continue;
+            }
+        };
+        match resolve_pool_backend_tls(state, key, pool, target_gateway) {
+            BackendTlsResolution::Plaintext => {}
+            BackendTlsResolution::Configured(compiled) => {
+                // Derive the worker policy first so PoolTransport::Tls,
+                // DiscoveredWorker.expected_pool_tls_digest, and
+                // PoolBackendTlsRegistry share one canonical 32-byte digest.
+                let worker_policy = to_worker_tls_policy(&compiled);
+                let digest = worker_policy.digest();
+                target = target.with_transport(PoolTransport::Tls { digest });
+                match pool.app_protocol {
+                    AppProtocol::Http => {
+                        policies.insert(pool_key, Arc::new(worker_policy));
+                    }
+                    AppProtocol::H2c => {
+                        warn!(
+                            pool = %key,
+                            "BackendTLSPolicy on gRPC (kubernetes.io/h2c) InferencePool is not \
+                             yet supported; failing closed with zero endpoints"
+                        );
+                    }
+                }
+            }
+            BackendTlsResolution::Invalid(reason) => {
+                warn!(
+                    pool = %key,
+                    %reason,
+                    "InferencePool BackendTLSPolicy invalid or unsupported; failing closed"
+                );
+                target = target.with_transport(PoolTransport::Invalid);
             }
         }
+        targets.push(target);
     }
+    (targets, policies)
+}
+
+/// Pools whose planned transport explicitly permits plaintext HTTP or gRPC
+/// traffic. Every other pool (TLS-configured, `Invalid`, `gRPC+TLS`, or
+/// omitted after losing its last route) is left out of the plaintext set so
+/// [`PoolBackendTlsRegistry`] fails closed for plaintext guards.
+fn plaintext_pools_from_targets(targets: &[InferencePoolTarget]) -> HashSet<InferencePoolKey> {
     targets
+        .iter()
+        .filter(|target| matches!(target.transport(), PoolTransport::Plaintext))
+        .map(|target| target.key().clone())
+        .collect()
+}
+
+/// Converts valid compiled `InferencePool`s from a snapshot into
+/// [`InferencePoolTarget`] specs for Kubernetes Pod/EndpointSlice projection,
+/// resolving each pool's effective `BackendTLSPolicy` for `target_gateway`.
+pub fn snapshot_to_inference_pool_targets(
+    state: &CompiledGatewayState,
+    target_gateway: Option<&ObjectKey>,
+) -> Vec<InferencePoolTarget> {
+    plan_inference_pools(state, target_gateway).0
 }
 
 /// Returns `state` restricted to the listeners of `target_gateway` that pass
@@ -422,6 +591,101 @@ pub fn service_ports_of(service: &Service) -> Option<(String, String, Vec<Servic
     Some((namespace, name, ports))
 }
 
+/// Data-plane router, worker-discovery host, and backend TLS policy registry
+/// wiring `InferencePool` backends into [`GatewayApiRuntime`].
+pub struct InferencePoolIntegration {
+    /// The gateway's data-plane Axum [`Router`] (`apps.data`), wrapped in
+    /// [`inference_pool_router`] before passing to [`GatewayApiDispatcher`].
+    pub data: Router,
+    /// The discovery host whose worker registry and job queue receive
+    /// `InferencePool`-projected workers, or `None` when local Pod discovery is
+    /// withheld (for example on a controller follower, where `InferencePool`
+    /// backends are served only from controller-supplied workers labelled
+    /// `smg.ai/discovery-provider=inference-pool` and
+    /// `smg.ai/inference-pool=<ns>/<name>`, and otherwise return `503`
+    /// `inference_pool_unavailable`).
+    pub host: Option<Arc<dyn DiscoveryHost>>,
+    /// Process-local registry supplying compiled `BackendTLSPolicy` configs to
+    /// worker registration probes, health checks, and load reads.
+    ///
+    /// Populated atomically on every snapshot change **before** updated
+    /// [`InferencePoolTarget`]s are published to discovery, so the policy is
+    /// always visible before an `https://` pool worker is registered.
+    pub pool_backend_tls: Arc<PoolBackendTlsRegistry>,
+}
+
+struct UnpackedInferenceIntegration {
+    router: Option<Router>,
+    host: Option<Arc<dyn DiscoveryHost>>,
+    pool_backend_tls: Option<Arc<PoolBackendTlsRegistry>>,
+}
+
+fn unpack_inference_integration(
+    inference: Option<InferencePoolIntegration>,
+) -> UnpackedInferenceIntegration {
+    match inference {
+        Some(integration) => {
+            if integration.host.is_none() {
+                warn!(
+                    "Gateway API InferencePool local Pod discovery is disabled (no local \
+                     discovery host provided, e.g. controller follower mode); InferencePool \
+                     backends are served only from controller-supplied workers labelled \
+                     smg.ai/discovery-provider=inference-pool and \
+                     smg.ai/inference-pool=<ns>/<name>, otherwise requests return 503 \
+                     inference_pool_unavailable"
+                );
+            }
+            UnpackedInferenceIntegration {
+                router: Some(inference_pool_router(integration.data)),
+                host: integration.host,
+                pool_backend_tls: Some(integration.pool_backend_tls),
+            }
+        }
+        None => UnpackedInferenceIntegration {
+            router: None,
+            host: None,
+            pool_backend_tls: None,
+        },
+    }
+}
+
+/// Exact paths reachable through Gateway API `InferencePool` backends (POST only).
+const INFERENCE_POOL_ALLOWED_PATHS: &[&str] = &[
+    "/generate",
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/embeddings",
+    "/v1/rerank",
+    "/rerank",
+    "/v1/classify",
+    "/v1/messages",
+    "/v1/messages/count_tokens",
+    "/v1/responses",
+    "/v1/audio/transcriptions",
+];
+
+/// Wraps `data` in a strict allow-list admitting only POST requests to exact
+/// inference routes for `InferencePool` backends.
+///
+/// Any other method or path (including stored-response GET/DELETE,
+/// conversations, `/v1/models`, realtime, health/info, tokenize, parse, wasm,
+/// and admin routes) fails closed with `404 route_not_available_for_inference_pool`.
+pub fn inference_pool_router(data: Router) -> Router {
+    data.layer(from_fn(allow_inference_pool_route))
+}
+
+async fn allow_inference_pool_route(req: Request<Body>, next: Next) -> Response {
+    if *req.method() == Method::POST && INFERENCE_POOL_ALLOWED_PATHS.contains(&req.uri().path()) {
+        next.run(req).await
+    } else {
+        pool_route_not_available(format!(
+            "Route {} {} is not available for InferencePool backends",
+            req.method(),
+            req.uri().path()
+        ))
+    }
+}
+
 /// Running Gateway API runtime holding owned background tasks, dynamic
 /// listeners, dispatcher, and live `InferencePoolTarget` watch output.
 pub struct GatewayApiRuntime {
@@ -429,6 +693,7 @@ pub struct GatewayApiRuntime {
     dispatcher: Arc<GatewayApiDispatcher>,
     scoped_snapshot: GatewaySnapshotHandle,
     pool_targets_rx: watch::Receiver<Vec<InferencePoolTarget>>,
+    pool_backend_tls: Arc<PoolBackendTlsRegistry>,
     shutdown: CancellationToken,
     shutdown_timeout: Duration,
     tasks: Vec<JoinHandle<()>>,
@@ -440,8 +705,8 @@ impl GatewayApiRuntime {
     /// [`ServicePortStore`] (no live Kubernetes cluster required).
     ///
     /// `inference_router` serves `InferencePool` backends and must enforce the
-    /// request's `InferencePoolKey` and backend TLS policy extensions; `None`
-    /// makes those backends fail closed (see [`GatewayApiDispatcher::new`]).
+    /// request's `Arc<InferencePoolScope>` extension; `None` makes those
+    /// backends fail closed (see [`GatewayApiDispatcher::new`]).
     pub fn start_with_snapshot(
         snapshot: GatewaySnapshotHandle,
         endpoint_slices: Arc<EndpointSliceStore>,
@@ -449,6 +714,48 @@ impl GatewayApiRuntime {
         inference_router: Option<Router>,
         options: GatewayApiRuntimeOptions,
         shutdown: CancellationToken,
+    ) -> Result<Self, GatewayApiRuntimeError> {
+        Self::start_with_snapshot_inner(
+            snapshot,
+            endpoint_slices,
+            service_ports,
+            inference_router,
+            options,
+            shutdown,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_snapshot_observed(
+        snapshot: GatewaySnapshotHandle,
+        endpoint_slices: Arc<EndpointSliceStore>,
+        service_ports: Arc<ServicePortStore>,
+        inference_router: Option<Router>,
+        options: GatewayApiRuntimeOptions,
+        shutdown: CancellationToken,
+        on_targets_published: TargetPublishObserver,
+    ) -> Result<Self, GatewayApiRuntimeError> {
+        Self::start_with_snapshot_inner(
+            snapshot,
+            endpoint_slices,
+            service_ports,
+            inference_router,
+            options,
+            shutdown,
+            Some(on_targets_published),
+        )
+    }
+
+    fn start_with_snapshot_inner(
+        snapshot: GatewaySnapshotHandle,
+        endpoint_slices: Arc<EndpointSliceStore>,
+        service_ports: Arc<ServicePortStore>,
+        inference_router: Option<Router>,
+        options: GatewayApiRuntimeOptions,
+        shutdown: CancellationToken,
+        #[cfg(test)] on_targets_published: Option<TargetPublishObserver>,
     ) -> Result<Self, GatewayApiRuntimeError> {
         // The dispatcher reads a private, Gateway-scoped copy of the compiled
         // snapshot containing only listeners that pass fail-closed binding
@@ -480,7 +787,18 @@ impl GatewayApiRuntime {
             options.listener_config,
         ));
 
-        let initial_targets = snapshot_to_inference_pool_targets(&initial_state);
+        let (initial_targets, initial_pool_tls) =
+            plan_inference_pools(&initial_state, options.target_gateway.as_ref());
+        let initial_plaintext = plaintext_pools_from_targets(&initial_targets);
+        let pool_backend_tls = options.pool_backend_tls;
+        // Publish initial TLS policies and explicit plaintext allow-list before
+        // creating the discovery target channel so any consumer sees the exact
+        // transport state before registering workers.
+        pool_backend_tls.replace_snapshot(initial_pool_tls, initial_plaintext);
+        #[cfg(test)]
+        if let Some(observer) = &on_targets_published {
+            observer(&initial_targets);
+        }
         let (pool_targets_tx, pool_targets_rx) = watch::channel(initial_targets);
         let reconciler_task = spawn_snapshot_reconciler(
             snapshot,
@@ -488,9 +806,12 @@ impl GatewayApiRuntime {
             initial_state,
             Arc::clone(&listener_manager),
             pool_targets_tx,
+            Arc::clone(&pool_backend_tls),
             options.target_gateway,
             options.reserved_ports,
             shutdown.clone(),
+            #[cfg(test)]
+            on_targets_published,
         );
 
         Ok(Self {
@@ -498,6 +819,7 @@ impl GatewayApiRuntime {
             dispatcher,
             scoped_snapshot,
             pool_targets_rx,
+            pool_backend_tls,
             shutdown,
             shutdown_timeout,
             tasks: vec![reconciler_task],
@@ -508,33 +830,47 @@ impl GatewayApiRuntime {
     /// is set, returning `(Some(shutdown_token), Some(runtime))`, or `(None, None)`
     /// immediately when disabled.
     ///
-    /// `InferencePool` backends fail closed: no inference router is attached
-    /// until worker selection honors the selected pool.
+    /// When `inference` is `Some`, `InferencePool` backends route through
+    /// [`inference_pool_router`] and `InferencePool` Pod discovery reconciles
+    /// workers into `inference.host`; when `None`, `InferencePool` backends
+    /// fail closed with `503`.
     pub async fn start_if_enabled(
         router_config: &RouterConfig,
         bind_ip: IpAddr,
         drain_timeout: Duration,
         extra_reserved_ports: impl IntoIterator<Item = u16>,
+        inference: Option<InferencePoolIntegration>,
     ) -> Result<(Option<CancellationToken>, Option<Self>), GatewayApiRuntimeError> {
         if !router_config.gateway_api.enabled {
             return Ok((None, None));
         }
-        let options = GatewayApiRuntimeOptions::from_router_config(
+        let mut options = GatewayApiRuntimeOptions::from_router_config(
             router_config,
             bind_ip,
             drain_timeout,
             extra_reserved_ports,
         )?;
+        let UnpackedInferenceIntegration {
+            router: inference_router,
+            host: discovery_host,
+            pool_backend_tls,
+        } = unpack_inference_integration(inference);
+        if let Some(registry) = pool_backend_tls {
+            options.pool_backend_tls = registry;
+        }
         let shutdown = CancellationToken::new();
-        let runtime = Self::start_kubernetes(None, options, shutdown.clone()).await?;
+        let runtime =
+            Self::start_kubernetes(inference_router, discovery_host, options, shutdown.clone())
+                .await?;
         Ok((Some(shutdown), Some(runtime)))
     }
 
     /// Starts the full Kubernetes-backed Gateway API runtime: `LeaseElector`,
-    /// `GatewayController`, `EndpointSlice` and `Service` watchers, and the
-    /// dynamic listener reconciler.
+    /// `GatewayController`, `EndpointSlice` and `Service` watchers, optional
+    /// `InferencePool` Pod discovery, and the dynamic listener reconciler.
     pub async fn start_kubernetes(
         inference_router: Option<Router>,
+        discovery_host: Option<Arc<dyn DiscoveryHost>>,
         options: GatewayApiRuntimeOptions,
         shutdown: CancellationToken,
     ) -> Result<Self, GatewayApiRuntimeError> {
@@ -628,7 +964,9 @@ impl GatewayApiRuntime {
             }
         });
 
-        let service_shutdown = shutdown;
+        let service_shutdown = shutdown.clone();
+        let service_client = client.clone();
+        let service_namespace = watch_namespace.clone();
         #[expect(
             clippy::disallowed_methods,
             reason = "GatewayApiRuntime owns the Service watcher JoinHandle and cancels it on shutdown"
@@ -636,13 +974,33 @@ impl GatewayApiRuntime {
         let service_task = tokio::spawn(async move {
             tokio::select! {
                 () = service_shutdown.cancelled() => {}
-                () = watch_service_ports(client, watch_namespace, service_ports) => {}
+                () = watch_service_ports(service_client, service_namespace, service_ports) => {}
             }
         });
 
         runtime
             .tasks
             .extend([elector_task, controller_task, slice_task, service_task]);
+
+        if let Some(host) = discovery_host {
+            let pool_targets = runtime.pool_targets();
+            let discovery_cfg = InferencePoolDiscoveryConfig {
+                namespace: watch_namespace,
+                ..InferencePoolDiscoveryConfig::default()
+            };
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "GatewayApiRuntime owns the InferencePool discovery JoinHandle and cancels it on shutdown"
+            )]
+            let pool_discovery_task = tokio::spawn(async move {
+                tokio::select! {
+                    () = shutdown.cancelled() => {}
+                    () = run_inference_pool_discovery(client, discovery_cfg, pool_targets, host) => {}
+                }
+            });
+            runtime.tasks.push(pool_discovery_task);
+        }
+
         info!("started native Kubernetes Gateway API runtime");
         Ok(runtime)
     }
@@ -655,6 +1013,12 @@ impl GatewayApiRuntime {
     /// Returns a watch receiver for live [`InferencePoolTarget`] updates.
     pub fn pool_targets(&self) -> watch::Receiver<Vec<InferencePoolTarget>> {
         self.pool_targets_rx.clone()
+    }
+
+    /// Returns the process-local [`PoolBackendTlsRegistry`] kept in sync with
+    /// compiled snapshots ahead of `pool_targets`.
+    pub fn pool_backend_tls(&self) -> &Arc<PoolBackendTlsRegistry> {
+        &self.pool_backend_tls
     }
 
     /// Returns the underlying [`GatewayApiDispatcher`].
@@ -707,11 +1071,17 @@ impl Drop for GatewayApiRuntime {
 /// drains all listeners and releases the leader-election Lease cleanly.
 pub async fn run_gateway_api_runtime(
     inference_router: Option<Router>,
+    discovery_host: Option<Arc<dyn DiscoveryHost>>,
     options: GatewayApiRuntimeOptions,
     shutdown: CancellationToken,
 ) -> Result<(), GatewayApiRuntimeError> {
-    let runtime =
-        GatewayApiRuntime::start_kubernetes(inference_router, options, shutdown.clone()).await?;
+    let runtime = GatewayApiRuntime::start_kubernetes(
+        inference_router,
+        discovery_host,
+        options,
+        shutdown.clone(),
+    )
+    .await?;
     shutdown.cancelled().await;
     runtime.shutdown().await;
     Ok(())
@@ -810,6 +1180,9 @@ fn next_bind_retry_delay(previous: Option<Duration>) -> Duration {
     previous.map_or(BIND_RETRY_MIN, |delay| (delay * 2).min(BIND_RETRY_MAX))
 }
 
+#[cfg(test)]
+pub(crate) type TargetPublishObserver = Arc<dyn Fn(&[InferencePoolTarget]) + Send + Sync>;
+
 /// Snapshot-driven listener reconciler state, including the bind-retry
 /// schedule for ports that failed to bind.
 struct SnapshotReconciler {
@@ -818,25 +1191,45 @@ struct SnapshotReconciler {
     last_published_state: Arc<CompiledGatewayState>,
     listener_manager: Arc<ListenerManager>,
     pool_targets_tx: watch::Sender<Vec<InferencePoolTarget>>,
+    pool_backend_tls: Arc<PoolBackendTlsRegistry>,
     target_gateway: Option<ObjectKey>,
     reserved_ports: BTreeSet<u16>,
     retry_delay: Option<Duration>,
     retry_at: Option<Instant>,
+    #[cfg(test)]
+    on_targets_published: Option<TargetPublishObserver>,
 }
 
 impl SnapshotReconciler {
     /// Plans listeners and reconciles against the latest compiled state,
-    /// republishing the dispatcher's scoped snapshot and `InferencePoolTarget`
-    /// watch only when the source snapshot `Arc` changes (avoiding version
-    /// tearing and preventing bind-retry ticks from churning warm TLS pools).
+    /// republishing the dispatcher's scoped snapshot, `PoolBackendTlsRegistry`,
+    /// and `InferencePoolTarget` watch only when the source snapshot `Arc`
+    /// changes (avoiding version tearing and preventing bind-retry ticks from
+    /// churning warm TLS pools).
     async fn run_once(&mut self) {
         let state = self.snapshot.load_full();
         let (bindings, scoped_state) =
             plan_listeners(&state, self.target_gateway.as_ref(), &self.reserved_ports);
         if !Arc::ptr_eq(&self.last_published_state, &state) {
+            let (targets, pool_tls) = plan_inference_pools(&state, self.target_gateway.as_ref());
+            let plaintext_pools = plaintext_pools_from_targets(&targets);
+            // Update process-local backend TLS policies and explicit plaintext
+            // allow-list BEFORE publishing the updated discovery targets so
+            // registration workflows always see the policy before probing
+            // `https://` endpoints and stale plaintext workers stop probing
+            // immediately (including when a pool loses its last route).
+            self.pool_backend_tls
+                .replace_snapshot(pool_tls, plaintext_pools);
             self.scoped_publisher.publish(scoped_state);
-            self.pool_targets_tx
-                .send_replace(snapshot_to_inference_pool_targets(&state));
+            #[cfg(test)]
+            let observer = self.on_targets_published.clone();
+            self.pool_targets_tx.send_modify(|current| {
+                *current = targets;
+                #[cfg(test)]
+                if let Some(observer) = &observer {
+                    observer(current);
+                }
+            });
             self.last_published_state = state;
         }
         match self.listener_manager.reconcile(bindings).await {
@@ -880,9 +1273,11 @@ fn spawn_snapshot_reconciler(
     initial_state: Arc<CompiledGatewayState>,
     listener_manager: Arc<ListenerManager>,
     pool_targets_tx: watch::Sender<Vec<InferencePoolTarget>>,
+    pool_backend_tls: Arc<PoolBackendTlsRegistry>,
     target_gateway: Option<ObjectKey>,
     reserved_ports: BTreeSet<u16>,
     shutdown: CancellationToken,
+    #[cfg(test)] on_targets_published: Option<TargetPublishObserver>,
 ) -> JoinHandle<()> {
     let mut rx = snapshot.subscribe();
     let mut reconciler = SnapshotReconciler {
@@ -891,10 +1286,13 @@ fn spawn_snapshot_reconciler(
         last_published_state: initial_state,
         listener_manager,
         pool_targets_tx,
+        pool_backend_tls,
         target_gateway,
         reserved_ports,
         retry_delay: None,
         retry_at: None,
+        #[cfg(test)]
+        on_targets_published,
     };
     #[expect(
         clippy::disallowed_methods,
@@ -937,8 +1335,30 @@ fn compile_port_sni_table(
 ) -> Option<(SniTableConfig, Vec<CompiledListener>)> {
     let mut table = SniTableConfig::default();
     let mut accepted = Vec::new();
+    let mut expected_client_validation = None;
+    let mut client_validation_set = false;
 
     for listener in listeners {
+        // Check frontend client-certificate validation agreement across EVERY
+        // listener on the port before any duplicate-hostname/default `continue`
+        // so a second listener asking for stricter mTLS is never silently skipped.
+        let listener_client_validation = listener
+            .tls
+            .as_ref()
+            .and_then(|tls| tls.client_validation.as_ref());
+        if client_validation_set {
+            if expected_client_validation != listener_client_validation {
+                warn!(
+                    port,
+                    listener = %listener.name,
+                    "omitting HTTPS port with conflicting frontend client-certificate validation configs (fail-closed)"
+                );
+                return None;
+            }
+        } else {
+            expected_client_validation = listener_client_validation;
+            client_validation_set = true;
+        }
         let normalized = match listener
             .hostname
             .as_deref()
@@ -982,11 +1402,23 @@ fn compile_port_sni_table(
         );
         return None;
     }
-    if let Err(err) = DynamicSniResolver::from_config(&table) {
+    table.client_validation = expected_client_validation.cloned();
+    let resolver = match DynamicSniResolver::from_config(&table) {
+        Ok(resolver) => Arc::new(resolver),
+        Err(err) => {
+            warn!(
+                port,
+                error = %err,
+                "omitting HTTPS port whose merged SNI table failed validation (fail-closed)"
+            );
+            return None;
+        }
+    };
+    if let Err(err) = resolver.build_server_config(Vec::new(), table.client_validation.as_ref()) {
         warn!(
             port,
             error = %err,
-            "omitting HTTPS port whose merged SNI table failed validation (fail-closed)"
+            "omitting HTTPS port whose frontend client-certificate validation failed (fail-closed)"
         );
         return None;
     }

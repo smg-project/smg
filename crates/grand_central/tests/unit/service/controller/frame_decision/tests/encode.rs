@@ -476,7 +476,7 @@ fn shadowed_encode_document() -> PolicySpec {
       },
       "bindings": [
         { "plan": "epd",
-          "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+          "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
           "shadow": { "prefill": "next", "decode": "next" } }
       ]
     }"#;
@@ -1146,9 +1146,9 @@ fn an_encode_requests_items_go_by_the_encode_profile_of_the_binding_its_frame_fi
               "turns":{"filter":["healthy"],"pick":"round-robin"}},
             "bindings":[
               {"match":{"prompt_tokens":{"min":1024}},"plan":"epd",
-               "profiles":{"encode":"turns","prefill":"first","decode":"first"}},
+               "profile":{"encode":"turns","prefill":"first","decode":"first"}},
               {"plan":"epd",
-               "profiles":{"encode":"first","prefill":"first","decode":"first"}}]}"#,
+               "profile":{"encode":"first","prefill":"first","decode":"first"}}]}"#,
     )
     .expect("a well-formed document");
     let catalog = Controller::served_catalog(StageRegistry::builtin());

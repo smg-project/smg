@@ -14,7 +14,7 @@
 //! controller decodes a request by its own binding's profile, or by the
 //! profile the request names.
 //!
-//! Under a spec whose bindings state a routing key each, beside a match on
+//! Under a spec whose bindings name a sessions rule each, beside a match on
 //! the request, the controller places a request by the key of its own
 //! binding, which the gateway's ask states: the decode of an encode request
 //! and of a pair of the pair mode, and a single request's worker.
@@ -62,7 +62,7 @@ use openai_protocol::{
     worker::{RuntimeType, WorkerStatus},
 };
 use smg_grand_central::{
-    document::{DecodePick, Digest, PlanName, PolicySpec},
+    document::{DecodePick, Digest, PlanName, PolicySpec, ProfileNames},
     engine::{Role, WireModes, WorkerId},
     service::controller::{Controller, Scope, State},
     store::{MemoryStore, Registrant},
@@ -113,6 +113,7 @@ use crate::{
 mod canary_by_request;
 mod count_only_by_tenant;
 mod pair_decodes;
+mod put_out;
 mod tenant_band;
 mod ticket_order;
 
@@ -614,7 +615,7 @@ async fn select_held_of(
         stated
     };
     let admitted =
-        stage.admit_encode_prefill_decode_workers(MODEL, inputs, None, items, demand, pictured);
+        stage.admit_encode_prefill_decode_workers(MODEL, || inputs, None, items, demand, pictured);
     let mut admitted = std::pin::pin!(admitted);
     // The stage counts where it selects, behind its wait: each poll runs
     // under the case's own recorder.
@@ -945,10 +946,10 @@ fn naming_two_decode_profiles() -> PolicySpec {
             "turns":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[
             {"match":{"model":"*","prompt_tokens":{"min":1024}},"plan":"epd",
-             "profiles":{"encode":"first","prefill":"turns","decode":"turns"},
+             "profile":{"encode":"first","prefill":"turns","decode":"turns"},
              "override":"allowed"},
             {"match":{"model":"*"},"plan":"epd",
-             "profiles":{"encode":"first","prefill":"first","decode":"first"}}]}"#;
+             "profile":{"encode":"first","prefill":"first","decode":"first"}}]}"#;
     serde_json::from_str(text).expect("a policy spec")
 }
 
@@ -1031,38 +1032,42 @@ async fn a_controller_decodes_an_encode_request_by_its_bindings_profile_or_the_o
     served.stopped().await;
 }
 
-/// A spec whose two bindings of `plan` state a routing key each, told
+/// A spec whose two bindings of `plan` name a sessions rule each, told
 /// apart by the prompt's size. A prompt of 1024 token ids or more is keyed
 /// by the header `x-talk`, and every other request by `x-chat`. Each
 /// binding places by `ring`, which reads the hash ring by the request's
 /// key: a `single` binding its one worker, and a pair's binding its decode,
 /// with its other workers in turn.
 fn keyed_by_size(plan: &str) -> PolicySpec {
-    let sides = if plan == "single" {
-        r#""profile":"ring""#.to_owned()
+    let (sides, pinned) = if plan == "single" {
+        (r#""profile":"ring""#.to_owned(), "")
     } else {
         let encode = if plan == "epd" {
             r#""encode":"turns","#
         } else {
             ""
         };
-        format!(r#""plan":"{plan}","profiles":{{{encode}"prefill":"turns","decode":"ring"}}"#)
+        let sides =
+            format!(r#""plan":"{plan}","profile":{{{encode}"prefill":"turns","decode":"ring"}}"#);
+        (sides, r#","sides":["decode"]"#)
     };
-    let binding = |size: &str, header: &str| {
-        format!(
-            r#"{{"match":{{"model":"*"{size}}},{sides},
-                "routing_key":{{"sources":[{{"header":"{header}"}}]}}}}"#
-        )
+    let binding = |size: &str, rule: &str| {
+        format!(r#"{{"match":{{"model":"*"{size}}},{sides},"sessions":"{rule}"}}"#)
     };
+    let rule =
+        |header: &str| format!(r#"{{"sticky_header":"{header}","inflight_cap":65535{pinned}}}"#);
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"headers":["x-talk","x-chat"]}},
             "profiles":{{
                 "turns":{{"filter":["healthy"],"pick":"round-robin"}},
                 "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}}}},
+            "sessions":{{"talk":{talk},"chat":{chat}}},
             "bindings":[{long},{short}]}}"#,
-        long = binding(r#","prompt_tokens":{"min":1024}"#, "x-talk"),
-        short = binding("", "x-chat"),
+        talk = rule("x-talk"),
+        chat = rule("x-chat"),
+        long = binding(r#","prompt_tokens":{"min":1024}"#, "talk"),
+        short = binding("", "chat"),
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
@@ -1078,7 +1083,7 @@ fn stating(kept: &'static str, varied: &'static str, n: usize) -> HeaderMap {
     stated
 }
 
-/// Under a controller whose spec states a routing key on each of two `epd`
+/// Under a controller whose spec names a sessions rule on each of two `epd`
 /// bindings, beside a match on the prompt's size, the controller decodes
 /// an encode request by the key of the request's own binding. The
 /// gateway's ask states that key, read under the binding's own header: the
@@ -1182,7 +1187,7 @@ async fn the_controller_places_keyed(
     })
 }
 
-/// Under a controller whose spec states a routing key on each of two
+/// Under a controller whose spec names a sessions rule on each of two
 /// bindings, beside a match on the prompt's size, the controller places a
 /// request by the key of the request's own binding, in a stage of `mode`:
 /// a pair's decode in the pair mode, and a single request's worker. The
@@ -1348,9 +1353,9 @@ fn judging_each_request() -> PolicySpec {
             "load_limits":[{"pool":"prefill","used":{"sent.requests":1},
                 "capacity_per_worker":64}],
             "scheduler":{"retry_after_s":{"min":3,"max":3},
-                "queues":[{"priority":{"max":0},"size":8,"timeout_ms":60000}]}}},
+                "queues":[{"priority":0,"size":8,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"plan":"epd",
-            "profiles":{"encode":"p","prefill":"p","decode":"p"},
+            "profile":{"encode":"p","prefill":"p","decode":"p"},
             "admission":"batch"}]}"#;
     serde_json::from_str(text).expect("a policy spec")
 }
@@ -2223,12 +2228,10 @@ async fn one_turn(stage: &WorkerSelectionStage, app: &AppContext) -> (RequestCon
     (ctx, placed)
 }
 
-/// Says the sends of the request a stage placed in `ctx`, as the dispatch
-/// behind the stage says them: a pair's prefill where it goes out, then the
-/// request's guards, a single request's or the decode's. What it answers
-/// holds those sends.
+/// Holds the prefill and then the single worker's or decode's load as dispatch would.
 fn say_sent(ctx: &mut RequestContext) -> (Option<PrefillLoadGuard>, LoadGuards) {
-    let prefill = ctx.state.pd_prefill_guard.take().map(PrefillAhead::sent);
+    let ahead = ctx.state.pd_prefill_guard.take();
+    let prefill = ahead.map(|ahead| ahead.sent().0);
     let workers = ctx.state.workers.as_ref().expect("the stage placed it");
     (prefill, LoadGuards::new(workers, None))
 }
@@ -2526,15 +2529,16 @@ fn keeping_decode_spec(wait_ms: u32) -> PolicySpec {
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"headers":["{SESSION_HEADER}"]}},
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "sessions":{{"sticky":{{"sticky_header":"{SESSION_HEADER}","inflight_cap":65535,
+                                    "rule_placed":"untold","sides":["decode"]}}}},
             "admissions":{{"batch":{{
                 "load_limits":[{{"pool":"decode","used":{{"sent.requests":1}},
                     "capacity_per_worker":1}}],
                 "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
-                    "queues":[{{"priority":{{"max":0}},"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
+                    "queues":[{{"priority":0,"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
-                "profiles":{{"prefill":"p","decode":"p"}},"admission":"batch",
-                "sessions":{{"sticky_header":"{SESSION_HEADER}","inflight_cap":65535,
-                    "rule_placed":"untold","sides":["decode"]}}}}]}}"#
+                "profile":{{"prefill":"p","decode":"p"}},"admission":"batch",
+                "sessions":"sticky"}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
@@ -2707,7 +2711,10 @@ fn holding_epd_spec(wait_ms: u32) -> PolicySpec {
     let mut spec = holding_spec(wait_ms, true);
     let binding = &mut spec.bindings[0];
     binding.plan = Some(PlanName::Epd);
-    binding.profiles.insert("encode".to_owned(), "p".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+        panic!("a pair binding names its profiles by side");
+    };
+    sides.insert("encode".to_owned(), "p".to_owned());
     spec
 }
 
@@ -2936,25 +2943,22 @@ async fn a_grpc_single_request_over_a_limit_its_controller_counts_is_answered_42
     served.stopped().await;
 }
 
-/// A limit of tokens its controller counts charges a gRPC request the size
-/// its frame states. A request the tenant limiter charges states its
-/// body's size, the count of its token ids: three for the request of these
-/// cases. The controller's spec takes seven tokens a minute, in `enforce`,
-/// so its answers place two such requests at the most, and an ask behind
-/// them is over the budget. A frame that stated no size would be charged
-/// no token, and its controller would refuse no ask.
+/// Without the tenant limiter's three-token charge, a frame would never exhaust the budget.
 #[tokio::test]
 async fn a_limit_of_tokens_its_controller_counts_charges_the_size_a_grpc_frame_states() {
-    use crate::app_context::worker_follower_tests::{limited_to, limits_refusal};
+    use crate::app_context::worker_follower_tests::{limit_counted, limited_to, limits_refusal};
 
     const SIZE: u32 = 3;
     const FIT: u32 = 2;
-    let served = served_under(limited_to("tokens_per_minute", FIT * SIZE + 1)).await;
+    const BUDGET: u32 = FIT * SIZE;
+    let refill = Duration::from_secs(60) * ((FIT + 1) * SIZE - BUDGET) / BUDGET;
+    assert!(refill > WITHIN, "a third grant takes only {refill:?}");
+    let served = served_under(limited_to("tokens_per_minute", BUDGET)).await;
     let (app, stage) = single_under(&served, "grpc://127.0.0.1:8442").await;
 
-    let (refusal, placed, by_controller) = asked_until_refused(&stage, &app, true).await;
+    let (refusal, _, by_controller) = asked_until_refused(&stage, &app, true).await;
     limits_refusal(refusal);
-    assert!(placed >= FIT, "the controller passed two sizes: {placed}");
+    assert_eq!(limit_counted(served.admin, "passed").await, u64::from(FIT));
     assert!(by_controller <= FIT, "and no ask more: {by_controller}");
     assert!(stands(&app), "the session stood throughout");
 
@@ -3115,7 +3119,7 @@ async fn stage_at(
 /// a pair's where `pair`: a request of any other band is bound to nothing.
 fn binding_the_bands_over_default(pair: bool) -> PolicySpec {
     let plan = if pair {
-        r#""plan":"pd-pair","profiles":{"prefill":"p","decode":"p"}"#
+        r#""plan":"pd-pair","profile":{"prefill":"p","decode":"p"}"#
     } else {
         r#""profile":"p""#
     };
@@ -3520,19 +3524,18 @@ impl Draw {
         }
     }
 
-    /// Lists what this rule reads in `spec`, a spec in its words. A canary
+    /// Lists what this rule reads in `spec`, including its tenant. A canary
     /// by a header reads one its spec's view lists. A share is drawn by a
-    /// request's session key, which the spec's one binding reads off a
-    /// listed header.
+    /// request's session key, which the view reads from a listed header.
     fn viewed_in(self, spec: &mut serde_json::Value) {
         let listed = |header: &str| serde_json::json!({ "headers": [header] });
         match self {
-            Self::Tenants => {}
+            Self::Tenants => spec["tenants"][OWN_TENANT] = serde_json::json!({}),
             Self::Header => spec["view"] = listed(CANARY_HEADER),
             Self::Share => {
                 spec["view"] = listed(SESSION_HEADER);
                 let keyed = serde_json::json!({ "sources": [{ "header": SESSION_HEADER }] });
-                spec["bindings"][0]["routing_key"] = keyed;
+                spec["view"]["routing_key"] = keyed;
             }
         }
     }
@@ -3650,8 +3653,8 @@ async fn a_canary_by_a_header_of_its_controllers_spec_takes_the_grpc_requests_th
 
 /// The spec of [`shadowed_pair`] for a stage of the pair mode, or of the
 /// encode mode where `epd`. Where `canary` names a draw, the binding's
-/// canary takes the pairs that draw names, and the spec's view lists what
-/// the draw reads.
+/// canary takes the pairs that draw names. The spec lists the tenant or
+/// header that the draw reads.
 fn pair_shadowed_by_side(epd: bool, canary: Option<Draw>) -> PolicySpec {
     let mut spec = shadowed_pair(epd, canary.map(Draw::rule));
     if let Some(by) = canary {
@@ -3713,7 +3716,7 @@ async fn pair_stage_under(
 /// says which, and `port` the first port of the workers.
 async fn each_sides_shadow_is_decided_beside_each_pair(mode: WorkerSelectionMode, port: u16) {
     const AGREED: u64 = 5;
-    let (served, app, stage) = pair_stage_under(mode, None, port).await;
+    let (served, app, stage) = Box::pin(pair_stage_under(mode, None, port)).await;
 
     let (mut asked, mut answered) = (0_u64, 0_u64);
     let mut page = String::new();
@@ -3777,7 +3780,7 @@ async fn each_sides_shadow_of_its_controllers_spec_is_decided_beside_each_encode
 /// of two sessions that it leaves follow: no session's pairs are split.
 async fn a_canary_takes_its_own_pairs_whole(mode: WorkerSelectionMode, by: Draw, port: u16) {
     const ANSWERED: u64 = 4;
-    let (served, app, stage) = pair_stage_under(mode, Some(by), port).await;
+    let (served, app, stage) = Box::pin(pair_stage_under(mode, Some(by), port)).await;
 
     asked_until_answered(&stage, &app, ANSWERED, || by.own()).await;
     let page = served.page().await;

@@ -1,5 +1,5 @@
 //! `--labels N`: the cell's binding holds its workers to a label
-//! (`match.labels`), which the first worker of each `N` of the list
+//! (`labels`), which the first worker of each `N` of the list
 //! carries. Each request of the cell is then held to those workers. Under
 //! the rotation one pick among them answers a plain request of the placing
 //! call, as one pick answers it under no label. Under any other picker,
@@ -72,7 +72,7 @@ pub(super) fn typed(url: String, worker_type: WorkerType) -> Arc<dyn Worker> {
 pub(super) fn held(document: &mut PolicySpec, at: usize) {
     let label = format!("{}={}", LABEL.0, LABEL.1);
     document.view.labels.push(label.clone());
-    document.bindings[at].matcher.labels.push(label);
+    document.bindings[at].labels.push(label);
 }
 
 /// `document` as a host that holds a binding's labels applies it: its

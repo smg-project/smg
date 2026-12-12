@@ -2,6 +2,26 @@
 
 Four sections of [the admission step's design](admission.md), on a page of their own: "this page" below names that design.
 
+**The target design replaces words of this page, and it is built in part.**
+[The target design of the policy spec](design-target-spec.md) states an admission's next shape, and [its table](design-target-spec.md#what-changes-against-main) lists each difference to main.
+[The full spec in one file](full-spec.md) shows that shape whole.
+A word that is built leaves the table below.
+The design still turns these words of [The spec](#the-spec), which stand below as main has them:
+
+| Here, as main has it | In the target design |
+|---|---|
+| `load_limits`, a list, and `load_limits[].pool` | A map by role: the limits of a role stand under the role's name. |
+| `load_limits[].used` | A list `metrics`, each a `name` and a `multiplier`. |
+| `load_limits[].capacity_per_worker` | `limit`. |
+| `load_limits[].headroom` and `load_limits[].reopen` | `headroom_percent` and `reopen_at_percent`. |
+| A scheduler that a load limit requires | Load limits may stand with no scheduler: the filter `has-capacity` then reads them alone. |
+| `scheduler.mode` | Removed: a scheduler that is written holds requests. |
+| `share: auto` in a gateway's own spec: the gateway states no count of gateways, and `auto` reads the whole | A gateway takes one part in as many as there are gateways. A number still states the part. |
+| [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. | Named tenants may override any of the six amounts. Requests with no tenant share one budget. |
+| The two example specs | Their filter `not-overloaded`, their `used` maps and their `mode` are main's. |
+
+The target design also adds words that this page does not have: a block `refusal`, a queue's `limit_percent` and `preemptible`, and a table `view.priority`.
+
 ## The spec
 
 A spec lists its admissions at the top, by name, as it lists its profiles.
@@ -21,9 +41,9 @@ An admission's fields:
 | `scheduler.mode` | `count-only` judges and counts. `enforce` also holds. | The two words. | `count-only` |
 | `scheduler.retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required |
 | `scheduler.size` | The most tickets the scheduler holds in one host, over all its queues. | 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
-| `scheduler.queues` | The queues, each a range of bands with a size and a longest wait of its own. [A scheduler by band](admission.md#a-scheduler-by-band) lists a queue's words. | 1 to 4. | Required |
-| `share` | The part of a load limit's room one host may use, where several hosts decide alone. Under `count-only` a value below 1 keeps a pass booked until its send. | Above 0, at most 1. | 1 |
-| `rate_limits` | The limits, each a budget for a minute. [The rate limit](rate-limit.md#the-spec) lists a limit's words. | At most 4. | None |
+| `scheduler.queues` | A request's priority picks a queue with its own size and longest wait. [A scheduler by band](admission.md#a-scheduler-by-band) lists a queue's words. | 1 to 8. | Required |
+| `share` | The part of a load limit's room one host may use, where several hosts decide alone. Below 1, or where `auto` follows a count, a `count-only` pass stays booked. | Above 0, at most 1, or `auto`: one part of as many as the host counts, and the whole in a host that states no count. | `auto` |
+| `rate_limits` | Each [limit](rate-limit.md#the-spec) gives each tenant a budget per minute. Set `shared: true` for one budget across the admission. | At most 4. | None |
 
 **An admission states `load_limits`, `rate_limits` or both.**
 With no load limit it holds no request, and it writes no `scheduler`.
@@ -32,11 +52,6 @@ A limit of an admission that is on counts under `count-only` and refuses under `
 
 **A binding's `admission` takes a name of that section, and an admission that a binding names is on.**
 One that no binding names is checked for its shape and does nothing: no series, no judging and no cost.
-
-The form v1 reserved is still read.
-`admission: { enabled: false }` names no admission, and so does the key with nothing under it.
-`admission: { enabled: true }` stays refused, and the refusal names the new form.
-So a spec that wrote the reserved form still validates.
 
 The validator refuses a field out of its bounds by the field's path.
 It also refuses these:
@@ -47,15 +62,16 @@ It also refuses these:
 | `admissions.NAME` | A load limit in an admission that a binding names, under a host that states no band: every request there is in band 0. |
 | `admissions.NAME.load_limits` | Load limits of which none names a `sent.` term. |
 | `admissions.NAME.scheduler` | A scheduler with no load limit, and a load limit with no scheduler. |
-| `admissions.NAME.scheduler.queues` | No queue, a fifth queue, and two queues whose ranges leave a band between them. |
+| `admissions.NAME.scheduler.queues` | No queue, or more than eight queues. |
+| `admissions.NAME.scheduler.queues[N].priority` | A priority that an earlier queue states, or no priority beside another queue. |
 | `admissions.NAME.scheduler.size` | Left out where the queues' sizes sum over 65535. |
-| The eight words of the old layout | Each where it is written, in a text that names its new place: [the field reference](spec-field-reference.md#the-eight-words-of-the-old-layout) lists them, and a ninth of a `has-room` rule. |
+| The seven words of the old layout | Each where it is written, in a text that names its new place: [the field reference](spec-field-reference.md#the-seven-words-of-the-old-layout) lists them, and an eighth of a `has-room` rule. |
 | `admissions.NAME` | An admission that is on with no load limit and no rate limit. |
 | `admissions.NAME.rate_limits` | A fifth limit, and a limit of an admission that is on in a build that counts none: one without the `in-process` feature. |
 | `admissions.NAME.rate_limits[N]` | A limit that states no amount. |
-| `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. |
+| `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. |
-| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
+| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount times a `share` written as a number is under 1. |
 | `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a load limit reads a `load.` name, or that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
 | `bindings[N].admission` | A load limit's side that the binding's plan does not have, and a pair's load limit that names none. |
@@ -72,7 +88,7 @@ An admission adds three words of that kind, over the bindings that can take one 
   Two names would keep two orders over one pool.
   The rule stands beside labels: two label sets of one model may share a worker, and the engine keeps one admission for a model's list.
 
-- The bindings of one admission that take one model's requests state the same `match.labels`: they read the same workers.
+- The bindings of one admission that take one model's requests state the same `labels`: they read the same workers.
 
 - Their profiles of one side keep one tally of sends: the same `sent_ttl_ms` and `sent_report_delay_ms`.
 
@@ -113,7 +129,7 @@ admissions:
       mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
-        - priority: { max: -1 }
+        - priority: -1
           size: 500
           timeout_ms: 60000
 bindings:
@@ -154,13 +170,13 @@ admissions:
       mode: enforce
       retry_after_s: { min: 20, max: 60 }
       queues:
-        - priority: { max: -1 }
+        - priority: -1
           size: 1000
           timeout_ms: 120000
 bindings:
   - match: { model: "*" }
     plan: pd-pair
-    profiles: { prefill: prefill, decode: decode }
+    profile: { prefill: prefill, decode: decode }
     admission: low_band
 ```
 
@@ -268,7 +284,7 @@ A request in band 0 or above is placed as before.
 
 What a spec states today:
 
-- Two bindings of one model each hold their requests to labelled workers, by `match.labels`.
+- Two bindings of one model each hold their requests to labelled workers, by `labels`.
 
 - A match between them reads the whole prompt's size, a header, a tenant or a band.
   With this page it reads the estimated uncached tokens too.

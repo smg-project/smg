@@ -267,3 +267,107 @@ async fn the_rank_workers_of_a_zmq_group_connect_once_between_them() {
         assert!(rank.engine_connection_if_initialized().is_none());
     }
 }
+
+/// Revoking a gRPC `InferencePool` worker's plaintext policy while
+/// `connect_grpc` is in flight must reject `engine_connection()`, drop the
+/// opened connection instead of caching it, and fail subsequent calls at the
+/// entry check without dialing again.
+#[tokio::test]
+async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_during_connect() {
+    use std::collections::{HashMap, HashSet};
+
+    use crate::{
+        connection::{
+            backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+            http_client::STALE_POOL_TLS_POLICY,
+        },
+        inference_pool::InferencePoolKey,
+    };
+
+    #[derive(Debug)]
+    struct RevokingConnector {
+        registry: Arc<PoolBackendTlsRegistry>,
+        connects: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl EngineConnector for RevokingConnector {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            // Simulate pool policy revoking plaintext mid-dial before connect returns Ok.
+            self.registry
+                .replace_snapshot(HashMap::new(), HashSet::new());
+            Ok(Arc::new(NoEngine))
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("a gRPC connector".to_string())
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool_key = InferencePoolKey::new("ml", "grpc-pool").unwrap();
+    registry.replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
+
+    let connector = Arc::new(RevokingConnector {
+        registry: Arc::clone(&registry),
+        connects: AtomicUsize::new(0),
+    });
+    let worker = grpc_worker()
+        .engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>)
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(registry, pool_key))
+        .build();
+
+    let first_err = worker
+        .engine_connection()
+        .await
+        .err()
+        .expect("revoking plaintext during connect_grpc must fail closed");
+    assert!(
+        matches!(
+            &first_err,
+            WorkerError::ConnectionFailed { reason, .. } if reason == STALE_POOL_TLS_POLICY
+        ),
+        "expected STALE_POOL_TLS_POLICY, got {first_err:?}"
+    );
+    assert!(
+        worker.engine_connection.load_full().get().is_none(),
+        "connection opened under superseded policy must not be cached in the cell"
+    );
+    assert_eq!(connector.connects.load(Ordering::SeqCst), 1);
+
+    // Subsequent call must fail at the entry check without dialing again.
+    let second_err = worker
+        .engine_connection()
+        .await
+        .err()
+        .expect("stale worker must fail at entry check");
+    assert!(
+        matches!(
+            &second_err,
+            WorkerError::ConnectionFailed { reason, .. } if reason == STALE_POOL_TLS_POLICY
+        ),
+        "expected STALE_POOL_TLS_POLICY, got {second_err:?}"
+    );
+    assert_eq!(connector.connects.load(Ordering::SeqCst), 1);
+
+    // Restoring plaintext makes `engine_connection_if_initialized()` read the
+    // cell directly; an empty result confirms the revoked connection was
+    // dropped rather than merely hidden behind the stale guard.
+    connector.registry.replace_snapshot(
+        HashMap::new(),
+        HashSet::from([InferencePoolKey::new("ml", "grpc-pool").unwrap()]),
+    );
+    assert!(
+        worker.engine_connection_if_initialized().is_none(),
+        "restoring plaintext must still see an empty connection cell"
+    );
+}

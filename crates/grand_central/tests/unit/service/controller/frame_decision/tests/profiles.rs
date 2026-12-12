@@ -91,8 +91,8 @@ fn served_pair_spec(own: &str) -> AppliedSpec {
               "first":{{"filter":["healthy"],"pick":"passthrough"}},
               "turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "bindings":[
-              {{"match":{{"phase":["prefill","decode"]}},"plan":"pd-pair",
-               "profiles":{{"prefill":"{own}","decode":"{own}"}},"override":"allowed"}},
+              {{"plan":"pd-pair",
+               "profile":{{"prefill":"{own}","decode":"{own}"}},"override":"allowed"}},
               {{"profile":"first"}}]}}"#
     );
     let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
@@ -242,11 +242,11 @@ fn served_matching_pair_spec() -> AppliedSpec {
           "first":{"filter":["healthy"],"pick":"passthrough"},
           "turns":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"phase":["prefill","decode"],"prompt_tokens":{"min":1024}},
-           "plan":"pd-pair","profiles":{"prefill":"turns","decode":"turns"},
+          {"match":{"prompt_tokens":{"min":1024}},
+           "plan":"pd-pair","profile":{"prefill":"turns","decode":"turns"},
            "override":"allowed"},
-          {"match":{"phase":["prefill","decode"]},"plan":"pd-pair",
-           "profiles":{"prefill":"turns","decode":"turns"}},
+          {"plan":"pd-pair",
+           "profile":{"prefill":"turns","decode":"turns"}},
           {"profile":"first"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     staged(
@@ -333,10 +333,10 @@ fn served_matching_encode_spec() -> AppliedSpec {
           "turns":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[
           {"match":{"prompt_tokens":{"min":1024}},"plan":"epd",
-           "profiles":{"encode":"first","prefill":"turns","decode":"turns"},
+           "profile":{"encode":"first","prefill":"turns","decode":"turns"},
            "override":"allowed"},
           {"plan":"epd",
-           "profiles":{"encode":"first","prefill":"first","decode":"first"}}]}"#;
+           "profile":{"encode":"first","prefill":"first","decode":"first"}}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     staged(
         &document,
@@ -508,10 +508,10 @@ fn a_ring_on_a_pairs_decode_side_decides_a_matched_pairs_decode_by_its_key() {
           "ring":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"},
           "turns":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"phase":["prefill","decode"],"prompt_tokens":{"min":1024}},
-           "plan":"pd-pair","profiles":{"prefill":"turns","decode":"ring"}},
-          {"match":{"phase":["prefill","decode"]},"plan":"pd-pair",
-           "profiles":{"prefill":"turns","decode":"turns"}},
+          {"match":{"prompt_tokens":{"min":1024}},
+           "plan":"pd-pair","profile":{"prefill":"turns","decode":"ring"}},
+          {"plan":"pd-pair",
+           "profile":{"prefill":"turns","decode":"turns"}},
           {"profile":"first"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let catalog = Controller::served_catalog(StageRegistry::builtin());

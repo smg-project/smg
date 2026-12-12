@@ -4,7 +4,7 @@
 //! ways and hold the two answers together, and state the requests, the
 //! lists and the documents the draw is not asked of.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::*;
 
@@ -300,7 +300,7 @@ fn a_pair_whose_binding_names_a_canary_is_asked_by_no_draw() {
             document.profiles.insert(format!("{side}-next"), twin);
             sides.insert(side, format!("{side}-next"));
         }
-        let canary = serde_json::json!({ "profiles": sides, "percent": 5 });
+        let canary = serde_json::json!({ "profile": sides, "percent": 5 });
         document.bindings[0].canary = serde_json::from_value(canary).ok();
         assert!(document.bindings[0].canary.is_some());
         let says = StageRegistry::builtin().following_first_decisions();
@@ -451,7 +451,7 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
     // their draws in either kind of decision. Under a rule that assigns
     // at random the pair rests, and is asked in that kind.
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
-    let stock = manual.bindings[0].sessions.clone().expect("its rule");
+    let stock = manual.rule(0).cloned().expect("its rule");
     for (assignment, kinds) in [
         (Assignment::MinLoad, [false, false]),
         (Assignment::Random, [false, true]),
@@ -460,7 +460,7 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
         ruled.view.headers.clone_from(&manual.view.headers);
         let mut rule = stock.clone();
         (rule.assignment, rule.inflight_cap) = (assignment, u16::MAX);
-        ruled.bindings[0].sessions = Some(rule);
+        ruled.set_rule(0, Some(rule));
         let spec = AppliedSpec::validate(&ruled).expect("a valid document");
         let engine = spec.engine();
         assert_eq!(engine.pairs_drawn(), kinds[1], "{assignment:?}");
@@ -1174,6 +1174,54 @@ fn a_pair_that_picks_of_two_by_requests_is_decided_by_its_draws_as_the_whole_pas
     }
 }
 
+/// [`drawing`]'s host with `fewest-sessions` as each side's one scorer, as
+/// a document of an operator's own writes it. The scorer reads each row it
+/// is handed alone, so the binding's byte says that the pair is asked by
+/// its draws.
+fn drawing_by_sessions(prefills: usize, decodes: usize) -> Host {
+    let mut document =
+        PolicySpec::pair_presets("power_of_two", "power_of_two").expect("the pair presets");
+    document.generation = 3;
+    for side in ["prefill", "decode"] {
+        let profile = document.profiles.get_mut(side).expect("the side's profile");
+        profile.score = vec!["fewest-sessions".into()];
+    }
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    let (unsaid, plain) = (pool(&[]), Constraints::default());
+    let rows = [prefills, decodes];
+    let draws = drawn_in(spec.engine(), &facts(), &unsaid, rows, false, &plain);
+    assert!(draws, "over {prefills} and {decodes}");
+    Host::under((spec, Arc::default()), prefills, decodes)
+}
+
+/// A pair whose two sides pick of two by their session keys is decided by
+/// its draws as the whole pass decides it, seed for seed, in a pool where
+/// no place is refused: the whole pass hands a side's scorer the two rows
+/// its picker's narrowing draws, the rows the draw hands it. A decision
+/// writes two records a side, each with its worker's count of keys, where
+/// the whole pass counts the keys of every worker of both lists.
+#[test]
+fn a_pair_that_picks_of_two_by_sessions_is_decided_by_its_draws_as_the_whole_pass_decides_it() {
+    for (prefills, decodes) in [(8_usize, 8_usize), (16, 16), (64, 64)] {
+        // Every count equal: the two rows a side draws tie, and the
+        // request's seed orders them.
+        let level = both_ways(&drawing_by_sessions(prefills, decodes), prefills, decodes);
+        // Counts that differ: the row that holds fewer keys leads, and
+        // two rows of one count still tie.
+        let host = drawing_by_sessions(prefills, decodes);
+        for (at, worker) in host.prefills.iter().chain(host.decodes.iter()).enumerate() {
+            for key in 0..at % 3 {
+                worker.increment_routing_key_load(&format!("talk-{at}-{key}"));
+            }
+        }
+        let keyed = both_ways(&host, prefills, decodes);
+        assert_ne!(
+            level, keyed,
+            "the keys move a pick over {prefills} and {decodes}"
+        );
+    }
+}
+
 /// A snapshot of one report a worker of `host`, every queue empty.
 fn reported(host: &Host) -> Arc<LoadSnapshot> {
     let report = |side: &str, at| {
@@ -1643,4 +1691,306 @@ fn a_refused_draw_s_window_is_its_own_prefill_list_s() {
         let (written, _) = written_by(&host, &OPEN, 7);
         assert_eq!(written, 16, "{preset}: the refused list's window stands");
     }
+}
+
+/// An admission whose prefill at every eighth place has no capacity, if
+/// `prefills` says so, and whose decode at every eighth place has no room.
+/// It counts the places it refuses.
+#[derive(Debug, Default)]
+struct EveryEighthFull {
+    prefills: bool,
+    refusals: AtomicU32,
+}
+
+impl EveryEighthFull {
+    fn open(&self, place: usize) -> bool {
+        let open = !place.is_multiple_of(8);
+        if !open {
+            self.refusals.fetch_add(1, Ordering::Relaxed);
+        }
+        open
+    }
+}
+
+impl PairAdmission for EveryEighthFull {
+    fn has_capacity(&self, prefill: usize) -> bool {
+        !self.prefills || self.open(prefill)
+    }
+
+    fn has_room(&self, decode: usize) -> bool {
+        self.open(decode)
+    }
+}
+
+/// A pick of two draws again past a full decode, so no decision is the whole pass's.
+#[test]
+fn a_pick_of_two_pair_draws_past_a_full_decode() {
+    const PLACES: usize = 64;
+    let host = drawing_over(PLACES);
+    let full = EveryEighthFull::default();
+    for seed in 0..256 {
+        let (written, decision) = written_by(&host, &full, seed);
+        let (_, decode) = host.picked(&decision);
+        assert!(
+            !decode.is_multiple_of(8),
+            "seed {seed}: a full decode picked"
+        );
+        let whole_pass = 2 * PLACES as u32;
+        assert!(
+            written < whole_pass,
+            "seed {seed}: {written} records written"
+        );
+    }
+    assert!(
+        full.refusals.load(Ordering::Relaxed) > 0,
+        "no draw met a full decode"
+    );
+}
+
+/// The pick-of-two pair the cases below decide, over `places` a side.
+fn drawing_over(places: usize) -> Host {
+    let host = Host::under(
+        (presets("power_of_two", "power_of_two"), Arc::default()),
+        places,
+        places,
+    );
+    stamped_at(&host, Instant::now(), 0);
+    assert!(host.decide(&OPEN, 0, None).pick().is_some());
+    host
+}
+
+/// Past full places each decision is its draws', and a side's picks spread level over its open places.
+#[test]
+fn a_pick_of_two_pair_past_full_places_spreads_its_picks_level_over_the_open_ones() {
+    const PLACES: usize = 16;
+    const SEEDS: u64 = 14_000;
+    let host = drawing_over(PLACES);
+    let full = EveryEighthFull {
+        prefills: true,
+        ..EveryEighthFull::default()
+    };
+    let mut picks = [[0_u32; PLACES]; 2];
+    for seed in 0..SEEDS {
+        let (written, decision) = written_by(&host, &full, seed);
+        assert!(
+            written < 2 * PLACES as u32,
+            "seed {seed}: {written} records written"
+        );
+        let (prefill, decode) = host.picked(&decision);
+        picks[0][prefill] += 1;
+        picks[1][decode] += 1;
+    }
+    // Fourteen open places a side: a thousand picks each, within 15 %.
+    for (side, picks) in picks.iter().enumerate() {
+        for (place, &picked) in picks.iter().enumerate() {
+            let case = format!("side {side}: place {place} picked {picked} of {SEEDS}");
+            if place.is_multiple_of(8) {
+                assert_eq!(picked, 0, "{case}");
+            } else {
+                assert!((850..=1_150).contains(&picked), "{case}");
+            }
+        }
+    }
+}
+
+/// Two drawn decodes that tie are ordered by no value the draws past a full place read.
+#[test]
+fn a_tie_behind_a_full_place_goes_to_either_decode_alike() {
+    const PLACES: usize = 64;
+    const SEEDS: u64 = 32_000;
+    let host = drawing_over(PLACES);
+    let low_half_full = Gates(|_| true, |decode| decode >= PLACES / 2);
+    let start = Instant::now();
+    // A tie bit read from a draw's own values favours even places in the
+    // lower open quarter and odd places in the upper one.
+    let mut favoured = 0_u64;
+    for seed in 0..SEEDS {
+        stamped_at(&host, start, (seed + 1) * WINDOW_MICROS);
+        let (_, decode) = host.picked(&host.decide(&low_half_full, seed, None));
+        favoured += u64::from((decode < PLACES * 3 / 4) == decode.is_multiple_of(2));
+    }
+    let share = favoured as f64 / SEEDS as f64;
+    assert!((share - 0.5).abs() < 0.012, "share {share:.4}");
+}
+
+/// With every prefill full the draws give up, and the pair is shed by the whole pass as before.
+#[test]
+fn a_pick_of_two_pair_with_every_prefill_full_is_shed_by_the_whole_pass() {
+    const PLACES: usize = 16;
+    let host = drawing_over(PLACES);
+    let every_place: Vec<u32> = (0..PLACES as u32).collect();
+    let none_open = Gates(|_| false, |_| true);
+    let start = Instant::now();
+    for seed in 1..32 {
+        stamped_at(&host, start, seed * WINDOW_MICROS);
+        let decision = host.decide(&none_open, seed, None);
+        assert!(prefills_full(&decision), "seed {seed}: {decision:?}");
+        let apart = seed ^ REFUSED_DRAW_STREAM;
+        let cx = Constraints::default();
+        let places = [Some(&every_place[..]), None];
+        let whole = host.decide_vetoed(&none_open, (apart, None), cx, places, UNMASKED);
+        let whole = format!("{:?}", traced_by(whole, seed));
+        assert_eq!(format!("{decision:?}"), whole, "seed {seed}");
+    }
+}
+
+/// From sixteen places, draws that give up behind a full place still send the list's next pairs to the whole pass.
+#[test]
+fn a_give_up_over_sixteen_places_opens_the_window() {
+    const PLACES: usize = 16;
+    let host = drawing_over(PLACES);
+    let (_, shed) = written_by(&host, &Gates(|_| false, |_| true), 1);
+    assert!(prefills_full(&shed), "{shed:?}");
+    let (written, _) = written_by(&host, &OPEN, 2);
+    assert_eq!(written, 2 * PLACES as u32, "inside the window");
+}
+
+/// An admission that refuses every eighth place of the sides it names, and
+/// says whether a draw asked it of such a place on each side.
+#[derive(Debug, Default)]
+struct FullSides {
+    full: [bool; 2],
+    asked_full: [AtomicBool; 2],
+}
+
+impl FullSides {
+    fn answer(&self, side: usize, place: usize) -> bool {
+        let refused = self.full[side] && place.is_multiple_of(8);
+        if refused {
+            self.asked_full[side].store(true, Ordering::Relaxed);
+        }
+        !refused
+    }
+}
+
+impl PairAdmission for FullSides {
+    fn has_capacity(&self, prefill: usize) -> bool {
+        self.answer(0, prefill)
+    }
+
+    fn has_room(&self, decode: usize) -> bool {
+        self.answer(1, decode)
+    }
+}
+
+/// The pick-of-two pair over 16 places a side, whose prefill profile keeps
+/// `has-capacity` and whose decode profile keeps `has-room` where `kept` says.
+fn filtered_over(kept: [bool; 2]) -> Host {
+    let mut document =
+        PolicySpec::pair_presets("power_of_two", "power_of_two").expect("the pair presets");
+    document.generation = 3;
+    for (side, filter, keeps) in [
+        ("prefill", "has-capacity", kept[0]),
+        ("decode", "has-room", kept[1]),
+    ] {
+        let profile = document.profiles.get_mut(side).expect("the side's profile");
+        profile.filter.retain(|f| keeps || f.name() != filter);
+    }
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    let host = Host::under((spec, Arc::default()), 16, 16);
+    stamped_at(&host, Instant::now(), 0);
+    assert!(host.decide(&OPEN, 0, None).pick().is_some());
+    host
+}
+
+/// Where the draws decide a pair, they pick as the whole pass does under every filter and fullness.
+#[test]
+fn a_drawn_pair_is_the_whole_pass_s_under_every_filter_and_fullness() {
+    use crate::engine::records::RECORDS_WRITTEN;
+
+    let every_prefill: Vec<u32> = (0..16).collect();
+    let both = [false, true];
+    for kept in both.into_iter().flat_map(|a| both.map(|b| [a, b])) {
+        let host = filtered_over(kept);
+        let start = Instant::now();
+        for full in both.into_iter().flat_map(|a| both.map(|b| [a, b])) {
+            for seed in 0..1_000 {
+                let case = format!("filters {kept:?}, full {full:?}, seed {seed}");
+                stamped_at(&host, start, (seed + 1) * WINDOW_MICROS);
+                let drawn_gates = FullSides {
+                    full,
+                    ..FullSides::default()
+                };
+                RECORDS_WRITTEN.with(|written| written.set(0));
+                let drawn = host.decide(&drawn_gates, seed, None);
+                if RECORDS_WRITTEN.with(Cell::get) >= 32 {
+                    continue;
+                }
+                let whole_gates = FullSides {
+                    full,
+                    ..FullSides::default()
+                };
+                let cx = Constraints::default();
+                let places = [Some(&every_prefill[..]), None];
+                let whole = host.decide_vetoed(&whole_gates, (seed, None), cx, places, UNMASKED);
+                let refused = |side: usize| {
+                    kept[side] && drawn_gates.asked_full[side].load(Ordering::Relaxed)
+                };
+                let (prefill, decode) = host.picked(&drawn);
+                assert!(
+                    !(kept[0] && full[0] && prefill.is_multiple_of(8)),
+                    "{case}: {drawn:?}"
+                );
+                assert!(
+                    !(kept[1] && full[1] && decode.is_multiple_of(8)),
+                    "{case}: {drawn:?}"
+                );
+                // A full place no draw asked of is the draws' to pass over:
+                // the whole pass, which reads it, may pick another pair.
+                let filtered_full = |side: usize| kept[side] && full[side];
+                if refused(0) {
+                    assert_eq!(drawn.trace().survivors.get(), None, "{case}: {drawn:?}");
+                } else if filtered_full(0) {
+                    assert_eq!(drawn.trace().survivors.get(), Some(16), "{case}");
+                } else if filtered_full(1) {
+                    assert_eq!(prefill, host.picked(&whole).0, "{case}");
+                    assert_eq!(drawn.trace().survivors, whole.trace().survivors, "{case}");
+                } else {
+                    assert_eq!(format!("{drawn:?}"), format!("{whole:?}"), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A draw that meets a full place no filter of its side reads writes its four records alone.
+#[test]
+fn a_draw_past_a_full_place_no_filter_reads_writes_four_records() {
+    let host = filtered_over([false, false]);
+    let every_prefill: Vec<u32> = (0..16).collect();
+    let start = Instant::now();
+    for (side, seed) in [(0, 6), (1, 17)] {
+        let case = format!("side {side}, seed {seed}");
+        stamped_at(&host, start, (seed + 1) * WINDOW_MICROS);
+        let mut full = [false; 2];
+        full[side] = true;
+        let drawn_gates = FullSides {
+            full,
+            ..FullSides::default()
+        };
+        let (written, drawn) = written_by(&host, &drawn_gates, seed);
+        assert!(
+            drawn_gates.asked_full[side].load(Ordering::Relaxed),
+            "{case}"
+        );
+        assert_eq!(written, 4, "{case}: {drawn:?}");
+        let whole_gates = FullSides {
+            full,
+            ..FullSides::default()
+        };
+        let places = [Some(&every_prefill[..]), None];
+        let cx = Constraints::default();
+        let whole = host.decide_vetoed(&whole_gates, (seed, None), cx, places, UNMASKED);
+        assert_eq!(format!("{drawn:?}"), format!("{whole:?}"), "{case}");
+    }
+}
+
+/// A prefill draw that went past a full prefill counts no survivors.
+#[test]
+fn a_prefill_draw_past_a_full_prefill_counts_no_survivors() {
+    let host = drawing_over(16);
+    let first_full = Gates(|prefill| prefill != 0, |_| true);
+    let (written, decision) = written_by(&host, &first_full, 6);
+    assert!(written < 32, "{written} records written");
+    assert_eq!(decision.trace().survivors.get(), None, "{decision:?}");
 }

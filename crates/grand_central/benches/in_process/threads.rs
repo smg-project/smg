@@ -215,11 +215,12 @@ struct Mixed<'h> {
     /// Whether this turn asks its request while the last one stands.
     asks_first: bool,
     /// The prompts and the number of tenants that the requests of a queue
-    /// take turns among (`--sizes`, `--tenants`): no prompt and 0 where the
-    /// run states neither, and every request is the plain one.
-    among: (&'static [admitted::Cut], u64),
-    /// The prompt and the tenant that this turn's request states.
-    stated: (Option<&'static admitted::Cut>, u64),
+    /// take turns among (`--sizes`, `--tenants`), and the
+    /// priorities they state among (`--queues`): no prompt and 0 where the
+    /// run states none of them, and every request is the plain one.
+    among: (&'static [admitted::Cut], (u64, &'static [i32])),
+    /// The prompt, tenant and priority of this turn's request.
+    stated: (Option<&'static admitted::Cut>, u64, i32),
     waits: Runtime,
     /// Whether the caller reads the clock around each call of the engine.
     timed: bool,
@@ -230,7 +231,7 @@ impl<'h> Mixed<'h> {
     fn new(
         host: &'h Host,
         queues: bool,
-        among: (&'static [admitted::Cut], u64),
+        among: (&'static [admitted::Cut], (u64, &'static [i32])),
         timed: bool,
     ) -> Self {
         let waits = Builder::new_current_thread().enable_time().build();
@@ -257,15 +258,15 @@ impl<'h> Mixed<'h> {
         read.map(|read| read.elapsed().as_nanos() as u64)
     }
 
-    /// Whether every request is the plain one: the run states no sizes
-    /// and no tenants.
+    /// Whether every request is the plain one: the run states no sizes,
+    /// no tenants and no queues.
     const fn plain(&self) -> bool {
-        self.among.0.is_empty() && self.among.1 == 0
+        self.among.0.is_empty() && self.among.1 .0 == 0 && self.among.1 .1.is_empty()
     }
 
     /// This turn's request by the one call, with the ticket it waited on:
-    /// the plain one, or the one of the prompt and the tenant that the turn
-    /// states.
+    /// the plain one, or the one of the prompt, the tenant and the
+    /// priority that the turn states.
     fn asked(&self, ticket: Option<Ticket>) -> Result<Placement<'h>, Unplaced> {
         if self.plain() {
             admitted::asked(self.host, ticket)
@@ -281,9 +282,9 @@ impl<'h> Mixed<'h> {
     /// load limit holds fewer than the callers, the request takes a
     /// ticket. The caller then ends its last request and wakes the order
     /// ([`Self::wake`]), waits for its own ticket's turn and is placed
-    /// again with it. Where the run states sizes or tenants, the turn's
-    /// request states the prompt and the tenant that `seed` names, each
-    /// time it is asked.
+    /// again with it. Where the run states sizes, tenants or queues, the
+    /// turn's request states the prompt, the tenant and the priority that
+    /// `seed` names, each time it is asked.
     fn turn(&mut self, seed: u64) {
         let host = self.host;
         if !self.plain() {
@@ -328,10 +329,19 @@ impl<'h> Mixed<'h> {
     /// the caller's own, and the caller gives that one up, as a host does
     /// whose client left. Where the caller's own ticket has its turn by
     /// then, the second request may be placed: it ends at once.
+    /// The second states the lowest priority (`--queues`), so it passes
+    /// no waiting ticket.
     fn wake(&mut self) {
         let host = self.host;
+        // Read ahead of the clock, as a turn reads its `stated`.
+        let lowest = self.among.1 .1.iter().min().copied().unwrap_or(0);
         let read = self.read();
-        let answer = self.asked(None);
+        let answer = if self.plain() {
+            admitted::asked(host, None)
+        } else {
+            let (cut, tenant, _) = self.stated;
+            admitted::asked_of(host, None, (cut, tenant, lowest))
+        };
         let span = Self::since(read);
         match answer {
             Err(Unplaced::Held(second)) => {
@@ -562,8 +572,11 @@ pub(super) fn measured<'h>(
         };
         let queues = run.ticketed == Ticketed::Queue;
         // What the requests of a queue take turns among. A run of the mix
-        // states neither: its switch checks refuse both.
-        let among = (admitted::cuts(run), run.tenants);
+        // states no sizes and no tenants: its switch checks refuse both.
+        let among = (
+            admitted::cuts(run),
+            (run.tenants, admitted::priorities(run)),
+        );
         (
             stretch::<false, _>(run, &|| Mixed::new(host, queues, among, false), &turn),
             stretch::<true, _>(run, &|| Mixed::new(host, queues, among, true), &turn),

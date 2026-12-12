@@ -51,7 +51,8 @@ cargo build --release -p smg --bin smg --features gateway-api
   (`[namespace/]service[:port]`; accepts `InferencePool.spec.endpointPickerRef`
   pointing at SMG's own Service for GAIE <=v1.5 pools, while GAIE >=v1.6 pools
   can omit `endpointPickerRef`), `--gateway-watch-secrets`, and
-  `--gateway-watch-backend-tls`.
+  `--gateway-watch-backend-tls` (also watches `ConfigMap` CA bundles for
+  frontend mTLS `Gateway.spec.tls.frontend`).
 - For Kubernetes deployment via Helm, see
   [`deploy/helm/smg/README.md`](../../deploy/helm/smg/README.md#gateway-api)
   and [`with-gateway-api.yaml`](../../deploy/helm/smg/examples/with-gateway-api.yaml).

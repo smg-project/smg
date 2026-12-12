@@ -178,6 +178,24 @@ fn a_pass_gives_turns_from_the_smallest_up_while_room_lasts() {
     assert_eq!(spec.pool().booked.get(), 2);
 }
 
+/// An order of one ticket runs no pass by size: there is nothing to choose
+/// among. Its ticket goes by arrival, as the pass would give it. No look
+/// is taken, and the ticket leaves the order by size with its turn.
+#[test]
+fn an_order_of_one_ticket_goes_by_arrival_and_leaves_the_order_by_size() {
+    let spec = smallest_first();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let lone = filed(&tickets, &spec, &of_size(-100, 1, 2), now);
+    assert!(!none_by_size(&tickets), "it waits by size");
+
+    spec.pool().looks.set(0);
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, lone), Some(Wait::Now), "by arrival");
+    assert_eq!(looks(&spec), 0, "nothing to choose among");
+    assert!(none_by_size(&tickets), "it left the order by size");
+}
+
 /// A ticket's size is its tokens left to prefill where its part states
 /// them, and else its prompt's tokens: the number its load limits book it
 /// by. So a long prompt with little left goes ahead of a shorter one.
@@ -752,7 +770,7 @@ fn a_pushed_spec_that_says_the_word_orders_the_tickets_on_file() {
     let two = held(tickets.admit(&of_size(-100, 3, 2), fifo.pool(), &fifo, now));
 
     let spec = smallest_first().later();
-    tickets.applied(&spec, now);
+    tickets.pushing().applied(&spec, now);
     for id in [first, six, two] {
         assert_eq!(stands(&tickets, id), None, "it keeps its place");
     }
@@ -783,7 +801,7 @@ fn a_pushed_spec_files_no_ticket_by_size_ahead_of_one_that_waited_longer() {
         let small = held(tickets.admit(&small, fifo.pool(), &fifo, now + behind));
 
         let spec = smallest_first().later();
-        tickets.applied(&spec, now + behind);
+        tickets.pushing().applied(&spec, now + behind);
         let looked = looks(&spec);
 
         spec.pool().free.set(1);
@@ -826,37 +844,4 @@ fn a_filing_counts_its_wait_from_no_earlier_than_the_ticket_ahead() {
 
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(stands(&tickets, small), Some(Wait::Now), "none is starved");
-}
-
-/// A request that a later document lends files ahead of that document's
-/// push, under its own entries. Here they say `fifo`, so no filing by size
-/// raises its ticket's issue: its filing does, to the issue of the ticket
-/// just ahead of it, where the order keeps tickets by size. So number and
-/// issue agree along the band here too: the second ticket is starved when
-/// the first one is, and no sooner, as a ticket filed under the word is.
-/// Its longest wait still counts from its own filing.
-#[test]
-fn a_later_documents_filing_counts_its_wait_from_no_earlier_than_the_ticket_ahead() {
-    let spec = smallest_first();
-    let fifo = ordering(&[((-100, -100), QueueOrder::Fifo)]).later();
-    let (tickets, now) = (Tickets::default(), Instant::now());
-    let later = Duration::from_millis(2);
-    let first = filed(&tickets, &spec, &large(-100, 1), now + later);
-    let second = filed(&tickets, &fifo, &large(-100, 2), now);
-    let small = filed(&tickets, &spec, &of_size(-100, 3, 2), now + later);
-    let read = |id| {
-        let file = tickets.file.lock();
-        let ticket = file.tickets.get(&id).expect("the ticket waits");
-        (ticket.issued, ticket.waiter.deadline)
-    };
-    assert_eq!(read(second).0, read(first).0, "raised to the one ahead");
-    assert_eq!(read(second).1 + later, read(first).1, "its own deadline");
-    let looked = looks(&spec);
-
-    spec.pool().free.set(1);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + later + AGE);
-    for id in [first, second, small] {
-        assert_eq!(stands(&tickets, id), None, "both are starved together");
-    }
-    assert_eq!(looks(&spec), looked, "no pass by size runs");
 }

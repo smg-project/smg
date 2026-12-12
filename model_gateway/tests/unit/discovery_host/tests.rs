@@ -152,6 +152,7 @@ async fn an_addition_waiting_for_a_queue_slot_holds_its_urls_claim() {
         config: Box::new(WorkerSpec::new(url)),
         registration_mode,
         asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
     };
     for other in 1.. {
         tokio::task::yield_now().await;

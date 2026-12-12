@@ -44,8 +44,8 @@
 //! is held by this rule too ([`PairLists::sides_meeting`]), and its
 //! encoders by the engine's encode pass ([`super::encode`]).
 //!
-//! **A binding's labels.** A pair whose binding lists labels
-//! (`match.labels`) is held to them a side at a time, ahead of its demand:
+//! **A binding's labels.** A pair whose binding lists `labels`
+//! is held to them a side at a time, ahead of its demand:
 //! each side to the places of its list whose worker carries every label,
 //! among the places its host states for the side ([`Beside::carrying`]).
 //! The places are the list's own cut, made once a list. A side the labels
@@ -1242,8 +1242,8 @@ impl<'a> PairLists<'a> {
             // leaves at that one test, ahead of the word), in this kind of
             // decision over lists of a pair's floor and of one partner
             // class a side, for a request with no session key, column,
-            // named rows or number beside no places, and no draw over
-            // the prefill list was refused by its host within the last
+            // named rows or number beside no places, and no draws over
+            // the prefill list gave up behind its host within the last
             // tenth of a second (the records' word, one call, which asks
             // the engine's own first), the request
             // states nothing else beside its two lists and every row of
@@ -1258,8 +1258,8 @@ impl<'a> PairLists<'a> {
             // engine's own question and the lists': of each place a draw
             // names a record of, where that record is written, and of no
             // other place. A pair no draw is asked of pays none of it, and
-            // a pair with a drawn row refused leaves for the whole pass,
-            // which stamps that row from the answer and asks the host of
+            // a pair whose draws give up leaves for the whole pass, which
+            // stamps the rows asked from the answers and asks the host of
             // every other place. The refusal is written on the prefill
             // list's records, and the list's pairs behind it are told no at
             // the word. A place no draw names is not asked: where the host
@@ -1312,8 +1312,8 @@ impl<'a> PairLists<'a> {
                 asked_decodes.clear();
                 // A row a draw writes takes its host's answer of its place,
                 // asked there and once: the host is asked of the places the
-                // draws name and of no other. A refused place ends the draw,
-                // and the whole pass below reads the answers kept here.
+                // draws name and of no other. Where the draws give up, the
+                // whole pass below reads the answers kept here.
                 let mut prefill_stamp = |row: &mut Candidate| {
                     let at = row.position as usize;
                     row.pair_class = classes.prefills().get(at).copied().unwrap_or(0);
@@ -1460,10 +1460,12 @@ impl<'a> PairLists<'a> {
             let cut;
             let lending;
             let lent = if loaded.document.asks_ahead {
-                // A document that asks a word ahead and lists no label
-                // reads a named signal, or names an admission that is on.
-                // Neither is asked a second word: a side that reads no
-                // signal is lent nothing.
+                // A document that asks a word ahead lists a label, reads a
+                // named signal, or names an admission that is on. The
+                // labels and the signal have each a word of the document's
+                // own, tested here: under labels or an admission alone
+                // neither list is asked for its signal cells
+                // ([`InForce::signals`](super::document::InForce::signals)).
                 let labelled = loaded.document.holds_labels;
                 if labelled && prefill.asks_ahead(spec, facts.model, Phase::Prefill) {
                     // The request's own binding is found here, once, and
@@ -1487,7 +1489,7 @@ impl<'a> PairLists<'a> {
                     cut = None;
                     lending = None;
                 }
-                (!labelled || spec.needs().signal_cells).then(|| {
+                loaded.document.signals.then(|| {
                     let first = held.is_none();
                     signals::sides([prefill, decode], spec, clock, &live, facts.model, first)
                 })
@@ -2874,7 +2876,7 @@ fn decide_with<'p, 'h>(
     // pays their two words.
     let (prefill, decode) = (sides.0.affinity(), sides.1.affinity());
     let kind = request.facts.hash_kind;
-    if overlap::sides_may_walk(&own.document.spec, kind, prefill, decode) {
+    if overlap::PoolAffinity::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         lists.decide_sides::<true>(
             own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said,
             unread, stepped, room,

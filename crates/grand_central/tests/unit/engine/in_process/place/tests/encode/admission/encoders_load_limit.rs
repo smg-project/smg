@@ -15,6 +15,7 @@ use super::{
     *,
 };
 use crate::{
+    document::spec::ProfileNames,
     engine::{
         framework::admission::LoadLimits,
         in_process::task::tests::{monitor, settle},
@@ -66,7 +67,10 @@ fn gating_another_model() -> &'static InProcess {
     document.view.max_report_age_ms = Some(15_000);
     let mut other = document.bindings[0].clone();
     "model-b".clone_into(&mut other.matcher.model);
-    for (side, live) in &mut other.profiles {
+    let Some(ProfileNames::Sides(sides)) = &mut other.profile else {
+        panic!("expected profiles by side");
+    };
+    for (side, live) in sides {
         let copy = format!("{side}-of-model-b");
         let profile = document.profiles[&*live].clone();
         document.profiles.insert(copy.clone(), profile);

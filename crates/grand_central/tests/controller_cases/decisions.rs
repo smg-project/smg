@@ -722,7 +722,20 @@ async fn a_frames_tenant_and_band_find_its_binding_on_a_stock_controller() {
     let mut file = tempfile::NamedTempFile::new().expect("a policy file");
     write!(
         file,
-        "apiVersion: {API_VERSION}\nprofiles:\n  a-named: {{pick: random}}\n  b-raised: {{pick: random}}\n  c-shared: {{pick: random}}\nbindings:\n  - match: {{tenant: acme}}\n    profile: a-named\n  - match: {{priority: {{min: 100}}}}\n    profile: b-raised\n  - match: {{model: {MODEL}}}\n    profile: c-shared\n"
+        "apiVersion: {API_VERSION}
+profiles:
+  a-named: {{pick: random}}
+  b-raised: {{pick: random}}
+  c-shared: {{pick: random}}
+tenants: {{acme: {{}}}}
+bindings:
+  - match: {{tenant: acme}}
+    profile: a-named
+  - match: {{priority: {{min: 100}}}}
+    profile: b-raised
+  - match: {{model: {MODEL}}}
+    profile: c-shared
+"
     )
     .expect("the document is written");
     controller

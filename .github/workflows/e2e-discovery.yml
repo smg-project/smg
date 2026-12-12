@@ -51,6 +51,14 @@ on:
 permissions:
   contents: read
 
+# One group per pull request: a newer push cancels the run of the commit it
+# replaced, and cancel-pr-workflows.yml cancels the run when the pull request
+# closes (keep the group's pull request form in sync with it). A scheduled or
+# manual run has a group of its own and runs to its end.
+concurrency:
+  group: e2e-discovery-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
