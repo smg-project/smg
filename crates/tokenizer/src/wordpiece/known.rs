@@ -113,6 +113,13 @@ pub(super) fn entry(c: char) -> Option<u32> {
     raw_entry(c).map(|entry| entry & !CLASSES)
 }
 
+/// Whether `entry`, as `entry` gives it, is that of a character
+/// `clean_text` removes.
+#[inline(always)]
+pub(super) fn is_removed(entry: u32) -> bool {
+    entry & !CHAR_MASK == REMOVED
+}
+
 /// The classes of `c` (`MARK`, `PUNCTUATION`), or `None` where the table
 /// does not hold its block.
 #[inline(always)]

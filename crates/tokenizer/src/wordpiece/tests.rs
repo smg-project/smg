@@ -3,6 +3,8 @@
 //! that reach each of its rules, every code point, the frame, the added
 //! tokens, the bound on a word, and the configurations the encoder declines.
 
+use std::cmp::Ordering;
+
 use serde_json::{json, Map, Value};
 use tokenizers::{
     normalizers::bert::BertNormalizer, pre_tokenizers::bert::BertPreTokenizer, NormalizedString,
@@ -10,15 +12,35 @@ use tokenizers::{
 };
 use unicode_normalization_alignments::char::{canonical_combining_class, decompose_canonical};
 
-use super::{
-    classes, in_class, is_cjk, known, removed, WordPieceEncoder, Work, ENDED_WORDS, HANGUL,
-    MAX_ADDED, WORK,
-};
+use super::{classes, is_cjk, known, WordPieceEncoder, Work, ENDED_WORDS, HANGUL, MAX_ADDED, WORK};
 use crate::{
     encode_path::EncodePath,
     huggingface::HuggingFaceTokenizer,
     traits::{Encoder, Encoding},
 };
+
+/// Whether `c` is in `class`, a sorted list of inclusive ranges.
+fn in_class(class: &[(u32, u32)], c: char) -> bool {
+    let c = u32::from(c);
+    class
+        .binary_search_by(|&(first, last)| {
+            if last < c {
+                Ordering::Less
+            } else if first > c {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// What `clean_text` removes, by the class of `classes`: NUL, the
+/// replacement character, and the library's control characters (the three
+/// it counts as whitespace apart).
+fn removed(c: char) -> bool {
+    in_class(classes::REMOVED, c)
+}
 
 /// The flags of the normalizer.
 #[derive(Debug, Clone, Copy)]
@@ -829,13 +851,13 @@ fn work_of(ours: &HuggingFaceTokenizer, text: &str) -> Work {
 
 /// The work the encoder spends, counted: text of ASCII reads no table and
 /// runs no general path; a removed character or a whitespace, alone, in a
-/// run or inside a word, is answered by the table without a class search
-/// (the rules did one, and a whitespace in a run one more); a character
-/// whose entry says what it leaves (one of `known::ALONE_IN_RUN` alone in
-/// its run), a syllable and an ideograph run no general path; and in a
-/// general run the table answers the classes of the characters it holds.
-/// A change that brings back such work fails here. It counts work, not
-/// time: what a read of the table costs is the instruction counts' to show.
+/// run or inside a word, is one read of the table and no general run; a
+/// character whose entry says what it leaves (one of `known::ALONE_IN_RUN`
+/// alone in its run), a syllable, an ideograph and a character of a block
+/// the table does not hold run no general path; a character whose
+/// decomposition holds a mark the strip keeps runs one. A change that
+/// brings back such work fails here. It counts work, not time: what a read
+/// of the table costs is the instruction counts' to show.
 #[test]
 fn the_counted_work_is_what_each_kind_of_character_needs() {
     let (_, uncased) = pair(&definition(UNCASED));
@@ -851,8 +873,7 @@ fn the_counted_work_is_what_each_kind_of_character_needs() {
     // Without `clean_text`, a lone whitespace or a character it would
     // remove is answered by the table too.
     for text in ["\u{85}", "\u{a0}", "\u{200b}", "\u{3000}", "x\u{ad}y"] {
-        let work = work_of(&kept, text);
-        assert_eq!((work.general_runs, work.class_searches), (0, 0), "{text:?}");
+        assert_eq!(work_of(&kept, text).general_runs, 0, "{text:?}");
     }
     for ours in [&uncased, &cased] {
         for text in ["", "a", "sixteen bytes ab", english] {
@@ -872,7 +893,6 @@ fn the_counted_work_is_what_each_kind_of_character_needs() {
                 Work {
                     table_reads: chars,
                     general_runs: 0,
-                    class_searches: 0,
                 },
                 "{text:?}"
             );
@@ -880,39 +900,30 @@ fn the_counted_work_is_what_each_kind_of_character_needs() {
     }
     for c in held().filter(|&c| known::entry(c) != Some(known::GENERAL)) {
         let work = work_of(&uncased, &format!("x{c}y"));
-        assert_eq!(
-            (work.general_runs, work.class_searches),
-            (0, 0),
-            "U+{:04X}",
-            u32::from(c)
-        );
+        assert_eq!(work.general_runs, 0, "U+{:04X}", u32::from(c));
     }
     for text in ["\u{d55c}\u{ad6d}\u{c5b4}", "\u{4e2d}\u{6587}", "x\u{ac00}y"] {
-        let work = work_of(&uncased, text);
-        assert_eq!((work.general_runs, work.class_searches), (0, 0), "{text:?}");
+        assert_eq!(work_of(&uncased, text).general_runs, 0, "{text:?}");
     }
-    // A character of a block the table does not hold is itself under every
-    // rule set: no general run and no class search, for it nor for a removed
-    // character between two of them.
+    // A character of a block the table does not hold, alone and with a
+    // removed character between two of them.
     for ours in [&uncased, &cased, &kept] {
         for text in [
             "\u{1230}\u{120b}\u{121d}",
             "\u{1230}\u{200b}\u{120b}\u{ad}\u{121d}",
         ] {
-            let work = work_of(ours, text);
-            assert_eq!((work.general_runs, work.class_searches), (0, 0), "{text:?}");
+            assert_eq!(work_of(ours, text).general_runs, 0, "{text:?}");
         }
     }
     // A sign the table holds that leaves one letter (the angstrom sign), and
-    // one whose decomposition holds starters alone: no general run.
+    // one whose decomposition holds starters alone.
     for text in ["\u{212b}a", "x\u{9cb}\u{9cb}y"] {
-        let work = work_of(&uncased, text);
-        assert_eq!((work.general_runs, work.class_searches), (0, 0), "{text:?}");
+        assert_eq!(work_of(&uncased, text).general_runs, 0, "{text:?}");
     }
     // A character that decomposes to a mark the strip keeps takes the
-    // general run; in it the table answers every class.
+    // general run, which goes on past a removed character.
     let work = work_of(&uncased, "\u{1d15e}\u{200b}\u{e9}\u{301}");
-    assert_eq!((work.general_runs, work.class_searches), (1, 0));
+    assert_eq!(work.general_runs, 1);
 }
 
 #[test]

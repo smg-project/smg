@@ -29,7 +29,6 @@ mod known;
 
 #[cfg(test)]
 use std::cell::{Cell, RefCell};
-use std::cmp::Ordering;
 
 use serde_json::Value;
 use tokenizers::{
@@ -76,19 +75,17 @@ enum Ascii {
 }
 
 /// The work of the encodes of one thread, counted in test builds: the
-/// reads of the table of `known`, the runs the general path normalizes, and
-/// the searches of a character class.
+/// reads of the table of `known` and the runs the general path normalizes.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Work {
     table_reads: usize,
     general_runs: usize,
-    class_searches: usize,
 }
 
 #[cfg(test)]
 thread_local! {
-    static WORK: Cell<Work> = const { Cell::new(Work { table_reads: 0, general_runs: 0, class_searches: 0 }) };
+    static WORK: Cell<Work> = const { Cell::new(Work { table_reads: 0, general_runs: 0 }) };
 }
 
 #[cfg(test)]
@@ -109,30 +106,6 @@ macro_rules! count {
             work.set(counted);
         });
     };
-}
-
-/// Whether `c` is in `class`, a sorted list of inclusive ranges.
-fn in_class(class: &[(u32, u32)], c: char) -> bool {
-    count!(class_searches);
-    let c = u32::from(c);
-    class
-        .binary_search_by(|&(first, last)| {
-            if last < c {
-                Ordering::Less
-            } else if first > c {
-                Ordering::Greater
-            } else {
-                Ordering::Equal
-            }
-        })
-        .is_ok()
-}
-
-/// What `clean_text` removes: NUL, the replacement character, and the
-/// library's control characters (the three it counts as whitespace
-/// apart).
-fn removed(c: char) -> bool {
-    in_class(classes::REMOVED, c)
 }
 
 /// The ideographs `handle_chinese_chars` sets apart (the library's ranges).
@@ -167,7 +140,8 @@ fn is_mark(c: char) -> bool {
 /// What `rules` make of one byte of ASCII: the rules a character beyond
 /// ASCII runs through.
 fn ascii_class(rules: Rules, byte: u8) -> Ascii {
-    if rules.clean_text && removed(char::from(byte)) {
+    let removed = known::entry(char::from(byte)).is_some_and(known::is_removed);
+    if rules.clean_text && removed {
         Ascii::Removed
     } else {
         kept_class(rules, byte)
@@ -565,7 +539,7 @@ impl WordPieceEncoder {
             }
             return next;
         };
-        if entry & !known::CHAR_MASK == known::REMOVED {
+        if known::is_removed(entry) {
             if !self.rules.clean_text {
                 // Kept: a starter with no decomposition and no case, and
                 // no punctuation, which the cut takes as it stands.
@@ -718,9 +692,7 @@ impl WordPieceEncoder {
         if self.rules.clean_text {
             count!(table_reads);
             match known::entry(c) {
-                Some(entry) if entry & !known::CHAR_MASK == known::REMOVED => {
-                    return InRun::Removed
-                }
+                Some(entry) if known::is_removed(entry) => return InRun::Removed,
                 Some(known::SPACE) => return InRun::Ends,
                 Some(_) => return InRun::Joins,
                 None => {}
