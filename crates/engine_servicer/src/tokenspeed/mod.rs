@@ -379,7 +379,10 @@ impl TokenSpeedServicerServer {
         config: TokenSpeedServicerConfig,
         tokenizer: Option<Arc<dyn Tokenizer>>,
     ) -> Result<Self, ServicerError> {
-        config.servicer.validate()?;
+        config.servicer.validate_with_publisher(
+            &config.model.kv_events_endpoint,
+            &config.model.kv_events_replay_endpoint,
+        )?;
         if config.model.model_path.trim().is_empty() {
             return Err(ServicerError::InvalidConfig(
                 "model_path must not be empty".to_string(),

@@ -124,6 +124,25 @@ impl ServicerTls {
         }
     }
 
+    /// A setting whose files are in `dir` and do not exist, for the test
+    /// of a start that is refused before it reads a file.
+    #[cfg(test)]
+    pub(crate) fn with_no_files(dir: &std::path::Path) -> Self {
+        Self::new(
+            PeerTlsFiles {
+                cert_chain: dir.join("chain.pem"),
+                private_key: dir.join("key.pem"),
+                roots: vec![dir.join("roots.pem")],
+                deny_list: None,
+                allow_list: None,
+            },
+            vec![CallerRule::new(
+                "spiffe://example/router",
+                ["/pkg.Engine/Generate"],
+            )],
+        )
+    }
+
     /// The checks a servicer runs before it binds: a client to serve, names
     /// that are rules, full method names, and positive bounds. The first
     /// check that fails names what it read.

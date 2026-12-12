@@ -422,7 +422,10 @@ impl SglangServicerServer {
         managed_config: Option<ManagedConfig>,
     ) -> Result<Self, ServicerError> {
         let invalid = |message: &str| ServicerError::InvalidConfig(message.to_string());
-        config.servicer.validate()?;
+        config.servicer.validate_with_publisher(
+            &config.model.kv_events_endpoint,
+            &config.model.kv_events_replay_endpoint,
+        )?;
         if config.encode_dispatcher.is_some() && config.media_processor.is_some() {
             return Err(invalid(
                 "native media processing cannot be combined with encode disaggregation",

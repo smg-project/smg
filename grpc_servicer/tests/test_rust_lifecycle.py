@@ -1218,6 +1218,55 @@ def test_the_kv_events_draw_keeps_its_block_clear_of_the_excluded_ports(monkeypa
         rust_lifecycle.free_kv_events_endpoint(exclude=(30000,))
 
 
+def test_the_kv_events_default_stays_off_under_the_servicers_tls(caplog):
+    """The default publisher binds every interface and sends the token ids of
+    cached prompts in plain text. Under the servicer's TLS it is left off,
+    said once with the way to turn one on; an explicit configuration is kept
+    as given, and the engine's own reason is said first."""
+    apply = rust_lifecycle.apply_kv_events_default
+    env = "SMG_TEST_SERVICER_KV_EVENTS"
+    under_tls = {"SMG_SERVICER_TLS_CA_CERT_PATHS": "/tls/roots.pem"}
+    built: list[str] = []
+
+    def build(endpoint: str) -> dict[str, str]:
+        built.append(endpoint)
+        return {"publisher": "zmq", "endpoint": endpoint}
+
+    target = types.SimpleNamespace(kv_events_config=None)
+    with caplog.at_level("WARNING", logger=rust_lifecycle.logger.name):
+        assert apply(target, build, env_name=env, environ=under_tls) is None
+    assert target.kv_events_config is None and built == []
+    assert caplog.text.count("KV event publishing left off") == 1
+    assert "the servicer's listener is under TLS (SMG_SERVICER_TLS_CA_CERT_PATHS)" in caplog.text
+    assert "--kv-events-config with an endpoint on this host (ipc://<path>)" in caplog.text
+    # An explicit configuration is the operator's: kept, and nothing is said.
+    caplog.clear()
+    given = {"publisher": "zmq", "endpoint": "ipc:///run/kv-events.sock"}
+    target = types.SimpleNamespace(kv_events_config=given)
+    with caplog.at_level("WARNING", logger=rust_lifecycle.logger.name):
+        assert apply(target, build, env_name=env, environ=under_tls) is None
+    assert target.kv_events_config is given and caplog.text == ""
+    # The opt-out and the engine's own reason come first, as without TLS.
+    with caplog.at_level("INFO", logger=rust_lifecycle.logger.name):
+        assert (
+            apply(types.SimpleNamespace(), build, env_name=env, environ={**under_tls, env: "off"})
+            is None
+        )
+        assert caplog.text == ""
+        assert (
+            apply(
+                types.SimpleNamespace(),
+                build,
+                env_name=env,
+                environ=under_tls,
+                unless=lambda: "no span",
+            )
+            is None
+        )
+    assert "KV event publishing left off: no span" in caplog.text
+    assert "under TLS" not in caplog.text and built == []
+
+
 def test_the_kv_events_default_draws_clear_of_the_targets_grpc_port(monkeypatch):
     """The rule keeps the publishers off the gRPC port the launcher binds
     (``target.port``: SGLang's default is 30000, inside the draw's range) and

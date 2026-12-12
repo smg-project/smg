@@ -505,6 +505,13 @@ TLS_ENVS = (
 )
 
 
+def servicer_tls_given(environ: Mapping[str, str] | None = None) -> list[str]:
+    """The variables of the servicer's TLS that are set, in the order of
+    :data:`TLS_ENVS`: none for a launch that asked for no TLS."""
+    source = os.environ if environ is None else environ
+    return [name for name in TLS_ENVS if source.get(name, "").strip()]
+
+
 def read_servicer_tls(environ: Mapping[str, str] | None = None) -> dict[str, Any] | None:
     """The TLS of the servicer's gRPC listener from the environment, as the
     binding's ``tls`` keyword takes it; ``None`` with no variable set (a plain
@@ -573,8 +580,7 @@ def refuse_servicer_tls(
     that asked for TLS would not be told. Only the Rust servicer reads them
     (:func:`read_servicer_tls`), and ``rust_serves`` says whether this launch
     could have chosen it."""
-    source = os.environ if environ is None else environ
-    given = [name for name in TLS_ENVS if source.get(name, "").strip()]
+    given = servicer_tls_given(environ)
     if not given:
         return
     way_out = (
@@ -885,6 +891,13 @@ def apply_kv_events_default(
     any port is drawn. The draw keeps clear of ``target``'s gRPC port
     (``target.port``) and of ``exclude``, the other ports this process is
     about to bind.
+
+    Under the servicer's TLS (:func:`servicer_tls_given`) no default applies:
+    the default publisher binds every interface, and its events carry the
+    token ids of cached prompts in plain text to any subscriber. That is said
+    once in a warning, with the way to turn a publisher on: an explicit
+    configuration whose endpoint stays on this host, which the Rust server
+    checks when it is built.
     """
     source = os.environ if environ is None else environ
     given = getattr(target, "kv_events_config", None)
@@ -895,6 +908,16 @@ def apply_kv_events_default(
     reason = unless() if unless is not None else None
     if reason:
         logger.info("%s", kv_events_left_off(reason))
+        return None
+    under_tls = servicer_tls_given(source)
+    if under_tls:
+        logger.warning(
+            "KV event publishing left off: the servicer's listener is under TLS (%s), and the "
+            "default publisher binds every interface and sends the token ids of cached "
+            "prompts in plain text; pass --kv-events-config with an endpoint on this host "
+            "(ipc://<path>) to turn the publisher on",
+            under_tls[0],
+        )
         return None
     grpc_port = getattr(target, "port", None)
     config = default(

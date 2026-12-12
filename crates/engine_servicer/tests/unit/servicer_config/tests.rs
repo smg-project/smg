@@ -193,6 +193,72 @@ fn tcp_ipc_base_url_validates_host_port_and_matches_handshake() {
     }
 }
 
+/// Under TLS the engine's KV-event publisher stays on the servicer's host
+/// too: its events carry the token ids of cached prompts in plain text, to
+/// any subscriber. Without TLS such an address is taken, as before.
+#[test]
+fn a_servicer_under_tls_keeps_the_kv_event_publisher_on_its_host() {
+    let mut config =
+        ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", "ipc:///tmp/handshake");
+    config.tls = Some(crate::ServicerTls::with_no_files(std::path::Path::new(
+        "/tls",
+    )));
+
+    for (endpoint, replay_endpoint) in [
+        ("", ""),
+        ("ipc:///tmp/kv-events.sock", ""),
+        ("tcp://127.0.0.1:5557", "tcp://127.0.0.1:5558"),
+        ("tcp://localhost:5557", ""),
+        ("tcp://[::1]:5557", "ipc:///tmp/kv-replay.sock"),
+    ] {
+        config
+            .validate_with_publisher(endpoint, replay_endpoint)
+            .unwrap_or_else(|error| {
+                panic!("{endpoint} with {replay_endpoint} is refused: {error}")
+            });
+    }
+
+    for (endpoint, replay_endpoint, field) in [
+        ("tcp://*:5557", "", "kv_events_endpoint"),
+        ("tcp://0.0.0.0:5557", "", "kv_events_endpoint"),
+        ("tcp://[::]:5557", "", "kv_events_endpoint"),
+        ("tcp://10.0.0.5:5557", "", "kv_events_endpoint"),
+        (
+            "ipc:///tmp/kv-events.sock",
+            "tcp://*:5558",
+            "kv_events_replay_endpoint",
+        ),
+        ("", "tcp://node:5558", "kv_events_replay_endpoint"),
+    ] {
+        match config.validate_with_publisher(endpoint, replay_endpoint) {
+            Err(ServicerError::InvalidConfig(message)) => assert_eq!(
+                message,
+                format!(
+                    "{field} must be ipc://<path> or a loopback tcp:// address when the \
+                     servicer serves under TLS: the publisher sends the token ids of cached \
+                     prompts in plain text"
+                )
+            ),
+            other => panic!("{endpoint} with {replay_endpoint}: {other:?}"),
+        }
+    }
+
+    // The configuration's own checks run with it.
+    let mut no_engines = config.clone();
+    no_engines.engine_count = 0;
+    assert!(matches!(
+        no_engines.validate_with_publisher("", ""),
+        Err(ServicerError::InvalidConfig(message)) if message == "engine_count must be positive"
+    ));
+
+    // With no TLS a publisher on every interface serves subscribers on
+    // other hosts.
+    config.tls = None;
+    config
+        .validate_with_publisher("tcp://*:5557", "tcp://*:5558")
+        .unwrap();
+}
+
 /// Under TLS the engine's wire stays on the servicer's host: it carries the
 /// requests in plain text, and an address another host reaches would be a
 /// way around the listener's rules. Without TLS such an address is taken,

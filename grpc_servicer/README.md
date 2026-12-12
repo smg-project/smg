@@ -1872,6 +1872,13 @@ Under TLS:
   loopback `tcp://` address. It carries requests in plain text, so a
   multi-node layout whose engines dial the servicer over the network is
   refused.
+- The engine's KV event publisher stays on the servicer's host too. Its
+  events carry the token ids of cached prompts in plain text, to any
+  subscriber. So the launcher does not turn the default publisher on (it
+  binds every interface) and logs one warning: a cache-aware router gets no
+  events from this engine. An explicit `--kv-events-config` is kept, and its
+  endpoint must be an `ipc://` path or a loopback `tcp://` address: any other
+  is refused.
 - The planned warm-up does not run: it dials the servicer's own listener with
   no certificate. The launcher logs one warning, and the first use of a prompt
   length during serving compiles then.

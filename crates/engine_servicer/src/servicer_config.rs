@@ -75,8 +75,9 @@ pub struct ServicerConfig {
     /// methods of its rule. `None` serves the plain listener.
     ///
     /// The engine's wire (`ipc_base_url`, `handshake_address`) is plain
-    /// text. With `Some` it stays on this host: an `ipc://` path or a
-    /// loopback `tcp://` address, and any other is refused.
+    /// text, and so is its KV-event publisher. With `Some` they stay on
+    /// this host: an `ipc://` path or a loopback `tcp://` address, and any
+    /// other is refused.
     pub tls: Option<ServicerTls>,
 }
 
@@ -189,6 +190,38 @@ impl ServicerConfig {
                          servicer serves under TLS: the engine's wire is plain text"
                     )));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::validate`], with the engine's KV-event publisher: `endpoint`
+    /// and `replay_endpoint` as the launcher configured them, an empty one
+    /// being none. Every servicer runs this before it binds.
+    ///
+    /// Under TLS the publisher stays on this host, as the engine's wire
+    /// does. Its events carry the token ids of cached prompts in plain
+    /// text, to any subscriber: an address another host reaches would hand
+    /// them to a peer the listener's rules never saw.
+    pub(crate) fn validate_with_publisher(
+        &self,
+        endpoint: &str,
+        replay_endpoint: &str,
+    ) -> Result<(), ServicerError> {
+        self.validate()?;
+        if self.tls.is_none() {
+            return Ok(());
+        }
+        for (field, address) in [
+            ("kv_events_endpoint", endpoint),
+            ("kv_events_replay_endpoint", replay_endpoint),
+        ] {
+            if !address.is_empty() && !stays_on_this_host(address) {
+                return Err(ServicerError::InvalidConfig(format!(
+                    "{field} must be ipc://<path> or a loopback tcp:// address when the \
+                     servicer serves under TLS: the publisher sends the token ids of cached \
+                     prompts in plain text"
+                )));
             }
         }
         Ok(())

@@ -4801,23 +4801,23 @@ fn managed_test_config(role: &str) -> ManagedConfig {
     }
 }
 
-/// A TLS setting whose files are in `dir` and do not exist: one for a start
-/// that is refused before it reads a file.
-fn tls_with_no_files(dir: &std::path::Path) -> crate::ServicerTls {
-    use crate::{CallerRule, PeerTlsFiles, ServicerTls};
-    ServicerTls::new(
-        PeerTlsFiles {
-            cert_chain: dir.join("chain.pem"),
-            private_key: dir.join("key.pem"),
-            roots: vec![dir.join("roots.pem")],
-            deny_list: None,
-            allow_list: None,
-        },
-        vec![CallerRule::new(
-            "spiffe://example/router",
-            ["/sglang.grpc.scheduler.SglangScheduler/Generate"],
-        )],
-    )
+/// Under TLS a KV-event publisher another host reaches is refused before
+/// the servicer reads a file or binds
+/// (`ServicerConfig::validate_with_publisher`).
+#[test]
+fn a_publisher_another_host_reaches_is_refused_under_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = model_info();
+    model.kv_events_endpoint = "tcp://*:5557".to_string();
+    let mut config = config(dir.path(), "tcp://127.0.0.1:29999", model);
+    config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
+    let Err(ServicerError::InvalidConfig(reason)) = SglangServicerServer::start(config) else {
+        panic!("a servicer under TLS starts beside a publisher on every interface");
+    };
+    assert!(
+        reason.starts_with("kv_events_endpoint must be ipc://<path> or a loopback tcp://"),
+        "{reason}"
+    );
 }
 
 /// A language-side worker sends each request's media references on to the
@@ -4828,7 +4828,7 @@ fn a_language_only_worker_refuses_tls() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
     ScriptedDispatcher::new(DispatchAnswer::Encoders).configure(1)(&mut config);
-    config.servicer.tls = Some(tls_with_no_files(dir.path()));
+    config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
     let Err(ServicerError::InvalidConfig(reason)) = SglangServicerServer::start(config) else {
         panic!("a language-only worker under TLS starts");
     };
@@ -4846,7 +4846,7 @@ fn a_language_only_worker_refuses_tls() {
 fn a_managed_pool_refuses_tls() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
-    config.servicer.tls = Some(tls_with_no_files(dir.path()));
+    config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
     let Err(ServicerError::InvalidConfig(reason)) =
         SglangServicerServer::start_managed(config, managed_test_config("decode"))
     else {
