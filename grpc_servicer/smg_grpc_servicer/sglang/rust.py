@@ -102,6 +102,7 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     env_port,
     on_fault_signal,
     servicer_switch,
+    servicer_tls_given,
     shutdown_signal_handler,
     terminate_engine,
 )
@@ -613,6 +614,31 @@ def resolve_multinode_plan(
         handshake_port=resolved_port,
         uses_tcp_transport=True,
     )
+
+
+def refuse_a_tcp_plan_under_tls(
+    plan: MultinodePlan | None, environ: Mapping[str, str] | None = None
+) -> None:
+    """A multi-node attention-DP plan under the servicer's TLS variables is a
+    :class:`ServicerConfigError`, on every node.
+
+    The nodes of such a plan meet on the leader's handshake address over TCP,
+    in plain text, and the requests' token ids cross hosts on it: the
+    listener's TLS covers none of that. The leader's Rust servicer refuses the
+    address when it is built. A follower node starts no servicer, so nothing
+    else would tell it. A plan that keeps the leader on its host's ``ipc://``
+    (pure TP/PP) is not this rule's: no request's bytes leave the servicer's
+    host on the engine's wire."""
+    if plan is None or not plan.uses_tcp_transport:
+        return
+    given = servicer_tls_given(environ)
+    if given:
+        raise ServicerConfigError(
+            f"{given[0]} is set, and multi-node attention DP joins its nodes at "
+            f"{plan.handshake_address} in plain text: the requests' token ids would cross "
+            "hosts outside the servicer's TLS. Unset the variable to serve in plain text, or "
+            "serve the model from one node"
+        )
 
 
 def default_kv_events_json(endpoint: str) -> str:
@@ -1433,6 +1459,8 @@ class SglangLauncher(RustLauncher):
             handshake_port=env_port(self.handshake_port_env),
             excluded_ports=excluded,
         )
+        # Before either path: a follower starts no servicer to refuse it.
+        refuse_a_tcp_plan_under_tls(plan)
         if plan is not None and plan.node_rank > 0:
             return await serve_follower(args, plan)
         try:

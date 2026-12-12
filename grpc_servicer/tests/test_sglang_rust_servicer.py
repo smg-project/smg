@@ -2194,6 +2194,47 @@ def test_serve_follower_off_main_thread_serves_scheduler_metrics(monkeypatch):
     assert "PROMETHEUS_MULTIPROC_DIR" not in os.environ
 
 
+def test_a_multinode_attention_dp_node_is_refused_under_the_servicers_tls(monkeypatch):
+    """Its nodes meet on the leader's handshake over plain TCP, across hosts,
+    which the listener's TLS does not cover. A follower starts no servicer to
+    refuse it, so the launcher does, before it picks the follower's path."""
+    dispatched: list[int] = []
+
+    async def fake_serve_follower(_args, plan):
+        dispatched.append(plan.node_rank)
+        return 0
+
+    monkeypatch.setattr(rust, "serve_follower", fake_serve_follower)
+    for name in rust_lifecycle.TLS_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    follower = _multinode_args(node_rank=1)
+
+    # With no TLS asked for, the follower is dispatched as it was.
+    assert asyncio.run(rust.SglangLauncher().serve(follower)) == 0
+    assert dispatched == [1]
+
+    monkeypatch.setenv(rust_lifecycle.TLS_CERT_PATH_ENV, "/etc/smg/tls/chain.pem")
+    with pytest.raises(rust_lifecycle.ServicerConfigError) as refused:
+        asyncio.run(rust.SglangLauncher().serve(follower))
+    assert dispatched == [1], "the follower's ranks were launched under TLS"
+    message = str(refused.value)
+    assert rust_lifecycle.TLS_CERT_PATH_ENV in message
+    assert "tcp://10.0.0.1:20029 in plain text" in message
+
+    # The leader is refused by the same rule, before its servicer is built. A
+    # plan whose leader keeps to its host's ipc:// (pure TP/PP) is not, and
+    # neither is one node alone.
+    leader = rust.resolve_multinode_plan(_multinode_args())
+    with pytest.raises(rust_lifecycle.ServicerConfigError, match="in plain text"):
+        rust.refuse_a_tcp_plan_under_tls(leader)
+    same_host = rust.resolve_multinode_plan(
+        _multinode_args(node_rank=1, dp_size=1, enable_dp_attention=False)
+    )
+    assert same_host is not None and not same_host.uses_tcp_transport
+    rust.refuse_a_tcp_plan_under_tls(same_host)
+    rust.refuse_a_tcp_plan_under_tls(None)
+
+
 def test_start_bootstrap_server_skips_follower_nodes():
     follower_prefill = _multinode_args(node_rank=1, disaggregation_mode="prefill")
     assert rust.start_bootstrap_server(follower_prefill) is None

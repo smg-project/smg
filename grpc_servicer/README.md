@@ -1875,7 +1875,9 @@ Under TLS:
 - The engine's wire stays on the servicer's host: an `ipc://` path or a
   loopback `tcp://` address. It carries requests in plain text, so a
   multi-node layout whose engines dial the servicer over the network is
-  refused.
+  refused. SGLang's multi-node attention DP is such a layout, and the
+  launcher refuses it on every node: a follower node starts no servicer,
+  and would dial the leader in plain text.
 - The engine's KV event publisher stays on the servicer's host too. Its
   events carry the token ids of cached prompts in plain text, to any
   subscriber. So the launcher does not turn the default publisher on (it
