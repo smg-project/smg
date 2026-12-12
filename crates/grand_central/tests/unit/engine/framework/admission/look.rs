@@ -11,7 +11,10 @@ use super::{
     load_limit, room_holding, BandEntries, Hold, LoadLimitRule, Part, Room, COUNT_ONLY, FIRST,
 };
 use crate::{
-    engine::framework::admission::{booked::Left, BandTerms},
+    engine::framework::admission::{
+        booked::{Left, DECODES},
+        BandTerms,
+    },
     stages::cost_terms::CostTerm,
     tracking::{
         dispatch_credit::{DispatchCredit, SentSettings},
@@ -125,4 +128,54 @@ fn a_restate_inside_the_look_leaves_the_send_it_moves_counted() {
     };
     assert_eq!(room.load_limits.put_out(arrival, FIRST, 0), None);
     assert_eq!(room.first().0, 10.0, "the send, restated, and the victim");
+}
+
+/// A decode's credit is what a count of sends holds of it: under 2^31 tokens.
+#[test]
+fn a_decode_is_credited_no_more_than_its_count_holds() {
+    let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, None);
+    let room = room_holding(putting_out(), |_| vec![rule], 1);
+    let load_limits = &room.load_limits;
+    let list = load_limits.put_out_list().expect("a right is stated");
+    let listed = list.list(whole(1), FIRST | DECODES, -50).expect("listed");
+    load_limits.sent_listed(&listed, Side::Decode, Some(1 << 31));
+    assert_eq!(load_limits.frees(&listed, 1), [1, (1 << 31) - 1, 0]);
+}
+
+/// A listed pair's decode grows from 1 token to 2 inside the first look, under a ceiling of 12
+/// that 9 other tokens share. The first look reads 10, and the new credit of 2 would put the
+/// pair out for an arrival of 4 that its end leaves at 13: the second look reads the 11 behind
+/// the credit, and keeps the pair.
+#[test]
+fn a_decode_that_grows_inside_the_look_is_judged_by_the_counts_behind_its_credit() {
+    let rule = LoadLimitRule {
+        role: "decode",
+        pool: 1,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 12.0, None)
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(putting_out(), |_| vec![rule], 1)));
+    let start = Instant::now();
+    let (workers, loads) = (
+        (&room.workers, &*room.ids, None),
+        room.loads(&[(0, 0)], start),
+    );
+    let load_limits = &room.load_limits;
+    room.admitted
+        .staffed(load_limits, 1, workers, Some(&loads), &room.clock, start);
+    let list = load_limits.put_out_list().expect("a right is stated");
+    assert!(load_limits.book(whole(9), DECODES), "the others");
+    assert!(load_limits.book(whole(1), DECODES), "the pair's decode");
+    let listed: &'static _ = Box::leak(Box::new(
+        list.list(whole(1), FIRST | DECODES, -50).expect("listed"),
+    ));
+    load_limits.sent_listed(listed, Side::Decode, Some(1));
+    let grows = move || {
+        assert!(
+            room.load_limits.book(whole(1), DECODES),
+            "the decode's growth"
+        );
+        room.load_limits.sent_listed(listed, Side::Decode, Some(2));
+    };
+    AT_THE_LOOK.with(|step| *step.borrow_mut() = Some(Box::new(grows)));
+    assert_eq!(load_limits.put_out(whole(4), DECODES, 0), None);
 }

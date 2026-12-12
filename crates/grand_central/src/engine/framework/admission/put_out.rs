@@ -45,7 +45,7 @@ use super::{
     booked::{Booked, Left, Under, DECODES, FIRST},
     fits, percent_of, weighted, BandEntries, Exact, LoadLimitRule, LoadLimits, Part, WAITS,
 };
-use crate::tracking::lease::Side;
+use crate::tracking::{lease::Side, rank_credit::SendSize};
 
 /// How many locks a list stands under: a listing takes the one of its
 /// turn, so listings that come together take different ones.
@@ -805,7 +805,8 @@ impl LoadLimits {
             return;
         };
         if pool == DECODES {
-            listed.decode_tokens.store(tokens, Relaxed);
+            let held = SendSize::stated(tokens).tokens();
+            listed.decode_tokens.store(held, Relaxed);
         } else if pool == FIRST && self.sized() {
             listed
                 .uncached
@@ -934,23 +935,35 @@ impl LoadLimits {
             return None;
         }
         let level = self.hold.entries.level_of(band);
-        let lacks = if self.sized() {
-            let part = Left(part);
-            self.lacks(list, Under { part, level }, pools)
-        } else {
-            self.lacks(list, Under { part, level }, pools)
+        let look = || {
+            if self.sized() {
+                let part = Left(part);
+                self.lacks(list, Under { part, level }, pools)
+            } else {
+                self.lacks(list, Under { part, level }, pools)
+            }
         };
+        let lacks = look();
         // By reference: the record is four lacks wide, and each listed
         // request reads it.
         let mut limits = self.rules.iter().zip(&lacks);
         if limits.any(|(rule, lack)| lack.stands() && !ends_free(rule)) {
             return None;
         }
+        let ends_with = |lacks: &[Lack; RULES], gone: &[[i64; 3]; RULES]| {
+            lacks
+                .iter()
+                .zip(gone)
+                .all(|(lack, gone)| lack.ends_with(*gone))
+        };
         let serves = |listed: &Listed| {
-            let limits = self.rules.iter().zip(&lacks);
-            limits
-                .into_iter()
-                .all(|(rule, lack)| lack.ends_with(self.frees(listed, rule.pool)))
+            let mut gone = [[0; 3]; RULES];
+            for (gone, rule) in gone.iter_mut().zip(self.rules.iter()) {
+                *gone = self.frees(listed, rule.pool);
+            }
+            // The request's credit is read ahead of the counts the second look reads: a part
+            // that grew since the first look is in both, never in the credit alone.
+            ends_with(&lacks, &gone) && ends_with(&look(), &gone)
         };
         let out = list.put_out(floor, band, serves)?;
         if out.named.is_none() {
