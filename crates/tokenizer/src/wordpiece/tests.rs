@@ -827,7 +827,8 @@ fn work_of(ours: &HuggingFaceTokenizer, text: &str) -> Work {
 
 /// The work the encoder spends, counted: text of ASCII reads no table and
 /// runs no general path; a removed character or a whitespace, alone, in a
-/// run or inside a word, is one read of the table and no general run; a
+/// run or inside a word, is one read of the table (through either of its
+/// accessors) and no general run; a
 /// character whose entry says what it leaves (one of `known::ALONE_IN_RUN`
 /// alone in its run), a syllable, an ideograph and a character of a block
 /// the table does not hold run no general path; a character whose
@@ -900,6 +901,33 @@ fn the_counted_work_is_what_each_kind_of_character_needs() {
     // general run, which goes on past a removed character.
     let work = work_of(&uncased, "\u{1d15e}\u{200b}\u{e9}\u{301}");
     assert_eq!(work.general_runs, 1);
+    // Every read of the table, by kind. Under the strip and the lowercase a
+    // character the table answers is one read. Without the lowercase the
+    // cut reads the class of punctuation of what it is handed, so a
+    // character the table holds is read twice: once for its entry, once in
+    // the cut. A decomposition of starters reads the class of mark of each
+    // part and the cut each part it keeps; a general run reads, for each
+    // character, whether it ends the run, and for each part of the
+    // decomposition the class of mark and, where it is kept, punctuation.
+    let reads = [
+        (&uncased, "\u{e9}", 1),
+        (&uncased, "\u{e9}\u{e9}\u{e9}\u{e9}", 4),
+        (&uncased, "\u{2014}", 1),
+        (&uncased, "\u{1230}", 1),
+        (&uncased, "\u{4e2d}", 1),
+        (&uncased, "\u{ac00}", 1),
+        (&uncased, "x\u{9cb}y", 5),
+        (&uncased, "\u{1d15e}\u{200b}\u{e9}\u{301}", 12),
+        (&kept, "\u{1d15e}\u{200b}\u{e9}\u{301}", 11),
+        (&cased, "\u{e9}", 2),
+        (&cased, "\u{e9}\u{e9}\u{e9}\u{e9}", 8),
+        (&cased, "\u{2014}", 2),
+        (&cased, "\u{1230}", 1),
+        (&cased, "\u{1d15e}\u{200b}\u{e9}\u{301}", 7),
+    ];
+    for (ours, text, table_reads) in reads {
+        assert_eq!(work_of(ours, text).table_reads, table_reads, "{text:?}");
+    }
 }
 
 #[test]

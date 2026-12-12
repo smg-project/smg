@@ -141,6 +141,13 @@ macro_rules! count {
     };
 }
 
+/// Counts one read of the table of `known` (through either accessor), in
+/// test builds.
+#[cfg(test)]
+fn count_table_read() {
+    count!(table_reads);
+}
+
 /// The ideographs `handle_chinese_chars` sets apart (the library's ranges).
 fn is_cjk(c: char) -> bool {
     matches!(
@@ -564,7 +571,6 @@ impl WordPieceEncoder {
             return text.len();
         };
         let next = at + c.len_utf8();
-        count!(table_reads);
         let Some(entry) = known::entry(c) else {
             // Itself under every rule, but an ideograph or a syllable.
             if is_cjk(c) || HANGUL.contains(&u32::from(c)) {
@@ -728,7 +734,6 @@ impl WordPieceEncoder {
     /// or a whitespace, and that it is no ideograph.
     fn in_run(&self, c: char) -> InRun {
         if self.rules.clean_text {
-            count!(table_reads);
             match known::entry(c) {
                 Some(entry) if known::is_removed(entry) => return InRun::Removed,
                 Some(known::SPACE) => return InRun::Ends,

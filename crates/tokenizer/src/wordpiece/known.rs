@@ -161,6 +161,8 @@ pub(super) fn classes_of(c: char) -> Option<u32> {
 /// The entry of `c` with its classes, where the table holds its block.
 #[inline(always)]
 fn raw_entry(c: char) -> Option<u32> {
+    #[cfg(test)]
+    super::count_table_read();
     let c = u32::from(c);
     // A block below 0x1100: a `char` is at most U+10FFFF.
     let block = (c >> 8) as usize;
