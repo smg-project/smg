@@ -74,6 +74,12 @@ fn prepared_encoder_requires_a_grpc_capable_url() {
                 && !url.starts_with("https://"),
             "{url}: {result:?}"
         );
+        if result.is_ok() {
+            let mut keyed = config;
+            keyed.api_key = Some("worker-secret".to_owned());
+            let error = ConfigValidator::validate(&keyed).expect_err("the encoder dials gRPC");
+            assert!(error.to_string().contains("authenticated TLS"), "{error}");
+        }
     }
 }
 
@@ -2857,42 +2863,31 @@ fn test_validate_empty_urls_allowed_without_service_discovery() {
 }
 
 #[test]
-fn test_validate_grpc_with_model_path() {
-    let mut config = RouterConfig::new(
-        RoutingMode::Regular {
-            worker_urls: vec!["grpc://worker:50051".to_string()],
+fn startup_accepts_plain_grpc_only_without_a_worker_key() {
+    let config = |url: &str| RouterConfig {
+        connection_mode: ConnectionMode::Grpc,
+        model_path: Some("meta-llama/Llama-3-8B".to_owned()),
+        mode: RoutingMode::Regular {
+            worker_urls: vec![url.to_owned()],
         },
-        PolicyConfig::Random,
-    );
+        ..RouterConfig::default()
+    };
+    let mut plain = config("grpc://worker:50051");
+    ConfigValidator::validate(&plain).expect("unkeyed gRPC");
+    plain.api_key = Some("worker-secret".to_owned());
+    let error = ConfigValidator::validate(&plain).expect_err("a key on plaintext gRPC");
+    assert!(error.to_string().contains("authenticated TLS"), "{error}");
+    assert!(!error.to_string().contains("worker-secret"));
 
-    config.connection_mode = ConnectionMode::Grpc;
-    config.model_path = Some("meta-llama/Llama-3-8B".to_string());
-
-    let result = ConfigValidator::validate(&config);
-    assert!(result.is_ok());
-}
-
-/// A gRPC worker over TLS is refused at start-up, by name and with the
-/// reason, rather than at its first call.
-#[test]
-fn test_validate_grpcs_worker_url_is_refused() {
-    let mut config = RouterConfig::new(
-        RoutingMode::Regular {
-            worker_urls: vec!["grpcs://worker:50051".to_string()],
-        },
-        PolicyConfig::Random,
-    );
-
-    config.connection_mode = ConnectionMode::Grpc;
-    config.model_path = Some("meta-llama/Llama-3-8B".to_string());
-
-    let error = ConfigValidator::validate(&config).expect_err("grpcs:// is refused");
-    let text = error.to_string();
+    let tls = config("grpcs://worker:50051");
+    let text = ConfigValidator::validate(&tls)
+        .expect_err("unsupported TLS")
+        .to_string();
     assert!(
         text.contains("grpcs:// workers are not supported"),
         "{text}"
     );
-    assert!(text.contains("use grpc://"), "{text}");
+    assert!(!text.contains("use grpc://"), "{text}");
 }
 
 #[test]

@@ -1489,10 +1489,8 @@ impl BasicWorker {
     /// guard lets the replacement retry (and signal under its own revision) if
     /// that handshake fails.
     fn adopt_backend_client_from(&self, other: &BasicWorker) {
-        // A transport or runtime change means a different wire protocol, a
-        // base address change another engine, and a replacement that arrived
-        // with its own client keeps it.
-        if self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
+        if self.metadata.spec.check_key().is_err()
+            || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
             || self.metadata.base_url() != other.metadata.base_url()
             || self.engine_connection.load_full().get().is_some()

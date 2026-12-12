@@ -15,16 +15,17 @@ use smg_worker::{
         WorkerJob, WorkerJobAsker, WorkerRegistrationMode,
     },
     worker::{HealthCheckConfig, WorkerSpec, WorkerUpdateRequest},
-    workflow::{startup_attempts, DETECT_CONNECTION_MODE_STEP},
+    workflow::{startup_attempts, DetectConnectionModeStep, DETECT_CONNECTION_MODE_STEP},
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 use tonic::Status;
-use wfaas::{BackoffStrategy, StepId};
+use wfaas::{BackoffStrategy, StepExecutor, StepId, WorkflowContext, WorkflowInstanceId};
 
 use super::{
     super::{tests::grpc_engine, Discovery, DiscoverySettings},
-    ClientTls, Jobs, Members, MembershipWriter, Objects, Registration, RegistrationSettings,
-    StartTiming, WorkerKind, WorkflowId, ENDED_RUN_KEPT, WORKER_REGISTRATION_WORKFLOW,
+    probed, ClientTls, Jobs, Members, MembershipWriter, Objects, Registration,
+    RegistrationSettings, StartTiming, WorkerKind, WorkflowId, ENDED_RUN_KEPT,
+    WORKER_REGISTRATION_WORKFLOW,
 };
 use crate::{
     service::{
@@ -156,6 +157,131 @@ fn found(url: &str) -> WorkerJob {
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Discovery,
         expected_pool_tls_digest: None,
+    }
+}
+
+const WORKER_KEY: &str = "discovery-key";
+
+#[tokio::test]
+async fn a_replica_with_a_key_refuses_an_existing_plain_grpc_worker() {
+    use crate::engine::WireModes;
+
+    let (url, _stop, _engine) = grpc_engine("served").await;
+    let local = FoundDial {
+        credential: Some(WORKER_KEY.to_owned()),
+        ..FoundDial::default()
+    };
+    let (store, objects, _writer) = door_of(true, local);
+    let facts = WorkerFacts {
+        key: url.clone(),
+        engine: url.clone(),
+        models: vec!["served".to_owned()],
+        dp_size: 1,
+        wire_modes: WireModes::GRPC,
+        engine_kind: "vllm".to_owned(),
+        ..WorkerFacts::default()
+    };
+    let maker = Registrant::provider("discovery", &url).expect("a discovery row");
+    objects
+        .upsert(&store, facts, maker)
+        .expect("the worker row");
+    let worker = objects.registry().get_by_url(&url).expect("a worker");
+    assert_eq!(worker.api_key().map(String::as_str), Some(WORKER_KEY));
+    assert!(worker.engine_connection().await.is_err());
+    assert!(worker.engine_connector().is_none());
+}
+
+#[tokio::test]
+async fn discovery_refuses_a_key_on_plain_grpc_before_queueing_the_job() {
+    let (_store, jobs) = host(true, ENDED_RUN_KEPT);
+    for (url, mode) in [
+        ("grpc://engine:50051", ConnectionMode::Http),
+        ("http://engine:50051", ConnectionMode::Grpc),
+    ] {
+        let mut spec = WorkerSpec::new(url);
+        spec.connection_mode = mode;
+        spec.api_key = Some(WORKER_KEY.to_owned());
+        let error = jobs
+            .queue()
+            .add_worker(
+                spec,
+                WorkerRegistrationMode::Upsert,
+                WorkerJobAsker::Discovery,
+            )
+            .await
+            .expect_err("no registration");
+        assert!(error.contains("authenticated TLS"), "{error}");
+        assert!(!error.contains(WORKER_KEY));
+    }
+}
+
+async fn keyed_probe(jobs: Arc<Jobs>, url: &str) -> Result<ConnectionMode, String> {
+    let mut spec = WorkerSpec::new(url);
+    spec.api_key = Some(WORKER_KEY.to_owned());
+    let mut data = Registration::new(
+        probed(spec),
+        WorkerRegistrationMode::Upsert,
+        jobs,
+        WorkerJobAsker::Discovery,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    DetectConnectionModeStep
+        .execute(&mut context)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(context.data.connection_mode.expect("detected protocol"))
+}
+
+#[tokio::test]
+async fn a_keyed_grpc_probe_refuses_plaintext_even_when_the_engine_answers() {
+    let (url, _stop, _engine) = grpc_engine("served").await;
+    let (_store, jobs) = host(true, ENDED_RUN_KEPT);
+    let error = keyed_probe(Arc::clone(&jobs), &url)
+        .await
+        .expect_err("plaintext");
+    assert!(error.contains("authenticated TLS"), "{error}");
+    assert!(!error.contains(WORKER_KEY));
+    let bare = url.trim_start_matches("grpc://");
+    let error = keyed_probe(jobs, bare).await.expect_err("plaintext");
+    assert!(!error.contains(WORKER_KEY));
+}
+
+#[tokio::test]
+async fn the_first_http_probe_sends_a_key_only_to_an_explicit_http_worker() {
+    use std::sync::mpsc;
+
+    use axum::{http::HeaderMap, Router};
+
+    let (_store, jobs) = host(true, ENDED_RUN_KEPT);
+    for (scheme, grpc) in [("", true), ("", false), ("http://", false)] {
+        let (sent, received) = mpsc::channel();
+        let app = Router::new().fallback(move |headers: HeaderMap| {
+            let _ = sent.send(headers.contains_key("authorization"));
+            async move {
+                if grpc {
+                    [("grpc-status", "12")]
+                } else {
+                    [("content-type", "text/plain")]
+                }
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let address = listener.local_addr().expect("the address");
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            axum::serve(listener, app).await.expect("the probe server");
+        });
+        let result = keyed_probe(Arc::clone(&jobs), &format!("{scheme}{address}")).await;
+        if grpc {
+            let error = result.expect_err("a gRPC answer");
+            assert!(!error.contains(WORKER_KEY));
+        } else {
+            assert_eq!(result, Ok(ConnectionMode::Http));
+        }
+        let expected = !scheme.is_empty();
+        assert_eq!(received.try_recv(), Ok(expected));
+        assert!(received.try_iter().all(|key| key == expected));
     }
 }
 

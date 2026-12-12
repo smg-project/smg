@@ -23,6 +23,7 @@ use smg_worker::{
     identity::{
         basic::{merge_labels, worker_to_info, Worker, WorkerType},
         endpoint::Endpoint,
+        metadata::check_worker_key,
     },
     jobs::{queue::QueueJob, WorkerJobAsker},
     labels::has_control_character,
@@ -163,6 +164,8 @@ fn validate_spec(spec: &WorkerSpec) -> Result<(), WorkerServiceError> {
     if let Some(refusal) = control_character_refusal(strings) {
         return Err(bad_request(refusal));
     }
+    spec.check_key()
+        .map_err(|why| bad_request(why.to_owned()))?;
     validate_labels(&spec.labels)?;
     validate_cost(spec.cost)?;
     validate_health(&spec.health)?;
@@ -1122,6 +1125,9 @@ impl WorkerService {
             refuse_discovery_owned(worker.as_ref())?;
         }
         validate_update(&update)?;
+        let mode = worker.as_ref().map(|worker| *worker.connection_mode());
+        check_worker_key(&url, mode, update.api_key.is_some())
+            .map_err(|why| bad_request(why.to_owned()))?;
         if let (Some(labels), Some(worker)) = (&update.labels, &worker) {
             validate_merged_labels(&worker.metadata().spec.labels, labels)?;
         }

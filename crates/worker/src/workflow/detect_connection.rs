@@ -27,9 +27,9 @@ use crate::{
 
 /// Detects the connection mode (HTTP or gRPC).
 ///
-/// Explicit URL schemes are honored. For bare host:port URLs, probes both
-/// protocols in parallel and HTTP takes priority if both succeed. An HTTP
-/// worker also gets its HTTP version resolved here (see `HttpVersionPolicy`).
+/// At a bare address, probe both protocols in parallel and prefer HTTP.
+/// If a key is configured, probe only HTTP there and withhold the key.
+/// The HTTP probe also selects the HTTP version.
 /// It does not detect the worker's runtime.
 pub struct DetectConnectionModeStep;
 
@@ -74,9 +74,10 @@ async fn probe_http<H: WorkflowHost>(
         config.http_pool.http2,
         host.registration_settings().upstream_http2,
     );
-    // The worker's key rides on the probe, as on every later request to the
-    // worker: an engine whose health route asks for it answers.
-    let key = config.api_key.as_deref();
+    let key = config
+        .api_key
+        .as_deref()
+        .filter(|_| ConnectionMode::from_url(&config.url) == Some(ConnectionMode::Http));
     let expected_digest = data.expected_pool_tls_digest;
     match policy {
         HttpVersionPolicy::Fixed(http2) => {
@@ -164,7 +165,15 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             .timeout_secs
             .unwrap_or_else(|| host.registration_settings().health_check_timeout_secs);
 
-        let connection_mode = if let Some(connection_mode) = ConnectionMode::from_url(&url) {
+        config
+            .check_key()
+            .map_err(|reason| WorkflowError::StepFailed {
+                step_id: StepId::new(DETECT_CONNECTION_MODE_STEP),
+                message: reason.to_owned(),
+            })?;
+        let mode = ConnectionMode::from_url(&url)
+            .or_else(|| config.api_key.is_some().then_some(ConnectionMode::Http));
+        let connection_mode = if let Some(connection_mode) = mode {
             let result = match connection_mode {
                 ConnectionMode::Http => {
                     match probe_http(host.as_ref(), &context.data, timeout).await {
