@@ -60,8 +60,7 @@ pub use framework::{
     AloneProfile, Binding, DecisionScope, DrawUnit, EncodeItems, EncodePlaced, EncodePool,
     EncoderFacts, Engine, Filter, FirstPartners, FirstPartnersError, InTheWay, NotAlone, PairPools,
     PairTable, PairTableError, Picker, Place, Plan, PoolRows, PoolWord, Profile, ScoreFront,
-    ScoreSpread, Scorer, Scratch, Shortlist, TieBand, WeightedScorer, WorkerReads, DRAW_BOUND,
-    DRAW_FROM,
+    ScoreSpread, Scorer, Scratch, Shortlist, TieBand, WeightedScorer, DRAW_BOUND, DRAW_FROM,
 };
 #[cfg(feature = "in-process")]
 pub use in_process::encode::EncodeLists;
@@ -99,6 +98,8 @@ pub use in_process::request_hold::RequestHold;
 pub use in_process::start::WorkerData;
 #[cfg(feature = "in-process")]
 pub use in_process::unplaced::{Declined, GivenUp, Refusal, Turn, Unplaced};
+#[cfg(feature = "follower")]
+pub use in_process::{ByHost, WithoutController};
 #[cfg(feature = "in-process")]
 pub use in_process::{
     InProcess, LendsLists, SpecHandle, WorkerLists, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
@@ -119,16 +120,3 @@ pub use view::{
     TEXT_BYTES_PER_TOKEN,
 };
 pub use warm_up::{WarmUpRule, WarmUpState};
-
-#[cfg(feature = "in-process")]
-impl crate::document::AppliedSpec {
-    /// [`Engine::worker_reads`] with this gateway spec's headers and routing key sources.
-    #[must_use]
-    pub fn worker_reads(&self) -> WorkerReads {
-        self.engine().worker_reads_for_view(
-            self.view_headers().next().is_some(),
-            self.names_key_source(),
-            self.names_target(),
-        )
-    }
-}

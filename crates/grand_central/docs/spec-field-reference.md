@@ -152,6 +152,7 @@ Every scorer has a `weight` setting: a number above 0, `1` by default.
 | `consistent-hash` | `prefix_tokens` | integer | 1 or above | Unset | The depth at which a request with no routing key is keyed by its prefix, in tokens. |
 | `consistent-hash` | `bounded_load.factor` | number | 1 or above | `1.25` | The relative part of the bounded-load rule. |
 | `consistent-hash` | `bounded_load.abs_margin` | integer | 0 or above | `10` | The absolute part of the bounded-load rule, in requests. |
+| `consistent-hash` | `session_key_keeps_overloaded_owner` | boolean | `true` requires a lone ring without `prefix_tokens` or `bounded_load` and a bare `best` | `true` where allowed, otherwise `false` | While the binding steers, a session key can [keep its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto). |
 | `resident-work` | `request_tokens` | integer | 0 or above | Required | What one request adds to a worker's resident tokens. |
 | `least-cost` | `terms` | map of value name to coefficient | At least one; no coefficient of 0; each from -1e15 to 1e15 | Required | The fields whose weighted sum is a worker's cost. |
 | `least-cost` | `margin` | number, or a map of `absolute` and `relative` | `absolute` 0 to 1e15; `relative` 0 to 1e6 | `0` | How far above the least cost a worker still ties for the top score. |
@@ -232,9 +233,14 @@ Every other load limit refuses it.
 | `reserved_share` | number | 0 to under 1; a scheduler's shares sum under 1; above 0 only where another queue's band lies under the queue | `0` | The share of every load limit's ceiling that the bands under the queue leave free, but for a starved ticket. |
 | `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age at which the first waiting request of the queue's bands is tried ahead of every higher band, against each load limit's whole ceiling. |
 | `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`; each but `fifo` needs `starvation_threshold_ms` | `fifo` | Which waiting request of a band goes next: the first, the earliest that fits, the tightest fit, the smallest that fits, or the next tenant's earliest that fits. |
-| `can_preempt` | boolean | `true` only where another queue's band lies under the queue | `false` | Whether a request of the queue's bands that would wait puts one placed request of a lower band out, before that request's first data frame. |
+| `can_preempt` | boolean | `true` only where a queue under the queue writes `preemptible: before_first_byte` or `always` | `false` | Whether a request of the queue's bands that would wait evicts one placed request of a lower queue, as far as that queue's `preemptible` reaches. |
+| `preemptible` | string | `never`, `before_first_byte` or `always`; without effect where no queue over the queue writes `can_preempt: true` | `never` | How far an eviction reaches into the queue's requests. One whose client received nothing waits again, first among those of its queue. Under `always` any other ends with an error. |
 
 A request whose band no queue takes is never held.
+
+Under a controller a queue's `never` holds, and its other two values act alike: a request is evicted before its first byte alone, and ends.
+An SMG gateway does not put a request back yet: it answers 503, and it reads `always` as `before_first_byte`.
+
 A queue that states no `priority` is the top queue: it takes every band above the other queues.
 One queue at most leaves it out.
 A queue that states its `size` and `timeout_ms` alone reserves nothing, does not age, and its order is `fifo`.
@@ -243,12 +249,14 @@ A queue that states its `size` and `timeout_ms` alone reserves nothing, does not
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `by` | string | `tenant` or `admission` | `tenant` | Whose budget the limit is. |
+| `shared` | boolean | `false` or `true` | `false` | Each tenant has its own budget. Set `true` for one budget across the admission. |
+| `by` | string | `tenant` or `admission` | Unset | Deprecated for one release. Use `shared: false` for `tenant` and `shared: true` for `admission`. A limit cannot set both keys. |
 | `requests_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in requests a minute. |
 | `tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in tokens of every kind together a minute. |
 | `uncached_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in uncached input tokens a minute: the part of a prompt that the worker computes. |
 | `cached_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in cached input tokens a minute: the part of a prompt that the worker takes from its cache. |
 | `output_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in output tokens a minute: the tokens of the answer. |
+| `input_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in input tokens a minute: the whole prompt, cached or not. |
 | `burst_s` | integer | 1 to 60 | `60` | The seconds of each amount that a limit's counter holds: what bounds a burst. |
 | `mode` | string | `count-only` or `enforce` | `count-only` | Whether the limit refuses, or only judges and counts. |
 | `refusal` | map | See [below](#refusal); the limits in `enforce` of one admission that state one amount answer alike | Status 429 and no header | How a request over the limit's budget is answered. |
@@ -348,6 +356,8 @@ A binding's `match.tenant` and each of its `canary.tenants` must be listed by th
 | `waiting_requests` | null | A number is refused | Unset | Kept only so that a number written here is refused, with the field's path. |
 | `token_usage` | null | A number is refused | Unset | Kept only so that a number written here is refused, with the field's path. |
 | `shed_when_all_vetoed` | boolean | | `false` | Whether to refuse with 503 when every usable worker is over its thresholds, instead of falling back. |
+
+A block with `enabled` or `shed_when_all_vetoed` true is refused where a profile that can decide the binding's requests does not list `not-overloaded`.
 
 ### `bindings[].canary`
 

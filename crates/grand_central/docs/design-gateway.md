@@ -110,7 +110,9 @@ request ──> route (HTTP or gRPC, any family)
   The route's own test is asked before that word is said, as classic asks it.
 
   A pair the policy spec in force binds no pair plan for is refused with a 501 under the code `no_policy_plan_for_model`, with no retry hint.
+  Its text says one sentence more: where a pair's binding of the model stands behind a single binding that matches it, write the pair's binding first.
   The start's warning names that family too.
+  An encode request that the spec binds no encode plan for is refused the same way, and its text says that sentence of an `epd` binding.
 
   A model with no worker on a side, or with no pair that shares a transfer protocol, is answered for that ahead of the engine, as under classic.
   A pair the engine declined under any other name is answered as classic answers a policy that picked nobody.
@@ -461,7 +463,7 @@ The bar for that change:
 | `--grand-central on\|off` | who decides, for the whole process; default `off` |
 | `--policy-spec FILE` | run this document in place of the one the routing flags mean |
 | `--print-policy-spec` | print the document the routing flags mean, as a gateway's own process runs it, and exit. A controller refuses some prefix rings of it, or keys them short (section 3.3) |
-| `--check-policy-spec` | beside `--policy-spec FILE`: check that document as a start under this command line checks it, say the result and what a request reads under each profile, and exit |
+| `--check-policy-spec` | Checks `--policy-spec FILE` as startup would, lists each profile's stages on success, then exits. |
 
 The first three came back with the change (decision 9), and the fourth came later.
 No released version has them.

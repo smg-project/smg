@@ -816,6 +816,7 @@ fn the_amount_a_counted_limit_lacked_crosses_beside_each_outcome() {
         LimitAmount::OutputTokens,
         LimitAmount::UncachedTokens,
         LimitAmount::CachedTokens,
+        LimitAmount::InputTokens,
     ];
     for decision in outcomes {
         let said = |lacked: Option<LimitAmount>| {
@@ -1006,6 +1007,7 @@ fn a_shed_keeps_the_name_a_limit_refuses_a_request_under() {
         Some(decision::LimitAmount::OutputTokens),
         Some(decision::LimitAmount::UncachedTokens),
         Some(decision::LimitAmount::CachedTokens),
+        Some(decision::LimitAmount::InputTokens),
     ] {
         let limited = Shed {
             reason: ShedReason::FlowLimit,
@@ -1031,7 +1033,8 @@ fn a_shed_keeps_the_name_a_limit_refuses_a_request_under() {
 
 /// A shed whose amount this build does not know is read, with no amount.
 /// A newer controller's word for a budget costs an older host that word
-/// alone: the limit's answer stands.
+/// alone: the limit's answer stands. The number is the one past this
+/// build's newest amount, as an older build meets the newest.
 #[test]
 fn a_shed_whose_amount_this_build_does_not_know_reads_none() {
     let limited = Shed {
@@ -1047,7 +1050,10 @@ fn a_shed_whose_amount_this_build_does_not_know_reads_none() {
     let Some(Outcome::Shed(sent)) = &mut wire.outcome else {
         panic!("a shed");
     };
-    sent.amount = 99;
+    let known = |number: &i32| proto::LimitAmount::try_from(*number).is_ok();
+    sent.amount = (0..)
+        .find(|number| !known(number))
+        .expect("a number past them");
     let read = match decided(&wire, Instant::now()).expect("a shed").decision {
         Decision::Shed(shed) => shed,
         other => panic!("a shed, got {other:?}"),

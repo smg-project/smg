@@ -5,6 +5,158 @@
 use super::*;
 
 #[test]
+fn profile_rows_keep_stage_names_in_order_and_omit_parameters() {
+    let spec: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "profiles": {
+                "team\none": {
+                    "filter": ["healthy", {"local-filter": {"limit": 9}}],
+                    "score": [{"price": {"unit": 7}}, {"least-load": {"weight": 2}}, "price"],
+                    "pick": {"best": {"sample": 4}}
+                },
+                "plain": {"pick": {"local\"pick": {"size": 3}}}
+            }
+        }"#,
+    )
+    .expect("a document with host stages");
+
+    let rows: Vec<_> = spec.profile_stage_rows().collect();
+    assert_eq!(
+        rows,
+        [
+            r#""plain": filter=[] score=[] pick="local\"pick""#,
+            r#""team\none": filter=["healthy", "local-filter"] score=["price", "least-load", "price"] pick="best""#,
+        ]
+    );
+}
+
+#[test]
+fn the_ring_preserves_both_overload_settings_and_omits_only_an_unset_one() {
+    let key = "session_key_keeps_overloaded_owner";
+    let omitted = spec_with_score(r#"{"consistent-hash":{}}"#);
+    let disabled =
+        spec_with_score(r#"{"consistent-hash":{"session_key_keeps_overloaded_owner":false}}"#);
+    let preset = PolicySpec::preset("consistent_hashing").expect("the ring preset");
+    for (profile, spec, setting) in [
+        ("p", &omitted, None),
+        ("p", &disabled, Some(false)),
+        ("consistent_hashing", &preset, Some(true)),
+    ] {
+        let written = serde_json::to_value(spec).expect("a written spec");
+        let ring = &written["profiles"][profile]["score"][0]["consistent-hash"];
+        assert_eq!(ring.get(key), setting.map(serde_json::Value::Bool).as_ref());
+        let back: PolicySpec = serde_json::from_value(written).expect("the spec reads back");
+        assert_eq!(&back, spec);
+    }
+    assert_ne!(
+        omitted.digest().expect("an omitted setting"),
+        disabled.digest().expect("an explicit false"),
+        "applying an explicit false must replace a document an older reader accepts"
+    );
+    let null = r#"{"consistent-hash":{"session_key_keeps_overloaded_owner":null}}"#;
+    assert!(serde_json::from_str::<ScoreSpec>(null).is_err());
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn an_audit_keeps_the_live_rings_overload_setting() {
+    use serde_json::{json, Value};
+
+    use crate::{
+        document::operator::{test_support::stock, DocumentManager, Format},
+        store::MemoryStore,
+    };
+
+    let key = "session_key_keeps_overloaded_owner";
+    let policy = |score: Value| {
+        let spec = json!({
+            "apiVersion": API_VERSION,
+            "view": {"routing_key": {"sources": [{"header": "x-smg-routing-key"}]}},
+            "profiles": {"chat": {
+                "filter": ["healthy", "not-overloaded", "not-tried"],
+                "score": [score],
+                "pick": "best"
+            }}
+        });
+        serde_json::to_vec(&spec).expect("a policy")
+    };
+    let shadow = policy(json!("least-load"));
+    for setting in [None, Some(false), Some(true)] {
+        let mut ring = json!({});
+        if let Some(value) = setting {
+            ring[key] = json!(value);
+        }
+        let live = policy(json!({"consistent-hash": ring}));
+        let manager = DocumentManager::new(Arc::new(MemoryStore::new()), stock(), Vec::new());
+        manager.apply(live, Format::Json).expect("the ring runs");
+        let audit = manager
+            .audit_unwritten("", &shadow, Format::Json, || true, |_, _, _| {})
+            .expect("the live spec is held")
+            .expect("the controller leads");
+        let (generation, digest) = audit.ran.expect("the audit runs");
+        let document = manager.document(generation).expect("the audit document");
+        assert!(document.audit);
+        assert_eq!(document.format, Format::Yaml);
+        let written: Value = serde_yaml::from_slice(&document.document).expect("the audit YAML");
+        let params = &written["profiles"]["chat"]["score"][0]["consistent-hash"];
+        assert_eq!(params.get(key), ring.get(key), "{setting:?}");
+        let back = document.format.read(&document.document).expect("a policy");
+        assert_eq!(back.digest(), Ok(digest));
+    }
+}
+
+#[test]
+fn only_a_ring_that_decides_the_pick_alone_can_keep_an_overloaded_owner() {
+    use serde_json::json;
+
+    let key = "session_key_keeps_overloaded_owner";
+    let prefix = json!({"prefix_tokens": 256});
+    let bound = json!({"bounded_load": {}});
+    let sampled = json!({"best": {"sample": 8}});
+    for (mut params, second, pick, condition) in [
+        (prefix, false, json!("best"), "prefix_tokens"),
+        (bound, false, json!("best"), "bounded_load"),
+        (json!({}), true, json!("best"), "another scorer"),
+        (json!({}), false, json!("power-of-two"), "other than best"),
+        (json!({}), false, sampled, "parameters on best"),
+    ] {
+        params[key] = json!(true);
+        let mut score = vec![json!({"consistent-hash": params})];
+        if second {
+            score.insert(0, json!("least-load"));
+        }
+        let index = usize::from(second);
+        let mut spec = json!({
+            "apiVersion": API_VERSION,
+            "profiles": {"chat": {"score": score, "pick": pick}}
+        });
+        let document: PolicySpec = serde_json::from_value(spec.clone()).expect("a ring profile");
+        let error = document
+            .validate()
+            .expect_err("the exception must be refused");
+        let SpecError::BadField {
+            path,
+            value,
+            reason,
+        } = error
+        else {
+            panic!("unexpected refusal for {spec}: {error}");
+        };
+        assert_eq!(
+            path,
+            format!("profiles.chat.score[{index}].consistent-hash.{key}")
+        );
+        assert_eq!(value, "true");
+        assert!(reason.contains(condition), "{spec}: {reason}");
+        spec["profiles"]["chat"]["score"][index]["consistent-hash"][key] = json!(false);
+        let plain: PolicySpec =
+            serde_json::from_value(spec).expect("the same ring without the exception");
+        plain.validate().expect("the profile otherwise builds");
+    }
+}
+
+#[test]
 fn every_catalog_scorer_parses_and_the_ones_this_build_lacks_are_refused_by_name() {
     let in_build = [
         "least-load",

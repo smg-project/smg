@@ -1,0 +1,44 @@
+shows: Under a random profile each request goes to a worker drawn at random, whatever its score and its requests in flight, so a worker that reports a long queue and holds the most requests still serves its share.
+
+workers:
+  # Each answers a request after a minute: every request stays in flight
+  # for the cell's whole length.
+  - name: a
+    args: [--gen-ms, "60000"]
+  - name: b
+    args: [--gen-ms, "60000"]
+  - name: c
+    args: [--gen-ms, "60000"]
+
+script:
+  # `c` states a long queue, under the thresholds. `a` and `b` state they
+  # are overloaded, so the 120 requests held open go to `c`.
+  - state_load: { worker: c, load: { num_waiting_reqs: 5, num_waiting_uncached_tokens: 2000000 } }
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      gateway_reads: { worker: c, waiting: 5 }
+  - until:
+      gateway_reads: { worker: a, waiting: 8 }
+  - until:
+      gateway_reads: { worker: b, waiting: 8 }
+  - send: { as: hold, count: 120, open: true }
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      gateway_reads: { worker: a, running: 0, waiting: 0 }
+  - until:
+      gateway_reads: { worker: b, running: 0, waiting: 0 }
+  - send: { as: draws, count: 360, open: true }
+
+expect:
+  # A third of the draws each is 120 of 360; 84 lies over four standard
+  # deviations below it. Of the draws, `c` gets none from a picker that
+  # takes the better score, about 56 from `best-with-temperature` and
+  # about 40 from one that counts requests in flight. Round robin also
+  # sends 120 each, and no check here tells a turn from a draw.
+  - received: { a: { min: 84 }, b: { min: 84 }, c: { min: 204 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: draw }
+      is: 480

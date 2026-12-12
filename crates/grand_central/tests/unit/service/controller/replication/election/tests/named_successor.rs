@@ -49,6 +49,14 @@ struct Leads {
 impl Leads {
     /// The planned release of a holder that leads, with no name: its
     /// record says no wait, and a candidate's next step takes it.
+    /// The take this holder leads under term 1: the one its leave names.
+    fn take(&self) -> Take {
+        self.elector
+            .fence()
+            .take_under(1, self.at)
+            .expect("the take leads")
+    }
+
     fn releases(&mut self) {
         let released = self.elector.step_down(None, self.at);
         assert!(released.expect("the release"));
@@ -290,6 +298,7 @@ fn a_hand_over_is_answered_behind_a_release_that_failed_and_dropped_where_none_w
 fn the_named_replica_takes_at_its_first_step(lease: &dyn Fn() -> Box<dyn LeaseBackend>) {
     let mut leader = leader(lease(), unhurried());
     let mut named = standby(lease(), NAMED, unhurried());
+    let take = leader.take();
     leader.leaves_for_a_successor();
     let stored = lease().read().expect("a read").expect("the release");
     assert_eq!(
@@ -298,7 +307,7 @@ fn the_named_replica_takes_at_its_first_step(lease: &dyn Fn() -> Box<dyn LeaseBa
         "{stored:?}"
     );
     named.stood.borrow_and_update();
-    named.running.door().named(true, 1);
+    named.running.door().named(true, 1, take);
     until("the named replica's first step behind the name", || {
         named.stood.has_changed().expect("the loop runs")
     });
@@ -340,12 +349,13 @@ fn another_replica_holds_its_next_step_back_one_renew_period() {
             let mut leader = leader(Box::new(lease.clone()), timed());
             let other = standby(Box::new(lease.clone()), OTHER, timed());
             let door = other.running.door();
+            let take = leader.take();
             thread::sleep(PERIOD / 2);
             let told = Instant::now();
-            door.named(false, 1);
+            door.named(false, 1, take.clone());
             leader.releases();
             thread::sleep(PERIOD / 2);
-            door.named(false, 1);
+            door.named(false, 1, take);
             until("the take behind the wait", || other.leads());
             let took = told.elapsed();
             other.stop();
@@ -379,10 +389,11 @@ fn a_name_of_a_replica_that_is_gone_leaves_one_leader() {
             let first = standby(Box::new(lease.clone()), OTHER, roomy());
             let second = standby(Box::new(lease.clone()), THIRD, roomy());
             // The release, then the name: the order a leader's leave has.
+            let take = leader.take();
             leader.leaves_for_a_successor();
             let told = Instant::now();
-            first.running.door().named(false, 1);
-            second.running.door().named(false, 1);
+            first.running.door().named(false, 1, take.clone());
+            second.running.door().named(false, 1, take);
             let fences = [&*first.fence, &*second.fence];
             wait_for("a take behind the name", fences, || {
                 first.leads() || second.leads()
@@ -456,11 +467,12 @@ fn a_name_that_comes_behind_another_replicas_take_follows_the_taker() {
     let mut leader = leader(Box::new(lease.clone()), unhurried());
     let mut named = standby(Box::new(lease.clone()), NAMED, unhurried());
     let taker = standby(Box::new(lease.clone()), OTHER, brisk());
+    let take = leader.take();
     leader.releases();
     let fences = [&*taker.fence, &*named.fence];
     wait_for("the other replica's take", fences, || taker.leads());
     named.stood.borrow_and_update();
-    named.running.door().named(true, 1);
+    named.running.door().named(true, 1, take);
     wait_for("the named replica's early step", fences, || {
         named.stood.has_changed().expect("the loop runs")
     });
@@ -483,7 +495,7 @@ fn a_replica_that_holds_the_lease_keeps_its_steps_at_a_name() {
     for own in [false, true] {
         looping
             .stop
-            .send(Word::Named(own, 1))
+            .send(Word::Named(own, 1, Take::default()))
             .expect("the loop runs");
     }
     looks(&mut stood, 3);

@@ -1,0 +1,20 @@
+shows: Under a passthrough profile every request goes to the first worker of the gateway's list, so one worker serves them all.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  - send: { as: firsts, count: 20 }
+
+expect:
+  # Which worker leads the list is the gateway's own order.
+  - answers:
+      of: firsts
+      status: 200
+      one_worker: true
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: first }
+      is: 20

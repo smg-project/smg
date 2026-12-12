@@ -1,11 +1,7 @@
-//! `--check-policy-spec` says whether a start of its command line would take
-//! the file of `--policy-spec`, and starts nothing. A spec that a start would
-//! take is one line on stdout, then what a request reads of its workers
-//! under each profile, and a zero exit. One that a start would refuse
-//! is the start's own `Error:` line on stderr and exit 1. A line that the
-//! parser refuses is exit 2, as at a start. A warning that a start logs
-//! while it checks the spec is a `WARNING:` row on stderr, in the start's
-//! own words, and changes no exit.
+//! `--check-policy-spec` checks the file as startup would and starts nothing.
+//! Success prints a pass line and each profile's stage names to stdout and exits 0.
+//! A refusal prints the startup error to stderr and exits 1. A parser error exits 2.
+//! Warnings from the check go to stderr as `WARNING:` rows and leave the exit code unchanged.
 
 use std::{
     io::{self, Write},
@@ -14,6 +10,8 @@ use std::{
 };
 
 use smg_grand_central::document::PolicySpec;
+
+const ROUND_ROBIN_ROW: &str = r#"- "round_robin": filter=["healthy", "not-overloaded", "not-tried"] score=[] pick="round-robin""#;
 
 /// A spec with a hold: an admission under `enforce`. A gateway takes it,
 /// but for one whose priority scheduler is on.
@@ -110,7 +108,7 @@ fn rows_behind_the_pass<'a>(stdout: &'a str, path: &str) -> Vec<&'a str> {
     let mut lines = stdout.lines();
     assert_eq!(lines.next(), Some(passes.as_str()), "{stdout}");
     assert!(stdout.ends_with('\n'), "{stdout}");
-    let heading = "Grand Central: what a request reads of its workers, by profile";
+    let heading = "Grand Central: stages named by each profile";
     assert_eq!(lines.next(), Some(heading), "{stdout}");
     lines.collect()
 }
@@ -124,20 +122,13 @@ fn is_the_starts_refusal(stderr: &str) -> bool {
 }
 
 #[test]
-fn a_spec_that_a_start_would_take_is_its_line_its_rows_and_a_zero_exit() {
-    const TURNS: &str = "- round_robin, single: one pick of the picker `round-robin`, with no \
-                         pass over every worker: no scorer of the profile orders the workers of \
-                         such a request.";
-    const BEST: &str = "- default, single: every worker. The picker `best` takes the best scores \
-                        of every worker that the filters keep: it does not draw first. Each \
-                        filter and scorer of the profile reads a worker by that worker alone: \
-                        under a picker that draws first, as `power-of-two` does, a request reads \
-                        only the workers drawn.";
+fn a_passing_check_lists_stages_by_profile_and_exits_zero() {
+    const BEST: &str = r#"- "default": filter=["healthy", "not-overloaded", "not-tried"] score=["least-load"] pick="best""#;
     let preset = PolicySpec::preset("round_robin").expect("a preset");
     let preset = serde_yaml::to_string(&preset).expect("the preset as YAML");
     // The port is held: a start of this line could not bind it.
     let (_held, port) = held_port().expect("a held port");
-    for (words, row) in [(preset.as_str(), TURNS), (HOLDING, BEST)] {
+    for (words, row) in [(preset.as_str(), ROUND_ROBIN_ROW), (HOLDING, BEST)] {
         let file = file_of(words).expect("a spec file");
         let path = file.path().to_str().expect("a UTF-8 path");
         let more = [
@@ -156,55 +147,36 @@ fn a_spec_that_a_start_would_take_is_its_line_its_rows_and_a_zero_exit() {
 }
 
 #[test]
-fn the_check_uses_the_specs_target_source_for_a_charged_pick() {
-    let turns = PolicySpec::preset("round_robin").expect("a preset");
-    let profile = &turns.profiles["round_robin"];
-    let target = PolicySpec::preset("consistent_hashing").expect("a preset");
+fn the_check_lists_each_declared_profile_once_regardless_of_its_bindings() {
+    let document = r#"apiVersion: smg.policy/v1
+profiles:
+  trial: { score: [{ least-requests: { weight: 2 } }], pick: best }
+  "spare\nprofile": { pick: random }
+  live: { filter: [healthy], pick: round-robin }
+  beside: { filter: [healthy], pick: random }
+bindings:
+  - match: { model: "first" }
+    profile: live
+    canary: { profile: trial, percent: 5 }
+  - match: { model: "*" }
+    profile: live
+    shadow: beside
+"#;
+    let file = file_of(document).expect("a spec file");
+    let path = file.path().to_str().expect("a UTF-8 path");
     let (_held, port) = held_port().expect("a held port");
-    for (view, expected) in [
-        (
-            turns.view,
-            "the workers that the picker `round-robin` draws",
-        ),
-        (target.view, "one pick of the picker `round-robin`"),
-    ] {
-        let spec = serde_json::json!({
-            "apiVersion": "smg.policy/v1",
-            "generation": 1,
-            "view": view,
-            "profiles": { "free": profile, "limited": profile },
-            "admissions": {
-                "capped": { "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }] },
-                "busy": {
-                    "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }],
-                    "scheduler": {
-                        "retry_after_s": { "min": 1, "max": 2 },
-                        "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }]
-                    }
-                }
-            },
-            "bindings": [
-                { "match": { "model": "free" }, "profile": "free" },
-                { "match": { "model": "plain" }, "profile": "limited", "admission": "capped" },
-                { "match": { "model": "*" }, "profile": "free", "admission": "busy" }
-            ]
-        });
-        let file = file_of(&spec.to_string()).expect("a spec file");
-        let path = file.path().to_str().expect("a UTF-8 path");
-        let more = ["--port", &port, "--check-policy-spec"];
-        let answer = run(&line(path, &more)).expect("the binary runs");
-        assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
-        let stdout = text(&answer.stdout);
-        let rows = rows_behind_the_pass(&stdout, path);
-        let mut charged = rows
-            .iter()
-            .filter_map(|row| row.strip_prefix("- limited, single: "));
-        assert!(
-            charged.next().is_some_and(|row| row.starts_with(expected)),
-            "{stdout}"
-        );
-        assert!(charged.next().is_none(), "{stdout}");
-    }
+    let answer =
+        run(&line(path, &["--port", &port, "--check-policy-spec"])).expect("the binary runs");
+    assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
+    assert_eq!(
+        rows_behind_the_pass(&text(&answer.stdout), path),
+        [
+            r#"- "beside": filter=["healthy"] score=[] pick="random""#,
+            r#"- "live": filter=["healthy"] score=[] pick="round-robin""#,
+            r#"- "spare\nprofile": filter=[] score=[] pick="random""#,
+            r#"- "trial": filter=[] score=["least-requests"] pick="best""#,
+        ]
+    );
 }
 
 #[test]
@@ -227,8 +199,10 @@ fn a_spec_that_leaves_requests_out_passes_with_the_starts_warning_on_stderr() {
     let started = run(&start).expect("the binary runs");
     let logged = text(&started.stdout);
     assert_eq!(checked.status.code(), Some(0), "{}", text(&checked.stderr));
-    let rows = text(&checked.stdout);
-    assert_eq!(rows_behind_the_pass(&rows, path).len(), 1, "{rows}");
+    assert_eq!(
+        rows_behind_the_pass(&text(&checked.stdout), path),
+        [ROUND_ROBIN_ROW]
+    );
     // One row in the shape of the command line's own warnings: no clock,
     // no level and no source file stand in it.
     let row = "WARNING: Grand Central: the policy spec in force binds no plan for the requests \
@@ -265,12 +239,13 @@ fn a_spec_that_the_engine_warns_of_passes_with_its_warnings_on_stderr() {
     let logged = text(&started.stdout);
     let said = text(&checked.stderr);
     assert_eq!(checked.status.code(), Some(0), "{said}");
-    // The pass, and a row of what a request reads for each of its profiles.
-    let reads = text(&checked.stdout);
-    let read = rows_behind_the_pass(&reads, path);
-    for profile in ["- rest, single: ", "- ring, single: "] {
-        assert!(read.iter().any(|row| row.starts_with(profile)), "{reads}");
-    }
+    assert_eq!(
+        rows_behind_the_pass(&text(&checked.stdout), path),
+        [
+            r#"- "rest": filter=["healthy"] score=[] pick="round-robin""#,
+            r#"- "ring": filter=["healthy"] score=["consistent-hash"] pick="best""#,
+        ]
+    );
     let rows: Vec<&str> = said.lines().collect();
     let [of_depth, of_ring] = rows.as_slice() else {
         panic!(

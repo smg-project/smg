@@ -3,6 +3,7 @@ use super::*;
 #[cfg(feature = "in-process")]
 mod claims;
 mod fewest_sessions;
+mod generated_pools;
 mod named_rows;
 mod refused_rows;
 mod rotations;
@@ -20,7 +21,7 @@ const REFUSED: [fn(u32) -> bool; 5] = [
 #[test]
 fn a_draw_hands_out_only_rows_the_whole_pass_keeps() {
     let mut drew = 0u32;
-    let mut widened = 0u32;
+    let mut gave_up = 0u32;
     const NAMES: [&str; 5] = [
         "passthrough",
         "random",
@@ -44,61 +45,249 @@ fn a_draw_hands_out_only_rows_the_whole_pass_keeps() {
                         tried: if seed % 3 == 0 { &tried } else { &[] },
                         ..request(seed ^ u64::from(rows) << 32)
                     };
-                    let untried = |c: &&Candidate| !facts.tried.contains(&c.id);
-                    let ready = || pool.iter().filter(|c| c.health.healthy);
-                    // What the pass keeps: the ready rows not tried, or
-                    // every ready row when that leaves none.
-                    let kept: Vec<u32> = if ready().any(|c| untried(&c)) {
-                        ready().filter(untried).map(|c| c.position).collect()
-                    } else {
-                        ready().map(|c| c.position).collect()
-                    };
-                    let got = drawn(&engine, &facts, &pool);
-                    let want = whole_pass(&twin, &facts, &pool);
                     let at = format!("{name}, {rows} rows, fleet {fleet}, seed {seed}");
-                    assert_eq!(got.trace().seed, facts.seed, "{at}: the request's seed");
-                    if kept.is_empty() {
-                        assert_eq!(got, want, "{at}: a shed is the whole pass's own");
-                        continue;
-                    }
-                    let pick = got.pick().unwrap_or_else(|| panic!("{at}: a pick"));
-                    if pick.trace.drew_first() {
-                        drew += 1;
-                        drew_by[which] += 1;
-                        assert_eq!(pick.trace.survivors.get(), None, "{at}: no count");
-                    } else {
-                        widened += 1;
-                        assert_eq!(pick.trace.survivors.get(), Some(kept.len() as u32), "{at}");
-                    }
-                    let (got, want) = (positions(&got), positions(&want));
-                    assert!(
-                        got.iter().all(|row| kept.contains(row)),
-                        "{at}: {got:?} holds a row a filter refuses (kept {kept:?})"
-                    );
-                    let mut once = got.clone();
-                    once.sort_unstable();
-                    once.dedup();
-                    assert_eq!(once.len(), got.len(), "{at}: a row handed out twice");
-                    assert!(got.len() <= want.len(), "{at}: {got:?} against {want:?}");
-                    if fleet == 0 && facts.tried.is_empty() {
-                        assert_eq!(got.len(), want.len(), "{at}: every target, no row refused");
-                    }
-                    if name == "passthrough" {
-                        assert_eq!(got, want[..got.len()], "{at}: row for row");
+                    match held_against_the_whole_pass(name, &engine, &twin, &facts, &pool, &at) {
+                        Held::Drew => {
+                            drew += 1;
+                            drew_by[which] += 1;
+                        }
+                        Held::GaveUp => gave_up += 1,
+                        Held::ReadWhole | Held::Lifted(_) | Held::Shed => {}
                     }
                 }
             }
         }
     }
     assert!(
-        drew > 1_000 && widened > 100,
-        "{drew} drew, {widened} widened"
+        drew > 1_000 && gave_up > 100,
+        "{drew} drew, {gave_up} gave up"
     );
     // Each of the five draws, the requests form of `power_of_two` too.
     assert!(
         drew_by.iter().all(|&drew| drew > 100),
         "{drew_by:?} drew, by picker"
     );
+}
+
+/// How a decision stood against the whole pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// The picker drew the rows it hands out.
+    Drew,
+    /// A draw was asked and a refused or tried row sent it to the pass.
+    GaveUp,
+    /// No draw was asked: the pool was read whole.
+    ReadWhole,
+    /// Every row the hard filters keep was overloaded or stalled: the pick lifted this veto.
+    Lifted(LiftedVeto),
+    /// No row a hard filter keeps: the decision is the whole pass's shed.
+    Shed,
+}
+
+/// Holds `engine`'s decision over `pool` against `twin`'s whole pass.
+/// A decision that did not draw gave up a draw only where the same
+/// request over the same rows, every one ready and none tried, draws first.
+fn held_against_the_whole_pass(
+    name: &str,
+    engine: &Engine,
+    twin: &Engine,
+    facts: &RequestFacts<'_>,
+    pool: &[Candidate],
+    at: &str,
+) -> Held {
+    let untried = |c: &&Candidate| !facts.tried.contains(&c.id);
+    let ready = || pool.iter().filter(|c| c.health.routable());
+    // What the pass keeps: the ready rows not tried, or
+    // every ready row when that leaves none.
+    let kept: Vec<u32> = if ready().any(|c| untried(&c)) {
+        ready().filter(untried).map(|c| c.position).collect()
+    } else {
+        ready().map(|c| c.position).collect()
+    };
+    let got = drawn(engine, facts, pool);
+    let want = whole_pass(twin, facts, pool);
+    assert_eq!(got.trace().seed, facts.seed, "{at}: the request's seed");
+    if kept.is_empty() {
+        let Some((veto, tier)) = lifted_tier(pool) else {
+            assert!(matches!(got, Decision::Shed(_)), "{at}: {got:?} is no shed");
+            assert_eq!(got, want, "{at}: a shed is the whole pass's own");
+            return Held::Shed;
+        };
+        assert_eq!(got.trace().lifted, veto, "{at}: the veto lifted");
+        assert_eq!(
+            want.trace().lifted,
+            veto,
+            "{at}: the whole pass's veto lifted"
+        );
+        let got = positions(&got);
+        assert!(
+            !got.is_empty() && got.iter().all(|row| tier.contains(row)),
+            "{at}: {got:?} holds a row outside the {veto:?} tier {tier:?}"
+        );
+        return Held::Lifted(veto);
+    }
+    let pick = got.pick().unwrap_or_else(|| panic!("{at}: a pick"));
+    assert_eq!(pick.trace.lifted, LiftedVeto::None, "{at}: a veto lifted");
+    let drew = pick.trace.drew_first();
+    if !drew {
+        assert_eq!(pick.trace.survivors.get(), Some(kept.len() as u32), "{at}");
+    }
+    let (got, want) = (positions(&got), positions(&want));
+    assert!(
+        got.iter().all(|row| kept.contains(row)),
+        "{at}: {got:?} holds a row a filter refuses (kept {kept:?})"
+    );
+    let mut once = got.clone();
+    once.sort_unstable();
+    once.dedup();
+    assert_eq!(once.len(), got.len(), "{at}: a row handed out twice");
+    assert!(got.len() <= want.len(), "{at}: {got:?} against {want:?}");
+    if kept.len() == pool.len() && facts.tried.is_empty() {
+        assert_eq!(got.len(), want.len(), "{at}: every target, no row refused");
+    }
+    if name == "passthrough" {
+        assert_eq!(got, want[..got.len()], "{at}: row for row");
+    }
+    if drew {
+        return Held::Drew;
+    }
+    let every_row_ready: Vec<Candidate> = pool
+        .iter()
+        .map(|c| Candidate {
+            health: Health {
+                healthy: true,
+                ..Health::default()
+            },
+            ..*c
+        })
+        .collect();
+    // The probe is still a retry, by its number alone, so its tried rows refuse no draw.
+    let probe = RequestFacts {
+        tried: &[],
+        attempt: facts.attempt.max(u8::from(!facts.tried.is_empty())),
+        ..*facts
+    };
+    let asked = drawn(&preset(name), &probe, &every_row_ready);
+    if asked.trace().drew_first() {
+        Held::GaveUp
+    } else {
+        Held::ReadWhole
+    }
+}
+
+/// The veto the all-vetoed rule lifts where no row is ready, and the rows it
+/// may hand out: overload alone while a row passes every other veto, else
+/// liveness too. `None` where no row passes the hard filters.
+fn lifted_tier(pool: &[Candidate]) -> Option<(LiftedVeto, Vec<u32>)> {
+    let rows = |keeps: fn(Health) -> bool| -> Vec<u32> {
+        pool.iter()
+            .filter(|c| keeps(c.health))
+            .map(|c| c.position)
+            .collect()
+    };
+    let busy = rows(Health::routable_ignoring_overload);
+    if !busy.is_empty() {
+        return Some((LiftedVeto::Overload, busy));
+    }
+    let doubted = rows(|h| h.healthy && !h.breaker_open && !h.draining);
+    (!doubted.is_empty()).then_some((LiftedVeto::Liveness, doubted))
+}
+
+/// Each way a decision stands against the whole pass, around the draw's floor.
+#[test]
+fn a_decision_gave_up_a_draw_only_where_one_was_asked() {
+    let ready = |_| Health {
+        healthy: true,
+        ..Health::default()
+    };
+    let only_row_6 = |row| Health {
+        healthy: row == 6,
+        ..Health::default()
+    };
+    let none_ready = |_| Health::default();
+    let overloaded = |_| Health {
+        healthy: true,
+        overloaded: true,
+        ..Health::default()
+    };
+    let stalled = |_| Health {
+        healthy: true,
+        stalled: true,
+        ..Health::default()
+    };
+    // Row 6 is busy and live; every other row is stalled too.
+    let row_6_live = |row| Health {
+        healthy: true,
+        overloaded: true,
+        stalled: row != 6,
+        ..Health::default()
+    };
+    type Fleet = fn(u32) -> Health;
+    // A preset, its rows, their health, the rows tried, the request's seed, the outcome.
+    type Case = (&'static str, u32, Fleet, &'static [u32], u64, Held);
+    let draw_from = DRAW_FROM as u32;
+    let cases: [Case; 13] = [
+        ("random", draw_from - 1, ready, &[], 3, Held::ReadWhole),
+        ("random", draw_from, ready, &[], 3, Held::Drew),
+        (
+            "power_of_two",
+            draw_from - 1,
+            ready,
+            &[],
+            3,
+            Held::ReadWhole,
+        ),
+        ("power_of_two", draw_from, ready, &[], 3, Held::Drew),
+        // A rotation does not draw for a retry.
+        ("round_robin", draw_from, ready, &[0], 3, Held::ReadWhole),
+        // Every draw of this seed lands on a tried row.
+        ("random", draw_from, ready, &[2, 4, 6], 1819, Held::GaveUp),
+        ("random", draw_from - 1, only_row_6, &[], 3, Held::ReadWhole),
+        ("random", draw_from, only_row_6, &[], 3, Held::GaveUp),
+        (
+            "random",
+            draw_from,
+            overloaded,
+            &[],
+            3,
+            Held::Lifted(LiftedVeto::Overload),
+        ),
+        (
+            "random",
+            draw_from,
+            row_6_live,
+            &[],
+            3,
+            Held::Lifted(LiftedVeto::Overload),
+        ),
+        (
+            "random",
+            draw_from,
+            stalled,
+            &[],
+            3,
+            Held::Lifted(LiftedVeto::Liveness),
+        ),
+        ("random", draw_from, none_ready, &[], 3, Held::Shed),
+        ("power_of_two", draw_from, none_ready, &[0], 3, Held::Shed),
+    ];
+    for (name, rows, health, tried, seed, want) in cases {
+        let pool: Vec<Candidate> = (0..rows)
+            .map(|row| Candidate {
+                health: health(row),
+                ..candidate(row, row % 5)
+            })
+            .collect();
+        let tried: Vec<WorkerId> = tried.iter().map(|&row| pool[row as usize].id).collect();
+        let facts = RequestFacts {
+            tried: &tried,
+            ..request(seed)
+        };
+        let at = format!("{name}, {rows} rows, tried {tried:?}, seed {seed}");
+        let (engine, twin) = (preset(name), preset(name));
+        let held = held_against_the_whole_pass(name, &engine, &twin, &facts, &pool, &at);
+        assert_eq!(held, want, "{at}");
+    }
 }
 
 #[test]

@@ -167,7 +167,7 @@ fn sorted(mut ids: Vec<WorkerId>) -> Vec<WorkerId> {
 
 /// The ids the follow holds as told, in their order.
 fn held(follow: &Follow) -> Vec<WorkerId> {
-    sorted(follow.told.values().map(|held| held.id).collect())
+    sorted(follow.workers.values().map(|held| held.id).collect())
 }
 
 /// Every word that waits on the follow's subscription, told as the
@@ -1060,7 +1060,7 @@ fn a_replacement_that_takes_a_model_forgets_the_workers_sent_prefixes() {
     let third = places(350);
     for at in 0..8 {
         let standing = object(&registry, at);
-        let held = follow.told.get_mut(&standing);
+        let held = follow.workers.get_mut(&standing);
         held.expect("a worker held").models = None;
         assert!(registry.replace(&standing, ready_worker(&url(at), "model-b")));
     }

@@ -388,9 +388,13 @@ fn the_loads_slice_tells_each_workers_report_aged_at_the_take() {
     let objects = holder();
     let (reporting, _) = ready(&objects, &store, &url(1), "model-a");
     ready(&objects, &store, &url(2), "model-a");
-    let sampled_at = Instant::now();
-    let two_ranks = report(&url(1), &[(3, 2, 8), (1, 4, 8)], sampled_at);
-    let loads = LoadSnapshot::from_loads_for_test(vec![two_ranks]);
+    let oldest = Instant::now();
+    let pushed = oldest + Duration::from_secs(1);
+    let (address, mut two_ranks) = report(&url(1), &[(3, 2, 8), (1, 4, 8)], pushed);
+    two_ranks.loads[0].sampled_at = Some(oldest);
+    two_ranks.loads[1].dp_rank = 1;
+    two_ranks.loads[1].sampled_at = Some(pushed);
+    let loads = LoadSnapshot::from_loads_for_test(vec![(address, two_ranks)]);
     let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
     let asked = SnapshotQuery {
         workers: false,
@@ -404,7 +408,7 @@ fn the_loads_slice_tells_each_workers_report_aged_at_the_take() {
         || Rows::Shared(Arc::new(objects.checkpoint(&store))),
         &held(&objects, &store, &loads),
         &generations,
-        sampled_at + Duration::from_millis(250),
+        pushed + Duration::from_millis(250),
     )
     .expect("the loads");
     let [sample] = answer.loads.as_slice() else {
@@ -422,7 +426,7 @@ fn the_loads_slice_tells_each_workers_report_aged_at_the_take() {
             load.max_running,
             load.report_age_ms
         ),
-        (4, 6, 16, 250)
+        (4, 6, 16, 1_250)
     );
     assert_eq!(load.source, proto::SignalSource::Poll as i32);
     assert!(answer.workers.is_empty() && answer.health.is_empty() && !answer.truncated);

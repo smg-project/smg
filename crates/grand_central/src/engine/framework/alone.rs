@@ -20,15 +20,12 @@
 use std::fmt;
 
 use super::{profile_index, Binding, Engine, Marks, PairSide, Plan, Profile};
+#[cfg(feature = "in-process")]
+use crate::engine::view::{Session, WorkerId};
 use crate::{
     document::spec::{Assignment, Needs},
     engine::view::Phase,
     stages::filters::RowTests,
-};
-#[cfg(feature = "in-process")]
-use crate::{
-    engine::view::{Session, WorkerId},
-    tracking::lease::EventSet,
 };
 
 /// A profile whose whole decision is one pick of its picker
@@ -201,7 +198,7 @@ impl fmt::Display for InTheWay {
 /// variant but `Every` carries what stands in the way of every other request, and of a caller
 /// that asks for picks of a picker alone.
 #[derive(Clone, Copy)]
-pub(super) enum OnePick {
+enum OnePick {
     /// Every request: nothing stands in the way.
     Every,
     /// A request that states no key of the binding's sessions rule: the rule's assignment
@@ -259,12 +256,12 @@ pub(crate) enum AloneAsks {
 /// document, the phase, and the profile the binding resolves the phase to
 /// with that profile's position.
 #[derive(Clone, Copy)]
-pub(super) struct Named<'a> {
-    pub(super) at: u32,
-    pub(super) binding: &'a Binding,
-    pub(super) phase: Phase,
-    pub(super) index: u16,
-    pub(super) profile: &'a Profile,
+struct Named<'a> {
+    at: u32,
+    binding: &'a Binding,
+    phase: Phase,
+    index: u16,
+    profile: &'a Profile,
 }
 
 impl Engine {
@@ -365,18 +362,17 @@ impl Engine {
             return None;
         };
         let by = self.own_picker(place.index)?;
-        let (mask, charged) = self.labelled_mask(place.at, way)?;
-        Some((AloneProfile(place.index), mask, by, charged))
-    }
-
-    #[cfg(feature = "in-process")]
-    pub(super) fn labelled_mask(&self, at: u32, way: InTheWay) -> Option<(u8, bool)> {
-        let mask = self.mask_place(self.labels_at(at));
+        let at = self.mask_place(self.labels_at(place.at));
         let charged = matches!(way, InTheWay::Admission);
-        if charged && self.trues_at(at) {
+        if charged && self.trues_at(place.at) {
             return None;
         }
-        Some((u8::try_from(mask).ok()?, charged))
+        Some((
+            AloneProfile(place.index),
+            u8::try_from(at).ok()?,
+            by,
+            charged,
+        ))
     }
 
     /// The profile of the place of `model` and `phase` where nothing but
@@ -577,40 +573,6 @@ impl Engine {
             | OnePick::Unread(_) => false,
         });
         fits && alone
-    }
-
-    /// Counting sends excludes `Place` and `Key`, and a place decided by one pick excludes `Drawn`.
-    #[cfg(feature = "in-process")]
-    pub(crate) fn asks_owing_first(&self, names_target: bool) -> bool {
-        !names_target && self.owes_sends_unadmitted() && self.singles_alone_or_made()
-    }
-
-    #[cfg(feature = "in-process")]
-    pub(crate) fn leases_or_samples(&self) -> bool {
-        self.hears_untrued().intersects(EventSet::LEASE) || self.explain_sample() != 0
-    }
-
-    /// Neither shortcut hashes a prompt for an estimate, builds a header list or names a routing key.
-    #[cfg(feature = "in-process")]
-    pub(crate) fn pick_or_draw_by_request(&self, headers: bool, key_source: bool) -> (bool, bool) {
-        if headers || key_source || self.matches_by_estimate() {
-            return (false, false);
-        }
-        let pick = !self.leases_or_samples() && self.singles_alone_by_request();
-        let draw = self.owes_sends_alone()
-            && self.singles_drawn_by_request()
-            && !self.needs_for_phase(Phase::Single).affinity;
-        (pick, draw)
-    }
-
-    #[cfg(feature = "in-process")]
-    pub(crate) fn asks_draw_first(
-        &self,
-        owes_sends_alone: bool,
-        key_source: bool,
-        by_request: bool,
-    ) -> bool {
-        owes_sends_alone && !key_source && (self.singles_drawn() || by_request)
     }
 
     /// Whether one pick decides a single place the document names among
@@ -845,7 +807,7 @@ impl Engine {
 
     /// Every place a binding of the document names: each binding in the
     /// document's order, at each phase its plan has a profile for.
-    pub(super) fn places(&self) -> impl Iterator<Item = Named<'_>> {
+    fn places(&self) -> impl Iterator<Item = Named<'_>> {
         const PHASES: [Phase; 4] = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
         let bindings = (0_u32..).zip(&self.bindings);
         bindings.flat_map(move |(at, entry)| {
@@ -926,7 +888,7 @@ impl Engine {
     /// stages are asked first ([`Self::stage_in_the_way`]), then the binding in a fixed order. A
     /// binding that lists labels gets none of the keyless or unread answers: one pick, or a
     /// decision with no request made, would step past them.
-    pub(super) fn one_pick(&self, place: Named<'_>) -> OnePick {
+    fn one_pick(&self, place: Named<'_>) -> OnePick {
         if let Some(stage) = self.stage_in_the_way(place.index, place.profile, place.phase) {
             let marks = self.marks.get(usize::from(place.index));
             let by_assignment = matches!(stage, InTheWay::Picker(_))
@@ -934,8 +896,10 @@ impl Engine {
             if by_assignment && self.assigned_at_random(place) {
                 return OnePick::NoKey(stage);
             }
-            let by_ring =
-                matches!(stage, InTheWay::Scorer(_)) && marks.is_some_and(|marks| marks.keyed());
+            // A zero-temperature picker also takes the best score, but cannot draw alone.
+            let by_ring = marks.is_some_and(|marks| marks.owns() && marks.key_place())
+                && matches!(stage, InTheWay::Scorer("consistent-hash"))
+                && self.own_picker(place.index) == Some(super::OwnPicker::Draws);
             if by_ring && self.keyed_by_its_ring_alone(place) {
                 return OnePick::NoRingKey(stage);
             }
@@ -1054,11 +1018,9 @@ impl Engine {
         binding.plan == Plan::Single && random && !self.asks_more_of_a_keyless_request(place)
     }
 
-    /// Whether the binding of `place`, of the single plan with no sessions rule, leaves a keyless
-    /// request to the profile's stages and asks nothing more of it
-    /// ([`Self::asks_more_of_a_keyless_request`]), and the profile, which the validator marked as
-    /// the ring's alone ([`Self::places_by_key`]), opens no scope: a scope is opened by a whole
-    /// decision.
+    /// A lone plain ring ranks no row without a session or client key, regardless of
+    /// `session_key_keeps_overloaded_owner`. Only a `single` binding without a sessions
+    /// rule can leave that draw to the picker. Opening a scope needs a whole decision.
     fn keyed_by_its_ring_alone(&self, place: Named<'_>) -> bool {
         let binding = place.binding;
         let scoped = self
@@ -1135,7 +1097,7 @@ impl Engine {
     /// does not charge and then pick or draw at that place: its request is made for its whole
     /// decision.
     #[cfg(feature = "in-process")]
-    pub(super) fn trues_at(&self, at: u32) -> bool {
+    fn trues_at(&self, at: u32) -> bool {
         let admitted = self.admitted.as_ref();
         admitted.is_some_and(|admitted| admitted.trues_at(at))
     }
@@ -1144,7 +1106,7 @@ impl Engine {
     /// by the binding's word ([`Self::shadow_at`]), a pair's by the side of
     /// the place's phase ([`Self::shadows_side`]). One read under a
     /// document that names no shadow.
-    pub(super) fn shadowed(&self, place: Named<'_>) -> bool {
+    fn shadowed(&self, place: Named<'_>) -> bool {
         match (place.binding.plan, place.phase) {
             (Plan::Single, _) => self.shadow_at(place.at).is_some(),
             (_, Phase::Prefill) => self.shadows_side(place.at, PairSide::Prefill),

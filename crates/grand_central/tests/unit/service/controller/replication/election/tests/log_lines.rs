@@ -194,6 +194,40 @@ fn a_record_that_is_gone_logs_one_line_a_streak_and_one_more_when_it_goes_again(
 }
 
 #[test]
+fn an_unsynced_standby_logs_one_info_line_while_it_waits_out_a_release() {
+    let held = LeaseRecord {
+        holder: "x@127.0.0.1:8".to_owned(),
+        term: 5,
+        duration_ms: 60_000,
+        ..LeaseRecord::default()
+    };
+    let released = LeaseRecord {
+        term: 5,
+        ..LeaseRecord::default()
+    };
+    let mut lease = MemoryLease::new();
+    assert_eq!(
+        lease.write(None, &held).expect("a write"),
+        ConditionalWriteOutcome::Done
+    );
+    let mut follower = Elector::new(Box::new(lease.clone()), "b@127.0.0.1:2", brisk())
+        .expect("the settings are in order");
+    follower.unsynced_at(|_| true);
+    let (standing, stood) = watch::channel(ElectionObservation::default());
+    let looping = looping(follower, standing);
+    until("the first look", || stood.borrow().holder == held.holder);
+    assert_eq!(
+        lease.write(Some(&held), &released).expect("a write"),
+        ConditionalWriteOutcome::Done
+    );
+    until("the take", || stood.borrow().holder == "b@127.0.0.1:2");
+    let (waits, text) = looping.stopped_with("not synced with its leader");
+    assert_eq!(waits, 1, "{text}");
+    assert_eq!(lines_with(&text, "the lease's record is gone"), 0, "{text}");
+    assert_eq!(lines_with(&text, "took_unsynced=true"), 1, "{text}");
+}
+
+#[test]
 fn a_take_whose_slow_step_closed_its_fence_logs_no_wait() {
     const TOOK: &str = "took a lease with no holder to wait for";
     const LATE: &str = "took the lease by a write that returned past the renew deadline; nobody leads until a renewal under the deadline lands";

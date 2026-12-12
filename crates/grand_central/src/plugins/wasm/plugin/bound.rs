@@ -366,15 +366,9 @@ impl PluginBinding {
             }
         }
         if guard.is_none() {
-            // A cold slot: `init` runs under what the decision has left (a
-            // slot still empty at the close is the close's to rebuild).
-            // The budget is wall time here as in a call: the instantiation is
-            // charged the larger of its fuel at the calibration and its
-            // elapsed time, however it ends. Its own time has two ends like
-            // a call's. Nothing watches an `init` (its bound stays on the
-            // wall clock), so no tick reads it: its low end is its fuel, and
-            // an armed thread reads its clock around it, which makes the two
-            // one: a held `init` is no slow sample there.
+            // A cold slot: `init` runs under what the decision has left, charged the larger of its
+            // fuel at the calibration and its elapsed time, however it ends. No tick watches it, so
+            // an armed thread reads its CPU clock around it: a held `init` is no slow sample.
             let fuel_per_micro = frame.fuel_per_micro.max(1);
             let init_fuel = plugin.init_fuel();
             // The grant's part on the clock is not read: nothing watches
@@ -407,19 +401,9 @@ impl PluginBinding {
                     plugin.seat(&mut guard, instance);
                 }
                 Err(LoadError::Trap { .. }) if granted < init_fuel && budget.is_spent() => {
-                    // The remainder clamped `init` below its own frame and
-                    // the clamp ended it: the charge took all that was left
-                    // (out of fuel uses the whole grant, and the deadline
-                    // never fires before the remainder has passed). The
-                    // decision's budget is spent (the charge drew the whole
-                    // remainder, so no later open of the decision runs on it
-                    // again), the slot stays cold for the close, which rebuilds
-                    // it by its own rule, and the breaker, which judges
-                    // `init` under its own frame, is untouched. The plugin's
-                    // sample takes the time of this `init` as of any other:
-                    // a charge that reached the remainder, so one long on the
-                    // clock reads as long here too, unless a reading says
-                    // its thread did not have that time.
+                    // The clamp to the remainder ended `init` (out of fuel or time, the charge
+                    // drew it all): a spent budget, not a breaker failure (the breaker judges
+                    // `init` under its own frame). The slot stays cold for the close.
                     plugin.note_init(decision, own);
                     bump(&plugin.tally.budget_spent);
                     plugin.emptied.get_or_default().set(true);
@@ -427,11 +411,9 @@ impl PluginBinding {
                     return;
                 }
                 Err(_) => {
-                    // `init` failed by itself: under its own frame, or short
-                    // of a clamp (a charge below the remainder: it would
-                    // have ended the same under the full frame). The failure
-                    // is the breaker's, the charge the decision's and part
-                    // of the plugin's sample.
+                    // `init` failed by itself: under its own frame, or with a charge below the
+                    // remainder, so the full frame would have ended it the same. The breaker
+                    // counts it.
                     plugin.note_init(decision, own);
                     plugin.fail(now);
                     open.bypass = true;
@@ -439,17 +421,9 @@ impl PluginBinding {
                 }
             }
         }
-        // What the membership feed told since this instance last heard comes
-        // before the decision reads the instance, as told events: outside
-        // the decision's sums. Once a decision, at the first of the plugin's
-        // opens that reaches the instance: a later one (a pair's other side,
-        // another profile) finds a resource of the decision live on the
-        // instance, so a change handed between them waits for the decider's
-        // next decision or told event. An open the breaker turned away
-        // above reached no instance and is not that first: the instance the
-        // decision's next open reaches, or makes, still hears.
-        // A change that faults the instance ends the plugin's part in the
-        // decision, and the close rebuilds the slot.
+        // Feed changes reach the instance before the decision reads it (`Plugin::catch_up`), once
+        // a decision, at the plugin's first open that reaches an instance; a later change waits
+        // for the next decision or told event. A fault ends the plugin's part in the decision.
         if plugin.feed.is_some() && plugin.heard_in.get_or_default().replace(decision) != decision {
             plugin.catch_up(&mut guard);
             if guard.is_none() {
@@ -566,14 +540,9 @@ impl PluginBinding {
                     .as_ref()
                     .is_some_and(|i| i.generation == open.generation);
                 if same_store {
-                    // The destructor is the guest's code, run for the host's
-                    // cleanup: a small fuel frame of its own, outside the
-                    // decision's remainder, so a spent budget drops no healthy
-                    // instance; a bound on the clock of its own in milliseconds,
-                    // so a destructor long on the clock cannot stretch the
-                    // decision by a frame; not a latency sample. Running out
-                    // of either drops the instance through the call's own
-                    // fault path.
+                    // The destructor runs under its own fuel frame and clock bound, outside the
+                    // remainder (`DESTRUCTOR_FRAME_MICROS`, `DESTRUCTOR_BOUND_MILLIS`), and is no
+                    // latency sample. Running out of either drops the instance as a call fault.
                     let mut alone = Budget::alone(DESTRUCTOR_BOUND_MICROS);
                     let frame = Frame {
                         cap: plugin.frame.fuel_of(DESTRUCTOR_FRAME_MICROS),
@@ -596,24 +565,15 @@ impl PluginBinding {
         }
         walk.returned = true;
         let emptied = plugin.emptied.get_or_default().replace(false);
-        // A shadow profile's run is only counted, and its request waits
-        // behind this close ([`framework::ShadowRun`]). So the rebuild below
-        // runs there only where the decision still holds `init`'s whole
-        // frame, taken here: another plugin's close of the decision reads
-        // what this one left. A slot left cold is the next decision's that
-        // asks the plugin, which instantiates it under its own remainder as
-        // a thread's first does.
+        // A shadow run's request waits behind this close, so there the rebuild runs only where
+        // the decision still holds `init`'s whole frame, drawn here for later closes to see. A
+        // slot left cold is instantiated by the next decision that asks, under its remainder.
         let rebuilds = emptied
             && (!framework::ShadowRun::on_this_thread() || on_thread.take_whole(INIT_FRAME_MICROS));
         drop(on_thread);
-        // A slot this decision emptied (a call interrupted or trapped, an
-        // answer outside the contract, a destructor that ran out) is rebuilt
-        // once here, under the full init frame, so the next decision finds it
-        // warm: never a slot the decision did not touch (a cold thread's next
-        // open instantiates lazily), never while the breaker has the plugin
-        // bypassed. Another open of this decision still holding a resource of
-        // the dropped store (one plugin, two binding profiles) finds the
-        // generation changed.
+        // A slot this decision emptied (a call interrupted or trapped, an invalid answer, a
+        // destructor that ran out) gets one rebuild attempt here under the full init frame: never a
+        // slot the decision did not touch, never while the breaker is open.
         if rebuilds {
             let now = plugin.runtime.now_micros();
             if !plugin.breaker.is_open(now) {

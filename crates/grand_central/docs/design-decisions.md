@@ -15,7 +15,7 @@ Its marks are the design's three: **[built]** is on main as described, **[partly
 | # | Decision | Recommended | Needed for | On main |
 |---|---|---|---|---|
 | 1 | The name of a cache partition | (a) the host hands the entry already named | the host's two trees, read for `cache_aware` (both trees' entries are built) | (a) **[built]** |
-| 2 | Recorders for the sheets that are missing | (a) new recorders beside classic's code, for the ring, the sticky override and `least_load`; (b) a crate test that names classic's rule, for `round_robin`, `random` and `passthrough` | proof against classic for those policies | (a) **[partly]**: recorders for the sticky override and for `round_robin`'s turns |
+| 2 | Recorders for the sheets that are missing | (a) new recorders beside classic's code, for the ring, the sticky override and `least_load`; (b) a crate test that names classic's rule, for `round_robin`, `random` and `passthrough` | proof against classic for those policies | (a) **[partly]**: recorders for the sticky override, for `least_load` and for `round_robin`'s turns |
 | 3 | The hash ring | (a) the host lends its ring now; (b) one shared ring with the controller's switch | `consistent_hashing` and `prefix_hash` | (a) **[built]**; (b) **[planned]** |
 | 4 | Where a placement stays during a request | (a) inside the load guard | the gateway's integration (stage 3) | (a) **[built]** |
 | 5 | How the controller comes onto the one engine | (a) whole, in one switch | stage 4 | **[partly]**: in steps, a single request first, then a pair and an encode request |
@@ -169,8 +169,11 @@ The engine runs a single request's shadow, and counts as skipped one that reads 
 Inside a lent placement map a head stands by the live profile's test of a worker.
 So a shadow that reads the live rows is counted as skipped too where the engine cannot tell that both profiles hold a worker to one test.
 The rule is of a request that reaches a boundary of the map.
-The engine can tell for two profiles that list the same built-in filters, and for two it asks no holder's test of, where each is a plain ring that may hold a key across the overload veto or neither is.
-It cannot for a profile whose filters it asks by a call each, as under a room rule of an operator's own.
+
+The live and shadow profiles must agree on `session_key_keeps_overloaded_owner` after defaults apply.
+They must list the same built-in filters, or both skip the test of a holder.
+The engine cannot establish this when it calls each filter separately, as under an operator's own room rule.
+
 It runs a pair's shadows by side at the pair's first decision and at an encode request's, and the decode side's at a decode decided again, where a host decides in its own process.
 It counts them by side, a decode decided again apart.
 Where a fact of the request chooses among a model's `pd-pair` or `epd` bindings, each of a pair's decisions asks the shadows of its request's own binding, and counts under it.

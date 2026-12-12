@@ -592,9 +592,9 @@ fn pair_selection<'a>(
 /// to [`acquire_prefill`]: the prefill's worker and the decode's answer
 /// as the route keeps them, and what the prefill's answer owes its
 /// send.
-fn handed_on(pair: PlacedPair) -> ((Arc<dyn Worker>, Placed), Option<Unsent>) {
-    let (prefill, unsent) = pair.prefill.unsent();
-    ((prefill, pair.decode), unsent)
+fn handed_on(pair: PlacedPair) -> ((Arc<dyn Worker>, Placed), Option<Unsent>, CountAtSend) {
+    let (prefill, unsent, count) = pair.prefill.unsent();
+    ((prefill, pair.decode), unsent, count)
 }
 
 /// A pair acquired as a pair route acquires it, under the route's key
@@ -662,7 +662,7 @@ async fn a_served_pair_of_the_engine_is_heard_at_its_prefills_send() {
             "nothing is said ahead of the send: admission {admitted}"
         );
 
-        let load = ahead.sent();
+        let (load, _count) = ahead.sent();
         assert_eq!(said()[2..], ["dispatched Prefill"], "admission {admitted}");
         assert_eq!(prefill.load(), 1, "counted once: admission {admitted}");
         let decode_guard = decode.sent(decode.ahead(Some("key")));
@@ -766,7 +766,7 @@ async fn a_load_asks_ahead_of_its_send_for_the_engines_answer_alone() {
             Ok(()),
             "admission {admitted}"
         );
-        let load = ahead.sent();
+        let (load, _count) = ahead.sent();
         assert_eq!(
             said()[heard_so_far..],
             ["issued", "issued", "dispatched Prefill"],
@@ -816,7 +816,7 @@ async fn a_prefill_counts_under_the_engines_routing_value_from_its_send_on() {
             "ahead of the send: admission {admitted}"
         );
 
-        let load = ahead.sent();
+        let (load, _count) = ahead.sent();
         assert_eq!(
             counts(),
             (1, 0, 1),
@@ -913,7 +913,7 @@ async fn every_replica_of_a_prefills_load_tells_the_one_side() {
         drop(decode);
 
         // The loads are made as a fan-out makes its children's.
-        let mut loads = ahead.sent().replicate_to(2);
+        let mut loads = ahead.sent().0.replicate_to(2);
         let load = loads.pop().expect("the load itself");
         let mut replicas = loads.pop().expect("its replica").replicate_to(2);
         let replica = replicas.pop().expect("the replica itself");

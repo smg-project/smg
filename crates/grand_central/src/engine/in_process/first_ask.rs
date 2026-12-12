@@ -167,24 +167,52 @@ impl FirstAsk {
     ) -> (Self, SingleFirst) {
         let engine = spec.engine();
         let owes_sends_unadmitted = engine.owes_sends_unadmitted();
-        let key_source = spec.names_key_source();
-        let headers = spec.view_headers().next().is_some();
-        // A draw before request construction cannot look up prefix holders.
-        // Under `override: allowed` even profiles named by no binding count.
-        let (picked_by_request, drawn_by_request) =
-            engine.pick_or_draw_by_request(headers, key_source);
+        let draws = owes_sends_alone && !spec.names_key_source();
+        // Under a match by the request each single place is drawn for the
+        // requests its binding takes. What finds a binding is stated with
+        // no request made where the view shows no header. And what a
+        // list's bare word asks of a model (`bare_stands`) is asked of the
+        // document: no source of a routing value (`draws`), and no single
+        // decision that reads who holds a prompt. A binding that says
+        // `override: allowed` states every profile's needs there, a
+        // profile's that no single place names too.
+        //
+        // Neither word holds under a match by a request's estimated
+        // uncached tokens: the estimate is taken of a request's hashed
+        // prompt, against the list its decision reads, and neither the
+        // draw nor the pick ahead of a making hashes one. Such a
+        // document's requests are made.
+        let estimates = engine.matches_by_estimate();
+        let drawn_by_request = draws
+            && !estimates
+            && engine.singles_drawn_by_request()
+            && spec.view_headers().next().is_none()
+            && !super::singles_read_holders(spec);
+        // Under a match by the request one pick decides each single place
+        // for the requests its binding takes, and the pick is the whole of
+        // what the document asks of a plain request, as under a document
+        // that asks a place first with no match. What finds a binding is
+        // stated with no request made where the view shows no header.
+        // And no binding reads a source of a routing value: a request
+        // made states its key, which its placement names, and a pick
+        // names none.
+        let picked_by_request = !leases_or_samples
+            && !estimates
+            && engine.singles_alone_by_request()
+            && spec.view_headers().next().is_none()
+            && !spec.names_key_source();
         let single_first = if spec.names_target() {
             SingleFirst::Target
         } else if picked_by_request || (!leases_or_samples && engine.singles_alone()) {
             SingleFirst::Place
-        } else if engine.asks_draw_first(owes_sends_alone, key_source, drawn_by_request) {
+        } else if draws && (engine.singles_drawn() || drawn_by_request) {
             SingleFirst::Drawn
         } else if !samples
             && !hears_beside_table.intersects(EventSet::LEASE)
             && engine.singles_alone_unkeyed()
         {
             SingleFirst::Key
-        } else if engine.asks_owing_first(spec.names_target()) {
+        } else if owes_sends_unadmitted && engine.singles_alone_or_made() {
             // The pick of such a place asks no key, so its placement names
             // none, ahead of the request's maker as inside a decision's
             // pass: a binding may read a source of a routing value here.
