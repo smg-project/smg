@@ -1196,9 +1196,9 @@ impl KeptAsk {
     /// Holds the kept ask to `left` from this call, where the time its
     /// frame states ends later: the ticket that keeps the ask has no
     /// longer, and the link takes no answer for it behind that
-    /// ([`Kept::held_to`]).
+    /// ([`Kept::wait_at_most`]).
     pub(crate) fn held_to(&mut self, left: Duration) {
-        self.end.held_to(left);
+        self.end.wait_at_most(left);
     }
 }
 

@@ -169,7 +169,7 @@ impl Link {
         let shared = &self.shared;
         // One open at a time: a later dial's hello leaves after an earlier one's welcome, so
         // the controller and the link keep the same session.
-        let _turn = shared.turn().await;
+        let _dialing = shared.dialing().await;
         let endpoint = kept_alive(endpoint);
         let (mut stub, floor, offered) =
             dial_leader(endpoint.connect(), gateway_id, ANSWER_WAIT).await?;
@@ -383,7 +383,7 @@ impl Link {
         self.shared.waits_put_out(lease)
     }
 
-    /// Sends the host's veto of `kind` on `worker` for `standing` (about 71 minutes at most), or
+    /// Sends the host's veto of `kind` on `worker` for `duration` (about 71 minutes at most), or
     /// lifts it at zero, each kind apart, over the open or unwelcomed session (a full queue ends
     /// it), else only in the next hello. Hellos list the vetoes in force, but no breaker veto
     /// said before their session once [`Self::say_breaker_vetoes`] is on. Under a microsecond is
@@ -401,9 +401,9 @@ impl Link {
         &self,
         worker: WorkerId,
         kind: gateway_veto::Kind,
-        standing: Duration,
+        duration: Duration,
     ) -> Result<(), VetoRefused> {
-        self.shared.veto(worker, kind, standing, None)
+        self.shared.veto(worker, kind, duration, None)
     }
 
     /// Turns breaker vetoes on, for every clone and for good. Where the asked call
@@ -457,24 +457,25 @@ impl Link {
     pub(crate) fn breaker_vetoes(&self) -> Vec<WorkerId> {
         let now = Instant::now();
         let state = self.shared.state();
-        let stands = |(&(worker, kind), end): (&(WorkerId, gateway_veto::Kind), &Instant)| {
+        let in_force = |(&(worker, kind), end): (&(WorkerId, gateway_veto::Kind), &Instant)| {
             (kind == gateway_veto::Kind::Breaker && *end > now).then_some(worker)
         };
-        state.vetoes.iter().filter_map(stands).collect()
+        state.vetoes.iter().filter_map(in_force).collect()
     }
 
     /// Files `waiter` for the ticket `id` of a controller's answer, to be notified at its turn
     /// and to ask again when a session starts; a notice that came first is given here.
-    pub(crate) fn holds(&self, id: u64, waiter: &Arc<Waiter>) {
+    pub(crate) fn file_waiter(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.shared.state();
         state.unfiled.retain(|(read, _)| *read != id);
         state.files(id, waiter);
         state.roomless.remove(&id);
     }
 
-    /// [`Self::holds`] for a ticket the host minted after its ask found no credit: the waiter is
-    /// notified at the next grant of credit, or here where the stream holds credit already.
-    pub(crate) fn holds_for_room(&self, id: u64, waiter: &Arc<Waiter>) {
+    /// [`Self::file_waiter`] for a ticket the host minted after its ask found no credit: the
+    /// waiter is notified at the next grant of credit, or here where the stream holds credit
+    /// already.
+    pub(crate) fn file_waiter_for_credit(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.shared.state();
         state.files(id, waiter);
         if state.open.as_ref().is_some_and(|open| open.credit > 0) {
@@ -599,11 +600,11 @@ impl State {
     }
 
     fn vetoed(&self, worker: WorkerId, now: Instant) -> bool {
-        let stands = |kind: &gateway_veto::Kind| {
-            let held = self.vetoes.get(&(worker, *kind));
-            held.is_some_and(|end| *end > now)
+        let in_force = |kind: &gateway_veto::Kind| {
+            let end = self.vetoes.get(&(worker, *kind));
+            end.is_some_and(|end| *end > now)
         };
-        VETO_KINDS.iter().any(stands)
+        VETO_KINDS.iter().any(in_force)
     }
 
     fn observe(&mut self, term: u64) -> Option<&mut Open> {
@@ -627,7 +628,7 @@ impl State {
             return true;
         }
         let fresh =
-            |(_, told): &(u64, Instant)| now.saturating_duration_since(*told) < DISPATCH_TTL;
+            |(_, came): &(u64, Instant)| now.saturating_duration_since(*came) < DISPATCH_TTL;
         self.turned.retain(fresh);
         let room = self.turned.len() < TURNS;
         if room {
@@ -639,16 +640,16 @@ impl State {
     /// A session started: each filed waiter (one that ended keeps it for the next) is notified to
     /// ask again with its ticket, lowest first, as a new leader holds no ticket until asked.
     fn asks_again(&mut self) {
-        let mut held: Vec<_> = self.tickets.iter_mut().collect();
-        held.sort_unstable_by_key(|(id, _)| **id);
-        for (_, filed) in held {
+        let mut tickets: Vec<_> = self.tickets.iter_mut().collect();
+        tickets.sort_unstable_by_key(|(id, _)| **id);
+        for (_, filed) in tickets {
             filed.turned |= !filed.waiter.turned();
         }
         self.roomless.clear();
     }
 
     fn files(&mut self, id: u64, waiter: &Arc<Waiter>) {
-        let early = self.turned.iter().position(|(told, _)| *told == id);
+        let early = self.turned.iter().position(|(turn, _)| *turn == id);
         if let Some(early) = early {
             self.turned.swap_remove(early);
         }
@@ -669,8 +670,8 @@ impl State {
             let Some(id) = self.roomless.pop_first() else {
                 return;
             };
-            let told = |filed: &Filed| filed.waiter.turned();
-            room -= u32::from(self.tickets.get(&id).is_some_and(told));
+            let notify = |filed: &Filed| filed.waiter.turned();
+            room -= u32::from(self.tickets.get(&id).is_some_and(notify));
         }
     }
 
@@ -690,7 +691,7 @@ impl State {
         self.unfiled.push_back((id, until));
     }
 
-    fn holds(&self, session: u64) -> bool {
+    fn is_current(&self, session: u64) -> bool {
         self.session == session && (self.open.is_some() || self.seated.is_some())
     }
 
@@ -730,8 +731,8 @@ impl State {
     /// decode alone, which replaces the pair's decode only where that side is still chosen.
     fn enter(&mut self, lease: u64, own: Option<Held>, decode: Option<Held>) {
         let Some(own) = own else {
-            if let (Some(called), Some(held)) = (decode, self.decodes.get_mut(&lease)) {
-                held.called(called);
+            if let (Some(called), Some(pair_decode)) = (decode, self.decodes.get_mut(&lease)) {
+                pair_decode.called(called);
             }
             return;
         };
@@ -824,12 +825,12 @@ impl State {
         let own = &self.leases;
         self.decodes
             .retain(|lease, decode| own.contains_key(lease) || !decode.lapsed(now));
-        let held = u32::try_from(self.leases.len() + self.decodes.len()).unwrap_or(u32::MAX);
+        let sides = u32::try_from(self.leases.len() + self.decodes.len()).unwrap_or(u32::MAX);
         let read = offered >= PAGED_FROM && !self.unpaged;
-        if read && held > HELLO_LEASES {
-            warn!(held, "a hello lists no lease: the link holds too many");
+        if read && sides > HELLO_LEASES {
+            warn!(sides, "a hello lists no lease: the link holds too many");
         }
-        let whole = read && held <= HELLO_LEASES;
+        let whole = read && sides <= HELLO_LEASES;
         let (mut leases, mut pins) = (Vec::new(), Vec::new());
         if whole {
             let decodes = self.decodes.values().map(Decode::listed);
@@ -886,8 +887,8 @@ pub(crate) struct Kept(Pending<Arc<Shared>>);
 
 impl Kept {
     /// Ends the kept ask's wait `left` from now, where its deadline is later.
-    pub(crate) fn held_to(&mut self, left: Duration) {
-        self.0.held_to(left);
+    pub(crate) fn wait_at_most(&mut self, left: Duration) {
+        self.0.wait_at_most(left);
     }
 
     /// Waits for the kept ask's answer until its deadline: [`DecisionUnavailable::Late`] with
