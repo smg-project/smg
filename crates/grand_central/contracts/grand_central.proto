@@ -2316,6 +2316,7 @@ message ReplicationSnapshot {
   // a generation on later parts and skips reapplying the same generation.
   GenerationEvent generation = 6;
   // One page from the cut, usable only with the matching generation and digest.
+  // A part with a copy page carries no worker rows, load rows or generation.
   RateLimitCopy rate_limits = 7;
 }
 
