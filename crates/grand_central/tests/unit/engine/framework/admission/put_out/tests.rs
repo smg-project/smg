@@ -118,6 +118,38 @@ fn under_always_a_request_is_put_out_behind_its_first_byte_to_end() {
     assert!(list.put_out(100, 150, |_, _| true).is_none());
 }
 
+#[test]
+fn a_host_that_commits_leaves_no_request_to_evict_even_under_always() {
+    for streaming in [false, true] {
+        let list = list_reaching(QueuePreemptible::Always);
+        let placed = || list.list(PART, 1, 0, Carried::default()).expect("listed");
+        let kept = placed();
+        if streaming {
+            assert!(list.first_byte(&kept));
+        }
+        // Commit after the arrival reads the mark, before it tries to take it.
+        let out = list.put_out(100, 150, |_, _| {
+            assert!(list.commit(&kept));
+            true
+        });
+        assert!(out.is_none());
+        assert_eq!(list.held(), (1, 0));
+        assert!(list.commit(&kept));
+        assert!(list.put_out(100, 150, |_, _| true).is_none());
+        assert!(!list.let_go(&kept));
+        assert!(!list.any_under(100), "the commit left the list once");
+
+        let lost = placed();
+        if streaming {
+            assert!(list.first_byte(&lost));
+        }
+        assert!(list.put_out(100, 150, |_, _| true).is_some());
+        assert!(!list.commit(&lost));
+        assert!(list.ended(&lost));
+        assert!(!list.commit(&lost), "the eviction still won after release");
+    }
+}
+
 /// An arrival takes a request that has sent nothing ahead of one that has
 /// sent a byte, though the second is of a lower class: the walk goes on
 /// past a class whose requests all sent a byte.

@@ -1884,14 +1884,12 @@ pub enum QueuePreemptible {
     /// No request of the queue is evicted.
     #[default]
     Never,
-    /// A request of the queue is evicted while its client has received
-    /// nothing: it is stopped at its worker and put back in its queue,
-    /// first among the requests waiting there.
+    /// A request may be evicted only before its first response byte.
+    /// An embedded host can resume it at the front of its queue.
     BeforeFirstByte,
-    /// A request of the queue is evicted at any time. One whose client has
-    /// received nothing is put back, as under `before_first_byte`. One
-    /// whose answer has begun ends with an error, where its host still
-    /// waits for an eviction behind the first byte.
+    /// As under `before_first_byte`, but a host that keeps watching for
+    /// eviction can also end a stream with an error after its first byte.
+    /// The SMG gateway treats this as `before_first_byte`.
     Always,
 }
 
@@ -1957,19 +1955,19 @@ pub struct AdmissionQueue {
     /// none there, nobody could be evicted. It acts under `enforce` alone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub can_preempt: bool,
-    /// How far an eviction reaches into the queue's own placed requests:
-    /// `never` (the default), `before_first_byte` or `always`. Under
-    /// `before_first_byte` a request whose client has received nothing is
-    /// stopped at its worker and put back in the queue, first among the
-    /// requests waiting there, where its client waits on.
-    /// Under `always` a request whose answer has begun is evicted too, and
-    /// ends with an error, where its host still waits for an eviction
-    /// behind the first byte. A request that was put back is not evicted
-    /// again. Under a controller `never` holds, and either other value
-    /// lets a request be evicted before its first byte alone: that request
-    /// ends, and is not put back. The word has no effect where no queue
-    /// over this one writes `can_preempt: true`: the spec loads, and the
-    /// engine warns of the word at its start.
+    /// When a higher queue may evict this queue's placed requests.
+    /// `never` (the default) protects every request. Under `before_first_byte`
+    /// or `always`, an embedded host can stop a request evicted before its
+    /// first response byte and put it back at the front of this queue.
+    /// A request put back cannot be evicted again. Under `always`, a host
+    /// that keeps watching for eviction can also end a stream with an error
+    /// after its first byte.
+    /// The standalone SMG gateway and the controller both treat `always`
+    /// as `before_first_byte` and never requeue. On eviction the gateway
+    /// returns HTTP 503 before sending headers. If headers have already
+    /// gone out, the body ends without a data frame.
+    /// Enabling eviction in a bound admission without a higher queue that
+    /// sets `can_preempt: true` gives a startup warning. The spec still loads.
     #[serde(default, skip_serializing_if = "is_default")]
     pub preemptible: QueuePreemptible,
 }
@@ -2856,10 +2854,13 @@ const SINGLE_BEHIND_A_PLAN_BY_REQUEST: &str =
 /// nothing behind any other refusal of that kind. A binding of the earlier
 /// one's plan that names its models and asks nothing takes the rest of
 /// their requests under that plan first, and the `single` binding behind
-/// the two shares none with the one that asks.
+/// the two shares none with the one that asks. The words name the
+/// `overload` block too: the binding written between the two shares a
+/// request with the one that asks, so the check holds the two to one
+/// block.
 fn cure_behind(what: &str) -> &'static str {
     if what == SINGLE_BEHIND_A_PLAN_BY_REQUEST {
-        ": behind that binding, write one of the same plan and models that asks no fact of the request"
+        ": behind that binding, write one of the same plan, overload block and models that asks no fact of the request"
     } else {
         ""
     }
@@ -2962,6 +2963,10 @@ pub enum SpecError {
     Duplicate { path: String, name: String },
     #[error("{path}: unknown profile {name:?}")]
     UnknownProfileAt { path: String, name: String },
+    /// A binding whose overload block switches the veto on or sheds, and a
+    /// profile its requests can be decided by that lists no `not-overloaded`.
+    #[error("bindings[{index}].overload asks for the decision's overload veto, which only the `not-overloaded` filter applies, and profiles.{profile}.filter does not list it: add `not-overloaded` there, or set the block's `enabled` and `shed_when_all_vetoed` to false")]
+    OverloadWithoutFilter { index: usize, profile: String },
     #[error("{path}: names {count} of percent, tenants and header; name exactly one")]
     CanaryForm { path: String, count: usize },
     /// A canary whose profiles are written in a form its binding's plan
@@ -3030,6 +3035,7 @@ impl SpecError {
                 format!("bindings[{index}].profile.{side}")
             }
             Self::BadModelGlob { index, .. } => format!("bindings[{index}].match.model"),
+            Self::OverloadWithoutFilter { index, .. } => format!("bindings[{index}].overload"),
             Self::BadSessions { rule, name, .. } => format!("sessions.{rule}.{name}"),
             Self::NoBindings { .. } => "bindings".to_owned(),
             Self::IndexOverlap { first, .. } => format!("index.{first}"),

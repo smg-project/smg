@@ -1945,7 +1945,7 @@
           "type": "boolean"
         },
         "preemptible": {
-          "description": "How far an eviction reaches into the queue's own placed requests:\n`never` (the default), `before_first_byte` or `always`. Under\n`before_first_byte` a request whose client has received nothing is\nstopped at its worker and put back in the queue, first among the\nrequests waiting there, where its client waits on.\nUnder `always` a request whose answer has begun is evicted too, and\nends with an error, where its host still waits for an eviction\nbehind the first byte. A request that was put back is not evicted\nagain. Under a controller `never` holds, and either other value\nlets a request be evicted before its first byte alone: that request\nends, and is not put back. The word has no effect where no queue\nover this one writes `can_preempt: true`: the spec loads, and the\nengine warns of the word at its start.",
+          "description": "When a higher queue may evict this queue's placed requests.\n`never` (the default) protects every request. Under `before_first_byte`\nor `always`, an embedded host can stop a request evicted before its\nfirst response byte and put it back at the front of this queue.\nA request put back cannot be evicted again. Under `always`, a host\nthat keeps watching for eviction can also end a stream with an error\nafter its first byte.\nThe standalone SMG gateway and the controller both treat `always`\nas `before_first_byte` and never requeue. On eviction the gateway\nreturns HTTP 503 before sending headers. If headers have already\ngone out, the body ends without a data frame.\nEnabling eviction in a bound admission without a higher queue that\nsets `can_preempt: true` gives a startup warning. The spec still loads.",
           "$ref": "#/$defs/QueuePreemptible"
         }
       },
@@ -1990,12 +1990,12 @@
           "const": "never"
         },
         {
-          "description": "A request of the queue is evicted while its client has received\nnothing: it is stopped at its worker and put back in its queue,\nfirst among the requests waiting there.",
+          "description": "A request may be evicted only before its first response byte.\nAn embedded host can resume it at the front of its queue.",
           "type": "string",
           "const": "before_first_byte"
         },
         {
-          "description": "A request of the queue is evicted at any time. One whose client has\nreceived nothing is put back, as under `before_first_byte`. One\nwhose answer has begun ends with an error, where its host still\nwaits for an eviction behind the first byte.",
+          "description": "As under `before_first_byte`, but a host that keeps watching for\neviction can also end a stream with an error after its first byte.\nThe SMG gateway treats this as `before_first_byte`.",
           "type": "string",
           "const": "always"
         }

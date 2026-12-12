@@ -927,7 +927,7 @@ pub enum PlacedBy {
 /// a pick the binding's sessions rule placed, whether that rule keeps it
 /// from the profile ([`RulePlaced::Untold`]).
 ///
-/// A booked word is its plain word with one bit more ([`Self::BOOKED`]),
+/// A booked word is its plain word with one bit more (`Self::BOOKED`),
 /// and the word of a pick kept from the profile holds a bit that no other
 /// plain word holds. So each of the two is read by one test of the byte,
 /// booked or not.

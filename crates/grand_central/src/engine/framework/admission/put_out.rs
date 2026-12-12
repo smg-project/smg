@@ -7,7 +7,7 @@
 //! says `never`, or says nothing, has none of its requests listed. A
 //! listed request leaves the list at the first byte of its answer, at the
 //! end of its placement, or where an arrival puts it out. Under `always`
-//! it stays listed behind its first byte, to the end of its placement.
+//! it can stay listed past its first byte while its host keeps watching.
 //! One atomic word holds which ([`Mark`]): each side takes it by one
 //! compare-and-swap from the word it read, so exactly one wins, and a
 //! request that was put out is never un-marked.
@@ -85,9 +85,8 @@ const TAKEN: u8 = 0;
 const SENT: u8 = 1;
 /// The mark of a request that an arrival put out ahead of its first byte.
 const PUT_OUT: u8 = 2;
-/// The mark of a request whose answer's first byte went, and whose listing
-/// ended there.
-const FIRST_BYTE: u8 = 3;
+/// The host committed to the answer or to work it cannot take back.
+const COMMITTED: u8 = 3;
 /// The mark of a request that ended ahead of both.
 const ENDED: u8 = 4;
 /// The mark of a request that an arrival put out ahead of its first byte,
@@ -245,7 +244,7 @@ impl Mark {
     /// a listed request reads it ([`List::first_byte`]).
     #[cfg(feature = "follower")]
     pub(crate) fn first_byte(&self) -> bool {
-        self.take(FIRST_BYTE) || !self.was_put_out()
+        self.take(COMMITTED) || !self.was_put_out()
     }
 
     /// The host's wait is let go: whether the request stands put out, as a
@@ -706,11 +705,16 @@ impl List {
         if listed.always {
             return listed.take(SENT) || !listed.sent_none();
         }
-        if listed.take(FIRST_BYTE) {
+        self.commit(listed)
+    }
+
+    /// Commit without exposing a `SENT` mark that an arrival could take.
+    pub(crate) fn commit(&self, listed: &Listed) -> bool {
+        if listed.take(COMMITTED) || (listed.always && listed.mark.turn(SENT, COMMITTED)) {
             self.left(listed);
             return true;
         }
-        !listed.sent_none()
+        !listed.mark.was_put_out()
     }
 
     /// The placement of `listed` ended: whether the request was put out

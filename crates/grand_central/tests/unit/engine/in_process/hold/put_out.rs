@@ -965,16 +965,13 @@ fn a_queues_word_with_no_queue_over_it_that_evicts_loads_with_one_warning() {
     assert_eq!(warned(&said), 0, "no binding names the admission: {said}");
 }
 
-/// Under a queue that says `always` a request stays listed behind its
-/// first byte. An arrival with the right puts it out there, and it ends:
-/// its wait ends with the refusal, and no ticket is filed for it. The end
-/// of its placement hands its room to the arrival.
+/// The latest stream still watching is evicted even if a newer one committed and kept its wait.
 #[tokio::test]
 async fn under_always_a_request_put_out_behind_its_first_byte_ends() {
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let document = holding(stock("round_robin"), 1, load_limits, 4);
     let engine = hosted(&reaching(document, "always"));
-    let members = PublishedList::new(pool(2));
+    let members = PublishedList::new(pool(3));
     let place = |priority: i32, ticket: Option<Ticket>| {
         let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
         engine.preemptible(|| engine.place(&request))
@@ -984,15 +981,16 @@ async fn under_always_a_request_put_out_behind_its_first_byte_ends() {
     let first_wait = first_wait.expect("a band under the queue is listed");
     let second_wait = second_wait.expect("a band under the queue is listed");
     assert!(first_wait.first_byte() && second_wait.first_byte());
+    let (third, third_wait) = place(-100, None);
+    let third_wait = third_wait.expect("listed until commit");
+    assert!(third_wait.commit());
 
     let (arrival, _) = place(-5, None);
     let Err(Unplaced::Held(ticket)) = arrival.map(|_| ()) else {
         panic!("the load limit is full: the arrival takes a ticket");
     };
-    assert!(
-        put_out(&first_wait).is_none(),
-        "the request placed first stands"
-    );
+    assert!(put_out(&first_wait).is_none(), "the first stream stands");
+    assert!(put_out(&third_wait).is_none(), "the commit stands");
     let cut = put_out(&second_wait).expect("put out behind its first byte");
     assert!(
         matches!(cut.refusal(), Some(Refusal::Preempted { .. })),
@@ -1006,6 +1004,7 @@ async fn under_always_a_request_put_out_behind_its_first_byte_ends() {
     drop(second_wait);
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     let (placed, _) = place(-5, Some(ticket));
+    drop((third, third_wait));
     drop((first, first_wait, placed.expect("its turn came")));
 }
 

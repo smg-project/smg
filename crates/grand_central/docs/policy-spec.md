@@ -815,18 +815,18 @@ A queue states what the scheduler keeps for the priorities it holds:
 - Under `always` a request is put out at any time, where its host keeps waiting for a put-out behind the first byte.
   A request that is put out behind its first byte ends: its host ends the stream with an error.
 
-- A request that is put out before its first byte is put back, and waits again.
+- An embedded host can put a request back if it is put out before its first byte.
   It stands first among the waiting requests of its queue.
   No ticket of its queue passes it, and it is not put out again.
 
 - The ticket of a put-back is filed over the queue's `size` and the scheduler's cap.
   Its longest wait is the queue's `timeout_ms` under the spec in force, less what the request waited on a ticket before.
 
-- An SMG gateway puts no request back yet, and reads `always` as `before_first_byte`: a request put out is answered 503.
-  Under a controller a queue's `never` holds, its `always` reads as `before_first_byte`, and no request is put back.
+- The standalone SMG gateway and the controller both read `always` as `before_first_byte` and never requeue.
+  On eviction the gateway returns 503 before sending headers or ends the body without a data frame if headers have gone out.
 
-- A host that reads `always` so lets its wait go behind the first byte.
-  An arrival that puts the request out between that byte and the let-go waits for the request's end.
+- A host that stops watching at the first byte calls `Preemptible::commit` before sending it.
+  If the call succeeds, no later arrival can put the request out, even while the host still holds the wait.
 
 - An arrival puts one request out, and only where its ticket stands first in its order.
   It puts out a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
@@ -1736,6 +1736,20 @@ It also says what a decision does when the overload veto refuses every usable wo
 
 A binding with no block takes the defaults; a block reads as in `overload: { shed_when_all_vetoed: true }`.
 
+**The block needs the filter.**
+The decision's overload veto runs only in the `not-overloaded` filter.
+A block with `enabled` or `shed_when_all_vetoed` true asks for that veto.
+Such a spec is refused where a profile that can decide the binding's requests does not list the filter.
+
+Those profiles are the binding's own and its canary's.
+Under `override: allowed` they also include every profile the binding would load under as its own, since a request may name it.
+A shadow is not one, nor a profile the binding's plan or sessions rule refuses.
+So `overload: {}` needs the filter, while a binding with no block does not, though the engine treats the two alike.
+
+Fix such specs before upgrading: a gateway refuses to start from one, and a controller refuses a store whose newest generation holds one.
+A standby on the new build stops following a leader's generation that holds one.
+An older gateway under such a spec with `shed_when_all_vetoed: true` still shed a request at dispatch when its picked worker was overloaded.
+
 **No threshold in a spec.**
 The block names no threshold.
 A spec that names a number under `waiting_requests` or `token_usage` is refused when it is applied, by the field's path.
@@ -1936,7 +1950,7 @@ These rules hold where a store tells the session table of its workers, as a stan
 - The table records keys again once keys leave it: at the sweep after their `ttl_s` ends, or with a worker the table forgets.
 
 - Under a rule with no expiry, a key that holds no pin can also leave when its request pins none.
-  Such a request is shed, placed by a fallback with no pin, or refused at its commit by every target.
+  Such a request is shed, placed by a fallback with no pin, refused at its commit by every target, or released as a late decision.
 
 - The key stays where another request read it, or where a walk took its row out under its own request's decision.
   It then holds its room with no pin until a request of the key pins a worker.
@@ -3135,8 +3149,12 @@ Each role is one *side* of the plan, with a profile of its own.
 
 A single request passes over a binding of `pd-pair` or `epd`.
 A spec writes its `pd-pair` and `epd` bindings first.
-Behind one that asks a fact of the request, it writes one for the same models that asks none, ahead of the `single` binding.
+Behind one that asks a fact of the request, it writes one of the same plan, `overload` block and models that asks none, ahead of the `single` binding.
 A pair's request passes over no binding: it is declined where the first binding that matches it is of the `single` plan.
+
+A start warns where a `pd-pair` or `epd` binding stands behind a `single` binding that shares a model with it.
+It does not warn where a binding ahead of the `single` one takes those pairs first.
+Such a binding asks nothing of the request, and names every model of the `single` binding or of the pair's.
 
 A pair needs `pd-pair` or `epd`, and a request with encode items needs `epd`.
 

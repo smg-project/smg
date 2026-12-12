@@ -2049,14 +2049,37 @@ pub(crate) fn no_media_ref_capable_worker(message: impl Into<String>) -> Respons
     response
 }
 
+/// What a pair's 501 of [`no_plan_bound`] says behind its cause: the one
+/// order of bindings that leaves a pair's binding with no request, and its
+/// cure. The engine finds a pair by its prefill, and a binding of the
+/// `single` plan that matches the model first takes that lookup: the pair
+/// is declined, and no binding behind that one is asked. The sentence is
+/// conditional: the gateway cannot tell that order from a spec that holds
+/// no pair's binding for the model, which answers the same 501.
+const PAIR_BINDING_NOT_REACHED: &str = ". Where a pair's binding of the model stands behind a single binding that matches it, write the pair's binding first";
+
+/// What an encode request's 501 of [`no_plan_bound`] says behind its
+/// cause, as [`PAIR_BINDING_NOT_REACHED`] does for a pair: a binding of the
+/// `single` plan that matches the model first takes that request's lookup
+/// too, and the `epd` binding behind it is not asked.
+const EPD_BINDING_NOT_REACHED: &str = ". Where an epd binding of the model stands behind a single binding that matches it, write the epd binding first";
+
 /// The 501 for a request of a kind that the policy spec in force binds no
 /// plan for, for its model: `plan` names the kind, as "pair". A verdict on
 /// the spec, not a pool state: a 501 is terminal for the retry layer by
 /// status, and it carries no `Retry-After` (a client's pacing fixes nothing
 /// here; the spec does). The client's message names the cause, and the
-/// line's reason is the same words.
+/// line's reason is the same words. A pair's message says one sentence
+/// more ([`PAIR_BINDING_NOT_REACHED`]), and so does an encode request's
+/// ([`EPD_BINDING_NOT_REACHED`]).
 pub(crate) fn no_plan_bound(model_id: &str, plan: &'static str) -> Response {
-    let message = format!("the policy spec in force binds no {plan} plan for model '{model_id}'");
+    let mut message =
+        format!("the policy spec in force binds no {plan} plan for model '{model_id}'");
+    match plan {
+        "pair" => message.push_str(PAIR_BINDING_NOT_REACHED),
+        "encode" => message.push_str(EPD_BINDING_NOT_REACHED),
+        _ => {}
+    }
     let mut response = error::not_implemented(NO_PLAN_BOUND_CODE, message.clone());
     response.extensions_mut().insert(RefusalReason(message));
     response
@@ -2291,9 +2314,9 @@ pub(crate) fn watched(
 
 /// The calling task's request comes to work that no later ask of its client
 /// takes back: a tool loop's first tool, a pair's drain that runs on behind
-/// the answer. Its watch's wait is told the first byte there
-/// ([`Preemptible::first_byte`]) and let go, and no placing call of the
-/// request is listed from here on. `false` where an arrival put the request
+/// the answer. [`Preemptible::commit`] takes the request off the list
+/// before that work starts. No later placement of the request is listed.
+/// It returns `false` where an arrival put the request
 /// out first: the caller ends its work ahead of that act, and the watch
 /// answers [`preempted`]. `true` for every other request, and outside a
 /// watch. A route whose work runs on behind its answer says so ahead of its
@@ -2301,7 +2324,7 @@ pub(crate) fn watched(
 pub(crate) fn committed() -> bool {
     let told = PUT_OUT.try_with(|(closed, kept)| {
         let wait = kept.take();
-        let goes = wait.as_ref().is_none_or(Preemptible::first_byte);
+        let goes = wait.as_ref().is_none_or(Preemptible::commit);
         if goes {
             closed.set(true);
         } else {

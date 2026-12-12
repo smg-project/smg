@@ -563,7 +563,7 @@ fn ring_under<'a, const HEADS: bool>(
     if !engine.key_place_of(profiles) && !by_heads() {
         return None;
     }
-    let ring: &dyn LentRing = objects.ring(generation);
+    let ring: &dyn LentRing = objects.ring(generation, frame.model());
     Some(ring)
 }
 
@@ -1324,15 +1324,8 @@ fn decide_named_pair(
         }
     };
     match reached {
-        ReachedPair::Places(prefill, decode) => {
-            let (prefill, decode) = ([prefill], decode.map(|decode| [decode]));
-            let held_to = PairLists {
-                prefill_places: Some(&prefill),
-                decode_places: decode
-                    .as_ref()
-                    .map_or(pair.decode_places, |decode| Some(decode)),
-                ..pair
-            };
+        ReachedPair::Places(places) => {
+            let held_to = places.held(&pair);
             let lists = match &three {
                 Some(three) => WorkerLists::Encode(EncodeLists {
                     pair: held_to,

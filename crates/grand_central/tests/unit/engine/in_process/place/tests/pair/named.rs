@@ -448,25 +448,22 @@ fn a_retry_that_names_its_pair_is_handed_it_again() {
     }
 }
 
-/// A pair held to its prefill alone asks again as any pair's does, and
-/// stays at that prefill. The route's rule takes the last of sixteen
-/// decodes alone here, and the decode's profile takes its turns over all
-/// of them: a decision names four targets at most, so most first decisions
-/// name no decode the rule takes. The call then asks the rule of the named
-/// prefill's one place and of the decodes, and its next decision takes the
-/// named prefill with the one decode, under every routing value.
-///
-/// The classic router hands its decode policy the partners the route's
-/// rule takes (`P:2635-2640`, `P:2884-2887`), behind a prefill its hash
-/// policy holds (`P:2854-2855`).
+/// Only the count sees the refused decodes (`P:2635-2640`, `P:2884-2887`).
 #[test]
-fn a_pair_held_to_its_prefill_alone_asks_again_at_that_prefill() {
+fn a_pair_held_to_its_prefill_alone_takes_turns_over_the_decodes_its_rule_takes() {
     let engine = stock("consistent_hashing", "round_robin");
     let lists = Lists::of(3, 16);
     let classes = lists.every();
     let taken = lists.decodes[15].url();
     let prefills: Vec<_> = lists.prefills.iter().map(|prefill| prefill.url()).collect();
-    let rule = |worker: &dyn Worker| worker.url() == taken || prefills.contains(&worker.url());
+    let refused = Cell::new(0);
+    let rule = |worker: &dyn Worker| {
+        let accepts = worker.url() == taken || prefills.contains(&worker.url());
+        if !accepts {
+            refused.set(refused.get() + 1);
+        }
+        accepts
+    };
     for key in ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"] {
         for number in ["0", "1", "2"] {
             let headers = [(MANUAL_SESSION_HEADER, key), (TARGET, number)];
@@ -476,8 +473,10 @@ fn a_pair_held_to_its_prefill_alone_asks_again_at_that_prefill() {
                 ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
             };
             let place: usize = number.parse().expect("a number");
+            refused.set(0);
             let pair = placed(engine, &lists, &request);
             assert_eq!(pair, Ok((place, 15)), "{key}, names {number}");
+            assert_eq!(refused.get(), 15, "each refused decode is read once");
         }
     }
 }

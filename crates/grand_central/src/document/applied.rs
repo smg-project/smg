@@ -13,8 +13,8 @@ use std::sync::Arc;
 use crate::document::spec::KeySourceSpec;
 #[cfg(feature = "in-process")]
 use crate::document::spec::{
-    index_matching, BindingSpec, IndexSpec, NamedPlugin, Override, PlanName, ProfileNames,
-    ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
+    index_matching, BindingSpec, IndexSpec, NamedPlugin, Override, ProfileNames, ProfileSpec,
+    ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
 use crate::engine::{sticky_sessions::SessionTable, Refusals};
@@ -306,10 +306,10 @@ impl AppliedSpec {
     /// out: a request that names another profile is not the canary's to
     /// draw. Under a pair plan the name is written on the prefill side and
     /// on the decode side, and the encode side of `epd` stays as it is.
-    /// So that document is validated here, over the same `catalog`
-    /// and denied headers, once for each such binding and each profile but
-    /// the binding's own: the one profile of a single plan, and the one
-    /// that both sides of a pair hold.
+    /// So that document is validated here ([`PolicySpec::named_build`]),
+    /// over the same `catalog` and denied headers, once for each such
+    /// binding and each profile but the binding's own: the one profile of
+    /// a single plan, and the one that both sides of a pair hold.
     ///
     /// A profile the binding could not name is left out: the validator
     /// refuses the rewritten document. A profile that a binding names as
@@ -337,32 +337,13 @@ impl AppliedSpec {
             if binding.profile_override != Override::Allowed {
                 continue;
             }
-            // A pair's one name speaks for its two sides: it is the
-            // binding's own where both sides hold it.
-            let single = binding.plan.unwrap_or_default() == PlanName::Single;
-            let side = |side: &str| binding.profile.as_ref()?.of(side);
-            let own = if single {
-                side("single")
-            } else {
-                side("prefill").filter(|prefill| side("decode") == Some(prefill))
-            };
             for name in document.profiles.keys() {
-                let spec = if Some(name.as_str()) == own {
+                let spec = if document.is_own_profile(at, name) {
                     None
                 } else {
-                    let mut rewritten = document.clone();
-                    let turned = &mut rewritten.bindings[at];
-                    match &mut turned.profile {
-                        // The encode side of `epd` stays the binding's.
-                        Some(ProfileNames::Sides(sides)) if !single => {
-                            for side in ["prefill", "decode"] {
-                                sides.insert(side.into(), name.clone());
-                            }
-                        }
-                        own => *own = Some(ProfileNames::One(name.clone())),
-                    }
-                    turned.canary = None;
-                    let Ok(built) = rewritten.built(catalog, denied_headers) else {
+                    let Some((rewritten, built)) =
+                        document.named_build(at, name, catalog, denied_headers)
+                    else {
                         continue;
                     };
                     let mut variant = Self::of(&rewritten, digest, built);

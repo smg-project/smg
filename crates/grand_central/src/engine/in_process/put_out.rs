@@ -69,7 +69,7 @@ use crate::{
         decision::{ShedReason, Target, ADMISSION_PREEMPTED},
         decision_engine::HeldDecision,
         framework::admission::{
-            put_out::{Carried, Listed},
+            put_out::{Carried, List, Listed},
             Admitted, LoadLimits, Part,
         },
     },
@@ -480,7 +480,7 @@ impl Loaded<'_, '_> {
 }
 
 /// A placed request that an arrival may put out, as its host holds it. Until
-/// the host tells the first byte ([`Self::first_byte`]) the engine reads the
+/// the host calls [`Self::first_byte`] or [`Self::commit`] the engine reads the
 /// request as one that sent none; the host waits for the put-out with
 /// [`Self::preempted`]. The request leaves the list where its placement ends
 /// or the value drops; a put-out one's placement end hands its room to the
@@ -490,8 +490,8 @@ impl Loaded<'_, '_> {
 ///
 /// The request's own queue says how far a put-out reaches (`preemptible`).
 /// Under `before_first_byte` the request leaves the list at its first
-/// byte. Under `always` it stays listed behind that byte, for as long as
-/// its host keeps this value and its placement stands.
+/// byte. Under `always` it stays listed behind that byte until its host
+/// commits, drops this value or ends the placement.
 ///
 /// A request that was put out ahead of its first byte is put back: the
 /// wait ends with a ticket ([`Unplaced::Held`]), which stands first among
@@ -570,20 +570,31 @@ impl fmt::Debug for Preemptible {
 }
 
 impl Preemptible {
-    /// The first byte of the request's answer is about to go: `true` where it
-    /// may, and from then on no arrival puts the request out but under a queue that says
-    /// `always`, where it stays listed and an arrival may still put it out, to end; `false` where
-    /// an arrival put it out first, so its host sends no byte and goes on by what
-    /// [`Self::preempted`] ends with, which then ends at once. One compare-and-swap against the
-    /// engine's own decides, so exactly one wins; asking again, or after the placement
-    /// ends, reads the same answer. For a request its controller placed, the
-    /// other side is that controller's frame that names the request's lease.
+    /// Whether the first response byte may go. If eviction won, send no
+    /// byte and read [`Self::preempted`], which is ready. Asking again gives
+    /// the same answer, even after the placement ends.
+    ///
+    /// Under `always` keep watching for eviction after sending the byte.
+    /// To stop watching at the first byte, call [`Self::commit`] instead.
+    /// A controller can evict only before the first byte.
     #[must_use]
     pub fn first_byte(&self) -> bool {
+        self.may_send(List::first_byte)
+    }
+
+    /// Stop accepting eviction before sending a byte or doing irreversible
+    /// work. Even under `always`, `true` rules out any later eviction.
+    /// If eviction won, this returns `false` and [`Self::preempted`] is ready.
+    #[must_use]
+    pub fn commit(&self) -> bool {
+        self.may_send(List::commit)
+    }
+
+    fn may_send(&self, local: impl FnOnce(&List, &Listed) -> bool) -> bool {
         match &self.held {
             Held::Listed { room, listed, .. } => {
                 let list = room.put_out_list();
-                list.is_none_or(|list| list.first_byte(listed))
+                list.is_none_or(|list| local(list, listed))
             }
             #[cfg(feature = "follower")]
             Held::Named(mark) => mark.first_byte(),

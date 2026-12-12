@@ -15,7 +15,7 @@ Its marks are the design's three: **[built]** is on main as described, **[partly
 | # | Decision | Recommended | Needed for | On main |
 |---|---|---|---|---|
 | 1 | The name of a cache partition | (a) the host hands the entry already named | the host's two trees, read for `cache_aware` (both trees' entries are built) | (a) **[built]** |
-| 2 | Recorders for the sheets that are missing | (a) new recorders beside classic's code, for the ring, the sticky override and `least_load`; (b) a crate test that names classic's rule, for `round_robin`, `random` and `passthrough` | proof against classic for those policies | (a) **[partly]**: recorders for the sticky override and for `round_robin`'s turns |
+| 2 | Recorders for the sheets that are missing | (a) new recorders beside classic's code, for the ring, the sticky override and `least_load`; (b) a crate test that names classic's rule, for `round_robin`, `random` and `passthrough` | proof against classic for those policies | (a) **[partly]**: recorders for the sticky override, for `least_load` and for `round_robin`'s turns |
 | 3 | The hash ring | (a) the host lends its ring now; (b) one shared ring with the controller's switch | `consistent_hashing` and `prefix_hash` | (a) **[built]**; (b) **[planned]** |
 | 4 | Where a placement stays during a request | (a) inside the load guard | the gateway's integration (stage 3) | (a) **[built]** |
 | 5 | How the controller comes onto the one engine | (a) whole, in one switch | stage 4 | **[partly]**: in steps, a single request first, then a pair and an encode request |

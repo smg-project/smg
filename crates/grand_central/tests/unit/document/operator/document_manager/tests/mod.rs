@@ -11,6 +11,7 @@ use super::*;
 use crate::{
     document::operator::{test_support::*, MAX_DOCUMENT_BYTES},
     engine::{Candidate, Constraints, Filter, RequestFacts},
+    tests::logs::CapturedLogs,
 };
 
 mod audited;
@@ -1087,14 +1088,7 @@ fn a_publication_that_waits_keeps_the_document_counts_and_log_as_they_were() {
     let (store, door) = generations();
     yaml(&door, LEAST_LOAD).expect("the first document runs");
     let stood = door.document(0).expect("the standing document");
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let logs = CapturedLogs::start();
 
     let waited = door.apply_where(
         RANDOM.into(),
@@ -1109,7 +1103,7 @@ fn a_publication_that_waits_keeps_the_document_counts_and_log_as_they_were() {
     assert_eq!(standing(&store), (1, Some(stood.digest)));
     assert_eq!(door.document(0), Ok(stood));
     assert_eq!(door.apply_counts(), applied(1, 0));
-    assert!(lines.0.lock().is_empty());
+    assert_eq!(logs.text(), "");
 }
 
 /// What the door promises of an apply's two notices. The pass is told

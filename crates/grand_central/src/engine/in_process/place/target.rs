@@ -24,7 +24,7 @@
 //! [`Constraints::places`]: crate::engine::view::Constraints::places
 //! [`KeySourceSpec::target`]: crate::document::spec::KeySourceSpec::target
 
-use std::{convert::Infallible, iter, sync::Arc};
+use std::{convert::Infallible, iter, slice, sync::Arc};
 
 use smg_worker::identity::basic::Worker;
 
@@ -964,13 +964,13 @@ fn named<'a, B: Beside<'a>>(
     // Whether the rule alone left that count nobody: a count that asks no
     // rule counts a prefill. Asked where the request's own counted none.
     let unruled = || reached_pair(lists, counted, named, None, steers);
-    let ruled_out = || unruled() != ReachedPair::NoneToCount;
+    let ruled_out = || !matches!(unruled(), ReachedPair::NoneToCount);
     held_pair(engine, request, lists, beside, (reached, &ruled_out), call)
 }
 
 /// Where the number a pair names its workers by reaches
 /// ([`reached_pair`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum ReachedPair {
     /// No prefill is counted: there is nobody to name, and the pair leaves
     /// its hold.
@@ -978,9 +978,30 @@ pub(crate) enum ReachedPair {
     /// A prefill is counted and the number reaches no worker on the side named (no
     /// number, or too few counted there); prefills are counted first.
     NoWorker(PairSide),
-    /// The prefill reached, and the decode reached among its partners: `None` where
-    /// the decode's side is no plain ring's or a decode over its thresholds alone counted.
-    Places(u32, Option<u32>),
+    /// The named prefill and the decodes its decision can use.
+    Places(PairPlaces),
+}
+
+#[derive(Debug)]
+pub(crate) enum PairPlaces {
+    Both(u32, u32),
+    Prefill(u32, Vec<u32>),
+}
+
+impl PairPlaces {
+    /// A scorer may use every decode's load to estimate a missing report.
+    /// Keep the count's candidates even when only the prefill was named.
+    pub(crate) fn held<'a>(&'a self, lists: &PairLists<'a>) -> PairLists<'a> {
+        let (prefill, decodes) = match self {
+            Self::Both(prefill, decode) => (prefill, slice::from_ref(decode)),
+            Self::Prefill(prefill, decodes) => (prefill, decodes.as_slice()),
+        };
+        PairLists {
+            prefill_places: Some(slice::from_ref(prefill)),
+            decode_places: Some(decodes),
+            ..*lists
+        }
+    }
 }
 
 /// The count of a pair that names its worker on its prefill's side, shared by
@@ -1046,7 +1067,7 @@ pub(crate) fn reached_pair(
     let Some(prefill) = named.and_then(|number| counted.nth(number as usize)) else {
         return ReachedPair::NoWorker(PairSide::Prefill);
     };
-    let decode = if decode_named && !lifted {
+    let places = if decode_named && !lifted {
         let mut partners = decodes
             .iter()
             .filter(|&&decode| partner(prefill, decode, first));
@@ -1054,15 +1075,15 @@ pub(crate) fn reached_pair(
         let Some(&decode) = reached else {
             return ReachedPair::NoWorker(PairSide::Decode);
         };
-        Some(decode)
+        PairPlaces::Both(prefill, decode)
     } else {
-        None
+        PairPlaces::Prefill(prefill, decodes)
     };
-    ReachedPair::Places(prefill, decode)
+    ReachedPair::Places(places)
 }
 
-/// The asks behind a pair's count, held to the places it reached (the decode's only
-/// where its number was read). With no prefill to count, the pair is placed as one
+/// The asks behind a pair's count, held to the places it reached.
+/// With no prefill to count, the pair is placed as one
 /// naming no worker, keeping its routing value, with no rule asked ahead of its first
 /// ask ([`super::pair::unnamed`]); `ruled_out`: did the rule alone leave it nobody.
 ///
@@ -1080,31 +1101,21 @@ fn held_pair<'a, B: Beside<'a>>(
     (reached, ruled_out): (ReachedPair, &dyn Fn() -> bool),
     mut call: Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    let (prefill, decode) = match reached {
+    let places = match reached {
         ReachedPair::NoneToCount => {
             return beside.unnamed(engine, request, lists, ruled_out, &mut call);
         }
         ReachedPair::NoWorker(side) => return Err(missed(Some(side))),
-        ReachedPair::Places(prefill, decode) => ([prefill], decode.map(|decode| [decode])),
-    };
-    // The pair's lists as the call's asks read them: the prefill's place,
-    // and the decode's where the request names one.
-    let held_to = PairLists {
-        prefill_places: Some(&prefill),
-        decode_places: decode
-            .as_ref()
-            .map_or(lists.decode_places, |decode| Some(decode)),
-        ..*lists
+        ReachedPair::Places(places) => places,
     };
     // How the asks are held (`super::Named`): held on both sides, no ask follows
     // one that could not send to the pair, but behind an encoder alone for an
     // encode request; held on its prefill alone, the call asks as any pair's does.
-    call.named = if decode.is_some() {
-        super::Named::Both
-    } else {
-        super::Named::Prefill
+    call.named = match places {
+        PairPlaces::Both(..) => super::Named::Both,
+        PairPlaces::Prefill(..) => super::Named::Prefill,
     };
-    let placed = beside.asks(engine, request, held_to, &mut call);
+    let placed = beside.asks(engine, request, places.held(lists), &mut call);
     placed.map_err(|unplaced| beside.held(unplaced, &call))
 }
 

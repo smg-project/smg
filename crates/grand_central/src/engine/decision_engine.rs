@@ -45,13 +45,11 @@ use crate::{
 /// ([`StageRegistry::keying_by_binding`](crate::stages::StageRegistry::keying_by_binding)).
 /// Where a method says when it is asked, that is the in-process engine (`InProcess`).
 pub trait RequestMaker {
-    /// The request's model: the one the request [`RequestMaker::make`] makes names. An engine
-    /// that keeps a seat per model takes the seat by this, before the request is made.
+    /// The model of the request returned by [`RequestMaker::make`]. Where the model and phase
+    /// determine the binding, the engine can find it by this before the request is made.
     fn model(&self) -> &str;
 
-    /// The request, made under the spec its decision runs under. An engine that keeps a seat
-    /// makes it while holding the seat: a maker that waits holds up the seat's other requests,
-    /// and one that asks the engine again can wait on the seat it holds.
+    /// The request, made under the spec its decision runs under.
     fn make<'w>(&'w self, spec: &'w AppliedSpec) -> Request<'w>;
 
     /// The ring lent to the binding's shadow profile `shadow` (its position in the spec) and
@@ -657,9 +655,6 @@ pub enum DecisionRefused {
     /// The request is a decode or encode side sent on its own: a pair is asked at its prefill,
     /// and that one request decides both sides.
     PairSide,
-    /// The store filed no lease for the pick, at the second try too: its term mints no id, or
-    /// another writer raised it during both tries.
-    Unleased,
     /// The decision panicked. It cost this request alone: the next one decides on new buffers.
     Faulted,
     /// The store takes no decode side under the lease a decode call named, for the reason it

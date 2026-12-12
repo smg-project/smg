@@ -10,7 +10,7 @@ use super::*;
 /// read the claim as the pin of record instead of claiming elsewhere, and
 /// the claim is confirmed when its own commit lands.
 #[test]
-fn an_older_requests_commit_on_the_owner_leaves_a_retrys_claim_standing() {
+fn an_older_requests_commit_on_the_owner_keeps_a_retrys_claim() {
     let table = SessionTable::new(RULE.sweep_micros);
     let seen = table.lookup(s(1), 0, &ORIGINAL);
     assert_eq!(
@@ -43,7 +43,7 @@ fn an_older_requests_commit_on_the_owner_leaves_a_retrys_claim_standing() {
 }
 
 #[test]
-fn the_first_claim_stands_for_a_fresh_key_and_for_a_key_whose_pins_are_down() {
+fn the_first_claim_is_made_for_a_fresh_key_and_for_a_key_whose_pins_are_down() {
     let table = SessionTable::new(RULE.sweep_micros);
     let none = [WorkerId(0); 2];
     let seen = table.lookup(s(5), 10, &ORIGINAL);
@@ -235,7 +235,7 @@ fn a_commit_elsewhere_by_another_request_leaves_the_claim_unconfirmed() {
 /// withdrawn alone and the key is claimed afresh. A claim a dispatch
 /// confirmed stands, and a worker that is a pin already takes no claim.
 #[test]
-fn a_claim_moves_to_the_worker_its_decision_goes_to_while_it_stands_unconfirmed() {
+fn a_claim_moves_to_the_worker_its_decision_goes_to_while_it_is_unconfirmed() {
     let (id, pinned) = (WorkerId, SessionVerdict::Pinned);
     let cases = [
         (&RULE, [2, 1], [3, 1], [4, 1]),
@@ -780,11 +780,11 @@ fn a_move_at_the_cap_writes_nothing_into_a_life_its_decision_did_not_read() {
             table.claim(s(7), seen, id(5), 5_000, &rule),
             Claim::Made(id(5))
         );
-        let stands = Some([id(5), id(0)]);
+        let kept = Some([id(5), id(0)]);
         table.respilled(s(7), id(2), 20);
-        assert_eq!(table.pins(s(7)), stands, "no move");
+        assert_eq!(table.pins(s(7)), kept, "no move");
         table.dispatched(s(7), SessionVerdict::Respill, id(3), 20);
-        assert_eq!(table.pins(s(7)), stands, "no dispatch behind it");
+        assert_eq!(table.pins(s(7)), kept, "no dispatch behind it");
         // A mover that read this life, and one that states no instant.
         table.respilled(s(7), id(2), 5_000);
         assert_eq!(table.pins(s(7)), Some([id(2), id(5)]), "its reader's");
@@ -1339,8 +1339,8 @@ fn a_tied_dispatch_on_the_id_a_worker_had_withdraws_the_calls_claim() {
     assert_eq!(table.pins(s(1)), Some([id(5), id(0)]), "the first worker");
     // The call's claim left with its mark: a word of the lease that
     // would move it finds no claim, and writes nothing.
-    let told = table.move_claim(s(1), id(3), id(7), 10);
-    assert_eq!(told, SessionVerdict::Pinned, "no claim to move");
+    let verdict = table.move_claim(s(1), id(3), id(7), 10);
+    assert_eq!(verdict, SessionVerdict::Pinned, "no claim to move");
     assert_eq!(table.pins(s(1)), Some([id(5), id(0)]), "nothing moved");
 }
 
@@ -1547,15 +1547,15 @@ fn a_settled_keys_pins_are_read_and_renewed_for_a_follow_with_no_lease() {
     );
     assert_eq!(table.held(s(7)), twin.held(s(7)), "the read writes nothing");
     // A dispatch on the pin of a settled key: what a lease would tell.
-    let stood = table.held(s(7));
+    let before = table.held(s(7));
     table.dispatched(s(7), SessionVerdict::Pinned, id(2), 20);
-    assert_eq!(table.held(s(7)), stood, "the dispatch writes nothing");
+    assert_eq!(table.held(s(7)), before, "the dispatch writes nothing");
     // One renewal, the following read's, past the sweep the key's end
     // stood at: the end moves.
     assert_eq!(twin.pins_renewed(s(7), 300, &RULE), pins);
     assert!(table.renew_followed(s(7), 300, &RULE, pins));
     assert_eq!(table.held(s(7)), twin.held(s(7)), "one renewal");
-    assert_ne!(table.held(s(7)), stood, "the key's end moved");
+    assert_ne!(table.held(s(7)), before, "the key's end moved");
     // Pins another call moved between the read and the renewal.
     let renewed = table.held(s(7));
     assert!(!table.renew_followed(s(7), 400, &RULE, [id(3), id(0)]));
