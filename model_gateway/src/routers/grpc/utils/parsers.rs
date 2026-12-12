@@ -610,6 +610,18 @@ pub fn messages_reasoning_starts_in_prefill_for(
     )
 }
 
+/// Whether a fresh Messages generation enables thinking, independently of
+/// whether this request continues an assistant turn. Usage uses this mode;
+/// the actual parser still uses its continuation-aware starting phase.
+/// Reuse the Messages wrapper so its renderer-specific projection stays shared.
+pub(crate) fn messages_thinking_enabled_for(
+    request: &openai_protocol::messages::CreateMessageRequest,
+    provider: ProviderProfile,
+    tokenizer: &dyn Tokenizer,
+) -> bool {
+    messages_reasoning_starts_in_prefill_for(request, provider, false, tokenizer)
+}
+
 /// The selected worker's constrained decoding; under PD the decode worker's,
 /// whose engine generates the tokens the grammar constrains. Request building
 /// decides a request's constraint on it (`regular::symphony::worker_constraint`).
