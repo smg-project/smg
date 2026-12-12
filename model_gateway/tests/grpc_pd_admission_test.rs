@@ -247,12 +247,12 @@ async fn grpc_pair(runtime: RuntimeType, window: Option<u16>) -> [Arc<dyn Worker
     [Arc::new(prefill.build()), Arc::new(decode.build())]
 }
 
-fn http_worker(url: &str, role: WorkerType) -> Arc<dyn Worker> {
+fn worker_on(mode: ConnectionMode, url: &str, role: WorkerType) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
             .model(ModelCard::new(MODEL))
             .worker_type(role)
-            .connection_mode(ConnectionMode::Http)
+            .connection_mode(mode)
             .runtime_type(RuntimeType::Sglang)
             .health_config(health_checks_off())
             .label("max_running_requests", "8")
@@ -267,6 +267,8 @@ enum Other {
     Grpc(RuntimeType, Option<u16>),
     HttpPair,
     HttpDecodeAlone,
+    /// A regular worker on this transport.
+    Regular(ConnectionMode),
 }
 
 /// A plan wider than the selected decode's window is a 400 when no decode the
@@ -275,7 +277,8 @@ enum Other {
 #[tokio::test]
 async fn a_plan_no_pairable_decode_can_hold_is_a_400_and_any_other_a_503() {
     use openai_protocol::worker::WorkerStatus::NotReady;
-    use Other::{Grpc, HttpDecodeAlone, HttpPair, Nothing};
+    use Other::{Grpc, HttpDecodeAlone, HttpPair, Nothing, Regular};
+    use ConnectionMode::Http;
     use RuntimeType::{Sglang, TokenSpeed, Vllm};
     use StatusCode as S;
 
@@ -349,6 +352,7 @@ async fn a_plan_no_pairable_decode_can_hold_is_a_400_and_any_other_a_503() {
             5,
             4,
         ),
+        // The 400 names the widest decode's window and what the plan needs there.
         (
             Vllm,
             Grpc(TokenSpeed, Some(8)),
@@ -356,7 +360,7 @@ async fn a_plan_no_pairable_decode_can_hold_is_a_400_and_any_other_a_503() {
             5,
             2,
             S::BAD_REQUEST,
-            5,
+            10,
             8,
         ),
         (
@@ -400,10 +404,31 @@ async fn a_plan_no_pairable_decode_can_hold_is_a_400_and_any_other_a_503() {
             5,
             4,
         ),
-        // gRPC and HTTP: the HTTP router claims no rooms, so its pair holds any plan.
+        // gRPC and HTTP, or a regular worker on either: those routers claim no
+        // rooms, so they hold any plan.
         (
             TokenSpeed,
             HttpPair,
+            false,
+            9,
+            1,
+            S::SERVICE_UNAVAILABLE,
+            9,
+            4,
+        ),
+        (
+            TokenSpeed,
+            Regular(ConnectionMode::Grpc),
+            false,
+            9,
+            1,
+            S::SERVICE_UNAVAILABLE,
+            9,
+            4,
+        ),
+        (
+            TokenSpeed,
+            Regular(ConnectionMode::Http),
             false,
             9,
             1,
@@ -427,10 +452,12 @@ async fn a_plan_no_pairable_decode_can_hold_is_a_400_and_any_other_a_503() {
             Nothing => vec![],
             Grpc(runtime, window) => grpc_pair(runtime, window).await.to_vec(),
             HttpPair => vec![
-                http_worker("http://prefill:8080", WorkerType::Prefill),
-                http_worker("http://decode:8080", WorkerType::Decode),
+                worker_on(Http, "http://prefill:8080", WorkerType::Prefill),
+                worker_on(Http, "http://decode:8080", WorkerType::Decode),
             ],
-            HttpDecodeAlone => vec![http_worker("http://decode:8080", WorkerType::Decode)],
+            HttpDecodeAlone => vec![worker_on(Http, "http://decode:8080", WorkerType::Decode)],
+            Regular(Http) => vec![worker_on(Http, "http://regular:8080", WorkerType::Regular)],
+            Regular(mode) => vec![worker_on(mode, "grpc://regular:50051", WorkerType::Regular)],
         };
         for worker in &others {
             worker.set_status(NotReady);

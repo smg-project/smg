@@ -26,7 +26,11 @@ async fn admit_alone(
     decode: &Arc<dyn Worker>,
     rooms: usize,
 ) -> Result<Option<PdAdmissionGuard>, Response> {
-    let alone = || decode.max_running_requests().map(usize::from);
+    let alone = || {
+        decode
+            .max_running_requests()
+            .map(|window| (rooms, usize::from(window)))
+    };
     admit_decode(decode, alone, "m", rooms).await
 }
 
@@ -238,7 +242,11 @@ async fn a_plan_wider_than_the_window_is_refused_at_once_without_retry_after() {
     let decode = decode_worker("grpc://127.0.0.1:9905", Some(4));
     let started = Instant::now();
 
-    let response = admit_alone(&decode, 5).await.expect_err("refused");
+    // Five rooms on this decode; the widest decode that could serve the
+    // request runs another runtime, which needs ten of its eight.
+    let response = admit_decode(&decode, || Some((10, 8)), "m", 5)
+        .await
+        .expect_err("refused");
 
     assert_eq!(started.elapsed(), Duration::ZERO);
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -252,12 +260,9 @@ async fn a_plan_wider_than_the_window_is_refused_at_once_without_retry_after() {
     let message = body["error"]["message"].as_str().expect("error message");
     for detail in [
         "model 'm'",
-        "selected plan",
-        "5 concurrent requests",
-        "Split the batch",
-        "widest decode window that can serve it",
-        "at most 4 concurrent requests",
-        "count each prompt `n` times",
+        "needs 10 concurrent requests on the widest decode that can serve it",
+        "at most 8 concurrent requests",
+        "fewer prompts or samples",
     ] {
         assert!(
             message.contains(detail),
@@ -271,16 +276,16 @@ async fn a_plan_wider_than_the_window_is_refused_at_once_without_retry_after() {
 #[tokio::test(start_paused = true)]
 async fn only_a_503_increments_both_admission_shed_counters() {
     for (window, busy, never_fits, expected) in [
-        (Some(4), 0, Some(4), Err(StatusCode::BAD_REQUEST)),
-        (Some(4), 4, Some(4), Err(StatusCode::BAD_REQUEST)),
+        (Some(4), 0, Some((5, 4)), Err(StatusCode::BAD_REQUEST)),
+        (Some(4), 4, Some((5, 4)), Err(StatusCode::BAD_REQUEST)),
         (Some(4), 0, None, Err(StatusCode::SERVICE_UNAVAILABLE)),
-        (Some(5), 0, Some(4), Ok(5)),
-        (Some(5), 1, Some(4), Err(StatusCode::SERVICE_UNAVAILABLE)),
-        (Some(8), 0, Some(4), Ok(5)),
-        (Some(8), 3, Some(4), Ok(5)),
-        (Some(8), 4, Some(4), Err(StatusCode::SERVICE_UNAVAILABLE)),
-        (Some(0), 0, Some(4), Ok(0)),
-        (None, 0, Some(4), Ok(0)),
+        (Some(5), 0, Some((5, 4)), Ok(5)),
+        (Some(5), 1, Some((5, 4)), Err(StatusCode::SERVICE_UNAVAILABLE)),
+        (Some(8), 0, Some((5, 4)), Ok(5)),
+        (Some(8), 3, Some((5, 4)), Ok(5)),
+        (Some(8), 4, Some((5, 4)), Err(StatusCode::SERVICE_UNAVAILABLE)),
+        (Some(0), 0, Some((5, 4)), Ok(0)),
+        (None, 0, Some((5, 4)), Ok(0)),
     ] {
         let decode = decode_worker("grpc://127.0.0.1:9915", window);
         let _held = if busy == 0 {

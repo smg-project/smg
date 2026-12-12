@@ -227,11 +227,11 @@ async fn claim_within(
 /// Claim `rooms` on the selected decode's window, waiting up to the admission
 /// wait. `Ok(Some(guard))` holds the claim until it drops; `Ok(None)` leaves
 /// admission to the engine. A plan wider than the window is a 400 when
-/// `never_fits` names the widest window the request could ever reach, else a
-/// shed, as is a wait that runs out.
+/// `never_fits` names the widest window the request could ever reach and the
+/// rooms it needs there, else a shed, as is a wait that runs out.
 pub(crate) async fn admit_decode(
     decode: &Arc<dyn Worker>,
-    never_fits: impl FnOnce() -> Option<usize>,
+    never_fits: impl FnOnce() -> Option<(usize, usize)>,
     model_id: &str,
     rooms: usize,
 ) -> Result<Option<PdAdmissionGuard>, Response> {
@@ -253,7 +253,9 @@ pub(crate) async fn admit_decode(
             "PD plan exceeds the selected decode window"
         );
         return Err(match limit {
-            Some(widest) => overload::refuse_wider_than_decode_window(model_id, widest, rooms),
+            Some((needed, widest)) => {
+                overload::refuse_wider_than_decode_window(model_id, widest, needed)
+            }
             None => overload::shed_pd_admission(decode.redacted_url(), model_id, window, rooms),
         });
     }

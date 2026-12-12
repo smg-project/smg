@@ -235,7 +235,8 @@ pub(crate) fn shed_pd_admission(
 const PD_REQUEST_WIDER_THAN_DECODE_WINDOW_ERROR_CODE: &str = "pd_request_wider_than_decode_window";
 
 /// Refuse a plan that no decode the request can pair with could ever hold:
-/// `widest` is the widest of their windows.
+/// `widest` is the widest of their windows and `rooms` what the plan needs on
+/// that decode.
 pub(crate) fn refuse_wider_than_decode_window(
     model_id: &str,
     widest: usize,
@@ -244,9 +245,9 @@ pub(crate) fn refuse_wider_than_decode_window(
     error::bad_request(
         PD_REQUEST_WIDER_THAN_DECODE_WINDOW_ERROR_CODE,
         format!(
-            "The selected plan for model '{model_id}' needs {rooms} concurrent requests. \
-             The widest decode window that can serve it holds at most {widest} concurrent requests. \
-             Split the batch. If the gateway sends each sample separately, count each prompt `n` times."
+            "This request to model '{model_id}' needs {rooms} concurrent requests \
+             on the widest decode that can serve it, which holds at most {widest} concurrent requests. \
+             Send fewer prompts or samples per request."
         ),
     )
 }

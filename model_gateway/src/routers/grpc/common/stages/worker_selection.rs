@@ -242,25 +242,31 @@ impl WorkerSelectionStage {
     }
 
     /// The widest decode window among the pairs a selection of `model_id`
-    /// under `pin` could place a request on, when each of those decodes is
-    /// narrower than `rooms_on` its runtime: the request can never be held.
-    /// `None` where one of them holds it or reports no window, where the
-    /// model has an HTTP pair (that router claims no rooms), and where no
-    /// pair exists. Membership decides, not health.
+    /// under `pin` could place a request on, with the rooms the request needs
+    /// on that decode's runtime (`rooms_on`), when every one of those decodes
+    /// is narrower than its runtime's count: the request can never be held.
+    /// Of equally wide decodes, the one whose runtime needs fewer rooms.
+    /// `None` where one of them holds it or reports no window, where no pair
+    /// exists, and where another router may take the model's requests: an
+    /// HTTP pair or a regular worker, whose routers claim no rooms.
+    /// Membership decides, not health.
     pub(crate) fn widest_decode_short_of(
         &self,
         model_id: &str,
         pin: Option<WireConstraint>,
         rooms_on: impl Fn(RuntimeType) -> usize,
-    ) -> Option<usize> {
+    ) -> Option<(usize, usize)> {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         let mode = self.policy_registry.pd_pairing_mode();
-        if !snapshot.pd_pairs(PdWire::Http, mode).prefill.is_empty() {
+        if !snapshot.pd_pairs(PdWire::Http, mode).prefill.is_empty()
+            || !snapshot.pool(RoutingPool::GrpcPipelineRegular).is_empty()
+            || !snapshot.pool(RoutingPool::HttpRegular).is_empty()
+        {
             return None;
         }
         let pairs = snapshot.pd_pairs(PdWire::Grpc, mode);
         let mut read: Vec<&Arc<[Arc<dyn Worker>]>> = Vec::new();
-        let mut widest = None;
+        let mut widest: Option<(usize, usize)> = None;
         for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
             // Prefills with equal descriptors share one list.
             if !WireConstraint::admits(pin, prefill.as_ref())
@@ -279,7 +285,12 @@ impl WorkerSelectionStage {
                 if rooms <= window {
                     return None;
                 }
-                widest = widest.max(Some(window));
+                let wider = widest.is_none_or(|(needed, widest)| {
+                    window > widest || (window == widest && rooms < needed)
+                });
+                if wider {
+                    widest = Some((rooms, window));
+                }
             }
         }
         widest
