@@ -2788,3 +2788,106 @@ fn replacement_tokens_leave_every_step_as_it_was() {
     }
     assert!(compared > 100_000, "{compared} steps compared");
 }
+
+/// A sentencepiece-style file whose chain (`Replace`, `ByteFallback`, `Fuse`,
+/// `Strip`) builds the piece table, and whose added vocabulary marks byte
+/// tokens special: `<0x41>` on the model's own id (3) and `<0x7A>` past the
+/// model's ids (9), beside an ordinary special token `[EOS]` (10). The model:
+/// `▁a` (1), `b` (2), the bytes of `é` (`<0xC3>` 4, `<0xA9>` 5) and of `日`
+/// (`<0xE6>` 6, `<0x97>` 7, `<0xA5>` 8).
+fn byte_fallback_marking_bytes_special() -> tokenizers::Tokenizer {
+    let special = |id: u32, content: &str| {
+        serde_json::json!({
+            "id": id, "content": content, "special": true, "single_word": false,
+            "lstrip": false, "rstrip": false, "normalized": false
+        })
+    };
+    let definition = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [special(3, "<0x41>"), special(9, "<0x7A>"), special(10, "[EOS]")],
+        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {
+            "[UNK]": 0, "\u{2581}a": 1, "b": 2, "<0x41>": 3, "<0xC3>": 4, "<0xA9>": 5,
+            "<0xE6>": 6, "<0x97>": 7, "<0xA5>": 8
+        }},
+        "decoder": {"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+            {"type": "ByteFallback"}, {"type": "Fuse"},
+            {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+        ]}
+    });
+    tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap()
+}
+
+/// A byte token the added vocabulary marks special, on a model piece's id
+/// and past the model's ids, decodes as the `tokenizers` decode reads it:
+/// alone, between two pieces of text, and inside a
+/// run of byte tokens that spell one character (where the decode drops a
+/// skipped special token before it fuses the bytes, so the bytes on its two
+/// sides meet), with special tokens kept and skipped. So does an ordinary
+/// special token inside such a run. The whole decode, the incremental
+/// decoder and `DecodeStream` are each held to it. The piece table has no
+/// kind for such a byte and declines the file; a table that rendered the
+/// byte would put it back where the decode skips it.
+#[test]
+fn a_byte_token_marked_special_decodes_as_the_library_reads_it() {
+    use crate::{
+        byte_fallback::PieceTable, stream::DecodeStream, SequenceDecoderOutput, StopSequenceConfig,
+        StopSequenceDecoder,
+    };
+    let native = byte_fallback_marking_bytes_special();
+    assert!(PieceTable::build(&native).is_none(), "no piece table");
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+    let (a, b, low_a, z, eos) = (1u32, 2, 3, 9, 10);
+    let (c3, a9, e6, x97, a5) = (4u32, 5, 6, 7, 8);
+    let cases: [&[u32]; 12] = [
+        &[low_a],
+        &[z],
+        &[a, low_a, b],
+        &[a, z, b],
+        &[a, c3, low_a, a9, b],
+        &[a, e6, z, x97, a5, b],
+        &[a, e6, x97, low_a, a5],
+        &[a, c3, eos, a9, b],
+        &[a, e6, x97, eos, a5],
+        &[low_a, z, low_a],
+        &[c3, low_a, a9],
+        &[e6, eos, x97, a5],
+    ];
+    let mut differing = Vec::new();
+    for skip in [false, true] {
+        for ids in cases {
+            let expected = native.decode(ids, skip).unwrap();
+            let whole = tokenizer.decode(ids, skip).unwrap();
+            let mut decoder =
+                StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), skip);
+            let mut incremental = String::new();
+            for &id in ids {
+                if let SequenceDecoderOutput::Text(delta) = decoder.process_token(id).unwrap() {
+                    incremental.push_str(&delta);
+                }
+            }
+            if let SequenceDecoderOutput::Text(delta) = decoder.finish().unwrap() {
+                incremental.push_str(&delta);
+            }
+            let mut stream = DecodeStream::new(tokenizer.clone(), &[], skip);
+            let mut streamed = String::new();
+            for &id in ids {
+                streamed.extend(stream.step(id).unwrap());
+            }
+            streamed.extend(stream.flush().unwrap());
+            for (path, text) in [
+                ("decode", &whole),
+                ("incremental", &incremental),
+                ("DecodeStream", &streamed),
+            ] {
+                if *text != expected {
+                    differing.push(format!(
+                        "skip={skip} ids={ids:?} {path}: {text:?}, tokenizers {expected:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(differing.is_empty(), "{differing:#?}");
+}

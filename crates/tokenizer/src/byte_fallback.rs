@@ -54,7 +54,10 @@ const WORD_MARKER: char = '\u{2581}';
 impl PieceTable {
     /// `None` unless the decoder is an optional `Replace(U+2581 -> " ")`,
     /// then `ByteFallback` and `Fuse`, then an optional `Strip(" ", 1, 0)`;
-    /// any other chain keeps the `tokenizers` decode.
+    /// any other chain keeps the `tokenizers` decode. `None` too where the
+    /// added vocabulary calls a `<0xHH>` token special: the `tokenizers`
+    /// decode drops such a byte under `skip_special_tokens` before
+    /// `ByteFallback` reads the run, and the table has no kind for it.
     pub(crate) fn build(tokenizer: &HfTokenizer) -> Option<Arc<Self>> {
         Self::build_with_max_id(tokenizer, None, None)
     }
@@ -100,6 +103,7 @@ impl PieceTable {
             let kind = match entry {
                 None => Piece::Absent,
                 Some((token, special)) => match byte_token(&token) {
+                    Some(_) if special => return None,
                     Some(byte) => Piece::Byte(byte),
                     None => {
                         for ch in token.chars() {
