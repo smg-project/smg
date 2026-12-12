@@ -219,7 +219,10 @@ use crate::{
     },
     load::signals::{SignalCell, SignalCells, SignalColumn, SignalTerm},
     stages::cost_terms::Coefficients,
-    tracking::dispatch_credit::{left, DispatchCredit, SentSettings},
+    tracking::{
+        dispatch_credit::{left, DispatchCredit, SentSettings},
+        rank_credit::SendSize,
+    },
 };
 
 mod bands;
@@ -2692,6 +2695,9 @@ impl Admitted {
     /// [`Self::sent_beside`], built once for each: a send with no word of
     /// a holding moves its member's two counts of requests and of tokens,
     /// and no third. `but` is the one member that the send passes over.
+    /// A send's tokens count as a count of sends holds them ([`SendSize`]),
+    /// so a restate takes back what was added here, and a put-out
+    /// listing's credit matches it.
     #[inline(always)]
     fn sent_as(
         &self,
@@ -2702,6 +2708,10 @@ impl Admitted {
         but: Option<&Arc<Since>>,
     ) {
         if let Some(pools) = self.senders.load().get(&(worker, rank)) {
+            let part = Part {
+                tokens: SendSize::stated(part.tokens).tokens(),
+                ..part
+            };
             // A case's step runs here, between the table's read and the adds.
             #[cfg(test)]
             tests::run_the_set_step();

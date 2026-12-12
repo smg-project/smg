@@ -13,8 +13,11 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::Target,
-        framework::admission::{booked::Key, BandTerms},
+        decision::{Pair, Target},
+        framework::admission::{
+            booked::{Key, DECODES},
+            BandTerms,
+        },
     },
     stages::cost_terms::CostTerm,
     tracking::{
@@ -167,4 +170,47 @@ fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_cap() {
         Some(-50),
         "its end empties the worker"
     );
+}
+
+/// A pair's decode of 2^31 tokens fills a decode worker of 1: its count of sends holds it at
+/// 2^31 - 1, and so do the load limits' counts and the listing's credit. Its end frees the
+/// worker, both before the restate and behind it.
+#[test]
+fn a_decode_over_what_a_count_holds_frees_what_it_counts() {
+    let out = |restated: bool| {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule = LoadLimitRule {
+            role: "decode",
+            pool: 1,
+            ..load_limit(&[(CostTerm::SentTokens, 1.0)], 1.0, Some(&tally))
+        };
+        let room = room_holding(putting_out(), |_| vec![rule], 1);
+        let start = Instant::now();
+        let loads = room.loads(&[(0, 0)], start);
+        let (admitted, load_limits) = (&room.admitted, &room.load_limits);
+        let workers = (&room.workers, &*room.ids, None);
+        admitted.staffed(load_limits, 1, workers, Some(&loads), &room.clock, start);
+        let target = Target {
+            pair: Some(Pair {
+                decode_id: room.ids[0],
+                ..Pair::default()
+            }),
+            ..Target::default()
+        };
+        let pair = Part {
+            tokens: 1,
+            uncached: 0,
+        };
+        let listed = admitted.list_placed(load_limits, (pair, DECODES, -50), &target);
+        let listed = listed.expect("listed");
+        let sent = start + Duration::from_secs(1);
+        room.send(&tally, 0, 1 << 31, sent);
+        load_limits.sent_listed(&listed, Side::Decode, Some((1 << 31, 0)));
+        if restated {
+            admitted.swept(&room.clock, sent);
+        }
+        load_limits.put_out(0)
+    };
+    assert_eq!(out(false), Some(-50), "before the restate");
+    assert_eq!(out(true), Some(-50), "behind it");
 }
