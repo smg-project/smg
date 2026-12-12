@@ -60,7 +60,12 @@ impl Driven {
             .start(leader.role.subscribe(), Arc::clone(&leader.store));
         tokio::task::yield_now().await;
         let batches = source
-            .replicate(&Floors::default(), leader.term, STANDBY, inbound)
+            .replicate(
+                &Floors::default(),
+                leader.term,
+                &standby_identity(),
+                inbound,
+            )
             .await
             .expect("the stream opens");
         Self {

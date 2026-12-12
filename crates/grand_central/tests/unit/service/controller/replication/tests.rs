@@ -113,6 +113,10 @@ const IDENTITY: &str = "controller-0@10.0.0.7:30100";
 /// The standby the cases' feeds name.
 const STANDBY: &str = "controller-1";
 
+fn standby_identity() -> ReplicaIdentity {
+    ReplicaIdentity::Stated(STANDBY.to_owned())
+}
+
 /// A replica that took a free lease of its own at `at`, and a store
 /// that journals as a run's does under a shared lease.
 struct Leader {
@@ -429,7 +433,7 @@ fn a_replica_deposed_while_it_awaited_the_hello_joins_no_feed() {
     let floors = Floors::default();
     let joins = |hello: &proto::ReplicaHello, now| {
         replication
-            .joins(&floors, leader.term, STANDBY, hello, now)
+            .joins(&floors, leader.term, &standby_identity(), hello, now)
             .map(|feed| feed.restore)
             .map_err(|status| status.code())
     };
@@ -466,6 +470,62 @@ fn a_replica_deposed_while_it_awaited_the_hello_joins_no_feed() {
     }
 }
 
+#[test]
+fn a_tls_standby_must_prove_its_controller_id_before_the_leader_reads_its_term() {
+    let leader = Leader::leading();
+    let replication = leader.replication();
+    let floors = Floors::default();
+    let (door, said) = Said::door();
+    floors.open(door);
+    let names = ["", "::1", "NodeA", "*.replicas.test", STANDBY].map(str::to_owned);
+    let identity = rcgen::generate_simple_self_signed(names).expect("a replica certificate");
+    let peer = ReplicaIdentity::Certified(Arc::new(vec![identity.cert.into()]));
+    let above = leader.term + 1;
+    let join = |id: &str, term_seen| {
+        let hello = proto::ReplicaHello {
+            replica_id: id.to_owned(),
+            term_seen,
+            ..proto::ReplicaHello::default()
+        };
+        replication
+            .joins(&floors, leader.term, &peer, &hello, leader.at)
+            .map(|_| ())
+            .map_err(|status| status.code())
+    };
+    for id in [
+        "",
+        "::1",
+        "controller-2",
+        "nodea",
+        "NodeA.",
+        "one.replicas.test",
+    ] {
+        assert_eq!(join(id, above), Err(Code::Unauthenticated), "{id}");
+    }
+    assert!(said.terms().is_empty());
+    assert_eq!(join("NodeA", leader.term), Ok(()));
+    assert_eq!(join(STANDBY, leader.term), Ok(()));
+    assert_eq!(join(STANDBY, above), Err(Code::FailedPrecondition));
+    assert_eq!(said.terms(), [above]);
+}
+
+#[test]
+fn a_tls_standby_can_use_a_literal_controller_id_that_is_not_a_hostname() {
+    let certificate = |names| {
+        rcgen::generate_simple_self_signed(names)
+            .expect("a certificate")
+            .cert
+            .into()
+    };
+    let leaf = certificate(["127.0.0.2", "replica.1"].map(str::to_owned));
+    let issuer = certificate(["127.0.0.3", "replica.2"].map(str::to_owned));
+    let peer = ReplicaIdentity::Certified(Arc::new(vec![leaf, issuer]));
+    assert!(peer.matches("replica.1"));
+    assert!(peer.matches("127.0.0.2"));
+    assert!(!peer.matches("replica.2"));
+    assert!(!peer.matches("127.0.0.3"));
+}
+
 /// A hello that states a term above the leader's is refused in the words
 /// it always was, and its term is said to the election through the floors'
 /// one door: once a rising term, as a gateway's floor is. A term at or
@@ -490,7 +550,7 @@ fn a_hello_above_the_leaders_term_says_its_term_to_the_election() {
     };
     let joins = |hello: &proto::ReplicaHello| {
         replication
-            .joins(&floors, term, STANDBY, hello, leader.at)
+            .joins(&floors, term, &standby_identity(), hello, leader.at)
             .map(|_| ())
             .map_err(|status| (status.code(), status.message().to_owned()))
     };
@@ -550,7 +610,7 @@ fn a_hello_at_the_last_believed_term_says_its_term_to_the_election() {
         last_applied_term: held.term,
     };
     let refused = replication
-        .joins(&floors, term, STANDBY, &hello, leader.at)
+        .joins(&floors, term, &standby_identity(), &hello, leader.at)
         .map(|_| ())
         .map_err(|status| (status.code(), status.message().to_owned()));
     assert_eq!(
@@ -595,7 +655,7 @@ fn a_leader_shown_a_hello_above_its_term_leaves_for_a_take_above_it() {
         last_applied_term: 0,
     };
     let refused = replication
-        .joins(&floors, 1, STANDBY, &hello, Instant::now())
+        .joins(&floors, 1, &standby_identity(), &hello, Instant::now())
         .map(|_| ())
         .map_err(|status| status.code());
     assert_eq!(refused, Err(Code::FailedPrecondition));
