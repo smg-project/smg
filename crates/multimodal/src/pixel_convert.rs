@@ -1413,6 +1413,7 @@ mod avx2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "x86_64")]
     use crate::test_support::lcg_bytes;
 
     /// Every byte of every channel through tables with 256 distinct entries,
@@ -1649,10 +1650,13 @@ mod tests {
         }
     }
 
-    /// Grids several patches across and down, over images that end inside a
-    /// patch on both axes, for patch sides below, at and above one vector
-    /// step and across several: a patch row's pixels run on into the rest of
-    /// its image row and the next.
+    /// Grids several patches across and down, for patch sides below, at and
+    /// above one vector step and across several. The first image of each pair
+    /// ends inside its last patch on both axes (at a patch side of 3 it runs
+    /// two pixels past the grid's right edge instead); the second ends one
+    /// pixel inside its last patch across and fills the grid's height. A
+    /// patch row's pixels run on into the rest of its image row and the next.
+    #[cfg(target_arch = "x86_64")]
     fn tall_layouts() -> Vec<PatchGrid> {
         [3usize, 14, 16, 18, 33, 48]
             .into_iter()
