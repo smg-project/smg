@@ -113,6 +113,35 @@ impl Phi3VisionProcessor {
         }
     }
 
+    /// Refuse a crop count of zero, which leaves every image without a
+    /// tile, and one whose sizes do not fit: an HD width (`num_crops * 336`)
+    /// past `u32`, or one image's `float32` crops past `usize`.
+    pub(crate) fn validate(&self) -> Result<(), TransformError> {
+        if self.num_crops == 0 {
+            return Err(TransformError::ShapeError(
+                "Phi-3 num_crops must be at least 1".to_string(),
+            ));
+        }
+        let width = u32::try_from(self.num_crops)
+            .ok()
+            .and_then(|crops| crops.checked_mul(TILE_SIZE));
+        if width.is_none() || batch_len(&self.batch_shape(1), size_of::<f32>()).is_err() {
+            return Err(TransformError::ShapeError(format!(
+                "Phi-3 num_crops {} does not fit: its HD width overflows u32 or its crops usize",
+                self.num_crops
+            )));
+        }
+        Ok(())
+    }
+
+    /// The shape of a batch of `images` images: `[images, num_crops + 1, 3,
+    /// 336, 336]`. A crop count that cannot have one added stays `usize::MAX`,
+    /// whose batch [`batch_len`] refuses.
+    fn batch_shape(&self, images: usize) -> [usize; 5] {
+        let tile = TILE_SIZE as usize;
+        [images, self.num_crops.saturating_add(1), 3, tile, tile]
+    }
+
     /// The HD transform's target size for an image of `width` x `height`
     /// in landscape orientation (the transform turns a portrait image on its
     /// side first): the scale is the largest whose tiles fit the crop budget,
@@ -164,7 +193,7 @@ impl Phi3VisionProcessor {
                 "a {width}x{height} image has no pixel on its shorter side after the HD transform \
                  (target {target_w}x{target_h}): an image whose longer side is more than {} times \
                  its shorter side is refused, as the reference's resize refuses it",
-                self.num_crops as u32 * TILE_SIZE
+                self.num_crops.saturating_mul(TILE_SIZE as usize)
             )));
         }
         Ok(target)
@@ -301,12 +330,13 @@ impl Phi3VisionProcessor {
     }
 
     /// Process a single image through the full pipeline and append its
-    /// `[num_crops + 1, 3, 336, 336]` values to `values`: the global image,
-    /// the HD image's tiles in row-major order, zeros for the crops the image
-    /// does not fill.
+    /// `[num_crops + 1, 3, 336, 336]` values (`slot_len` of them) to
+    /// `values`: the global image, the HD image's tiles in row-major order,
+    /// zeros for the crops the image does not fill.
     fn process_single_image(
         &self,
         image: &DynamicImage,
+        slot_len: usize,
         values: &mut Vec<f32>,
     ) -> ((usize, usize), usize) {
         // 1. Convert to RGB
@@ -329,7 +359,7 @@ impl Phi3VisionProcessor {
 
         // 4. The global image (336x336) comes first
         let tile = TILE_SIZE as usize;
-        let end = values.len() + (self.num_crops + 1) * 3 * tile * tile;
+        let end = values.len() + slot_len;
         let (global, _) = self.create_global_image(&tensor).into_raw_vec_and_offset();
         values.extend_from_slice(&global);
 
@@ -448,18 +478,11 @@ impl Phi3VisionProcessor {
             let (width, height) = image.dimensions();
             self.hd_target_or_refuse(width, height)?;
         }
-        let tile = TILE_SIZE as usize;
-        let shape = vec![images.len(), self.num_crops + 1, 3, tile, tile];
-        let refused = |reason: String| {
-            TransformError::ReserveRefused(format!("cannot reserve Phi-3 patch output: {reason}"))
-        };
-        let len = shape
-            .iter()
-            .try_fold(dtype.element_size(), |n, &d| n.checked_mul(d))
-            .ok_or_else(|| refused(format!("{shape:?} overflows usize")))?;
+        let shape = self.batch_shape(images.len());
+        let len = batch_len(&shape, dtype.element_size())?;
         // A pooled buffer: its bytes are a previous request's until every
         // image's slot is written, and the slots cover it.
-        let mut wire = buffer_pool::try_take(len).map_err(|error| refused(error.to_string()))?;
+        let mut wire = buffer_pool::try_take(len).map_err(reserve_refused)?;
         let mut sizes = Vec::with_capacity(images.len());
         let mut tokens = Vec::with_capacity(images.len());
         for (image, slot) in images.iter().zip(wire.chunks_exact_mut(len / images.len())) {
@@ -467,7 +490,7 @@ impl Phi3VisionProcessor {
             sizes.push((w as u32, h as u32));
             tokens.push(num_tokens);
         }
-        let encoder_input = EncoderInput::wire(wire, dtype, shape, self.norm())
+        let encoder_input = EncoderInput::wire(wire, dtype, shape.to_vec(), self.norm())
             .map_err(TransformError::ShapeError)?;
         Ok(with_image_sizes(encoder_input, sizes, tokens))
     }
@@ -502,6 +525,22 @@ fn write_tiles_through_tables(
             }
         }
     }
+}
+
+/// The length of a batch buffer of `shape`'s elements, `element_size` units
+/// each: the float tensor in elements (`1`), the wire in bytes. The reserve's
+/// refusal when `usize` cannot count it: a wrapped length would reserve less
+/// than the crops written.
+fn batch_len(shape: &[usize; 5], element_size: usize) -> Result<usize, TransformError> {
+    shape
+        .iter()
+        .try_fold(element_size, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| reserve_refused(format!("{shape:?} overflows usize")))
+}
+
+/// The refusal of a batch buffer that cannot be reserved, for `reason`.
+fn reserve_refused(reason: impl std::fmt::Display) -> TransformError {
+    TransformError::ReserveRefused(format!("cannot reserve Phi-3 patch output: {reason}"))
 }
 
 /// A Phi3-Vision batch's outputs around its encoder input: every image's
@@ -558,24 +597,15 @@ impl VisionPreProcessor for Phi3VisionProcessor {
         // The batch [B, num_crops+1, 3, 336, 336], written once per image.
         // Pooled: it is the encoder input's storage, which returns to the
         // pool when the input is written out.
-        let max_crops = self.num_crops + 1;
-        let batch_size = images.len();
-        let tile = TILE_SIZE as usize;
-        let shape = vec![batch_size, max_crops, 3, tile, tile];
-        let refused = |reason: String| format!("cannot reserve Phi-3 patch output: {reason}");
-        let len = shape
-            .iter()
-            .try_fold(1usize, |n, &d| n.checked_mul(d))
-            .ok_or_else(|| {
-                TransformError::ReserveRefused(refused(format!("{shape:?} overflows usize")))
-            })?;
-        let mut flat_data = scratch::try_take_f32_cap(len)
-            .map_err(|error| TransformError::ReserveRefused(refused(error.to_string())))?;
+        let shape = self.batch_shape(images.len());
+        let len = batch_len(&shape, 1)?;
+        let mut flat_data = scratch::try_take_f32_cap(len).map_err(reserve_refused)?;
         let mut all_image_sizes = Vec::with_capacity(images.len());
         let mut all_num_tokens = Vec::with_capacity(images.len());
 
         for image in images {
-            let (image_size, num_tokens) = self.process_single_image(image, &mut flat_data);
+            let (image_size, num_tokens) =
+                self.process_single_image(image, len / images.len(), &mut flat_data);
             all_image_sizes.push((image_size.1 as u32, image_size.0 as u32)); // (width, height)
             all_num_tokens.push(num_tokens);
         }
@@ -584,7 +614,7 @@ impl VisionPreProcessor for Phi3VisionProcessor {
         let encoder_input = ndarray::ArrayD::<f32>::from_shape_vec(IxDyn(&shape), flat_data)
             .map_err(|e| TransformError::InvalidShape {
                 expected: format!("valid 5D shape, but failed with error: {e}"),
-                actual: shape.clone(),
+                actual: shape.to_vec(),
             })?;
         Ok(with_image_sizes(
             encoder_input.into(),
@@ -1205,36 +1235,94 @@ mod tests {
         assert!(matches!(result, Err(TransformError::EmptyBatch)));
     }
 
+    /// The float path's batch and the one-pass wire in every float dtype,
+    /// for a processor made without [`Phi3VisionProcessor::validate`].
+    fn both_paths(
+        processor: &Phi3VisionProcessor,
+        image: &DynamicImage,
+    ) -> Vec<(
+        &'static str,
+        Result<PreprocessedEncoderInputs, TransformError>,
+    )> {
+        let mut results = vec![("float path", processor.preprocess(&[image]))];
+        for (name, dtype) in [
+            ("bfloat16", EncoderDtype::BFloat16),
+            ("float16", EncoderDtype::Float16),
+            ("float32", EncoderDtype::Float32),
+        ] {
+            let wire = processor
+                .preprocess_wire(&[image], dtype)
+                .expect("a float dtype is written in one pass");
+            results.push((name, wire));
+        }
+        results
+    }
+
     /// A batch of 2^40 crops is more bytes than any allocation holds: the
-    /// request reads an error.
+    /// request reads an error, on the float path and on the one-pass wire.
     #[test]
     fn a_batch_that_cannot_be_reserved_is_an_error() {
         let processor = Phi3VisionProcessor::with_config(1 << 40);
         let image = create_test_image(1, 1, Rgb([0, 0, 0]));
 
-        let error = processor.preprocess(&[&image]).expect_err("not reserved");
-
-        assert!(
-            matches!(&error, TransformError::ReserveRefused(message)
-                if message.contains("cannot reserve Phi-3 patch output")),
-            "{error}"
-        );
+        for (path, result) in both_paths(&processor, &image) {
+            let error = result.expect_err("not reserved");
+            assert!(
+                matches!(&error, TransformError::ReserveRefused(message)
+                    if message.contains("cannot reserve Phi-3 patch output")),
+                "{path}: {error}"
+            );
+        }
     }
 
     /// A batch of 2^46 crops is more elements than `usize` counts: the size
-    /// overflows before any room is asked, and the request reads an error.
+    /// overflows before any room is asked, and the request reads an error,
+    /// on the float path and on the one-pass wire. A batch whose floats
+    /// `usize` counts but whose two-byte words it does not is refused as an
+    /// overflow on every wire, the words counted in bytes.
     #[test]
     fn a_batch_whose_size_overflows_is_an_error() {
-        let processor = Phi3VisionProcessor::with_config(1 << 46);
         let image = create_test_image(1, 1, Rgb([0, 0, 0]));
+        let crop = 3 * (TILE_SIZE * TILE_SIZE) as usize;
 
-        let error = processor.preprocess(&[&image]).expect_err("overflows");
+        for (path, result) in both_paths(&Phi3VisionProcessor::with_config(1 << 46), &image) {
+            let error = result.expect_err("overflows");
+            assert!(
+                matches!(&error, TransformError::ReserveRefused(message)
+                    if message.contains("overflows usize")),
+                "{path}: {error}"
+            );
+        }
 
-        assert!(
-            matches!(&error, TransformError::ReserveRefused(message)
-                if message.contains("overflows usize")),
-            "{error}"
-        );
+        let words_overflow = Phi3VisionProcessor::with_config(usize::MAX / (2 * crop));
+        assert!(batch_len(&words_overflow.batch_shape(1), 1).is_ok());
+        for (path, result) in both_paths(&words_overflow, &image).into_iter().skip(1) {
+            let error = result.expect_err("overflows");
+            assert!(
+                matches!(&error, TransformError::ReserveRefused(message)
+                    if message.contains("overflows usize")),
+                "{path}: {error}"
+            );
+        }
+    }
+
+    /// `validate` refuses a crop count of zero, one whose HD width
+    /// (`num_crops * 336`) passes `u32`, and `usize::MAX`; it keeps the
+    /// default and the largest count whose HD width fits.
+    #[test]
+    fn validate_refuses_no_crop_and_a_crop_count_past_the_hd_width() {
+        let largest = (u32::MAX / TILE_SIZE) as usize;
+        assert!(Phi3VisionProcessor::new().validate().is_ok());
+        assert!(Phi3VisionProcessor::with_config(largest).validate().is_ok());
+        for num_crops in [0, largest + 1, usize::MAX] {
+            let error = Phi3VisionProcessor::with_config(num_crops)
+                .validate()
+                .expect_err("refused");
+            assert!(
+                matches!(&error, TransformError::ShapeError(message) if message.contains("num_crops")),
+                "{num_crops}: {error}"
+            );
+        }
     }
 
     /// The padded canvas is a buffer of the pool. Its bytes are a previous

@@ -53,17 +53,17 @@ impl ModelProcessorSpec for Phi3VisionSpec {
         modality: Modality,
     ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
         match modality {
-            // No crop is no tile: the size rule would refuse every image.
-            Modality::Image if preprocessor_config.num_crops == Some(0) => {
-                Err(ModelRegistryError::InvalidPreprocessorConfig {
-                    spec: self.name(),
-                    modality,
-                    reason: "num_crops must be at least 1".to_string(),
-                })
+            Modality::Image => {
+                let processor = Phi3VisionProcessor::from_preprocessor_config(preprocessor_config);
+                processor.validate().map_err(|error| {
+                    ModelRegistryError::InvalidPreprocessorConfig {
+                        spec: self.name(),
+                        modality,
+                        reason: error.to_string(),
+                    }
+                })?;
+                Ok(Box::new(processor))
             }
-            Modality::Image => Ok(Box::new(Phi3VisionProcessor::from_preprocessor_config(
-                preprocessor_config,
-            ))),
             _ => Err(ModelRegistryError::unsupported(self.name(), modality)),
         }
     }
@@ -176,11 +176,14 @@ mod tests {
             "(2 * 2 + 1) * 144 + 1 + (2 + 1) * 12"
         );
         assert_eq!(processor.calculate_num_tokens(256, 256).unwrap(), 757);
-        // No crop takes no image: it builds no processor.
-        let no_crop = PreProcessorConfig::from_json(r#"{"num_crops": 0}"#).unwrap();
-        assert!(spec
-            .vision_processor(&config, &no_crop, Modality::Image)
-            .is_err());
+        // No crop takes no image, and a crop count whose HD width passes
+        // `u32` fits no image: neither builds a processor.
+        for refused in [r#"{"num_crops": 0}"#, r#"{"num_crops": 12782641}"#] {
+            let refused = PreProcessorConfig::from_json(refused).unwrap();
+            assert!(spec
+                .vision_processor(&config, &refused, Modality::Image)
+                .is_err());
+        }
     }
 
     /// A checkpoint whose config names no crop count keeps the family's
