@@ -153,10 +153,16 @@ impl Params {
         if min_pixels == 0 || min_pixels > max_pixels {
             return Err(shape("GLM pixel budget must be positive with min <= max"));
         }
-        // A mean or std of other than three channels is refused before any
-        // channel of it is read, rather than read as the default.
+        // Where normalization is on, a mean or std of other than three
+        // channels is refused before any channel of it is read, rather than
+        // read as the default. Where it is off nothing reads them, and they
+        // are read as before: the first three values, or the default.
+        let normalize = config.do_normalize.unwrap_or(true);
         let triple = |values: &Option<Vec<f64>>, key: &str, default| match values {
             None => Ok(default),
+            Some(values) if !normalize => Ok(values
+                .get(..3)
+                .map_or(default, |first| [first[0], first[1], first[2]])),
             Some(values) => <[f64; 3]>::try_from(values.as_slice()).map_err(|_| {
                 shape(format!(
                     "GLM {key} must give three channels, got {}",

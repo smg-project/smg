@@ -357,10 +357,14 @@ impl ModelProcessorSpec for Glm53FlashSpec {
 mod tests {
     use std::{cell::Cell, cmp::Ordering};
 
+    use image::{DynamicImage, Rgb, RgbImage};
     use serde_json::json;
 
     use super::*;
-    use crate::registry::{layouts::grid_patch_fields, test_helpers::*, ModelRegistry};
+    use crate::{
+        registry::{layouts::grid_patch_fields, test_helpers::*, ModelRegistry},
+        EncoderDtype,
+    };
 
     const IMAGE_ID: u32 = 154854;
     const BEGIN_ID: u32 = 154830;
@@ -561,9 +565,12 @@ mod tests {
     }
 
     /// A normalization with no usable values is refused when the model
-    /// loads, for image and video, as the registry's own error: a mean or std
-    /// of other than three channels, and a table with a value that is not
-    /// finite (a zero std, a std too small, a mean past `f32`).
+    /// loads, for image and video, as the registry's own error: where
+    /// normalization is on, a mean or std of other than three channels, and
+    /// a table with a value that is not finite (a zero std, a std too small,
+    /// a mean past `f32`). Where normalization is off, a mean or std of any
+    /// length loads, and an image's bytes are those of the same config
+    /// without it.
     #[test]
     fn a_config_with_no_usable_normalization_is_refused_at_load() {
         let config = json!({"model_type":"glm53_flash", "image_token_id":IMAGE_ID});
@@ -605,6 +612,36 @@ mod tests {
                         }) if refused == modality && reason.contains(refusal)
                     ),
                     "{preprocessor} {modality}"
+                );
+            }
+        }
+        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(61, 47, |x, y| {
+            Rgb([(x * 4) as u8, (y * 5) as u8, (x + y) as u8])
+        }));
+        let bytes = |preprocessor: Value, modality| {
+            let read: PreProcessorConfig = serde_json::from_value(preprocessor.clone()).unwrap();
+            let processor = Glm53FlashSpec
+                .vision_processor(&config, &read, modality)
+                .unwrap_or_else(|error| panic!("{preprocessor} {modality}: {error}"));
+            (modality == Modality::Image).then(|| {
+                processor
+                    .preprocess(&[&image])
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .unwrap()
+            })
+        };
+        for modality in [Modality::Image, Modality::Video] {
+            let without = bytes(json!({ "do_normalize": false }), modality);
+            for preprocessor in [
+                json!({ "do_normalize": false, "image_mean": [] }),
+                json!({ "do_normalize": false, "image_std": [0.5] }),
+                json!({ "do_normalize": false, "image_mean": [0.5, 0.5, 0.5, 0.5] }),
+            ] {
+                assert!(
+                    bytes(preprocessor.clone(), modality) == without,
+                    "{preprocessor}"
                 );
             }
         }
