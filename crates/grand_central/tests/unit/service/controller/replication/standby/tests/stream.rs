@@ -306,6 +306,12 @@ impl Standing {
         self.lag.tell(named.as_ref().map(|take| (take, seen.term)));
         self.sender.send_replace(seen);
     }
+
+    /// The same sight, where the lease records `take` under its term.
+    pub(super) fn send_take(&self, seen: ElectionObservation, take: &Take) {
+        self.lag.tell(Some((take, seen.term)));
+        self.sender.send_replace(seen);
+    }
 }
 
 /// A replica that follows: its candidate, its election's writer and
@@ -578,7 +584,8 @@ async fn a_restored_standby_reads_synced_once_it_applied_what_was_written_during
         };
         let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
         assert_eq!((ended.next, ended.applied), (Next::Lease, true));
-        assert!(standby.shared.sync(now).is_none());
+        let kept = standby.shared.sync(now).is_some();
+        assert_eq!(kept, tail, "the end keeps the frame at the head");
         assert_eq!(*syncs.borrow(), 1 + u64::from(tail));
     }
 }
@@ -661,7 +668,10 @@ async fn a_resync_is_the_leaders_snapshot_in_parts_on_the_stream_it_holds() {
     // The holder the replica decides over counts an object for each
     // row its leader holds.
     assert_eq!(standby.shared.objects.len(), leader.0.all_rows().1.len());
-    assert!(standby.shared.sync(now).is_none(), "the stream ended");
+    assert!(
+        standby.shared.sync(now).is_some(),
+        "the end keeps the frame"
+    );
     // One stream and no other call: the snapshot rode it. The leader's
     // word is no ask of the standby's.
     assert_eq!(*bed.names.lock(), ["standby-0"]);
@@ -1148,7 +1158,7 @@ async fn an_ask_states_the_floor_its_place_no_longer_names() {
 }
 
 #[tokio::test]
-async fn a_stream_that_ends_after_a_restore_asks_for_a_new_snapshot_on_reconnect() {
+async fn a_stream_that_ends_after_a_restore_resumes_from_the_restored_place() {
     let mut bed = Bed::new().await;
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let leader = led();
@@ -1182,17 +1192,11 @@ async fn a_stream_that_ends_after_a_restore_asks_for_a_new_snapshot_on_reconnect
     };
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!((ended.next, ended.applied), (Next::Wait, true));
-    // The store keeps its rows, but the new stream must restore it again.
+    // The restore landed: the next stream resumes from its place.
     let applied = AtomicBool::new(false);
     let script = async {
         let mut opened = bed.opened().await;
-        assert_eq!(
-            opened.frame().await,
-            hello(Position {
-                term: 0,
-                ..restored
-            })
-        );
+        assert_eq!(opened.frame().await, hello(restored));
         opened.refuses(Status::aborted("deposed")).await;
     };
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
@@ -1356,7 +1360,7 @@ async fn a_stream_stands_where_the_lease_names_nobody_under_its_term_and_reads_i
 }
 
 #[tokio::test]
-async fn a_release_keeps_the_sync_only_until_the_leader_ends_its_stream() {
+async fn a_standby_keeps_its_sync_through_its_leaders_release_and_takes_at_its_next_look() {
     let far = Duration::from_secs(60);
     let mut bed = Bed::new().await;
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
@@ -1404,17 +1408,20 @@ async fn a_release_keeps_the_sync_only_until_the_leader_ends_its_stream() {
     let left = Status::aborted("this replica no longer leads term 1");
     opened.refuses(left).await;
     assert_eq!(opened.frame().await, None, "the leader's end is read");
-    assert!(lag.unsynced_at(lag.origin + period), "the stream ended");
-    let late = look + period / 2 + 2 * period;
+    assert!(
+        lag.synced(lag.origin + period),
+        "the stream's end kept the frame"
+    );
+    let next = look + period / 2;
     assert_eq!(
-        b.tick(late - Duration::from_micros(1)).expect("wait"),
+        b.tick(next - Duration::from_micros(1)).expect("wait"),
         TickOutcome::Gone { term: 1 }
     );
     assert_eq!(
-        b.tick(late).expect("the take"),
+        b.tick(next).expect("the take"),
         TickOutcome::Acquired { term: 2 }
     );
-    assert!(b.took_unsynced());
+    assert!(!b.took_unsynced());
     stop.send_replace(true);
     let ended = timeout(FIVE, running.join_next()).await;
     assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
@@ -1501,29 +1508,28 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
         .refuses(Status::aborted("this replica no longer leads term 1"))
         .await;
     assert_eq!(first.frame().await, None, "the leader's end is read");
-    assert!(lag.unsynced_at(lag.origin));
+    assert!(
+        lag.synced(lag.origin),
+        "the leader's end keeps term 1's frame"
+    );
     // b reads term 2's take held: term 1's frame does not count for it.
     let held = b.tick(retake).expect("a look");
     assert!(matches!(held, TickOutcome::Following { term: 2, .. }));
     assert!(lag.unsynced_at(lag.origin), "no frame of term 2");
-    // The dial still names term 1. Its new stream starts from term 2's snapshot.
+    // The dial still names term 1. Its new stream resumes from its place.
     standing.sender.send_replace(holds);
     let mut second = bed.opened().await;
     let Some(Frame::Hello(hello)) = second.frame().await else {
         panic!("the second hello");
     };
-    assert_eq!((hello.term_seen, hello.last_applied_term), (1, 0));
-    assert!(hello.last_applied_seq > 0);
+    assert_eq!((hello.term_seen, hello.last_applied_term), (1, 1));
     let mut feed = admit(2, retake, hello);
     assert_ne!(feed.take, take);
-    let word = next(&mut feed, retake);
-    assert!(word.resync_required);
-    second.says(word).await;
-    let part = next(&mut feed, retake);
-    assert!(part.snapshot.as_ref().is_some_and(|part| part.last));
-    second.says(part).await;
-    assert!(matches!(second.frame().await, Some(Frame::Ack(_))));
-    assert!(lag.synced(lag.origin), "term 2's snapshot");
+    let mut syncs = lag.syncs();
+    second.says(next(&mut feed, retake)).await;
+    let synced = timeout(far, syncs.changed()).await;
+    assert!(matches!(synced, Ok(Ok(()))), "term 2's frame");
+    assert!(lag.synced(lag.origin), "term 2's frame");
     let look = retake + p / 10;
     assert!(matches!(
         b.tick(look).expect("a look"),
@@ -1605,18 +1611,18 @@ async fn a_frame_from_another_holder_at_the_dialed_address_counts_for_that_holde
 }
 
 #[tokio::test]
-async fn a_later_take_can_match_a_live_stream_but_a_redial_cannot_reuse_it() {
+async fn a_later_take_that_matches_a_live_stream_keeps_it() {
     let mut bed = Bed::new().await;
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let lag = Arc::clone(standby.lag.lag());
     let (stop, stopped) = watch::channel(false);
     let mut running = JoinSet::new();
     standing.send_replace(bed.holds("leader-2", 2));
+    let holder = format!("leader-2@{}", bed.addr);
+    lag.tell(Some((&take(&holder, 22), 2)));
     running.spawn(standby.run(stopped));
     let mut opened = bed.opened().await;
     assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
-    let holder = format!("leader-2@{}", bed.addr);
-    lag.tell(Some((&take(&holder, 22), 2)));
     let mut turns = lag.turns();
     opened
         .says(proto::ReplicationBatch {
@@ -1637,19 +1643,16 @@ async fn a_later_take_can_match_a_live_stream_but_a_redial_cannot_reuse_it() {
         "the lease now agrees with the stream"
     );
     standing.sender.send_replace(bed.holds("leader-2", 3));
-    let mut again = bed.opened().await;
-    assert!(matches!(again.frame().await, Some(Frame::Hello(_))));
-    assert!(
-        lag.unsynced_at(lag.origin),
-        "the first stream was cancelled"
-    );
+    assert!(lag.synced(lag.origin), "the sight of its own take");
     stop.send_replace(true);
     let ended = timeout(FIVE, running.join_next()).await;
     assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
+    assert_eq!(opened.frame().await, None, "the stop left the stream");
+    assert_eq!(bed.names.lock().len(), 1, "one stream, never redialed");
 }
 
 #[tokio::test]
-async fn a_redial_under_the_same_term_needs_a_snapshot_before_a_heartbeat_can_count() {
+async fn a_redial_under_the_same_term_resumes_from_its_place_and_keeps_its_frame() {
     let mut bed = Bed::new().await;
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let leader = led();
@@ -1676,28 +1679,20 @@ async fn a_redial_under_the_same_term_needs_a_snapshot_before_a_heartbeat_can_co
     };
     assert_eq!(
         (hello.last_applied_term, hello.last_applied_seq),
-        (0, place.seq)
+        (place.term, place.seq)
     );
-    assert!(lag.unsynced_at(lag.origin), "no frame on the new stream");
-    let mut syncs = lag.syncs();
+    assert!(lag.synced(lag.origin), "the frame outlived the stream");
+    let syncs = lag.syncs();
     second.says(heartbeat(place)).await;
-    assert_eq!(second.frame().await, None, "the snapshot was missing");
+    leader.0.upsert(facts("http://b:8000", 1));
+    let entry = entries(&leader.1, place).remove(0);
+    second.says(batch(&entry)).await;
+    let ack = Frame::Ack(proto::ReplicationAck { seq: entry.at.seq });
+    assert_eq!(second.frame().await, Some(ack), "the same stream goes on");
     assert!(
         !syncs.has_changed().expect("live lag"),
-        "heartbeat revived sync"
+        "the sync never ended"
     );
-
-    let mut third = bed.opened().await;
-    assert!(matches!(third.frame().await, Some(Frame::Hello(_))));
-    third.says(resync()).await;
-    for part in snapshot(&leader, lag.origin) {
-        third.says(part).await;
-    }
-    assert!(matches!(third.frame().await, Some(Frame::Ack(_))));
-    timeout(FIVE, syncs.changed())
-        .await
-        .expect("the snapshot reached the head")
-        .expect("live lag");
     assert_eq!(lag.asks(), 0, "no rejected event");
     assert!(lag.synced(lag.origin));
     stop.send_replace(true);
@@ -1711,13 +1706,7 @@ async fn a_replica_that_led_is_not_synced_before_a_frame_of_its_present_leader()
     let (mut elector, standing, standby) = standing_by(&bed, FIVE);
     let shared = Arc::clone(&standby.shared);
     let held = || shared.sync(Instant::now()).is_some();
-    let expect_snapshot_request = |frame| {
-        let Some(Frame::Hello(hello)) = frame else {
-            panic!("the next hello");
-        };
-        assert_eq!(hello.last_applied_term, 0);
-        assert!(hello.last_applied_seq > 0);
-    };
+    let hello = |frame: Option<Frame>| matches!(frame, Some(Frame::Hello(_)));
     let (stop, stopped) = watch::channel(false);
     let leader = led();
     standing.send_replace(bed.holds("leader-1", 1));
@@ -1725,25 +1714,31 @@ async fn a_replica_that_led_is_not_synced_before_a_frame_of_its_present_leader()
     running.spawn(standby.run(stopped));
     // The leader's events, acknowledged: the lag holds a frame.
     let mut first = bed.opened().await;
-    assert!(matches!(first.frame().await, Some(Frame::Hello(_))));
-    for entry in entries(&leader.1, start(&leader.1)) {
+    assert!(hello(first.frame().await));
+    let mut place = start(&leader.1);
+    for entry in entries(&leader.1, place) {
         first.says(batch(&entry)).await;
-        let ack = Frame::Ack(proto::ReplicationAck { seq: entry.at.seq });
+        place = entry.at;
+        let ack = Frame::Ack(proto::ReplicationAck { seq: place.seq });
         assert_eq!(first.frame().await, Some(ack));
     }
     assert!(held());
 
+    // The lease names another leader: the last one's frame says
+    // nothing of it, though this replica held no lease between the
+    // two. It is synced again at a frame of the leader named.
     standing.send_replace(bed.holds("leader-2", 2));
     let mut second = bed.opened().await;
-    expect_snapshot_request(second.frame().await);
+    assert!(hello(second.frame().await));
     assert_eq!(first.frame().await, None, "the first stream is left");
     assert!(!held(), "no frame of its present leader yet");
     leader.0.upsert(facts("http://b:8000", 1));
-    second.says(resync()).await;
-    for part in snapshot(&leader, Instant::now()) {
-        second.says(part).await;
+    for entry in entries(&leader.1, place) {
+        second.says(batch(&entry)).await;
+        place = entry.at;
+        let ack = Frame::Ack(proto::ReplicationAck { seq: place.seq });
+        assert_eq!(second.frame().await, Some(ack));
     }
-    assert!(matches!(second.frame().await, Some(Frame::Ack(_))));
     assert!(held());
 
     // This replica takes the lease: the frame it applied before its
@@ -1761,16 +1756,16 @@ async fn a_replica_that_led_is_not_synced_before_a_frame_of_its_present_leader()
     // It leaves the lease and follows the next holder: not synced
     // before a frame of that leader, synced at it.
     assert!(elector.release().expect("the release"));
-    standing.send_replace(bed.holds("leader-2", 4));
+    standing.send_replace(bed.holds("leader-3", 4));
     let mut third = bed.opened().await;
-    expect_snapshot_request(third.frame().await);
+    assert!(hello(third.frame().await));
     assert!(!held(), "no frame of its present leader yet");
     leader.0.upsert(facts("http://c:8000", 1));
-    third.says(resync()).await;
-    for part in snapshot(&leader, Instant::now()) {
-        third.says(part).await;
+    for entry in entries(&leader.1, place) {
+        third.says(batch(&entry)).await;
+        let ack = Frame::Ack(proto::ReplicationAck { seq: entry.at.seq });
+        assert_eq!(third.frame().await, Some(ack));
     }
-    assert!(matches!(third.frame().await, Some(Frame::Ack(_))));
     assert!(held());
     stop.send_replace(true);
     let ended = timeout(FIVE, running.join_next()).await;
@@ -1832,7 +1827,10 @@ async fn a_leader_that_says_nothing_is_left_at_the_quiet_bound() {
             assert_eq!(ended.why.as_deref(), Some(why.as_str()));
             let lag = standby.lag.lag();
             assert!(lag.heard().is_some());
-            assert!(lag.unsynced_at(lag.origin), "the quiet stream ended");
+            assert!(
+                lag.synced(lag.origin),
+                "a quiet stream's end keeps the frame"
+            );
             break;
         }
         assert!(quiet < WIDEST, "no first frame inside {quiet:?}");

@@ -59,7 +59,10 @@ impl Lag {
 
 impl LagWriter {
     pub(in crate::service::controller) fn follow_take(&self, take: &Take, term: u64) {
-        self.set_stream(Some((take.clone(), term)));
+        self.lag.turning(|takes| {
+            takes.stream = Some((take.clone(), term));
+            self.lag.clear_frame()
+        });
     }
 
     /// A case's lag whose frames count for every reader: the take the lease

@@ -348,15 +348,15 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   The standby waits 3 s from that check, plus two renew periods (2 s) if unsynced.
   It measures the wait between the ends of lease reads.
 
-- If the stream breaks when the leader dies, the 6 s bound applies.
+- A stream that breaks when the leader dies keeps the standby's last frame, so the 4 s bound holds while that frame is within the sync bound.
   Losing sync during the wait keeps the same first check as its starting point.
   Regaining sync restores eligibility for the shorter wait.
 
-- A standby loses sync immediately when its leader requests a restore, the replication stream ends or the leader changes.
-  Cancellation, a stream timeout, a rejected event and an unreadable frame all end the stream.
+- A standby loses sync immediately when its leader requests a restore, an event is rejected, a frame cannot be read or the lease names another take.
+  A stream that only ends or times out keeps the last frame until the sync bound lapses.
 
-- To regain sync the standby must apply a complete snapshot and catch up to the head the leader reports.
-  A new stream after a break asks for a snapshot even under the same leader.
+- After a restore request the standby regains sync once it applies a complete snapshot and catches up to the head the leader reports.
+  A new stream after a plain break resumes from the standby's place.
 
 - The last frame at the head must be younger than the load poll interval, with a minimum bound of 2 s.
   Reads and readiness check its age now.
@@ -379,6 +379,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - A failed lease read, a holder under a regressed term or a release with another stamp invalidates the match.
   A release or missing record cannot establish it again.
+  A failed read keeps the stream and its place.
 
 - A standby can miss an acquisition between checks if its record disappears or its release carries the same stamp (#11642).
   The lease alone cannot distinguish those cases.

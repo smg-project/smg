@@ -1,6 +1,12 @@
-//! A standby loses its sync as soon as its stream or leader changes or a restore starts.
+//! A standby loses its sync as soon as something shows it behind its leader
+//! or the lease names another take; a stream that only ends keeps it.
 
-use std::sync::atomic::AtomicBool;
+use std::{
+    future::Future,
+    pin::pin,
+    sync::atomic::AtomicBool,
+    task::{Context, Poll, Waker},
+};
 
 use super::{
     lag::{standby_reading_stream, take},
@@ -127,14 +133,33 @@ async fn next_after(end: End) -> Next {
     }
     let starts = 1 + u64::from(matches!(end, End::WholeSnapshot));
     assert_eq!(*lag.syncs().borrow(), starts, "{end:?} started a sync");
-    assert!(standby.shared.sync(now).is_none(), "{end:?} kept a frame");
-    assert!(lag.unsynced_at(now), "{end:?} kept election priority");
+    let kept = matches!(
+        end,
+        End::Eof
+            | End::Transport
+            | End::Deposed
+            | End::UnreadMessage
+            | End::Oversized
+            | End::WholeSnapshot
+    );
+    assert_eq!(
+        standby.shared.sync(now).is_some(),
+        kept,
+        "{end:?}: the frame"
+    );
+    assert_eq!(lag.unsynced_at(now), !kept, "{end:?}: election priority");
     assert!(lag.heard().is_some(), "{end:?} lost the probe seed");
+    let asks = matches!(end, End::EventPastAGap);
+    assert_eq!(
+        standby.asks.load(Ordering::Relaxed),
+        asks,
+        "{end:?}: the next hello asks"
+    );
     ended.next
 }
 
 #[tokio::test]
-async fn a_sync_ends_at_the_restore_request_or_the_end_of_the_stream() {
+async fn a_sync_ends_where_the_standby_is_shown_behind_and_outlives_a_plain_stream_end() {
     use End::*;
     for (end, next) in [
         (Eof, Next::Wait),
@@ -158,7 +183,7 @@ async fn a_sync_ends_at_the_restore_request_or_the_end_of_the_stream() {
 }
 
 #[tokio::test]
-async fn cancelling_a_live_stream_ends_its_sync_even_if_the_lease_still_matches() {
+async fn a_cancelled_stream_keeps_its_frame_until_the_lease_names_another_take() {
     let mut bed = Bed::new().await;
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     standing.send_replace(bed.holds("leader-1", 1));
@@ -181,13 +206,12 @@ async fn cancelling_a_live_stream_ends_its_sync_even_if_the_lease_still_matches(
         opened = script => opened,
         _ = standby.stream(&named, &applied) => panic!("the stream ended before cancellation"),
     };
+    assert!(lag.synced(lag.origin), "the cancel alone ended the sync");
+    assert_eq!(opened.frame().await, None);
+    standing.send_replace(bed.holds("leader-2", 2));
     assert!(lag.unsynced_at(lag.origin));
     standby.lag.applied(lag.origin);
-    assert!(
-        lag.unsynced_at(lag.origin),
-        "the stream can no longer publish"
-    );
-    assert_eq!(opened.frame().await, None);
+    assert!(lag.unsynced_at(lag.origin), "a withdrawn take published");
 }
 
 #[test]
@@ -246,23 +270,34 @@ async fn a_first_frame_delayed_past_a_retake_must_identify_the_new_acquisition()
                 lag.tell(Some((&take(&held.holder, stamp), term)));
                 opened.says(frame).await;
                 let ack = opened.frame().await;
-                if current {
-                    assert!(matches!(ack, Some(Frame::Ack(_))));
-                }
+                // A revoked take's batch is neither written nor acknowledged.
+                assert_eq!(
+                    matches!(ack, Some(Frame::Ack(_))),
+                    current,
+                    "{term}/{stamp}, {stated:?}: {ack:?}"
+                );
                 assert_eq!(
                     lag.synced(lag.origin),
                     current,
                     "{term}/{stamp}, {stated:?}"
                 );
             };
-            let _ = tokio::join!(standby.stream(&dialed, &applied), script);
+            let (ended, ()) = tokio::join!(standby.stream(&dialed, &applied), script);
             assert_eq!(*lag.syncs().borrow(), u64::from(current));
+            if !current {
+                assert_eq!(ended.next, Next::Turn, "{term}/{stamp}, {stated:?}");
+                assert_eq!(
+                    standby.follower.place(),
+                    place,
+                    "{term}/{stamp}, {stated:?}"
+                );
+            }
         }
     }
 }
 
 #[tokio::test]
-async fn a_stream_that_lost_its_lease_must_redial_even_if_the_same_lease_returns() {
+async fn a_failed_lease_read_keeps_the_stream_and_the_same_take_counts_its_frame_again() {
     let mut bed = Bed::new().await;
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let lag = standby.lag.lag();
@@ -281,13 +316,70 @@ async fn a_stream_that_lost_its_lease_must_redial_even_if_the_same_lease_returns
             .expect("live lag");
         assert!(lag.synced(lag.origin));
         lag.tell(None);
-        standing.send_replace(holds);
+        assert!(
+            lag.unsynced_at(lag.origin),
+            "an unknown lease counts no frame"
+        );
         opened.says(proto::ReplicationBatch::default()).await;
+        standing.send_replace(holds);
+        assert!(
+            lag.synced(lag.origin),
+            "the same take counts the frame again"
+        );
     };
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
-    assert_eq!(ended.next, Next::Turn);
-    assert!(lag.unsynced_at(lag.origin));
-    assert_eq!(*lag.syncs().borrow(), 1);
+    assert_eq!(ended.next, Next::Wait, "the leader ended the stream");
+    assert_eq!(*lag.syncs().borrow(), 2);
+    assert!(
+        !standby.asks.load(Ordering::Relaxed),
+        "the next stream resumes"
+    );
+}
+
+#[tokio::test]
+async fn a_lease_read_of_the_take_a_stream_states_keeps_the_stream_dialed_under_an_older_term() {
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let older = bed.holds("leader-1", 2);
+    let holder = older.holder.clone();
+    standing.send_replace(older);
+    let dialed = standby.shared.leader_elsewhere();
+    let lag = standby.lag.lag();
+    let mut steps = standby.shared.steps();
+    let mut turns = lag.turns();
+    let applied = AtomicBool::new(false);
+    let script = async {
+        let mut opened = bed.opened().await;
+        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+        opened
+            .says(proto::ReplicationBatch {
+                acquired_by: holder.clone(),
+                acquired_at_micros: 7,
+                acquired_term: 3,
+                ..proto::ReplicationBatch::default()
+            })
+            .await;
+        timeout(FIVE, turns.changed())
+            .await
+            .expect("the frame at the head")
+            .expect("live lag");
+        steps.borrow_and_update();
+        standing.send_take(bed.holds("leader-1", 3), &take(&holder, 7));
+        assert!(lag.synced(lag.origin));
+        let mut cx = Context::from_waker(Waker::noop());
+        let kept = Future::poll(pin!(standby.turned(&mut steps, &dialed)), &mut cx);
+        assert!(
+            kept.is_pending(),
+            "the read of the stream's own take left it"
+        );
+        standing.send_take(bed.holds("leader-1", 4), &take(&holder, 9));
+        let left = Future::poll(pin!(standby.turned(&mut steps, &dialed)), &mut cx);
+        assert_eq!(left, Poll::Ready(Next::Turn));
+    };
+    tokio::select! {
+        () = script => {}
+        _ = standby.stream(&dialed, &applied) => panic!("the stream ended"),
+    }
 }
 
 /// The three fields of a take can be absent together only on an older stream.
