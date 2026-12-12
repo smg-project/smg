@@ -560,6 +560,63 @@ mod tests {
         assert!(limits.is_empty());
     }
 
+    /// A normalization with no usable values is refused when the model
+    /// loads, for image and video, as the registry's own error: a mean or std
+    /// of other than three channels, and a table with a value that is not
+    /// finite (a zero std, a std too small, a mean past `f32`).
+    #[test]
+    fn a_config_with_no_usable_normalization_is_refused_at_load() {
+        let config = json!({"model_type":"glm53_flash", "image_token_id":IMAGE_ID});
+        for (preprocessor, refusal) in [
+            (
+                json!({ "image_mean": [0.5, 0.5] }),
+                "image_mean must give three channels",
+            ),
+            (
+                json!({ "image_std": [0.5] }),
+                "image_std must give three channels",
+            ),
+            (
+                json!({ "image_mean": [0.5, 0.5, 0.5, 0.5] }),
+                "image_mean must give three channels",
+            ),
+            (
+                json!({ "image_std": [0.5, 0.0, 0.5] }),
+                "invalid GLM pixel rescale or normalization values",
+            ),
+            (
+                json!({ "image_std": [1e-40, 0.5, 0.5] }),
+                "GLM pixel transform overflow",
+            ),
+            (
+                json!({ "image_mean": [0.5, 1e39, 0.5] }),
+                "GLM pixel transform overflow",
+            ),
+        ] {
+            let read: PreProcessorConfig = serde_json::from_value(preprocessor.clone()).unwrap();
+            for modality in [Modality::Image, Modality::Video] {
+                assert!(
+                    matches!(
+                        Glm53FlashSpec.vision_processor(&config, &read, modality),
+                        Err(ModelRegistryError::InvalidPreprocessorConfig {
+                            spec: "glm53_flash",
+                            modality: refused,
+                            reason,
+                        }) if refused == modality && reason.contains(refusal)
+                    ),
+                    "{preprocessor} {modality}"
+                );
+            }
+        }
+        let usable = json!({ "image_mean": [0.25, 0.5, 0.75], "image_std": [0.1, 0.1, 0.1] });
+        let usable: PreProcessorConfig = serde_json::from_value(usable).unwrap();
+        for modality in [Modality::Image, Modality::Video] {
+            assert!(Glm53FlashSpec
+                .vision_processor(&config, &usable, modality)
+                .is_ok());
+        }
+    }
+
     #[test]
     fn a_request_the_vendor_api_serves_passes_the_count_check() {
         // The vendor's API answers 16, 32 and 64 images and two videos in one

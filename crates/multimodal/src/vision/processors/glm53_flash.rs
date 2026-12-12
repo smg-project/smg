@@ -153,12 +153,16 @@ impl Params {
         if min_pixels == 0 || min_pixels > max_pixels {
             return Err(shape("GLM pixel budget must be positive with min <= max"));
         }
-        let triple = |values: &Option<Vec<f64>>, default| {
-            values
-                .as_ref()
-                .filter(|values| values.len() >= 3)
-                .map(|values| [values[0], values[1], values[2]])
-                .unwrap_or(default)
+        // A mean or std of other than three channels is refused before any
+        // channel of it is read, rather than read as the default.
+        let triple = |values: &Option<Vec<f64>>, key: &str, default| match values {
+            None => Ok(default),
+            Some(values) => <[f64; 3]>::try_from(values.as_slice()).map_err(|_| {
+                shape(format!(
+                    "GLM {key} must give three channels, got {}",
+                    values.len()
+                ))
+            }),
         };
         Ok(Self {
             patch,
@@ -167,8 +171,12 @@ impl Params {
             factor,
             min_pixels,
             max_pixels,
-            mean: triple(&config.image_mean, PreProcessorConfig::CLIP_MEAN),
-            std: triple(&config.image_std, PreProcessorConfig::CLIP_STD),
+            mean: triple(
+                &config.image_mean,
+                "image_mean",
+                PreProcessorConfig::CLIP_MEAN,
+            )?,
+            std: triple(&config.image_std, "image_std", PreProcessorConfig::CLIP_STD)?,
             bicubic: pil_to_filter(config.resampling.or(Some(3))) == FilterType::CatmullRom,
         })
     }
