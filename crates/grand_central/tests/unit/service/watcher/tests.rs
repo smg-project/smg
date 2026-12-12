@@ -882,6 +882,43 @@ fn ready_with(watcher: &mut Watcher<Members>, row: WorkerId, health: u32) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_watched_relabel_keeps_the_veto_until_the_row_clears_it() {
+    let veto = proto::HealthFlag::Healthy as u32 | proto::HealthFlag::Overloaded as u32;
+    for (model, keep) in [("m", true), ("n", true), ("m", false), ("n", false)] {
+        let (told, mut watcher, _, [id, _]) = lifting(false).await;
+        ready_with(&mut watcher, id, veto);
+        let registry = Arc::clone(watcher.objects().registry());
+        let before = registry.overload_edges();
+        let old = object_of(&watcher, id);
+        assert!(old.is_overloaded());
+        let mut row = told.row(id);
+        row.revision += 1;
+        row.facts.priority += 1;
+        row.facts.models = vec![model.to_owned()];
+        row.overloaded = keep;
+        let event = worker_wire::event(
+            worker_wire::relabelled(&row),
+            watcher.at().expect("the veto").seq + 1,
+            watcher.store().epoch() + 1,
+            TERM,
+        );
+        watcher
+            .take(&event, time::Instant::now().into_std())
+            .expect("a relabel");
+        let new = object_of(&watcher, id);
+        assert!(!Arc::ptr_eq(&new, &old));
+        assert_eq!(new.is_overloaded(), keep);
+        assert_eq!(registry.overload_edges() - before, u64::from(!keep));
+        for name in ["m", "n"] {
+            assert_eq!(
+                registry.overloaded_worker_count(name),
+                usize::from(keep && model == name)
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_snapshot_restores_a_veto_and_an_older_controllers_status_leaves_none() {
     let (told, mut watcher, _, [first, second]) = lifting(false).await;
     let worker = object_of(&watcher, first);
@@ -963,6 +1000,17 @@ async fn a_late_controller_leaves_its_overload_veto_in_force() {
         steering.place(&request).is_ok(),
         "the profile allows a pick"
     );
+
+    let healthy = proto::HealthFlag::Healthy as u32;
+    for (cleared, available) in [(first, 0), (second, 1)] {
+        ready_with(&mut watcher, cleared, healthy);
+        let asked = engine
+            .place_asked(&peer.link, watcher.objects(), &request, Duration::ZERO)
+            .await;
+        let placed = asked.place(&request).expect("the watch lifted one veto");
+        assert!(Arc::ptr_eq(&placed.worker, &workers[available]));
+        ready_with(&mut watcher, cleared, veto);
+    }
 }
 
 /// Fails the object the watcher holds for `row` until its breaker opens:

@@ -17,7 +17,7 @@ use super::Objects;
 /// dials.
 struct SnapshotReaders<G> {
     objects: Arc<Objects<G>>,
-    write: Option<Box<OverloadWriter>>,
+    write: Option<Box<dyn OverloadWriter>>,
 }
 
 impl<G: Generation> LoadConsumer for SnapshotReaders<G> {
@@ -33,7 +33,7 @@ impl<G: Generation> LoadConsumer for SnapshotReaders<G> {
     /// the monitor.
     fn reconcile_in_flight(&self, _worker: &dyn Worker) {}
 
-    fn overload_writer(&self) -> Option<&OverloadWriter> {
+    fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
         self.write.as_deref()
     }
 
@@ -96,7 +96,7 @@ pub fn load_monitor<G: Generation>(
 pub(crate) fn monitor_with_writer<G: Generation>(
     objects: &Arc<Objects<G>>,
     every: Duration,
-    write: Option<Box<OverloadWriter>>,
+    write: Option<Box<dyn OverloadWriter>>,
 ) -> Arc<WorkerMonitor<G>> {
     let monitor = WorkerMonitor::new(
         Arc::clone(objects.registry()),

@@ -767,8 +767,8 @@ impl<G: Generation> Objects<G> {
     /// defaults records it and lays nothing, as does the same value again.
     /// Returns how many objects were laid again. Where it moved, each engine's
     /// row that names none for a signal the defaults state is laid again from
-    /// its row read back, in its object's place, with no overload verdict (its
-    /// own threshold's too) until the next load report. Each lay's status is
+    /// its row read back. A follower restores the published veto. A leader
+    /// withdraws it if no threshold remains. Each lay's status is
     /// settled as after [`Self::upsert`]: `leads`, asked in the turn under the
     /// object's lock and again under the store's, must take none of the three
     /// (no read, write or status call of the holder). Where it holds the table
@@ -818,6 +818,11 @@ impl<G: Generation> Objects<G> {
     /// The registry the objects stand in.
     pub fn registry(&self) -> &Arc<WorkerRegistry<G>> {
         &self.registry
+    }
+
+    #[cfg(feature = "controller")]
+    fn judges_overload(&self, worker: &dyn Worker) -> bool {
+        worker.metadata().overload.is_enabled() && self.dials(worker)
     }
 
     /// Whether this host dials `worker`, as a host's load monitor asks
@@ -1183,10 +1188,18 @@ impl<G: Generation> Objects<G> {
 
     /// Read both values under the object's mutation lock. Another write
     /// can land between applying a watch event and taking that lock.
-    fn table_health(store: &MemoryStore, standing: RowRevision) -> Option<(ObjectStatus, bool)> {
-        store
-            .told_health(standing.row, standing.revision)
-            .map(|(state, overloaded)| (status(state), overloaded))
+    fn table_health(
+        &self,
+        store: &MemoryStore,
+        standing: RowRevision,
+        object: &Arc<dyn Worker>,
+        follow_overload: bool,
+    ) -> Option<ObjectStatus> {
+        let (state, overloaded) = store.told_health(standing.row, standing.revision)?;
+        if follow_overload {
+            self.registry.set_worker_overloaded(object, overloaded);
+        }
+        Some(status(state))
     }
 
     /// Copy the row's told status onto its object under the lock the
@@ -1218,13 +1231,7 @@ impl<G: Generation> Objects<G> {
         let write = |object: &Arc<dyn Worker>| {
             let next = self
                 .standing_of(&id, object)
-                .and_then(|standing| Self::table_health(store, standing))
-                .map(|(state, overloaded)| {
-                    if follow_overload {
-                        self.registry.set_worker_overloaded(object, overloaded);
-                    }
-                    state
-                });
+                .and_then(|standing| self.table_health(store, standing, object, follow_overload));
             ((), next)
         };
         let revision = object.revision();
@@ -1492,13 +1499,13 @@ impl<G: Generation> Objects<G> {
         // ends first, or only its entry leaves where it hands its running
         // state on, and the trees learn what `tell_a_list_left` decides.
         let others = |other: &RowRevision| other.row != row.id;
-        let mut handed = None;
+        let mut handed = false;
         if let Some(other) = self.standing(&id).filter(others) {
             if old == OldLife::Ends {
                 self.end(other.row);
                 id = self.registry.reserve_id_for_url(&row.facts.key);
             } else {
-                handed = self.object_of(other.row);
+                handed = true;
                 let mut held = self.held.write();
                 #[cfg(feature = "controller")]
                 held.tell_a_list_left(other.row, &object, &row.facts);
@@ -1559,7 +1566,27 @@ impl<G: Generation> Objects<G> {
         // hands on: it is a removal's. A next life admitted anew counts its
         // probes anew and reads pending unless such a mark stands.
         let told_draining = object.status() == ObjectStatus::Draining;
-        let clear_drain = handed.is_some() && !told_draining;
+        let clear_drain = handed && !told_draining;
+        // A gateway without local thresholds follows the row's veto. A
+        // controller may have a newer verdict on the old handle. Wait out
+        // that write and mark the fresh runtime so the registry transfers
+        // its count without lowering the flag during the swap.
+        let keep_veto = self.overload_defaults.is_none() && row.overloaded;
+        #[cfg(feature = "controller")]
+        let keep_veto = keep_veto || self.judges_overload(object.as_ref());
+        if let Some(old) = standing.as_ref().filter(|_| keep_veto) {
+            let previous = &old.object;
+            let carry = |worker: &Arc<dyn Worker>| {
+                if Arc::ptr_eq(worker, previous) && worker.is_overloaded() {
+                    if let Some(state) = object.runtime_state() {
+                        state.set_overloaded(true);
+                    }
+                }
+                ((), None)
+            };
+            self.registry
+                .apply_if_revision(&id, previous.revision(), carry);
+        }
         let laid_over = Arc::clone(&object);
         if old == OldLife::HandsOnAnew {
             self.registry
@@ -1573,12 +1600,6 @@ impl<G: Generation> Objects<G> {
         // one it was built in, or the one it took from an object it was
         // laid in the place of. A word that names another is dated here.
         self.date_status(&id, object.revision(), Since::follow);
-        if let Some(standing) = &standing {
-            self.release_verdict(&standing.object, &object);
-        }
-        if let Some(handed) = &handed {
-            self.release_verdict(handed, &object);
-        }
         if standing.is_some() || left.is_some() {
             // Behind the registry's write the object counts on the running
             // state it took there: the entry answers its own count.
@@ -1604,27 +1625,6 @@ impl<G: Generation> Objects<G> {
             object,
         };
         self.held.write().replace(row.id, Some((id, laid)));
-    }
-
-    /// Release the overload verdict `laid` took from `standing` where only `standing`
-    /// states a threshold: no report would clear it. A write through `standing` of the
-    /// value its flag lacks takes the overload writers' lock and is dropped (one of the
-    /// held value returns before it, [`WorkerRegistry::set_worker_overloaded`]), to
-    /// wait out a writer from before the swap; then the release is the flag's last write.
-    fn release_verdict(&self, standing: &Arc<dyn Worker>, laid: &Arc<dyn Worker>) {
-        let judged = |object: &Arc<dyn Worker>| object.metadata().overload.is_enabled();
-        if !judged(standing) || judged(laid) {
-            return;
-        }
-        // The swap went through: the registry holds `laid`, and no longer
-        // `standing`.
-        let held = self.registry.get_by_url(laid.url());
-        if !held.is_some_and(|held| Arc::ptr_eq(&held, laid)) {
-            return;
-        }
-        self.registry
-            .set_worker_overloaded(standing, !standing.is_overloaded());
-        self.registry.set_worker_overloaded(laid, false);
     }
 }
 

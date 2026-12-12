@@ -802,39 +802,74 @@ const QUARTER: Duration = Duration::from_millis(250);
 async fn veto_changes_replicate_without_restarting_the_list_settle_time() {
     use crate::store::LeadWord;
 
-    let run = fresh(9_000);
-    let id = run.register(0, 1, "model-a");
-    stand(&run.objects, &run.store, id, WorkerStatus::Ready);
-    let start = clock();
-    assert!(run.store.holds_watch(start));
-    let mut looks = Looks::default();
-    looks.look(&run.store, start);
-    let proof = run.store.list_proof().expect("one ready worker");
-    let at = run.head();
-    let epoch = run.store.epoch();
-    let models = || Arc::from(["model-a".to_owned()]);
-    for step in 1..=5_u64 {
-        let veto = step % 2 == 1;
-        let report = |value| run.store.overload_told(id, 1, Some(value), LeadWord::FREE, models);
-        if !veto {
-            assert!(report(false));
+    for (relabel, change_status, held) in [
+        (false, false, false),
+        (true, false, true),
+        (false, true, true),
+    ] {
+        let run = fresh(9_000);
+        let mut moved = run.feed.moved();
+        let id = run.register(0, 1, "model-a");
+        stand(&run.objects, &run.store, id, WorkerStatus::Ready);
+        let lost = Position {
+            seq: 1_000,
+            term: 1,
+        };
+        let mut stream = run.watch(Start::After(lost), &[]);
+        parks(&mut stream, Waker::noop());
+        time::timeout(LOOK, moved.changed())
+            .await
+            .expect("the feed saw the registration")
+            .expect("the feed is live");
+        assert!(run.store.decides_nothing(clock()));
+        let mut revision = 1;
+        let mut veto = false;
+        let start = clock();
+        time::advance(QUARTER).await;
+        while clock() < start + SETTLE + 2 * LOOK {
+            time::advance(LOOK / 2).await;
+            if clock() == start + 3 * LOOK + QUARTER {
+                if relabel {
+                    run.objects
+                        .patch(&run.store, id, WorkerPatch::default(), revision)
+                        .expect("a relabel");
+                    revision += 1;
+                }
+                if change_status {
+                    stand(&run.objects, &run.store, id, WorkerStatus::NotReady);
+                }
+            }
+            let at = run.head();
+            let epoch = run.store.epoch();
+            let proof = run.store.list_proof().expect("no pending worker");
+            let report = |value| {
+                run.store
+                    .overload_told(id, revision, Some(value), LeadWord::FREE, || {
+                        Arc::from(["model-a".to_owned()])
+                    })
+            };
+            veto = !veto;
+            if !veto {
+                assert!(report(false));
+            }
+            assert!(report(veto));
+            time::timeout(LOOK, moved.changed())
+                .await
+                .expect("the feed saw the veto change")
+                .expect("the feed is live");
+            assert_eq!(run.head().seq, at.seq + 1);
+            assert_eq!(run.store.epoch(), epoch + 1);
+            assert_eq!(run.store.list_proof(), Some(proof));
+            if clock() < start + SETTLE {
+                assert!(run.store.decides_nothing(clock()));
+            }
         }
-        assert!(report(veto));
-        time::advance(LOOK).await;
-        let now = clock();
-        assert_eq!(run.head().seq, at.seq + step);
-        assert_eq!(run.store.epoch(), epoch + step);
-        assert_eq!(run.store.list_proof(), Some(proof));
-        looks.look(&run.store, now);
-        assert_eq!(run.store.decides_nothing(now), now < start + SETTLE);
+        assert_eq!(run.store.decides_nothing(clock()), held);
+        assert!(matches!(
+            next(&mut stream).await.event,
+            Some(Event::SnapshotRequired(_))
+        ));
     }
-    stand(&run.objects, &run.store, id, WorkerStatus::NotReady);
-    let changed = run.store.list_proof().expect("a non-pending status");
-    assert_ne!(changed, proof);
-    run.objects
-        .patch(&run.store, id, WorkerPatch::default(), 1)
-        .expect("a relabel");
-    assert_ne!(run.store.list_proof(), Some(changed));
 }
 
 #[test]

@@ -8,12 +8,17 @@ use smg_worker::{
     common_proto::KvEventBatch,
     connection::engine::{AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
     health::overload::OverloadThresholds,
-    worker::{ProfileOptions, RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse},
+    load::monitor::poll_group_once_for_test,
+    worker::{
+        ConnectionMode, ProfileOptions, RuntimeType, SchedulerLoadSnapshot, WorkerGroupKey,
+        WorkerLoadResponse, WorkerType,
+    },
 };
 use tokio::{sync::Notify, task::JoinSet, time};
 
 use super::*;
 use crate::{
+    document::{AppliedSpec, PolicySpec},
     engine::view::WireModes,
     service::{
         controller::{
@@ -25,7 +30,7 @@ use crate::{
         proto::{worker_event::Event, DeregisterWorkerRequest, HealthFlag},
         replication::Log,
     },
-    store::{GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts},
+    store::{GatewayId, LeadWord, MemoryStore, Reachability, Registrant, WorkerFacts},
 };
 
 const A: &str = "grpc://a:9000";
@@ -204,6 +209,7 @@ fn serving(key: &str, model: &str) -> WorkerFacts {
 struct Replica {
     store: Arc<MemoryStore>,
     log: Arc<Log>,
+    writes: watch::Receiver<()>,
     workers: Arc<WorkerObjects>,
     engine: Arc<Engine>,
     /// The monitor's channel, taken once ahead of the task's start.
@@ -233,7 +239,8 @@ impl Replica {
 
     /// [`Self::new`] of a start that states `overload`.
     fn stating(overload: OverloadThresholds) -> Self {
-        let log = Arc::new(Log::new(64));
+        let (wrote, writes) = watch::channel(());
+        let log = Arc::new(Log::new(64).on_watched(move || wrote.send_replace(())));
         let store = Arc::new(MemoryStore::journaled(log.clone()));
         store.set_term(1);
         let engine = Arc::new(Engine::default());
@@ -255,6 +262,7 @@ impl Replica {
         Self {
             store,
             log,
+            writes,
             workers,
             engine,
             loads,
@@ -274,6 +282,14 @@ impl Replica {
         let row = written.expect("the store takes the write").id();
         let standing = holder.read_row(row).expect("the row");
         holder.connect_row(&self.store, row, standing.revision);
+    }
+
+    fn apply_policy(&self) {
+        let mut spec = PolicySpec::preset("round_robin").expect("a preset");
+        spec.generation = 1;
+        self.store
+            .apply(AppliedSpec::validate(&spec).expect("valid"))
+            .expect("applied");
     }
 
     /// How many load polls the engine answered.
@@ -423,7 +439,9 @@ async fn a_poll_counts_only_if_a_polled_rank_survives_the_push() {
         replica.push_rank(A, rank, 0);
         assert!(!replica.overloaded(A));
         let raised = replica.log.head();
-        let poll = replica.loads.wait_for(|_| (replica.counts)().polls.rows > 0);
+        let poll = replica
+            .loads
+            .wait_for(|_| (replica.counts)().polls.rows > 0);
         time::timeout(EVERY, poll)
             .await
             .expect("the poll published its reconciled report")
@@ -445,6 +463,497 @@ async fn a_poll_counts_only_if_a_polled_rank_survives_the_push() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_poll_can_publish_a_veto_only_under_the_term_and_generation_that_asked() {
+    for (new_term, new_policy) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut replica = Replica::new();
+        replica.register(facts(A));
+        replica.engine.late.store(100, SeqCst);
+        replica.engine.waiting.store(9, SeqCst);
+        replica.role.send_replace(Some(1));
+        time::timeout(EVERY, replica.engine.asked.notified())
+            .await
+            .expect("the first poll started");
+        let holder = replica.workers.holder();
+        let worker = holder.registry().get_by_url(A).expect("the worker");
+        let earlier = time::Instant::now().into_std() - EVERY;
+        replica
+            .pushed
+            .monitor
+            .apply_pushed_load(&worker, 0, &EngineLoad::default(), earlier);
+        if new_term {
+            replica.store.set_term(2);
+            replica.role.send_replace(Some(2));
+        }
+        if new_policy {
+            replica.apply_policy();
+        }
+        let before = replica.log.head();
+        replica.poll_queue(Some(9)).await;
+        let accepted = !new_term && !new_policy;
+        assert_eq!(replica.overloaded(A), accepted);
+        replica.push_rank(A, 1, 0);
+        assert_eq!(
+            holder.checkpoint(&replica.store).rows[0].overloaded,
+            accepted,
+            "a later push cannot reuse a rejected poll on rank zero"
+        );
+        assert_eq!(replica.overloaded(A), accepted);
+        assert_eq!(replica.log.head().seq, before.seq + u64::from(accepted));
+        replica.push(A, 9);
+        assert!(holder.checkpoint(&replica.store).rows[0].overloaded);
+        assert!(replica.stopped().await);
+    }
+}
+
+fn push_during(replica: &Replica, waiting: i32, during: impl Fn()) {
+    use smg_worker::worker::{LoadRecord, LoadTelemetry};
+
+    struct Record<'a> {
+        during: &'a dyn Fn(),
+        waiting: i32,
+    }
+
+    impl LoadRecord for Record<'_> {
+        fn fields(&self) -> SchedulerLoadSnapshot {
+            SchedulerLoadSnapshot {
+                num_waiting_reqs: self.waiting,
+                ..Default::default()
+            }
+        }
+
+        fn age(&self) -> Duration {
+            // The monitor has the version but has yet to lock the rank cache.
+            (self.during)();
+            Duration::ZERO
+        }
+
+        fn telemetry(&self) -> LoadTelemetry {
+            LoadTelemetry::empty()
+        }
+
+        fn values_sent(&self) -> usize {
+            0
+        }
+
+        fn engine_silence(&self) -> Option<Duration> {
+            None
+        }
+
+        fn reports_every_step(&self) -> bool {
+            false
+        }
+
+        fn prefill_pending(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    let holder = replica.workers.holder();
+    let worker = holder.registry().get_by_url(A).expect("the worker");
+    let now = time::Instant::now().into_std();
+    let record = Record {
+        during: &during,
+        waiting,
+    };
+    replica
+        .pushed
+        .monitor
+        .apply_pushed_load(&worker, 0, &record, now);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_reading_cannot_erase_a_newer_push_of_the_same_rank() {
+    for (poll, new_term, new_policy) in [
+        (false, false, true),
+        (false, true, false),
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let mut replica = Replica::new();
+        replica.register(facts(A));
+        if poll {
+            replica.engine.late.store(100, SeqCst);
+        }
+        replica.role.send_replace(Some(1));
+        if poll {
+            time::timeout(EVERY, replica.engine.asked.notified())
+                .await
+                .expect("the first poll started");
+        } else {
+            replica.poll_queue(Some(0)).await;
+        }
+        let holder = replica.workers.holder();
+        let worker = holder.registry().get_by_url(A).expect("the worker");
+        let current = || {
+            if new_term {
+                replica.store.set_term(2);
+                replica.role.send_replace(Some(2));
+            }
+            if new_policy {
+                replica.apply_policy();
+            }
+            // A record can wait for delivery across the start of the poll.
+            let receipt = time::Instant::now().into_std() - EVERY;
+            let sample = EngineLoad {
+                waiting_requests: 4,
+                ..Default::default()
+            };
+            replica
+                .pushed
+                .monitor
+                .apply_pushed_load(&worker, 0, &sample, receipt);
+        };
+        if poll {
+            current();
+            let done = replica
+                .loads
+                .wait_for(|_| (replica.counts)().polls.rows > 0);
+            time::timeout(EVERY, done)
+                .await
+                .expect("the first poll finished")
+                .expect("the monitor is running");
+        } else {
+            push_during(&replica, 0, current);
+        }
+        assert!(!replica.overloaded(A));
+        replica.push_rank(A, 1, 4);
+        assert!(
+            replica.overloaded(A),
+            "both current ranks have four waiting"
+        );
+        let cut = holder.checkpoint(&replica.store);
+        assert!(cut.rows[0].overloaded);
+        assert!(replica.stopped().await);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_ranks_from_the_same_term_and_policy_can_contribute_to_a_veto() {
+    for (new_term, new_policy, first, second, pressure, expected) in [
+        (false, false, 4, 4, 0.0, true),
+        (true, false, 9, 0, 0.0, false),
+        (false, true, 9, 0, 0.0, false),
+        (true, true, 9, 0, 0.0, false),
+        (false, true, 4, 4, 0.0, false),
+        (false, true, 0, 9, 0.0, true),
+        (false, false, 0, 0, 1.0, false),
+        (false, true, 0, 0, 1.0, true),
+    ] {
+        let mut replica = Replica::new();
+        replica.register(facts(A));
+        replica.role.send_replace(Some(1));
+        replica.poll_queue(Some(0)).await;
+        push_during(&replica, first, || {
+            if new_term {
+                replica.store.set_term(2);
+                replica.role.send_replace(Some(2));
+            }
+            if new_policy {
+                replica.apply_policy();
+            }
+        });
+        assert!(!replica.overloaded(A));
+        let start = replica.log.head();
+        let holder = replica.workers.holder();
+        let worker = holder.registry().get_by_url(A).expect("the worker");
+        let current = EngineLoad {
+            waiting_requests: second,
+            active_token_usage: Some(pressure),
+            ..Default::default()
+        };
+        let now = time::Instant::now().into_std();
+        Arc::clone(&replica.pushed).push_load(&worker, 1, &current, now);
+        let cut = holder.checkpoint(&replica.store);
+        assert_eq!(
+            (replica.overloaded(A), cut.rows[0].overloaded),
+            (expected, expected),
+            "new term {new_term}, new policy {new_policy}, queues {first} and {second}, pressure {pressure}"
+        );
+        assert_eq!(cut.at.seq, start.seq + u64::from(expected));
+        replica.push_rank(A, 0, 9);
+        assert!(holder.checkpoint(&replica.store).rows[0].overloaded);
+        assert!(replica.stopped().await);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clear_push_belongs_to_the_term_and_policy_that_received_it() {
+    for (new_term, new_policy) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut replica = Replica::new();
+        replica.register(facts(A));
+        replica.role.send_replace(Some(1));
+        replica.poll_queue(Some(9)).await;
+        let holder = replica.workers.holder();
+        push_during(&replica, 0, || {
+            if new_term {
+                replica.store.set_term(2);
+                replica.role.send_replace(Some(2));
+            }
+            if new_policy {
+                replica.apply_policy();
+            }
+        });
+
+        let changed = new_term || new_policy;
+        assert_eq!(replica.overloaded(A), changed);
+        let published = || holder.checkpoint(&replica.store).rows[0].overloaded;
+        assert!(published());
+        replica.push(A, 0);
+        assert_eq!(published(), changed);
+        replica.push(A, 0);
+        assert!(!published());
+        assert!(replica.stopped().await);
+    }
+}
+
+fn group() -> WorkerGroupKey {
+    WorkerGroupKey {
+        model_id: "m".into(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partial_poll_keeps_older_ranks_in_telemetry_only() {
+    for (new_term, new_policy, pushed, polled, total, veto) in [
+        (false, false, 1, 4, 8, true),
+        (false, true, 1, 4, 8, false),
+        (true, false, 1, 4, 8, false),
+        (true, true, 1, 4, 8, false),
+        (false, false, 0, 9, 4, false),
+        (false, true, 0, 9, 9, true),
+        (true, false, 0, 9, 9, true),
+        (true, true, 0, 9, 9, true),
+    ] {
+        let mut replica = Replica::new();
+        replica.register(facts(A));
+        let holder = replica.workers.holder();
+        let worker = holder.registry().get_by_url(A).expect("the worker");
+        let (role, led) = watch::channel(Some(1));
+        let loads = LoadMonitor::new(&replica.workers, EVERY, Arc::new(Role(led)));
+        let monitor = &loads.monitor;
+        let now = time::Instant::now().into_std();
+        let half = EngineLoad {
+            waiting_requests: 4,
+            ..Default::default()
+        };
+        // The quiet rank forces a poll. Only rank zero appears in the answer.
+        monitor.apply_pushed_load(&worker, 1 - pushed, &EngineLoad::default(), now - EVERY);
+        monitor.apply_pushed_load(&worker, pushed, &half, now);
+        if new_term {
+            replica.store.set_term(2);
+            role.send_replace(Some(2));
+        }
+        if new_policy {
+            replica.apply_policy();
+        }
+        let reports = loads.loads();
+        replica.engine.waiting.store(polled, SeqCst);
+        poll_group_once_for_test(monitor, &group(), EVERY, now).await;
+        assert_eq!(monitor.poll_totals().fallbacks, 1);
+        let waiting = reports
+            .borrow()
+            .get(A)
+            .map(WorkerLoadResponse::total_waiting_reqs);
+        assert_eq!(
+            waiting,
+            Some(total),
+            "rank {pushed}, term {new_term}, policy {new_policy}"
+        );
+        assert_eq!(replica.overloaded(A), veto);
+        assert_eq!(holder.checkpoint(&replica.store).rows[0].overloaded, veto);
+        monitor.apply_pushed_load(&worker, 1, &half, now);
+        assert!(holder.checkpoint(&replica.store).rows[0].overloaded);
+        monitor.stop().await;
+        assert!(replica.stopped().await);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_never_takes_a_push_from_the_previous_worker_at_the_same_url() {
+    let group = group();
+    for (age, rank, pushed, polled, veto) in [
+        (EVERY / 2, 0, 0, 9, true),
+        (EVERY, 0, 0, 9, true),
+        (EVERY, 1, 9, 0, false),
+    ] {
+        let mut replica = Replica::new();
+        replica.register(facts(A));
+        let holder = replica.workers.holder();
+        let old = holder.registry().get_by_url(A).expect("first worker");
+        // Run one poll before the registry's replacement event evicts the old report.
+        let (_role, led) = watch::channel(Some(1));
+        let loads = LoadMonitor::new(&replica.workers, EVERY, Arc::new(Role(led)));
+        let monitor = &loads.monitor;
+        let start = time::Instant::now().into_std();
+        monitor.apply_pushed_load(&old, 0, &EngineLoad::default(), start);
+        replica.register(WorkerFacts {
+            incarnation: 2,
+            ..facts(A)
+        });
+        replica.engine.waiting.store(polled, SeqCst);
+        replica.engine.late.store(100, SeqCst);
+        let now = start + age;
+        let poll = poll_group_once_for_test(monitor, &group, EVERY, now);
+        let late = async {
+            time::timeout(EVERY, replica.engine.asked.notified())
+                .await
+                .expect("the replacement's poll started");
+            let record = EngineLoad {
+                waiting_requests: pushed,
+                ..EngineLoad::default()
+            };
+            monitor.apply_pushed_load(&old, rank, &record, now);
+        };
+        tokio::join!(poll, late);
+        let row = &holder.checkpoint(&replica.store).rows[0];
+        assert_eq!((replica.overloaded(A), row.overloaded), (veto, veto));
+        let counts = monitor.poll_totals();
+        assert_eq!(
+            (counts.polls, counts.rows),
+            (1, 1),
+            "old rank {rank}, age {age:?}"
+        );
+        monitor.stop().await;
+        assert!(replica.stopped().await);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn clear_readings_belong_to_one_policy_generation_and_worker_incarnation() {
+    for (change_policy, replace, expected) in [
+        (false, false, (false, false)),
+        (true, false, (true, true)),
+        (false, true, (true, false)),
+        (true, true, (true, true)),
+    ] {
+        let mut replica = Replica::new();
+        replica.register(facts(A));
+        replica.register(facts(B));
+        replica.role.send_replace(Some(1));
+        replica.poll_queue(Some(9)).await;
+        replica.push(B, 9);
+        let holder = replica.workers.holder();
+        let before = holder.checkpoint(&replica.store);
+        let old = holder
+            .object_of(before.rows[0].id)
+            .expect("the first worker");
+        let published = || {
+            let cut = holder.checkpoint(&replica.store);
+            (cut.rows[0].overloaded, cut.rows[1].overloaded)
+        };
+        replica.push(A, 0);
+        replica.push(B, 0);
+        assert_eq!(published(), (true, true));
+        if change_policy {
+            replica.apply_policy();
+        }
+        if replace {
+            replica.register(WorkerFacts {
+                incarnation: 2,
+                ..facts(A)
+            });
+            let replaced = holder.checkpoint(&replica.store);
+            assert_ne!(replaced.rows[0].id, before.rows[0].id);
+            assert!(!replaced.rows[0].overloaded);
+            replica.push(A, 9);
+            let record = EngineLoad::default();
+            Arc::clone(&replica.pushed).push_load(
+                &old,
+                0,
+                &record,
+                time::Instant::now().into_std(),
+            );
+        }
+        replica.push(A, 0);
+        replica.register(WorkerFacts {
+            priority: 1,
+            ..facts(B)
+        });
+        assert_eq!(replica.overloaded(B), expected.1);
+        replica.push(B, 0);
+        assert_eq!(published(), expected);
+        replica.push(A, 0);
+        replica.push(B, 0);
+        assert_eq!(published(), (false, false));
+        assert!(replica.stopped().await);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_withdrawal_preserves_the_first_clear_across_a_relabel() {
+    for reading in [Some(false), None] {
+        let mut replica = Replica::new();
+        replica.register(facts(A));
+        replica.role.send_replace(Some(1));
+        replica.poll_queue(Some(9)).await;
+        replica.push(A, 0);
+        let holder = replica.workers.holder();
+        let before = holder.checkpoint(&replica.store);
+        let row = &before.rows[0];
+        assert!(row.overloaded);
+        let word = LeadWord {
+            term: Some(1),
+            ..LeadWord::FREE
+        };
+        let models = || {
+            replica.register(WorkerFacts {
+                priority: 1,
+                ..facts(A)
+            });
+            row.facts.models.as_slice().into()
+        };
+        assert!(!replica
+            .store
+            .overload_told(row.id, row.revision, reading, word, models));
+        let after = holder.checkpoint(&replica.store);
+        assert_eq!(after.rows[0].revision, row.revision + 1);
+        assert!(after.rows[0].overloaded);
+        replica.push(A, 0);
+        assert!(!holder.checkpoint(&replica.store).rows[0].overloaded);
+        assert!(replica.stopped().await);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relabel_moves_model_counts_without_lowering_a_live_veto() {
+    for (incarnation, threshold, model, keep) in [
+        (1, Some(8), "m", true),
+        (1, Some(8), "n", true),
+        (1, None, "n", false),
+        (2, Some(8), "m", false),
+        (2, Some(8), "n", false),
+    ] {
+        let mut replica = Replica::stating(OverloadThresholds::default());
+        let mut worker = facts(A);
+        worker.overload.waiting_requests = Some(8);
+        replica.register(worker);
+        replica.role.send_replace(Some(1));
+        replica.poll_queue(Some(9)).await;
+        let registry = replica.workers.objects().registry();
+        assert_eq!(registry.overloaded_worker_count("m"), 1);
+        let edges = registry.overload_edges();
+        let mut next = serving(A, model);
+        next.incarnation = incarnation;
+        next.overload.waiting_requests = threshold;
+        next.priority = 1;
+        replica.register(next);
+        assert_eq!(registry.overload_edges() - edges, u64::from(!keep));
+        assert_eq!(replica.overloaded(A), keep);
+        for name in ["m", "n"] {
+            assert_eq!(
+                registry.overloaded_worker_count(name),
+                usize::from(keep && name == model)
+            );
+        }
+        assert!(replica.stopped().await);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_relabel_is_no_clear_reading_and_disabling_the_last_threshold_lifts_the_veto() {
     let mut replica = Replica::new();
     replica.register(facts(A));
@@ -454,13 +963,30 @@ async fn a_relabel_is_no_clear_reading_and_disabling_the_last_threshold_lifts_th
     let published = || holder.checkpoint(&replica.store).rows[0].overloaded;
     assert!(published());
 
-    let mut again = facts(A);
-    again.priority = 1;
-    replica.push(A, 0);
-    replica.register(again);
-    assert!(published(), "only one clear reading");
-    replica.push(A, 0);
-    assert!(!published(), "the same worker has two clear readings");
+    for (clears, expected) in [(0, (true, true)), (1, (false, true)), (2, (false, false))] {
+        replica.push(A, 9);
+        for _ in 0..clears {
+            replica.push(A, 0);
+        }
+        let before = replica.log.head();
+        replica.register(WorkerFacts {
+            priority: clears + 1,
+            ..facts(A)
+        });
+        assert_eq!(
+            (replica.overloaded(A), published()),
+            expected,
+            "{clears} clears"
+        );
+        assert_eq!(
+            holder.registry().overloaded_worker_count("m"),
+            usize::from(expected.0),
+            "the model counts the leader's veto"
+        );
+        assert_eq!(replica.log.head().seq, before.seq + 1, "only the relabel");
+        replica.push(A, 0);
+        assert_eq!(published(), clears == 0, "the next clear after {clears}");
+    }
     replica.push(A, 9);
     assert!(published());
     assert_eq!(
@@ -480,8 +1006,11 @@ async fn a_leader_keeps_vetoes_only_for_workers_it_can_judge() {
     for (reach, defaults, next_defaults, keep, inherit) in [
         (any, on, on, true, true),
         (any, on, off, true, false),
+        (any, off, on, false, true),
         (any, off, off, false, false),
         (local, on, on, false, false),
+        (local, on, off, false, false),
+        (local, off, on, false, false),
         (local, off, off, false, false),
     ] {
         let mut leader = Replica::stating(defaults);
@@ -507,7 +1036,18 @@ async fn a_leader_keeps_vetoes_only_for_workers_it_can_judge() {
             ..facts(A)
         });
         let row = &holder.checkpoint(&leader.store).rows[0];
-        assert_eq!((leader.overloaded(A), row.overloaded), (keep, keep));
+        assert_eq!(
+            (leader.overloaded(A), row.overloaded),
+            (keep, keep),
+            "{reach:?} with defaults {defaults:?}"
+        );
+        assert_eq!(leader.log.head().seq, start.seq + 1 + u64::from(!keep));
+        if !keep {
+            let cleared = leader.log.head();
+            leader.push(A, 9);
+            assert!(!leader.overloaded(A));
+            assert_eq!(leader.log.head(), cleared);
+        }
 
         // Take over between the relabel and any clear the old leader wrote.
         let mut tail = Vec::new();
@@ -553,21 +1093,131 @@ async fn a_leader_keeps_vetoes_only_for_workers_it_can_judge() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_take_after_a_short_follow_clears_an_inherited_veto() {
+    let mut first = Replica::new();
+    first.store.set_term(2);
+    first.register(facts(A));
+    first.role.send_replace(Some(2));
+    first.poll_queue(Some(9)).await;
+    let cut = first.workers.holder().checkpoint(&first.store);
+    let mut next = Replica::stating(OverloadThresholds::default());
+    next.register(facts(A));
+    next.role.send_replace(Some(1));
+    next.poll_queue(Some(0)).await;
+
+    // Both changes land before the monitor reads the role again.
+    next.role.send_replace(None);
+    let holder = next.workers.holder();
+    assert!(holder.restore_from(&next.store, cut));
+    assert!(next.overloaded(A));
+    next.store.set_term(3);
+    let taken = next.log.head();
+    next.writes.mark_unchanged();
+    next.role.send_replace(Some(3));
+    time::timeout(EVERY, next.writes.changed())
+        .await
+        .expect("the new term withdrew the veto")
+        .expect("the log is live");
+    assert_eq!(next.log.head().seq, taken.seq + 1);
+    assert!(!next.overloaded(A));
+    assert!(!holder.checkpoint(&next.store).rows[0].overloaded);
+    assert!(next.stopped().await);
+    assert!(first.stopped().await);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_new_term_needs_its_own_two_clear_readings() {
     let mut replica = Replica::new();
     replica.register(facts(A));
     replica.role.send_replace(Some(1));
     replica.poll_queue(Some(9)).await;
-    replica.push(A, 0);
-    replica.store.set_term(2);
-    replica.role.send_replace(Some(2));
-    let start = replica.log.head();
-    replica.push(A, 0);
-    assert_eq!(replica.log.head(), start);
-    assert!(replica.workers.holder().checkpoint(&replica.store).rows[0].overloaded);
-    replica.push(A, 0);
-    assert_eq!(replica.log.head().seq, start.seq + 1);
+    for (term, relabel) in [(2, false), (3, true)] {
+        replica.push(A, 9);
+        replica.push(A, 0);
+        assert!(!replica.overloaded(A));
+        replica.store.set_term(term);
+        replica.role.send_replace(Some(term));
+        if relabel {
+            replica.register(WorkerFacts {
+                priority: 1,
+                ..facts(A)
+            });
+            assert!(
+                replica.overloaded(A),
+                "the first clear belonged to the old term"
+            );
+        }
+        let start = replica.log.head();
+        replica.push(A, 0);
+        assert_eq!(replica.log.head(), start);
+        assert!(replica.workers.holder().checkpoint(&replica.store).rows[0].overloaded);
+        replica.push(A, 0);
+        assert_eq!(replica.log.head().seq, start.seq + 1);
+    }
     assert!(replica.stopped().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_clear_in_the_new_term_overrides_an_inherited_veto() {
+    for (early_clear, local) in [(false, true), (true, false)] {
+        let mut replica = Replica::new();
+        replica.register(facts(A));
+        replica.role.send_replace(Some(1));
+        replica.poll_queue(Some(9)).await;
+        let polls = replica.polls();
+        replica.push(A, 0);
+        assert!(!replica.overloaded(A));
+
+        replica.store.set_term(2);
+        let taken = replica.log.head();
+        replica.role.send_replace(Some(2));
+        if early_clear {
+            replica.push(A, 0);
+        }
+        replica.poll_queue(Some(0)).await;
+        assert_eq!(replica.polls(), polls, "only the queued push was published");
+        assert_eq!(replica.overloaded(A), local, "early clear: {early_clear}");
+        assert_eq!(replica.log.head(), taken);
+        let holder = replica.workers.holder();
+        assert!(holder.checkpoint(&replica.store).rows[0].overloaded);
+        replica.push(A, 0);
+        assert_eq!(
+            holder.checkpoint(&replica.store).rows[0].overloaded,
+            !early_clear
+        );
+        assert!(replica.stopped().await);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_standby_keeps_published_health_when_the_snapshot_changes_overload_defaults() {
+    for (queue, veto) in [(9, true), (0, false)] {
+        let (mut leader, mut standby) = (Replica::new(), Replica::new());
+        leader.store.set_term(2);
+        leader.register(facts(A));
+        leader.role.send_replace(Some(2));
+        leader.poll_queue(Some(queue)).await;
+        let cut = leader.workers.holder().checkpoint(&leader.store);
+        let at = cut.at;
+        let holder = standby.workers.holder();
+        assert!(holder.restore_from(&standby.store, cut));
+        assert_eq!(standby.overloaded(A), veto);
+        for on in [false, true] {
+            assert_eq!(
+                holder.state_overload_switch(&standby.store, on, &|| false),
+                1
+            );
+            assert_eq!(standby.overloaded(A), veto, "defaults on: {on}");
+            assert_eq!(
+                holder.registry().overloaded_worker_count("m"),
+                usize::from(veto)
+            );
+            assert_eq!(holder.checkpoint(&standby.store).rows[0].overloaded, veto);
+            assert_eq!(standby.log.head(), at);
+        }
+        assert!(standby.stopped().await);
+        assert!(leader.stopped().await);
+    }
 }
 
 #[tokio::test(start_paused = true)]

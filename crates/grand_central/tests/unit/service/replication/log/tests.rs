@@ -1632,6 +1632,32 @@ fn a_write_under_a_term_lands_only_while_the_log_leads_that_term() {
     }
 }
 
+#[cfg(feature = "controller")]
+#[test]
+fn a_reply_keeps_its_own_write_across_a_concurrent_probe_and_eviction() {
+    let log = Log::new(1);
+    log.term_rose(3);
+    for (term, accepted) in [(2, false), (3, true), (4, false), (3, true)] {
+        let start = log.head();
+        let recorded = log.recorded(|| {
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    assert!(log.member(None, Some(3), 1, relabel(1), None, None));
+                });
+            });
+            let took = log.member(None, Some(term), 2, relabel(1), None, None);
+            assert!(drains(&log, None, Some(3), 3));
+            took.then_some(())
+        });
+        assert_eq!(recorded.is_some(), accepted);
+        if let Some(((), written)) = recorded {
+            assert_eq!(written.at, at(start.seq + 2, 3));
+            assert_eq!(marks(&[written]), [MEMBER + 2]);
+            assert_eq!(log.head(), at(start.seq + 3, 3));
+        }
+    }
+}
+
 /// A write refused for its term ends no applier's hold: the leader's
 /// event behind it still lands at its place.
 #[test]

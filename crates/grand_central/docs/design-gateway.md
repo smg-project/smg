@@ -739,7 +739,9 @@ Under a controller the gateway polls no load and sets no overload thresholds on 
 When its own engine places a request, it uses the last overload verdict it read for each worker.
 Snapshots and status events carry the verdict in the worker's health bits.
 A missing bit gives no veto.
-The controller publishes a veto at once and lifts it after two consecutive clear readings.
+The controller publishes a veto at once and lifts it after two consecutive clear readings of that worker in one term and policy generation.
+A poll counts only if at least one polled rank remains after the monitor merges newer pushes.
+On relabel, policy change or takeover the leader withdraws a veto if it cannot dial the worker or no threshold remains.
 
 The controller can pick a worker after the first clear reading.
 If every binding enables `overload.shed_when_all_vetoed`, the gateway's dispatch check can still refuse that worker until the watch lifts the veto.

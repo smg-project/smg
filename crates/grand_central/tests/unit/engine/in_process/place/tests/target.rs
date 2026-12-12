@@ -163,7 +163,7 @@ fn a_ring_canary_holds_the_requests_it_takes_to_their_numbers() {
 fn names_target_on_a_ring(document: &mut PolicySpec) {
     names_target(document);
     for profile in document.profiles.values_mut() {
-        profile.score = consistent_hashing::profile().score;
+        profile.score = vec!["consistent-hash".into()];
     }
 }
 

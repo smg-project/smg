@@ -4,8 +4,10 @@
 
 use std::thread;
 
+use metrics_exporter_prometheus::PrometheusBuilder;
+
 use super::*;
-use crate::test_support::{ready_worker, WorkerRegistry};
+use crate::test_support::{ready_worker, BasicWorkerBuilder, WorkerRegistry};
 
 /// Runs `step` on another thread and stops it on `worker`'s publish lock
 /// once `reached` reads true. There the worker is set overloaded as the
@@ -56,6 +58,72 @@ enum VerdictArrives {
     Before,
     During,
     After,
+}
+
+#[test]
+fn a_refresh_moves_only_the_overloaded_workers_changed_models() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let registry = WorkerRegistry::new();
+    let worker = ready_worker("http://127.0.0.1:9721", "old");
+    let other = ready_worker("http://127.0.0.1:9722", "new");
+    let id = registry.register(Arc::clone(&worker)).expect("registers");
+    registry.register(Arc::clone(&other)).expect("registers");
+    let cards = |model| vec![ModelCard::new(model), ModelCard::new("shared")];
+    let check = |counts: [usize; 3]| {
+        let gauges = handle.render();
+        for (model, count) in ["old", "shared", "new"].into_iter().zip(counts) {
+            assert_eq!(registry.overloaded_worker_count(model), count, "{model}");
+            let sample = format!("smg_workers_overloaded{{model=\"{model}\"}} {count}");
+            assert!(gauges.lines().any(|line| line == sample), "{sample}");
+        }
+    };
+
+    assert!(registry.refresh_models(&worker, cards("old")));
+    assert!(registry.set_worker_overloaded(&worker, true));
+    assert!(registry.set_worker_overloaded(&other, true));
+    check([1, 1, 1]);
+    assert!(registry.refresh_models(&worker, cards("new")));
+    check([0, 1, 2]);
+    assert!(!registry.refresh_models(&worker, cards("new")));
+    assert_eq!(registry.overload_edges(), 2, "the flags did not change");
+    assert!(registry.set_worker_overloaded(&worker, false));
+    check([0, 0, 1]);
+
+    assert!(registry.set_worker_overloaded(&worker, true));
+    assert!(registry.refresh_models(&worker, cards("old")));
+    check([1, 1, 1]);
+    assert!(registry.remove(&id).is_some());
+    check([0, 0, 1]);
+    assert_eq!(registry.overload_edges(), 5);
+    assert_eq!(registry.clear_all_overload_flags(), 1);
+    check([0, 0, 0]);
+}
+
+#[test]
+fn a_stale_refresh_cannot_move_the_replacements_overload_count() {
+    let registry = WorkerRegistry::new();
+    let built = BasicWorkerBuilder::new("http://127.0.0.1:9723")
+        .model(ModelCard::new("old"))
+        .build();
+    // The clone shares the cards, so a late write could change the replacement.
+    let old: Arc<dyn Worker> = Arc::new(built.clone());
+    let worker: Arc<dyn Worker> = Arc::new(built);
+    let id = registry.register(Arc::clone(&old)).expect("registers");
+    assert!(registry.set_worker_overloaded(&old, true));
+    let current = vec![ModelCard::new("current")];
+    assert!(registry.refresh_models(&old, current.clone()));
+    assert!(registry.replace(&id, Arc::clone(&worker)));
+    assert_eq!(registry.overloaded_worker_count("old"), 0);
+    assert_eq!(registry.overloaded_worker_count("current"), 0);
+    assert!(registry.set_worker_overloaded(&worker, true));
+    assert!(!registry.refresh_models(&old, vec![ModelCard::new("stale")]));
+    assert_eq!(worker.models(), current);
+    assert_eq!(registry.overloaded_worker_count("current"), 1);
+    assert_eq!(registry.overloaded_worker_count("stale"), 0);
+    assert!(registry.remove(&id).is_some());
+    assert_eq!(registry.overloaded_worker_count("current"), 0);
 }
 
 #[test]

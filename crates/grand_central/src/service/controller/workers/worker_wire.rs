@@ -608,7 +608,14 @@ pub(crate) fn start_again(floor: Position) -> proto::WorkerEvent {
 /// the store never tells. An entry's kind says which it is: a status
 /// entry holds no row, and its event tells none.
 pub(crate) fn member(entry: &Entry) -> Option<proto::WorkerEvent> {
-    let (epoch, told) = match &entry.event {
+    let (epoch, told) = member_at(entry, None)?;
+    Some(event(told, entry.at.seq, epoch, entry.at.term))
+}
+
+// A waiting registration can report later health. Only the write says
+// whether the new worker inherited the old worker's state.
+pub(super) fn member_at(entry: &Entry, now: Option<&WorkerRow>) -> Option<(u64, Event)> {
+    Some(match &entry.event {
         Written::Member {
             epoch,
             change,
@@ -616,16 +623,16 @@ pub(crate) fn member(entry: &Entry) -> Option<proto::WorkerEvent> {
             left,
         } => {
             let told = match (*change, row.as_deref(), left.as_deref()) {
-                (MembershipChange::Registered { .. }, Some(new), _) => registered(new),
+                (MembershipChange::Registered { .. }, Some(new), _) => {
+                    registered(now.unwrap_or(new))
+                }
                 (
                     MembershipChange::Relabelled { .. } | MembershipChange::Resized { .. },
-                    Some(now),
+                    Some(new),
                     _,
-                ) => relabelled(now),
-                // A fresh row is pending: any other status the write left
-                // came over from the old incarnation.
+                ) => relabelled(now.unwrap_or(new)),
                 (MembershipChange::Replaced { .. }, Some(new), Some(old)) => {
-                    replaced(old, new, new.status != WorkerStatus::Pending)
+                    replaced(old, now.unwrap_or(new), new.status != WorkerStatus::Pending)
                 }
                 (MembershipChange::Removed { .. }, _, Some(last)) => removed(last),
                 _ => return None,
@@ -641,8 +648,7 @@ pub(crate) fn member(entry: &Entry) -> Option<proto::WorkerEvent> {
             ..
         } => (*epoch, status_changed(*id, *from, *to, *overloaded)),
         Written::Term | Written::Generation { .. } => return None,
-    };
-    Some(event(told, entry.at.seq, epoch, entry.at.term))
+    })
 }
 
 /// A log entry as a standby is sent it. An entry this build

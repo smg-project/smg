@@ -50,6 +50,8 @@ use smg_worker::{
     worker::WorkerStatus as ObjectStatus,
 };
 
+#[cfg(feature = "controller")]
+use super::RowRevision;
 use super::{super::object::row_status, Objects, Since};
 #[cfg(feature = "controller")]
 use crate::worker_host::Lead;
@@ -78,10 +80,10 @@ pub(super) fn served(object: &dyn Worker) -> Arc<[String]> {
 /// What a status write does to its object, read under the object's lock.
 #[derive(Clone, Copy)]
 enum Write {
-    /// Nothing: the status that stands is told. With it, the move the
-    /// telling follows where a driver made one ahead of it: the status
-    /// the object left, then the one it took.
-    Tell(Moved),
+    /// The status a driver left and the one it took.
+    Tell((ObjectStatus, ObjectStatus)),
+    /// The same worker rebuilt after a row or policy change.
+    Rebuilt,
     /// Ready at once, with its probes counted anew. A ready or a draining
     /// object stands, and its counters with it.
     Connect,
@@ -94,7 +96,7 @@ impl Write {
     /// it stands.
     fn next(self, from: ObjectStatus) -> Option<ObjectStatus> {
         let to = match self {
-            Self::Tell(_) => return None,
+            Self::Tell(_) | Self::Rebuilt => return None,
             Self::Connect if from == ObjectStatus::Draining => return None,
             Self::Connect => ObjectStatus::Ready,
             Self::Drain => ObjectStatus::Draining,
@@ -105,39 +107,50 @@ impl Write {
 
 impl<G: Generation> Objects<G> {
     #[cfg(feature = "controller")]
+    /// Without a reading, keep this term's verdict only where we can still judge the worker.
+    fn write_overload(
+        &self,
+        store: &MemoryStore,
+        at: RowRevision,
+        object: &Arc<dyn Worker>,
+        word: LeadWord<'_>,
+        reading: Option<bool>,
+    ) -> bool {
+        match (self.judges_overload(object.as_ref()), reading) {
+            (false, Some(_)) => return false,
+            (true, None) => {
+                return store
+                    .local_veto(at.row, at.revision, word)
+                    .is_some_and(|veto| self.registry.set_worker_overloaded(object, veto));
+            }
+            (true, Some(_)) | (false, None) => {}
+        }
+        let models = || served(object.as_ref());
+        store.overload_told(at.row, at.revision, reading, word, models)
+            && self
+                .registry
+                .set_worker_overloaded(object, reading.unwrap_or(false))
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn judge_overload(
         &self,
         store: &MemoryStore,
-        lead: &dyn Lead,
+        word: LeadWord<'_>,
         worker: &Arc<dyn Worker>,
-        overloaded: bool,
+        reading: Option<bool>,
     ) -> bool {
-        let Some(term) = lead.term() else {
-            return false;
-        };
         let Some(id) = self.registry.get_id_by_url(worker.url()) else {
             return false;
         };
-        let leads = || lead.term() == Some(term);
-        let word = LeadWord {
-            term: Some(term),
-            leads: &leads,
-        };
         let judge = |object: &Arc<dyn Worker>| {
-            if !Arc::ptr_eq(object, worker) || !leads() {
+            if !Arc::ptr_eq(object, worker) || !(word.leads)() {
                 return (false, None);
             }
             let Some(at) = self.standing_of(&id, object) else {
                 return (false, None);
             };
-            let models = || served(object.as_ref());
-            if !store.overload_told(at.row, at.revision, Some(overloaded), word, models) {
-                return (false, None);
-            }
-            (
-                self.registry.set_worker_overloaded(object, overloaded),
-                None,
-            )
+            (self.write_overload(store, at, object, word, reading), None)
         };
         self.registry
             .apply_if_revision(&id, worker.revision(), judge)
@@ -146,14 +159,24 @@ impl<G: Generation> Objects<G> {
 
     #[cfg(feature = "controller")]
     /// A snapshot may already have landed while the old monitor was stopping.
-    pub(crate) fn reset_overload(&self, store: &MemoryStore, starting: bool) {
+    pub(crate) fn reset_overload(&self, store: &MemoryStore, leader: Option<&dyn Lead>) {
         let _turn = self.turn.lock();
-        if !starting && store.followed().is_none() {
+        if leader.is_none() && store.followed().is_none() {
             self.registry.clear_all_overload_flags();
             return;
         }
+        let term = leader.and_then(Lead::term);
+        let word = LeadWord {
+            term,
+            leads: &|| term.is_some() && leader.and_then(Lead::term) == term,
+        };
         for (id, overloaded) in store.told().overloads() {
-            if let Some(object) = self.object_of(id) {
+            let Some(object) = self.object_of(id) else {
+                continue;
+            };
+            if leader.is_some() {
+                self.judge_overload(store, word, &object, None);
+            } else {
                 self.registry.set_worker_overloaded(&object, overloaded);
             }
         }
@@ -175,7 +198,7 @@ impl<G: Generation> Objects<G> {
         moved: (ObjectStatus, ObjectStatus),
         leads: &dyn Fn() -> bool,
     ) -> HealthWrite {
-        let write = Write::Tell(Some(moved));
+        let write = Write::Tell(moved);
         let word = LeadWord::of(leads);
         self.status_under(store, id, revision, None, word, write).0
     }
@@ -261,7 +284,7 @@ impl<G: Generation> Objects<G> {
             term,
             ..LeadWord::FREE
         };
-        self.row_status(store, row, revision, word, Write::Tell(None));
+        self.row_status(store, row, revision, word, Write::Rebuilt);
     }
 
     /// Settle the status of the object that stands for `row` with the
@@ -281,7 +304,7 @@ impl<G: Generation> Objects<G> {
         leads: &dyn Fn() -> bool,
     ) {
         let word = LeadWord::of(leads);
-        self.row_status(store, row, revision, word, Write::Tell(None));
+        self.row_status(store, row, revision, word, Write::Rebuilt);
     }
 
     /// A status write that names its row: on the object that stands for
@@ -349,7 +372,7 @@ impl<G: Generation> Objects<G> {
             // the object: the status it left, where the object stands in
             // the one it took still.
             let left = match write {
-                Write::Tell(Some((left, took))) if took == from => Some(left),
+                Write::Tell((left, took)) if took == from => Some(left),
                 _ => None,
             };
             let standing = self.standing_of(id, object);
@@ -368,11 +391,8 @@ impl<G: Generation> Objects<G> {
                 // that tells no entry is handed none, and no list is built.
                 let models = || served(object.as_ref());
                 #[cfg(feature = "controller")]
-                if matches!(write, Write::Tell(None))
-                    && self.overload_defaults.is_some()
-                    && !object.metadata().overload.is_enabled()
-                {
-                    store.overload_told(standing.row, standing.revision, None, word, models);
+                if matches!(write, Write::Rebuilt) && self.overload_defaults.is_some() {
+                    self.write_overload(store, standing, object, word, None);
                 }
                 let models = store.journals().then(models);
                 store.status_told(standing.row, status, standing.revision, word, models)
@@ -384,8 +404,8 @@ impl<G: Generation> Objects<G> {
                 // of its telling goes back in this turn: to the row's,
                 // and where no row stands to the one it left.
                 let back = match write {
-                    Write::Tell(_) => Self::table_health(store, standing)
-                        .map(|(state, _)| state)
+                    Write::Tell(_) | Write::Rebuilt => self
+                        .table_health(store, standing, object, matches!(write, Write::Rebuilt))
                         .or(left),
                     Write::Connect | Write::Drain => None,
                 };
