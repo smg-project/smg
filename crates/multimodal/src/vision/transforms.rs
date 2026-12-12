@@ -563,9 +563,10 @@ pub fn to_tensor(image: &DynamicImage) -> Array3<f32> {
 /// [`to_tensor`] and the normalization in one pass through a per-channel
 /// table of the 256 byte levels (`output[c][i] = table[c][raw[i*3 + c]]`,
 /// the planes [`to_tensor_and_normalize`] builds), for a processor that
-/// keeps the table of its reference's fused rescale-and-normalize
+/// keeps a table no single multiply-add reproduces in the last bit: its
+/// reference's fused rescale-and-normalize
 /// ([`PixelNorm::table_f32`](crate::encoder_inputs::PixelNorm::table_f32)),
-/// which no single multiply-add reproduces in the last bit.
+/// or the three roundings of [`to_tensor_then_normalize_table`].
 pub(crate) fn to_tensor_by_table(image: &DynamicImage, table: &[[f32; 256]; 3]) -> Array3<f32> {
     let (w, h, raw) = rgb_bytes(image);
     build_planar_tensor_by_table(&raw, w, h, table)
