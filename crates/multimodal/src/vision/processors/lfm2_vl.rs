@@ -50,6 +50,16 @@ pub(crate) struct ImageLayout {
     pub(crate) thumbnail: bool,
 }
 
+/// What both forms of the encoder input take from a batch ahead of the
+/// reservation: every image's layout, the batch's tiles and their elements.
+struct Plan {
+    layouts: Vec<ImageLayout>,
+    /// The batch's tiles, thumbnails included.
+    tiles: usize,
+    /// The elements of those tiles, each padded to `max_patches` patches.
+    elements: usize,
+}
+
 pub(crate) struct Lfm2VlProcessor {
     patch: usize,
     downsample: usize,
@@ -310,10 +320,10 @@ impl Lfm2VlProcessor {
     /// checked products, with the token geometry's pixel bounds and the tiles
     /// of one image (`max_tiles` and a thumbnail): `None` where one passes
     /// `usize`. Held when the processor is made, it bounds every size a
-    /// request reaches before the batch's tile count: [`Self::max_patches`],
-    /// the patch features, the resized grid (its tiles' pixels, three bytes
-    /// each, are under a quarter of these bytes a tile) and a whole image
-    /// within [`Self::tile_patches`].
+    /// request reaches short of the batch's sum: [`Self::max_patches`], the
+    /// patch features, one image's tiles and their elements, the resized grid
+    /// (its tiles' pixels, three bytes each, are under a quarter of these
+    /// bytes a tile) and a whole image within [`Self::tile_patches`].
     fn checked_tile_bytes(&self) -> Option<usize> {
         let factor = self.patch.checked_mul(self.downsample)?;
         let token_pixels = factor.checked_mul(factor)?;
@@ -337,16 +347,10 @@ impl Lfm2VlProcessor {
         Some(bytes)
     }
 
-    /// The elements of `tiles` padded tiles, refused where their count passes
-    /// `usize`; one tile's are bounded when the processor is made.
-    fn reserved_elements(&self, tiles: usize) -> Result<usize, TransformError> {
-        tiles
-            .checked_mul(self.max_patches() * self.patch * self.patch * 3)
-            .ok_or_else(|| {
-                TransformError::ReserveRefused(format!(
-                    "cannot reserve {tiles} lfm2_vl tiles: their size overflows usize"
-                ))
-            })
+    /// The elements of one padded tile, bounded when the processor is made,
+    /// with those of an image's tiles ([`Self::checked_tile_bytes`]).
+    fn tile_elements(&self) -> usize {
+        self.max_patches() * self.patch * self.patch * 3
     }
 
     /// The patch rows and columns of a tile of `tile_h` by `tile_w` pixels,
@@ -378,10 +382,13 @@ impl Lfm2VlProcessor {
         }
     }
 
-    /// Every image's layout and the batch's tile count, each whole image or
-    /// thumbnail checked against the patches of a tile: what both forms of
-    /// the encoder input refuse ahead of the reservation and every resize.
-    fn plan(&self, images: &[&DynamicImage]) -> Result<(Vec<ImageLayout>, usize), TransformError> {
+    /// Every image's layout and the batch's tiles and elements, each whole
+    /// image or thumbnail checked against the patches of a tile: what both
+    /// forms of the encoder input refuse ahead of the reservation and every
+    /// resize. An image's tiles are at most `max_tiles` and a thumbnail, so
+    /// its elements are bounded when the processor is made; the batch's sum
+    /// is checked, and the tile count is that sum over one tile's elements.
+    fn plan(&self, images: &[&DynamicImage]) -> Result<Plan, TransformError> {
         if images.is_empty() {
             return Err(TransformError::EmptyBatch);
         }
@@ -397,18 +404,23 @@ impl Lfm2VlProcessor {
                 self.tile_patches(layout.resized)?;
             }
         }
-        let tiles = layouts
+        let tile_elements = self.tile_elements();
+        let elements = layouts
             .iter()
             .try_fold(0usize, |sum, layout| {
-                sum.checked_add(Self::tile_count(layout))
+                sum.checked_add(Self::tile_count(layout) * tile_elements)
             })
             .ok_or_else(|| {
                 TransformError::ReserveRefused(format!(
-                    "the lfm2_vl tiles of {} images overflow usize",
+                    "cannot reserve the lfm2_vl tiles of {} images: their size overflows usize",
                     images.len()
                 ))
             })?;
-        Ok((layouts, tiles))
+        Ok(Plan {
+            layouts,
+            tiles: elements / tile_elements,
+            elements,
+        })
     }
 
     /// Resizes every image to its tiles and hands each tile to `tile` in the
@@ -576,7 +588,11 @@ impl Lfm2VlProcessor {
         writer: &WireWriter,
         norm: PixelNorm,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        let (layouts, tiles) = self.plan(images)?;
+        let Plan {
+            layouts,
+            tiles,
+            elements,
+        } = self.plan(images)?;
         let features = self.patch * self.patch * 3;
         let refused = |reason: String| {
             TransformError::ReserveRefused(format!(
@@ -584,9 +600,8 @@ impl Lfm2VlProcessor {
             ))
         };
         // One tile's bytes are bounded when the processor is made.
-        let band_bytes = self.max_patches() * features * writer.element_size();
-        let len = self
-            .reserved_elements(tiles)?
+        let band_bytes = self.tile_elements() * writer.element_size();
+        let len = elements
             .checked_mul(writer.element_size())
             .ok_or_else(|| refused("their size overflows usize".to_string()))?;
         // A pooled buffer: its bytes are a previous request's until the tiles
@@ -632,11 +647,15 @@ impl VisionPreProcessor for Lfm2VlProcessor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        let (layouts, tiles) = self.plan(images)?;
+        let Plan {
+            layouts,
+            tiles,
+            elements,
+        } = self.plan(images)?;
         let features = self.patch * self.patch * 3;
         let mut values = Vec::new();
         values
-            .try_reserve_exact(self.reserved_elements(tiles)?)
+            .try_reserve_exact(elements)
             .map_err(|error| {
                 TransformError::ReserveRefused(format!(
                     "cannot reserve {tiles} lfm2_vl tiles: {error}"
@@ -1081,6 +1100,9 @@ mod tests {
         configured(serde_json::json!({"max_image_tokens": 450_000_000_000_000u64, "max_tiles": 2}));
     }
 
+    /// The batch's elements, and the wire's bytes of them, are checked sums
+    /// and products: the refusal names the overflow, where a wrapped size
+    /// would be refused by the allocator, or served, instead.
     #[test]
     fn a_batch_whose_tiles_pass_usize_is_refused_by_both_paths() {
         // One tile of 1.8e15 padded patches of 768 elements: a processor
@@ -1089,24 +1111,29 @@ mod tests {
             "max_image_tokens": 450_000_000_000_000u64,
             "max_tiles": 2
         }));
+        let overflows = |result: Result<PreprocessedEncoderInputs, TransformError>| {
+            matches!(
+                result,
+                Err(TransformError::ReserveRefused(reason)) if reason.contains("overflows usize")
+            )
+        };
         let image = lcg_rgb_image(40, 30, 11);
         let batch = vec![&image; 16];
-        assert!(matches!(
-            processor.preprocess(&batch),
-            Err(TransformError::ReserveRefused(_))
-        ));
+        assert!(overflows(processor.preprocess(&batch)));
         for dtype in [
             EncoderDtype::BFloat16,
             EncoderDtype::Float16,
             EncoderDtype::Float32,
         ] {
-            assert!(
-                matches!(
-                    processor.preprocess_wire(&batch, dtype),
-                    Some(Err(TransformError::ReserveRefused(_)))
-                ),
-                "{dtype}"
-            );
+            let wire = processor
+                .preprocess_wire(&batch, dtype)
+                .expect("a float dtype is written in one pass");
+            assert!(overflows(wire), "{dtype}");
         }
+        // The elements of four such tiles fit; their float32 bytes do not.
+        let wire = processor
+            .preprocess_wire(&batch[..4], EncoderDtype::Float32)
+            .expect("float32 is written in one pass");
+        assert!(overflows(wire));
     }
 }
