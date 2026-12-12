@@ -5817,7 +5817,10 @@ fn limited_by(by: &str, unit: &str, amount: u32) -> PolicySpec {
     let limits = serde_json::json!([{ "by": by, unit: amount, "mode": "enforce" }]);
     let mut spec = placement::hold::limited_spec(document, limits);
     // This gateway is alone, even before the controller reports its first host count.
-    spec.admissions.get_mut("batch").expect("the admission").share = 1.0;
+    spec.admissions
+        .get_mut("batch")
+        .expect("the admission")
+        .share = 1.0;
     spec
 }
 
