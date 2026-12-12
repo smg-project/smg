@@ -738,6 +738,12 @@ impl JobHost for AppContext {
                 // a live worker sends it. A startup or discovery registration
                 // is its own pass's to reconcile.
                 match outcome {
+                    Ok(completion) => {
+                        if let Some(id) = run.own_id {
+                            context.worker_registry.finish_reservation(&config.url, id);
+                        }
+                        Ok(completion)
+                    }
                     Err(failure) if create_only => {
                         if state.status == WorkflowStatus::Cancelled {
                             run.ended_by_delete.store(true, Ordering::Relaxed);
