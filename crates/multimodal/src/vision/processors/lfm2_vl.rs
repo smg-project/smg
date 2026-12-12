@@ -616,6 +616,14 @@ impl Lfm2VlProcessor {
             self.write_tile(rgb, stride, at, patches, writer, band);
             Ok(())
         })?;
+        // The walk visits the tiles `tile_count` plans, so no band is left
+        // over; one left unwritten would hand on a previous request's bytes,
+        // so the count is held exact both ways.
+        if bands.next().is_some() {
+            return Err(TransformError::ShapeError(format!(
+                "fewer lfm2_vl tiles than the {tiles} planned"
+            )));
+        }
         let shape = vec![tiles, self.max_patches(), features];
         let encoder_input =
             EncoderInput::wire(wire, dtype, shape, norm).map_err(TransformError::ShapeError)?;
