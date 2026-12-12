@@ -10,9 +10,9 @@ script:
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - until:
-      gateway_reads: { worker: a, running: 1, waiting: 8 }
+      report_read: { worker: a, running: 1, waiting: 8 }
   - until:
-      gateway_reads: { worker: b, running: 1, waiting: 8 }
+      report_read: { worker: b, running: 1, waiting: 8 }
   - send: { as: over }
 
 expect:

@@ -29,7 +29,7 @@ script:
       body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
   # The script goes on within 2 seconds of that send, or the cell fails.
   - until:
-      gateway_reads: { worker: a, running: 1 }
+      report_read: { worker: a, running: 1 }
       within_ms: 2000
   # One output token: placed at once, it is answered in one pass.
   - send:

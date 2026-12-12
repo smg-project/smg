@@ -1,9 +1,11 @@
 //! The gateway's metrics page, read as samples.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use anyhow::{ensure, Result};
-use serde::Deserialize;
+use serde::{de, Deserialize, Deserializer};
+
+use crate::written::{each_key_once, key_written, Written};
 
 /// A series of the gateway's metrics page and the value it must read: the
 /// sum of the samples that carry every label named.
@@ -13,7 +15,7 @@ pub struct Metric {
     /// The series' name.
     pub name: String,
     /// Labels a sample must carry. A value may hold a placeholder.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "label_texts")]
     pub labels: BTreeMap<String, String>,
     /// The value itself.
     pub is: Option<f64>,
@@ -21,9 +23,75 @@ pub struct Metric {
     pub min: Option<f64>,
     /// The greatest value.
     pub max: Option<f64>,
+    /// The program whose page is read, or `each` gateway alone.
+    #[serde(default, deserialize_with = "key_written")]
+    pub of: Written<String>,
+    /// The mark the rise is read from.
+    #[serde(default, deserialize_with = "key_written")]
+    pub since: Written<String>,
+    /// The mark the value, or the rise, is read at.
+    #[serde(default, deserialize_with = "key_written")]
+    pub until: Written<String>,
+    /// How much the value rose between the two marks.
+    #[serde(default, deserialize_with = "key_written")]
+    pub rose: Written<Rise>,
+}
+
+/// A label's value: the text the file holds, a number's as it is written.
+struct LabelText(String);
+
+impl<'de> Deserialize<'de> for LabelText {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Text;
+        impl de::Visitor<'_> for Text {
+            type Value = LabelText;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a label's value as text: the map `{ not: x }` is not supported yet")
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<LabelText, E> {
+                Ok(LabelText(text.to_string()))
+            }
+        }
+        from.deserialize_str(Text)
+    }
+}
+
+/// Reads a series' labels: each name once, each value as text.
+fn label_texts<'de, D: Deserializer<'de>>(from: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let labels: BTreeMap<String, LabelText> = each_key_once(from)?;
+    Ok(labels
+        .into_iter()
+        .map(|(name, LabelText(text))| (name, text))
+        .collect())
+}
+
+/// A rise of a series: one value, or a range of `min` and `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "a value, or a map of `min` and `max`"
+)]
+pub enum Rise {
+    Exactly(f64),
+    Between { min: Option<f64>, max: Option<f64> },
 }
 
 impl Metric {
+    /// The first word of the series that the harness does not run.
+    pub(crate) fn unsupported(&self) -> Option<&'static str> {
+        [
+            (self.of.is_some(), "`metric.of`"),
+            (self.since.is_some(), "`metric.since`"),
+            (self.until.is_some(), "`metric.until`"),
+            (self.rose.is_some(), "`metric.rose`"),
+        ]
+        .into_iter()
+        .find_map(|(written, word)| written.then_some(word))
+    }
+
     /// The series held against the cell's names.
     pub(crate) fn check(&self, filled: &impl Fn(&str, bool) -> Result<()>) -> Result<()> {
         let name = &self.name;

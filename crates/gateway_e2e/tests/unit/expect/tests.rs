@@ -1,7 +1,7 @@
 use super::*;
 
 /// An answer with a status, the worker that served it and how long it took.
-fn answer(status: u16, worker: Option<&str>, took_ms: u64) -> Answer {
+pub(crate) fn answer(status: u16, worker: Option<&str>, took_ms: u64) -> Answer {
     Answer {
         status,
         worker: worker.map(str::to_string),
@@ -48,7 +48,7 @@ fn beside_status(rule: &str) -> Vec<String> {
 /// The findings of what a run saw against the entries of a cell file's
 /// `expect` block.
 fn findings_of(seen: &Seen, expect: &str) -> Vec<String> {
-    let expected: Vec<Expectation> =
+    let expected: Vec<Entry> =
         serde_yaml::from_str(expect).unwrap_or_else(|error| panic!("{error:#}"));
     let fill = |text: &str| text.replace("${idle}", "http://w1");
     check(&expected, seen, &fill)
@@ -138,30 +138,6 @@ fn a_code_and_a_header_are_held_against_every_answer() {
         outside[0].starts_with("`burst`: 20 of 20 answers"),
         "{outside:?}"
     );
-}
-
-#[test]
-fn a_header_rule_holds_of_a_value_or_of_none() {
-    let rule = |text: &str| -> HeaderRule { serde_yaml::from_str(text).unwrap() };
-    let seven = "7".to_string();
-    let word = "soon".to_string();
-    for (text, of_seven, of_word, of_none) in [
-        ("\"7\"", true, false, false),
-        ("{ present: true }", true, true, false),
-        ("{ present: false }", false, false, true),
-        ("{ min: 7 }", true, false, false),
-        ("{ max: 6.5 }", false, false, false),
-        ("{ present: true, min: 1, max: 15 }", true, false, false),
-    ] {
-        let rule = rule(text);
-        assert_eq!(header_holds(&rule, Some(&seven)), of_seven, "{text} of 7");
-        assert_eq!(
-            header_holds(&rule, Some(&word)),
-            of_word,
-            "{text} of a word"
-        );
-        assert_eq!(header_holds(&rule, None), of_none, "{text} of no header");
-    }
 }
 
 #[test]
@@ -300,6 +276,31 @@ fn a_send_that_did_not_run_and_a_worker_with_no_count_are_findings() {
 }
 
 #[test]
+fn an_entry_with_a_word_the_harness_cannot_run_is_a_finding() {
+    for (entry, word) in [
+        ("received: { idle: 18, since: start }", "`received.since`"),
+        ("received: { idle: 18, until: end }", "`received.until`"),
+        ("received: { idle: 18, fleet: 20 }", "`received.fleet`"),
+        (
+            "metric: { name: smg_worker_requests_total, is: 20, since: start }",
+            "`metric.since`",
+        ),
+        (
+            "answers: { of: burst, status: { 200: 18, 429: 2 }, still_open: 0 }",
+            "`answers.still_open`",
+        ),
+        ("received: { idle: 18 }\n    why: A reason.", "`why`"),
+        ("peak: { idle: 18 }", "`peak`"),
+    ] {
+        assert_eq!(
+            findings(&format!("  - {entry}")),
+            [format!("{word} is not supported yet")],
+            "{entry}"
+        );
+    }
+}
+
+#[test]
 fn a_metric_is_held_against_its_value_its_least_and_its_greatest() {
     assert_eq!(
         findings("  - metric: { name: smg_worker_requests_total, labels: { worker: \"${idle}\" }, is: 20 }"),
@@ -348,61 +349,6 @@ fn answers_in_turn_repeat_one_round_of_workers() {
     assert!(served(&[a, b, a, b]).is_empty());
     assert!(served(&[a, a, a]).is_empty());
     assert!(served(&[]).is_empty());
-}
-
-/// The definition of `in_turn`, written out plainly: n is the number of
-/// distinct workers named; the first n answers name different workers;
-/// each later answer names the worker of the answer n before it; an answer
-/// that names no worker breaks the turns where it stands.
-fn first_out_of_turn(workers: &[Option<&str>]) -> Option<usize> {
-    let mut named: Vec<&str> = workers.iter().flatten().copied().collect();
-    named.sort_unstable();
-    named.dedup();
-    let n = named.len();
-    for at in 0..workers.len() {
-        let Some(worker) = workers[at] else {
-            return Some(at + 1);
-        };
-        let ok = if at < n {
-            !workers[..at].contains(&Some(worker))
-        } else {
-            workers[at - n] == Some(worker)
-        };
-        if !ok {
-            return Some(at + 1);
-        }
-    }
-    None
-}
-
-/// Every sequence over {a, b, none} up to six answers, and over {a, b, c}
-/// up to five, against the definition.
-#[test]
-fn out_of_turn_follows_its_definition_for_every_short_sequence() {
-    let alphabets: [(&[Option<&str>], u32); 2] = [
-        (&[Some("a"), Some("b"), None], 6),
-        (&[Some("a"), Some("b"), Some("c")], 5),
-    ];
-    for (letters, longest) in alphabets {
-        for length in 0..=longest {
-            for mut number in 0..letters.len().pow(length) {
-                let mut workers = Vec::new();
-                for _ in 0..length {
-                    workers.push(letters[number % letters.len()]);
-                    number /= letters.len();
-                }
-                let got: Vec<Answer> = workers
-                    .iter()
-                    .map(|worker| answer(200, *worker, 2))
-                    .collect();
-                assert_eq!(
-                    out_of_turn(&got),
-                    first_out_of_turn(&workers),
-                    "{workers:?}"
-                );
-            }
-        }
-    }
 }
 
 #[test]

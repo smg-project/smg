@@ -74,6 +74,32 @@ fn a_series_sums_the_samples_that_carry_every_label_named() {
     assert_eq!(sum("smg_gone_total", &[]), None);
 }
 
+/// A label's value is the text the file holds, whatever a number it would read as.
+#[test]
+fn a_label_value_out_of_quotes_reads_as_the_text_written() {
+    let labels = |written: &str| {
+        let text = format!("{{ name: jobs, labels: {{ {written} }}, is: 1 }}");
+        serde_yaml::from_str::<Metric>(&text).map(|metric| metric.labels)
+    };
+    for written in [
+        "0", "-1", "true", "True", "0x10", "+1", "0.50", "1e3", "+Inf", "~",
+    ] {
+        let read = labels(&format!("le: {written}")).unwrap();
+        assert_eq!(read["le"], written, "{written}");
+    }
+    assert_eq!(labels("le: \"0.5\"").unwrap()["le"], "0.5");
+    for (written, refusal) in [
+        (
+            "le: { not: x }",
+            "the map `{ not: x }` is not supported yet",
+        ),
+        ("le: a, le: b", "`le` is written twice"),
+    ] {
+        let error = labels(written).expect_err(written).to_string();
+        assert!(error.contains(refusal), "{written}: {error}");
+    }
+}
+
 /// The text format lets a tab stand between a sample's name and its value.
 #[test]
 fn a_tab_after_a_samples_name_reads_as_a_space_does() {
