@@ -1314,21 +1314,21 @@ impl AppContextBuilder {
                 );
             }
         }
-        // The families the routers serve and the document binds no plan
-        // for. The line stands behind the check too. The settings' planner
-        // answered this document's own call above, so it refuses nothing
-        // here that it took there.
+        // Warn about missing plans after validation. The planner already
+        // checked these settings against the same stages.
         let left = config
             .left_out(&document, stages)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         if !left.is_empty() {
             tracing::warn!("Grand Central: {}", left_out_line(&left));
         }
-        // The overload veto's two words come last, behind the document's
-        // own check and its lines.
+        // Check both overload settings last, after reporting any missing plans.
         config
             .supplied_overload_words()
             .map_err(|refused| format!("Grand Central: {refused}"))?;
+        for warning in config.report_age_warnings(&document) {
+            tracing::warn!("Grand Central: {warning}");
+        }
         Ok(Some((document, spec)))
     }
 

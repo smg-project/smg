@@ -442,6 +442,8 @@ pub enum LimitAmount {
     /// The part of the prompts that a worker takes from a cache: a budget
     /// of cached input tokens.
     CachedTokens,
+    /// The whole of the prompts, cached or not: a budget of input tokens.
+    InputTokens,
 }
 
 impl LimitAmount {
@@ -455,6 +457,7 @@ impl LimitAmount {
             Self::OutputTokens => "output_tokens",
             Self::UncachedTokens => "uncached_tokens",
             Self::CachedTokens => "cached_tokens",
+            Self::InputTokens => "input_tokens",
         }
     }
 }
