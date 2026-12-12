@@ -769,7 +769,10 @@ fn is_data_url(url: &str, canonical_data_prefix: &str) -> bool {
 /// rate of a request and never a part's own, and holds it to no range: a
 /// finite default above zero is the loader's whatever its size, and outside
 /// the range of a part's rate it is the loader's alone, no sampling rate and
-/// no refusal.
+/// no refusal. Under [`FrameSampling::UpToThenSegments`] the part's `fps`
+/// is the loader's rate instead, as vLLM hands a request's rate to its loader,
+/// and the caller's default stays the processor's sampling rate, a
+/// checkpoint's own and so held to no range.
 fn video_fetch_config(
     fps: Option<f64>,
     max_long_side_pixel: Option<u32>,
@@ -784,14 +787,20 @@ fn video_fetch_config(
         FrameSampling::UpTo { .. } => {
             default_sample_fps.filter(|rate| rate.is_finite() && *rate > 0.0)
         }
+        FrameSampling::UpToThenSegments { .. } => fps.map(validate_sample_fps).transpose()?,
         _ => None,
     };
-    match (fps, default_sample_fps) {
-        (Some(fps), _) => cfg.sample_fps = validate_sample_fps(fps)?,
-        (None, Some(default)) if loader_fps.is_none() || sample_fps_in_range(default) => {
+    match (sampling, fps, default_sample_fps) {
+        (FrameSampling::UpToThenSegments { .. }, _, default) => {
+            if let Some(default) = default.filter(|rate| rate.is_finite() && *rate > 0.0) {
+                cfg.sample_fps = default;
+            }
+        }
+        (_, Some(fps), _) => cfg.sample_fps = validate_sample_fps(fps)?,
+        (_, None, Some(default)) if loader_fps.is_none() || sample_fps_in_range(default) => {
             cfg.sample_fps = validate_sample_fps(default)?;
         }
-        (None, _) => {}
+        (_, None, _) => {}
     }
     cfg.loader_fps = loader_fps;
     if let Some(cap) = max_long_side_pixel {
@@ -922,6 +931,39 @@ mod video_param_tests {
         let other_placement =
             video_fetch_config(None, None, Some(1.0), FrameSampling::Even).unwrap();
         assert_eq!(other_placement.loader_fps, None);
+    }
+
+    /// Under the segment sampler a part's rate is the loader's, held to the
+    /// range of a part's rate, and the caller's default stays the rate the
+    /// processor samples at.
+    #[test]
+    fn a_part_rate_is_the_loaders_under_the_segment_sampler() {
+        let sampling = FrameSampling::UpToThenSegments {
+            max_frames: 32,
+            segment_min_frames: 4,
+            segment_max_frames: 100,
+        };
+        let requested = video_fetch_config(Some(1.0), None, Some(2.0), sampling).unwrap();
+        assert_eq!(
+            (requested.sample_fps, requested.loader_fps),
+            (2.0, Some(1.0))
+        );
+        // Two seconds at 10 fps: the loader keeps two frames and the
+        // processor does not resample.
+        assert_eq!(sampled_frame_indices(20, 10.0, requested), [0, 19]);
+        let model_default = video_fetch_config(None, None, Some(1.5), sampling).unwrap();
+        assert_eq!(
+            (model_default.sample_fps, model_default.loader_fps),
+            (1.5, None)
+        );
+        assert!(video_fetch_config(Some(9.0), None, Some(2.0), sampling).is_err());
+        // A checkpoint's rate outside a part's range is the processor's all
+        // the same.
+        let fast_checkpoint = video_fetch_config(Some(1.0), None, Some(6.0), sampling).unwrap();
+        assert_eq!(
+            (fast_checkpoint.sample_fps, fast_checkpoint.loader_fps),
+            (6.0, Some(1.0))
+        );
     }
 
     /// The rate a request names, and the model's own default, reach the picks
