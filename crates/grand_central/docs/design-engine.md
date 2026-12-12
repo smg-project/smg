@@ -592,12 +592,14 @@ The pick is the profile's own picker's (the table's first four rows).
 Under round robin such a request and a new key's first request take the turns of one rotation, the list's own.
 A request that states a key takes the full path, where the rule places it.
 
-A profile whose one scorer is the hash ring keyed by a key's own text, under the picker `best`, is decided by one pick as well, for a request that states no key the ring places by: no routing key and no client's value.
-The ring ranks no row for such a request, and on the full path `best` draws it a worker by the decision's seed.
+A lone `consistent-hash` under bare `best` also uses one pick for a request with neither a session key nor a client key.
+The ring must have neither `prefix_tokens` nor `bounded_load`.
 The profile holds no filter beyond the health tests, and its binding names no sessions rule, no shadow and no canary.
-The pick is the same draws (the table's last row).
+With no key the ring ranks no row, so the short path tries up to eight draws from one fresh seed on the calling thread.
+After eight misses the full path runs, where `best` uses the decision's seed to break ties.
+
 A request that states either value takes the full path, where the ring places it.
-So does every request under the prefix form of the ring, under a bounded-load rule, beside a second scorer and under another picker.
+Only a session key can use `session_key_keeps_overloaded_owner`.
 
 1. The engine asks `maker.plain()`.
    The request takes the short path where all of this holds:
@@ -622,7 +624,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    | `random` | It draws a position below the list's size from the calling thread's own draw sequence, and again while the worker drawn is not eligible, eight draws at most. Past them the engine reads the list once and draws among the eligible workers. |
    | `passthrough` | It takes the first eligible worker in the list's order. |
    | `best` | With no scorer that orders the workers, every worker ties. It draws among them as `random` does, by the same rule. |
-   | the `manual` picker under a rule of assignment `random`, and `best` behind the hash ring keyed by a key's own text | For a request with no key, the `random` picker's draws: a position below the list's size from the calling thread's own draw sequence, and again while the worker drawn is not eligible, eight draws at most. Past them the request takes the full path, which draws among the eligible workers: the two together are a uniform draw over them. The list is not read behind the draws. |
+   | the `manual` picker under a rule of assignment `random`, and bare `best` behind a lone plain ring | With no key, try up to eight draws as for `random`. If none succeeds, take the full path. Together these draw uniformly among eligible workers. |
 
    Where no worker of the list is eligible, the request takes the full path.
    Where the engine's one read of the list found no eligible worker, the list remembers it under the process's count of published worker states.
@@ -887,7 +889,9 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    An encoder that is open under the veto keeps it standing for every other.
    So classic may still send an item to an encoder over its thresholds where the engine does not.
    That is beside an open encoder that serves no pair classic can place (section 9.2).
-   A single request with a routing key keeps its key's worker over the overload veto, beside free workers too, where its binding does not shed, the plain ring alone places its profile and every worker it may take is a single worker.
+
+   Under `single`, a ring with `session_key_keeps_overloaded_owner: true` keeps a session on its overloaded owner even beside free workers.
+   The binding must steer and every eligible worker must be a single worker.
    A sessions rule adds conditions of its own.
    Over workers of another role the veto stands, and the key passes on to the next worker its ring reaches.
 

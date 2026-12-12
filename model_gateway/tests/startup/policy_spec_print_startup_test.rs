@@ -152,6 +152,48 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
 }
 
 #[test]
+fn the_print_validates_static_workers_alongside_discovery() {
+    let answer = print(&[
+        "--discovery-provider",
+        "file",
+        "--discovery-file",
+        "workers.json",
+        "--worker-urls",
+        "bad-url",
+    ])
+    .expect("the binary runs");
+    assert_eq!(answer.status.code(), Some(1));
+    assert!(answer.stdout.is_empty());
+    let stderr = text(&answer.stderr);
+    assert!(
+        is_one_sentence_headed(&stderr, "Invalid value for field 'worker_url'"),
+        "{stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_print_reports_a_failed_stdout_write() {
+    use std::fs::File;
+
+    let full = File::options()
+        .write(true)
+        .open("/dev/full")
+        .expect("a full device");
+    let answer = Command::new(env!("CARGO_BIN_EXE_smg"))
+        .arg("--print-policy-spec")
+        .stdout(full)
+        .output()
+        .expect("the binary runs");
+    assert_eq!(answer.status.code(), Some(1));
+    let stderr = text(&answer.stderr);
+    assert!(
+        is_one_sentence_headed(&stderr, "failed to write policy spec"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_setting_no_document_says_is_one_sentence_on_stderr_and_a_failing_exit() {
     // The document has no rank policy, so the minimum-tokens scheduler has
     // none.

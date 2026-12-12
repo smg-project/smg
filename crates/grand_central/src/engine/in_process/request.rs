@@ -461,6 +461,11 @@ pub struct PlaceRequest<'a> {
     /// prefill's room: the engine then charges no limit, judges and
     /// counts the request against no admission, and holds it nowhere.
     pub asked_again: bool,
+    /// The miss of the host's asked call this ask follows: a placement it
+    /// answers counts under it where its request is sent
+    /// ([`WithoutController`](super::series::WithoutController)).
+    #[cfg(feature = "follower")]
+    pub without_controller: Option<super::series::ByHost>,
     /// Whether the caller asks a pair's decode again behind its prefill's
     /// answer. Where the document picks the decode after the prefill, such
     /// a request's first decision books the prefill alone. A caller that
@@ -675,11 +680,15 @@ pub struct PlaceRequest<'a> {
     /// decision too, of each available worker the request's number counts.
     /// For a pair that names its worker it is asked there too, in each
     /// list's order, of workers that meet the request's hard demands at
-    /// places the caller states for the list and does not mask. Where the
-    /// prefill's side reads the name, they are the available workers of
-    /// the two lists and, where the rule takes no available decode under
-    /// a binding that steers a pool all over its thresholds, the decodes
-    /// that pass every veto but the overload one. Where the decode's side
+    /// places the caller states for the list and, but for the decodes where
+    /// the prefill's side alone reads the name, does not mask. Where both
+    /// sides read the name, they are the available workers of the two
+    /// lists and, where the rule takes no available decode under a binding
+    /// that steers a pool all over its thresholds, the decodes that pass
+    /// every veto but the overload one. Where the prefill's side alone
+    /// reads it, they are the available prefills and every decode at the
+    /// places the caller states, masked or not and in any state, each asked
+    /// once. Where the decode's side
     /// alone reads the name, they are the available decodes, and the
     /// available prefills as far as the first that opens the pair: the
     /// rule is asked of no prefill behind that one. Where none of them
@@ -827,6 +836,8 @@ impl<'a> PlaceRequest<'a> {
             tried: &[],
             budget_micros: 0,
             asked_again: false,
+            #[cfg(feature = "follower")]
+            without_controller: None,
             decode_again: false,
             counted_on_decode: false,
             ring: None,

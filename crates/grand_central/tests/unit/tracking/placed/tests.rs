@@ -65,7 +65,7 @@ fn an_answer_of_the_hosts_own_pick_keeps_nothing() {
     assert!(asked.is_empty());
     assert!(RequestEnd::kept_by_replica_of(&guard).kept().is_none());
 
-    let (worker, unsent) = placed.unsent();
+    let (worker, unsent, _) = placed.unsent();
     assert!(Arc::ptr_eq(&worker, &picked));
     assert!(unsent.is_none());
     drop(guard);

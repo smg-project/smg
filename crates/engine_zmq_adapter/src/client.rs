@@ -416,6 +416,10 @@ pub enum ZmqServerInfo {
     Trtllm(Box<trtllm_proto::GetServerInfoResponse>),
 }
 
+/// Run for a request's caller as each of its frames is queued for the
+/// engine's input writer: a request refused before that never runs it.
+pub use engine_zmq_client::AtSend;
+
 /// Direct ZMQ connection to a same-host engine (vLLM EngineCore or TokenSpeed),
 /// presented behind the vLLM gRPC client surface.
 #[derive(Clone)]
@@ -1154,9 +1158,21 @@ impl ZmqEngineClient {
     /// vLLM's own frontend does for its tracer.
     pub async fn generate_vllm_streams_with_media(
         &self,
+        req: vllm::GenerateRequest,
+        processed: Option<ProcessedMedia>,
+        trace_headers: Option<BTreeMap<String, String>>,
+    ) -> Result<Vec<VllmGenerateStream>, tonic::Status> {
+        let at_send = &mut || ();
+        self.vllm_streams(req, processed, trace_headers, at_send)
+            .await
+    }
+
+    async fn vllm_streams(
+        &self,
         mut req: vllm::GenerateRequest,
         processed: Option<ProcessedMedia>,
         trace_headers: Option<BTreeMap<String, String>>,
+        at_send: AtSend<'_>,
     ) -> Result<Vec<VllmGenerateStream>, tonic::Status> {
         let ZmqBackend::Vllm(client) = &self.backend else {
             return Err(wrong_wire(&self.backend, "vLLM", "generate"));
@@ -1271,7 +1287,7 @@ impl ZmqEngineClient {
             // Sub-streams submitted before a mid-loop failure are dropped with
             // the error, which auto-aborts their engine-side requests.
             let stream = client
-                .submit_with_aux(request, aux_frames)
+                .submit_with_aux_at_send(request, aux_frames, &mut *at_send)
                 .await
                 .map_err(zmq_status)?;
             streams.push(VllmGenerateStream::new(
@@ -1338,12 +1354,21 @@ impl ZmqEngineClient {
         &self,
         req: vllm::GenerateRequest,
     ) -> Result<ZmqGenerateStream, tonic::Status> {
+        self.generate_vllm_at_send(req, &mut || ()).await
+    }
+
+    /// [`Self::generate_vllm`] for a caller told of its sends ([`AtSend`]).
+    pub async fn generate_vllm_at_send(
+        &self,
+        req: vllm::GenerateRequest,
+        at_send: AtSend<'_>,
+    ) -> Result<ZmqGenerateStream, tonic::Status> {
         if !matches!(self.backend, ZmqBackend::Vllm(_)) {
             return Err(wrong_wire(&self.backend, "vLLM", "generate"));
         }
         // The deadline counts from the dispatch: before the submits.
         let deadline = self.request_deadline();
-        let subs = self.generate_vllm_streams(req).await?;
+        let subs = self.vllm_streams(req, None, None, at_send).await?;
         Ok(ZmqGenerateStream::vllm(subs).with_deadline(deadline))
     }
 
@@ -1361,9 +1386,22 @@ impl ZmqEngineClient {
         req: tokenspeed_proto::GenerateRequest,
         session: Option<TokenSpeedCacheSession<'_>>,
     ) -> Result<ZmqGenerateStream, tonic::Status> {
+        self.generate_tokenspeed_at_send(req, session, &mut || ())
+            .await
+    }
+
+    /// [`Self::generate_tokenspeed_with_session`] for a caller told of its
+    /// sends ([`AtSend`]).
+    pub async fn generate_tokenspeed_at_send(
+        &self,
+        req: tokenspeed_proto::GenerateRequest,
+        session: Option<TokenSpeedCacheSession<'_>>,
+        at_send: AtSend<'_>,
+    ) -> Result<ZmqGenerateStream, tonic::Status> {
         let deadline = self.request_deadline();
+        let grid_tensors = self.meta.tokenspeed.grid_tensors;
         let subs = self
-            .tokenspeed_streams(req, self.meta.tokenspeed.grid_tensors, session)
+            .tokenspeed_streams(req, grid_tensors, session, at_send)
             .await?;
         Ok(ZmqGenerateStream::tokenspeed(subs).with_deadline(deadline))
     }
@@ -1394,7 +1432,8 @@ impl ZmqEngineClient {
         req: tokenspeed_proto::GenerateRequest,
         grid_tensors: GridTensors,
     ) -> Result<Vec<TokenSpeedGenerateStream>, tonic::Status> {
-        self.tokenspeed_streams(req, grid_tensors, None).await
+        self.tokenspeed_streams(req, grid_tensors, None, &mut || ())
+            .await
     }
 
     async fn tokenspeed_streams(
@@ -1402,6 +1441,7 @@ impl ZmqEngineClient {
         mut req: tokenspeed_proto::GenerateRequest,
         grid_tensors: GridTensors,
         session: Option<TokenSpeedCacheSession<'_>>,
+        at_send: AtSend<'_>,
     ) -> Result<Vec<TokenSpeedGenerateStream>, tonic::Status> {
         let ZmqBackend::TokenSpeed(client) = &self.backend else {
             return Err(wrong_wire(&self.backend, "TokenSpeed", "generate"));
@@ -1466,8 +1506,16 @@ impl ZmqEngineClient {
                 Some(
                     TokenSpeedCacheSession::Tag(id)
                     | TokenSpeedCacheSession::DemoteIdleChildren { id, .. },
-                ) => client.submit_with_cache_session(request, id).await,
-                None => client.submit(request).await,
+                ) => {
+                    client
+                        .submit_with_cache_session_at_send(request, id, &mut *at_send)
+                        .await
+                }
+                None => {
+                    client
+                        .submit_with_aux_at_send(request, Vec::new(), &mut *at_send)
+                        .await
+                }
             }
             .map_err(zmq_status)?;
             streams.push(TokenSpeedGenerateStream::new(stream, index as u32, usage));
@@ -1490,6 +1538,17 @@ impl ZmqEngineClient {
         req: smg_grpc_client::tokenspeed_encoder_proto::EncodeRequest,
         rendezvous: &EncodeRendezvous,
     ) -> Result<(), tonic::Status> {
+        self.encode_tokenspeed_at_send(req, rendezvous, &mut || ())
+            .await
+    }
+
+    /// [`Self::encode_tokenspeed`] for a caller told of its send ([`AtSend`]).
+    pub async fn encode_tokenspeed_at_send(
+        &self,
+        req: smg_grpc_client::tokenspeed_encoder_proto::EncodeRequest,
+        rendezvous: &EncodeRendezvous,
+        at_send: AtSend<'_>,
+    ) -> Result<(), tonic::Status> {
         let ZmqBackend::TokenSpeed(client) = &self.backend else {
             return Err(wrong_wire(&self.backend, "TokenSpeed", "encode"));
         };
@@ -1507,11 +1566,12 @@ impl ZmqEngineClient {
             encode_with_aux_frames(&request, add_request_capacity(0)).map_err(zmq_status)?;
         let residue = request.bootstrap_room.rem_euclid(encoders.len() as i64) as usize;
         client
-            .send_typed(
+            .send_typed_at_send(
                 &encoders[residue],
                 TokenSpeedRequestType::Encode.to_frame(),
                 payload,
                 aux_frames,
+                at_send,
             )
             .await
             .map_err(zmq_status)
@@ -1522,6 +1582,15 @@ impl ZmqEngineClient {
         &self,
         req: sglang_proto::GenerateRequest,
     ) -> Result<ZmqGenerateStream, tonic::Status> {
+        self.generate_sglang_at_send(req, &mut || ()).await
+    }
+
+    /// [`Self::generate_sglang`] for a caller told of its sends ([`AtSend`]).
+    pub async fn generate_sglang_at_send(
+        &self,
+        req: sglang_proto::GenerateRequest,
+        at_send: AtSend<'_>,
+    ) -> Result<ZmqGenerateStream, tonic::Status> {
         // This merged direct-ZMQ surface returns vLLM-proto items, which do
         // not carry selected-token scores. The Rust SGLang servicer uses the
         // unmerged streams and their native SGLang response conversion.
@@ -1531,7 +1600,7 @@ impl ZmqEngineClient {
             ));
         }
         let deadline = self.request_deadline();
-        let subs = self.generate_sglang_streams(req).await?;
+        let subs = self.sglang_streams(req, None, None, None, at_send).await?;
         Ok(ZmqGenerateStream::sglang(subs).with_deadline(deadline))
     }
 
@@ -1594,10 +1663,23 @@ impl ZmqEngineClient {
     /// identity supplied by an untrusted RPC caller.
     pub async fn generate_sglang_streams_dispatching_with_mm_hasher(
         &self,
+        req: sglang_proto::GenerateRequest,
+        trace_headers: Option<BTreeMap<String, String>>,
+        dispatcher: Option<&Arc<dyn SglangEncodeDispatcher>>,
+        hasher: Option<&crate::SglangCpuMmHasher>,
+    ) -> Result<Vec<SglangGenerateStream>, tonic::Status> {
+        let at_send = &mut || ();
+        self.sglang_streams(req, trace_headers, dispatcher, hasher, at_send)
+            .await
+    }
+
+    async fn sglang_streams(
+        &self,
         mut req: sglang_proto::GenerateRequest,
         trace_headers: Option<BTreeMap<String, String>>,
         dispatcher: Option<&Arc<dyn SglangEncodeDispatcher>>,
         hasher: Option<&crate::SglangCpuMmHasher>,
+        at_send: AtSend<'_>,
     ) -> Result<Vec<SglangGenerateStream>, tonic::Status> {
         let ZmqBackend::Sglang(client) = &self.backend else {
             return Err(tonic::Status::internal(
@@ -1690,7 +1772,13 @@ impl ZmqEngineClient {
                     Some((notice, outcome.sent))
                 }
             };
-            let submitted = client.submit(SglangRequest::Generate(request)).await;
+            let submitted = client
+                .submit_with_aux_at_send(
+                    SglangRequest::Generate(request),
+                    Vec::new(),
+                    &mut *at_send,
+                )
+                .await;
             if let Some((notice, sent)) = dispatched {
                 // The rank first, then the dispatcher's release: a failure it
                 // reports from here on finds the rank that holds the request.

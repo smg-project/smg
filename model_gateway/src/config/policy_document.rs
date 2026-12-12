@@ -43,7 +43,10 @@ use super::{
 };
 use crate::{
     app_context::effective_max_concurrent_requests,
-    middleware::scheduler::{settings_from_config, Class, SchedulerConfigError, SchedulerSettings},
+    middleware::scheduler::{
+        settings_from_config, state::settings_for_runtime, Class, SchedulerConfigError,
+        SchedulerSettings,
+    },
     policies::cost::DEFAULT_POLICY as DEFAULT_SELECTION_POLICY,
     tenant::{is_canonical_serving_tenant_key, is_header_tenant_key},
 };
@@ -142,15 +145,15 @@ impl RouterConfig {
     ///
     /// The scheduler's settings are read here, once for the spec.
     fn capped(&self, document: PolicySpec) -> PolicySpec {
-        self.capped_with(document, self.scheduler_caps().as_ref())
+        Self::capped_with(document, self.scheduler_caps().as_ref())
     }
 
     /// `document` with the caps of `caps`, the scheduler's settings as a
     /// caller read them ([`Self::scheduler_caps`]); with none where they
     /// were not read.
-    fn capped_with(&self, document: PolicySpec, caps: Option<&SchedulerSettings>) -> PolicySpec {
+    fn capped_with(document: PolicySpec, caps: Option<&SchedulerSettings>) -> PolicySpec {
         match caps {
-            Some(settings) => self.capped_by(document, settings),
+            Some(settings) => Self::capped_by(document, settings),
             None => document,
         }
     }
@@ -162,14 +165,16 @@ impl RouterConfig {
     /// said in one warning where the spec in force is the routing
     /// settings' own: it then takes no cap.
     pub(crate) fn scheduler_caps(&self) -> Option<SchedulerSettings> {
-        match settings_from_config(self) {
+        if self.policy_spec.is_some() {
+            // Only the comparison with a printed spec uses these settings.
+            return settings_from_config(self).ok();
+        }
+        match settings_for_runtime(self) {
             Ok(settings) => Some(settings),
             Err(unread) => {
-                if self.policy_spec.is_none() {
-                    warn!(
-                        "Grand Central: the spec built from the routing settings takes no priority cap, so no request is raised above priority 0: the priority scheduler's settings were not read: {unread}"
-                    );
-                }
+                warn!(
+                    "Grand Central: the spec built from the routing settings takes no priority cap, so no request is raised above priority 0: the priority scheduler's settings were not read: {unread}"
+                );
                 None
             }
         }
@@ -186,12 +191,12 @@ impl RouterConfig {
         let settings = settings_from_config(self)?;
         let document = self.routing_settings();
         let document = document.policy_document_in(&self.stage_table(None));
-        Ok(document.map(|document| self.capped_by(document, &settings)))
+        Ok(document.map(|document| Self::capped_by(document, &settings)))
     }
 
     /// `document` with the caps that `settings` state, the priority
     /// scheduler's as they were read ([`Self::capped`]).
-    fn capped_by(&self, mut document: PolicySpec, settings: &SchedulerSettings) -> PolicySpec {
+    fn capped_by(mut document: PolicySpec, settings: &SchedulerSettings) -> PolicySpec {
         let cap = |class: Class| {
             let mut entry = TenantSpec::default();
             entry.max_priority = Some(class.band());
@@ -201,14 +206,9 @@ impl RouterConfig {
             let every_other = cap(settings.default_max_class);
             document.tenants.insert("*".to_owned(), every_other);
         }
-        let callers = GatewayCallers {
-            trusted: self.tenant_resolution.trust_tenant_header,
-        };
         for (tenant, policy) in &settings.tenant_policies {
-            if callers.tenant(tenant.as_str()).is_none() {
-                let entry = cap(policy.max_class);
-                document.tenants.insert(tenant.as_str().to_owned(), entry);
-            }
+            let entry = cap(policy.max_class);
+            document.tenants.insert(tenant.as_str().to_owned(), entry);
         }
         document
     }
@@ -263,7 +263,7 @@ impl RouterConfig {
         let mut settings = self.routing_settings();
         let Some(given) = &self.policy_spec else {
             let document = settings.policy_document_in_force_in(&defaults, stages)?;
-            return Ok(self.capped_with(document, caps));
+            return Ok(Self::capped_with(document, caps));
         };
         // A supplied document may be the settings' own as this gateway
         // prints it: with the priority scheduler's caps under `tenants`.
@@ -274,7 +274,7 @@ impl RouterConfig {
         let mut plain = given.clone();
         let tenants = std::mem::take(&mut plain.tenants);
         let printed =
-            !tenants.is_empty() && self.capped_with(plain.clone(), caps).tenants == tenants;
+            !tenants.is_empty() && Self::capped_with(plain.clone(), caps).tenants == tenants;
         if printed {
             settings.policy_spec = Some(plain);
         }
@@ -738,7 +738,7 @@ impl RouterConfig {
         // takes them: a label rebuilds the spec and lifts no tenant's cap.
         // Where the settings could not be read the start's document took
         // no cap and said so, and neither does this one.
-        let mut document = self.capped_with(document, caps);
+        let mut document = Self::capped_with(document, caps);
         document.generation = generation;
         let spec = self
             .hosted_policy(&document, stages)

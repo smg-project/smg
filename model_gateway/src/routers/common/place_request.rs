@@ -29,7 +29,7 @@
 
 use std::sync::{
     atomic::{AtomicU8, Ordering},
-    Arc,
+    Arc, OnceLock,
 };
 
 use axum::http::{HeaderMap, HeaderName};
@@ -42,10 +42,12 @@ use smg_grand_central::{
     },
 };
 use smg_worker::identity::basic::{Worker, WorkerType};
+use tracing::warn;
 
 use super::placement::{was_tried, PipelinePin, PlacementInputs, Stated, WireConstraint};
 use crate::{
-    middleware::request_id,
+    config::RouterConfig,
+    middleware::{auth::AuthConfig, request_id, scheduler::policy::ServingTenants},
     policies::{CacheNamespace, PolicyRegistry},
     routers::grpc::multimodal,
     tenant::RouteRequestMeta,
@@ -81,6 +83,10 @@ pub(crate) struct Callers {
     /// What the spec in force asks: [`Self::TENANTS`], [`Self::SIZES`],
     /// both, or zero for none.
     asked: AtomicU8,
+    tenants: ServingTenants,
+    /// The serving keys in force, which a reload swaps; until set, the
+    /// keys of the configuration.
+    serving_keys: OnceLock<AuthConfig>,
 }
 
 impl Callers {
@@ -89,12 +95,26 @@ impl Callers {
     /// An admission of the spec in force states a limit of tokens.
     const SIZES: u8 = 4;
 
-    /// Reads again whether `spec`, the spec in force, reads a caller's
-    /// tenant and whether it limits tokens: at the start, behind each spec
-    /// a worker's label puts in force, and behind each spec this gateway's
-    /// controller pushes. The two answers are stored as one word.
+    pub(crate) fn from_config(config: &RouterConfig) -> Self {
+        Self {
+            tenants: ServingTenants::from_config(config),
+            ..Self::default()
+        }
+    }
+
+    /// Refresh the caller and size flags and check the queues of the new spec.
     pub(crate) fn read_spec(&self, spec: &AppliedSpec) {
-        self.asked.store(Self::word_of(spec), Ordering::Release);
+        if self.set_flags(spec) {
+            self.warn_of_queue_out_of_reach(spec);
+        }
+    }
+
+    /// Store both flags together and report whether the spec reads priority.
+    /// A rejected push restores the flags without repeating any warning.
+    pub(crate) fn set_flags(&self, spec: &AppliedSpec) -> bool {
+        let (word, bands) = Self::word_of(spec);
+        self.asked.store(word, Ordering::Release);
+        bands
     }
 
     /// Adds what `spec` reads of a caller to the word, ahead of the put
@@ -106,15 +126,45 @@ impl Callers {
     /// lower. A request whose facts were built ahead of this call, and
     /// which is decided behind the put, states what the old spec read.
     pub(crate) fn read_spec_too(&self, spec: &AppliedSpec) {
-        self.asked.fetch_or(Self::word_of(spec), Ordering::AcqRel);
+        let (word, _) = Self::word_of(spec);
+        self.asked.fetch_or(word, Ordering::AcqRel);
     }
 
-    /// What `spec` reads of a request's caller, as the word keeps it.
-    fn word_of(spec: &AppliedSpec) -> u8 {
-        let (tenants, _) = spec.engine().asks_of_callers();
+    fn word_of(spec: &AppliedSpec) -> (u8, bool) {
+        let (tenants, bands) = spec.engine().asks_of_callers();
         let tenants = if tenants { Self::TENANTS } else { 0 };
         let sizes = if spec.limits_tokens() { Self::SIZES } else { 0 };
-        tenants | sizes
+        (tenants | sizes, bands)
+    }
+
+    /// A reload can refile waiting tickets by their original band, so the warning covers new requests.
+    fn warn_of_queue_out_of_reach(&self, spec: &AppliedSpec) {
+        let in_force = self
+            .serving_keys
+            .get()
+            .map(|keys| self.tenants.served_by(keys));
+        let tenants = in_force.as_ref().unwrap_or(&self.tenants);
+        let (unlisted, keys) = tenants.candidates(None);
+        let (band, cut) = spec
+            .engine()
+            .queues_out_of_reach(unlisted, keys, |key| tenants.band_for(None, key));
+        let cut: Vec<&str> = cut.collect();
+        if cut.is_empty() {
+            return;
+        }
+        let cut = cut.join("`, `");
+        warn!(
+            "Grand Central: with the serving identities in force, the admissions `{cut}` \
+             each have a priority queue that no new request reaches under this spec. \
+             No caller can reach a band above {band}. Check `view.priority` and the tenant's \
+             `priority` and `max_priority`, or lower the priority of the queue that takes band {band}."
+        );
+    }
+
+    /// Checks each later spec against the tenants of `keys`, the serving
+    /// keys a reload swaps. Taken once: a second one is not taken.
+    pub(crate) fn follow_serving_keys(&self, keys: AuthConfig) {
+        let _ = self.serving_keys.set(keys);
     }
 
     /// `stated` with the tenant of the request's caller where the spec in
@@ -525,6 +575,7 @@ mod tests {
             tried: &engines,
             hold: None,
             asked_again: false,
+            missed: None,
         };
         let stated = Stated::of_limit(Some(256)).sized(48);
         let request = place_request(

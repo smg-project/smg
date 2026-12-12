@@ -151,16 +151,20 @@ admissions:                        # at most 16
                                    # a gateway that states no count is one gateway alone
 
     # ----- rate limits: each a tenant's own budget for a minute, or one budget for all tenants -----
-    rate_limits:                   # at most 4; default []; a limit that is written is enforced;
+    rate_limits:                   # at most 4, default []
                                    # the requests of no tenant share one budget, of the limit's own amounts
       - requests_per_minute:       # unset = no budget; a limit states one amount at least
         tokens_per_minute:         # tokens of every kind together: the prompt is charged at the decision, the answer at its end
+        input_tokens_per_minute:   # all prompt tokens
         output_tokens_per_minute:  # tokens of the answer
-        burst_s: 60                # 1 to 60; how many seconds of each amount a tenant may spend at once
+        cached_tokens_per_minute:  # prompt tokens the worker reuses
+        uncached_tokens_per_minute: # prompt tokens the worker computes
+        mode: count-only           # set enforce to refuse requests over budget
+        burst_s: 60                # each budget holds 1 to 60 seconds of each amount
         shared: false              # true = one budget for all tenants; such a limit writes no tenants
         tenants:                   # amounts of their own for named tenants; default {}
           team-a:                  # example; a tenant's id, listed under the top-level tenants; "*" is no entry here
-            requests_per_minute: 300   # example; any of the three amounts; an amount left out is the limit's own
+            requests_per_minute: 300   # override any of the six amounts and inherit the rest
         refusal:                   # how a request over a budget is answered; two limits of one admission that can
                                    # refuse with the same amount write the same block
           status: 429              # the answer's status
@@ -208,7 +212,8 @@ admissions:                        # at most 16
           order: fifo              # fifo | first-fit | best-fit | smallest-first | tenant-fair: which waiting request goes next;
                                    # a request that waited half of timeout_ms is passed no more;
                                    # first-fit and best-fit go as fifo where no load limit names a request. metric
-          can_preempt: false       # true: its request that would wait may evict a request of a lower queue
+          can_preempt: false       # true: its request that would wait may evict a request of a lower queue;
+                                   # true is refused where no queue under it writes preemptible: before_first_byte or always
           preemptible:             # never | before_first_byte | always: how far an eviction reaches into the queue's own requests;
                                    # unwritten: never
 
@@ -383,6 +388,7 @@ The other scorers and two pickers have the settings below, as on main.
 | `consistent-hash` | `prefix_tokens` | Unset | The depth at which a request with no routing key is keyed by its prefix, in tokens. |
 | `consistent-hash` | `bounded_load.factor` | `1.25` | The relative part of the bounded-load rule. |
 | `consistent-hash` | `bounded_load.abs_margin` | `10` | The absolute part of the bounded-load rule, in requests. |
+| `consistent-hash` | `session_key_keeps_overloaded_owner` | `true` for a lone ring without `prefix_tokens` or `bounded_load` under bare `best`, otherwise `false` | While the binding steers, a session key can [keep its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto). |
 | `resident-work` | `request_tokens` | Required | What one request adds to a worker's resident tokens. |
 | `least-cost` | `terms` | Required | The value names whose weighted sum is a worker's cost. |
 | `least-cost` | `margin` | `0` | How far above the least cost a worker still ties for the top score: a number, or a map of `absolute` and `relative`. |
@@ -467,10 +473,9 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | The filter `has-room`, with `used`, `capacity_per_worker` and `headroom` | Removed | `has-capacity` writes `limits` of its own. |
 | The filter `has-capacity`, with no setting | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |
 | `admissions.<name>.share`, `auto` by default: the whole in a gateway, which states no count of gateways | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
-| `rate_limits[].by` | `rate_limits[].shared` | Every limit is each tenant's own budget, unless it writes `shared: true`: one budget for all tenants. |
-| `rate_limits[].uncached_tokens_per_minute` and `rate_limits[].cached_tokens_per_minute` | Removed | The amounts of requests, of tokens and of output tokens stay. |
+| `rate_limits[].shared` or the deprecated `rate_limits[].by` | `rate_limits[].shared` | For one release, a limit can still use `by: tenant` for `shared: false` or `by: admission` for `shared: true`. |
 | No key | `rate_limits[].tenants` | New: amounts of their own for named tenants. |
-| `rate_limits[].mode` and `scheduler.mode` | Removed | What is written is enforced. |
+| `scheduler.mode` | Removed | A scheduler that is written holds requests. |
 | No key: the status of a refusal is fixed | `refusal`, with `status` and `headers`, in a rate limit, in the scheduler and in `has-capacity` | New. |
 | `load_limits`, a list | `load_limits`, a map by role | A role's limits stand under the role's name. |
 | `load_limits[].pool` | The map's key: `single`, `prefill`, `decode` or `encode` | The word `pool` goes. |

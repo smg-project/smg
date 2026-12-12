@@ -12,10 +12,14 @@ use smg_grand_central::{
     stages::{Lifecycle, StageRegistry},
     tracking::EventSet,
 };
+use tracing_test::traced_test;
 
 use super::*;
 use crate::{
-    config::types::PolicyConfig, routers::common::placement::tests::engine_on, tenant::TenantKey,
+    config::types::{PolicyConfig, RouterConfig, TenantApiKeyEntry},
+    middleware::AuthConfig,
+    routers::common::{placement::tests::engine_on, snapshot::WorkerRegistry},
+    tenant::{TenantKey, MAX_TENANT_ID_LEN},
 };
 
 /// The profiles that decided a case's requests, by name and in order.
@@ -390,4 +394,388 @@ fn a_routes_call_states_its_own_words_with_its_callers() {
     assert_eq!(call(), limit().of_caller(own, 0));
     let call = stating(&policies, None, Stated::nothing);
     assert_eq!(call(), Stated::nothing());
+}
+
+#[test]
+#[traced_test]
+fn the_registry_leaves_a_supplied_specs_caps_to_the_engine() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let gone = dir.path().join("priority-scheduler.yaml");
+    for scheduler in [true, false] {
+        let tenants = r#""auth:acme":{"max_priority":100}"#;
+        let (document, spec) = queued_under(tenants, &["held"], &CUT, 1);
+        let config = RouterConfig {
+            grand_central: true,
+            policy_spec: Some(document),
+            priority_scheduler_enabled: scheduler,
+            priority_scheduler_config: Some(gone.to_string_lossy().into_owned()),
+            ..RouterConfig::default()
+        };
+        let policies = PolicyRegistry::of_config(&config);
+        policies.callers().read_spec(&spec);
+        let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
+        let stated = policies.callers().states(Stated::nothing(), Some(&meta));
+        assert_eq!(
+            stated,
+            Stated::nothing().of_caller(fingerprint(OWN_TENANT.as_bytes()), 0)
+        );
+    }
+    assert!(!logs_contain("priority_scheduler_config"));
+    assert!(!logs_contain("priority scheduler's settings"));
+}
+
+/// A spec with one admission and binding per name, the last for every model;
+/// each of `queues` is a queue's field prefix, `""` for the top queue.
+fn queued(admissions: &[&str], queues: &[&str], generation: u64) -> (PolicySpec, AppliedSpec) {
+    queued_under("", admissions, queues, generation)
+}
+
+/// [`queued`] with `tenants` as the spec's `tenants` section.
+fn queued_under(
+    tenants: &str,
+    admissions: &[&str],
+    queues: &[&str],
+    generation: u64,
+) -> (PolicySpec, AppliedSpec) {
+    let queue = |priority: &&str| format!(r#"{{{priority}"size":8,"timeout_ms":1000}}"#);
+    let queues = queues.iter().map(queue).collect::<Vec<_>>().join(",");
+    let admission = |name: &&str| {
+        format!(
+            r#""{name}":{{"load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":2}}],
+                "scheduler":{{"retry_after_s":{{"min":1,"max":2}},"queues":[{queues}]}}}}"#
+        )
+    };
+    let last = admissions.len() - 1;
+    let binding = |(at, name): (usize, &&str)| {
+        let model = if at == last {
+            "*".to_owned()
+        } else {
+            format!("m{at}")
+        };
+        format!(r#"{{"match":{{"model":"{model}"}},"profile":"p","admission":"{name}"}}"#)
+    };
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":{generation},"tenants":{{{tenants}}},
+            "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "admissions":{{{}}},"bindings":[{}]}}"#,
+        admissions
+            .iter()
+            .map(admission)
+            .collect::<Vec<_>>()
+            .join(","),
+        admissions
+            .iter()
+            .enumerate()
+            .map(binding)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+    let spec = AppliedSpec::validate_in(&document, &catalog(), &[]).expect("a valid spec");
+    (document, spec)
+}
+
+/// Queues of band 0 and over it: the upper one is out of reach under `default`.
+const CUT: [&str; 2] = [r#""priority":0,"#, ""];
+
+/// The lines of `lines` that warn that a queue is out of reach.
+fn out_of_reach<'a>(lines: &'a [&'a str]) -> impl Iterator<Item = &'a &'a str> {
+    let said = "each have a priority queue";
+    lines.iter().filter(move |line| line.contains(said))
+}
+
+fn check_warnings<'a>(
+    lines: &[&str],
+    expected: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Result<(), String> {
+    let mut wrong = Vec::new();
+    for (name, reason) in expected {
+        let named = format!("`{name}`");
+        let warnings: Vec<_> = out_of_reach(lines)
+            .filter(|line| line.contains(&named))
+            .collect();
+        match (reason, &warnings[..]) {
+            (None, []) => {}
+            (Some(reason), [line]) if line.contains(reason) => {}
+            _ => wrong.push(format!("{name} ({reason:?}): {warnings:?}")),
+        }
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("\n"))
+    }
+}
+
+/// At the start and behind each push; a spec of one queue is not warned.
+#[test]
+#[traced_test]
+fn a_queue_over_the_default_cap_is_warned_once_for_each_spec_that_has_one() {
+    let policies = PolicyRegistry::of_config(&RouterConfig {
+        grand_central: true,
+        ..RouterConfig::default()
+    });
+    engine_on(&policies, queued(&["held"], &CUT, 1).1);
+    let workers = WorkerRegistry::new();
+    let engine = policies.engine().expect("the engine of the start");
+    let tenants = r#""auth:acme":{"max_priority":100}"#;
+    let (document, stale) = queued_under(tenants, &["stale"], &CUT, 1);
+    assert!(policies
+        .put_pushed(engine, &workers, document, stale)
+        .is_err());
+    let meta = RouteRequestMeta::new(TenantKey::new(OWN_TENANT));
+    let stated = policies.callers().states(Stated::nothing(), Some(&meta));
+    assert_eq!(
+        stated,
+        Stated::nothing(),
+        "the spec in force reads no tenant"
+    );
+    for (generation, queues) in [
+        (2, &[""][..]),
+        (3, &[r#""priority":0,"#, r#""priority":100,"#]),
+    ] {
+        let (document, spec) = queued(&["held"], queues, generation);
+        let put = policies.put_pushed(engine, &workers, document, spec);
+        assert!(put.is_ok(), "the engine's next number");
+    }
+    logs_assert(|lines: &[&str]| match out_of_reach(lines).count() {
+        2 => Ok(()),
+        said => Err(format!(
+            "{said} warnings of three specs, two of them cut off"
+        )),
+    });
+}
+
+/// One warning names every admission with a queue out of reach.
+#[test]
+#[traced_test]
+fn one_warning_names_every_admission_cut_off() {
+    let policies = PolicyRegistry::of_config(&RouterConfig {
+        grand_central: true,
+        ..RouterConfig::default()
+    });
+    engine_on(&policies, queued(&["first", "second"], &CUT, 1).1);
+    logs_assert(|lines: &[&str]| {
+        let said: Vec<_> = out_of_reach(lines).collect();
+        match said[..] {
+            [line] if line.contains("`first`") && line.contains("`second`") => Ok(()),
+            _ => Err(format!("not one line naming both admissions: {said:?}")),
+        }
+    });
+}
+
+fn tenant_keys(ids: &[&str]) -> Vec<TenantApiKeyEntry> {
+    ids.iter()
+        .map(|id| TenantApiKeyEntry {
+            tenant_id: (*id).to_owned(),
+            key: format!("fixture-{id}"),
+        })
+        .collect()
+}
+
+#[test]
+#[traced_test]
+fn a_cap_that_reaches_every_queue_is_not_warned() {
+    for (tenants, queues) in [
+        (r#""*":{"max_priority":100}"#, &CUT[..]),
+        (r#""auth:acme":{"max_priority":100}"#, &CUT[..]),
+        ("", &[r#""priority":-1,"#, ""][..]),
+    ] {
+        let policies = PolicyRegistry::of_config(&RouterConfig {
+            grand_central: true,
+            tenant_api_keys: tenant_keys(&["acme"]),
+            priority_scheduler_default_max_class: "bulk".to_owned(),
+            ..RouterConfig::default()
+        });
+        engine_on(&policies, queued_under(tenants, &["held"], queues, 1).1);
+    }
+    assert!(!logs_contain("each have a priority queue"));
+}
+
+#[test]
+#[traced_test]
+fn only_a_tenant_the_gateway_can_resolve_can_raise_the_band() {
+    let open = RouterConfig {
+        grand_central: true,
+        ..RouterConfig::default()
+    };
+    let mut trusted = open.clone();
+    trusted.tenant_resolution.trust_tenant_header = true;
+    let named = RouterConfig {
+        tenant_api_keys: tenant_keys(&["acme"]),
+        ..trusted.clone()
+    };
+    let shared = RouterConfig {
+        api_key: Some("fixture-shared".to_owned()),
+        ..open.clone()
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer fixture-shared"),
+    );
+    let key = AuthConfig::new(shared.api_key.clone())
+        .require_tenant(&headers)
+        .expect("the shared key's tenant");
+    let at_limit = format!("header:{}", "a".repeat(MAX_TENANT_ID_LEN));
+    let over_limit = format!("{at_limit}a");
+    let rows = [
+        ("no_auth", &open, "auth:acme", false),
+        ("matching", &named, "auth:acme", true),
+        ("other", &named, "auth:other", false),
+        ("shared", &shared, key.as_str(), true),
+        ("shared_only", &shared, "auth:acme", false),
+        ("auth_first", &named, "header:acme", false),
+        ("auth_over_ip", &named, "ip:192.0.2.1", false),
+        ("ip", &open, "ip:192.0.2.1", true),
+        ("header_untrusted", &open, "header:acme", false),
+        ("header_at_limit", &trusted, at_limit.as_str(), true),
+        ("header_over_limit", &trusted, over_limit.as_str(), false),
+    ];
+    let mut expected = Vec::new();
+    for (name, config, tenant, reachable) in rows {
+        let tenants = format!(r#""{tenant}":{{"max_priority":100}},"*":{{"max_priority":0}}"#);
+        let policies = PolicyRegistry::of_config(config);
+        engine_on(&policies, queued_under(&tenants, &[name], &CUT, 1).1);
+        expected.push((name, (!reachable).then_some("above 0")));
+    }
+    logs_assert(|lines| check_warnings(lines, expected.iter().copied()));
+}
+
+#[test]
+#[traced_test]
+fn a_tenant_added_by_a_key_reload_keeps_its_priority_override() {
+    let tenants = r#""auth:acme":{"max_priority":100}"#;
+    let config = RouterConfig {
+        tenant_api_keys: tenant_keys(&["other"]),
+        grand_central: true,
+        ..RouterConfig::default()
+    };
+    let auth = AuthConfig::with_tenant_keys(None, &config.tenant_api_keys);
+    let policies = PolicyRegistry::of_config(&config);
+    policies.callers().follow_serving_keys(auth.clone());
+    engine_on(
+        &policies,
+        queued_under(tenants, &["before_reload"], &CUT, 1).1,
+    );
+
+    auth.replace(AuthConfig::key_map(None, &tenant_keys(&["acme"])));
+    let mut headers = asking("system");
+    headers.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer fixture-acme"),
+    );
+    let tenant = auth.require_tenant(&headers).expect("the new tenant");
+    let caller = RouteRequestMeta::new(tenant);
+    let stated = policies.callers().states(Stated::nothing(), Some(&caller));
+    assert_eq!(
+        stated,
+        Stated::nothing().of_caller(fingerprint(OWN_TENANT.as_bytes()), 0)
+    );
+
+    let engine = policies.engine().expect("the engine of the start");
+    let (document, spec) = queued_under(tenants, &["after_reload"], &CUT, 2);
+    let put = policies.put_pushed(engine, &WorkerRegistry::new(), document, spec);
+    assert!(put.is_ok(), "the engine's next number");
+    let expected = [("before_reload", Some("above 0")), ("after_reload", None)];
+    logs_assert(|lines| check_warnings(lines, expected));
+}
+
+/// A push can lower the wildcard cap while both queues keep their priorities.
+#[test]
+#[traced_test]
+fn every_spec_with_a_queue_out_of_reach_is_warned_with_its_reason() {
+    let workers = WorkerRegistry::new();
+    let mut rows = Vec::new();
+    let lowered = r#""*":{"max_priority":-100}"#;
+    for (pushed, tenants, band) in [(true, lowered, -100), (false, "", 0)] {
+        for (lower, cut) in [(band - 1, false), (band, true), (band + 1, true)] {
+            let name = format!("r{}", rows.len());
+            let policies = PolicyRegistry::of_config(&RouterConfig {
+                grand_central: true,
+                priority_scheduler_default_max_class: "system".to_owned(),
+                ..RouterConfig::default()
+            });
+            let lower = format!(r#""priority":{lower},"#);
+            let queues = [lower.as_str(), ""];
+            let (document, spec) = queued_under(tenants, &[&name], &queues, 2);
+            if pushed {
+                engine_on(&policies, queued(&[&name], &queues, 1).1);
+                let engine = policies.engine().expect("the engine of the start");
+                let put = policies.put_pushed(engine, &workers, document, spec);
+                assert!(put.is_ok(), "the engine's next number");
+            } else {
+                engine_on(&policies, spec);
+            }
+            rows.push((name, cut, band));
+        }
+    }
+    logs_assert(|lines: &[&str]| {
+        for (name, cut, band) in &rows {
+            let named = format!("`{name}`");
+            let said: Vec<_> = out_of_reach(lines)
+                .filter(|line| line.contains(&named))
+                .collect();
+            let above = format!("above {band}");
+            match (cut, &said[..]) {
+                (false, []) => {}
+                (true, [line])
+                    if line.contains("no new request reaches under this spec")
+                        && line.contains("serving identities in force")
+                        && line.contains(&above)
+                        && line.contains("max_priority")
+                        && line.contains("view.priority")
+                        && !line.contains("--priority-scheduler") => {}
+                _ => return Err(format!("{name} (cut: {cut}, {above}): {said:?}")),
+            }
+        }
+        Ok(())
+    });
+}
+
+#[test]
+#[traced_test]
+fn a_queue_is_warned_of_only_over_the_highest_band_a_request_reaches() {
+    let policies = PolicyRegistry::of_config(&RouterConfig {
+        grand_central: true,
+        tenant_api_keys: tenant_keys(&["gold", "silver"]),
+        ..RouterConfig::default()
+    });
+    let capped = r#""auth:gold":{"max_priority":50},"*":{"max_priority":0}"#;
+    let higher = r#""auth:gold":{"priority":80,"max_priority":90},"*":{"max_priority":0}"#;
+    let inherited = r#""auth:gold":{},"*":{"priority":75,"max_priority":80}"#;
+    let probe = r#""auth:gold":{"max_priority":-10},"auth:silver":{"max_priority":-20},"*":{"max_priority":90}"#;
+    let rows = [
+        (
+            "header",
+            r#""*":{"max_priority":100}"#,
+            70,
+            Some("above 70"),
+        ),
+        ("cap", capped, 50, Some("above 50")),
+        ("below_cap", capped, 49, None),
+        ("own", higher, 79, None),
+        ("above_own", higher, 80, Some("above 80")),
+        ("inherited", inherited, 75, Some("above 75")),
+        ("default_cap", "", 4, Some("above 4")),
+        ("probe", probe, 4, Some("above 4")),
+        ("below_probe", probe, 3, None),
+        (
+            "negative",
+            r#""*":{"max_priority":-5}"#,
+            -5,
+            Some("above -5"),
+        ),
+    ];
+    for (name, tenants, lower, _) in rows {
+        let lower = format!(r#""priority":{lower},"#);
+        let (mut document, _) = queued_under(tenants, &[name], &[&lower, ""], 1);
+        document.view.priority = serde_json::from_str(
+            r#"{"header":"x-urgency","values":{"rush":70,"slow":-10},"default":4}"#,
+        )
+        .expect("a custom priority table");
+        let spec = AppliedSpec::validate_in(&document, &catalog(), &[]).expect("a valid spec");
+        policies.callers().read_spec(&spec);
+    }
+    logs_assert(|lines| check_warnings(lines, rows.map(|(name, .., reason)| (name, reason))));
 }

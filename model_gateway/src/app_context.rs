@@ -801,6 +801,9 @@ impl AppContextBuilder {
             router_config.api_key.clone(),
             &router_config.tenant_api_keys,
         );
+        policy_registry
+            .callers()
+            .follow_serving_keys(gateway_auth.clone());
 
         // When following a Grand Central controller, gRPC/ZMQ RL control calls
         // must use the CA-only follower cache so no gateway client certificate

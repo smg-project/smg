@@ -693,7 +693,7 @@ impl Controller {
             .ok_or(ConfigError::ScopeUnmounted(Scope::Gateway))?;
         let address = config.election.address(gateway)?;
         let identity = replication::election::identity(&config.controller_id, address.as_deref());
-        let elector = replication::election::elector(&config.election, identity.clone())
+        let mut elector = replication::election::elector(&config.election, identity.clone())
             .await
             .map_err(Error::Lease)?;
         let settings = elector.settings();
@@ -755,6 +755,7 @@ impl Controller {
         let (lag_writer, lag) = Lag::new(replication::standby::synced_within(
             config.load_poll_interval,
         ));
+        replication::standby::elect_synced_first(&mut elector, &lag);
         // The prober reads in that lag when this replica last heard a
         // leader: a term's loop arms its rows from there.
         let prober =
@@ -1270,6 +1271,10 @@ impl Controller {
                 totals
             })
         };
+        metrics.worker_loads(
+            Arc::clone(workers.holder().registry()),
+            shared.loads.clone(),
+        );
         if let Some(port) = follows {
             info!(
                 controller_id = %config.controller_id,
@@ -1280,6 +1285,13 @@ impl Controller {
             // its standby is synced: the standby's build says so through
             // the lag's one writer, which it takes.
             let standby = Standby::new(Arc::clone(&shared), port, lag);
+            // A sync can start at a frame or at the elector's read of the
+            // frame's take: the file is compared at each start.
+            let compares = Arc::clone(&shared.generations).compares_at_syncs(stop.subscribe());
+            tasks.spawn(async move {
+                compares.await;
+                Ok(())
+            });
             let standby_stop = stop.subscribe();
             tasks.spawn(async move {
                 standby.run(standby_stop).await;

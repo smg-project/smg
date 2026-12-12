@@ -581,6 +581,9 @@ impl PolicyRegistry {
         let under_controller = config.grand_central_address.is_some();
         let supplied = config.policy_spec.is_some() || under_controller;
         registry.supplied_document = decides && supplied;
+        if decides {
+            registry.callers = Arc::new(Callers::from_config(config));
+        }
         // The pairing word in force is that spec's too: the engine answers
         // it there. A pair under no address reads the field it always
         // read.
@@ -1165,7 +1168,7 @@ impl PolicyRegistry {
         self.callers.read_spec_too(&spec);
         if let Err(stale) = engine.apply(spec) {
             super::labels::trees_back(trees, followed);
-            self.read_spec_again(engine);
+            self.callers.set_flags(&engine.spec());
             return Err(stale);
         }
         workers.publish_again();

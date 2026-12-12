@@ -1450,6 +1450,22 @@ impl Engine {
         let bands = self.tenant_bands.as_deref();
         bands.map_or(band, |bands| bands.cut(tenant, band))
     }
+
+    /// The highest band before binding selection and the active admissions with queues above it.
+    /// A nonempty `keys` lists all callers that can send headers. With no such list, `band_for`
+    /// resolves the spec's named tenants and `unlisted` covers the rest. A host that states no
+    /// priority supplies 0 for each caller and returns `None` for a key no caller can hold.
+    pub fn queues_out_of_reach<'a>(
+        &self,
+        unlisted: i32,
+        keys: impl IntoIterator<Item = &'a str>,
+        band_for: impl Fn(&str) -> Option<i32>,
+    ) -> (i32, impl Iterator<Item = &str>) {
+        let highest = self.tenant_bands().map_or(unlisted, |bands| {
+            bands.highest_cut(unlisted, keys, band_for)
+        });
+        (highest, self.admissions_with_queues_above(highest))
+    }
 }
 
 /// What a document states of its requests' priority: the header that
@@ -1667,6 +1683,40 @@ impl TenantBands {
         let highest = named.fold(self.others.cap, i32::max);
         let above = self.values.iter().filter(move |(_, at)| *at > highest);
         above.map(|(value, at)| (&**value, *at))
+    }
+
+    /// Each caller can send the highest listed header or leave it out. A
+    /// probe without a caller or a header always takes the wildcard's words.
+    fn highest_cut<'a>(
+        &self,
+        unlisted: i32,
+        keys: impl IntoIterator<Item = &'a str>,
+        band_for: impl Fn(&str) -> Option<i32>,
+    ) -> i32 {
+        let header = self
+            .values
+            .iter()
+            .map(|(_, at)| *at)
+            .max()
+            .unwrap_or(i32::MIN);
+        let highest = |band: Band, stated| {
+            let own = self.stated(stated, None).unwrap_or(band.own);
+            header.max(own).min(band.cap)
+        };
+        let probe = self.others.own.min(self.others.cap);
+        let mut keys = keys.into_iter().peekable();
+        if keys.peek().is_some() {
+            let served = keys.filter_map(|key| {
+                let stated = band_for(key)?;
+                Some(highest(self.band_of(Identity::plain(key)), stated))
+            });
+            return served.fold(probe, i32::max);
+        }
+        let named = self
+            .named
+            .iter()
+            .filter_map(|(tenant, band)| band_for(&tenant.id).map(|stated| highest(*band, stated)));
+        named.fold(probe.max(highest(self.others, unlisted)), i32::max)
     }
 }
 

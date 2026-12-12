@@ -3,7 +3,7 @@
 //! server configuration assembled from the flags (`CliArgs::configure`).
 //! The parent module declares the argument structs that clap builds.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, io};
 
 use rand::{distr::Alphanumeric, RngExt};
 use smg_auth::{ApiKeyEntry, ControlPlaneAuthConfig, JwtConfig, Role};
@@ -1668,7 +1668,17 @@ impl CliArgs {
         prefill_urls: Vec<(String, Option<u16>)>,
         encode_urls: Vec<(String, Option<u16>)>,
     ) -> PolicySpecPrint {
-        let config = match self.routing_config(prefill_urls, encode_urls) {
+        PolicySpecPrint::of(self.routing_config(prefill_urls, encode_urls))
+    }
+}
+
+impl PolicySpecPrint {
+    /// The answer for the routing part of a configuration, or for the
+    /// refusal of its assembly. A command line's own routing part is one
+    /// such ([`CliArgs::policy_spec_print`]). A host that reads a command
+    /// line of its own brings its own ([`crate::print_policy_spec`]).
+    pub(crate) fn of(routing: ConfigResult<RouterConfig>) -> Self {
+        let config = match routing {
             Ok(config) => config,
             Err(refusal) => return PolicySpecPrint::Refused(refusal.to_string()),
         };
@@ -1720,6 +1730,14 @@ pub(crate) enum PolicySpecPrint {
 }
 
 impl PolicySpecPrint {
+    pub(super) fn write_document(&self, mut out: impl io::Write) -> io::Result<()> {
+        if let Some(document) = self.document() {
+            out.write_all(document.as_bytes())?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
     /// The document as YAML, where the command line has one.
     pub(crate) fn document(&self) -> Option<&str> {
         match self {

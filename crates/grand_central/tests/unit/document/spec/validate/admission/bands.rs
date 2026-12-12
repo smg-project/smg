@@ -5,7 +5,7 @@
 use serde_json::json;
 
 use super::*;
-use crate::document::{AdmissionQueue, QueueOrder};
+use crate::document::{AdmissionQueue, QueueOrder, QueuePreemptible};
 
 /// An admission that no binding names, whose scheduler lists `queues` and
 /// writes no cap.
@@ -389,7 +389,7 @@ fn an_admission_with_no_load_limit_that_lists_a_queue_is_refused() {
     assert_eq!(refused.field_path(), "admissions.held.scheduler");
 }
 
-/// A queue takes no word but its seven.
+/// A queue takes no word but its eight.
 #[test]
 fn a_queue_takes_no_unknown_word() {
     let unknown = queue_with(-1, json!({ "reserved_per_slot": 1 }));
@@ -405,34 +405,106 @@ fn a_queue_takes_no_unknown_word() {
     );
 }
 
-/// A queue may say that its bands put a placed request of a lower band
-/// out. The word is taken where another queue's band lies under the queue,
-/// as a reserve is: with none there, nobody could be put out. It asks no
-/// other word of the queue, and the document writes it back only where it
-/// is said.
+/// A queue may say that its bands put a placed request of a lower queue
+/// out. The word is taken where a queue under it lets its requests be put
+/// out: that queue says `preemptible`, and not `never`. A queue that leaves
+/// `preemptible` out says `never`, so `can_preempt` alone puts nobody out,
+/// and the refusal names the word to write. It asks no other word of the
+/// queue, and the document writes each word back only where it is said.
 #[test]
-fn the_right_to_put_a_request_out_needs_a_held_band_under_its_queue() {
+fn the_right_to_put_a_request_out_needs_a_lower_queue_that_can_be_put_out() {
     let right = |said: bool| json!({ "can_preempt": said });
+    let reach = |said: &str| json!({ "preemptible": said });
     let path = "admissions.held.scheduler.queues[0].can_preempt";
-    // A scheduler's one queue holds its lowest band.
+    // A scheduler's one queue has no queue under it.
     let alone = queue_with(100, right(true));
     assert_eq!(refused_field(&queues(json!([alone]))), bad(path, "true"));
-    // The lower of two queues does too.
-    let lower = queues(json!([queue_with(0, right(true)), queue(100)]));
+    // The lower of two queues has none either, whatever the upper one says
+    // of its own requests.
+    let lower = queues(json!([
+        queue_with(0, right(true)),
+        queue_with(100, reach("always"))
+    ]));
     assert_eq!(refused_field(&lower), bad(path, "true"));
-    // Over another queue's band the word is taken, and written back.
-    let over = queues(json!([queue_with(100, right(true)), queue(0)]));
-    assert!(over.validate().is_ok());
-    assert!(listed(&over)[0].can_preempt);
-    assert!(!listed(&over)[1].can_preempt);
-    assert_eq!(written(&over)[0]["can_preempt"], json!(true));
-    assert_eq!(written(&over)[1].get("can_preempt"), None);
+    // Over a queue that says nothing of its own requests, or `never`, the
+    // word is refused: nobody could be put out. The refusal says so, with
+    // the word to write on the lower queue.
+    for lower in [queue(0), queue_with(0, reach("never"))] {
+        let document = queues(json!([queue_with(100, right(true)), lower]));
+        assert_eq!(refused_field(&document), bad(path, "true"));
+        let refusal = document.validate().expect_err("nobody to put out");
+        let refusal = refusal.to_string();
+        let asked = "a queue under it writes `preemptible: before_first_byte` or `always`";
+        assert!(refusal.contains(asked), "{refusal}");
+        assert!(
+            refusal.ends_with("`can_preempt` alone evicts nobody"),
+            "{refusal}"
+        );
+    }
+    // Over a queue that lets its requests be put out the word is taken,
+    // and each queue writes its own word back.
+    for said in ["before_first_byte", "always"] {
+        let over = queues(json!([
+            queue_with(100, right(true)),
+            queue_with(0, reach(said))
+        ]));
+        assert!(over.validate().is_ok(), "{said}");
+        assert!(listed(&over)[0].can_preempt);
+        assert!(!listed(&over)[1].can_preempt);
+        assert_eq!(written(&over)[0]["can_preempt"], json!(true));
+        assert_eq!(written(&over)[1].get("can_preempt"), None);
+        assert_eq!(written(&over)[0].get("preemptible"), None);
+        assert_eq!(written(&over)[1]["preemptible"], json!(said));
+    }
+    // Any queue under it serves, the lowest of three too.
+    let three = queues(json!([
+        queue_with(100, right(true)),
+        queue(0),
+        queue_with(-51, reach("before_first_byte"))
+    ]));
+    assert!(three.validate().is_ok());
     // Said `false`: taken at the scheduler's lowest band, and not written
     // back.
     let unsaid = queue_with(100, right(false));
     let document = queues(json!([unsaid]));
     assert!(document.validate().is_ok());
     assert_eq!(written(&document)[0].get("can_preempt"), None);
+}
+
+/// A queue says how far a put-out reaches into its own requests:
+/// `never`, `before_first_byte` or `always`. Left out, it is `never`, and
+/// the document writes `never` back nowhere. The word asks no `can_preempt`
+/// of any queue: with no queue over it that holds the right, nobody is put
+/// out. Any other value is no document.
+#[test]
+fn a_queue_says_how_far_a_put_out_reaches_into_its_own_requests() {
+    let unsaid = queues(json!([queue(100)]));
+    assert_eq!(listed(&unsaid)[0].preemptible, QueuePreemptible::Never);
+    let words = [
+        ("never", QueuePreemptible::Never),
+        ("before_first_byte", QueuePreemptible::BeforeFirstByte),
+        ("always", QueuePreemptible::Always),
+    ];
+    for (said, read) in words {
+        let word = json!({ "preemptible": said });
+        let document = queues(json!([queue_with(100, word)]));
+        assert!(document.validate().is_ok(), "{said}");
+        assert_eq!(listed(&document)[0].preemptible, read, "{said}");
+        let back = written(&document)[0].get("preemptible").cloned();
+        let expected = (read != QueuePreemptible::Never).then(|| json!(said));
+        assert_eq!(back, expected, "{said}");
+    }
+    for unknown in [json!("before-first-byte"), json!("sometimes"), json!(true)] {
+        let word = json!({ "preemptible": unknown });
+        let queue = queue_with(100, word);
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
+            "admissions": { "held": scheduled(json!({ "queues": [queue] })) }
+        });
+        let refused = serde_json::from_value::<PolicySpec>(written);
+        assert!(refused.is_err(), "{unknown}");
+    }
 }
 
 /// A queue's reserve runs from 0 to under 1. The document writes a

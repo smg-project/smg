@@ -8,12 +8,21 @@ use std::{cell::Cell, time::Duration};
 
 use smg_worker::identity::basic::Worker;
 
-use super::{super::validated, *};
+use super::{
+    super::{
+        put_out::{put_out, putting_out},
+        validated, FIRST, MODEL,
+    },
+    *,
+};
 use crate::{
     document::spec::AppliedSpec,
-    engine::framework::{
-        admission::booked::tests::charged as kept_words,
-        limits::{Answer, TENANTS},
+    engine::{
+        framework::{
+            admission::booked::tests::charged as kept_words,
+            limits::{Answer, TENANTS},
+        },
+        in_process::tickets::Rooms,
     },
     stages::registry::StageRegistry,
     tracking::lease::{Outcome, TransportClass},
@@ -216,6 +225,315 @@ async fn a_ticket_that_waited_across_a_push_is_given_nothing_back() {
     spent(turned_and_ended(true, good(5, 5)).await, 30.0);
     // A prompt of twenty tokens and an answer of ten: ten beyond the size.
     spent(turned_and_ended(true, good(20, 10)).await, 40.0);
+}
+
+/// A request that is put back states the document that charged it, across
+/// a push too. Its ticket was issued under one document and took its turn
+/// under the next, so its listing keeps the first document. An arrival
+/// with the right puts the request out under the second. The ticket of its
+/// put-back states the first document, as the request's own ticket did:
+/// its good end gives nothing back under the second. The limit's counter
+/// stands at what the six asks were charged: forty-five tokens.
+#[tokio::test]
+async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back() {
+    // Two workers of one send each: the load limit's ceiling is two.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let document = |number: u64| {
+        let mut document = putting_out(sixty(stock("round_robin"), load_limits.clone(), 4));
+        document.generation = number;
+        document
+    };
+    let engine = hosted(&document(1));
+    let issued_under = Rooms::number(&*engine.in_force());
+    let members = PublishedList::new(pool(2));
+    let asked = |priority: i32, body_tokens: u32, ticket: Option<Ticket>| PlaceRequest {
+        body_tokens,
+        ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+    };
+    let place = |priority: i32, body_tokens: u32, ticket: Option<Ticket>| {
+        let request = asked(priority, body_tokens, ticket);
+        engine.preemptible(|| engine.place(&request))
+    };
+    // Two requests of five tokens fill the load limit. One of five and one
+    // of twenty take tickets under the first document.
+    let fitted: Vec<_> = (0..2).map(|_| place(-100, 5, None)).collect();
+    let [opens, ticket] = [5, 20].map(|body_tokens| {
+        let (waits, _) = place(-100, body_tokens, None);
+        let Err(Unplaced::Held(ticket)) = waits.map(|_| ()) else {
+            panic!("the load limit is full: the request takes a ticket");
+        };
+        ticket
+    });
+    let pushed = engine.apply(validated(&document(2)));
+    pushed.expect("a number above the standing");
+    assert_ne!(Rooms::number(&*engine.in_force()), issued_under);
+    drop(fitted);
+
+    // The second document's load limits count no worker until a request
+    // asks a list. So the first ticket's turn comes with nothing booked,
+    // which lists nobody, and its request asks one. The next pass counts
+    // the workers: the second ticket's turn books its part, and its request
+    // is listed where it takes the turn up.
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(opens).await, Turn::Now);
+    let (opened, unlisted) = place(-100, 5, Some(opens));
+    assert!(unlisted.is_none(), "a turn with nothing booked");
+    drop(opened.expect("its turn came"));
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let (turned, turned_wait) = place(-100, 20, Some(ticket));
+    let turned = turned.expect("its turn came");
+    let turned_wait = turned_wait.expect("listed where it takes its turn up");
+    // The other place goes to a request whose host took no wait, and an
+    // arrival with the right puts the listed one out.
+    let plain = asked(-100, 5, None);
+    let plain = engine.place(&plain).expect("room");
+    let (arrival, _) = place(-5, 5, None);
+    let Err(Unplaced::Held(arrived)) = arrival.map(|_| ()) else {
+        panic!("the load limit is full: the arrival takes a ticket");
+    };
+    let Some(Unplaced::Held(back)) = put_out(&turned_wait) else {
+        panic!("the request that took its turn up is put back");
+    };
+
+    // Its host takes the put-back's turn, then stops the request: the room
+    // goes to the arrival, and behind its end to the request put back.
+    let turn = engine.turn(back);
+    drop((turned, turned_wait));
+    assert_eq!(engine.turn(arrived).await, Turn::Now);
+    let (arrival, _) = place(-5, 5, Some(arrived));
+    drop(arrival.expect("its turn came"));
+    engine.sweep(Instant::now());
+    assert_eq!(turn.await, Turn::Now);
+    assert_eq!(
+        engine.tickets.turned_under(back.id, MODEL, FIRST),
+        Some(issued_under),
+        "the document that issued its first ticket"
+    );
+    // A prompt of five tokens and an answer of five: ten under the size.
+    let (again, _) = place(-100, 20, Some(back));
+    let mut again = again.expect("its turn came");
+    again.sent(Side::Single);
+    again.ended(Side::Single, good(5, 5));
+    spent(engine, 45.0);
+    drop(plain);
+}
+
+/// A request that an arrival puts out ahead of its first byte is trued up
+/// once, whichever word its host says first. A request of thirty tokens is
+/// put out, and its worker's answer ends good in that instant. Four hosts
+/// go on from there.
+///
+/// - One tells the good end, reads that no byte may go, and runs the
+///   request again on the ticket of its put-back. The end trues the charge
+///   up, and the ticket says so: its turn takes no word of a charge, and
+///   the second run's end settles nothing.
+/// - One tells a good end that states no count, and runs the request
+///   again. That end has nothing to true the charge up by: the request
+///   keeps its charge, and the second run's end trues it up.
+/// - One asks its wait first, and then tells the good end of the run that
+///   was put out. That end keeps the charge, as a give-up keeps it, and the
+///   second run's end trues it up.
+/// - One keeps the answer: it tells the good end and lets its wait go
+///   unasked. The end trues the charge up, as any end.
+///
+/// Each host is played twice: a run uses ten tokens of the thirty that its
+/// request stated, and then forty. The limit's counter stands each time at
+/// what two other requests used, five and five, and what one run of this
+/// request used. Trued up at both ends, a request that used ten was given
+/// twenty tokens back twice. With a word that takes alone, a second run
+/// behind a trued end was charged the ten over its size once more.
+#[tokio::test]
+async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Host {
+        EndsFirst,
+        EndsUncounted,
+        AsksFirst,
+        Keeps,
+    }
+    let hosts = [
+        Host::EndsFirst,
+        Host::EndsUncounted,
+        Host::AsksFirst,
+        Host::Keeps,
+    ];
+    // What a run states at its good end: ten tokens, or forty.
+    let played = hosts
+        .into_iter()
+        .flat_map(|host| [(host, (5, 5)), (host, (30, 10))]);
+    for (host, (tokens_in, tokens_out)) in played {
+        // The counter behind the one true-up: the other two requests'
+        // ten, and what one run used.
+        let once = 10.0 + f64::from(tokens_in + tokens_out);
+        // Two workers of one send each: the load limit's ceiling is two.
+        let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+        let engine = hosted(&putting_out(sixty(stock("round_robin"), load_limits, 4)));
+        let members = PublishedList::new(pool(2));
+        let place = |priority: i32, body_tokens: u32, ticket: Option<Ticket>| {
+            let request = PlaceRequest {
+                body_tokens,
+                ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+            };
+            engine.preemptible(|| engine.place(&request))
+        };
+        // A request of five tokens and one of thirty fill the load limit.
+        // The second is sent, and an arrival with the right puts it out: it
+        // was placed last.
+        let (stays, stays_wait) = place(-100, 5, None);
+        let (out, out_wait) = place(-100, 30, None);
+        let mut out = out.expect("room");
+        let out_wait = out_wait.expect("a band under the queue is listed");
+        out.sent(Side::Single);
+        let (arrival, _) = place(-5, 5, None);
+        let Err(Unplaced::Held(arrived)) = arrival.map(|_| ()) else {
+            panic!("the load limit is full: the arrival takes a ticket");
+        };
+        spent(engine, 40.0);
+
+        // The worker's answer ends good, and the room goes to the arrival.
+        // The end trues the thirty up, but where the host asked for the
+        // ticket of the put-back first, and where the end states no count.
+        let asked = (host == Host::AsksFirst).then(|| put_out(&out_wait));
+        let stated = if host == Host::EndsUncounted {
+            good(0, 0)
+        } else {
+            good(tokens_in, tokens_out)
+        };
+        out.ended(Side::Single, stated);
+        assert!(!out_wait.first_byte(), "an arrival put it out first");
+        let trued = matches!(host, Host::EndsFirst | Host::Keeps);
+        let stands = if trued { once } else { 40.0 };
+        spent(engine, stands);
+        if host == Host::Keeps {
+            drop(out_wait);
+            spent(engine, once);
+            continue;
+        }
+        let back = asked.unwrap_or_else(|| put_out(&out_wait));
+        let Some(Unplaced::Held(back)) = back else {
+            panic!("a request that sent no byte is put back: {host:?}");
+        };
+        let turn = engine.turn(back);
+        drop(out_wait);
+        assert_eq!(engine.turn(arrived).await, Turn::Now);
+        let (arrival, _) = place(-5, 5, Some(arrived));
+        drop(arrival.expect("its turn came"));
+
+        // The second run ends good, with as many tokens used.
+        engine.sweep(Instant::now());
+        assert_eq!(turn.await, Turn::Now);
+        let (again, _) = place(-100, 30, Some(back));
+        let mut again = again.expect("its turn came");
+        again.sent(Side::Single);
+        again.ended(Side::Single, good(tokens_in, tokens_out));
+        spent(engine, once);
+        drop((stays, stays_wait, out));
+    }
+}
+
+/// A put-back that files no ticket leaves the request's charge to the end
+/// of the run that was put out. The hold is closed here, so the wait of a
+/// request that an arrival put out ends with the refusal: no ticket is
+/// filed, and no second run comes. The worker's answer then ends good,
+/// with ten tokens used of the thirty charged, and that end trues the
+/// charge up. Said ahead of the filing, the ask left the charge to a
+/// second run, and that end kept the thirty.
+#[test]
+fn a_put_back_that_files_no_ticket_leaves_the_charge_to_its_own_end() {
+    // Two workers of one send each: the load limit's ceiling is two.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let engine = hosted(&putting_out(sixty(stock("round_robin"), load_limits, 4)));
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32, body_tokens: u32| {
+        let request = PlaceRequest {
+            body_tokens,
+            ..request(priority, 0, None, WorkerLists::Single(members.lent()))
+        };
+        engine.preemptible(|| engine.place(&request))
+    };
+    let (stays, stays_wait) = place(-100, 5);
+    let (out, out_wait) = place(-100, 30);
+    let mut out = out.expect("room");
+    let out_wait = out_wait.expect("a band under the queue is listed");
+    out.sent(Side::Single);
+    let (arrival, _) = place(-5, 5);
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "the load limit is full: the arrival takes a ticket"
+    );
+    spent(engine, 40.0);
+
+    engine.tickets.close(&*engine.in_force(), Instant::now());
+    let refused = put_out(&out_wait).expect("an arrival put it out");
+    assert!(
+        !matches!(refused, Unplaced::Held(_)),
+        "a closed hold files no ticket: {refused:?}"
+    );
+    out.ended(Side::Single, good(5, 5));
+    spent(engine, 20.0);
+    drop((stays, stays_wait, out, out_wait));
+}
+
+/// No word of a charge is said for a request that no limit of tokens
+/// charged. Its admission states no limit here, and a binding of another
+/// model names an admission that states one, so the document settles
+/// charges. The request is put out, its worker's answer ends good with
+/// its counts, and its host then runs it again. The ticket of the
+/// put-back states the document that listed the request, as any ticket
+/// does. Said trued, it took no word at its turn under a later document
+/// that began to limit the request's admission.
+#[tokio::test]
+async fn a_put_back_that_no_limit_charged_states_the_document_that_listed_it() {
+    // Two workers of one send each: the load limit's ceiling is two.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
+    let mut elsewhere = document.bindings[0].clone();
+    elsewhere.matcher.model = "elsewhere".into();
+    document.bindings.insert(0, elsewhere);
+    let limits = json!({
+        "rate_limits": [{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }],
+    });
+    let limits: Admission = serde_json::from_value(limits).expect("a well-formed admission");
+    document.admissions.insert("limited".to_owned(), limits);
+    document.bindings[0].admission = Some("limited".to_owned());
+    let engine = hosted(&document);
+    let listed_under = Rooms::number(&*engine.in_force());
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32, ticket: Option<Ticket>| {
+        let request = PlaceRequest {
+            body_tokens: 30,
+            ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+        };
+        engine.preemptible(|| engine.place(&request))
+    };
+    let (stays, stays_wait) = place(-100, None);
+    let (out, out_wait) = place(-100, None);
+    let mut out = out.expect("room");
+    let out_wait = out_wait.expect("a band under the queue is listed");
+    out.sent(Side::Single);
+    let (arrival, _) = place(-5, None);
+    let Err(Unplaced::Held(arrived)) = arrival.map(|_| ()) else {
+        panic!("the load limit is full: the arrival takes a ticket");
+    };
+
+    out.ended(Side::Single, good(5, 5));
+    let Some(Unplaced::Held(back)) = put_out(&out_wait) else {
+        panic!("a request that sent no byte is put back");
+    };
+    let turn = engine.turn(back);
+    drop(out_wait);
+    assert_eq!(engine.turn(arrived).await, Turn::Now);
+    let (arrival, _) = place(-5, Some(arrived));
+    drop(arrival.expect("its turn came"));
+    engine.sweep(Instant::now());
+    assert_eq!(turn.await, Turn::Now);
+    assert_eq!(
+        engine.tickets.turned_under(back.id, MODEL, FIRST),
+        Some(listed_under),
+        "the document that listed the request, and no word of a charge"
+    );
+    drop((stays, stays_wait, out));
 }
 
 /// A ticket's turn behind an uncounted pass gives back nothing that
@@ -673,7 +991,7 @@ fn a_second_word_left_with_a_thread_that_took_none_faults_its_decision() {
 fn a_lease_of_a_document_that_settles_and_lists_ends_both() {
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let document = sixty(stock("round_robin"), load_limits, 8);
-    let engine = hosted(&super::super::put_out::putting_out(document));
+    let engine = hosted(&putting_out(document));
     let members = PublishedList::new(pool(2));
     let request = PlaceRequest {
         body_tokens: 40,

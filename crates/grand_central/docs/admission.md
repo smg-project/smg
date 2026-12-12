@@ -13,15 +13,14 @@ What the table still lists is not built.
 | [The sums and the workers that count](#the-sums-and-the-workers-that-count) | One test, each worker by itself: the scheduler holds a request only while every worker of its role is overloaded. Here a load limit is summed over a pool's workers. |
 | [What a load limit is not](#what-a-load-limit-is-not) | "No threshold in a spec" ends. The two overload thresholds become two limits built into `has-capacity`, and a spec may write others. |
 | [A scheduler by band](#a-scheduler-by-band) | A queue's `limit_percent` replaces `reserved_share`, and `starvation_threshold_ms` keeps one job. |
-| The same section, on preemption | A queue's `preemptible` says how far an eviction reaches. An evicted request whose client received nothing is put back in its queue, where main answers 503. |
+| The same section, on preemption | The engine puts an evicted request whose client received nothing back in its queue, but an SMG gateway still answers 503. |
 | [The order inside a band](#the-order-inside-a-band) | The five orders stand, and no order needs `starvation_threshold_ms`. |
 | [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here it does so under a pushed spec alone. |
 | [The SMG gateway](#the-smg-gateway) | The prefill admission does not stay the gateway's. Under a spec the gateway's own prefill admission and decode admission do not apply. |
 | The same section, on its answers | A full queue and a wait that ran out answer 429 by default, and a block `refusal` may state another status. |
 | [The road for the gateway's flags](#the-road-for-the-gateways-flags) | Rows 42 and 43 are replaced: a load limit bounds one worker, the scheduler's queue is the one wait, and a gateway refuses the five flags beside a spec. |
 | The same section, row 44 | The block `overload` leaves a binding, and `refuse_when_all_overloaded` stands on the filter `has-capacity`. |
-| The same section, row 40 | A limit `by: admission` goes with the word `by`. A limit that writes `shared: true` caps all tenants together. |
-| [Count-only](#count-only) | The key `mode` goes from a scheduler and from a rate limit: what is written is enforced. |
+| [Count-only](#count-only) | A scheduler that is written holds requests. Rate limits keep their own `mode`. |
 | [What can go wrong](#what-can-go-wrong) | The second wait, for a prefill slot, goes with those flags. |
 | [Decisions for the maintainer](#decisions-for-the-maintainer) | The rows above turn decisions of that list, among them 2, 12, 13, 14, 26, 31, 34, 42, 43, 44 and 57. |
 
@@ -823,12 +822,13 @@ Decision 57 gave the block these three parts.
 
 | In the gateway's priority scheduler | The word, in a queue of `scheduler.queues` | Bounds | Default |
 |---|---|---|---|
-| A class, by `X-SMG-Priority`. | `priority` is the highest number the queue holds, of the band after the cap. The spec's `view.priority` names the header. | A signed 32-bit integer that no other queue of the scheduler states. | Unset: the top queue, holding every priority above the others (one queue at most) |
-| `queue_size` | `size`: the most tickets of the queue's bands in one host. | 1 to 65535, and at most the scheduler's `size` where one is written. | Required |
+| A class, by `X-SMG-Priority`. | `priority` is the highest band the queue holds after the tenant's cap. The spec's `view.priority` names the header. | A signed 32-bit integer that no other queue of the scheduler states. | Unset: the top queue, holding every priority above the others (one queue at most) |
+| `queue_size` | `size`: the most tickets of the queue's bands in one host, but for a request that is put back. | 1 to 65535, and at most the scheduler's `size` where one is written. | Required |
 | `queue_timeout_secs` | `timeout_ms`: the longest a ticket of those bands waits. | 1 to 3599999. | Required |
 | `reserved_floor`, `reserved_per_slot` | `reserved_share`: the share of every load limit's ceiling that lower bands leave free, but for a starved ticket. | 0 to under 1. A scheduler's shares sum under 1. Above 0 only where another queue's band lies under the queue. | 0 |
 | `starvation_threshold_secs` | `starvation_threshold_ms`: the age at which the queue's first ticket is tried first. | 1 to under the queue's `timeout_ms`. | Unset: no ageing |
-| `can_preempt` | `can_preempt`: an arrival of the queue's bands that would wait may put one placed request of a lower band out. | Yes or no. Yes only where a held band lies under the queue. | No |
+| `can_preempt` | `can_preempt`: an arrival of the queue's bands that would wait may put one placed request of a lower band out. | Yes or no. Yes only where a queue under it writes `preemptible: before_first_byte` or `always`. | No |
+| No counterpart. | `preemptible`: how far a put-out reaches into the queue's own placed requests. | `never`, `before_first_byte` or `always`. | `never` |
 | `tenant_policies`, and the default class bound | `tenants.ID.max_priority` caps the request's band. | A signed band, with up to 65,536 named ids plus `"*"`. | The cap under `"*"`, else `view.priority.default` |
 
 | Word | What the engine keeps | What a request pays | What a controller does for a fleet |
@@ -838,14 +838,17 @@ Decision 57 gave the block these three parts.
 | `reserved_share` | One factor for each level of reserve, nine at the most, fixed where the spec is applied. A load limit's crossing is kept by level. | One multiply at each load limit, for a band under a reserve; a band above every reserve multiplies nothing. Without the word, a passing request is tested for nothing. | A band's ceiling is one number for the fleet. With no controller each gateway takes it inside its `share`. |
 | `starvation_threshold_ms` | Nothing more: a ticket keeps its arrival. | For each queue that ages: one read of the order and one compare of its first ticket's age, where an order is woken or a request arrives behind a ticket. | It ages a ticket by its own clock, from the ticket's filing. |
 | `max_priority` | A cap by tenant. | One lookup to cut the requested band before matching. | It cuts the number its gateway sends. |
-| `can_preempt` | A list, by band, of the placed requests that have sent no byte, for the bands under a queue with the right. | One listing and one un-listing for a request that may be put out. An arrival that would wait reads the counts, and looks at 32 requests at the most. | It chooses among its leases, and tells the gateway that holds the one it names. |
+| `can_preempt` | A list, by band, of the placed requests that may be put out, for the bands under a queue with the right. | One listing and one un-listing for a request that may be put out. An arrival that would wait reads the counts, and looks at 32 requests at the most. | It chooses among its leases, and tells the gateway that holds the one it names. |
+| `preemptible` | One word for each queue: how far a put-out reaches into its requests. | Nothing more. Under `before_first_byte` a request leaves the list at its first byte, and under `always` it stays listed. | It keeps `never`, and reads `always` as `before_first_byte`. |
 
 - **A band with no queue** is never held: its request passes the step.
   A queue that states its `size` and `timeout_ms` alone reserves nothing and does not age.
-  The scheduler's cap still bounds the tickets of all its queues together.
+  The scheduler's cap still bounds the tickets of all its queues together, but for the ticket of a request that is put back.
 
 - **What the engine keeps of a queue.**
   One queue is the hold itself: the one that reserves nothing, states no threshold, is `fifo` and has the cap as its `size`, with the longest wait among such queues.
+  Such a queue states no `can_preempt`, and no put-out reaches its requests.
+  Its `preemptible` is `never`, or no queue over it states `can_preempt` under `enforce`.
   Every other queue is an entry of the hold, with its own words.
 
 - **A scheduler of one queue** with its priority, its `size` and its `timeout_ms` alone, under no larger cap, keeps no entry.
@@ -900,10 +903,12 @@ Decision 57 gave the block these three parts.
 
 - **Preemption** is a queue's `can_preempt`.
   An arrival of the queue's bands that would take a ticket may put one placed request of a lower band out.
-  The priority scheduler cancels a lower class's request that has sent no byte, and this is its twin.
+  The lower queue says how far that reaches, by its `preemptible`.
+  The priority scheduler cancels a lower class's request that has sent no byte.
 
-- **A victim** is a placed request of the arrival's admission and model, of a band under the arrival's queue, that has sent no byte of its answer.
+- **A victim** is a placed request of the arrival's admission and model, of a band under the arrival's queue, that its own queue's `preemptible` lets be put out.
   Its part is at least what the arrival lacks on each load limit: the use and the arrival's part, less its band's ceiling.
+  A request whose band has no queue, or whose queue says `never`, is never put out.
 
 - **With `share` under 1** the arrival can also lack room in its gateway's part: its gateway's other requests, less that part.
   A victim's part is then at least the larger of the two lacks.
@@ -911,10 +916,12 @@ Decision 57 gave the block these three parts.
 - A request whose ticket took its turn starved is never put out.
   It has waited its queue's threshold, and ageing gave it that turn.
 
-- **The choice** is the lowest band's request that was placed last, among 32 looked at.
-  An arrival looks once, right behind its ticket's filing in the same ask, and only where its ticket stands first in its order.
+- **The choice** is a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
+  Inside a queue the number of a request's band plays no part.
 
-- The 32 are read from the lowest bands up and from the newest, and a request that left meanwhile counts among them.
+- An arrival looks once, right behind its ticket's filing in the same ask, and only where its ticket stands first in its order.
+
+- The 32 are read from the lowest queue up and from the newest, and a request that left meanwhile counts among them.
   An arrival tries one request: where its first byte or its end comes first, nobody is put out.
 
 - **The room is not kept for the arrival.**
@@ -973,12 +980,56 @@ Decision 57 gave the block these three parts.
 
 - **A host consents.**
   Only a request whose host waits for the word can be put out, and that host says the first byte of the answer.
-  One mark settles the two: a request that sent a byte first is never put out.
+  One mark settles the two: under `before_first_byte` a request that sent a byte first is never put out.
+  Under `always` it stays listed behind that byte, for as long as its host keeps the wait.
 
 - A host that waits and never says the first byte can have an answer cut.
 
-- **The victim's host** ends its call to the worker and ends the request as one that it gives up: no new reason is told.
-  Its refusal reads `preempted`, with a hint of one second.
+- **The victim's host** ends its call to the worker and ends the placement, as it ends any request that it gives up.
+  What its wait ended with says how it goes on.
+
+- **A request put out ahead of its first byte is put back.**
+  Its host's wait ends with a ticket, which stands first among the waiting requests of its queue.
+  No ticket of its queue passes it.
+  The host takes the ticket's turn and places the request again, and the client hears nothing of it.
+
+- The ticket of a put-back is filed over the queue's `size` and the scheduler's cap.
+  Its longest wait is the queue's `timeout_ms` under the spec in force, less what the request waited on a ticket before.
+
+- Where that wait runs out the request gets its queue's refusal, answered by the scheduler's own status.
+  A put-back reads no `refusal` block yet, so a block that the scheduler writes does not answer it.
+
+- A request that was put back is not put out again.
+  Its host takes the turn while it still keeps the wait: a wait let go ahead of that gives the ticket up.
+
+- A request that is put back is trued up once by its rate limits.
+  Where the ticket was filed first, the second run's end trues the charge up.
+
+- Where the ticket was filed first, the first run's end moves an estimate's cached part to the uncached budget.
+  So does a release or a failed end told ahead of the filing.
+
+- The second run is trued up as any ticket's turn is.
+  Its word names every limit of tokens of the admission, also one in `count-only` that had no room and took nothing.
+  A second run that used less than its size gives such a limit the difference back.
+
+- A request that states no size is charged the answer of one run alone.
+  That is its second run's, or its first run's where that run's good end stated a count ahead of the filing.
+
+- A single request's good end told ahead of that filing trues the charge up where it states a count.
+  The second run then charges nothing more.
+  A good end that states no count moves nothing, as under any request, and leaves the charge to the second run.
+
+- One second run is the exception: a call that decides again behind a pick it gave up.
+  Its end takes what the run used beyond the request's size, also where the first run's end trued the charge up.
+
+- A put-back that files no ticket leaves the charge to the end of the run that was put out.
+
+- A pair's charge ends untrued at the first end of a side.
+  A second run trues it up, and a kept answer stays charged the size it stated.
+
+- **A request put out behind its first byte ends**, which a queue's `always` alone allows.
+  Its host's wait ends with the refusal `preempted`, with a hint of one second, and the host ends the stream with an error.
+  The wait ends so too where the engine can file no ticket for a put-back.
 
 - **An SMG gateway** answers as its priority scheduler does: 503, `Retry-After: 1` and `X-SMG-Preempted: true`, under the code `policy_preempted`.
   It consents for a request's first placing call that places, under its handler's watch.
@@ -991,8 +1042,10 @@ Decision 57 gave the block these three parts.
   A pair stands listed until the first end of either side: from there it runs on, and nobody puts it out.
 
 - **Under a controller** the controller names one of its leases to the gateway that holds it, by the wire's `Preempt`.
-  It knows no lease's first byte, so it names the lowest band's request that was sent last.
+  It knows no lease's first byte, so it names the lowest queue's request that was sent last.
   Where that one has sent a byte, nobody is put out.
+  A queue's `never` holds there, and its `always` reads as `before_first_byte`.
+  A request that a controller's answer placed is not put back: its wait ends with `preempted`.
 
 - **Under `count-only`** nobody is put out, and nothing counts for the word.
 
@@ -1625,7 +1678,7 @@ A flag passes three steps, each in a release of its own:
 | 37 | The priority scheduler: `--priority-scheduler-enabled` and its three other flags. | An admission whose `scheduler` holds every band by its `queues`, and the section `tenants`. | A floor. Preemption of [some kinds of request](hold-low-priority-requests.md#which-requests-it-holds); no case yet on `epd` or under a controller. A request parked with its body unread. More than 65,536 tenant ids. | Step 1 with piece 5, by decision 18. Step 2 once pieces 5 and 8 have run in a cluster. Step 3 once no engine-off gateway needs it. |
 | 38 | The request queue: `--queue-size`, and the first job of `--queue-timeout-secs`. | None. The queue waits for a permit of one process. | | It stays, beside `--max-concurrent-requests`. |
 | 39 | The bound ahead of selection: the second job of `--queue-timeout-secs`, in the gRPC router alone. | None. A queue's `timeout_ms` bounds a ticket's wait, which is another clock. | See a gateway's own lag: no load limit reads tokenization, or a wait for a controller's answer. | It stays the gateway's own, under a flag name of its own whose default is the old flag's value. |
-| 40 | A process's rate: `--rate-limit-tokens-per-second`. | The nearest is a limit `by: admission`, from [the rate limit's page](rate-limit.md): a minute's budget, with `burst_s` for what passes at once. | A second's rate whose burst is a bound on requests in flight, for one process. | It stays. |
+| 40 | A process's rate: `--rate-limit-tokens-per-second`. | A [rate limit](rate-limit.md) with `shared: true` gives the admission one budget per minute. Its `burst_s` bounds what passes at once. | A second's rate whose burst is a bound on requests in flight, for one process. | It stays. |
 | 41 | The tenant rate limiter: `--tenant-rate-limit-enabled` and `--tenant-rate-limit-config`. | An admission's `rate_limits`. | Amounts of their own for any number of tenants. A model's rule on a tenant's budget. | It stays. The row is put again once the spec's limit has run beside it. |
 | 42 | The prefill admission: `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`. | The filter `has-capacity` reads it, and a load limit bounds the pool. | Bound each worker: a load limit sums a pool. Hold a request for one worker's slot. | It stays until a load limit can bound one worker, which is a design of its own. |
 | 43 | A decode worker's rooms: `--pd-admission-wait-secs`, and `--disable-pd-admission`, which leaves admission to the decode engine. | The filter `has-room` reads them. | Claim a room, and wait for one. | They stay, with the row above. |
@@ -1697,7 +1750,7 @@ A spec lists at most 16, so no label is folded.
 | `smg_policy_admission_wait_seconds{admission}` | How long a ticket waited, as a histogram. |
 | `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}` | A load limit's use over its ceiling, in one model's pool. At 1 the load limit is crossed. An encoders' load limit that closes nothing reads 0. |
 | `smg_policy_admission_load_limit_workers{admission,model,load_limit}` | The workers the load limit counts in that pool. Zero says its reports are stale, or that the encoders' pool has no list with a worker. |
-| `smg_policy_admission_preempted_total{admission,band,by_band}` | Placed requests that an arrival put out ahead of their first byte: `band` is the request's own, `by_band` the arrival's. |
+| `smg_policy_admission_preempted_total{admission,band,by_band}` | Placed requests that an arrival put out, whether they were put back or ended: `band` is the request's own, `by_band` the arrival's. |
 | `smg_policy_tenant_priority_cut_total` | Every spec that states or reads priority shows this [unlabelled count](metrics.md#a-tenants-highest-band) of requests the engine lowered to their tenant's cap at their first decision. |
 
 - `band` labels the cut number as `200`, `100`, `0`, `-100` or `other`.
@@ -1710,6 +1763,9 @@ A spec lists at most 16, so no label is folded.
 - `aged` is a starved ticket's turn that an ask took up, in the place of `turn`.
   One that no ask takes up ends `abandoned`, and the close counts one that stands as `closed`.
   The row is written for an admission whose queues age, or whose name counted one.
+
+- A request that an arrival put out counts once among the put-out requests, whether it is put back in its queue or ends.
+  No label tells the two apart, so a counted request may never have been refused.
 
 - The counter of cut requests counts each once, at its first decision.
   In a host's own process a retry, a stated ticket, an ask made again and a pair's decode decided again count nothing.
@@ -1792,7 +1848,7 @@ Log lines come at an edge, and none at a request:
 | One request is larger than a load limit's whole ceiling. | It fits under the ceiling, at or under the `reopen` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait. |
 | One request is larger than its band's ceiling under a reserve, and no larger than the load limit's. | Under `enforce` it waits at its band's head, with those behind it, for a larger pool, its entry's threshold or its ticket's end. Under `count-only` it counts as `would-hold`. |
 | A request waits twice: for its turn, then for a prefill slot. | Each wait has its own bound. A load limit that closes before the slots fill keeps the second wait short. |
-| A long request that was just placed still runs when pressure rises. | By design, once it has sent a byte of its answer. Before that a queue's `can_preempt` may put it out, where its host takes the wait. |
+| A long request that was just placed still runs when pressure rises. | By its queue's `preemptible`. Under `before_first_byte` it runs on once it has sent a byte. Under `always` a queue's `can_preempt` may still put it out, where its host keeps the wait. |
 | The controller is late, gone or replaced. | With no answer the gateway holds a held band's request, keeps an ask that is out, and asks again where none is. Other bands are placed as today. |
 | A turn is never taken up. | Its bound is a lease's dispatch deadline. Then the ticket ends and its booking is freed. |
 | A spec is pushed while tickets wait. | [A ticket's life](#a-tickets-life) says each case. A push that ends a hold releases what it held, at once. |
@@ -2355,6 +2411,7 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
 34. Preemption before the first byte.
     Recommended: a queue's `can_preempt`, as the priority scheduler's: an arrival that would wait puts one placed request of a lower band out.
     It takes the wire's reserved `Preempt`, a host's word of the first byte, and a refusal of its own.
+    The target design turns it: a lower queue's `preemptible` says how far it reaches, and a request that sent no byte is put back.
 
 35. The word `order`, in a queue of `scheduler.queues`.
     Recommended: yes, with `fifo` as its default.
@@ -2575,7 +2632,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 9, 11, 12 and 13 are 
 
 ## Out of scope
 
-- Putting out a request that has sent a byte of its answer.
+- Pausing a request at its worker and resuming it.
   `admission.eviction` stays reserved.
 
 - A rate limit in a spec.
