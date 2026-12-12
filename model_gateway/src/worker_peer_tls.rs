@@ -20,7 +20,8 @@
 //! probes that pass put it back. A worker whose health checks are off has
 //! no probe: it is dialled here instead, at each change of the rules and at
 //! its health check interval, and the first handshake that passes puts it
-//! back ([`readmit`]). A model left with no worker for this reason answers
+//! back (`readmit`), whatever its engine answers: it was in service
+//! unasked before. A model left with no worker for this reason answers
 //! 503 `no_trusted_workers`.
 
 use std::{
@@ -32,7 +33,10 @@ use openai_protocol::worker::WorkerStatus;
 use smg_grpc_client::{require_tls, set_tls_dial, unset_tls_dial, TLS_ALPN};
 use smg_peer_tls::{Names, PeerTrust, Watch, POST_QUANTUM};
 use smg_worker::{
-    identity::url_door::{set_door_settings, unset_door_settings},
+    identity::{
+        basic::Worker,
+        url_door::{set_door_settings, unset_door_settings},
+    },
     registry::WorkerId,
 };
 use tokio::{runtime::Handle, sync::Notify, time::sleep};
@@ -181,7 +185,7 @@ fn demote_refused(registry: &Arc<WorkerRegistry>, changed: &Arc<Notify>) {
         runtime.spawn(readmit(
             Arc::downgrade(registry),
             id,
-            revision,
+            Arc::downgrade(&worker),
             Arc::clone(changed),
             every,
         ));
@@ -193,12 +197,14 @@ fn demote_refused(registry: &Arc<WorkerRegistry>, changed: &Arc<Notify>) {
 /// at each change of the rules and every `every`, under the rules in use,
 /// and the first handshake that passes makes it ready again.
 ///
-/// The wait ends with the worker: once it is gone, replaced (another
-/// `revision`), or moved by anyone else to another status.
+/// The wait ends with the worker `demoted`: once it is gone, another is
+/// laid in its place, or anyone else moved it to another status. The
+/// worker is known by itself and not by its revision, which the mesh
+/// raises in place for a worker that goes on as it is.
 async fn readmit(
     registry: Weak<WorkerRegistry>,
     id: WorkerId,
-    revision: u64,
+    demoted: Weak<dyn Worker>,
     changed: Arc<Notify>,
     every: Duration,
 ) {
@@ -207,35 +213,68 @@ async fn readmit(
             () = changed.notified() => {}
             () = sleep(every) => {}
         }
-        let Some(registry) = registry.upgrade() else {
+        let (Some(registry), Some(worker)) = (registry.upgrade(), demoted.upgrade()) else {
             return;
         };
-        let Some(worker) = registry.get(&id) else {
-            return;
-        };
-        if worker.revision() != revision || worker.status() != WorkerStatus::NotReady {
+        let stands = registry
+            .get(&id)
+            .is_some_and(|standing| Arc::ptr_eq(&standing, &worker));
+        if !stands || worker.status() != WorkerStatus::NotReady {
             return;
         }
         // The health check of a refused worker dials, whatever its
-        // settings, and a dial that passes clears the refusal.
-        if worker.check_health_async().await.is_err() || worker.peer_refusal().is_some() {
-            continue;
+        // settings, and a dial that passes clears the refusal. What the
+        // engine answers is not asked: the worker's health checks are off,
+        // and it was in service unasked until the rules refused it.
+        let _ = worker.check_health_async().await;
+        match put_back(&registry, &id, &worker) {
+            Dialled::PutBack => {
+                info!(
+                    worker = worker.redacted_url(),
+                    "the worker's certificate passes the rules of grpcs:// workers again: \
+                     it is back in service"
+                );
+                return;
+            }
+            Dialled::Moved => return,
+            Dialled::Waits => {}
         }
-        // The status is read again under the worker's lock: a writer that
-        // moved the worker while it was dialled keeps its word.
-        let put_back = registry.apply_if_revision(&id, revision, |worker| {
-            let waits = worker.status() == WorkerStatus::NotReady;
-            ((), waits.then_some(WorkerStatus::Ready))
-        });
-        if matches!(put_back, Some(((), Some(_)))) {
-            info!(
-                worker = worker.redacted_url(),
-                "the worker's certificate passes the rules of grpcs:// workers again: \
-                 it is back in service"
-            );
-        }
-        return;
     }
+}
+
+/// What a dial of [`readmit`] left of its worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialled {
+    /// A handshake passed: the worker is ready again.
+    PutBack,
+    /// This side still refuses the worker's certificate: it waits.
+    Waits,
+    /// The worker is no longer this wait's: gone, replaced, or moved by
+    /// anyone else to another status.
+    Moved,
+}
+
+/// Makes `worker` ready again if it still waits for that and this side no
+/// longer refuses its certificate.
+///
+/// Both are read under the worker's lock. A read of the files that refused
+/// the worker while it was dialled wrote the refusal before it looked at
+/// the worker's status ([`demote_refused`]): the refusal is seen here and
+/// the worker waits on, or the worker is ready by then and that read takes
+/// it out again.
+fn put_back(registry: &WorkerRegistry, id: &WorkerId, worker: &Arc<dyn Worker>) -> Dialled {
+    // By the revision of now. One raised between this read and the lock
+    // makes this step none, and the next round takes it.
+    let applied = registry.apply_if_revision(id, worker.revision(), |standing| {
+        if !Arc::ptr_eq(standing, worker) || standing.status() != WorkerStatus::NotReady {
+            return (Dialled::Moved, None);
+        }
+        match standing.peer_refusal() {
+            Some(_) => (Dialled::Waits, None),
+            None => (Dialled::PutBack, Some(WorkerStatus::Ready)),
+        }
+    });
+    applied.map_or(Dialled::Waits, |(dialled, _)| dialled)
 }
 
 #[cfg(test)]
