@@ -1898,10 +1898,9 @@ mod tests {
         assert_eq!(tensor.as_slice().unwrap(), expected.as_slice().unwrap());
     }
 
-    /// The checkpoint's `preprocessor_config.json` the reference ran with.
-    /// Writes `batch` once through LLaVA-NeXT's `preprocess_wire` and twice
-    /// through `preprocess` and the write, in every float dtype, and holds the
-    /// two to the same bytes and the same outputs around them.
+    /// Writes `batch` in one pass through LLaVA-NeXT's `preprocess_wire` and
+    /// in two through `preprocess` and the write, in every float dtype, and
+    /// holds the two to the same bytes and the same outputs around them.
     fn assert_the_next_wire_is_the_written_tensor(
         processor: &LlavaNextProcessor,
         batch: &[&DynamicImage],
@@ -2085,6 +2084,7 @@ mod tests {
         );
     }
 
+    /// The checkpoint's `preprocessor_config.json` the reference ran with.
     fn reference_config() -> PreProcessorConfig {
         PreProcessorConfig::from_json(
             r#"{"crop_size": {"height": 336, "width": 336}, "do_center_crop": true,
