@@ -707,8 +707,8 @@ pub struct RouterConfig {
     /// Central.
     #[serde(skip)]
     pub policy_spec: Option<PolicySpec>,
-    /// The Grand Central controller this gateway is under: the address of
-    /// the controller's gateway listener, as `host:port`. The gateway
+    /// The controller's gateway listeners as a comma-separated list of
+    /// `host:port` addresses in the order to try them. The gateway
     /// follows the controller's worker list in place of workers of its own.
     /// Requires Grand Central.
     #[serde(default, skip_serializing_if = "Option::is_none")]
