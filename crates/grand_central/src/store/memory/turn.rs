@@ -44,7 +44,7 @@ use std::{
             fence, AtomicBool, AtomicU64, AtomicUsize,
             Ordering::{Relaxed, SeqCst},
         },
-        Arc,
+        Arc, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -71,8 +71,8 @@ use crate::{
 /// before the frame (both sides), what the frame said, and the decider
 /// whose file the lease is on, where the store's host named its deciders.
 /// A controller's notifier holds the replica's worker objects.
-pub(super) type Notifier<Store, World> =
-    Box<dyn Fn(&Store, &World, &Sides, Said, Option<DecisionSlot>) + Send + Sync>;
+type Notifier =
+    Arc<dyn Fn(&MemoryStore, &StoreSnapshot, &Sides, Said, Option<DecisionSlot>) + Send + Sync>;
 
 /// One load of the store's world for a run of notifications (the frames an apply finds in the
 /// ring, the leases an issue ends, the leases a sweep ends in a file), loaded at the run's first
@@ -594,9 +594,12 @@ const FULL_RING_SLEEP: Duration = Duration::from_micros(50);
 /// panicked: a streak of faults writes one line.
 const STREAK: u64 = 1 << (u64::BITS - 1);
 
-/// The store's files of leases, one per decider.
+/// The store's files of leases, one per decider, and the notifier the
+/// engine hears their events through.
 pub(super) struct Files {
     files: Box<[File]>,
+    /// The controller's notifier, given once.
+    notifier: OnceLock<Notifier>,
     /// The lifecycle calls that panicked, below a bit ([`STREAK`]) that says the last call did
     /// ([`MemoryStore::lifecycle_faults`]).
     faults: AtomicU64,
@@ -608,12 +611,14 @@ impl Files {
     pub(super) fn one(leases: Leases) -> Self {
         Self {
             files: Box::new([File::new(leases, None)]),
+            notifier: OnceLock::new(),
             faults: AtomicU64::new(0),
         }
     }
 
     /// One file per decider, each over the leases `leases` makes: a host
-    /// names [`DecisionSlot::COUNT`] deciders at most. The fault count carries over.
+    /// names [`DecisionSlot::COUNT`] deciders at most. The notifier and the
+    /// fault count of the files `before` carry over.
     pub(super) fn of(deciders: usize, before: &Self, leases: impl Fn() -> Leases) -> Self {
         let names = 0..=u8::MAX;
         let files = names
@@ -622,6 +627,7 @@ impl Files {
             .collect();
         Self {
             files,
+            notifier: before.notifier.clone(),
             faults: AtomicU64::new(before.faults.load(Relaxed)),
         }
     }
@@ -679,7 +685,7 @@ impl MemoryStore {
             + Sync
             + 'static,
     ) -> bool {
-        self.notifier.set(Box::new(notifier)).is_ok()
+        self.files.notifier.set(Arc::new(notifier)).is_ok()
     }
 
     /// A lifecycle call the controller made for a lease panicked and was
@@ -719,7 +725,7 @@ impl MemoryStore {
     /// Notifies the engine of what `said` did to the lease as `found` held
     /// it, on the file at `at`: under `world` and the file's decider's name.
     pub(super) fn tell(&self, at: usize, world: &StoreSnapshot, found: &Sides, said: Said) {
-        if let Some(tell) = self.notifier.get() {
+        if let Some(tell) = self.files.notifier.get() {
             tell(self, world, found, said, self.files[at].name);
         }
     }

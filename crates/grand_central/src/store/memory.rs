@@ -83,8 +83,8 @@ pub struct MemoryStore {
     /// The world's write side: every world is built and published under it, so deciders see
     /// worlds in build order. Taken last: the workers lock, then health, then this.
     loads: Mutex<Loads>,
+    /// The lease files, one per decider, each behind its turn ([`turn`]).
     files: turn::Files,
-    notifier: OnceLock<turn::Notifier<Self, StoreSnapshot>>,
     /// The leading term's counter blocks, each block's file, and the tables
     /// kept for terms that led ([`blocks`]): how a lease id names its file.
     blocks: Blocks,
@@ -169,7 +169,6 @@ impl MemoryStore {
             health: Mutex::default(),
             loads: Mutex::new(Loads { writer }),
             files: turn::Files::one(leases),
-            notifier: OnceLock::new(),
             blocks: Blocks::default(),
             world,
             counted: OnceLock::new(),
@@ -3672,7 +3671,12 @@ impl MemoryStore {
         }
     }
 
-    /// Only the current issue may return the side to chosen and tell the engine of its release.
+    /// Applies the take-back of `issue` handed to the file at `at`
+    /// ([`Self::hand_taken_back`]) or made by its decider
+    /// ([`Self::unissue_decode`]). Where that issue of the decode side
+    /// under `key` is still current, the side returns to chosen and the
+    /// engine hears the decode side's release under `reason`: `true`.
+    /// Where the side moved since, nothing moves and nothing is notified.
     #[cfg(feature = "controller")]
     #[cold]
     fn apply_taken_back(
@@ -3692,7 +3696,12 @@ impl MemoryStore {
         true
     }
 
-    /// A decider takes back its own unsent answer under the same rule as the stream.
+    /// Undoes `issue`, an issue of the decode side of `gateway`'s lease
+    /// `lease` whose answer does not leave: the side returns to how the
+    /// issue found it, its booking is freed, and the engine hears the
+    /// side's release under `reason` as a take-back the stream hands
+    /// would tell it. `false`, with nothing moved, where the side moved
+    /// since or another thread is at work at the file.
     #[cfg(feature = "controller")]
     #[cold]
     pub(crate) fn unissue_decode(
@@ -3900,8 +3909,9 @@ impl MemoryStore {
     /// The store with one lease file per decision slot, for a caller that
     /// decides on `deciders` named threads ([`crate::engine::DecisionSlot`]):
     /// each slot issues into its own file under its own turn, and a lease's
-    /// events are notified under its file's decider's name. The new files start empty
-    /// under the store's term. The store keeps its notifier and fault count.
+    /// events are notified under its file's decider's name. The files start
+    /// empty, under the store's term, and keep the store's engine notice and
+    /// fault count.
     ///
     /// # Panics
     ///
