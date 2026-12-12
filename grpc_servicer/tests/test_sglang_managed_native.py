@@ -1054,6 +1054,15 @@ def test_managed_launcher_inherits_warmup_env_and_plans_text_only_stand_in(monke
     if role == "prefill":
         assert len(plan.steps) == 1
         assert [req.data_parallel_rank for req in plan.steps[0].requests] == [0, 1]
+        # Opting into SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP adds the admission-step shape.
+        monkeypatch.setattr(rust, "prepare_model_metadata", lambda _args: None)
+        monkeypatch.setenv(rust.PREFILL_STEP_ENV, "on")
+        managed.prepare(args)
+        opted_inputs = managed.warmup_inputs(args, facts)
+        assert opted_inputs.prefill_only_step is True
+        opted_plan = plan_warmup(opted_inputs, level="fast", nonce="abcd1234")
+        assert [s.name for s in opted_plan.steps] == ["prefill 8 tokens", "prefill 2048 tokens"]
+        assert all([r.data_parallel_rank for r in s.requests] == [0, 1] for s in opted_plan.steps)
     else:
         assert any(step.kind == "decode" for step in plan.steps)
         assert any(step.kind == "prefill" for step in plan.steps)

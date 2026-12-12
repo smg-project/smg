@@ -21,7 +21,8 @@ flips, so the first-time costs are paid while nothing is routed here:
   (:attr:`WarmupInputs.prefill_only`: the prefill side of a disaggregated
   pair, whose decode steps are its peer's): there the staircase would warm
   nothing and only hold a window's worth of transfers and their KV at once,
-  and such an engine's plan is one request (below);
+  and such an engine's plan keeps to one small request per rank (plus an
+  optional admission-step shape when opted in; below);
 - the **prefill ladder**: one request per prefill length class the admission
   step admits (every :data:`PREFILL_CLASS_TOKENS`-token class up to the
   step's token budget at the ``full`` level; the engine tuners' coarser
@@ -232,12 +233,12 @@ class WarmupInputs:
     #: batch of its own ever decodes here, and every warm-up request it
     #: takes is a stand-in transfer whose slots an engine release has been
     #: seen not to give back: a ladder of them, one at a time, ran a
-    #: side's pool dry before its top. So such an engine's plan is one request
-    #: of the smallest shape per rank (the first forward and the transfer
-    #: path are paid before the health flips; nothing more is held), plus
-    #: the media step's one request per rank when the engine module asks
-    #: for one, and the length classes are paid by the first request of
-    #: each during serving, as the engine's own warm-up leaves them.
+    #: side's pool dry before its top. So by default such an engine's plan is
+    #: one request of the smallest shape per rank (the first forward and the
+    #: transfer path are paid before the health flips; nothing more is held),
+    #: plus the media step's one request per rank when the engine module asks
+    #: for one. Setting :attr:`prefill_only_step` adds one admission-step
+    #: shape per rank on releases known to free stand-in KV slots.
     prefill_only: bool = False
     #: Whether the plan carries one request with one media item through the
     #: engine's media path (after the second pass, before the chunk
@@ -245,6 +246,14 @@ class WarmupInputs:
     #: request pays a first-use cost no text request reaches, and its wire
     #: builds that request.
     media_leg: bool = False
+    #: Whether a :attr:`prefill_only` plan appends a second prefill shape at
+    #: the admission step (clamped to the usable context, omitted when it
+    #: fits the smallest shape): off by default so engine releases that retain
+    #: stand-in transfer KV keep holding at most one small request per rank;
+    #: opted in by an engine module to pay the admission step's own shape
+    #: (the eager large-chunk path when the step sits above the engine's
+    #: prefill graph-capture cap) before SERVING.
+    prefill_only_step: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -333,7 +342,7 @@ class WarmupPlan:
                 if self.inputs.lone_leg_bootstrap
                 else ""
             )
-            + (", one request: this engine runs prefill alone" if self.inputs.prefill_only else "")
+            + (", this engine runs prefill alone" if self.inputs.prefill_only else "")
         )
 
 
@@ -454,6 +463,15 @@ class _Requests:
         )
 
 
+def _prefill_step(requests: _Requests, ranks: tuple[int | None, ...], length: int) -> WarmupStep:
+    """One one-token prefill request of ``length`` tokens, on every rank."""
+    return WarmupStep(
+        name=f"prefill {length} tokens",
+        kind="prefill",
+        requests=tuple(requests.one(length, 1, rank) for rank in ranks),
+    )
+
+
 def _media_step(requests: _Requests, ranks: tuple[int | None, ...]) -> WarmupStep:
     """One item through the engine's media path, on every rank: its first-use
     cost is the media path's own, which no text shape reaches."""
@@ -484,8 +502,11 @@ def plan_warmup(
     rank and every prefill shape goes to every rank at once, each request
     pinned to its rank. An engine that runs prefill alone
     (``inputs.prefill_only``) gets neither the staircase nor the ladder: its
-    plan is one request of the smallest shape per rank, and the media step
-    when the inputs ask for one. ``nonce`` (:func:`draw_nonce`) marks every
+    plan is one request of the smallest shape per rank (clamped to the
+    admission step), plus a second shape at the admission step when
+    ``inputs.prefill_only_step`` is set and the step exceeds the smallest
+    shape, and the media step when the inputs ask for one. ``nonce``
+    (:func:`draw_nonce`) marks every
     request id as this process's own, the mark the servicer constructed with
     it admits while it holds readiness."""
     if level not in LEVELS:
@@ -510,18 +531,17 @@ def plan_warmup(
     )
 
     if inputs.prefill_only:
-        # An engine that runs prefill alone: one stand-in request of the
-        # smallest shape per rank (an engine release that gave no stand-in's
-        # slots back ran a side's pool dry under a ladder of them), and the
-        # media step when asked for: the media path's first use is its own,
-        # and one more request per rank.
-        steps.append(
-            WarmupStep(
-                name="one request on the prefill side",
-                kind="prefill",
-                requests=tuple(requests.one(STAIRCASE_PROMPT_TOKENS, 1, rank) for rank in ranks),
-            )
-        )
+        # An engine that runs prefill alone: no decode staircase and no full
+        # ladder (an engine release that gave no stand-in's slots back ran a
+        # side's pool dry under a ladder of them). Default is one small
+        # stand-in request per rank; opting into ``prefill_only_step`` adds
+        # one request at the admission step (paying the eager large-chunk path
+        # when the step is above the graph-capture cap). Plus the media step
+        # when asked for.
+        small = min(STAIRCASE_PROMPT_TOKENS, limit)
+        shapes = (small, limit) if inputs.prefill_only_step and limit > small else (small,)
+        for length in shapes:
+            steps.append(_prefill_step(requests, ranks, length))
         if inputs.media_leg:
             steps.append(_media_step(requests, ranks))
         return WarmupPlan(level, inputs, tuple(steps))
@@ -552,13 +572,7 @@ def plan_warmup(
     lengths |= {size for size in inputs.capture_sizes if 1 <= size <= limit}
     lengths |= set(odd_variants(sorted(grid), limit))
     for length in sorted(lengths):
-        steps.append(
-            WarmupStep(
-                name=f"prefill {length} tokens",
-                kind="prefill",
-                requests=tuple(requests.one(length, 1, rank) for rank in ranks),
-            )
-        )
+        steps.append(_prefill_step(requests, ranks, length))
     for length in grid:
         steps.append(
             WarmupStep(
