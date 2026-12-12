@@ -3082,6 +3082,14 @@ impl Engine {
         takers.any(|(taker, _)| at_of(taker).is_some_and(named))
     }
 
+    pub(super) fn admissions_with_queues_above(&self, band: i32) -> impl Iterator<Item = &str> {
+        self.admitted
+            .iter()
+            .flat_map(|on| &on.admissions)
+            .filter(move |of| of.hold.entries.queues_from(band) > 1)
+            .map(|of| &*of.name)
+    }
+
     /// Whether an admission that is on states a limit by tenant: the
     /// limit counts a request by its tenant, so the document reads one
     /// ([`Self::asks_of_callers`]).

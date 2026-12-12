@@ -2945,25 +2945,22 @@ async fn a_grpc_single_request_over_a_limit_its_controller_counts_is_answered_42
     served.stopped().await;
 }
 
-/// A limit of tokens its controller counts charges a gRPC request the size
-/// its frame states. A request the tenant limiter charges states its
-/// body's size, the count of its token ids: three for the request of these
-/// cases. The controller's spec takes seven tokens a minute, in `enforce`,
-/// so its answers place two such requests at the most, and an ask behind
-/// them is over the budget. A frame that stated no size would be charged
-/// no token, and its controller would refuse no ask.
+/// Without the tenant limiter's three-token charge, a frame would never exhaust the budget.
 #[tokio::test]
 async fn a_limit_of_tokens_its_controller_counts_charges_the_size_a_grpc_frame_states() {
-    use crate::app_context::worker_follower_tests::{limited_to, limits_refusal};
+    use crate::app_context::worker_follower_tests::{limit_counted, limited_to, limits_refusal};
 
     const SIZE: u32 = 3;
     const FIT: u32 = 2;
-    let served = served_under(limited_to("tokens_per_minute", FIT * SIZE + 1)).await;
+    const BUDGET: u32 = FIT * SIZE;
+    let refill = Duration::from_secs(60) * ((FIT + 1) * SIZE - BUDGET) / BUDGET;
+    assert!(refill > WITHIN, "a third grant takes only {refill:?}");
+    let served = served_under(limited_to("tokens_per_minute", BUDGET)).await;
     let (app, stage) = single_under(&served, "grpc://127.0.0.1:8442").await;
 
-    let (refusal, placed, by_controller) = asked_until_refused(&stage, &app, true).await;
+    let (refusal, _, by_controller) = asked_until_refused(&stage, &app, true).await;
     limits_refusal(refusal);
-    assert!(placed >= FIT, "the controller passed two sizes: {placed}");
+    assert_eq!(limit_counted(served.admin, "passed").await, u64::from(FIT));
     assert!(by_controller <= FIT, "and no ask more: {by_controller}");
     assert!(stands(&app), "the session stood throughout");
 

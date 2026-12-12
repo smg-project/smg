@@ -1432,6 +1432,20 @@ impl Engine {
         let bands = self.tenant_bands.as_deref();
         bands.map_or(band, |bands| bands.cut(tenant, band))
     }
+
+    /// The highest band before binding selection and the active admissions with
+    /// queues above it. `band_for` resolves both the host's keys and the spec's.
+    pub fn queues_out_of_reach<'a>(
+        &self,
+        unlisted: i32,
+        keys: impl IntoIterator<Item = &'a str>,
+        band_for: impl Fn(&str) -> Option<i32>,
+    ) -> (i32, impl Iterator<Item = &str>) {
+        let unbounded = TenantBands::default();
+        let bands = self.tenant_bands.as_deref().unwrap_or(&unbounded);
+        let highest = bands.highest_cut(unlisted, keys, band_for);
+        (highest, self.admissions_with_queues_above(highest))
+    }
 }
 
 /// The highest band of each tenant that a document's `tenants` names, and
@@ -1443,7 +1457,7 @@ impl Engine {
 /// A binding's match cuts the band it reads by itself, whatever facts it is
 /// asked (`ByModel::walked`). A document that states no band holds none.
 #[cfg(feature = "in-process")]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct TenantBands {
     /// The tenants named, each with its highest band (`None` bounds nothing),
     /// sorted by fingerprint so two ids of one fingerprint stand side by side.
@@ -1482,6 +1496,21 @@ impl TenantBands {
         let named = alike.find(|(named, _)| named.is(tenant));
         let highest = named.map_or(self.others, |(_, highest)| *highest);
         highest.map_or(band, |highest| band.min(highest))
+    }
+
+    /// Cut each tenant's own class before taking the maximum. Only `*` caps
+    /// `unlisted`, which includes requests without a caller.
+    fn highest_cut<'a>(
+        &self,
+        unlisted: i32,
+        keys: impl IntoIterator<Item = &'a str>,
+        band_for: impl Fn(&str) -> Option<i32>,
+    ) -> i32 {
+        let cut = |key: &str| band_for(key).map(|band| self.cut(Identity::plain(key), band));
+        let named = self.named.iter().map(|(tenant, _)| tenant.id.as_ref());
+        let host = keys.into_iter().filter_map(cut);
+        let others = self.cut(Identity::NONE, unlisted);
+        named.filter_map(cut).chain(host).fold(others, i32::max)
     }
 }
 
