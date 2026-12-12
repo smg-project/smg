@@ -690,6 +690,29 @@ impl QwenVLProcessorBase {
         })
     }
 
+    /// Unresized, the patch grid takes every frame of a clip as it is: a
+    /// frame off the planned grid is the request's geometry. Frames a caller
+    /// aligned through `with_aligned_video_frames` are on the checkpoint's
+    /// grid already.
+    fn check_unresized_frames(
+        &self,
+        plan: &QwenVideoPlan,
+        mut sizes: impl Iterator<Item = (u32, u32)>,
+    ) -> Result<(), TransformError> {
+        if plan.do_resize {
+            return Ok(());
+        }
+        let target = (plan.target_width, plan.target_height);
+        match sizes.find(|&size| size != target) {
+            Some((width, height)) => Err(TransformError::UnsupportedGeometry(format!(
+                "{} needs {}x{} video frames for its patch grid, got {width}x{height} \
+                 with resizing off",
+                self.config.model_name, target.0, target.1
+            ))),
+            None => Ok(()),
+        }
+    }
+
     fn finish_video(
         plan: QwenVideoPlan,
         patches: Vec<u8>,
@@ -1569,6 +1592,14 @@ impl QwenVLProcessorBase {
             item_sizes.push((w, h));
             let (target_h, target_w) = self.smart_resize(h as usize, w as usize)?;
             let (tw32, th32) = (target_w as u32, target_h as u32);
+            // Unresized, the patch grid takes the image as it is: an image
+            // off the planned grid is the request's geometry.
+            if !do_resize && (w, h) != (tw32, th32) {
+                return Err(TransformError::UnsupportedGeometry(format!(
+                    "{} needs {tw32}x{th32} pixels for its patch grid, got {w}x{h} with resizing off",
+                    self.config.model_name
+                )));
+            }
             let (grid_t, grid_h, grid_w) = self.calculate_grid_thw(target_h, target_w, 1);
             let num_patches = grid_t
                 .checked_mul(grid_h)
@@ -1986,6 +2017,7 @@ impl VisionPreProcessor for QwenVLProcessorBase {
 
         let (width, height) = frames[0].dimensions();
         let plan = self.plan_video(frames.len(), width, height, clip)?;
+        self.check_unresized_frames(&plan, frames.iter().map(GenericImageView::dimensions))?;
         plan.reserve_buffers()?;
         let shared = plan.shared_resize(frames.len(), width, height);
         let temporal_patch_size = self.config.temporal_patch_size;
@@ -2049,6 +2081,10 @@ impl VisionPreProcessor for QwenVLProcessorBase {
         TransformError::if_empty(frames)?;
 
         let plan = self.plan_video(frames.len(), frames[0].width, frames[0].height, clip)?;
+        self.check_unresized_frames(
+            &plan,
+            frames.iter().map(|frame| (frame.width, frame.height)),
+        )?;
         for frame in frames {
             let expected_len = (frame.width as usize)
                 .checked_mul(frame.height as usize)
@@ -2703,6 +2739,72 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, TransformError::CpuBudgetExhausted(_)));
         assert_eq!(seen.load(Ordering::Relaxed), planned.output_values);
+    }
+
+    /// With resizing off, the patch grid takes the request's own size: an
+    /// image or clip off the planned grid is the request's geometry on every
+    /// road, while a geometry the config cannot divide by stays its error.
+    #[test]
+    fn an_unresized_item_off_the_patch_grid_is_the_requests_geometry() {
+        let geometry = QwenVLConfig {
+            min_pixels: 28 * 28,
+            video_min_pixels: 28 * 28,
+            ..create_test_config()
+        };
+        let no_resize = PreProcessorConfig {
+            do_resize: Some(false),
+            ..Default::default()
+        };
+        let processor = QwenVLProcessorBase::from_configs(geometry.clone(), &no_resize);
+        let is_geometry = |result: Option<TransformError>, got: &str| {
+            matches!(result, Some(TransformError::UnsupportedGeometry(message))
+                if message.contains(&format!("got {got} with resizing off")))
+        };
+
+        let aligned = DynamicImage::new_rgb8(56, 84);
+        assert!(processor.preprocess(&[&aligned]).is_ok());
+        let unaligned = DynamicImage::new_rgb8(60, 84);
+        assert!(is_geometry(
+            processor.preprocess(&[&unaligned]).err(),
+            "60x84"
+        ));
+        assert!(is_geometry(
+            processor
+                .preprocess_wire(&[&unaligned], EncoderDtype::BFloat16)
+                .expect("the Qwen base writes wires")
+                .err(),
+            "60x84"
+        ));
+
+        // A clip off the grid from its first frame, or from a later frame of
+        // another size (a decoder that keeps each frame's own size).
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let aligned_frames = [aligned.clone(), aligned.clone()];
+        assert!(processor.preprocess_video(&aligned_frames, &clip).is_ok());
+        for frames in [[unaligned.clone(), unaligned.clone()], [aligned, unaligned]] {
+            assert!(is_geometry(
+                processor.preprocess_video(&frames, &clip).err(),
+                "60x84"
+            ));
+            assert!(is_geometry(
+                processor
+                    .preprocess_video_rgb(&rgb_views(&frames), &clip)
+                    .err(),
+                "60x84"
+            ));
+        }
+
+        let no_merge = QwenVLProcessorBase::from_configs(
+            QwenVLConfig {
+                merge_size: 0,
+                ..geometry
+            },
+            &no_resize,
+        );
+        assert!(matches!(
+            no_merge.validate(),
+            Err(TransformError::ShapeError(_))
+        ));
     }
 
     #[test]

@@ -195,7 +195,18 @@ impl Params {
         };
         let (target_h, target_w) = geometry.target;
         if !target_h.is_multiple_of(self.factor) || !target_w.is_multiple_of(self.factor) {
-            return Err(shape("GLM canvas is not aligned to the configured factor"));
+            // The budget search aligns its canvas; an unresized canvas is the
+            // source itself, the request's geometry, as the reference's patch
+            // reshape refuses it.
+            let message = format!(
+                "GLM canvas {target_h}x{target_w} is not aligned to the configured factor {}",
+                self.factor
+            );
+            return Err(if do_resize {
+                shape(message)
+            } else {
+                TransformError::UnsupportedGeometry(message)
+            });
         }
         // The canvas is held to the allocation limit of the image decoder by
         // the largest buffer it becomes, the float patch tensor: an image is
@@ -1574,20 +1585,29 @@ mod tests {
         let params = Params::from_config(&tiny, false).unwrap();
         let err = params.geometry(1, 100, 100).unwrap_err();
         assert!(err.to_string().contains("aligned patch"), "{err}");
-        // With resizing on, such a budget builds no processor.
-        assert!(Glm53FlashProcessor::from_config_for(&tiny, Modality::Image)
-            .is_err_and(|err| err.to_string().contains("aligned patch")));
+        // With resizing on, such a budget builds no processor: a config error.
+        assert!(matches!(
+            Glm53FlashProcessor::from_config_for(&tiny, Modality::Image),
+            Err(TransformError::ShapeError(message)) if message.contains("aligned patch")
+        ));
 
-        // do_resize=false hands the canvas alignment burden to the caller.
+        // do_resize=false hands the canvas alignment burden to the caller: an
+        // unaligned image is the request's geometry.
         let mut no_resize = config(MAX_IMAGE_TOKENS);
         no_resize.do_resize = Some(false);
         let unaligned = DynamicImage::ImageRgb8(RgbImage::from_pixel(30, 30, Rgb([1, 2, 3])));
         let no_resize = Glm53FlashProcessor::from_config_for(&no_resize, Modality::Image).unwrap();
         let err = no_resize.preprocess(&[&unaligned]).unwrap_err();
-        assert!(err.to_string().contains("not aligned"), "{err}");
+        assert!(
+            matches!(&err, TransformError::UnsupportedGeometry(message) if message.contains("not aligned")),
+            "{err:?}"
+        );
         // The size-only count takes the same source canvas as the encode.
         assert_eq!(no_resize.calculate_num_tokens(56, 56).unwrap(), 4);
-        assert!(no_resize.calculate_num_tokens(30, 30).is_err());
+        assert!(matches!(
+            no_resize.calculate_num_tokens(30, 30),
+            Err(TransformError::UnsupportedGeometry(_))
+        ));
     }
 
     #[test]

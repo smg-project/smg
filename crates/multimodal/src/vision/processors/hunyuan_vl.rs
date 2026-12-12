@@ -127,7 +127,7 @@ impl HunyuanVlProcessor {
             let factor = self.geometry.get_factor();
             let fits = |side: u32| side > 0 && (side as usize).is_multiple_of(factor);
             if !fits(width) || !fits(height) {
-                return Err(TransformError::ShapeError(format!(
+                return Err(TransformError::UnsupportedGeometry(format!(
                     "with do_resize off each side of a hunyuan_vl image must be a positive \
                      multiple of {factor}, got {width} x {height}"
                 )));
@@ -432,15 +432,22 @@ mod tests {
     }
 
     #[test]
-    fn with_do_resize_off_a_zero_side_is_refused() {
+    fn with_do_resize_off_a_side_off_the_grid_is_the_requests_geometry() {
         let processor = HunyuanVlProcessor::from_config(&PreProcessorConfig {
             do_resize: Some(false),
             ..Default::default()
         })
         .unwrap();
         // Zero is a multiple of 32, yet no patch can be laid on it.
-        assert!(processor.calculate_num_tokens(0, 192).is_err());
-        assert!(processor.calculate_num_tokens(256, 0).is_err());
+        // A side off the grid is refused alike, as the request's geometry.
+        for (width, height) in [(0, 192), (256, 0), (250, 192)] {
+            let result = processor.calculate_num_tokens(width, height);
+            assert!(
+                matches!(&result, Err(TransformError::UnsupportedGeometry(message))
+                    if message.contains(&format!("got {width} x {height}"))),
+                "{result:?}"
+            );
+        }
     }
 
     #[test]
