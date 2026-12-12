@@ -2326,7 +2326,6 @@ pub(super) fn main_from_args(
     let mut cli_args = Cli::parse_from(command_line.clap_args)
         .launch_args()
         .unwrap_or_else(|error| error.exit());
-    let igw_turned_on = cli_args.enable_igw_for_runtime_workers();
     if cli_args.routing.print_policy_spec {
         let (prefill, encode) = (command_line.prefill_urls, command_line.encode_urls);
         let answer = cli_args.policy_spec_print(prefill, encode);
@@ -2342,11 +2341,7 @@ pub(super) fn main_from_args(
         check_policy_spec(&config, extensions)?;
         return Ok(ExitCode::SUCCESS);
     }
-    cli_args.announce(
-        igw_turned_on,
-        &command_line.prefill_urls,
-        &command_line.encode_urls,
-    );
+    cli_args.announce(&command_line.prefill_urls, &command_line.encode_urls);
     let server_config = cli_args.configure(command_line.prefill_urls, command_line.encode_urls)?;
     serve(server_config, extensions)?;
     Ok(ExitCode::SUCCESS)
@@ -4658,69 +4653,69 @@ mod tests {
         }
     }
 
-    /// IGW mode follows the selected provider, whichever spelling selected
-    /// it, and a controller's worker list.
     #[test]
     fn selecting_a_discovery_provider_enables_igw() {
-        for selection in [
-            &["--service-discovery"][..],
-            &["--discovery-provider", "kubernetes"][..],
-            &["--discovery-provider", "file", "--discovery-file", "w.json"][..],
-            &[
-                "--discovery-provider",
-                "slurm",
-                "--slurm-job-name",
-                "w",
-                "--slurm-port",
-                "8000",
-            ][..],
-        ] {
-            let mut cli = cli_args_from(selection);
-            assert_eq!(
-                cli.enable_igw_for_runtime_workers(),
-                Some("service discovery is turned on"),
-                "{selection:?}"
-            );
-            assert!(cli.routing.enable_igw, "{selection:?}");
+        let discovery = (true, Some("service discovery is turned on"));
+        for provider in DiscoveryProvider::value_variants() {
+            let cli = cli_args_from(&["--discovery-provider", &provider.to_string()]);
+            assert_eq!(cli.igw_mode(), discovery, "{provider}");
         }
 
-        let mut already_on = cli_args_from(&["--service-discovery", "--enable-igw"]);
-        assert_eq!(already_on.enable_igw_for_runtime_workers(), None);
-        assert!(already_on.routing.enable_igw);
-
-        let mut no_discovery = cli_args_from(&[]);
-        assert_eq!(no_discovery.enable_igw_for_runtime_workers(), None);
-        assert!(!no_discovery.routing.enable_igw);
+        assert_eq!(
+            cli_args_from(&["--service-discovery"]).igw_mode(),
+            discovery
+        );
+        let explicit = cli_args_from(&["--service-discovery", "--enable-igw"]);
+        assert_eq!(explicit.igw_mode(), (true, None));
+        let native = cli_args_from(&[
+            "--service-discovery",
+            "--epd-disaggregation",
+            "--backend=sglang",
+        ]);
+        assert_eq!(native.igw_mode(), (false, None));
+        assert_eq!(cli_args_from(&[]).igw_mode(), (false, None));
     }
 
-    /// A gateway that follows a controller's worker list turns IGW on, as
-    /// one with a discovery provider does: its workers arrive at run time,
-    /// gRPC or HTTP, and with no start-up worker URL the gateway would
-    /// mount the HTTP router family alone. The native SGLang EPD pipeline
-    /// keeps its own router.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn following_a_controllers_worker_list_enables_igw() {
-        let under = [
-            "--grand-central",
-            "on",
-            "--grand-central-address",
-            "127.0.0.1:30100",
-        ];
-        let mut cli = cli_args_from(&under);
-        assert_eq!(
-            cli.enable_igw_for_runtime_workers(),
-            Some("the gateway follows its controller's worker list (--grand-central-address)")
-        );
-        assert!(cli.routing.enable_igw);
-
-        let mut already_on = cli_args_from(&[&under[..], &["--enable-igw"]].concat());
-        assert_eq!(already_on.enable_igw_for_runtime_workers(), None);
-        assert!(already_on.routing.enable_igw);
-
-        let epd = [&under[..], &["--epd-disaggregation", "--backend", "sglang"]].concat();
-        let mut sglang_epd = cli_args_from(&epd);
-        assert_eq!(sglang_epd.enable_igw_for_runtime_workers(), None);
-        assert!(!sglang_epd.routing.enable_igw);
+        let under = ["--grand-central=on", "--grand-central-address=ctl:30100"];
+        let why =
+            Some("the gateway follows its controller's worker list (--grand-central-address)");
+        for (flags, enabled, reason) in [
+            (&[][..], true, why),
+            (&["--backend", "sglang"], true, why),
+            (&["--backend", "vllm"], true, why),
+            (&["--backend", "trtllm"], true, why),
+            (&["--backend", "tokenspeed"], true, why),
+            (&["--epd-disaggregation", "--backend=tokenspeed"], true, why),
+            (&["--epd-disaggregation", "--backend=sglang"], false, None),
+            (&["--enable-igw"], true, None),
+        ] {
+            let cli = launch_args_from(&[&under[..], flags].concat());
+            let config = cli.to_router_config(vec![], vec![]).expect("valid launch");
+            assert_eq!(config.enable_igw, enabled, "{flags:?}");
+            assert_eq!(cli.igw_mode(), (enabled, reason), "{flags:?}");
+        }
+        for backend in ["openai", "anthropic", "gemini"] {
+            let mut flags = [&under[..], &["--backend", backend]].concat();
+            let cli = launch_args_from(&flags);
+            assert_eq!(cli.igw_mode(), (false, None), "{backend}");
+            let error = cli
+                .to_router_config(vec![], vec![])
+                .expect_err("provider alone");
+            let error = error.to_string();
+            assert!(error.contains("grand_central_address"), "{error}");
+            assert!(error.contains(&format!("mode = {backend}")), "{error}");
+            flags.push("--enable-igw");
+            let explicit = launch_args_from(&flags);
+            assert_eq!(explicit.igw_mode(), (true, None), "{backend}");
+            let config = explicit
+                .to_router_config(vec![], vec![])
+                .expect("explicit IGW");
+            assert!(config.enable_igw);
+            assert_eq!(config.mode_type(), backend);
+        }
     }
 
     /// `--worker-auto-recovery` follows discovery when it is not given:

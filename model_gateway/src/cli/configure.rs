@@ -236,27 +236,26 @@ impl CliArgs {
         }
     }
 
-    /// A gateway whose workers arrive at run time turns IGW on, unless the
-    /// operator selected the native SGLang EPD pipeline: one with a
-    /// discovery provider, and one that follows a controller's worker list
-    /// (`--grand-central-address`). The wire of such workers is not known
-    /// at the start. Without IGW, a gateway with no start-up worker URL
-    /// mounts the HTTP router family alone, and a gRPC worker its controller
-    /// lists would take no request. Returns why this call turned IGW on,
-    /// where it did.
-    pub(crate) fn enable_igw_for_runtime_workers(&mut self) -> Option<&'static str> {
+    /// Discovery and controllers can supply gRPC workers even when no startup URL names one.
+    /// Keep native SGLang EPD on its own router and let validation reject a
+    /// provider-only gateway under a controller.
+    pub(super) fn igw_mode(&self) -> (bool, Option<&'static str>) {
         if self.routing.enable_igw || self.is_sglang_epd() {
-            return None;
+            return (self.routing.enable_igw, None);
         }
         let why = if self.selected_discovery_provider().is_some() {
             "service discovery is turned on"
-        } else if self.routing.grand_central_address.is_some() {
+        } else if self.routing.grand_central_address.is_some()
+            && !matches!(
+                self.model.backend,
+                Some(Backend::Openai | Backend::Anthropic | Backend::Gemini)
+            )
+        {
             "the gateway follows its controller's worker list (--grand-central-address)"
         } else {
-            return None;
+            return (false, None);
         };
-        self.routing.enable_igw = true;
-        Some(why)
+        (true, Some(why))
     }
 
     /// The `key=value` entries of a discovery label selector as a map. One
@@ -900,11 +899,9 @@ impl CliArgs {
         }
     }
 
-    /// The routing mode the flags select. A vendor backend (`--backend
-    /// openai|anthropic|gemini`) routes to that vendor whatever else is set;
-    /// otherwise `--epd-disaggregation` wins over `--pd-disaggregation`, and
-    /// neither is the regular mode over `--worker-urls`. IGW mode does not
-    /// change the routing mode: it only affects router initialization.
+    /// A provider backend takes precedence over EPD, then PD, then regular
+    /// routing over `--worker-urls`. IGW adds routers and policy bindings
+    /// without changing the configured mode.
     fn routing_mode(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
@@ -1172,6 +1169,7 @@ impl CliArgs {
     /// converts it alone, so the two read one routing part. No file is read
     /// here.
     fn routing_part(&self, mode: RoutingMode) -> ConfigResult<RouterConfigBuilder> {
+        let (enable_igw, _) = self.igw_mode();
         let connection_mode = self.effective_connection_mode(&mode);
         let startup_worker_runtime_type =
             self.effective_startup_worker_runtime_type(connection_mode);
@@ -1182,7 +1180,7 @@ impl CliArgs {
             .policy(self.routing_policy())
             .cache_boundaries(self.routing.cache_boundaries.clone())
             .maybe_discovery(self.discovery_config()?)
-            .igw(self.routing.enable_igw)
+            .igw(enable_igw)
             .dp_aware(self.routing.dp_aware)
             .worker_warmup(
                 self.routing.worker_warmup_secs,
@@ -1515,8 +1513,8 @@ impl CliArgs {
     /// built [`RoutingMode`]: IGW first, then the OpenAI and Anthropic
     /// backends, then the disaggregated modes, then the backend's name
     /// (`--backend gemini` is labelled `Regular (gemini)`, as it always was).
-    fn banner_mode(&self) -> String {
-        if self.routing.enable_igw {
+    fn banner_mode(&self, enable_igw: bool) -> String {
+        if enable_igw {
             "IGW (Inference Gateway)".to_string()
         } else if matches!(self.model.backend, Some(Backend::Openai)) {
             "OpenAI Backend".to_string()
@@ -1543,15 +1541,19 @@ impl CliArgs {
     )]
     pub(crate) fn announce(
         &self,
-        igw_turned_on: Option<&str>,
         prefill_urls: &[(String, Option<u16>)],
         encode_urls: &[(String, Option<u16>)],
     ) {
-        if let Some(why) = igw_turned_on {
+        let (enable_igw, automatic_reason) = self.igw_mode();
+        if let Some(why) = automatic_reason {
             println!("INFO: IGW mode automatically enabled because {why}");
         }
-        version::print_banner(&self.routing.host, self.routing.port, &self.banner_mode());
-        if self.routing.enable_igw {
+        version::print_banner(
+            &self.routing.host,
+            self.routing.port,
+            &self.banner_mode(enable_igw),
+        );
+        if enable_igw {
             return;
         }
         println!("{}", self.policy_line());

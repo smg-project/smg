@@ -1,12 +1,49 @@
 //! A controller can supply workers of any family after the gateway starts.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, process::Command};
 
 use anyhow::{anyhow, Result};
+use smg_grand_central::document::PolicySpec;
 
 use crate::gateway_launch::{
     base_args, free_ports, log_with_line, serial, Gateway, EXIT_TIMEOUT, IP,
 };
+
+#[test]
+fn a_controller_address_and_explicit_igw_print_the_same_policy() -> Result<()> {
+    let print = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_smg"))
+            .args(flags)
+            .arg("--print-policy-spec")
+            .output()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "ctl:30100",
+    ];
+    let explicit = print(&["--enable-igw"])?;
+    assert!(explicit.status.success(), "{explicit:?}");
+    let expected: PolicySpec = serde_yaml::from_slice(&explicit.stdout)?;
+    assert_eq!(expected.bindings.len(), 2);
+    let automatic = print(&under)?;
+    assert!(automatic.status.success(), "{automatic:?}");
+    assert_eq!(
+        serde_yaml::from_slice::<PolicySpec>(&automatic.stdout)?,
+        expected
+    );
+
+    for backend in ["openai", "anthropic", "gemini"] {
+        let flags = [&under[..], &["--backend", backend]].concat();
+        let refused = print(&flags)?;
+        assert_eq!(refused.status.code(), Some(1), "{backend}: {refused:?}");
+        assert!(refused.stdout.is_empty(), "{backend}: {refused:?}");
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(error.contains(&format!("mode = {backend}")), "{error}");
+    }
+    Ok(())
+}
 
 #[test]
 fn launch_mounts_every_router_family_before_the_controllers_first_worker_list() -> Result<()> {
@@ -25,6 +62,8 @@ fn launch_mounts_every_router_family_before_the_controllers_first_worker_list() 
     let bound = format!("Starting server on {addr}");
     let log = log_with_line(&log_path, &bound, EXIT_TIMEOUT)
         .map_err(|log| anyhow!("missing server bind in the startup log\n{log}"))?;
+    let reason = "IGW mode automatically enabled because the gateway follows its controller's worker list (--grand-central-address)";
+    assert_eq!(log.matches(reason).count(), 1, "{log}");
     for family in [
         "HTTP Regular",
         "gRPC Regular",

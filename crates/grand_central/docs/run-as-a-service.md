@@ -131,13 +131,20 @@ The gateway refuses to start with the address in these cases, among others:
 - together with the gateway's own worker URLs: `--worker-urls`, `--encode`, `--prefill` or `--decode`;
 - together with `--service-discovery` or `--discovery-provider`.
 
+A gateway with `--backend openai`, `--backend anthropic` or `--backend gemini` needs `--enable-igw` to follow a controller.
+A gateway that forwards only to one of these providers uses no routing policy.
+
 What else changes on the gateway:
 
 - Adding, changing or removing a worker at the gateway answers 409 `WORKER_CONTROLLER_OWNED`: do it at the controller.
 - `/loads` and `/get_loads` answer 409 `LOADS_CONTROLLER_OWNED`: the gateway polls no worker's load.
 - `/readiness` answers 503 until the controller's first worker list has arrived.
-- The gateway turns IGW mode on, as discovery does: its workers arrive from the controller at run time, over gRPC or HTTP, and IGW mounts a router for each.
-  Its start says so in one line.
+- The controller can list HTTP or gRPC workers, so the gateway enables IGW at startup to mount routers for both.
+  It logs the reason when it enables IGW automatically.
+  Native SGLang EPD keeps its own router.
+- IGW selects a router by the requested model's worker pools, even on an HTTP-only fleet.
+  A `/generate` request can omit `model` when the workers serve exactly one named model.
+  With several models, omitting `model` returns 400 `missing_model`.
 - The gateway's health check, load and overload settings apply to no worker of the list.
   The controller probes and polls those workers, and the gateway's start logs a warning that names each such setting it was given.
 - Give those settings to the controller.
