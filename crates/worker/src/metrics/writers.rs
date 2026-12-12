@@ -597,8 +597,9 @@ pub fn describe_series() {
     describe_counter!(
         "smg_engine_load_polls_total",
         "Load-monitor tick decisions by worker and mode: poll (no pushed load record on file), \
-         fallback (pushed records older than the tick interval), skipped_fresh_push (the \
-         worker's KV-event stream pushed its load within the interval; no GetLoads RPC)"
+         fallback (pushed records older than the tick interval, or a decode width-discovery \
+         probe), skipped_fresh_push (the worker's KV-event stream pushed its load within the \
+         interval; no GetLoads RPC)"
     );
     describe_counter!(
         "smg_engine_load_values_dropped_total",

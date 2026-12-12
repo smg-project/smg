@@ -636,10 +636,11 @@ impl PushedFile {
     }
 
     /// Merges polled fixed token counts (`max_total_num_tokens`, `num_used_tokens`,
-    /// stated at `polled_at`) into row `at` for whichever count the pushed stream
-    /// has never stated yet, updating `counts_stated[at]` and kept-age fields so
-    /// `named_values()` and `/loads` JSON round-trips stay consistent while
-    /// preserving the row's newer pushed occupancy.
+    /// stated at `polled_at`) into row `at` when the pushed stream has not yet
+    /// stated a positive capacity or carries older kept counts, updating
+    /// `counts_stated[at]`, `kept`, and kept-age fields so `named_values()` and
+    /// `/loads` round-trips stay consistent while preserving newer pushed
+    /// occupancy.
     fn backfill_rank_tokens(
         &mut self,
         at: usize,
@@ -655,19 +656,49 @@ impl PushedFile {
         };
         let row_at = row.sampled_at.unwrap_or(polled_at);
         let mut changed = false;
-        if stated.total.is_none() && row.kept.contains(LoadTelemetry::TOTAL_TOKENS) && total > 0 {
+        let can_replace_total = total > 0
+            && stated.total.is_none_or(|t| polled_at >= t)
+            && (row.max_total_num_tokens <= 0 || row.kept.contains(LoadTelemetry::TOTAL_TOKENS));
+        if can_replace_total {
             row.max_total_num_tokens = total;
+            row.kept.insert(LoadTelemetry::TOTAL_TOKENS);
             stated.total = Some(polled_at);
             row.kept_total_tokens_age_ms = age_at(&mut stated.total, true, row_at);
             changed = true;
         }
-        if stated.used.is_none() && row.kept.contains(LoadTelemetry::USED_TOKENS) {
+        let can_replace_used = stated.used.is_none_or(|u| polled_at >= u)
+            && (can_replace_total || row.kept.contains(LoadTelemetry::USED_TOKENS));
+        if can_replace_used {
             row.num_used_tokens = used;
+            row.kept.insert(LoadTelemetry::USED_TOKENS);
             stated.used = Some(polled_at);
             row.kept_used_tokens_age_ms = age_at(&mut stated.used, true, row_at);
             changed = true;
         }
         changed
+    }
+
+    /// Caches polled fixed token counts for a rank that has not pushed yet,
+    /// keeping the newest `polled_at` sample so an older width probe cannot
+    /// overwrite a fresher ordinary poll.
+    fn cache_polled_rank_tokens(
+        &mut self,
+        dp_rank: i32,
+        total: i32,
+        used: i32,
+        polled_at: Instant,
+    ) {
+        if total <= 0 {
+            return;
+        }
+        let replace = self
+            .polled_rank_tokens
+            .get(&dp_rank)
+            .is_none_or(|&(_, _, existing_at)| polled_at >= existing_at);
+        if replace {
+            self.polled_rank_tokens
+                .insert(dp_rank, (total, used, polled_at));
+        }
     }
 
     /// Records the engine's declared managed rank count from an authoritative
@@ -1225,35 +1256,37 @@ impl<G: Generation> WorkerMonitor<G> {
         if dropped != 0 {
             Metrics::record_engine_load_values_dropped(url, dropped);
         }
-        let at = match report
+        let (at, is_new_row) = match report
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank)
         {
             Ok(at) => {
                 let previous = std::mem::replace(&mut report.loads[at], fresh);
                 keep_telemetry(&mut report.loads[at], previous, record.telemetry());
-                at
+                (at, false)
             }
             Err(at) => {
                 report.loads.insert(at, fresh);
                 file.update_dp_rank_count();
-                // A row that is new on the file has had nothing stated; apply
-                // any fixed token counts already learned from a width probe
-                // before dating the record's kept counts.
+                // A row that is new on the file has had nothing stated yet.
                 file.counts_stated.insert(at, CountsStated::default());
-                if let Some((total, used, polled_at)) = file.polled_rank_tokens.remove(&dp_rank) {
-                    file.backfill_rank_tokens(at, total, used, polled_at);
-                }
-                at
+                (at, true)
             }
         };
-        let report = &mut file.report;
         // A token count the entry keeps is offered by name as old as its
         // last statement, for each rank of the report: the age counts back
-        // from the entry's own sample.
+        // from the entry's own sample. Date the pushed record first so a newer
+        // explicit heartbeat records its timestamp before checking any cached
+        // polled counts for a newly seen rank.
         if let Some(stated) = file.counts_stated.get_mut(at) {
-            stated.date(&mut report.loads[at], sampled_at);
+            stated.date(&mut file.report.loads[at], sampled_at);
         }
+        if is_new_row {
+            if let Some((total, used, polled_at)) = file.polled_rank_tokens.remove(&dp_rank) {
+                file.backfill_rank_tokens(at, total, used, polled_at);
+            }
+        }
+        let report = &mut file.report;
         report.sampled_at = Some(sampled_at);
         // The sink takes the receipt and judges the report where it is,
         // under this hold of the reports: its receipt and the row stand
@@ -1420,6 +1453,24 @@ impl<G: Generation> WorkerMonitor<G> {
         if file.report.loads.len() < on_file {
             file.update_dp_rank_count();
         }
+        for leaving in &ranks.leaving {
+            file.polled_rank_tokens.remove(leaving);
+        }
+        for entry in &load.loads {
+            if file
+                .report
+                .loads
+                .binary_search_by_key(&entry.dp_rank, |row| row.dp_rank)
+                .is_err()
+            {
+                file.cache_polled_rank_tokens(
+                    entry.dp_rank,
+                    entry.max_total_num_tokens,
+                    entry.num_used_tokens,
+                    polled_at,
+                );
+            }
+        }
         let report = &mut file.report;
         let sampled_at = if newer.is_empty() {
             None
@@ -1435,6 +1486,9 @@ impl<G: Generation> WorkerMonitor<G> {
     fn drop_leaving(reports: &mut FxHashMap<String, PushedFile>, url: &str, leaving: &[i32]) {
         if let Some(file) = reports.get_mut(url) {
             file.retain_rows(|row, _| !leaving.contains(&row.dp_rank));
+            for rank in leaving {
+                file.polled_rank_tokens.remove(rank);
+            }
             file.update_dp_rank_count();
         }
     }
@@ -2371,11 +2425,15 @@ impl<G: Generation> WorkerMonitor<G> {
 
     /// Applies the answer of an out-of-band width-only probe without invoking
     /// `sink.fetch_failed` or touching published pushed loads / overload
-    /// verdicts. Verified answers update `managed_ranks`, backfill any missing
-    /// per-rank `max_total_num_tokens` while keeping newer pushed occupancy,
-    /// and immediately flush the verified pushed report; unverifiable non-empty
-    /// answers and `FetchFailure::Unsupported` settle immediately; transient
-    /// failures and empty startup responses retry with capped `1x..=16x` backoff.
+    /// verdicts. A populated answer settles the probe, records `managed_ranks`
+    /// when it verifies the width, and backfills fixed token counts
+    /// (`max_total_num_tokens`, `num_used_tokens`, with their sample ages)
+    /// whenever the push stream has not stated a positive capacity or carries
+    /// older kept counts, keeping newer pushed occupancy; counts for ranks that
+    /// have not pushed yet wait in `polled_rank_tokens` for their first
+    /// core-only record. A changed report is flushed immediately.
+    /// `FetchFailure::Unsupported` settles immediately; transient failures and
+    /// empty startup responses retry with capped `1x..=16x` backoff.
     fn apply_width_probe_result(
         &self,
         engine: &[(Arc<dyn Worker>, Option<WorkerLoadResponse>)],
@@ -2433,13 +2491,11 @@ impl<G: Generation> WorkerMonitor<G> {
                                             }
                                         }
                                         Err(_) => {
-                                            file.polled_rank_tokens.insert(
+                                            file.cache_polled_rank_tokens(
                                                 polled_row.dp_rank,
-                                                (
-                                                    polled_row.max_total_num_tokens,
-                                                    polled_row.num_used_tokens,
-                                                    polled_at,
-                                                ),
+                                                polled_row.max_total_num_tokens,
+                                                polled_row.num_used_tokens,
+                                                polled_at,
                                             );
                                         }
                                     }
@@ -7539,7 +7595,7 @@ mod native_loads_tests {
         );
         // Rank 0's next core-only push keeps BOTH backfilled counts + ages,
         // and rank 1's first core-only push inherits its cached polled counts.
-        let t_next = t_retry + Duration::from_millis(25);
+        let t_next = t_retry + PUSHED_ONE_WAY_MARGIN + Duration::from_millis(25);
         monitor.apply_pushed_load(&grpc_single, 0, &record(1), t_next);
         monitor.apply_pushed_load(&grpc_single, 1, &record(1), t_next);
         monitor.flush_pushed();
@@ -7558,17 +7614,232 @@ mod native_loads_tests {
             assert_eq!(row.max_total_num_tokens, 200_000);
             assert_eq!(row.num_used_tokens, expected_used);
             assert_eq!(row.num_running_reqs, 1);
-            assert!(row.kept_total_tokens_age_ms.is_some());
-            assert!(row.kept_used_tokens_age_ms.is_some());
+            assert_eq!(row.kept_total_tokens_age_ms, Some(25));
+            assert_eq!(row.kept_used_tokens_age_ms, Some(25));
             let names: Vec<String> = row.named_values().map(|v| v.name.to_string()).collect();
             assert!(names.iter().any(|n| n == "kv_tokens_capacity"));
             assert!(names.iter().any(|n| n == "kv_tokens_used"));
-            // JSON round-trip through a stacked gateway preserves both counts.
-            let roundtrip: SchedulerLoadSnapshot =
-                serde_json::from_str(&serde_json::to_string(row).unwrap()).unwrap();
-            assert_eq!(roundtrip.max_total_num_tokens, 200_000);
-            assert_eq!(roundtrip.num_used_tokens, expected_used);
         }
+        // Forwarding through `/loads` preserves each retained token count's age
+        // at response time so an upstream stacked gateway expires backfilled
+        // signals at the same instant as the local gateway under `max_age_ms`.
+        let max_age_ms = 5_000u32;
+        use crate::health::manager::WorkerManager;
+        for (offset_ms, expect_fresh) in [(4_000u64, true), (6_000u64, false)] {
+            let poll_at = t_retry + Duration::from_millis(offset_ms);
+            let fleet = WorkerManager::fleet_loads_at(
+                &registry,
+                &monitor.load_state.snapshot(),
+                Some("a"),
+                "test",
+                poll_at,
+            );
+            let roundtrip: WorkerLoadResponse =
+                serde_json::from_str(&serde_json::to_string(&fleet).unwrap()).unwrap();
+            let forwarded: Vec<&SchedulerLoadSnapshot> = roundtrip
+                .loads
+                .iter()
+                .filter(|r| r.worker.as_deref() == Some(grpc_single.url()))
+                .collect();
+            assert_eq!(forwarded.len(), 2);
+            for (rank_idx, expected_used) in [(0usize, 45_000.0), (1usize, 12_000.0)] {
+                let local_row = &after_probe.loads[rank_idx];
+                let local_sampled = local_row
+                    .sampled_at
+                    .expect("local row sampled_at")
+                    .checked_sub(Duration::from_millis(u64::from(
+                        local_row.kept_used_tokens_age_ms.expect("local kept age"),
+                    )))
+                    .unwrap();
+                let local_fresh = poll_at.saturating_duration_since(local_sampled)
+                    <= Duration::from_millis(u64::from(max_age_ms));
+                assert_eq!(local_fresh, expect_fresh);
+
+                let upstream_vals: Vec<_> = forwarded[rank_idx].named_values().collect();
+                for (name, expected_val) in [
+                    ("kv_tokens_capacity", 200_000.0),
+                    ("kv_tokens_used", expected_used),
+                ] {
+                    let stated = upstream_vals
+                        .iter()
+                        .find(|v| &*v.name == name)
+                        .unwrap_or_else(|| panic!("missing {name} after /loads round-trip"));
+                    assert_eq!(stated.value, expected_val);
+                    let age = stated
+                        .age_ms
+                        .expect("forwarded kept count must carry age_ms");
+                    assert_eq!(u64::from(age), offset_ms);
+                    let upstream_fresh = age <= max_age_ms;
+                    assert_eq!(
+                        upstream_fresh, local_fresh,
+                        "upstream {name} expiration must match local gateway at +{offset_ms}ms"
+                    );
+                }
+            }
+        }
+
+        // A heartbeat that explicitly states zero capacity must still accept a
+        // newer width probe's positive capacity and its corresponding used
+        // count, while rejecting an older probe.
+        let zero_cap_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-zero-cap:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        zero_cap_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&zero_cap_worker)).unwrap();
+        let zero_heartbeat = PushedRecord::requests(1, 0).used_tokens(0).total_tokens(0);
+        let t_zero = t_retry + Duration::from_secs(10);
+        monitor.apply_pushed_load(&zero_cap_worker, 0, &zero_heartbeat, t_zero);
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(zero_cap_worker.url())
+                .expect("zero heartbeat published")
+                .0
+                .sum_active_kv_tokens(),
+            None
+        );
+        let mut positive_probe = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_used_tokens: 512,
+                max_total_num_tokens: 8_192,
+                token_usage: 0.0625,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let t_older_probe = t_zero - Duration::from_secs(1);
+        positive_probe.sampled_at = Some(t_older_probe);
+        monitor.apply_width_probe_result(
+            &[(Arc::clone(&zero_cap_worker), Some(positive_probe.clone()))],
+            None,
+            t_older_probe,
+        );
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(zero_cap_worker.url())
+                .expect("older probe ignored")
+                .0
+                .loads[0]
+                .max_total_num_tokens,
+            0,
+            "an older probe must not overwrite a newer heartbeat"
+        );
+        let t_newer_probe = t_zero + Duration::from_secs(1);
+        positive_probe.sampled_at = Some(t_newer_probe);
+        monitor.apply_width_probe_result(
+            &[(Arc::clone(&zero_cap_worker), Some(positive_probe))],
+            None,
+            t_newer_probe,
+        );
+        let t_after_zero = t_newer_probe + PUSHED_ONE_WAY_MARGIN + Duration::from_millis(25);
+        monitor.apply_pushed_load(&zero_cap_worker, 0, &record(1), t_after_zero);
+        monitor.flush_pushed();
+        let zero_fixed = monitor
+            .load_state
+            .snapshot()
+            .report(zero_cap_worker.url())
+            .expect("zero-to-positive backfilled")
+            .0
+            .clone();
+        assert_eq!(zero_fixed.loads[0].max_total_num_tokens, 8_192);
+        assert_eq!(zero_fixed.loads[0].num_used_tokens, 512);
+        assert_eq!(zero_fixed.loads[0].kept_total_tokens_age_ms, Some(25));
+        assert_eq!(zero_fixed.loads[0].kept_used_tokens_age_ms, Some(25));
+        assert!(
+            zero_fixed.sum_active_kv_tokens().is_some(),
+            "zero-to-positive backfill must enable active-KV pricing"
+        );
+
+        // When a width probe caches an unseen rank's counts and a later
+        // ordinary poll (`apply_polled_load`) reports fresher counts before
+        // that rank first pushes, the first core-only push must inherit the
+        // newer ordinary poll's counts instead of restoring the older probe.
+        let poll_refresh_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-poll-refresh:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        poll_refresh_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&poll_refresh_worker)).unwrap();
+        let t_pr0 = t_retry + Duration::from_secs(20);
+        monitor.apply_pushed_load(&poll_refresh_worker, 0, &record(1), t_pr0);
+        let t_pr_probe = t_pr0 + Duration::from_millis(50);
+        let mut stale_probe = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_used_tokens: 1_000,
+                    max_total_num_tokens: 200_000,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_used_tokens: 0,
+                    max_total_num_tokens: 200_000,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        stale_probe.sampled_at = Some(t_pr_probe);
+        monitor.apply_width_probe_result(
+            &[(Arc::clone(&poll_refresh_worker), Some(stale_probe))],
+            None,
+            t_pr_probe,
+        );
+        let t_pr_poll = t_pr_probe + Duration::from_secs(2);
+        let mut fresher_poll = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_used_tokens: 10_000,
+                    max_total_num_tokens: 200_000,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_used_tokens: 45_000,
+                    max_total_num_tokens: 200_000,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        fresher_poll.sampled_at = Some(t_pr_poll);
+        monitor.apply_polled_load(poll_refresh_worker.url(), &fresher_poll, t_pr_poll);
+        let t_pr_push = t_pr_poll + PUSHED_ONE_WAY_MARGIN + Duration::from_millis(30);
+        monitor.apply_pushed_load(&poll_refresh_worker, 1, &record(2), t_pr_push);
+        monitor.flush_pushed();
+        let refreshed = monitor
+            .load_state
+            .snapshot()
+            .report(poll_refresh_worker.url())
+            .expect("poll-refreshed report")
+            .0
+            .clone();
+        assert_eq!(refreshed.loads[1].dp_rank, 1);
+        assert_eq!(refreshed.loads[1].max_total_num_tokens, 200_000);
+        assert_eq!(
+            refreshed.loads[1].num_used_tokens, 45_000,
+            "first core-only push must inherit fresher ordinary poll, not older width probe"
+        );
+        assert_eq!(refreshed.loads[1].kept_used_tokens_age_ms, Some(30));
+        assert_eq!(refreshed.loads[1].kept_total_tokens_age_ms, Some(30));
 
         // An answer that cannot verify width (e.g. Prometheus scrape) or
         // `FetchFailure::Unsupported` settles the probe immediately.
