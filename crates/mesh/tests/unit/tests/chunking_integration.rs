@@ -50,6 +50,16 @@ use crate::{
 /// against this value.
 const TEST_MAX_CHUNK_BYTES: usize = 1024;
 
+/// Test helper wrapping [`dispatch_stream_batch`] with a `&str` peer name.
+fn dispatch_from_peer(
+    mesh_kv: &MeshKV,
+    peer_id: &str,
+    entries: impl IntoIterator<Item = StreamEntry>,
+) {
+    let source_peer = (!peer_id.is_empty()).then(|| Arc::<str>::from(peer_id));
+    dispatch_stream_batch(mesh_kv, source_peer.as_ref(), entries);
+}
+
 /// Drive one or more `StreamBatch`es produced on the sender side into
 /// the receiver's dispatch path, flattening each batch's entries back
 /// into a single dispatch call. This is the simulated wire: in
@@ -57,12 +67,13 @@ const TEST_MAX_CHUNK_BYTES: usize = 1024;
 /// test we bypass prost and feed the `StreamEntry` sequences
 /// directly.
 fn deliver_batches(mesh_kv: &MeshKV, peer_id: &str, entries: Vec<StreamEntry>) {
+    let source_peer = (!peer_id.is_empty()).then(|| Arc::<str>::from(peer_id));
     for batch in build_stream_batches(
         entries,
         DEFAULT_MAX_CHUNKS_PER_BATCH,
         MAX_STREAM_CHUNK_BYTES,
     ) {
-        dispatch_stream_batch(mesh_kv, peer_id, batch.entries);
+        dispatch_stream_batch(mesh_kv, source_peer.as_ref(), batch.entries);
     }
 }
 
@@ -93,6 +104,7 @@ fn receiver_with_td_stream() -> (MeshKV, Arc<StreamNamespace>) {
 async fn round_trip_single_chunk_fires_subscriber() {
     let (mesh_kv, ns) = receiver_with_td_stream();
     let mut sub = ns.subscribe("model-1");
+    let mut peer_sub = ns.subscribe_with_sender("model-1");
 
     let value = Bytes::from_static(b"hello-tenant-delta");
     let entries = chunk_value(
@@ -114,6 +126,17 @@ async fn round_trip_single_chunk_fires_subscriber() {
     assert_eq!(key, "td:model-1");
     let fragments = payload.expect("non-delete publish");
     assert_eq!(flatten_payload(&fragments), value.to_vec());
+
+    let (sender, peer_key, peer_payload) = peer_sub
+        .receiver
+        .try_recv()
+        .expect("peer subscriber should yield event");
+    assert_eq!(sender.as_deref(), Some("sender"));
+    assert_eq!(peer_key, "td:model-1");
+    assert_eq!(
+        flatten_payload(&peer_payload.expect("non-delete publish")),
+        value.to_vec()
+    );
     assert_eq!(
         mesh_kv.chunk_assembler().in_flight(),
         0,
@@ -342,6 +365,7 @@ async fn multi_key_parallel_reassembly_isolates_per_key() {
 async fn same_key_from_two_peers_reassembles_independently() {
     let (mesh_kv, ns) = receiver_with_td_stream();
     let mut sub = ns.subscribe("shared-key");
+    let mut peer_sub = ns.subscribe_with_sender("shared-key");
 
     // Both senders publish DIFFERENT payloads under the SAME key. The
     // assembler scopes in-flight state by (peer_id, key), so neither
@@ -366,10 +390,10 @@ async fn same_key_from_two_peers_reassembles_independently() {
     );
 
     // Interleave across the two peers.
-    dispatch_stream_batch(&mesh_kv, "peer-A", [a_entries[0].clone()]);
-    dispatch_stream_batch(&mesh_kv, "peer-B", [b_entries[0].clone()]);
-    dispatch_stream_batch(&mesh_kv, "peer-A", [a_entries[1].clone()]);
-    dispatch_stream_batch(&mesh_kv, "peer-B", [b_entries[1].clone()]);
+    dispatch_from_peer(&mesh_kv, "peer-A", [a_entries[0].clone()]);
+    dispatch_from_peer(&mesh_kv, "peer-B", [b_entries[0].clone()]);
+    dispatch_from_peer(&mesh_kv, "peer-A", [a_entries[1].clone()]);
+    dispatch_from_peer(&mesh_kv, "peer-B", [b_entries[1].clone()]);
 
     // Two subscriber fires expected, one per (peer, key) assembly.
     let mut payloads: Vec<Vec<u8>> = Vec::new();
@@ -378,11 +402,34 @@ async fn same_key_from_two_peers_reassembles_independently() {
         payloads.push(flatten_payload(&frag.expect("non-delete")));
     }
     payloads.sort();
-    let mut expected = vec![value_from_a, value_from_b];
+    let mut expected = vec![value_from_a.clone(), value_from_b.clone()];
     expected.sort();
     assert_eq!(
         payloads, expected,
         "both payloads delivered without collision"
+    );
+
+    // Sender-attributed subscriber must pair each reassembled payload with its
+    // exact sender peer.
+    let mut attributed: Vec<(Option<String>, Vec<u8>)> = Vec::new();
+    for _ in 0..2 {
+        let (peer, _k, frag) = peer_sub
+            .receiver
+            .try_recv()
+            .expect("peer subscriber receives both assemblies");
+        attributed.push((
+            peer.map(|p| p.to_string()),
+            flatten_payload(&frag.expect("non-delete")),
+        ));
+    }
+    attributed.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        attributed,
+        vec![
+            (Some("peer-A".to_string()), value_from_a),
+            (Some("peer-B".to_string()), value_from_b),
+        ],
+        "reassembled payloads must stay attributed to their originating peers"
     );
     assert_eq!(mesh_kv.chunk_assembler().in_flight(), 0);
 }
@@ -421,7 +468,7 @@ async fn tree_page_takes_single_chunk_fast_path_no_assembler_state() {
     let in_flight_before = mesh_kv.chunk_assembler().in_flight();
     let total_bytes_before = mesh_kv.chunk_assembler().total_bytes();
 
-    dispatch_stream_batch(&mesh_kv, "peer-A", entries);
+    dispatch_from_peer(&mesh_kv, "peer-A", entries);
 
     // Subscriber fires immediately via the fast path.
     let (key, frag) = sub
