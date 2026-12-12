@@ -12,7 +12,7 @@ use super::{
     MEMBERS_OUTSIDE_LIST, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL, POLICY_SHADOW_DECISIONS_HELP,
     POLICY_SHADOW_DECISIONS_TOTAL, REPLICATION_LAG_SECONDS, REPLICATION_OFF,
     REPLICATION_RESTORES_ASKED_TOTAL, REPLICATION_SYNCED, SPEC_APPLY_TOTAL, SPEC_FILE_DIFFERS,
-    SPEC_GENERATION, START_TIME_SECONDS, STATE, WORKER_HEALTH_CHECKS_TOTAL,
+    SPEC_GENERATION, SPEC_STORE_REFUSED, START_TIME_SECONDS, STATE, WORKER_HEALTH_CHECKS_TOTAL,
 };
 use crate::{
     document::spec::{AppliedSpec, PolicySpec, ShadowSpec},
@@ -714,6 +714,7 @@ fn the_spec_series_render_once_a_source_is_bound() {
             format!("{SPEC_GENERATION} {generation}"),
             format!("{SPEC_APPLY_TOTAL}{{result=\"applied\"}} {applied}"),
             format!("{SPEC_APPLY_TOTAL}{{result=\"rejected\"}} {rejected}"),
+            format!("{SPEC_STORE_REFUSED} 0"),
         ] {
             assert!(
                 rendered.lines().any(|rendered| rendered == line),
@@ -735,6 +736,48 @@ fn the_spec_series_render_once_a_source_is_bound() {
         .apply(RANDOM.into(), Format::Yaml)
         .expect("a valid document");
     series(2, 2, 1);
+}
+
+/// A scrape renders the files a start refused, and 0 once an apply runs above them.
+#[test]
+fn a_scrape_renders_the_files_a_start_refused_until_an_apply_runs_above_them() {
+    use crate::{
+        document::operator::spec_store::{tests::name_of, SpecStore},
+        service::controller::policy::generations::{
+            tests::{LEAST_LOAD, RANDOM},
+            Format,
+        },
+    };
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let unknown_filter = RANDOM.replace("healthy", "nowhere");
+    for (number, document) in [(4, RANDOM), (5, &unknown_filter), (6, &unknown_filter)] {
+        std::fs::write(dir.path().join(name_of(number, "yaml")), document).expect("the file");
+    }
+    let generations = Arc::new(Generations::new(
+        Arc::new(MemoryStore::new()),
+        Arc::new(crate::stages::StageRegistry::builtin()),
+    ));
+    let opened = SpecStore::open(dir.path().to_owned()).expect("the directory opens");
+    generations.bind_store(opened).expect("the store binds");
+    let metrics = Metrics::new();
+    metrics.spec(Arc::clone(&generations));
+    let refused = || {
+        let rendered = metrics.render(
+            || State::Leader,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        );
+        line(&rendered, SPEC_STORE_REFUSED, "")
+    };
+    assert_eq!(refused(), Some(format!("{SPEC_STORE_REFUSED} 2")));
+    generations
+        .enforce("", LEAST_LOAD.into(), Format::Yaml)
+        .expect("no guard")
+        .ran
+        .expect("it runs");
+    assert_eq!(refused(), Some(format!("{SPEC_STORE_REFUSED} 0")));
 }
 
 /// 1 where a synced standby's leader runs another document than its file, 0 in a leader's sample.
@@ -790,6 +833,52 @@ fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
         read(0),
         "a scrape that sampled a leader"
     );
+}
+
+/// A standby that runs the last number tells a file that differs: its file's pass takes no number.
+#[test]
+fn a_standby_at_the_last_number_tells_a_file_that_differs() {
+    use crate::{
+        service::controller::policy::generations::{
+            tests::{with_line, LEAST_LOAD, RANDOM},
+            Format,
+        },
+        stages::StageRegistry,
+    };
+
+    let door = || {
+        Arc::new(Generations::new(
+            Arc::new(MemoryStore::new()),
+            Arc::new(StageRegistry::builtin()),
+        ))
+    };
+    let (leader, standby) = (door(), door());
+    let metrics = Metrics::new();
+    metrics.spec(Arc::clone(&standby));
+    leader
+        .apply(with_line(RANDOM, u64::MAX), Format::Yaml)
+        .expect("a valid document");
+    let told = leader.standing_sent().expect("a held document");
+    standby
+        .following(&told)
+        .expect("above its own")
+        .land(None)
+        .expect("it lands");
+    standby.streams_under(1);
+    standby.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
+    let rendered = metrics.render(
+        || Sample {
+            state: State::Follower,
+            lag: None,
+            synced: true,
+            restores: 0,
+        },
+        &LoadTotals::default(),
+        &DecideStats::default(),
+        StoreStats::default,
+    );
+    let differs = Some(format!("{SPEC_FILE_DIFFERS} 1"));
+    assert_eq!(line(&rendered, SPEC_FILE_DIFFERS, ""), differs);
 }
 
 #[test]
@@ -1122,12 +1211,19 @@ mod worker_loads {
         report
     }
 
-    fn page(workers: Vec<Arc<dyn Worker>>, loads: Arc<LoadSnapshot>) -> String {
+    fn snapshot(
+        registry: &WorkerRegistry<Members>,
+        reports: Vec<(String, WorkerLoadResponse)>,
+    ) -> Arc<LoadSnapshot> {
+        LoadSnapshot::from_loads_with_sources_for_test(reports, |url| registry.get_by_url(url))
+    }
+
+    fn page(workers: Vec<Arc<dyn Worker>>, reports: Vec<(String, WorkerLoadResponse)>) -> String {
         let registry = Arc::new(WorkerRegistry::<Members>::new());
         for worker in workers {
             registry.register(worker).expect("distinct worker URL");
         }
-        scrape(&metrics_for(&registry, loads))
+        scrape(&metrics_for(&registry, snapshot(&registry, reports)))
     }
 
     fn metrics_for(registry: &Arc<WorkerRegistry<Members>>, loads: Arc<LoadSnapshot>) -> Metrics {
@@ -1167,11 +1263,17 @@ mod worker_loads {
             worker("http://w:2", WorkerType::Decode, &["m"]),
         );
         busy.set_overloaded(true);
-        let loads = LoadSnapshot::from_loads_for_test(vec![
+        let loads = vec![
             ("http://w:1".to_owned(), report(3, 1)),
             ("http://w:2".to_owned(), report(9, 40)),
-        ]);
+        ];
         let rendered = page(vec![calm, busy], loads);
+        assert_eq!(
+            rendered
+                .matches("# TYPE smg_grand_central_decide_seconds histogram\n")
+                .count(),
+            1
+        );
         assert_eq!(
             samples(&rendered),
             [
@@ -1198,6 +1300,69 @@ mod worker_loads {
         ]
     }
 
+    fn ready_worker(url: &str, model: &str) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(model))
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .build(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_at_the_same_url_inherits_neither_live_nor_kept_requests() {
+        const URL: &str = "grpc://replacement:1";
+        let interval = Duration::from_secs(1);
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let monitor = load_monitor(&Arc::new(Objects::new(Arc::clone(&registry))), interval);
+        let old = ready_worker(URL, "old");
+        let id = registry.register(Arc::clone(&old)).expect("registered");
+        let received = Instant::now().into_std();
+        let record = EngineLoad {
+            running_requests: 3,
+            waiting_requests: 2,
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&old, 0, &record, received);
+        monitor.flush_pushed_for_test();
+        let live = metrics_for(&registry, monitor.load_snapshot());
+        let current = Metrics::new();
+        current.worker_loads(Arc::clone(&registry), monitor.subscribe());
+        assert!(monitor.load_snapshot().get(URL).is_some());
+        let group = WorkerGroupKey {
+            model_id: "old".into(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Grpc,
+        };
+        poll_group_once_for_test(&monitor, &group, interval, received + 2 * interval).await;
+        assert!(monitor.load_snapshot().get(URL).is_none());
+        let mut expected = Vec::from(requests(URL, "old", 0, 3, 2));
+        expected.push(r#"smg_workers_overloaded{model="old"} 0"#.to_owned());
+        for metrics in [&live, &current] {
+            assert_eq!(samples(&scrape(metrics)), expected);
+        }
+
+        let new = ready_worker(URL, "new");
+        assert!(registry.replace(&id, Arc::clone(&new)));
+        for metrics in [&live, &current] {
+            assert_eq!(
+                samples(&scrape(metrics)),
+                [r#"smg_workers_overloaded{model="new"} 0"#]
+            );
+        }
+        let record = EngineLoad {
+            running_requests: 7,
+            waiting_requests: 4,
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&new, 0, &record, received);
+        monitor.flush_pushed_for_test();
+        let mut expected = Vec::from(requests(URL, "new", 0, 7, 4));
+        expected.push(r#"smg_workers_overloaded{model="new"} 0"#.to_owned());
+        assert_eq!(samples(&scrape(&current)), expected);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_failed_poll_keeps_both_request_gauges_only_for_a_recent_report_of_work() {
         const URL: &str = "grpc://worker:1";
@@ -1215,13 +1380,7 @@ mod worker_loads {
         ] {
             let registry = Arc::new(WorkerRegistry::<Members>::new());
             let monitor = load_monitor(&Arc::new(Objects::new(Arc::clone(&registry))), interval);
-            let worker: Arc<dyn Worker> = Arc::new(
-                BasicWorkerBuilder::new(URL)
-                    .model(ModelCard::new("m"))
-                    .connection_mode(ConnectionMode::Grpc)
-                    .status(WorkerStatus::Ready)
-                    .build(),
-            );
+            let worker = ready_worker(URL, "m");
             registry.register(Arc::clone(&worker)).expect("registered");
             let metrics = Metrics::new();
             metrics.worker_loads(registry, monitor.subscribe());
@@ -1258,7 +1417,6 @@ mod worker_loads {
         response.dp_rank_count = 2;
         response.loads[0].dp_rank = 1;
         response.loads.extend(report(3, 1).loads);
-        let loads = LoadSnapshot::from_loads_for_test(vec![("http://w:1".to_owned(), response)]);
         let cases: &[(&[&str], &[&str])] = &[
             (&["m", "n"], &["m", "n"]),
             (&["m", "m"], &["m"]),
@@ -1268,7 +1426,10 @@ mod worker_loads {
         for &(models, labels) in cases {
             let busy = worker("http://w:1", WorkerType::Regular, models);
             busy.set_overloaded(true);
-            let rendered = page(vec![busy], Arc::clone(&loads));
+            let rendered = page(
+                vec![busy],
+                vec![("http://w:1".to_owned(), response.clone())],
+            );
             let mut expected = Vec::new();
             for &model in labels {
                 expected.push(format!(r#"smg_workers_overloaded{{model="{model}"}} 1"#));
@@ -1302,10 +1463,13 @@ mod worker_loads {
             };
             let first = register(one);
             let second = register(two);
-            let loads = LoadSnapshot::from_loads_for_test(vec![
-                (one.to_owned(), report(3, 1)),
-                (two.to_owned(), report(9, 40)),
-            ]);
+            let loads = snapshot(
+                &registry,
+                vec![
+                    (one.to_owned(), report(3, 1)),
+                    (two.to_owned(), report(9, 40)),
+                ],
+            );
             let metrics = metrics_for(&registry, loads);
             let remaining = format!("{address} [{}]", second.as_str());
             let mut expected = Vec::from(requests(&remaining, "m", 0, 9, 40));
@@ -1356,7 +1520,7 @@ mod worker_loads {
             expected.push(format!(r#"smg_workers_overloaded{{model="{model}"}} 2"#));
         }
         expected.sort_unstable();
-        let rendered = page(workers, LoadSnapshot::from_loads_for_test(reports));
+        let rendered = page(workers, reports);
         assert_eq!(samples(&rendered), expected);
     }
 
@@ -1382,7 +1546,7 @@ mod worker_loads {
                     .collect(),
                 ..Default::default()
             };
-            let loads = LoadSnapshot::from_loads_for_test(vec![(url.to_owned(), response)]);
+            let loads = snapshot(&registry, vec![(url.to_owned(), response)]);
             let held = HeldLoads {
                 registry: Arc::clone(&registry),
                 loads: watch::channel(loads).1,
@@ -1407,7 +1571,7 @@ mod worker_loads {
             .expect("gateway registration");
         let (publish, loads) = watch::channel(Arc::new(LoadSnapshot::default()));
         let metrics = Metrics::new();
-        metrics.worker_loads(registry, loads);
+        metrics.worker_loads(Arc::clone(&registry), loads);
         let rows = [("a", 0, 3, 1), ("a", 1, 2, 8), ("b", 0, 9, 40)];
         let mut expected = Vec::new();
         for model in ["m", "n"] {
@@ -1431,10 +1595,7 @@ mod worker_loads {
                 loads: order.map(downstream).into(),
                 ..Default::default()
             };
-            publish.send_replace(LoadSnapshot::from_loads_for_test(vec![(
-                gateway.to_owned(),
-                response,
-            )]));
+            publish.send_replace(snapshot(&registry, vec![(gateway.to_owned(), response)]));
             assert_eq!(samples(&scrape(&metrics)), expected);
         }
         publish.send_replace(Arc::new(LoadSnapshot::default()));
@@ -1484,8 +1645,7 @@ mod worker_loads {
         let second = worker("http://w:2", WorkerType::Decode, &["other", "m1026"]);
         first.set_overloaded(true);
         second.set_overloaded(true);
-        let loads =
-            LoadSnapshot::from_loads_for_test(vec![("http://w:1".to_owned(), report(3, 1))]);
+        let loads = vec![("http://w:1".to_owned(), report(3, 1))];
         let rendered = page(vec![first, second], loads);
         let mut expected = Vec::from(requests("http://w:1", "m1023", 0, 3, 1));
         expected.extend(requests("http://w:1", "other", 0, 3, 1));
@@ -1506,8 +1666,7 @@ mod worker_loads {
         let staying = registry
             .register(worker("http://w:1", WorkerType::Regular, &["m"]))
             .expect("second registration");
-        let loads =
-            LoadSnapshot::from_loads_for_test(vec![("http://left:1".to_owned(), report(5, 5))]);
+        let loads = snapshot(&registry, vec![("http://left:1".to_owned(), report(5, 5))]);
         let metrics = metrics_for(&registry, loads);
         assert_eq!(
             samples(&scrape(&metrics)),
@@ -1550,8 +1709,7 @@ mod worker_loads {
             WorkerSeries::record_engine_load(busy.as_ref(), "m", role, &response);
             WorkerSeries::set_workers_overloaded("m", 1);
         });
-        let loads = LoadSnapshot::from_loads_for_test(vec![("http://w:2".to_owned(), response)]);
-        let rendered = page(vec![busy], loads);
+        let rendered = page(vec![busy], vec![("http://w:2".to_owned(), response)]);
         let of = |text: &str| {
             let mut lines: Vec<String> = text
                 .lines()

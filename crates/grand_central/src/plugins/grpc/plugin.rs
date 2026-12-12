@@ -87,47 +87,30 @@ pub struct Stats {
     /// Decisions whose budget was gone on arrival: no frame, the stages
     /// fell back, the breaker counted a budget hit.
     pub budget_gone: u64,
-    /// Decisions the budget's remainder ended short of the plugin's answer:
-    /// no frame because an earlier open of the decision spent it, or a
-    /// deadline missed that is not the plugin's failure (every miss but
-    /// `own_misses`); the stages fell back, nothing counted on the breaker.
+    /// Decisions whose remainder ended short of the plugin's answer, nothing on the breaker: no
+    /// frame (an earlier open spent it) or any missed frame but `own_misses`; the stages fall back.
     pub budget_spent: u64,
-    /// Frames whose deadline passed without an answer; each falls back. A
-    /// miss is the plugin's failure (`own_misses`), the host's (`stalls`),
-    /// nobody's to say (`unread`) or the decision's budget spent by
-    /// others. Every miss but the host's is in the plugin's latency sample
-    /// for its decision, at what the frame was given.
+    /// Frames whose deadline passed unanswered; each falls back. Every miss but a host stall
+    /// (`stalls`) is in the decision's latency sample, at what the frame was given.
     pub missed: u64,
-    /// Missed frames that are the plugin's failure, one a decision on the
-    /// breaker: the bound was the plugin's own (the frame had its whole
-    /// budget, or the plugin's own spend in the decision and this grant
-    /// reach the decision's budget) and the I/O thread was seen running
-    /// inside a flight longer than its promise. Among `missed`, not among
-    /// `budget_spent`.
+    /// Missed frames that are the plugin's failure, one a decision on the breaker: its own bound
+    /// (`Budget::own_bound`), the I/O thread seen running in a flight longer than its promise.
     pub own_misses: u64,
-    /// Missed frames under the plugin's own bound whose flight was no
-    /// longer than the I/O thread's promise: it ended before that thread
-    /// could be seen late, so nothing says whether the plugin or the host
-    /// was late. The decision's budget spent and no failure: among
-    /// `missed` and `budget_spent`.
+    /// Missed frames under the plugin's own bound, the flight no longer than the I/O thread's
+    /// promise: nothing says if the plugin or the host was late. No failure; in `budget_spent` too.
     pub unread: u64,
-    /// Frames answered or missed while the I/O thread stalled (it did not
-    /// run for longer than its promise while the answer was owed): the
-    /// host's, in no latency sample. A missed one is among `missed` and
-    /// `budget_spent` too and falls back all the same.
+    /// Frames answered or missed while the I/O thread, the answer owed, did not run for longer than
+    /// its promise: the host's, in no latency sample. A missed one is in `budget_spent` too.
     pub stalls: u64,
     /// Decisions bypassed by the open breaker.
     pub bypassed: u64,
     /// Decisions whose pool exceeded `max_candidates`: no frame.
     pub too_many: u64,
-    /// Decisions that found this thread's stream not open (never opened,
-    /// or failed and reconnecting): no frame and no wait; the stream opens
-    /// behind the decision.
+    /// Decisions that found this thread's stream not open (never opened, or failed and
+    /// reconnecting): no frame and no wait; the stream opens behind the decision.
     pub cold: u64,
-    /// Frames the stream did not take, its window of frames in flight
-    /// full (the plugin was not answering or not reading the ones before):
-    /// no frame, the stages fell back; nothing on the breaker, which the
-    /// misses before it reach through the latency sample.
+    /// Frames refused at a full window of frames in flight: the stages fell back, nothing on the
+    /// breaker (misses among the frames before it reach it through the latency sample).
     pub refused: u64,
     /// `Decide` streams that settled (the hello acked).
     pub connects: u64,
@@ -192,9 +175,8 @@ struct Inner {
     tally: Tally,
     peer: Arc<Peer>,
     observe_tx: mpsc::Sender<proto::ObserveRequest>,
-    /// The `Observe` stream's queue until the first `Decide` stream
-    /// settles, which opens it. None from the load on where the row lists no
-    /// kind of event: no stream is opened, and nothing is told.
+    /// The `Observe` stream's queue until the first `Decide` stream settles, which opens it. None
+    /// from the load on where the row lists no kind of event: no stream is opened, nothing is told.
     observe_rx: Mutex<Option<mpsc::Receiver<proto::ObserveRequest>>>,
     /// How many counters the row declares: an answer holds no more
     /// increments.
@@ -229,14 +211,9 @@ impl Inner {
             return;
         };
         let event = event();
-        // The number is the stream's: the I/O thread writes it where the
-        // event enters the stream, so threads that raise events at once
-        // cannot send a later number first. A refused event is counted
-        // here, and an event carries that count as it enters the queue: the
-        // stream's task adds the highest it has seen, so a gap sits behind
-        // every event that entered the queue before the loss. An event whose
-        // thread stood between this read and its entry when the loss fell
-        // can arrive on either side.
+        // Numbered where it enters the stream: racing threads cannot send a later number first.
+        // `seq` carries refusals so far; the stream's task adds the highest, leaving a gap after
+        // every event queued before a loss (one read before it but queued after: either side).
         room.send(proto::ObserveRequest {
             request: Some(proto::observe_request::Request::Event(
                 proto::LifecycleEvent {
@@ -280,9 +257,8 @@ pub struct Plugin {
     /// One stream per deciding thread, by `thread_local`'s thread id (a
     /// thread that exited leaves its lane to the next thread with its id).
     lanes: ThreadLocal<Arc<Lane>>,
-    /// The stage bits the ack listed on the loading thread's stream: the
-    /// plugin's word on the stages it serves, kept for its life. A document
-    /// that names the plugin at a place of another stage is refused.
+    /// The stage bits the ack listed on the loading thread's stream, kept for the plugin's life. A
+    /// document that names the plugin at a place of another stage is refused.
     served: u32,
 }
 
@@ -570,9 +546,8 @@ enum Miss {
     /// The bound was the plugin's own and the I/O thread was seen running
     /// inside the flight: the plugin's failure.
     Own,
-    /// The bound was the plugin's own and the flight too short for the
-    /// witness: nothing says whether the plugin or the host was late. The
-    /// decision's budget spent.
+    /// The bound was the plugin's own and the flight too short for the witness: nothing says
+    /// whether the plugin or the host was late. The decision's budget spent.
     Unread,
     /// The decision's remainder clamped the frame: the decision's budget
     /// spent, whoever spent it.
@@ -580,12 +555,10 @@ enum Miss {
 }
 
 impl Miss {
-    /// The one table of a miss, the witness's excuse first: `stalled` is
-    /// the witness's word on the flight, `own_bound` whose bound the frame
-    /// ran out under, `given_micros` the flight the plugin was given. A
-    /// miss is the plugin's failure only where its bound was its own and
-    /// the witness vouches for the flight; where nothing says which, it is
-    /// the decision's spend.
+    /// The one table of a miss, the witness's excuse first: `stalled` is the witness's word on
+    /// the flight, `own_bound` whose bound the frame ran out under, `given_micros` the flight the
+    /// plugin was given. A miss is the plugin's failure only where its bound was its own and the
+    /// witness vouches for the flight; where nothing says which, it is the decision's spend.
     fn of(stalled: bool, own_bound: bool, given_micros: u64) -> Self {
         if stalled {
             Self::Held
@@ -778,10 +751,9 @@ impl PluginBinding {
             return;
         }
         if self.plugin.inner.unit.failed_in(open.stamp) {
-            // The plugin failed this decision after this frame was sent (the
-            // other side of a pair answered outside the contract): its
-            // answer is not read, so nothing counts twice, and the close
-            // forgets the frame.
+            // The plugin failed this decision after this frame was sent (the other side of a
+            // pair answered outside the contract): its answer is not read, so nothing counts
+            // twice, and the close forgets the frame.
             open.bypass = true;
             return;
         }
@@ -808,12 +780,10 @@ impl PluginBinding {
         (lane, (started, wait))
     }
 
-    /// Takes what the wait over `ticket` ended with: the time this thread
-    /// blocked is drawn from the decision's remainder (a missed frame
-    /// draws its whole grant), and the round trip is the plugin's charge
-    /// in the decision's latency sample. What a missed frame says of its
-    /// plugin is one table, [`Miss::of`]. A late answer the thread finds
-    /// without waiting is used and sampled at its whole flight: a miss is a
+    /// Takes what the wait over `ticket` ended with: the time this thread blocked is drawn from the
+    /// decision's remainder (a missed frame draws its whole grant), and the round trip is the
+    /// plugin's charge in the decision's latency sample. [`Miss::of`] judges a missed frame. A late
+    /// answer the thread finds without waiting is used and sampled at its whole flight: a miss is a
     /// frame the thread stopped waiting for.
     fn take(
         &self,
@@ -825,11 +795,9 @@ impl PluginBinding {
         shown: Option<&[u32]>,
     ) {
         let inner = &self.plugin.inner;
-        // The round trip's frame in the decision's sample: the plugin's
-        // own, whatever the decision had left at the send. A frame that
-        // others' draws starved is not read against the little it was
-        // left. The frames of a decision are cut at its budget once, at
-        // the plugin's last close (`Budget::sample_frame`).
+        // The round trip's frame in the sample is the plugin's own, not what the decision had left
+        // at the send, which others' draws may have starved. A decision's frames are cut at its
+        // budget once, at the plugin's last close (`Budget::sample_frame`).
         let frame = u64::from(inner.frame.frame_micros(u32::MAX));
         match wait {
             Wait::Answered(arrived, decision) => {
@@ -888,21 +856,16 @@ impl PluginBinding {
                 bump(&inner.tally.missed);
                 open.bypass = true;
                 let stalled = lane.stalled_between(ticket.at, Instant::now());
-                // Whose bound the frame ran out under, asked where every
-                // kind asks: the plugin's own where the frame was given the
-                // plugin's own frame whole, or where the plugin's spend in
-                // the decision so far and this grant reach the decision's
-                // budget. A frame given the whole of a budget narrower than
-                // the plugin's own frame is the second.
+                // The plugin's own bound (`Budget::own_bound`): it was given its own frame whole,
+                // or its spend in the decision so far and this grant reach the decision's budget
+                // (as a frame given the whole of a budget narrower than its own frame does).
                 let whole = given == frame;
                 let spent = inner.unit.charged(open.stamp);
                 let own = budget.own_bound(whole, spent, given);
                 let miss = Miss::of(stalled, own, given);
                 if miss != Miss::Held {
-                    // The missed frame's part of the decision's sample is
-                    // what it was given and used up: never the wait this
-                    // thread measured, whose part past the deadline is the
-                    // thread's own lateness.
+                    // The missed frame's part of the sample is what it was given and used up, never
+                    // the wait this thread measured: past the deadline is the thread's lateness.
                     inner.unit.charge(open.stamp, given.max(1), frame);
                 }
                 match miss {
@@ -925,11 +888,9 @@ impl PluginBinding {
                 }
             }
             Wait::Broken => {
-                // Counted by the stream's own failure; this decision falls
-                // back, and a later one asks for the stream again. The time
-                // this thread blocked is drawn like an answered wait's: a
-                // plugin asked later in the decision is asked under the
-                // rest.
+                // Counted by the stream's own failure; this decision falls back, and a later one
+                // asks for the stream again. The blocked time is drawn like an answered wait's: a
+                // plugin asked later in the decision is asked under the rest.
                 budget.draw(micros(started.elapsed()));
                 open.bypass = true;
             }
@@ -1032,11 +993,9 @@ impl PluginBinding {
         let inner = &self.plugin.inner;
         let mut opens = self.opens.get_or_default().borrow_mut();
         let mut on_thread = inner.runtime.decisions().on_this_thread();
-        // The scope is closed first: every open phase is forgotten and its
-        // place in the thread's decision given back before a call that is
-        // the host's own (the lane, the clock a build handed the runtime).
-        // Whatever such a call does, no phase reads as open to the thread's
-        // next decision, and that decision is seeded as its own.
+        // Every open phase is forgotten and its place in the thread's decision given back before
+        // a call into the host (the lane, the clock a build handed the runtime): whatever that
+        // does, the thread's next decision finds no phase open and is seeded as its own.
         let closed = opens.0.each_mut().map(|open| {
             open.is_open.then(|| {
                 // Sent and never read (the decision ended before a stage of

@@ -3,7 +3,7 @@
 //! of the members outside a list, and the engine's
 //! families of the panics it held and of its shadow decisions and the
 //! worker crate's count of health probes, each as a gateway names it.
-//! They live on a
+//! All but the decision histogram live on a
 //! recorder of the controller's own, not the process global, so a gateway
 //! that embeds the controller keeps its recorder and two controllers in
 //! one test process keep theirs; the admin listener renders it in the
@@ -19,6 +19,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
@@ -43,7 +44,7 @@ use smg_worker::{
 use tokio::task::{self, JoinHandle};
 
 use super::{
-    decision_slots::DecideStats,
+    decision_slots::{DecideStats, ANSWER_TIME_BOUNDS},
     policy::generations::Generations,
     readiness::{Sample, State},
 };
@@ -114,6 +115,9 @@ pub(crate) const SPEC_APPLY_TOTAL: &str = "smg_policy_spec_apply_total";
 /// stands, and its spec file would not stand as the generation it runs: another
 /// digest, or another `generation` line.
 pub(crate) const SPEC_FILE_DIFFERS: &str = "smg_grand_central_spec_file_differs";
+/// Generations on file above the one the controller runs: ones its start
+/// refused, until a write runs above them. 0 without a spec store.
+pub(crate) const SPEC_STORE_REFUSED: &str = "smg_grand_central_spec_store_refused";
 /// Decide requests answered `Busy`, by the `reason` the answer carries
 /// (`unspecified`, `queue_depth`, `no_credit`, `budget_gone_on_arrival`,
 /// `not_leader`): each is one the gateway decided locally. A refused
@@ -158,6 +162,10 @@ pub(crate) const DECIDE_CANDIDATES_UNDIALED_TOTAL: &str =
 /// it waited to be sent.
 pub(crate) const DECIDE_BUDGET_OUTLASTED_TOTAL: &str =
     "smg_grand_central_decide_budget_outlasted_total";
+/// A histogram of the time from a decide request's receipt to its decider's
+/// last clock read before the answer, by `outcome` (`decision`, `busy`). A
+/// request answered before it reaches a decider is not in it.
+pub(crate) const DECIDE_SECONDS: &str = "smg_grand_central_decide_seconds";
 /// Members whose engine family or zone the standing generation's list does
 /// not name, by `list` (`engines`, `zones`). Such a member is admitted and
 /// reads position 0 in that field. A generation with no list counts none.
@@ -212,7 +220,7 @@ pub(crate) const POLICY_SHADOW_DECISIONS_TOTAL: &str = "smg_policy_shadow_decisi
 /// renders it. A replica counts the probes of the terms it leads. A pair
 /// of labels joins the render at its first probe, as it does on a gateway.
 pub(crate) const WORKER_HEALTH_CHECKS_TOTAL: &str = "smg_worker_health_checks_total";
-/// A fresh recorder keeps only ranks reported at currently registered URLs.
+/// Running requests by rank from the registered worker's own report.
 pub(crate) const ENGINE_RUNNING_REQUESTS: &str = "smg_engine_running_requests";
 /// Waiting requests, as [`ENGINE_RUNNING_REQUESTS`] renders running ones.
 pub(crate) const ENGINE_WAITING_REQUESTS: &str = "smg_engine_waiting_requests";
@@ -303,7 +311,7 @@ impl HeldLoads {
             for model in &models {
                 *overloaded.entry(model.clone()).or_default() += flagged;
             }
-            let Some((report, _)) = loads.report_or_kept(worker.url()) else {
+            let Some(report) = loads.report_or_kept_for(&worker) else {
                 continue;
             };
             let mut ranks = BTreeMap::<_, (f64, f64)>::new();
@@ -371,6 +379,7 @@ struct SpecSeries {
     applied: Counter,
     rejected: Counter,
     file_differs: Gauge,
+    store_refused: Gauge,
 }
 
 /// What the load monitor's polls did, how often an overload verdict of a
@@ -489,8 +498,8 @@ pub(crate) struct Scraped<'a> {
 impl Metrics {
     /// A recorder with the series registered and the start time set.
     ///
-    /// No histogram lives here yet, so the recorder needs no upkeep task;
-    /// the first histogram brings one.
+    /// No histogram lives on the recorder, so it needs no upkeep task:
+    /// [`DECIDE_SECONDS`] is written beside its render.
     pub(crate) fn new() -> Self {
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
@@ -729,6 +738,11 @@ impl Metrics {
                 None,
                 "1 while this replica's standby is synced, no restore that stated no generation stands, and its spec file would not stand as the generation it runs (another digest or generation line), 0 otherwise".into(),
             );
+            self.recorder.describe_gauge(
+                KeyName::from_const_str(SPEC_STORE_REFUSED),
+                None,
+                "Generations on file above the one the controller runs: ones its start refused, until a write runs above them".into(),
+            );
             let result = |result: &'static str| {
                 self.recorder.register_counter(
                     &Key::from_parts(SPEC_APPLY_TOTAL, vec![Label::new("result", result)]),
@@ -744,6 +758,9 @@ impl Metrics {
                 file_differs: self
                     .recorder
                     .register_gauge(&Key::from_name(SPEC_FILE_DIFFERS), &metadata),
+                store_refused: self
+                    .recorder
+                    .register_gauge(&Key::from_name(SPEC_STORE_REFUSED), &metadata),
                 generations,
             }
         });
@@ -801,10 +818,13 @@ impl Metrics {
             spec.rejected.absolute(counts.rejected);
             let differs = spec.generations.file_differs(sample.synced);
             spec.file_differs.set(if differs { 1.0 } else { 0.0 });
+            spec.store_refused
+                .set(spec.generations.refused_above_standing() as f64);
         }
         self.observe_decides(decides);
         self.observe_store(store().into(), &mut one);
         let mut page = self.handle.render();
+        write_decide_seconds(decides, &mut page);
         if let Some(held) = self.held_loads.get() {
             held.render(&mut page);
         }
@@ -957,6 +977,33 @@ impl Metrics {
         for (gauge, state) in self.state.iter().zip(State::ALL) {
             gauge.set(if state == now { 1.0 } else { 0.0 });
         }
+    }
+}
+
+const DECIDE_BOUNDS: [&str; ANSWER_TIME_BOUNDS.len()] = [
+    "0.00001", "0.000025", "0.00005", "0.0001", "0.00025", "0.0005", "0.001", "0.0025", "0.005",
+    "0.01", "0.025", "0.05", "0.1",
+];
+
+/// Each outcome's count is its cumulative `+Inf` bucket.
+fn write_decide_seconds(counts: &DecideStats, page: &mut String) {
+    let name = DECIDE_SECONDS;
+    let help = "Time from receipt to the decider's last clock read before answering, by the decider's outcome";
+    let _ = writeln!(page, "# HELP {name} {help}\n# TYPE {name} histogram");
+    for (index, outcome) in DecideStats::OUTCOMES.iter().enumerate() {
+        let (buckets, nanos) = counts.answer_times(index);
+        let bounds = DECIDE_BOUNDS.iter().copied().chain(["+Inf"]);
+        let mut under = 0_u64;
+        for (bound, count) in bounds.zip(buckets) {
+            under += count;
+            let _ = writeln!(
+                page,
+                "{name}_bucket{{outcome=\"{outcome}\",le=\"{bound}\"}} {under}"
+            );
+        }
+        let seconds = nanos as f64 / 1_000_000_000.0;
+        let _ = writeln!(page, "{name}_sum{{outcome=\"{outcome}\"}} {seconds}");
+        let _ = writeln!(page, "{name}_count{{outcome=\"{outcome}\"}} {under}");
     }
 }
 

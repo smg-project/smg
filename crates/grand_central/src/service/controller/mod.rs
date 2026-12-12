@@ -1019,16 +1019,16 @@ impl Controller {
         Ok(())
     }
 
-    /// Takes the controller's policy spec through the apply call, persisted
-    /// in the directory at `dir` (`docs/guarantees.md`, "From a spec
-    /// store"): the newest generation on
-    /// file is applied now, under the number its name states, and the
-    /// control scope then takes `ApplyPolicySpec` in enforce mode where
-    /// this replica leads. A document is persisted in the directory, then
-    /// applied as the next generation; a rollback runs a generation on file
-    /// again as the next one, and the read call answers a generation on
-    /// file by its number. A directory with no generation on file starts
-    /// the controller with no document, until the first apply.
+    /// Takes the controller's policy spec through the apply call, persisted in
+    /// the directory at `dir` (`docs/guarantees.md`, "From a spec store"): the
+    /// newest generation on file that runs is applied now, under the number its
+    /// name states, a newer one counted as rejected, and the control scope then
+    /// takes `ApplyPolicySpec` in enforce mode where this replica leads. A
+    /// document is persisted in the directory, then applied as the next
+    /// generation; a rollback runs a generation on file again as the next one,
+    /// and the read call answers a generation on file by its number. A
+    /// directory with no generation on file starts the controller with no
+    /// document, until the first apply.
     ///
     /// One controller holds the directory, under a lock on a file it keeps
     /// there. A start beside another that holds it waits for that one to
@@ -1040,7 +1040,7 @@ impl Controller {
     /// the end of that wait, one renamed under that wait, a lock the system
     /// does not give, a directory with no lock file where the controller
     /// may make none, a directory that is not read, two files under one
-    /// number, a newest generation that does not run, a spec source taken
+    /// number, a store where no generation runs, a spec source taken
     /// before this one, and a lease another replica can take
     /// ([`LeasePlace`]). A standby follows a file's generations alone in
     /// this build: a store's directory is one replica's own, so a promoted

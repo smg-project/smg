@@ -1185,7 +1185,7 @@ struct Workers {
     gone: HashMap<String, Gone>,
     epoch: u64,
     /// The store's journal: every membership write goes through [`Writing::tell`], and every
-    /// status write through [`Writing::follow_status`] or [`Writing::set_status`].
+    /// status write through [`Writing::follow_status`] or `Writing::set_status`.
     journal: Option<Arc<dyn Journal>>,
 }
 
@@ -2182,9 +2182,9 @@ struct FiledDecode {
 }
 
 /// One issue of a chosen decode side, for a caller that may undo it
-/// ([`MemoryStore::unissue_decode`]): the side's issue count including this
+/// (`MemoryStore::unissue_decode`): the side's issue count including this
 /// one. What the issue replaced stays with the side's slot
-/// ([`Decodes::keep`]).
+/// (`Decodes::keep`).
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     not(feature = "controller"),
@@ -2236,7 +2236,7 @@ pub(crate) type HeldPair = (
 );
 
 /// Two values of a pair's first decision, as that decision hands them to
-/// the file ([`MemoryStore::issue_decided_pair`]): whether the binding's
+/// the file (`MemoryStore::issue_decided_pair`): whether the binding's
 /// canary decided the pair ([`FiledDecode::canary`]), and the value for the
 /// pair's prefill row ([`FiledDecode::prefill_row`]). The file keeps both
 /// beside the decode side, and in what it remembers of a pair.
@@ -3571,7 +3571,7 @@ impl MemoryStore {
     /// [`MemoryStore::issue_decode`] for a caller that notifies the issue:
     /// `issued` hears the decode lease under the file's turn. Returns the
     /// lease with the issue's count, for a caller that may undo it
-    /// ([`Self::unissue_decode`]).
+    /// (`Self::unissue_decode`).
     pub(crate) fn issue_decided_decode(
         &self,
         gateway: GatewayId,

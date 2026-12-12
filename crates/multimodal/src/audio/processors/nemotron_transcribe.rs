@@ -8,7 +8,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::{
-    audio::{transforms::bandlimited_resample, AudioPreProcessor, DecodedAudio},
+    audio::{reserve_refused, transforms::bandlimited_resample, AudioPreProcessor, DecodedAudio},
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
     types::AudioClip,
@@ -300,9 +300,9 @@ fn padded_batch_elements(
 
 fn reserved_vec<T>(capacity: usize, label: &str) -> Result<Vec<T>, TransformError> {
     let mut values = Vec::new();
-    values.try_reserve_exact(capacity).map_err(|error| {
-        TransformError::ShapeError(format!("failed to allocate {label}: {error}"))
-    })?;
+    values
+        .try_reserve_exact(capacity)
+        .map_err(|error| reserve_refused(format_args!("failed to allocate {label}"), error))?;
     Ok(values)
 }
 
@@ -320,6 +320,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_refused_buffer_reservation_is_no_fault_of_the_clip() {
+        // A capacity past isize::MAX bytes is refused without asking the allocator.
+        assert!(matches!(
+            reserved_vec::<f32>(usize::MAX, "the audio batch"),
+            Err(TransformError::ReserveRefused(message))
+                if message.starts_with("failed to allocate the audio batch: ")
+        ));
+    }
 
     fn config() -> Value {
         json!({"audio_config": {"preprocessor": {"sample_rate":16000,"hop_length":160,"n_fft":512},"asr_encoder":{"subsampling_factor":8}}})

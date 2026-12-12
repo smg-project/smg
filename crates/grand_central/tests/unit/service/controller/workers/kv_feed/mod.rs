@@ -364,17 +364,24 @@ mod tests {
 
     #[tokio::test]
     async fn a_receiver_that_lagged_reads_the_registry_whole() {
+        use smg_worker::worker::WorkerStatus as ObjectStatus;
+
         let f = Fixture::new();
         f.check(async {
             let mut row = f.lay(facts(FIRST, WireModes::GRPC, true));
             f.new_slot(FIRST, None).await;
+            let flood = f.lay(facts(FLOOD, WireModes::HTTP, true));
+            let id = f.objects.object(flood).expect("the HTTP worker's id");
+            let registry = f.objects.registry();
             let mut last = None;
             for (gone, joined) in [(FIRST, SECOND), (SECOND, FIRST)] {
-                let mut events = f.objects.registry().subscribe_events();
                 assert!(f.remove(row));
                 row = f.lay(facts(joined, WireModes::GRPC, true));
-                for _ in 0..=1_024 {
-                    f.lay(facts(FLOOD, WireModes::HTTP, true));
+                // Lose both changes using only events the feed otherwise ignores.
+                let mut events = registry.subscribe_events();
+                for _ in 0..=512 {
+                    let _ = registry.transition_status(&id, ObjectStatus::NotReady);
+                    let _ = registry.transition_status(&id, ObjectStatus::Ready);
                 }
                 assert!(matches!(events.try_recv(), Err(TryRecvError::Lagged(_))));
                 f.lay(facts(LAST, WireModes::GRPC, true));

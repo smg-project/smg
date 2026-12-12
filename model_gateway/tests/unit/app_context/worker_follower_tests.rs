@@ -5815,7 +5815,10 @@ pub(crate) fn limited_to(unit: &str, amount: u32) -> PolicySpec {
 fn limited_by(by: &str, unit: &str, amount: u32) -> PolicySpec {
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
     let limits = serde_json::json!([{ "by": by, unit: amount, "mode": "enforce" }]);
-    placement::hold::limited_spec(document, limits)
+    let mut spec = placement::hold::limited_spec(document, limits);
+    // This gateway is alone, even before the controller reports its first host count.
+    spec.admissions.get_mut("batch").expect("the admission").share = 1.0;
+    spec
 }
 
 /// What the gateway's own engine counted of the one limit of the admission
@@ -6104,7 +6107,7 @@ async fn gateway_under_the_limit(address: SocketAddr, url: &str) -> (Arc<AppCont
 async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_hint() {
     const BUDGET: u32 = 3;
     let spec = limited_to("requests_per_minute", BUDGET);
-    let (controller, [address, _], _file) = controller_limiting(&spec).await;
+    let (controller, [address, admin], _file) = controller_limiting(&spec).await;
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
@@ -6124,15 +6127,12 @@ async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_h
         let ((refusal, _), answered) = generated_until_refused(&router, &app, None).await;
         limits_refusal(refusal);
 
-        // The controller passed its budget and no ask more, and the worker
-        // was sent the requests that were answered and no other.
-        let budget = u64::from(BUDGET);
-        assert!(
-            answered >= budget,
-            "the controller passed its budget: {answered}"
-        );
-        let by_controller = counted_for_the_controller(&series);
-        assert!(by_controller <= budget, "and no ask more: {by_controller}");
+        // A grant can arrive after the gateway has refused the request locally.
+        let placed = counted_for_the_controller(&series);
+        let passed = limit_counted(admin, "passed").await;
+        assert_eq!(passed, u64::from(BUDGET));
+        assert!(placed <= passed, "{placed} placements for {passed} grants");
+        assert_ne!(limit_counted(admin, "refused").await, 0);
         let reached = u64::try_from(sent.load(Ordering::SeqCst)).ok();
         assert_eq!(reached, Some(answered), "a refused request is sent nowhere");
 
@@ -6212,21 +6212,12 @@ async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alon
         let acme = RouteRequestMeta::new(TenantKey::new("auth:acme"));
         let other = RouteRequestMeta::new(TenantKey::new("auth:other"));
 
-        // One tenant's requests, until its controller refuses one. The
-        // controller decides a stream's asks in order, so it has counted
-        // every ask of that tenant by then: it passed the tenant's budget
-        // and no ask more. The worker was sent the requests that were
-        // answered and no other.
+        // The controller counts late grants too. Only HTTP successes should reach the worker.
         let ((refusal, _), answered) = generated_until_refused(&router, &app, Some(&acme)).await;
         limits_refusal(refusal);
-        let budget = u64::from(BUDGET);
-        assert!(
-            answered >= budget,
-            "the controller passed the tenant's budget: {answered}"
-        );
         assert_eq!(
             limit_counted(admin, "passed").await,
-            budget,
+            u64::from(BUDGET),
             "the controller passed the tenant's budget and no ask more"
         );
         let reached = u64::try_from(sent.load(Ordering::SeqCst)).ok();

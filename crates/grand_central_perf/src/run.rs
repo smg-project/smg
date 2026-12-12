@@ -5,7 +5,8 @@
 //! [`SAMPLE_EVERY`] between two reads: the largest anonymous resident set and the
 //! largest resident set of the reads, and the kernel's high-water mark. Its instructions
 //! are counted over the whole process, every thread, its setup and its print with its
-//! decisions, in a run apart from the one whose memory and time are read.
+//! decisions, in a run apart from the one whose memory and time are read: by `perf
+//! stat`, or under valgrind where the machine has no counter ([`Counter`]).
 
 use std::{
     collections::BTreeMap,
@@ -28,7 +29,7 @@ pub const SAMPLE_EVERY: Duration = Duration::from_micros(500);
 /// The event `perf stat` counts: user instructions alone, so no counter is shared.
 pub const PERF_EVENT: &str = "instructions:u";
 
-/// Whether a run counts instructions (`--counters`).
+/// How a run counts instructions (`--counters`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum Counters {
     /// Where `perf stat` counts instructions here.
@@ -36,28 +37,113 @@ pub enum Counters {
     Auto,
     On,
     Off,
+    /// Under valgrind's cachegrind, which needs no hardware counter, and runs the program many times slower.
+    Valgrind,
 }
 
-/// Whether a run counts instructions, and a sentence on why: counters asked for where
-/// `perf stat` cannot count are an error. `cores` are the runs' own (`--cores`): the
-/// probe is pinned as each counted run is.
-pub fn choose(ask: Counters, cores: Option<&str>) -> Result<(bool, String)> {
-    if ask == Counters::Off {
-        return Ok((false, "instructions not counted, by request".to_string()));
-    }
-    let (counts, note) = probed(cores);
-    if ask == Counters::On && !counts {
-        bail!("--counters on, but {note}");
-    }
-    Ok((counts, note))
+/// What counts a run's instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Counter {
+    /// `perf stat`: the user instructions the processor counted.
+    Perf,
+    /// valgrind's cachegrind: the instructions valgrind ran on the processor it
+    /// emulates. Its own figure, read by an id of its own: no run reads one beside the
+    /// other.
+    Valgrind,
 }
 
-/// Whether `perf stat` counts instructions here, and a sentence on why: one counted run
-/// of `true`, on the cores and by the event of every counted run ([`counted`]), read as
+impl Counter {
+    /// The id of one decision's count.
+    pub fn metric(self) -> &'static str {
+        match self {
+            Self::Perf => "user_instructions_per_decision",
+            Self::Valgrind => "valgrind_instructions_per_decision",
+        }
+    }
+
+    /// The method in words, for a run's setup.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Perf => "user instructions by perf stat",
+            Self::Valgrind => {
+                "instructions counted under valgrind's cachegrind, where the PMU is absent"
+            }
+        }
+    }
+
+    fn tool(self) -> &'static str {
+        match self {
+            Self::Perf => "perf stat",
+            Self::Valgrind => "valgrind",
+        }
+    }
+
+    /// The name of the file a counted run writes its count to.
+    fn file(self) -> &'static str {
+        match self {
+            Self::Perf => "perf.csv",
+            Self::Valgrind => "valgrind.log",
+        }
+    }
+
+    /// The words that wrap a program to count it: the count goes to `file`, or to the
+    /// standard error where none is named.
+    fn wrapper(self, file: Option<&str>) -> Vec<String> {
+        let mut words: Vec<String> = match self {
+            Self::Perf => ["perf", "stat", "-x,", "-e", PERF_EVENT]
+                .map(String::from)
+                .into(),
+            Self::Valgrind => ["valgrind", "--tool=cachegrind", "--cache-sim=no"]
+                .map(String::from)
+                .into(),
+        };
+        match (self, file) {
+            (Self::Perf, Some(file)) => words.extend(["-o".to_string(), file.to_string()]),
+            (Self::Valgrind, Some(file)) => words.push(format!("--log-file={file}")),
+            (Self::Valgrind, None) => words.push("--log-fd=2".to_string()),
+            (Self::Perf, None) => {}
+        }
+        match self {
+            Self::Perf => words.push("--".to_string()),
+            Self::Valgrind => words.push("--cachegrind-out-file=/dev/null".to_string()),
+        }
+        words
+    }
+
+    /// The instructions of what the tool wrote: none where it wrote no count.
+    pub fn read(self, text: &str) -> Option<f64> {
+        match self {
+            Self::Perf => instructions_of(text),
+            Self::Valgrind => valgrind_instructions_of(text),
+        }
+    }
+}
+
+/// What counts a run's instructions, and a sentence on why: counters asked for by name
+/// where their tool cannot count are an error. `cores` are the runs' own (`--cores`):
+/// the probe is pinned as each counted run is.
+pub fn choose(ask: Counters, cores: Option<&str>) -> Result<(Option<Counter>, String)> {
+    let counter = match ask {
+        Counters::Off => return Ok((None, "instructions not counted, by request".to_string())),
+        Counters::Auto | Counters::On => Counter::Perf,
+        Counters::Valgrind => Counter::Valgrind,
+    };
+    let (counts, note) = probed(counter, cores);
+    if ask != Counters::Auto && !counts {
+        let asked = ask
+            .to_possible_value()
+            .map(|value| value.get_name().to_string());
+        bail!("--counters {}, but {note}", asked.unwrap_or_default());
+    }
+    Ok((counts.then_some(counter), note))
+}
+
+/// Whether the counter counts instructions here, and a sentence on why: one counted run
+/// of `true`, on the cores and by the words of every counted run ([`counted`]), read as
 /// a run's count is ([`probe_says`]). A tool that is not installed, a kernel that
 /// refuses and a machine with no counter are each a sentence, never an error.
-fn probed(cores: Option<&str>) -> (bool, String) {
-    let words = probe_words(cores);
+fn probed(counter: Counter, cores: Option<&str>) -> (bool, String) {
+    let words = probe_words(counter, cores);
     let probe = Command::new(&words[0])
         .args(&words[1..])
         .env("DEBUGINFOD_URLS", "")
@@ -68,7 +154,7 @@ fn probed(cores: Option<&str>) -> (bool, String) {
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return (false, format!("{} is not installed", words[0]));
         }
-        Err(err) => return (false, format!("perf stat failed: {err}")),
+        Err(err) => return (false, format!("{} failed: {err}", counter.tool())),
     };
     let text = format!(
         "{}{}",
@@ -78,30 +164,32 @@ fn probed(cores: Option<&str>) -> (bool, String) {
     if !output.status.success() {
         let said: String = text.trim().chars().take(200).collect();
         let code = output.status.code().unwrap_or(-1);
-        return (false, format!("perf stat exited with {code}: {said}"));
-    }
-    probe_says(&text)
-}
-
-/// The probe's command line: a counted run's own over `true`, with no file for the
-/// count, and pinned as a run is.
-fn probe_words(cores: Option<&str>) -> Vec<String> {
-    let perf = ["perf", "stat", "-x,", "-e", PERF_EVENT, "--"];
-    argv(&perf, cores, Path::new("true"), &[])
-}
-
-/// What a probe's `perf stat -x,` output says: instructions are counted where the rows
-/// that name them sum above zero ([`instructions_of`]). A machine with two kinds of
-/// cores prints a row a kind, and the kind that the probe did not run on reads
-/// `<not counted>`: the other row is the count.
-pub fn probe_says(text: &str) -> (bool, String) {
-    match instructions_of(text) {
-        Some(count) if count > 0.0 => (true, "perf stat counts instructions".to_string()),
-        Some(_) => (false, "perf stat counted no instruction".to_string()),
-        None => (
+        return (
             false,
-            "perf stat printed no count of instructions".to_string(),
-        ),
+            format!("{} exited with {code}: {said}", counter.tool()),
+        );
+    }
+    probe_says(counter, &text)
+}
+
+/// The probe's command line: a counted run's own over `true`, its count on the
+/// standard error, and pinned as a run is.
+fn probe_words(counter: Counter, cores: Option<&str>) -> Vec<String> {
+    let wrapper = counter.wrapper(None);
+    let wrapper: Vec<&str> = wrapper.iter().map(String::as_str).collect();
+    argv(&wrapper, cores, Path::new("true"), &[])
+}
+
+/// What a probe's output says: instructions are counted where the counter's count is
+/// above zero ([`Counter::read`]). A machine with two kinds of cores prints a `perf
+/// stat` row a kind, and the kind that the probe did not run on reads `<not counted>`:
+/// the other row is the count.
+pub fn probe_says(counter: Counter, text: &str) -> (bool, String) {
+    let tool = counter.tool();
+    match counter.read(text) {
+        Some(count) if count > 0.0 => (true, format!("{tool} counts instructions")),
+        Some(_) => (false, format!("{tool} counted no instruction")),
+        None => (false, format!("{tool} printed no count of instructions")),
     }
 }
 
@@ -312,16 +400,33 @@ pub fn instructions_of(text: &str) -> Option<f64> {
     (!found.is_empty()).then(|| found.iter().sum())
 }
 
-/// One counted run of a program's line under `perf stat`: the user instructions of the
-/// whole process, and what it printed.
+/// The instructions of cachegrind's log: its `I refs` line, whose count carries commas.
+/// An older valgrind spaces the line as `I   refs`.
+pub fn valgrind_instructions_of(text: &str) -> Option<f64> {
+    text.lines().find_map(|line| {
+        // A log line opens with the process's number between two `==`.
+        let said = line.splitn(3, "==").nth(2).unwrap_or(line).trim_start();
+        let count = said.strip_prefix('I')?.trim_start().strip_prefix("refs:")?;
+        count
+            .trim()
+            .replace(',', "")
+            .parse::<u64>()
+            .ok()
+            .map(|count| count as f64)
+    })
+}
+
+/// One counted run of a program's line by `counter`: the instructions of the whole
+/// process, and what it printed.
 pub fn counted(
+    counter: Counter,
     program: &Path,
     line: &[String],
     cores: Option<&str>,
     scratch: &Path,
 ) -> Result<(f64, Ran)> {
     let (out, err) = streams(scratch)?;
-    let count_file = scratch.join("perf.csv");
+    let count_file = scratch.join(counter.file());
     // The file of the run before this one goes first: no count is read twice.
     match fs::remove_file(&count_file) {
         Err(err) if err.kind() != ErrorKind::NotFound => {
@@ -329,18 +434,9 @@ pub fn counted(
         }
         _ => {}
     }
-    let count_text = count_file.display().to_string();
-    let perf = [
-        "perf",
-        "stat",
-        "-x,",
-        "-e",
-        PERF_EVENT,
-        "-o",
-        &count_text,
-        "--",
-    ];
-    let words = argv(&perf, cores, program, line);
+    let wrapper = counter.wrapper(Some(&count_file.display().to_string()));
+    let wrapper: Vec<&str> = wrapper.iter().map(String::as_str).collect();
+    let words = argv(&wrapper, cores, program, line);
     let started = Instant::now();
     let status = Command::new(&words[0])
         .args(&words[1..])
@@ -354,8 +450,10 @@ pub fn counted(
     let found = ended(&words, status, &out, &err)?;
     let text = fs::read_to_string(&count_file)
         .with_context(|| format!("reading {}", count_file.display()))?;
-    let instructions = instructions_of(&text)
-        .ok_or_else(|| anyhow!("perf stat wrote no count for `{}`", words.join(" ")))?;
+    let instructions = counter.read(&text).ok_or_else(|| {
+        let tool = counter.tool();
+        anyhow!("{tool} wrote no count for `{}`", words.join(" "))
+    })?;
     Ok((
         instructions,
         Ran {

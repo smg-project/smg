@@ -11,6 +11,7 @@ use super::*;
 use crate::{
     document::operator::{test_support::*, MAX_DOCUMENT_BYTES},
     engine::{Candidate, Constraints, Filter, RequestFacts},
+    tests::logs::CapturedLogs,
 };
 
 mod audited;
@@ -280,9 +281,9 @@ fn a_source_that_finds_its_document_running_holds_its_bytes() {
     assert_eq!((answer.generation, answer.document), (6, RANDOM.into()));
 }
 
-/// At the last number there is no next one: the mint stays there and
-/// the entry refuses it by name, as it refuses a line below the
-/// standing one. A refusal of the entry leaves the held bytes.
+/// At the last number there is no next one: a document that writes no
+/// line is refused by that, and the entry refuses a line below the
+/// standing one by name. A refusal leaves the held bytes.
 #[test]
 fn a_mint_at_the_last_number_is_refused_by_name_and_the_held_bytes_stay() {
     let (store, generations) = generations();
@@ -291,22 +292,65 @@ fn a_mint_at_the_last_number_is_refused_by_name_and_the_held_bytes_stay() {
         yaml(&generations, last.clone()),
         Ok(ApplyOutcome::Generation(u64::MAX))
     );
-    for (document, offered) in [
-        (RANDOM.as_bytes().to_vec(), u64::MAX),
-        (with_line(RANDOM, 3), 3),
-    ] {
-        let stale = StaleGeneration {
-            standing: u64::MAX,
-            offered,
-        };
-        assert_eq!(
-            yaml(&generations, document),
-            Err(SpecRejected::Stale(stale))
-        );
-    }
+    let none_left = SpecRejected::NoNumberLeft { taken: u64::MAX };
+    assert_eq!(yaml(&generations, RANDOM), Err(none_left));
+    let stale = StaleGeneration {
+        standing: u64::MAX,
+        offered: 3,
+    };
+    assert_eq!(
+        yaml(&generations, with_line(RANDOM, 3)),
+        Err(SpecRejected::Stale(stale))
+    );
     assert_eq!(standing(&store).0, u64::MAX);
     let answer = generations.document(0).expect("the standing document");
     assert_eq!(answer.document, last);
+}
+
+/// Where no number is left, a pass is refused for want of one only where
+/// its document runs under a new number: the standing document again and
+/// a document that runs nowhere take none.
+#[test]
+fn at_the_last_number_only_a_document_that_runs_under_a_new_one_is_refused() {
+    let catalog = stock();
+    let validator: (Validate, &StageRegistry, &[&str]) =
+        (AppliedSpec::validate_digested, catalog.as_ref(), &[]);
+    let digest_of = |document: &str| {
+        digested(document.as_bytes(), Format::Yaml)
+            .expect("a document")
+            .1
+    };
+    let (stands, other) = (digest_of(RANDOM), digest_of(LEAST_LOAD));
+    let none_left = || Err(SpecRejected::NoNumberLeft { taken: u64::MAX });
+    let (run, read) = (Purpose::Run, Purpose::Read);
+    // The standing number, the document, how its line is read, the purpose,
+    // and whether the pass answers the standing document again, a document
+    // under its digest, or a refusal.
+    let cases = [
+        (u64::MAX, RANDOM, Line::Next, run, Ok(None)),
+        (u64::MAX, LEAST_LOAD, Line::Next, run, none_left()),
+        (u64::MAX, LEAST_LOAD, Line::Claim, run, none_left()),
+        (u64::MAX, LEAST_LOAD, Line::Rollback, run, none_left()),
+        (u64::MAX, LEAST_LOAD, Line::Audit(other), run, none_left()),
+        (u64::MAX, LEAST_LOAD, Line::Next, read, Ok(Some(other))),
+        (u64::MAX, LEAST_LOAD, Line::Claim, read, Ok(Some(other))),
+        (4, RANDOM, Line::Next, run, Ok(None)),
+        (4, LEAST_LOAD, Line::Next, run, none_left()),
+        (4, LEAST_LOAD, Line::Next, read, Ok(Some(other))),
+    ];
+    for (standing, document, rule, purpose, expected) in cases {
+        let passed = check_keeping(
+            validator,
+            (standing, Some(stands)),
+            u64::MAX,
+            document.as_bytes(),
+            Format::Yaml,
+            rule,
+            purpose,
+        )
+        .map(|(checked, _)| checked.next.map(|_| checked.digest));
+        assert_eq!(passed, expected, "{standing} {rule:?} {purpose:?}");
+    }
 }
 
 /// The held document is answered only while its generation stands:
@@ -1044,14 +1088,7 @@ fn a_publication_that_waits_keeps_the_document_counts_and_log_as_they_were() {
     let (store, door) = generations();
     yaml(&door, LEAST_LOAD).expect("the first document runs");
     let stood = door.document(0).expect("the standing document");
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let logs = CapturedLogs::start();
 
     let waited = door.apply_where(
         RANDOM.into(),
@@ -1066,7 +1103,7 @@ fn a_publication_that_waits_keeps_the_document_counts_and_log_as_they_were() {
     assert_eq!(standing(&store), (1, Some(stood.digest)));
     assert_eq!(door.document(0), Ok(stood));
     assert_eq!(door.apply_counts(), applied(1, 0));
-    assert!(lines.0.lock().is_empty());
+    assert_eq!(logs.text(), "");
 }
 
 /// What the door promises of an apply's two notices. The pass is told
