@@ -135,17 +135,16 @@ fn raw_entry(c: char) -> Option<u32> {
     let block = (c >> 8) as usize;
     debug_assert!(block < BLOCKS, "U+{c:04X} is past the code space");
     let at = AT[block];
-    if at == NOT_HELD {
-        return None;
-    }
-    // A place below `HELD` (asserted when the crate is compiled) and an
-    // offset below 256: a slot below the length of `ENTRIES`.
+    // A place is below `HELD` or is `NOT_HELD` (asserted when the crate is
+    // compiled), and `NOT_HELD` is past every block of entries: with an
+    // offset below 256, the one bounds check of the read answers whether
+    // the table holds the block.
     let slot = (usize::from(at) << 8) | (c & 0xFF) as usize;
     debug_assert!(
-        slot < ENTRIES.len(),
-        "the place of block {block:#X} is past the entries: AT and ENTRIES disagree"
+        (at == NOT_HELD) == (slot >= ENTRIES.len()),
+        "the place {at} of block {block:#X} is neither a block of entries nor NOT_HELD"
     );
-    Some(ENTRIES[slot])
+    ENTRIES.get(slot).copied()
 }
 
 /// The last whitespace of Unicode (the test
