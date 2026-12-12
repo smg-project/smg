@@ -881,7 +881,8 @@ mod tests {
                 forced(false, true, GrammarStart::AfterReasoning)
             )
         );
-        // No call owed (`auto`): one tag a way into the block, free text before them.
+        // No call owed (`auto`): free text before the block already admits `</think>`, so only the
+        // block opener itself triggers the grammar.
         let auto = payload(
             &[forecast()],
             Options {
@@ -894,6 +895,10 @@ mod tests {
         )
         .expect("a tag");
         assert_eq!(auto["format"]["at_least_one"], false);
+        assert_eq!(
+            auto["format"]["triggers"],
+            value!(["<|tool_calls_section_begin|>"])
+        );
         let calls = value!({"type": "plus", "content": one_call});
         assert_eq!(
             auto["format"]["tags"],
@@ -901,12 +906,6 @@ mod tests {
                 {
                     "type": "tag",
                     "begin": "<|tool_calls_section_begin|>",
-                    "content": calls,
-                    "end": "<|tool_calls_section_end|>",
-                },
-                {
-                    "type": "tag",
-                    "begin": "</think><|tool_calls_section_begin|>",
                     "content": calls,
                     "end": "<|tool_calls_section_end|>",
                 },
@@ -995,16 +994,24 @@ mod tests {
                 block, &unknown["format"]["elements"][2],
                 "one call: {one_call}"
             );
-            // A turn that owes no call takes the same lead, the thought and its close, and the
-            // free text behind it still keeps the close among its triggers: that text is the
-            // tag of such a turn behind the engine's gate.
+            // A turn that owes no call takes the same lead, the thought and its close, while the
+            // free text behind it strips `</think>` from `triggers` so plain-text answers after a
+            // thought are not forced into a tool call block.
             let free = tag(false, GrammarStart::FirstToken);
             let gated = tag(false, GrammarStart::AfterReasoning);
             assert_eq!(free["format"]["elements"][0]["end"], "</think>");
-            assert!(
-                gated["format"]["triggers"]
-                    .as_array()
-                    .is_some_and(|ways| ways.iter().any(|way| way == "</think>")),
+            assert_eq!(
+                gated["format"]["triggers"],
+                value!(["<|tool_calls_section_begin|>"]),
+                "one call: {one_call}: {gated}"
+            );
+            assert_eq!(
+                gated["format"]["tags"].as_array().map(Vec::len),
+                Some(1),
+                "one call: {one_call}: {gated}"
+            );
+            assert_eq!(
+                gated["format"]["tags"][0]["begin"], "<|tool_calls_section_begin|>",
                 "one call: {one_call}: {gated}"
             );
             assert_eq!(

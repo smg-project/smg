@@ -2457,3 +2457,174 @@ fn every_call_tag_is_the_same_header_behind_where_the_model_stands() {
         }
     }
 }
+
+/// Auto (`at_least_one: false`) triggered-tags grammars for formats whose block admits a prior
+/// thought or response close must accept plain answers that cross those closing markers without
+/// forcing a trailing tool call block, while still accepting tool calls and rejecting plain
+/// answers when `at_least_one: true`.
+#[test]
+fn auto_turns_accept_plain_answers_across_region_closes_without_tool_calls() {
+    let tools = [Tool {
+        tool_type: "function".to_string(),
+        function: Function {
+            name: "get_weather".to_string(),
+            description: None,
+            parameters: Some(
+                json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}),
+            ),
+            strict: None,
+            extra: Default::default(),
+        },
+    }];
+    let options = |at_least_one, reasoning_open, start| Options {
+        at_least_one,
+        reasoning_open,
+        thought_closed: false,
+        one_call: false,
+        start,
+    };
+
+    let kimi_k3 = symphony::formats::kimi_k3();
+    for (reasoning_open, start) in [
+        (false, GrammarStart::Unknown),
+        (true, GrammarStart::Unknown),
+        (false, GrammarStart::AfterReasoning),
+        (true, GrammarStart::AfterReasoning),
+    ] {
+        let auto = kimi_k3
+            .grammar_for(&tools, options(false, reasoning_open, start))
+            .expect("auto kimi_k3 grammar");
+        let forced = kimi_k3
+            .grammar_for(&tools, options(true, reasoning_open, start))
+            .expect("forced kimi_k3 grammar");
+        let answer_only = "<|close|>think<|sep|><|open|>response<|sep|>First line.\nSecond line: SECRET: xylophone<|close|>response<|sep|><|close|>message<|sep|>";
+        let direct_response = "First line.\nSecond line: SECRET: xylophone<|close|>response<|sep|><|close|>message<|sep|>";
+        assert!(
+            accepts(&auto, answer_only),
+            "kimi_k3 auto ({reasoning_open}, {start:?}) must accept multiline closed think+response"
+        );
+        assert!(
+            accepts(&auto, direct_response),
+            "kimi_k3 auto ({reasoning_open}, {start:?}) must accept multiline closed response"
+        );
+        assert!(
+            !accepts(&forced, answer_only),
+            "kimi_k3 forced ({reasoning_open}, {start:?}) must reject plain answer after think"
+        );
+        assert!(
+            !accepts(&forced, direct_response),
+            "kimi_k3 forced ({reasoning_open}, {start:?}) must reject plain answer"
+        );
+    }
+
+    let deepseek_v3_call = "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n```json\n{\"city\": \"Paris\"}```<｜tool▁call▁end｜><｜tool▁calls▁end｜>";
+    let deepseek_v3_1_call = "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{\"city\": \"Paris\"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>";
+    for (name, format, with_call) in [
+        (
+            "deepseek_v3",
+            symphony::formats::deepseek_v3(),
+            Some(deepseek_v3_call),
+        ),
+        (
+            "deepseek_v3.1",
+            symphony::formats::deepseek_v3_1(),
+            Some(deepseek_v3_1_call),
+        ),
+        ("kimi_k2", symphony::formats::kimi_k2(), None),
+        ("kimi", symphony::formats::kimi(), None),
+    ] {
+        for (reasoning_open, start) in [
+            (false, GrammarStart::Unknown),
+            (true, GrammarStart::Unknown),
+            (false, GrammarStart::AfterReasoning),
+            (true, GrammarStart::AfterReasoning),
+        ] {
+            let auto = format
+                .grammar_for(&tools, options(false, reasoning_open, start))
+                .expect("auto grammar");
+            let forced = format
+                .grammar_for(&tools, options(true, reasoning_open, start))
+                .expect("forced grammar");
+            let plain_after_think = "I thought about it.</think>First line.\nSecond line.";
+            let close_only = "Done.</think>";
+            assert!(
+                accepts(&auto, plain_after_think),
+                "{name} auto ({reasoning_open}, {start:?}) must accept multiline plain answer after </think>"
+            );
+            assert!(
+                accepts(&auto, close_only),
+                "{name} auto ({reasoning_open}, {start:?}) must accept </think> without tool call"
+            );
+            assert!(
+                !accepts(&forced, plain_after_think),
+                "{name} forced ({reasoning_open}, {start:?}) must reject plain answer after </think>"
+            );
+            if let Some(call_text) = with_call {
+                assert!(
+                    accepts(&auto, &format!("Thinking.</think>{call_text}")),
+                    "{name} auto ({reasoning_open}, {start:?}) must still accept tool call after </think>"
+                );
+            }
+        }
+    }
+
+    // Multi-row path through a framing newline (`reasoning --"</think>"--> after_think --"\n"-->
+    // outside --"<calls>"--> calls`) must still trigger only on `<calls>` in auto mode so
+    // multiline prose like `"one\ntwo"` is accepted without forcing a tool call block.
+    let multi_row = Format::new("multi_row_close")
+        .terminal("think_open", "<think>")
+        .terminal("think_close", "</think>")
+        .terminal("gap", "\n")
+        .terminal("calls_open", "<calls>")
+        .terminal("calls_close", "</calls>")
+        .terminal("call_open", "<tool_call>")
+        .terminal("call_close", "</tool_call>")
+        .state("outside", Emits::Content)
+        .state("reasoning", Emits::Reasoning)
+        .state("after_think", Emits::Content)
+        .state("calls", Emits::Wrapper)
+        .state("call", Emits::Arguments)
+        .transition("outside", "think_open", "reasoning")
+        .transition("reasoning", "think_close", "after_think")
+        .transition("after_think", "gap", "outside")
+        .transition("outside", "calls_open", "calls")
+        .transition("calls", "call_open", "call")
+        .transition("call", "call_close", "calls")
+        .transition("calls", "calls_close", "outside")
+        .framing("after_think")
+        .framing("outside")
+        .calls(CallSyntax::NamedArguments {
+            marker: "<|sep|>",
+            between_calls: "",
+        });
+    multi_row.validate().expect("valid multi-row format");
+    let multi_auto = multi_row
+        .grammar_for(&tools, options(false, false, GrammarStart::Unknown))
+        .expect("multi-row auto grammar");
+    let multi_forced = multi_row
+        .grammar_for(&tools, options(true, false, GrammarStart::Unknown))
+        .expect("multi-row forced grammar");
+    assert_eq!(
+        multi_forced.payload()["format"]["triggers"],
+        json!(["<calls>", "</think>", "\n"])
+    );
+    assert_eq!(
+        multi_auto.payload()["format"]["triggers"],
+        json!(["<calls>"])
+    );
+    assert!(
+        accepts(&multi_auto, "one\ntwo"),
+        "multi-row auto grammar must accept multiline plain prose"
+    );
+    assert!(
+        accepts(&multi_auto, "Thinking.</think>\none\ntwo"),
+        "multi-row auto grammar must accept multiline prose after </think>\\n"
+    );
+    assert!(
+        accepts(
+            &multi_auto,
+            "Thinking.</think>\n<calls><tool_call>get_weather<|sep|>{\"city\": \"Paris\"}</tool_call></calls>"
+        ),
+        "multi-row auto grammar must still accept tool calls after </think>\\n"
+    );
+}
