@@ -1,0 +1,58 @@
+shows: A canary of a quarter decides about a quarter of the requests, and the binding's shadow, asked beside the rest alone, picks the other worker for half of them while one worker serves every request.
+
+workers:
+  - name: a
+  - name: b
+
+# The requests carry no routing key, so the canary draws each one apart.
+# Its share of 400 at a quarter lies in 51 to 155 but once in a billion
+# runs. Raise `percent` to 50 and `next` decides about 200: the cell fails.
+script:
+  - send: { as: chats, count: 400 }
+
+expect:
+  - answers:
+      of: chats
+      status: 200
+      one_worker: true
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: next }
+      min: 51
+      max: 155
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: stable }
+      min: 245
+      max: 349
+  - metric:
+      name: smg_worker_selection_total
+      is: 400
+  # The shadow is asked once beside each request stable decides, and never
+  # beside the canary's, so its count lies in stable's bounds.
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0" }
+      min: 245
+      max: 349
+  # twin alternates, so it meets the live worker on half its turns, and
+  # names the worker that served none on the other half.
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: agreed }
+      min: 122
+      max: 175
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: other-target }
+      min: 122
+      max: 175
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: skipped }
+      is: 0
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 400
