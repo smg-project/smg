@@ -443,6 +443,10 @@ path = "tests/replicas/failover.rs"
 required-features = ["client"]
 
 [[test]]
+name = "faults"
+required-features = ["controller"]
+
+[[test]]
 name = "fleet"
 path = "tests/controller/fleet.rs"
 required-features = ["client"]
