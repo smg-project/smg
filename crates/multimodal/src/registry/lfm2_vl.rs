@@ -341,6 +341,48 @@ mod tests {
         assert_eq!(tokens, expected);
     }
 
+    /// A config that gives no usable normalization is refused when the model
+    /// loads, as the registry's own error: a mean or std of other than three
+    /// channels, and a mean and std whose table holds a value that is not
+    /// finite (a std of zero, a std small enough that a value passes `f32`,
+    /// a mean past `f32`).
+    #[test]
+    fn a_config_with_no_usable_normalization_is_refused_at_load() {
+        let config = config();
+        for (preprocessor, refusal) in [
+            (
+                json!({ "image_mean": [0.5, 0.5] }),
+                "image_mean must give three",
+            ),
+            (json!({ "image_std": [0.5] }), "image_std must give three"),
+            (
+                json!({ "image_mean": [0.5, 0.5, 0.5, 0.5] }),
+                "image_mean must give three",
+            ),
+            (json!({ "image_std": [0.5, 0.0, 0.5] }), "not finite"),
+            (json!({ "image_std": [1e-40, 0.5, 0.5] }), "not finite"),
+            (json!({ "image_mean": [0.5, 1e39, 0.5] }), "not finite"),
+        ] {
+            let read: PreProcessorConfig = serde_json::from_value(preprocessor.clone()).unwrap();
+            assert!(
+                matches!(
+                    Lfm2VlSpec.vision_processor(&config, &read, Modality::Image),
+                    Err(ModelRegistryError::InvalidPreprocessorConfig {
+                        spec: "lfm2_vl",
+                        modality: Modality::Image,
+                        reason,
+                    }) if reason.contains(refusal)
+                ),
+                "{preprocessor}"
+            );
+        }
+        let usable = json!({ "image_mean": [0.25, 0.5, 0.75], "image_std": [0.1, 0.1, 0.1] });
+        let usable: PreProcessorConfig = serde_json::from_value(usable).unwrap();
+        assert!(Lfm2VlSpec
+            .vision_processor(&config, &usable, Modality::Image)
+            .is_ok());
+    }
+
     /// The family serves images alone, and a worker expands the image token
     /// itself.
     #[test]

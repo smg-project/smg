@@ -71,15 +71,13 @@ pub(crate) struct Lfm2VlProcessor {
     splitting: bool,
     use_thumbnail: bool,
     tolerance: f64,
-    mean: [f64; 3],
-    std: [f64; 3],
-}
-
-fn three(values: Option<&[f64]>, default: [f64; 3]) -> [f64; 3] {
-    match values {
-        Some(&[a, b, c]) => [a, b, c],
-        _ => default,
-    }
+    /// The normalization of the config's mean and std, which the wire's
+    /// writer converts.
+    norm: PixelNorm,
+    /// Each byte's normalized value per channel, built once from the same
+    /// mean and std: the float path's values, and the table of `norm` bit
+    /// for bit (a scale of one leaves each byte's `f32` as it is).
+    table: [[f32; 256]; 3],
 }
 
 /// `number / factor` rounded half to even, as Python's `round`, times `factor`.
@@ -88,8 +86,10 @@ fn round_by_factor(number: usize, factor: usize) -> usize {
 }
 
 impl Lfm2VlProcessor {
-    /// The sizes of `config`, each at the family's default where the config
-    /// leaves it out; a size the processor cannot serve is the error.
+    /// The sizes and the normalization of `config`, each at the family's
+    /// default where the config leaves it out; a size the processor cannot
+    /// serve, and a mean or std that gives no usable normalization, is the
+    /// error.
     pub(crate) fn from_config(config: &PreProcessorConfig) -> Result<Self, String> {
         // A size that is no whole number is refused, not read as the default:
         // a silent default would change the token geometry with no trace.
@@ -107,6 +107,26 @@ impl Lfm2VlProcessor {
         } else {
             (1, 1)
         };
+        // A mean or std of other than three channels is refused, not read as
+        // the default, and so is one whose table holds a value that is not
+        // finite: a std of zero or too near it, or a mean past `f32`.
+        let channels = |key: &str, values: Option<&[f64]>, default: [f64; 3]| match values {
+            None => Ok(default),
+            Some(&[a, b, c]) => Ok([a, b, c]),
+            Some(values) => Err(format!(
+                "{key} must give three channels, got {}",
+                values.len()
+            )),
+        };
+        let mean = channels("image_mean", config.image_mean.as_deref(), DEFAULT_MEAN)?;
+        let std = channels("image_std", config.image_std.as_deref(), DEFAULT_STD)?;
+        let table = transforms::to_tensor_and_normalize_table(&mean, &std);
+        if table.iter().flatten().any(|value| !value.is_finite()) {
+            return Err(format!(
+                "image_mean {mean:?} and image_std {std:?} give normalized values that are not \
+                 finite"
+            ));
+        }
         let processor = Self {
             patch: size("encoder_patch_size", 16)?,
             downsample: size("downsample_factor", 2)?,
@@ -120,8 +140,8 @@ impl Lfm2VlProcessor {
             tolerance: config
                 .get_extra::<f64>("max_pixels_tolerance")
                 .unwrap_or(2.0),
-            mean: three(config.image_mean.as_deref(), DEFAULT_MEAN),
-            std: three(config.image_std.as_deref(), DEFAULT_STD),
+            norm: Self::norm(mean, std),
+            table,
         };
         if processor.patch == 0
             || processor.downsample == 0
@@ -373,11 +393,11 @@ impl Lfm2VlProcessor {
     /// a [`PixelNorm`], whose table is that table bit for bit (a scale of one
     /// leaves each byte's `f32` as it is); a patch row interleaves the three
     /// channels, one element each.
-    fn norm(&self) -> PixelNorm {
+    fn norm(mean: [f64; 3], std: [f64; 3]) -> PixelNorm {
         PixelNorm {
             scale: 1.0,
-            offset: self.mean.map(|mean| mean as f32 * 255.0),
-            divisor: self.std.map(|std| std as f32 * 255.0),
+            offset: mean.map(|mean| mean as f32 * 255.0),
+            divisor: std.map(|std| std as f32 * 255.0),
             channel_block: 1,
         }
     }
@@ -662,17 +682,12 @@ impl VisionPreProcessor for Lfm2VlProcessor {
         } = self.plan(images)?;
         let features = self.patch * self.patch * 3;
         let mut values = Vec::new();
-        values
-            .try_reserve_exact(elements)
-            .map_err(|error| {
-                TransformError::ReserveRefused(format!(
-                    "cannot reserve {tiles} lfm2_vl tiles: {error}"
-                ))
-            })?;
+        values.try_reserve_exact(elements).map_err(|error| {
+            TransformError::ReserveRefused(format!("cannot reserve {tiles} lfm2_vl tiles: {error}"))
+        })?;
         let mut shapes = Vec::with_capacity(tiles * 2);
-        let table = transforms::to_tensor_and_normalize_table(&self.mean, &self.std);
         self.for_each_tile(images, &layouts, &mut shapes, |rgb, stride, at, patches| {
-            self.push_tile(rgb, stride, at, patches, &table, &mut values);
+            self.push_tile(rgb, stride, at, patches, &self.table, &mut values);
             Ok(())
         })?;
         let pixel_values = Array3::from_shape_vec((tiles, self.max_patches(), features), values)
@@ -691,12 +706,11 @@ impl VisionPreProcessor for Lfm2VlProcessor {
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        let norm = self.norm();
-        if !one_table(&norm) {
+        if !one_table(&self.norm) {
             return None;
         }
-        let writer = WireWriter::new(&norm, dtype)?;
-        Some(self.preprocess_into_wire(images, dtype, &writer, norm))
+        let writer = WireWriter::new(&self.norm, dtype)?;
+        Some(self.preprocess_into_wire(images, dtype, &writer, self.norm))
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
@@ -797,7 +811,7 @@ mod tests {
         assert_eq!(shapes[12..], [24, 40]);
         assert_eq!(out.feature_token_counts, [6 * 256 + 240]);
         // The red value of the middle patch of each tile, far from the edges the resize blends.
-        let table = transforms::to_tensor_and_normalize_table(&processor.mean, &processor.std);
+        let table = &processor.table;
         let pixels = out.encoder_input.as_f32();
         let laid: Vec<f32> = pixels
             .slice(ndarray::s![..6, 16 * 32 + 16, 0])
