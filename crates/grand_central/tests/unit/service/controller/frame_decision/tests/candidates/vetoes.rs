@@ -214,13 +214,9 @@ fn a_named_ask_inside_the_removal_of_a_vetoed_worker_counts_past_it_once() {
     assert_eq!(reached, Some(free), "the count passes both held workers");
 }
 
-/// A removal moves what the store's lookup answers under a decision. Here
-/// the removal lands behind the decision's read of its gateway's vetoes,
-/// and ahead of its read of the members. The decision's own world lists
-/// the leaving worker, so the hold names no place of it, whatever the
-/// store answers by then, and the worker's veto states its place once.
-#[test]
-fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
+/// A store under a random pick with two singles of [`PAIRED`], the holder of its objects, and the
+/// second single, which [`GATEWAY`] vetoes from `now` on.
+fn a_vetoed_member(now: Instant) -> (Arc<MemoryStore>, Arc<Objects<Members>>, WorkerId) {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     let spec = preset("random", 1);
@@ -243,8 +239,19 @@ fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
     let late = written.expect("the store takes the write").id();
     let row = objects.read_row(late).expect("the row");
     objects.connect_row(&store, late, row.revision);
-    let now = Instant::now();
     store.gateway_veto(GATEWAY, late, Some(now + Duration::from_secs(60)));
+    (store, objects, late)
+}
+
+/// A removal moves what the store's lookup answers under a decision. Here
+/// the removal lands behind the decision's read of its gateway's vetoes,
+/// and ahead of its read of the members. The decision's own world lists
+/// the leaving worker, so the hold names no place of it, whatever the
+/// store answers by then, and the worker's veto states its place once.
+#[test]
+fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
+    let now = Instant::now();
+    let (store, objects, late) = a_vetoed_member(now);
     // The world a decision in flight holds: it lists the worker, and the
     // veto stands in it.
     let older = store.snapshot();
@@ -287,4 +294,36 @@ fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
     assert_eq!(held.stalled, [place], "the place is stated once");
     assert_eq!(held.held, [place], "and held once");
     assert!(!store.lists(late), "the removal landed");
+}
+
+/// Vetoes read under an older world than the hold's name a held place: the assert refuses them.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a veto names a member")]
+fn vetoes_of_an_older_world_than_the_holds_fail_its_assert() {
+    let now = Instant::now();
+    let (store, objects, late) = a_vetoed_member(now);
+    let older = store.snapshot();
+    let generation = objects.registry().model_generation(PAIRED);
+    let generation = generation.expect("the model's members");
+    let lent = objects.lent(&generation, Role::Single);
+    let front = older.front();
+    let records = front.members_of(lent).records(older.spec(), front.clock());
+    let reach = objects.reach(&generation, Role::Single);
+    let request = Checked::new(frame_for(PAIRED, 1, 7)).expect("a frame the record holds");
+    let asking = Asking::of(GATEWAY, &request);
+    let row = objects.read_row(late).expect("the row stands");
+    let removed = objects.remove(&store, late, row.revision);
+    assert_eq!(removed, Some(MembershipChange::Removed { id: late }));
+    let newer = store.snapshot();
+    let vetoes = older
+        .gateway_vetoes(GATEWAY)
+        .standing_among(records.by_id(), now);
+    let mut places = GatewayPlaces::default();
+    let leaving = (&*store, &*newer);
+    let taken = taken_of_members(&mut places, leaving, (reach, records), asking, vetoes);
+    let Taken::Held(held) = taken else {
+        panic!("the gateway dials the list: {taken:?}");
+    };
+    assert_eq!(held.stalled.len(), 2, "the place is stated twice");
 }

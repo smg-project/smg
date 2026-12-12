@@ -871,7 +871,7 @@ fn a_decode_call_is_held_to_the_row_its_pairs_first_decision_read_of_the_prefill
     let told = MemoryStore::dispatched(&store, GATEWAY, lease, dispatch, now);
     assert!(told, "the prefill's dispatch files the pair");
     let held = store.held_pair(GATEWAY, lease);
-    let word = held.expect("the laid pair takes a decode side").6;
+    let word = held.expect("the laid pair takes a decode side").prefill_row;
     assert_eq!(word, 0, "a page states no word");
     // Its call takes no worker while nothing moved. Then the prefill's
     // labels are patched to `b` and a decode of `b` joins: the call takes
