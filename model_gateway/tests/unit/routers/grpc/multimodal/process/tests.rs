@@ -828,6 +828,7 @@ fn test_expand_tokens_basic() {
         tokens: vec![50, 50, 50, 50], // Expand to 4 tokens
         feature_ranges: None,
         structural_prefix: 0,
+        wrapper: None,
     }];
 
     let expansion = ModalityExpansion {
@@ -859,6 +860,7 @@ fn test_expand_tokens_structural_prefix_folds_leading_marker() {
         tokens: vec![50, 50, 50], // expands to 3 video tokens
         feature_ranges: None,
         structural_prefix: 1,
+        wrapper: None,
     }];
 
     let expansion = ModalityExpansion {
@@ -902,6 +904,7 @@ fn test_expand_tokens_multiple_images() {
             tokens: vec![50, 50], // 2 tokens for first image
             feature_ranges: None,
             structural_prefix: 0,
+            wrapper: None,
         },
         PromptReplacement {
             modality: Modality::Image,
@@ -909,6 +912,7 @@ fn test_expand_tokens_multiple_images() {
             tokens: vec![60, 60, 60], // 3 tokens for second image
             feature_ranges: None,
             structural_prefix: 0,
+            wrapper: None,
         },
     ];
 
@@ -1059,6 +1063,7 @@ fn test_expand_tokens_patch_offsets_with_structural() {
         tokens: vec![88, 92, 92, 92, 93, 92, 92, 92, 89], // start + patches + sep + patches + end
         feature_ranges: None,
         structural_prefix: 0,
+        wrapper: None,
     }];
 
     let expansion = ModalityExpansion {
@@ -1142,6 +1147,7 @@ fn test_expand_tokens_preserves_template_owned_audio_end() {
         ],
         feature_ranges: None,
         structural_prefix: 0,
+        wrapper: None,
     }];
 
     let expansion = ModalityExpansion {
@@ -1203,6 +1209,7 @@ fn test_expand_tokens_mixed_image_audio_offsets_follow_final_prompt() {
         ],
         feature_ranges: None,
         structural_prefix: 0,
+        wrapper: None,
     }];
     let image_replacements = vec![PromptReplacement {
         modality: Modality::Image,
@@ -1215,6 +1222,7 @@ fn test_expand_tokens_mixed_image_audio_offsets_follow_final_prompt() {
         ],
         feature_ranges: None,
         structural_prefix: 0,
+        wrapper: None,
     }];
     let expansions = vec![
         ModalityExpansion {
@@ -1270,6 +1278,7 @@ fn test_expand_tokens_three_modalities_follow_final_prompt() {
         tokens: vec![110, 101, 111],
         feature_ranges: None,
         structural_prefix: 0,
+        wrapper: None,
     }];
     let video_replacements = vec![PromptReplacement {
         modality: Modality::Video,
@@ -1277,6 +1286,7 @@ fn test_expand_tokens_three_modalities_follow_final_prompt() {
         tokens: vec![210, 201, 201, 211],
         feature_ranges: None,
         structural_prefix: 0,
+        wrapper: None,
     }];
     let audio_replacements = vec![PromptReplacement {
         modality: Modality::Audio,
@@ -1284,6 +1294,7 @@ fn test_expand_tokens_three_modalities_follow_final_prompt() {
         tokens: vec![310, 301, 301],
         feature_ranges: None,
         structural_prefix: 0,
+        wrapper: None,
     }];
     let expansions = vec![
         ModalityExpansion {
@@ -1334,6 +1345,7 @@ fn test_expand_tokens_more_placeholders_than_replacements() {
         tokens: vec![50, 50],
         feature_ranges: None,
         structural_prefix: 0,
+        wrapper: None,
     }];
 
     let expansion = ModalityExpansion {
@@ -1354,6 +1366,7 @@ fn test_expand_tokens_rejects_missing_anchor() {
         tokens: vec![50, 50],
         feature_ranges: None,
         structural_prefix: 0,
+        wrapper: None,
     }];
 
     let expansion = ModalityExpansion {
@@ -1374,6 +1387,7 @@ fn test_expand_tokens_rejects_shared_anchor_id() {
         tokens: vec![50],
         feature_ranges: None,
         structural_prefix: 0,
+        wrapper: None,
     }];
     let audio_replacements = vec![PromptReplacement {
         modality: Modality::Audio,
@@ -1381,6 +1395,7 @@ fn test_expand_tokens_rejects_shared_anchor_id() {
         tokens: vec![60],
         feature_ranges: None,
         structural_prefix: 0,
+        wrapper: None,
     }];
     let expansions = [
         ModalityExpansion {
@@ -1502,6 +1517,7 @@ fn test_expand_tokens_rejects_negative_replacement_token() {
         tokens: vec![50, -1],
         feature_ranges: None,
         structural_prefix: 0,
+        wrapper: None,
     }];
 
     let expansion = ModalityExpansion {
