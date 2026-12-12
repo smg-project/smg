@@ -1,6 +1,6 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use smg_worker::worker::SchedulerLoadSnapshot;
+use smg_worker::worker::{LoadTelemetry, SchedulerLoadSnapshot};
 
 use super::*;
 
@@ -702,5 +702,45 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
             handoff.active_kv_tokens_counted,
         ),
         (2, 260_000, true)
+    );
+
+    // Probe-learned `rank_kv_capacities` fallback restores active-KV tokens
+    // for core-only rows (kept TOTAL_TOKENS, max_total_num_tokens == 0) in
+    // parity with Classic, while explicit zero capacity (`!kept`) stays uncounted.
+    let mut recovered_rank = rank(3, 0, 0.60, 0.0, None);
+    recovered_rank.kept = LoadTelemetry::TOTAL_TOKENS;
+    let mut recovered_report = report(vec![recovered_rank.clone()]);
+    recovered_report.rank_kv_capacities = Some(Arc::from([(0, 200_000)]));
+    let recovered_row = load_row(
+        &recovered_report,
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Events,
+    );
+    assert_eq!(
+        (
+            recovered_row.active_kv_tokens,
+            recovered_row.active_kv_tokens_counted,
+        ),
+        (120_000, true)
+    );
+    let mut explicit_zero_rank = recovered_rank;
+    explicit_zero_rank.kept = LoadTelemetry::empty();
+    let mut explicit_zero_report = report(vec![explicit_zero_rank]);
+    explicit_zero_report.rank_kv_capacities = Some(Arc::from([(0, 200_000)]));
+    let explicit_zero_row = load_row(
+        &explicit_zero_report,
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Events,
+    );
+    assert_eq!(
+        (
+            explicit_zero_row.active_kv_tokens,
+            explicit_zero_row.active_kv_tokens_counted,
+        ),
+        (0, false)
     );
 }

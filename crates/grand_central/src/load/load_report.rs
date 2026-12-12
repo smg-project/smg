@@ -99,10 +99,10 @@ pub(crate) fn load_row_with_options(
     let verified_dp_ranks = report.verified_dp_rank_count();
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
-    let mut active_kv_tokens: Option<u64> = if options.disable_active_kv {
+    let active_kv_tokens: Option<u64> = if options.disable_active_kv {
         None
     } else {
-        verified_dp_ranks.map(|_| 0)
+        verified_dp_ranks.and_then(|_| report.sum_active_kv_tokens())
     };
     for rank in &report.loads {
         running += i64::from(rank.num_running_reqs);
@@ -126,9 +126,6 @@ pub(crate) fn load_row_with_options(
         resident = resident
             .zip(rank.num_resident_tokens)
             .map(|(sum, count)| sum + i128::from(count));
-        active_kv_tokens = active_kv_tokens
-            .zip(rank.active_kv_tokens())
-            .map(|(sum, count)| sum.saturating_add(count));
     }
     if role == Role::Prefill {
         live_rate = prefill_rate.unwrap_or(0.0);

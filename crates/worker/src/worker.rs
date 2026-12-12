@@ -2220,6 +2220,62 @@ impl WorkerLoadResponse {
         Some(caps[idx].1).filter(|&cap| cap > 0)
     }
 
+    /// Merges positive `(dp_rank, max_total_num_tokens)` entries into
+    /// [`Self::rank_kv_capacities`] (preserving capacities already known for
+    /// omitted ranks and updating any overlapping ranks). Returns `true` when
+    /// `rank_kv_capacities` changed.
+    pub(crate) fn merge_rank_kv_capacities(
+        &mut self,
+        entries: impl IntoIterator<Item = (i32, i32)>,
+    ) -> bool {
+        let mut merged: Vec<(i32, i32)> = self
+            .rank_kv_capacities
+            .as_deref()
+            .map_or_else(Vec::new, |existing| existing.to_vec());
+        let mut changed = false;
+        for (rank, cap) in entries {
+            if cap <= 0 {
+                continue;
+            }
+            match merged.binary_search_by_key(&rank, |&(r, _)| r) {
+                Ok(idx) => {
+                    if merged[idx].1 != cap {
+                        merged[idx].1 = cap;
+                        changed = true;
+                    }
+                }
+                Err(idx) => {
+                    merged.insert(idx, (rank, cap));
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.rank_kv_capacities = Some(Arc::from(merged));
+        }
+        changed
+    }
+
+    /// Removes any probe-learned fallback capacity for `dp_rank` (called when
+    /// newer telemetry explicitly states `max_total_num_tokens`, including
+    /// explicit zero, or when a rank is overwritten/dropped by a poll).
+    pub(crate) fn remove_rank_kv_capacity(&mut self, dp_rank: i32) {
+        let Some(existing) = self.rank_kv_capacities.as_deref() else {
+            return;
+        };
+        let Ok(idx) = existing.binary_search_by_key(&dp_rank, |&(r, _)| r) else {
+            return;
+        };
+        if existing.len() == 1 {
+            self.rank_kv_capacities = None;
+        } else {
+            let mut updated = Vec::with_capacity(existing.len() - 1);
+            updated.extend_from_slice(&existing[..idx]);
+            updated.extend_from_slice(&existing[idx + 1..]);
+            self.rank_kv_capacities = Some(Arc::from(updated));
+        }
+    }
+
     /// Sums per-rank active KV tokens across `self.loads` without re-checking
     /// rank coverage; callers that already verified [`Self::verified_dp_rank_count`]
     /// can call this to avoid running the coverage check twice.
@@ -2227,8 +2283,10 @@ impl WorkerLoadResponse {
         self.loads.iter().try_fold(0u64, |sum, rank| {
             let capacity = if rank.max_total_num_tokens > 0 {
                 rank.max_total_num_tokens
-            } else {
+            } else if rank.kept.contains(LoadTelemetry::TOTAL_TOKENS) {
                 self.fallback_rank_kv_capacity(rank.dp_rank)?
+            } else {
+                return None;
             };
             Some(sum.saturating_add(rank.active_kv_tokens_with_capacity(capacity)?))
         })

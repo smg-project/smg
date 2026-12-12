@@ -2023,8 +2023,44 @@ mod tests {
         kept_load.loads[0].kept = LoadTelemetry::USED_TOKENS;
         kept_load.loads[0].kept_used_tokens_age_ms = Some(500);
         feed.publish(&HashMap::from([(dp_worker.url().to_string(), kept_load)]));
-        let c_kept = policy.resolve_for_test(&[dp_worker], &[0]);
+        let c_kept = policy.resolve_for_test(std::slice::from_ref(&dp_worker), &[0]);
         assert_eq!(c_kept[0].report.unwrap().active_kv_tokens, Some(45_000.0));
+
+        // Probe-recovered core-only row (max_total_num_tokens == 0, kept TOTAL_TOKENS,
+        // rank_kv_capacities = [(0, 200_000)]) yields 120k in BOTH Classic and Grand Central.
+        use smg_grand_central::{
+            engine::{Role, SignalSource},
+            load::load_row,
+        };
+        let mut recovered_load = one_rank_load(0, 0.60, 0.0);
+        recovered_load.loads[0].num_running_reqs = 3;
+        recovered_load.loads[0].max_total_num_tokens = 0;
+        recovered_load.loads[0].kept = LoadTelemetry::TOTAL_TOKENS;
+        recovered_load.rank_kv_capacities = Some(Arc::from([(0, 200_000)]));
+        let now = Instant::now();
+        let gc_recovered = load_row(
+            &recovered_load,
+            Role::Decode,
+            now,
+            now,
+            SignalSource::Events,
+        );
+        feed.publish(&HashMap::from([(
+            dp_worker.url().to_string(),
+            recovered_load,
+        )]));
+        let c_recovered = policy.resolve_for_test(&[dp_worker], &[0]);
+        assert_eq!(
+            c_recovered[0].report.unwrap().active_kv_tokens,
+            Some(120_000.0)
+        );
+        assert_eq!(
+            (
+                gc_recovered.active_kv_tokens,
+                gc_recovered.active_kv_tokens_counted
+            ),
+            (120_000, true)
+        );
 
         // Heterogeneous DP widths: a DP=2 worker holding 6k + 6k = 12k active
         // KV drains at 2 * DEFAULT_THROUGHPUT (3.0s) and beats a DP=1 worker
