@@ -1076,22 +1076,18 @@ pub struct OverloadSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub token_usage: Option<f32>,
-    /// Shed with a 503 when every usable worker is vetoed, instead of
-    /// falling back to the least-vetoed one. The same word decides what a
-    /// session key does while its own worker is vetoed, where the ring
-    /// alone places the request: under the single plan, in a profile whose
-    /// only scorer is `consistent-hash` with no `prefix_tokens` and no
-    /// `bounded_load`, picked by `best` with no parameters, under no
-    /// sessions rule or one that delegates. A rule with an in-flight cap
-    /// keeps the key only under a host that counts the key's requests, as
-    /// the controller's own service does. A rule with
-    /// `inflight_cap: 65535` has no cap. Set, the key moves on: under a
-    /// sessions rule to its next routable pin, and to the ring's next
-    /// worker where no pin stands or no rule does. Unset, the key stays
-    /// on its worker over the veto. Everywhere else a keyed request
-    /// keeps the veto. The word is the overload veto's alone: a worker
-    /// the liveness check doubts still takes a request no other worker
-    /// can, unless it is over its thresholds too.
+    /// Return HTTP 503 when the overload filter excludes every usable worker.
+    /// With shedding off, the binding steers instead. Under the `single` plan
+    /// over regular workers, a ring with `session_key_keeps_overloaded_owner: true`
+    /// can then keep a session on its overloaded owner even if another worker
+    /// is free. If the binding has a sessions rule, it must delegate to the
+    /// ring. A routable pin takes precedence. If the rule caps requests in
+    /// flight, the host must count them per key, as the controller does.
+    /// A rule with `inflight_cap: 65535` has no cap. With shedding on, an
+    /// overloaded owner yields to the next routable pin or eligible ring
+    /// member. This setting affects only the overload veto. A worker the
+    /// liveness check doubts still takes a request no other worker can,
+    /// unless it is overloaded too.
     pub shed_when_all_vetoed: bool,
 }
 

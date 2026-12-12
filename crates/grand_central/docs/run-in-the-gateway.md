@@ -107,6 +107,14 @@ Some facts about the file:
 - Once the gateway has taken the spec, one log line says `Grand Central decides in process, by the policy spec policy.yaml`.
 - Under `--enable-igw`, or a discovery flag that turns IGW mode on, the start prints no `Policy:` line.
 
+## Upgrade a saved ring
+
+Earlier versions let a bare `consistent-hash` ring under `best` keep a session on its overloaded owner.
+The spec now states this with [`session_key_keeps_overloaded_owner: true`](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto), and the `consistent_hashing` preset sets it.
+A saved file without the setting now moves a session to the next free worker on the ring.
+To keep the previous routing, print the file again with the new gateway and the original flags, or add the setting to the ring.
+Older builds refuse the setting, so upgrade every gateway and controller that reads the file first.
+
 ## Check the file before a start
 
 Add `--check-policy-spec` to your start line, and the gateway checks the file without a start:

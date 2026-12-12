@@ -229,6 +229,7 @@ explain:
 
 The `consistent-hash` scorer hashes each key to one worker, which *owns* that key, and scores the owner highest.
 The `best` picker takes the highest score.
+This example omits [`session_key_keeps_overloaded_owner`](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto), so an overloaded owner yields to the next free worker on the ring.
 
 The `routing_key` block under `view` says where the key comes from, and it is needed.
 Without it the gateway starts with no complaint, but every score is 0 and a key keeps no worker.

@@ -108,7 +108,7 @@ The five built-in filters:
 
 A worker is *overloaded* when its queue reaches 8 requests or its KV-cache use reaches 0.8.
 Those are the defaults; a worker's registration can set others.
-A request with a routing key can keep its key's worker while that worker is overloaded, even beside free workers: [the conditions](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
+While a binding steers, [`session_key_keeps_overloaded_owner: true`](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) lets a session stay on its overloaded ring owner even beside free workers.
 A *circuit breaker* is a switch that repeated failures open on a worker, and `healthy` keeps that worker out while it is open.
 
 ## The three outcomes

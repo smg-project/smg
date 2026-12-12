@@ -169,8 +169,11 @@ The engine runs a single request's shadow, and counts as skipped one that reads 
 Inside a lent placement map a head stands by the live profile's test of a worker.
 So a shadow that reads the live rows is counted as skipped too where the engine cannot tell that both profiles hold a worker to one test.
 The rule is of a request that reaches a boundary of the map.
-The engine can tell for two profiles that list the same built-in filters, and for two it asks no holder's test of, where each is a plain ring that may hold a key across the overload veto or neither is.
-It cannot for a profile whose filters it asks by a call each, as under a room rule of an operator's own.
+
+The live and shadow profiles must agree on `session_key_keeps_overloaded_owner`.
+They must list the same built-in filters, or both skip the test of a holder.
+The engine cannot establish this when it calls each filter separately, as under an operator's own room rule.
+
 It runs a pair's shadows by side at the pair's first decision and at an encode request's, and the decode side's at a decode decided again, where a host decides in its own process.
 It counts them by side, a decode decided again apart.
 Where a fact of the request chooses among a model's `pd-pair` or `epd` bindings, each of a pair's decisions asks the shadows of its request's own binding, and counts under it.

@@ -636,7 +636,7 @@ fn no_other_place_of_a_ring_is_one_picks() {
     };
     ring_of(&mut bounded).score = vec![ScoreStage::ConsistentHash(rule).into()];
     let mut second = preset("consistent_hashing");
-    ring_of(&mut second).score.push("least-load".into());
+    ring_of(&mut second).score = vec!["consistent-hash".into(), "least-load".into()];
     // A rule under a `view.routing_key` block takes its key from the block's
     // sources and names no header of its own.
     let mut ruled = preset("consistent_hashing");
@@ -648,6 +648,7 @@ fn no_other_place_of_a_ring_is_one_picks() {
     assert!(rule.is_some(), "the preset's rule");
     ruled.set_rule(0, rule);
     let mut drawn = preset("consistent_hashing");
+    ring_of(&mut drawn).score = vec!["consistent-hash".into()];
     ring_of(&mut drawn).pick = "random".into();
     // A canary's profile decides a share of the binding's requests, each
     // drawn by a fact one pick does not read.

@@ -406,6 +406,16 @@ pub struct ConsistentHashParams {
     /// The bounded-load rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounded_load: Option<BoundedLoadParams>,
+    /// While a `single` binding steers (`shed_when_all_vetoed: false`) among regular
+    /// workers, let a session key bypass `not-overloaded` for the whole ring walk.
+    /// The owner is the first worker the key maps to. It can take the request even
+    /// after reaching a load threshold. If it is down, an overloaded successor can
+    /// win ahead of a free worker. Session keys come from a configured header,
+    /// request ID (`rid`) or issued session ID. Client keys do not qualify. Requires
+    /// a lone ring without `prefix_tokens` or `bounded_load` and `best` without
+    /// parameters. Defaults to false.
+    #[serde(default, skip_serializing_if = "super::is_default")]
+    pub session_key_keeps_overloaded_owner: bool,
 }
 
 impl Default for ConsistentHashParams {
@@ -414,6 +424,35 @@ impl Default for ConsistentHashParams {
             weight: 1.0,
             prefix_tokens: None,
             bounded_load: None,
+            session_key_keeps_overloaded_owner: false,
+        }
+    }
+}
+
+impl ConsistentHashParams {
+    /// Whether a session key keeps its overloaded owner, or why the profile
+    /// cannot: the ring must decide the pick alone.
+    pub(super) fn keeps_overloaded_owner(
+        &self,
+        scorers: usize,
+        pick: &PickSpec,
+    ) -> Result<bool, &'static str> {
+        if !self.session_key_keeps_overloaded_owner {
+            return Ok(false);
+        }
+        if self.prefix_tokens.is_some() {
+            return Err("valid with prefix_tokens");
+        }
+        if self.bounded_load.is_some() {
+            return Err("valid with bounded_load");
+        }
+        if scorers != 1 {
+            return Err("valid alongside another scorer");
+        }
+        match pick {
+            PickSpec::Name(name) if name == "best" => Ok(true),
+            _ if pick.name() == "best" => Err("valid with parameters on best"),
+            _ => Err("valid under a picker other than best"),
         }
     }
 }

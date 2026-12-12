@@ -1138,6 +1138,10 @@
               "type": "null"
             }
           ]
+        },
+        "session_key_keeps_overloaded_owner": {
+          "description": "While a `single` binding steers (`shed_when_all_vetoed: false`) among regular\nworkers, let a session key bypass `not-overloaded` for the whole ring walk.\nThe owner is the first worker the key maps to. It can take the request even\nafter reaching a load threshold. If it is down, an overloaded successor can\nwin ahead of a free worker. Session keys come from a configured header,\nrequest ID (`rid`) or issued session ID. Client keys do not qualify. Requires\na lone ring without `prefix_tokens` or `bounded_load` and `best` without\nparameters. Defaults to false.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -2354,7 +2358,7 @@
           "type": "null"
         },
         "shed_when_all_vetoed": {
-          "description": "Shed with a 503 when every usable worker is vetoed, instead of\nfalling back to the least-vetoed one. The same word decides what a\nsession key does while its own worker is vetoed, where the ring\nalone places the request: under the single plan, in a profile whose\nonly scorer is `consistent-hash` with no `prefix_tokens` and no\n`bounded_load`, picked by `best` with no parameters, under no\nsessions rule or one that delegates. A rule with an in-flight cap\nkeeps the key only under a host that counts the key's requests, as\nthe controller's own service does. A rule with\n`inflight_cap: 65535` has no cap. Set, the key moves on: under a\nsessions rule to its next routable pin, and to the ring's next\nworker where no pin stands or no rule does. Unset, the key stays\non its worker over the veto. Everywhere else a keyed request\nkeeps the veto. The word is the overload veto's alone: a worker\nthe liveness check doubts still takes a request no other worker\ncan, unless it is over its thresholds too.",
+          "description": "Return HTTP 503 when the overload filter excludes every usable worker.\nWith shedding off, the binding steers instead. Under the `single` plan\nover regular workers, a ring with `session_key_keeps_overloaded_owner: true`\ncan then keep a session on its overloaded owner even if another worker\nis free. If the binding has a sessions rule, it must delegate to the\nring. A routable pin takes precedence. If the rule caps requests in\nflight, the host must count them per key, as the controller does.\nA rule with `inflight_cap: 65535` has no cap. With shedding on, an\noverloaded owner yields to the next routable pin or eligible ring\nmember. This setting affects only the overload veto. A worker the\nliveness check doubts still takes a request no other worker can,\nunless it is overloaded too.",
           "type": "boolean",
           "default": false
         }

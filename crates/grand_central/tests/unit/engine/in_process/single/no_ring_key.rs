@@ -324,10 +324,11 @@ fn no_other_place_of_a_ring_asks_the_maker() {
         .insert("consistent_hashing".into(), changed);
     let mut second = ring();
     let mut changed = profile(&mut second);
-    changed.score.push("least-load".into());
+    changed.score = vec!["consistent-hash".into(), "least-load".into()];
     second.profiles.insert("consistent_hashing".into(), changed);
     let mut drawn = ring();
     let mut changed = profile(&mut drawn);
+    changed.score = vec!["consistent-hash".into()];
     changed.pick = "random".into();
     drawn.profiles.insert("consistent_hashing".into(), changed);
     let documents = [

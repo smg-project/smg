@@ -5,6 +5,83 @@
 use super::*;
 
 #[test]
+fn the_ring_writes_the_overload_exception_only_when_enabled() {
+    let omitted = spec_with_score(r#"{"consistent-hash":{}}"#);
+    let disabled =
+        spec_with_score(r#"{"consistent-hash":{"session_key_keeps_overloaded_owner":false}}"#);
+    assert_eq!(omitted, disabled);
+    let ScoreSpec::Params(ScoreStage::ConsistentHash(ring)) = &omitted.profiles["p"].score[0]
+    else {
+        panic!("a ring with default parameters");
+    };
+    assert!(!ring.session_key_keeps_overloaded_owner);
+    let written = serde_json::to_value(&disabled).expect("a written spec");
+    let ring = written["profiles"]["p"]["score"][0]["consistent-hash"]
+        .as_object()
+        .expect("the ring's parameters");
+    assert!(!ring.contains_key("session_key_keeps_overloaded_owner"));
+
+    let preset = PolicySpec::preset("consistent_hashing").expect("the ring preset");
+    let written = serde_json::to_value(&preset).expect("the written preset");
+    let ring = &written["profiles"]["consistent_hashing"]["score"][0]["consistent-hash"];
+    assert_eq!(ring["session_key_keeps_overloaded_owner"], true);
+    assert_eq!(
+        serde_json::from_value::<PolicySpec>(written).expect("the preset reads back"),
+        preset
+    );
+}
+
+#[test]
+fn only_a_ring_that_decides_the_pick_alone_can_keep_an_overloaded_owner() {
+    use serde_json::json;
+
+    let key = "session_key_keeps_overloaded_owner";
+    let prefix = json!({"prefix_tokens": 256});
+    let bound = json!({"bounded_load": {}});
+    let sampled = json!({"best": {"sample": 8}});
+    for (mut params, second, pick, condition) in [
+        (prefix, false, json!("best"), "prefix_tokens"),
+        (bound, false, json!("best"), "bounded_load"),
+        (json!({}), true, json!("best"), "another scorer"),
+        (json!({}), false, json!("power-of-two"), "other than best"),
+        (json!({}), false, sampled, "parameters on best"),
+    ] {
+        params[key] = json!(true);
+        let mut score = vec![json!({"consistent-hash": params})];
+        if second {
+            score.insert(0, json!("least-load"));
+        }
+        let index = usize::from(second);
+        let mut spec = json!({
+            "apiVersion": API_VERSION,
+            "profiles": {"chat": {"score": score, "pick": pick}}
+        });
+        let document: PolicySpec = serde_json::from_value(spec.clone()).expect("a ring profile");
+        let error = document
+            .validate()
+            .expect_err("the exception must be refused");
+        let SpecError::BadField {
+            path,
+            value,
+            reason,
+        } = error
+        else {
+            panic!("unexpected refusal for {spec}: {error}");
+        };
+        assert_eq!(
+            path,
+            format!("profiles.chat.score[{index}].consistent-hash.{key}")
+        );
+        assert_eq!(value, "true");
+        assert!(reason.contains(condition), "{spec}: {reason}");
+        spec["profiles"]["chat"]["score"][index]["consistent-hash"][key] = json!(false);
+        let plain: PolicySpec =
+            serde_json::from_value(spec).expect("the same ring without the exception");
+        plain.validate().expect("the profile otherwise builds");
+    }
+}
+
+#[test]
 fn every_catalog_scorer_parses_and_the_ones_this_build_lacks_are_refused_by_name() {
     let in_build = [
         "least-load",
