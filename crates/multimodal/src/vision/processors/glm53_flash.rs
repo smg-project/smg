@@ -120,6 +120,8 @@ impl Params {
                 "GLM patch, merge, temporal, and expand factors must be positive",
             ));
         }
+        // The patch row, checked here so that `features` cannot wrap.
+        product(&[3, temporal, patch, patch], "GLM features")?;
         let factor = product(&[patch, merge, expand], "GLM alignment factor")?;
         let pixels_per_token = product(&[factor, factor, temporal], "GLM pixels per token")?;
         let budget = |pixels: Option<usize>, key: &str, fallback| {
@@ -215,6 +217,13 @@ impl Params {
             )));
         }
         Ok(geometry)
+    }
+
+    /// The elements of one patch row of the encoder input: three channels,
+    /// each a temporal patch of `patch` x `patch`, a product checked when
+    /// the config is read.
+    fn features(self) -> usize {
+        3 * self.temporal * self.patch * self.patch
     }
 
     /// The patch grid of the canvas of `geometry`: its rows and columns of
@@ -757,8 +766,7 @@ fn preprocess_video_frames<F: RgbSource>(
         return Err(shape(format!("GLM video fps must be positive, got {fps}")));
     }
     let (grid_t, grid_h, grid_w) = patches.grid;
-    let features = 3 * params.temporal * params.patch * params.patch;
-    let tensor = Array2::from_shape_vec((patches.count, features), values)
+    let tensor = Array2::from_shape_vec((patches.count, params.features()), values)
         .map_err(|error| shape(format!("failed to build GLM video patches: {error}")))?;
     Ok(PreprocessedEncoderInputs::new(
         EncoderInput::bytes(tensor, patches.norm),
@@ -997,10 +1005,13 @@ impl Glm53FlashProcessor {
             outputs.push((1, grid_h, grid_w), count, params.tokens(count));
         }
         debug_assert!(rest.is_empty(), "the image bands cover the wire");
-        let features = 3 * params.temporal * params.patch * params.patch;
-        let encoder_input =
-            EncoderInput::wire(wire, dtype, vec![patches, features], self.pixels.norm)
-                .map_err(shape)?;
+        let encoder_input = EncoderInput::wire(
+            wire,
+            dtype,
+            vec![patches, params.features()],
+            self.pixels.norm,
+        )
+        .map_err(shape)?;
         Ok(outputs.into_inputs(images, encoder_input))
     }
 
@@ -1079,9 +1090,8 @@ impl VisionPreProcessor for Glm53FlashProcessor {
             )?;
             outputs.push(patches.grid, patches.count, patches.tokens);
         }
-        let features = 3 * params.temporal * params.patch * params.patch;
-        let total = values.len() / features;
-        let tensor = Array2::from_shape_vec((total, features), values)
+        let total = values.len() / params.features();
+        let tensor = Array2::from_shape_vec((total, params.features()), values)
             .map_err(|error| shape(format!("failed to build GLM image patches: {error}")))?;
         Ok(outputs.into_inputs(images, EncoderInput::bytes(tensor, norm)))
     }
@@ -1544,6 +1554,28 @@ mod tests {
                 .unwrap()
                 .to_string()
         );
+    }
+
+    /// A patch row whose elements pass `usize` is refused when the processor
+    /// is made, for image and video, rather than sized by a wrapped product
+    /// in either path; its sides alone stay within `usize`.
+    #[test]
+    fn a_patch_row_that_overflows_is_refused_at_construction() {
+        let config = PreProcessorConfig::from_json(&format!(
+            r#"{{"do_resize":false,"patch_size":{},"merge_size":1,"temporal_patch_size":2,
+            "min_pixels":1,"max_pixels":1}}"#,
+            1usize << (usize::BITS / 2 - 1)
+        ))
+        .unwrap();
+        for modality in [Modality::Image, Modality::Video] {
+            let error = Glm53FlashProcessor::from_config_for(&config, modality)
+                .err()
+                .expect("a patch row past usize is refused");
+            assert!(
+                error.to_string().contains("GLM features overflow"),
+                "{error}"
+            );
+        }
     }
 
     /// The video processor config this family's checkpoint ships, the keys
