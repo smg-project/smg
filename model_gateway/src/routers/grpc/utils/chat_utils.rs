@@ -24,7 +24,10 @@ use llm_tokenizer::{
 };
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent},
-    common::{ContentPart, FunctionCallResponse, ResponseFormat, StringOrArray, Tool, ToolChoice},
+    common::{
+        ContentPart, ExtraFields, FunctionCallResponse, ResponseFormat, StringOrArray, Tool,
+        ToolChoice,
+    },
     generate::GenerateFinishReason,
     profile::ProviderProfile,
     responses::ReasoningEffort,
@@ -1157,10 +1160,10 @@ fn without_media_text(message: &ChatMessage) -> Option<serde_json::Result<Value>
     let (mut media, mut text) = (0, 0);
     for part in parts {
         match part {
-            ContentPart::ImageUrl { image_url } => media += image_url.url.len(),
-            ContentPart::AudioUrl { audio_url } => media += audio_url.url.len(),
-            ContentPart::VideoUrl { video_url } => media += video_url.url.len(),
-            ContentPart::InputAudio { input_audio } => media += input_audio.data.len(),
+            ContentPart::ImageUrl { image_url, .. } => media += image_url.url.len(),
+            ContentPart::AudioUrl { audio_url, .. } => media += audio_url.url.len(),
+            ContentPart::VideoUrl { video_url, .. } => media += video_url.url.len(),
+            ContentPart::InputAudio { input_audio, .. } => media += input_audio.data.len(),
             _ => text += part.text().map_or(0, str::len),
         }
     }
@@ -1176,46 +1179,56 @@ fn without_media_text(message: &ChatMessage) -> Option<serde_json::Result<Value>
             content: _,
             name,
             ext,
+            extra,
         } => ChatMessage::System {
             content,
             name: name.clone(),
             ext: ext.clone(),
+            extra: extra.clone(),
         },
         ChatMessage::User {
             content: _,
             name,
             ext,
+            extra,
         } => ChatMessage::User {
             content,
             name: name.clone(),
             ext: ext.clone(),
+            extra: extra.clone(),
         },
         ChatMessage::Tool {
             content: _,
             tool_call_id,
+            extra,
         } => ChatMessage::Tool {
             content,
             tool_call_id: tool_call_id.clone(),
+            extra: extra.clone(),
         },
         ChatMessage::Developer {
             content: _,
             name,
             ext,
+            extra,
         } => ChatMessage::Developer {
             content,
             name: name.clone(),
             ext: ext.clone(),
+            extra: extra.clone(),
         },
         ChatMessage::Root {
             content: _,
             name,
             current_date,
             current_location,
+            extra,
         } => ChatMessage::Root {
             content,
             name: name.clone(),
             current_date: current_date.clone(),
             current_location: current_location.clone(),
+            extra: extra.clone(),
         },
         ChatMessage::Assistant { .. } | ChatMessage::Function { .. } => return None,
     };
@@ -1238,10 +1251,10 @@ fn light_value(shell: &ChatMessage, parts: &[ContentPart]) -> serde_json::Result
                 _ => return serde_json::to_value(part),
             };
             match &mut light {
-                ContentPart::ImageUrl { image_url } => image_url.url = Arc::default(),
-                ContentPart::AudioUrl { audio_url } => audio_url.url = Arc::default(),
-                ContentPart::VideoUrl { video_url } => video_url.url = Arc::default(),
-                ContentPart::InputAudio { input_audio } => input_audio.data = Arc::default(),
+                ContentPart::ImageUrl { image_url, .. } => image_url.url = Arc::default(),
+                ContentPart::AudioUrl { audio_url, .. } => audio_url.url = Arc::default(),
+                ContentPart::VideoUrl { video_url, .. } => video_url.url = Arc::default(),
+                ContentPart::InputAudio { input_audio, .. } => input_audio.data = Arc::default(),
                 _ => {}
             }
             serde_json::to_value(&light)
@@ -1287,12 +1300,15 @@ fn process_content_format_keyed(
     let values = messages
         .iter()
         .map(|message| {
-            let light = drops_media_text
-                .then(|| without_media_text(message))
-                .flatten();
-            let mut message_json = light
-                .unwrap_or_else(|| serde_json::to_value(message))
-                .map_err(|e| format!("Failed to serialize message: {e}"))?;
+            // The engines' chat utils pass their template no key a message
+            // or a part does not model, so this template gets none either.
+            let mut message_json = ExtraFields::left_out(|| {
+                drops_media_text
+                    .then(|| without_media_text(message))
+                    .flatten()
+                    .unwrap_or_else(|| serde_json::to_value(message))
+            })
+            .map_err(|e| format!("Failed to serialize message: {e}"))?;
 
             if let Some(obj) = message_json.as_object_mut() {
                 // The engines' chat utils build an assistant turn for the
@@ -1960,7 +1976,8 @@ const RENDER_OFFLOAD_MIN_BYTES: usize = 16 * 1024 * 1024;
 /// (each call's id, name and arguments). The render copies each of them as it
 /// serializes the message, also the refusal and the function call it then
 /// leaves out of the prompt. The audio reference, a provider's extension
-/// fields and the date and the location of a root message are not read.
+/// fields, the keys a message does not model and the date and the location of
+/// a root message are not read.
 fn message_text_bytes(messages: &[ChatMessage]) -> usize {
     messages
         .iter()
@@ -1974,6 +1991,7 @@ fn message_text_bytes(messages: &[ChatMessage]) -> usize {
             ChatMessage::Tool {
                 content,
                 tool_call_id,
+                ..
             } => content_text_bytes(content) + tool_call_id.len(),
             ChatMessage::Assistant {
                 content,
@@ -1996,7 +2014,7 @@ fn message_text_bytes(messages: &[ChatMessage]) -> usize {
                     })
                     + function_call.as_deref().map_or(0, call_text_bytes)
             }
-            ChatMessage::Function { content, name } => {
+            ChatMessage::Function { content, name, .. } => {
                 content.as_ref().map_or(0, String::len) + name.len()
             }
         })

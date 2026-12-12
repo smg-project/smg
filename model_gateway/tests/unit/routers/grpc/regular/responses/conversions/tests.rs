@@ -629,6 +629,7 @@ fn stored_hosted_tool_calls_replay_as_a_call_and_its_result() {
         ChatMessage::Tool {
             tool_call_id,
             content,
+            ..
         } => {
             assert_eq!(tool_call_id, "mcp_1");
             assert!(matches!(content, MessageContent::Text(text) if text == "found"));
@@ -671,6 +672,7 @@ fn a_failed_stored_hosted_tool_call_replays_its_error_as_the_result() {
             ChatMessage::Tool {
                 tool_call_id,
                 content,
+                ..
             } => {
                 assert_eq!(tool_call_id, "mcp_1");
                 assert!(
@@ -916,11 +918,11 @@ fn a_part_the_chat_pipeline_has_no_form_for_is_refused_not_dropped() {
             ..
         } => {
             assert!(
-                matches!(&parts[0], ContentPart::Text { text } if text == "What is in the picture?")
+                matches!(&parts[0], ContentPart::Text { text, .. } if text == "What is in the picture?")
             );
             assert!(matches!(
                 &parts[1],
-                ContentPart::ImageUrl { image_url } if *image_url.url == "data:image/png;base64,iVBORw0KGgo="
+                ContentPart::ImageUrl { image_url, .. } if *image_url.url == "data:image/png;base64,iVBORw0KGgo="
             ));
         }
         other => panic!("the user turn carries parts: {other:?}"),
@@ -1328,9 +1330,9 @@ fn input_parts_become_text_or_an_ordered_list() {
         panic!("several parts stay a list, got {several:?}");
     };
     assert_eq!(parts.len(), 3);
-    assert!(matches!(&parts[0], ContentPart::Text { text } if text == "first"));
+    assert!(matches!(&parts[0], ContentPart::Text { text, .. } if text == "first"));
     assert!(matches!(&parts[1], ContentPart::ImageUrl { .. }));
-    assert!(matches!(&parts[2], ContentPart::Text { text } if text == "last"));
+    assert!(matches!(&parts[2], ContentPart::Text { text, .. } if text == "last"));
 }
 
 /// A merge keeps what both sides hold, in their order: two texts join by a
@@ -1344,6 +1346,7 @@ fn a_merge_keeps_what_both_sides_hold_in_their_order() {
                 .iter()
                 .map(|text| ContentPart::Text {
                     text: (*text).to_string(),
+                    extra: Default::default(),
                 })
                 .collect(),
         )
@@ -1354,7 +1357,7 @@ fn a_merge_keeps_what_both_sides_hold_in_their_order() {
             MessageContent::Parts(parts) => parts
                 .into_iter()
                 .map(|part| match part {
-                    ContentPart::Text { text } => text,
+                    ContentPart::Text { text, .. } => text,
                     _ => "a part of another kind".to_string(),
                 })
                 .collect(),
@@ -1394,6 +1397,7 @@ fn a_merge_leaves_the_parts_it_holds_where_they_stand() {
     }
     let part = |text: &str| ContentPart::Text {
         text: text.to_string(),
+        extra: Default::default(),
     };
 
     let merges = 32_768_usize;

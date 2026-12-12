@@ -2439,6 +2439,7 @@ mod tests {
                     strict: None,
                     extra: Default::default(),
                 },
+                extra: Default::default(),
             })
             .collect();
         let format = Arc::new(glm());

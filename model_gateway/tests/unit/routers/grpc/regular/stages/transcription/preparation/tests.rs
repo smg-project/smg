@@ -59,7 +59,7 @@ fn builds_audio_chat_request_with_language_continuation() {
             content: MessageContent::Parts(parts),
             ..
         } => match &parts[0] {
-            ContentPart::InputAudio { input_audio } => {
+            ContentPart::InputAudio { input_audio, .. } => {
                 assert_eq!(*input_audio.data, "UklGRnRlc3Q=");
                 assert_eq!(input_audio.format, "wav");
             }
@@ -157,7 +157,7 @@ fn the_audio_goes_ahead_of_the_instruction_with_the_template_flags() {
         } => match parts.as_slice() {
             // A newline joins the two for a string template, and only an
             // anchor that leads is moved behind the text with one space.
-            [ContentPart::InputAudio { .. }, ContentPart::Text { text }] => {
+            [ContentPart::InputAudio { .. }, ContentPart::Text { text, .. }] => {
                 assert!(text.starts_with("Audio transcription."), "{text}");
             }
             other => panic!("expected the audio then the instruction, got {other:?}"),

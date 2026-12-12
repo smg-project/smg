@@ -99,6 +99,7 @@ mod tests {
                 strict: None,
                 extra: Default::default(),
             },
+            extra: Default::default(),
         };
         vec![
             tool(

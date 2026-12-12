@@ -26,6 +26,7 @@ fn save_note() -> Vec<Tool> {
             strict: None,
             extra: Default::default(),
         },
+        extra: Default::default(),
     }]
 }
 

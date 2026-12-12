@@ -4833,6 +4833,7 @@ mod tests {
                 ext: Default::default(),
                 content: MessageContent::Text("hello".to_string()),
                 name: None,
+                extra: Default::default(),
             }],
             stream: true,
             stream_options: Some(StreamOptions {
