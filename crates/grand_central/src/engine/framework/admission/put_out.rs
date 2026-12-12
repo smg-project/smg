@@ -933,12 +933,16 @@ impl Restated {
     }
 
     /// Remove whole units before weighing. Any credit left applies to the report.
-    fn without(&self, rule: &LoadLimitRule, off: (i64, i64, i64)) -> ((f64, f64), f64) {
+    fn without(
+        &self,
+        off: (i64, i64, i64),
+        weighed: impl Fn([f64; 3]) -> f64,
+    ) -> ((f64, f64), f64) {
         let (reported, sends) = *self.0.lock();
         let off = [off.0, off.1, off.2];
         let left = [0, 1, 2].map(|i| sends[i] - i128::from(off[i]));
-        let sends = rule.weighed(left.map(|n| n.max(0) as f64));
-        let credit = rule.weighed(left.map(|n| (-n).max(0) as f64));
+        let sends = weighed(left.map(|n| n.max(0) as f64));
+        let credit = weighed(left.map(|n| (-n).max(0) as f64));
         ((reported + sends, sends), credit)
     }
 }
@@ -966,7 +970,7 @@ impl LoadLimits {
             let (held, cap) = stated.read();
             let (over, back) = rule.marks(entries, level, cap);
             let (held, credit) = match &stated.before_end {
-                Some(before) if rest != (0, 0, 0) => before.without(rule, rest),
+                Some(before) if rest != (0, 0, 0) => before.without(rest, |n| rule.weighed(n)),
                 _ => (held, 0.0),
             };
             let frees = self.is_back((over, back), held, rule.added(stays), self.each() * credit);
