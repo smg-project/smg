@@ -179,3 +179,38 @@ fn a_decode_that_grows_inside_the_look_is_judged_by_the_counts_behind_its_credit
     AT_THE_LOOK.with(|step| *step.borrow_mut() = Some(Box::new(grows)));
     assert_eq!(load_limits.put_out(whole(4), DECODES, 0), None);
 }
+
+/// A pair's decode of 2^31 tokens fills a decode ceiling of 1: its count of sends holds it at
+/// 2^31 - 1, and so do the load limits' sums and the listing's credit. Its end frees the pool
+/// for an arrival of 1, both before the restate and behind it.
+#[test]
+fn a_decode_over_what_a_count_holds_frees_what_it_counts() {
+    let out = |restated: bool| {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule = LoadLimitRule {
+            role: "decode",
+            pool: 1,
+            ..load_limit(&[(CostTerm::SentTokens, 1.0)], 1.0, Some(&tally))
+        };
+        let room = room_holding(putting_out(), |_| vec![rule], 1);
+        let start = Instant::now();
+        let (workers, loads) = (
+            (&room.workers, &*room.ids, None),
+            room.loads(&[(0, 0)], start),
+        );
+        let load_limits = &room.load_limits;
+        room.admitted
+            .staffed(load_limits, 1, workers, Some(&loads), &room.clock, start);
+        let list = load_limits.put_out_list().expect("a right is stated");
+        let listed = list.list(whole(1), FIRST | DECODES, -50).expect("listed");
+        let sent = start + Duration::from_secs(1);
+        room.send(&tally, 0, 1 << 31, sent);
+        load_limits.sent_listed(&listed, Side::Decode, Some(1 << 31));
+        if restated {
+            room.admitted.swept(&room.clock, sent);
+        }
+        load_limits.put_out(whole(1), DECODES, 0)
+    };
+    assert_eq!(out(false), Some(-50), "before the restate");
+    assert_eq!(out(true), Some(-50), "behind it");
+}

@@ -233,7 +233,7 @@ pub(crate) struct Listed {
 }
 
 /// What the entry of a lease that a controller listed keeps for the band
-/// of its arrival until an arrival names it ([`List::put_out`]). No arrival
+/// of its arrival until an arrival names it ([`List::put_out_held`]). No arrival
 /// bears this band and names a request: no band lies under it.
 const UNNAMED: i32 = i32::MIN;
 
@@ -612,11 +612,25 @@ impl List {
     /// where it ends, so two arrivals may choose one request. The lease's
     /// end reads the mark first, so it reads the band of the one arrival
     /// that put the request out, and never ahead of that write.
+    #[cfg(test)]
     pub(crate) fn put_out(
         &self,
         floor: i32,
         by: i32,
         serves: impl Fn(&Listed) -> bool,
+    ) -> Option<Arc<Listed>> {
+        self.put_out_held(floor, by, serves, |_| true)
+    }
+
+    /// The put-out above, where the request chosen goes only if `holds`
+    /// says so of it too: read once, behind the walk and its locks, ahead
+    /// of the compare-and-swap. The arrival's look calls this one.
+    pub(crate) fn put_out_held(
+        &self,
+        floor: i32,
+        by: i32,
+        serves: impl Fn(&Listed) -> bool,
+        holds: impl FnOnce(&Listed) -> bool,
     ) -> Option<Arc<Listed>> {
         if !self.any_under(floor) {
             return None;
@@ -658,7 +672,7 @@ impl List {
                 break;
             }
         }
-        let out = best.filter(|listed| {
+        let out = best.filter(|listed| holds(listed)).filter(|listed| {
             let names = listed.named.as_ref().is_none_or(|named| {
                 let took = named.compare_exchange(UNNAMED, by, Relaxed, Relaxed);
                 took.is_ok()
@@ -913,9 +927,10 @@ impl LoadLimits {
     /// request put out is of a band under the arrival's entry, and its part
     /// is at least what the arrival lacks on each load limit that sizes a
     /// request ([`Self::lacks`]): where the arrival lacks nothing by size,
-    /// any listed request serves. The lacks are read once, behind the
-    /// list's counts: an arrival that finds every count at zero reads no
-    /// load limit.
+    /// any listed request serves. The lacks are read behind the list's
+    /// counts: an arrival that finds every count at zero reads no load
+    /// limit. The request chosen is read again behind the walk: its credit,
+    /// then the lacks, and it goes where its credit covers both looks.
     ///
     /// Nobody is put out for a lack on a load limit whose count of sends
     /// takes no end ([`ends_free`]). No send's end frees room there, so a
@@ -956,16 +971,21 @@ impl LoadLimits {
                 .zip(gone)
                 .all(|(lack, gone)| lack.ends_with(*gone))
         };
-        let serves = |listed: &Listed| {
+        let credit = |listed: &Listed| {
             let mut gone = [[0; 3]; RULES];
             for (gone, rule) in gone.iter_mut().zip(self.rules.iter()) {
                 *gone = self.frees(listed, rule.pool);
             }
-            // The request's credit is read ahead of the counts the second look reads: a part
-            // that grew since the first look is in both, never in the credit alone.
-            ends_with(&lacks, &gone) && ends_with(&look(), &gone)
+            gone
         };
-        let out = list.put_out(floor, band, serves)?;
+        let serves = |listed: &Listed| ends_with(&lacks, &credit(listed));
+        // The chosen request's credit is read ahead of the counts the second look reads: a part
+        // that grew since the first look is in both, never in the credit alone.
+        let holds = |listed: &Listed| {
+            let gone = credit(listed);
+            ends_with(&look(), &gone)
+        };
+        let out = list.put_out_held(floor, band, serves, holds)?;
         if out.named.is_none() {
             self.counts.put_out(out.band, band);
         }

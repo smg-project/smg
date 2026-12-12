@@ -339,7 +339,10 @@ use crate::{
     },
     load::signals::{SignalCell, SignalCells, SignalColumn, SignalTerm},
     stages::cost_terms::Coefficients,
-    tracking::dispatch_credit::{left, DispatchCredit, SentSettings},
+    tracking::{
+        dispatch_credit::{left, DispatchCredit, SentSettings},
+        rank_credit::SendSize,
+    },
 };
 
 pub(crate) mod booked;
@@ -2868,10 +2871,16 @@ impl Admitted {
 
     /// The one body of [`Self::sent`] and [`Self::sent_left`], built once
     /// for each: a send with no word of a holding moves the two sums of
-    /// each pool and nothing else, as before.
+    /// each pool and nothing else, as before. A send's tokens count as a
+    /// count of sends holds them ([`SendSize`]), so a restate takes back
+    /// what was added here, and a put-out listing's credit matches it.
     #[inline(always)]
     fn sent_as(&self, worker: WorkerId, rank: u16, part: Part, held: Option<u32>) {
         if let Some(pools) = self.senders.load().get(&(worker, rank)) {
+            let part = Part {
+                tokens: SendSize::stated(part.tokens).tokens(),
+                ..part
+            };
             // A case's step runs here, between the table's read and the adds.
             #[cfg(test)]
             tests::run_the_set_step();
