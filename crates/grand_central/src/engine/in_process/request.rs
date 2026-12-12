@@ -451,6 +451,11 @@ pub struct PlaceRequest<'a> {
     /// prefill's room: the engine then charges no limit, judges and
     /// counts the request against no admission, and holds it nowhere.
     pub asked_again: bool,
+    /// The miss of the host's asked call this ask follows: a placement it
+    /// answers counts under it where its request is sent
+    /// ([`WithoutController`](super::series::WithoutController)).
+    #[cfg(feature = "follower")]
+    pub without_controller: Option<super::series::ByHost>,
     /// Whether the caller asks a pair's decode again behind its prefill's
     /// answer. Where the document picks the decode after the prefill, such
     /// a request's first decision books the prefill alone. A caller that
@@ -808,6 +813,8 @@ impl<'a> PlaceRequest<'a> {
             tried: &[],
             budget_micros: 0,
             asked_again: false,
+            #[cfg(feature = "follower")]
+            without_controller: None,
             decode_again: false,
             counted_on_decode: false,
             ring: None,

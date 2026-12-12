@@ -44,7 +44,7 @@ use crate::{
             },
             pd_admission,
             pd_failure::{PdSide, SidePhase},
-            placement::{Placed, RequestEnd},
+            placement::{CountAtSend, Placed, RequestEnd},
             prefill_admission::{PrefillAhead, PrefillLoadGuard},
             retry::mark_non_retryable,
         },
@@ -458,6 +458,7 @@ pub(crate) fn execute_plan<'a>(
                             req,
                             clients,
                             workers,
+                            workers.take_count(),
                             ledger,
                             dispatched_at.into_std(),
                             &CacheSessionHeaders::new(ctx.headers.as_ref()),
@@ -839,23 +840,27 @@ fn require_prefill_guard<G>(guard: Option<G>) -> Result<G, Response> {
 /// answer. A sub-request of a batch is handed a replica of a load whose
 /// send the batch said ahead of its replicas ([`PrefillLoadGuard`]): it has
 /// nothing to say and makes no test.
-trait PrefillSend {
+pub(super) trait PrefillSend {
     /// The load as the request holds it through its Prefill phase, with
-    /// the prefill's send said.
-    fn sent(self) -> PrefillLoadGuard;
+    /// the prefill's send said, and the count the prefill's send makes.
+    fn sent(self) -> (PrefillLoadGuard, CountAtSend);
 }
 
 impl PrefillSend for PrefillAhead {
     #[inline]
-    fn sent(self) -> PrefillLoadGuard {
+    fn sent(self) -> (PrefillLoadGuard, CountAtSend) {
         PrefillAhead::sent(self)
     }
 }
 
-impl PrefillSend for PrefillLoadGuard {
+/// A batch sub-request's prefill load, and its share of the count its
+/// batch owes the first sub-request that goes out ([`CountAtSend::legs`]).
+struct SubRequestLoad(PrefillLoadGuard, CountAtSend);
+
+impl PrefillSend for SubRequestLoad {
     #[inline]
-    fn sent(self) -> Self {
-        self
+    fn sent(self) -> (PrefillLoadGuard, CountAtSend) {
+        (self.0, self.1)
     }
 }
 
@@ -990,7 +995,7 @@ fn batch_decode_sent(behind: &mut Option<DecodeBehindPrefill<'_>>, workers: &Wor
 /// keeps (`RoutingSnapshot::language_model_reads_grids`), read where the
 /// sequential shape's plan is decided.
 #[expect(clippy::too_many_arguments)]
-async fn execute_pd_dispatch(
+pub(super) async fn execute_pd_dispatch(
     proto_request: ProtoGenerateRequest,
     clients: &mut ClientSelection,
     workers: &WorkerSelection,
@@ -1039,7 +1044,7 @@ async fn execute_pd_dispatch(
             .await
         }
         PdDispatch::Parallel => {
-            let prefill_guard = prefill.sent();
+            let (prefill_guard, count) = prefill.sent();
             match pd_fanout_width(&proto_request, protocol) {
                 Some(n) => {
                     execute_fanout_pd(
@@ -1047,7 +1052,7 @@ async fn execute_pd_dispatch(
                         n,
                         clients,
                         workers,
-                        prefill_guard,
+                        (prefill_guard, count),
                         ledger,
                         room_residue,
                         encode,
@@ -1060,7 +1065,7 @@ async fn execute_pd_dispatch(
                         proto_request,
                         clients,
                         workers,
-                        prefill_guard,
+                        (prefill_guard, count),
                         ledger,
                         encode,
                         prepared_deadline,
@@ -1153,7 +1158,7 @@ async fn execute_fanout_pd(
     n: u32,
     clients: &mut ClientSelection,
     workers: &WorkerSelection,
-    prefill_guard: PrefillLoadGuard,
+    (prefill_guard, mut count): (PrefillLoadGuard, CountAtSend),
     ledger: &AttemptLedger,
     room_residue: Option<RoomResidue>,
     encode: Option<EncodeWatch>,
@@ -1171,7 +1176,8 @@ async fn execute_fanout_pd(
                 .into_iter()
                 .map(|job| {
                     let deadline = job.deadline();
-                    (Some(launch_prepared_encode(job.dispatch())), Some(deadline))
+                    let send = job.dispatch(count.share());
+                    (Some(launch_prepared_encode(send)), Some(deadline))
                 })
                 .collect()
         } else {
@@ -1180,15 +1186,16 @@ async fn execute_fanout_pd(
     // The samples share the one admission slot; each pair's Prefill phase
     // ends on its own, so each carries its own handle.
     let guards = prefill_guard.replicate_to(subs.len());
-    let dispatches = subs.into_iter().zip(guards).zip(child_encodes).map(
-        |((sub, guard), (child_encode, child_deadline))| {
+    let sent = guards.into_iter().zip(count.legs(subs.len()));
+    let dispatches = subs.into_iter().zip(sent).zip(child_encodes).map(
+        |((sub, sent), (child_encode, child_deadline))| {
             let mut clients = clients.clone();
             async move {
                 execute_parallel_pd(
                     sub,
                     &mut clients,
                     workers,
-                    guard,
+                    sent,
                     ledger,
                     child_encode,
                     child_deadline,
@@ -1256,14 +1263,14 @@ async fn execute_fanout_pd(
 /// `language_model_reads_grids` is the model's answer the routing snapshot
 /// keeps, for the pair's decode side ([`execute_pd_dispatch`]).
 #[expect(clippy::too_many_arguments)]
-async fn execute_epd_dispatch(
+pub(super) async fn execute_epd_dispatch(
     mut proto_request: ProtoGenerateRequest,
     clients: &mut ClientSelection,
     workers: &WorkerSelection,
     model: &str,
     encode: Option<EncodeOutputs>,
     encode_watch: &mut Option<EncodeWatch>,
-    prefill: PrefillAhead,
+    mut prefill: PrefillAhead,
     ledger: &AttemptLedger,
     behind: Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
@@ -1294,8 +1301,14 @@ async fn execute_epd_dispatch(
                 return Ok(attribute_pd_sides(result, workers));
             }
         }
-        let (mut cleanup, prepared_deadline) =
-            prepare_epd_attempt(&mut proto_request, workers, encode, encode_watch).await?;
+        let (mut cleanup, prepared_deadline) = prepare_epd_attempt(
+            &mut proto_request,
+            workers,
+            encode,
+            encode_watch,
+            &mut prefill,
+        )
+        .await?;
         // An EPD request's room is left as minted: no sticky prefill rank.
         let result = execute_pd_dispatch(
             proto_request,
@@ -1342,12 +1355,15 @@ async fn execute_epd_dispatch(
 /// plan) and waits at the same rooms on the same jobs, so the watch the
 /// first attempt left stands: a send that fails after the first attempt
 /// returned ends the replay's wait as it would have the first attempt's.
-/// Text-only leaves nothing.
+/// Text-only leaves nothing. The encoders' sends share the count the
+/// request owes with `prefill`'s: the first leg handed to its client makes
+/// it.
 async fn prepare_epd_attempt(
     proto_request: &mut ProtoGenerateRequest,
     workers: &WorkerSelection,
     encode: Option<EncodeOutputs>,
     carried: &mut Option<EncodeWatch>,
+    prefill: &mut PrefillAhead,
 ) -> Result<(Option<Vec<PushCleanup>>, Option<tokio::time::Instant>), Response> {
     match encode {
         Some(EncodeOutputs::PreparedInput(input)) => {
@@ -1361,12 +1377,16 @@ async fn prepare_epd_attempt(
                 .job(request, workers)
                 .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?;
             let deadline = job.deadline();
-            *carried = Some(launch_prepared_encode(job.dispatch()));
+            let send = job.dispatch(prefill.share_count());
+            *carried = Some(launch_prepared_encode(send));
             Ok((None, Some(deadline)))
         }
-        Some(EncodeOutputs::Push(plan)) => Ok((Some(plan.encode(proto_request).await?), None)),
+        Some(EncodeOutputs::Push(plan)) => {
+            let cleanups = plan.encode(proto_request, prefill.take_count()).await?;
+            Ok((Some(cleanups), None))
+        }
         Some(EncodeOutputs::Rendezvous { dispatch, .. }) => {
-            *carried = launch_encode_dispatch(dispatch);
+            *carried = launch_encode_dispatch(dispatch, prefill.share_count());
             proto_request.clear_mm_pixel_values();
             Ok((None, None))
         }
@@ -1426,21 +1446,29 @@ impl EncodeRace {
 /// [`first_prefill_response_within`]) instead of running to its silence
 /// bound. `None` for an empty plan. The jobs end with their request, as its
 /// generate streams do: a send still in flight is dropped once nothing of
-/// the request holds the watch (see [`supervise_encode_sends`]).
+/// the request holds the watch (see [`supervise_encode_sends`]). The first
+/// job handed to its encoder's client makes `count`.
 #[expect(
     clippy::disallowed_methods,
     reason = "EPD encode dispatch is intentionally supervised in the background while the prefill side blocks on embedding receive."
 )]
-pub(super) fn launch_encode_dispatch(encode_dispatch: EncodeDispatchPlan) -> Option<EncodeWatch> {
+pub(super) fn launch_encode_dispatch(
+    encode_dispatch: EncodeDispatchPlan,
+    count: CountAtSend,
+) -> Option<EncodeWatch> {
     if encode_dispatch.is_empty() {
         return None;
     }
 
     let num_encode_items = encode_dispatch.len();
-    let sends: FuturesUnordered<_> = encode_dispatch
-        .into_jobs()
+    let jobs = encode_dispatch.into_jobs();
+    let counts = count.legs(jobs.len());
+    let sends: FuturesUnordered<_> = jobs
         .into_iter()
-        .map(|job| AbortOnDropHandle::new(tokio::spawn(async move { job.dispatch().await })))
+        .zip(counts)
+        .map(|(job, count)| {
+            AbortOnDropHandle::new(tokio::spawn(async move { job.dispatch(count).await }))
+        })
         .collect();
 
     debug!(
@@ -1571,7 +1599,7 @@ fn is_prepared_layout_export_cancelled(status: &tonic::Status) -> bool {
 /// snapshot keeps, for every pair sub-request's decode side
 /// ([`execute_pd_dispatch`]).
 #[expect(clippy::too_many_arguments)]
-async fn execute_batch_dispatch(
+pub(super) async fn execute_batch_dispatch(
     kind: ExecutionPlanKind,
     requests: Vec<ProtoGenerateRequest>,
     clients: &ClientSelection,
@@ -1595,8 +1623,11 @@ async fn execute_batch_dispatch(
     // made ahead of it ([`batch_decode_sent`]). A classic answer's send
     // says nothing and asks nothing here: its sub-requests make their
     // refusals as before.
-    let prefill_guards: Vec<Option<PrefillLoadGuard>> = match kind {
-        ExecutionPlanKind::Single => requests.iter().map(|_| None).collect(),
+    let (prefill_guards, count): (Vec<Option<PrefillLoadGuard>>, _) = match kind {
+        ExecutionPlanKind::Single => (
+            requests.iter().map(|_| None).collect(),
+            workers.take_count(),
+        ),
         ExecutionPlanKind::PrefillDecode | ExecutionPlanKind::EncodePrefillDecode => {
             // The load is asked where it lies: one that is moved into a
             // name, or handed through an answer, ahead of its send is
@@ -1616,18 +1647,17 @@ async fn execute_batch_dispatch(
                 prefill_guard.is_none() || behind.is_none(),
                 "a prefill's load whose send says nothing lies beside decode guards made ahead of their send"
             );
-            require_prefill_guard(prefill_guard)?
-                .sent()
-                .replicate_to(requests.len())
-                .into_iter()
-                .map(Some)
-                .collect()
+            // The count goes to the first sub-request that is sent.
+            let (load, count) = require_prefill_guard(prefill_guard)?.sent();
+            let loads = load.replicate_to(requests.len());
+            (loads.into_iter().map(Some).collect(), count)
         }
     };
+    let counts = count.legs(requests.len());
     let dispatches = requests
         .into_iter()
-        .zip(prefill_guards)
-        .map(|(request, prefill_guard)| {
+        .zip(prefill_guards.into_iter().zip(counts))
+        .map(|(request, (prefill_guard, count))| {
             let mut clients = clients.clone();
             async move {
                 match kind {
@@ -1636,6 +1666,7 @@ async fn execute_batch_dispatch(
                             request,
                             &mut clients,
                             workers,
+                            count,
                             ledger,
                             dispatched_at,
                             session_headers,
@@ -1645,13 +1676,13 @@ async fn execute_batch_dispatch(
                     // Completion EPD carries no encode jobs; sub-requests dispatch as PD,
                     // each with the room it was minted (no sticky prefill rank).
                     ExecutionPlanKind::PrefillDecode | ExecutionPlanKind::EncodePrefillDecode => {
-                        let prefill_guard = require_prefill_guard(prefill_guard)?;
+                        let load = require_prefill_guard(prefill_guard)?;
                         execute_pd_dispatch(
                             request,
                             &mut clients,
                             workers,
                             model,
-                            prefill_guard,
+                            SubRequestLoad(load, count),
                             ledger,
                             None, // the room as minted: no sticky prefill rank
                             None, // no encode dispatch on this path
@@ -1733,7 +1764,7 @@ fn pin_grouped_dp_rank(
 /// carries it: the room's residue modulo the prefill side's `ranks` engines
 /// is `rank` (see [`pin_grouped_dp_prefill_room`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RoomResidue {
+pub(super) struct RoomResidue {
     rank: usize,
     ranks: usize,
 }
@@ -1827,10 +1858,11 @@ fn note_unpinned_prefill_room(prefill: &dyn Worker, request: &'static str) {
 /// ([`tell_end`]). A call that answers returns its stream unread, for the
 /// plan to hand the handle to. A call that fails marks its answer with the
 /// end it owes, the status the breaker samples here ([`UntoldEnd`]).
-async fn execute_single(
+pub(super) async fn execute_single(
     mut proto_request: ProtoGenerateRequest,
     clients: &mut ClientSelection,
     workers: &WorkerSelection,
+    count: CountAtSend,
     ledger: &AttemptLedger,
     dispatched_at: Instant,
     session_headers: &CacheSessionHeaders<'_>,
@@ -1851,7 +1883,7 @@ async fn execute_single(
     // large part of the dispatch, and inlined in the pipeline's future it
     // put that future over the size bound.
     let result = dispatch_single_booked(
-        Box::pin(client.generate_with_cache_session(proto_request, Some(session_headers))),
+        Box::pin(client.generate_with_cache_session(proto_request, Some(session_headers), count)),
         worker,
         prompt_tokens,
         streaming,
@@ -2052,11 +2084,13 @@ async fn execute_embed(
     let client = &*clients.single_or_mismatch("execute_embed")?;
 
     let worker = workers.single();
+    // The first input handed to the worker's client makes the count.
+    let mut counts = workers.take_count().legs(requests.len());
     let calls = requests.into_iter().map(|request| {
         if let Some(worker) = worker {
             WorkerMetrics::record_worker_request(worker.as_ref());
         }
-        client.embed(request)
+        client.embed(request, counts.next().unwrap_or_default())
     });
     // A batch within the window is one plain join, as a single input is. The
     // window's queue is a future of its own, boxed: only the batch that
@@ -2186,7 +2220,7 @@ async fn execute_parallel_pd(
     proto_request: ProtoGenerateRequest,
     clients: &mut ClientSelection,
     workers: &WorkerSelection,
-    prefill_guard: PrefillLoadGuard,
+    (prefill_guard, count): (PrefillLoadGuard, CountAtSend),
     ledger: &AttemptLedger,
     encode: Option<EncodeWatch>,
     prepared_deadline: Option<tokio::time::Instant>,
@@ -2259,13 +2293,18 @@ async fn execute_parallel_pd(
     // read before the booking, so the side's own prompt is not counted twice.
     let prefill_ticket =
         prefill_worker.and_then(|worker| PrefillTicket::book(worker, sides.prompt_tokens));
+    // Either side may go out first: the first call makes the count.
+    let mut counts = count.legs(2);
+    let (prefill_count, decode_count) = (counts.next(), counts.next());
     let prefill_dispatch: SideDispatch = Box::pin(dispatch_prefill_within(
         PrefillWait {
             bound: bound.clone(),
             encode: encode.clone(),
         },
         Box::pin(async move {
-            let mut stream = prefill_client.generate(prefill_request).await?;
+            let count = prefill_count.unwrap_or_default();
+            let sent = prefill_client.generate_with_cache_session(prefill_request, None, count);
+            let mut stream = sent.await?;
             if let Some((deadline, tx)) = prepared_prefill {
                 relay_prefill_layout(deadline, stream.next(), tx).await?;
             }
@@ -2314,7 +2353,9 @@ async fn execute_parallel_pd(
                 }
             }
         }
-        decode_client.generate(decode_request).await
+        let count = decode_count.unwrap_or_default();
+        let sent = decode_client.generate_with_cache_session(decode_request, None, count);
+        sent.await
     });
 
     // The prefill worker's handoffs are watched for only where its side has a bound.
@@ -4081,6 +4122,16 @@ pub(crate) mod tests {
         }
     }
 
+    /// A classic prefill's load on `workers`' prefill: it owes no count.
+    fn classic_ahead(workers: &WorkerSelection) -> PrefillAhead {
+        use smg_worker::identity::basic::WorkerLoadGuard;
+
+        let prefill = workers.prefill_worker().expect("a pair's prefill");
+        PrefillAhead::classic(PrefillLoadGuard::Unbounded {
+            _guard: WorkerLoadGuard::with_key(Arc::clone(prefill), None),
+        })
+    }
+
     pub(crate) fn tokenspeed_pair() -> WorkerSelection {
         let worker = |url: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
             Arc::new(
@@ -5324,10 +5375,15 @@ pub(crate) mod tests {
         let (first_attempts_watch, failed_tx) = encode_watch();
         let mut carried = Some(first_attempts_watch);
         let mut request = tokenspeed_request(1, None);
-        let (cleanups, deadline) =
-            prepare_epd_attempt(&mut request, &tokenspeed_pair(), None, &mut carried)
-                .await
-                .expect("nothing to encode");
+        let (cleanups, deadline) = prepare_epd_attempt(
+            &mut request,
+            &tokenspeed_pair(),
+            None,
+            &mut carried,
+            &mut classic_ahead(&tokenspeed_pair()),
+        )
+        .await
+        .expect("nothing to encode");
         assert!(cleanups.is_none(), "no push plan, nothing to disarm");
         assert!(deadline.is_none());
         let mut watch = carried
@@ -5660,10 +5716,15 @@ pub(crate) mod tests {
         let mut carried = None;
         let mut request = tokenspeed_request(1, None);
         for _attempt in 0..2 {
-            let (cleanups, deadline) =
-                prepare_epd_attempt(&mut request, &tokenspeed_pair(), None, &mut carried)
-                    .await
-                    .expect("nothing to encode");
+            let (cleanups, deadline) = prepare_epd_attempt(
+                &mut request,
+                &tokenspeed_pair(),
+                None,
+                &mut carried,
+                &mut classic_ahead(&tokenspeed_pair()),
+            )
+            .await
+            .expect("nothing to encode");
             assert!(cleanups.is_none());
             assert!(deadline.is_none());
             assert!(carried.is_none());

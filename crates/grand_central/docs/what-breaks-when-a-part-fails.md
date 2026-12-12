@@ -70,6 +70,10 @@ This table says what each section of this page means for such a gateway:
 - `smg_grand_central_decide_busy_total` counts the controller's `Busy` answers, and `smg_grand_central_decide_budget_outlasted_total` the decisions it dropped because too little time was left.
 - A controller that is down raises neither counter: its `/readiness` no longer answers 200.
 - On a gateway, `smg_worker_selection_total` counts a request that the controller placed under `policy="controller"`, and a request the gateway decided by itself under another name.
+- `smg_policy_placed_without_controller_total{reason}` counts each request the gateway placed by itself, by why.
+- Its `reason` is `no-session`, `late`, `busy`, `no-credit`, `in-flight` or `unsent` for an ask with no answer.
+- It is `past-deadline` or `no-target-held` for an answer the gateway gave up.
+- It is `not-asked` where the placing call asks no controller by its own rule; a route that never asks counts nothing.
 - No fixed fraction under `controller` is normal: a gateway never asks about a few kinds of request.
 - [A gateway that calls the service](service.md#a-gateway-that-calls-the-service) lists those kinds of request, route by route.
 - The choice of an encode worker, which turns an image or other media item into a model's input, never counts under `controller` either.

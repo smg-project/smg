@@ -66,6 +66,8 @@ mod hold;
 pub(crate) use hold::Asker;
 #[cfg(feature = "controller")]
 pub(crate) use hold::{take_unfiled, take_would_refuse};
+#[cfg(feature = "follower")]
+pub use series::{ByHost, WithoutController};
 #[cfg(feature = "controller")]
 pub(crate) use tickets::Turned;
 #[cfg(feature = "follower")]
@@ -342,6 +344,9 @@ pub struct InProcess {
     /// put out, by the number of each one's lease ([`put_out::Listings`]):
     /// a listing ends where its request's placement ends.
     listings: put_out::Listings,
+    /// The requests placed in the controller's stead, for the engine's life.
+    #[cfg(feature = "follower")]
+    placed_by_host: series::PlacedByHost,
     /// The sheds the engine answered, by reason and by name
     /// ([`sheds::Sheds`]). The engine's own, for its life: the counts go on
     /// across the documents put in force. One pointer, behind every other
@@ -1251,6 +1256,8 @@ impl InProcess {
             loads: task::Loads::default(),
             members: membership::Handed::default(),
             lists: HandedLists::default(),
+            #[cfg(feature = "follower")]
+            placed_by_host: series::PlacedByHost::default(),
             sheds: sheds::Sheds::new(),
         }
     }

@@ -14,7 +14,13 @@
 //! policy-registry path over the self-hosted routing pools.
 
 use std::{
-    borrow::Borrow, fmt, future::Future, num::NonZeroU16, pin::Pin, sync::Arc, time::Duration,
+    borrow::Borrow,
+    fmt,
+    future::Future,
+    num::NonZeroU16,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use axum::{
@@ -26,14 +32,14 @@ use rand::RngExt;
 #[cfg(test)]
 use smg_grand_central::engine::{BINDING, PROFILE_OVERRIDE, TARGET_WORKER};
 pub(crate) use smg_grand_central::tracking::{
-    Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent,
+    CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent,
 };
 use smg_grand_central::{
     engine::{
-        Asked, Declined, DecodeAsked, EncodeItems, EncodeLists, InProcess, IssuedSession, LentList,
-        LimitAmount, MediaCounts, OverlapSource, PairAdmission, PairLists, PairSide, Phase,
-        PlaceRequest, Preemptible, References, Refusal as EngineRefusal, RequestHold as EngineHold,
-        ShedReason, Ticket, Turn, Unplaced, WorkerLists,
+        Asked, ByHost, Declined, DecodeAsked, EncodeItems, EncodeLists, InProcess, IssuedSession,
+        LentList, LimitAmount, MediaCounts, OverlapSource, PairAdmission, PairLists, PairSide,
+        Phase, PlaceRequest, Preemptible, References, Refusal as EngineRefusal,
+        RequestHold as EngineHold, ShedReason, Ticket, Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     tracking::{KeyRead, Placement, PlacementSide},
@@ -217,18 +223,47 @@ pub(crate) struct PlacementInputs<'a> {
     /// then states it, and no ticket (`with_pair_request`). A single
     /// request is asked once.
     pub asked_again: bool,
+    /// The first reason the controller did not place this request.
+    /// A later local selection carries it to the first send.
+    pub missed: Option<&'a OnceLock<ByHost>>,
 }
 
-impl PlacementInputs<'_> {
+/// What a selection that the prefill admission runs more than once keeps
+/// across its runs ([`PlacementInputs::at_run`]).
+#[derive(Default)]
+pub(crate) struct Runs {
+    ran: bool,
+    missed: OnceLock<ByHost>,
+}
+
+impl<'a> PlacementInputs<'a> {
     /// These inputs at one run of a selection that the prefill admission
-    /// runs as its request arrives and again behind a wait for a slot.
-    /// `ran` is the selection's own word that it ran, which this call
-    /// sets: the first run states the request as it stands, and each
-    /// later one as asked again.
-    pub(crate) fn at_run(self, ran: &mut bool) -> Self {
-        Self {
-            asked_again: std::mem::replace(ran, true) || self.asked_again,
-            ..self
+    /// runs as its request arrives and again behind a wait for a slot. The
+    /// first run states the request as it stands, and each later one as
+    /// asked again, under the first run's miss.
+    pub(crate) fn at_run<'b>(self, runs: &'b mut Runs) -> PlacementInputs<'b>
+    where
+        'a: 'b,
+    {
+        let asked_again = std::mem::replace(&mut runs.ran, true) || self.asked_again;
+        let inputs: PlacementInputs<'b> = self;
+        PlacementInputs {
+            asked_again,
+            missed: Some(&runs.missed),
+            ..inputs
+        }
+    }
+
+    /// These inputs at the ask ahead of those runs ([`Asking::ask_pair`]):
+    /// what the ask misses is kept for them.
+    pub(crate) fn at_ask<'b>(self, runs: &'b Runs) -> PlacementInputs<'b>
+    where
+        'a: 'b,
+    {
+        let inputs: PlacementInputs<'b> = self;
+        PlacementInputs {
+            missed: Some(&runs.missed),
+            ..inputs
         }
     }
 }
@@ -821,10 +856,10 @@ fn count_key_source(read: KeyRead) {
 /// where the route asked it ([`Asking::ask`]) and holds the answer. The
 /// request is then placed by that answer, over the request as it is
 /// stated here: the crate's one placing call takes the answer
-/// ([`InProcess::place_by`]). Its word on an answer that was given up is
-/// dropped: no line and no series tell it. A request that holds no answer
-/// is placed by the gateway's own engine, under the profile it names
-/// ([`place_named`]). No other place knows who answers. The answer is one
+/// ([`InProcess::place_by`]). When the engine gives up a pick, a local
+/// placement carries the reason's counter to the send. With no answer
+/// the engine uses the profile the request names ([`place_named`]).
+/// No other place knows who answers. The answer is one
 /// pointer wide ([`AskedSingle`]): a selection that may hold one is handed
 /// one word, and pays one test of it where its two roads part
 /// ([`OwnPlacer::select_single_of`]).
@@ -857,7 +892,7 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     let places = {
         #[inline(always)]
         |request: &mut PlaceRequest<'_>| {
-            // A placement counted nowhere is a realtime session's set-up. No
+            // A realtime session's set-up writes no selection metric. No
             // response of the gateway bears its answer, so its request gives
             // the lent value back and is issued no session id.
             if !COUNTED {
@@ -1062,6 +1097,9 @@ fn placed_of<const COUNTED: bool>(
     count_key_read(placement.key_read()[0]);
     let named = || row_name(policies, None, placement.profile);
     engine_row(seen, named, Some(&placement.worker));
+    // The count of a placement made in its controller's stead goes with the
+    // answer, and is made where the request is sent.
+    let owed = placement.without_controller();
     // A placement is moved whole only where the engine is owed the request's
     // events and keeps its side: of every other the worker is taken in place.
     if !placement.owes_events() {
@@ -1070,7 +1108,7 @@ fn placed_of<const COUNTED: bool>(
                 worker,
                 routing_key,
                 ..
-            }) => Ok(Placed::by_engine(worker, None, routing_key)),
+            }) => Ok(Placed::by_engine(worker, None, routing_key).counting(owed)),
             // Answered above, with its report: this arm only completes the match.
             Err(unplaced) => Err(SingleMiss::of(&unplaced)),
         };
@@ -1085,7 +1123,7 @@ fn placed_of<const COUNTED: bool>(
     match answer {
         Ok(placement) => {
             let side = Box::write(boxed, placement.kept().sides().0);
-            Ok(Placed::by_engine(worker, Some(side), key))
+            Ok(Placed::by_engine(worker, Some(side), key).counting(owed))
         }
         // Answered above too.
         Err(unplaced) => Err(SingleMiss::of(&unplaced)),
@@ -2391,7 +2429,7 @@ pub(crate) fn shed_under(name: &str, side: Option<&str>) -> String {
 pub(crate) struct RequestHold {
     /// The hold's parts, boxed where an admission first holds the request:
     /// nothing for a request no admission held.
-    held: std::sync::OnceLock<Box<Held>>,
+    held: OnceLock<Box<Held>>,
 }
 
 /// What a route's hold keeps for a request an admission held.
@@ -2510,7 +2548,7 @@ fn turning(mut held: Box<Held>, policies: &PolicyRegistry) -> Option<Turning> {
     Some(Box::pin(async move {
         held.hold = wait.await.map_err(hold_ended)?;
         Ok(RequestHold {
-            held: std::sync::OnceLock::from(held),
+            held: OnceLock::from(held),
         })
     }))
 }
@@ -3205,6 +3243,11 @@ impl AskedPair<'_> {
     pub(crate) fn unanswered(&self) -> bool {
         self.0.unavailable().is_some()
     }
+
+    /// Why the gateway's engine places the pair: `None` where an answer came.
+    pub(crate) fn by_host(&self) -> Option<ByHost> {
+        self.0.by_host()
+    }
 }
 
 impl Asking {
@@ -3219,7 +3262,10 @@ impl Asking {
     ///
     /// It answers `None`, and nothing of the request is stated, for a pair
     /// the index cannot pair at all: the route's own placement refuses it
-    /// by name ([`select_pair`]). A route reads who decides its pair first
+    /// by name ([`select_pair`]). The request's runs keep that nobody was
+    /// asked ([`PlacementInputs::at_ask`]): a selection that reads the index
+    /// again and finds a pair places it under `not-asked`. A route reads who
+    /// decides its pair first
     /// ([`OwnPlacer::decider`]) and calls this in the asked arm alone. So a
     /// pair that no controller is asked for reads the registry's engine
     /// once there, and the controller's cell under an engine alone.
@@ -3253,6 +3299,9 @@ impl Asking {
         encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     ) -> Option<AskPair<'_>> {
         if !pairs.can_pair() {
+            if let Some(missed) = inputs.missed {
+                let _ = missed.set(ByHost::NotAsked);
+            }
             return None;
         }
         let (engine, under) = (self.engine, &*self.under);
@@ -3879,6 +3928,17 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     // request pays nothing for the word; under an answer it is one read of
     // the answer's state.
     let own = encode.is_none() && answer.as_ref().is_none_or(AskedPair::unanswered);
+    // Later runs keep the first miss. Only a send counts it.
+    let local = OnceLock::new();
+    let missed = inputs.missed.unwrap_or(&local);
+    let inputs = PlacementInputs {
+        missed: Some(missed),
+        ..inputs
+    };
+    if let Some(why) = answer.as_ref().and_then(AskedPair::by_host) {
+        let _ = missed.set(why);
+    }
+    let carried = answer.is_none().then(|| missed.get().copied()).flatten();
     let placed = with_pair_request(
         engine,
         registry,
@@ -3896,18 +3956,21 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         // issued id is then the ask as it stands with no such value.
         #[inline(always)]
         |request| {
-            // Who answers: the crate's one placing call, by the controller's
-            // answer where the route holds one, on the gateway's own objects
-            // of its workers. Why an answer was given up is let go: no series
-            // and no log line reads it. A request that holds none is placed
-            // by the gateway's own engine, under the profile it names
-            // ([`place_named`]). A ticket of the admission step is left for
-            // the route's hold. Under its handler's watch the request may be
-            // put out whole ([`consenting`]), by a call that takes its words
-            // by value.
+            // The gateway applies the controller's answer to its own workers.
+            // With no answer it uses the profile the request names ([`place_named`]).
+            // The route keeps any admission ticket. Under its handler's watch
+            // the request may be put out whole ([`consenting`]), by a call
+            // that takes its words by value.
+            request.without_controller = carried;
             let request = &*request;
             let answered = consenting(engine, move || match answer {
-                Some(asked) => engine.place_by(request, Some(*asked.0)).0,
+                Some(asked) => {
+                    let (placed, given_up) = engine.place_by(request, Some(*asked.0));
+                    // The answer is spent here. A later run places the
+                    // request alone: its pick did not hold a prefill slot.
+                    let _ = missed.set(given_up.map_or(ByHost::NoTargetHeld, ByHost::from));
+                    placed
+                }
                 None => place_named(engine, request, headers),
             });
             let answered = answered.inspect_err(|miss| {
