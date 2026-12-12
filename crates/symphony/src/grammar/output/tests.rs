@@ -1036,3 +1036,152 @@ fn values_past_the_size_bound_are_not_measured() {
         "values measured: {measured}, of 1,000 values"
     );
 }
+
+#[test]
+fn strict_turn_grammar_handles_empty_and_named_property_patterns() {
+    let format = table(true);
+    let start = format!("user{OPENER}");
+    let run = |schema: Value, strict: bool| {
+        let mut t = tool("f", schema);
+        t.function.strict = Some(strict);
+        let tools = [t];
+        format.turn_grammar(&turn(&tools, OutputChoice::Auto, None, &start))
+    };
+
+    // Empty patterns constrain nothing: strict tools are not refused, top-level plain string
+    // parameters emit `any_text` rather than `const_string: ""`, and nested JSON schemas omit
+    // `"pattern":""`.
+    let plain_empty = json!({"type": "object", "properties": {"v": {"type": "string", "pattern": ""}}, "required": ["v"]});
+    let plain_text = run(plain_empty.clone(), true)
+        .expect("strict plain empty pattern")
+        .expect("grammar")
+        .payload_text();
+    assert!(
+        plain_text.contains(r#"{"type":"tag","begin":"v\">\n","content":{"type":"any_text""#),
+        "empty pattern on plain string should emit any_text: {plain_text}"
+    );
+    assert!(
+        !plain_text.contains(r#""pattern":"""#),
+        "empty pattern leaked into plain grammar: {plain_text}"
+    );
+    let nested_empty = json!({
+        "type": "object",
+        "properties": {
+            "o": {
+                "type": "object",
+                "properties": {"v": {"type": "string", "pattern": ""}},
+                "required": ["v"],
+            }
+        },
+        "required": ["o"],
+    });
+    let nested_text = run(nested_empty, true)
+        .expect("strict nested empty pattern")
+        .expect("grammar")
+        .payload_text();
+    assert!(
+        !nested_text.contains(r#""pattern":"""#),
+        "empty pattern leaked into nested json_schema: {nested_text}"
+    );
+
+    // Whole-string anchored groups, `const` with empty `pattern`, and non-schema extension
+    // metadata (`x-ui`) remain accepted on strict tools.
+    for schema in [
+        json!({"type": "object", "properties": {"v": {"type": "string", "const": "ok", "pattern": ""}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"(?:^red$|^blue$)"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"(^\d{5}$)|(^\d{5}-\d{4}$)"}}, "required": ["v"]}),
+        json!({"type": "object", "x-ui": {"pattern": "*.csv"}, "properties": {"v": {"type": "integer"}}, "required": ["v"]}),
+    ] {
+        assert!(
+            run(schema.clone(), true)
+                .unwrap_or_else(|why| panic!("strict schema falsely refused for {schema}: {why}"))
+                .is_some(),
+            "expected strict grammar for {schema}"
+        );
+    }
+
+    // Declared `const` literals carrying `"pattern"` are preserved verbatim.
+    let const_literal = json!({
+        "type": "object",
+        "properties": {
+            "o": {
+                "type": "object",
+                "properties": {
+                    "raw": {"const": {"type": "string", "pattern": ""}},
+                }
+            }
+        },
+        "required": ["o"],
+    });
+    let const_literal_text = run(const_literal, true)
+        .expect("strict const literal")
+        .expect("grammar")
+        .payload_text();
+    assert!(
+        const_literal_text.contains(r#""const":{"pattern":"","type":"string"}"#)
+            || const_literal_text.contains(r#""const":{"type":"string","pattern":""}"#),
+        "declared const value was mutated during cleanup: {const_literal_text}"
+    );
+
+    // Properties/definitions named `default` or `const`, named groups, `(?` inside classes,
+    // interior/quantified anchors, greedy `\x`, numeric/octal/NUL/non-ECMA/surrogate/out-of-range
+    // escapes, shorthand-dash class ranges, and non-ASCII escapes must be refused on strict tools
+    // while non-strict strips them cleanly.
+    for schema in [
+        json!({"type": "object", "properties": {"default": {"type": "string", "pattern": "^[a\nb]+$"}}, "required": ["default"]}),
+        json!({"type": "object", "properties": {"const": {"type": "string", "pattern": "^(?!x)a$"}}, "required": ["const"]}),
+        json!({"type": "object", "properties": {"o": {"type": "object", "properties": {"default": {"type": "string", "pattern": "^(?!x)a$"}}, "required": ["default"]}}, "required": ["o"]}),
+        json!({"type": "object", "properties": {"s": {"$ref": "#/$defs/default"}}, "required": ["s"], "$defs": {"default": {"type": "string", "pattern": "(?=x)x"}}}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^[(?]$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^(?<color>red)$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^(?:root$|user)[0-9]*$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"(?:^a)+"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"(?:a$|b)c"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^\x41B$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^[\123]$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^[\w-z]$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^[0-\w]$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^\uD83D\uDE00$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^\u{110000}$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"[a-\Ş]"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"^\e$"}}, "required": ["v"]}),
+        json!({"type": "object", "properties": {"v": {"type": "string", "pattern": r"a\0b"}}, "required": ["v"]}),
+    ] {
+        let err = run(schema.clone(), true).unwrap_err();
+        assert!(
+            err.contains("a pattern xgrammar"),
+            "unexpected strict refusal for {schema}: {err}"
+        );
+        let non_strict = run(schema.clone(), false)
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected non-strict grammar for {schema}"));
+        let non_strict_text = non_strict.payload_text();
+        fn collect_patterns(value: &Value, out: &mut Vec<String>) {
+            match value {
+                Value::Object(map) => {
+                    for (key, member) in map {
+                        match (key.as_str(), member) {
+                            ("pattern", Value::String(pattern)) => out.push(pattern.clone()),
+                            _ => collect_patterns(member, out),
+                        }
+                    }
+                }
+                Value::Array(items) => items.iter().for_each(|item| collect_patterns(item, out)),
+                _ => {}
+            }
+        }
+        let mut fixture_patterns = Vec::new();
+        collect_patterns(&schema, &mut fixture_patterns);
+        assert!(
+            !fixture_patterns.is_empty(),
+            "fixture has no pattern: {schema}"
+        );
+        for pattern in &fixture_patterns {
+            let encoded = serde_json::to_string(pattern).unwrap();
+            assert!(
+                !non_strict_text.contains(&encoded),
+                "uncompilable pattern {pattern:?} survived non-strict emission for {schema}: {non_strict_text}"
+            );
+        }
+    }
+}
