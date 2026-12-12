@@ -463,30 +463,47 @@ impl Lfm2VlProcessor {
         Ok(())
     }
 
-    /// Appends the `rows` by `columns` patches at `(top, left)` of `rgb`
-    /// (`stride` bytes a row), padded to `max_patches`.
-    fn push_tile(
+    /// Hands `row` each patch row of the `rows` by `columns` patches at
+    /// `(top, left)` of `rgb` (`stride` bytes a row) in the order the encoder
+    /// input lays them: patch by patch, row-major, each patch as its `patch`
+    /// rows of `patch` interleaved pixels.
+    fn for_each_patch_row(
         &self,
         rgb: &[u8],
         stride: usize,
         (top, left): (usize, usize),
         (rows, columns): (usize, usize),
-        table: &[[f32; 256]; 3],
-        values: &mut Vec<f32>,
+        mut row: impl FnMut(&[u8]),
     ) {
-        let max_patches = self.max_patches();
+        let run = self.patch * 3;
         for patch_row in 0..rows {
             for patch_column in 0..columns {
                 for y in 0..self.patch {
                     let start = (top + patch_row * self.patch + y) * stride
                         + (left + patch_column * self.patch) * 3;
-                    for (offset, &byte) in rgb[start..start + self.patch * 3].iter().enumerate() {
-                        values.push(table[offset % 3][byte as usize]);
-                    }
+                    row(&rgb[start..start + run]);
                 }
             }
         }
-        let padding = (max_patches - rows * columns) * self.patch * self.patch * 3;
+    }
+
+    /// Appends the `rows` by `columns` patches at `at` of `rgb` (`stride`
+    /// bytes a row), padded to `max_patches`.
+    fn push_tile(
+        &self,
+        rgb: &[u8],
+        stride: usize,
+        at: (usize, usize),
+        (rows, columns): (usize, usize),
+        table: &[[f32; 256]; 3],
+        values: &mut Vec<f32>,
+    ) {
+        self.for_each_patch_row(rgb, stride, at, (rows, columns), |row| {
+            for (offset, &byte) in row.iter().enumerate() {
+                values.push(table[offset % 3][byte as usize]);
+            }
+        });
+        let padding = (self.max_patches() - rows * columns) * self.patch * self.patch * 3;
         values.extend(std::iter::repeat_n(0.0, padding));
     }
 
@@ -499,28 +516,17 @@ impl Lfm2VlProcessor {
         &self,
         rgb: &[u8],
         stride: usize,
-        (top, left): (usize, usize),
-        (rows, columns): (usize, usize),
+        at: (usize, usize),
+        patches: (usize, usize),
         writer: &WireWriter,
         band: &mut [u8],
     ) {
-        let run = self.patch * 3;
-        let run_bytes = run * writer.element_size();
+        let run_bytes = self.patch * 3 * writer.element_size();
         let mut written = 0;
-        for patch_row in 0..rows {
-            for patch_column in 0..columns {
-                for y in 0..self.patch {
-                    let start = (top + patch_row * self.patch + y) * stride
-                        + (left + patch_column * self.patch) * 3;
-                    writer.write_run(
-                        &mut band[written..written + run_bytes],
-                        &rgb[start..start + run],
-                        0,
-                    );
-                    written += run_bytes;
-                }
-            }
-        }
+        self.for_each_patch_row(rgb, stride, at, patches, |row| {
+            writer.write_run(&mut band[written..written + run_bytes], row, 0);
+            written += run_bytes;
+        });
         band[written..].fill(0);
     }
 
