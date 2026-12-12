@@ -210,6 +210,9 @@ impl RouterPods {
             }
             return;
         }
+        if replaced {
+            members.pod_replaced(name);
+        }
         self.by_name.insert(
             name.to_owned(),
             WatchedPod {

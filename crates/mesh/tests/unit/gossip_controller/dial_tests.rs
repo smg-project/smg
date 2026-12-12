@@ -1396,8 +1396,9 @@ fn a_restart_probe_expires_only_the_observation_it_used() {
         Ready,
         Report,
         Deleted,
+        Replaced,
     }
-    use Event::{Deleted, Ready, Report};
+    use Event::{Deleted, Ready, Replaced, Report};
 
     // Before and during the dial, whether another name can join, retries after failure or reply.
     type Case<'a> = (&'a [Event], &'a [Event], bool, usize, usize);
@@ -1410,6 +1411,9 @@ fn a_restart_probe_expires_only_the_observation_it_used() {
         (&[Report], &[Ready], false, 1, 2),
         (&[Ready], &[Deleted], false, 0, 0),
         (&[Ready], &[Deleted, Ready], false, 1, 1),
+        (&[Ready], &[Replaced, Ready], false, 1, 1),
+        (&[Ready, Report, Deleted], &[], true, 0, 0),
+        (&[Report, Ready], &[Replaced], false, 1, 1),
         (&[Ready, Report], &[], true, 1, 1),
         (&[Report, Ready], &[], true, 1, 1),
     ];
@@ -1429,6 +1433,7 @@ fn a_restart_probe_expires_only_the_observation_it_used() {
                     },
                     Report => Write::Peer(node("r1")),
                     Deleted => Write::Deleted("r1"),
+                    Replaced => Write::Replaced("r1"),
                 };
                 write_member(&mut state.write(), "self", change);
             };

@@ -497,14 +497,6 @@ impl SocketReports {
     }
 }
 
-fn forget_probe_address(own: &mut NodeState, name: &str) {
-    if !own.metadata.is_empty() {
-        for prefix in PROBE_SOURCES {
-            own.metadata.remove(&format!("{prefix}{name}"));
-        }
-    }
-}
-
 fn note_probe_address(
     table: &mut BTreeMap<String, NodeState>,
     self_name: &str,
@@ -545,8 +537,9 @@ fn note_probe_address(
                 SocketReports::checked(own, key);
             }
         }
-        Write::Ready { .. } | Write::NotReady(_) | Write::Deleted(_) => {
-            forget_probe_address(own, name);
+        // A pod event ends its pod's report alone.
+        Write::Ready { .. } | Write::NotReady(_) | Write::Deleted(_) | Write::Replaced(_) => {
+            own.metadata.remove(&format!("{POD_PROBE}{name}"));
         }
         Write::Leave | Write::Peer(_) | Write::Retire { .. } | Write::Answer { .. } => {}
     }
@@ -863,6 +856,9 @@ pub(crate) enum Write<'a> {
     NotReady(&'a str),
     /// A watch's pod `name`, deleted or terminating.
     Deleted(&'a str),
+    /// A watch's pod `name`, replaced by a new pod of that name: its report
+    /// ends and its member stands.
+    Replaced(&'a str),
 }
 
 impl Write<'_> {
@@ -872,7 +868,10 @@ impl Write<'_> {
             Self::Peer(entry) => &entry.name,
             Self::Answer { answer, .. } => &answer.name,
             Self::Retire { probe, .. } => &probe.target.name,
-            Self::Ready { name, .. } | Self::NotReady(name) | Self::Deleted(name) => name,
+            Self::Ready { name, .. }
+            | Self::NotReady(name)
+            | Self::Deleted(name)
+            | Self::Replaced(name) => name,
         }
     }
 }
@@ -921,6 +920,7 @@ fn ruled(
         }
     }
     let entry = match write {
+        Write::Replaced(_) => return None,
         Write::Leave => {
             let own = own?;
             return Some(NodeState {
@@ -1088,6 +1088,12 @@ impl MemberTable {
     /// Writes the pod `name` deleted, where the rule lets it.
     pub fn pod_deleted(&self, name: &str) -> Option<Written> {
         self.write(Write::Deleted(name))
+    }
+
+    /// Ends the report of the pod `name` that a new pod of that name
+    /// replaced, so no answer to a probe of the old pod counts for the new one.
+    pub fn pod_replaced(&self, name: &str) {
+        self.write(Write::Replaced(name));
     }
 
     fn write(&self, write: Write<'_>) -> Option<Written> {
