@@ -938,6 +938,10 @@ _POLICY_SPEC_SWITCHES = (
     "--router-check-policy-spec",
 )
 
+# The variables of the servicer's TLS all start with this
+# (``smg_grpc_servicer.rust_lifecycle.TLS_ENVS``).
+_SERVICER_TLS_ENV_PREFIX = "SMG_SERVICER_TLS_"
+
 
 def parse_serve_args(
     argv: list[str] | None = None,
@@ -969,6 +973,21 @@ def parse_serve_args(
     for switch in _POLICY_SPEC_SWITCHES:
         if switch in backend_args:
             pre_parser.error(f"{switch} is taken by smg launch alone, not by smg serve")
+    # This command dials its own workers in plain text: their URLs are
+    # grpc://, and so is its health probe. A worker inherits the environment,
+    # so one started under the servicer's TLS variables would serve under TLS
+    # and never read as healthy here, once its model had loaded.
+    tls_set = sorted(
+        name
+        for name, value in os.environ.items()
+        if name.startswith(_SERVICER_TLS_ENV_PREFIX) and value.strip()
+    )
+    if tls_set:
+        pre_parser.error(
+            f"{tls_set[0]} is set, and smg serve dials the workers it starts in plain text. "
+            "Start the workers and the router apart to put TLS between them, or unset the "
+            "variable"
+        )
 
     # ZMQ direct-backend is a same-host engine connection; vLLM EngineCore,
     # TokenSpeed and SGLang speak a supported ZMQ wire protocol.

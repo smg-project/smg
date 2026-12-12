@@ -298,6 +298,24 @@ class TestParseServeArgs:
         assert refused.value.code == 2
         assert f"{switch} is taken by smg launch alone" in capsys.readouterr().err
 
+    @pytest.mark.parametrize("mode", ["grpc", "http"])
+    def test_the_servicers_tls_variables_are_refused_before_any_worker(
+        self, mode, capsys, monkeypatch
+    ):
+        # The workers would inherit the variables and serve under TLS, and
+        # this command dials them in plain text.
+        monkeypatch.setenv("SMG_SERVICER_TLS_KEY_PATH", "/tls/key.pem")
+        with pytest.raises(SystemExit) as refused:
+            parse_serve_args(["--backend", "trtllm", "--connection-mode", mode])
+        assert refused.value.code == 2
+        said = capsys.readouterr().err
+        assert "SMG_SERVICER_TLS_KEY_PATH is set" in said
+        assert "dials the workers it starts in plain text" in said
+        # A variable set to nothing asks for no TLS.
+        monkeypatch.setenv("SMG_SERVICER_TLS_KEY_PATH", " ")
+        backend, _, _ = parse_serve_args(["--backend", "trtllm", "--connection-mode", mode])
+        assert backend == "trtllm"
+
     def test_default_backend_is_sglang_exits(self):
         """Default backend (sglang) is not installed, so should exit with error."""
         with pytest.raises(SystemExit) as exc_info:
