@@ -7,16 +7,18 @@
 //! This allows the gRPC router to reuse the existing chat pipeline infrastructure
 //! without requiring Python backend changes.
 
-use std::sync::Arc;
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
+use llm_tokenizer::{IncrementalDecoder, Sequence, TokenizerTrait};
 use openai_protocol::{
     chat::{
         AssistantReasoning, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
         MessageContent,
     },
     common::{
-        ContentPart, FunctionCallResponse, ImageUrl, JsonSchemaFormat, ResponseFormat, Tool,
-        ToolCall, ToolChoice, ToolChoiceValue, Usage,
+        ChatLogProbs, ChatLogProbsContent, ContentPart, FunctionCallResponse, ImageUrl,
+        JsonSchemaFormat, ResponseFormat, Tool, ToolCall, ToolChoice, ToolChoiceValue, TopLogProb,
+        Usage,
     },
     profile::ProviderProfile,
     responses::{
@@ -27,18 +29,26 @@ use openai_protocol::{
     },
     UNKNOWN_MODEL_ID,
 };
+use symphony::{DropReason, Event, Events};
+use tokio::task::LocalKey;
 use tracing::warn;
 
 use crate::routers::{
     common::responses_compat::{format_agent_message_text, lower_call_id_less_tool_output_parts},
-    grpc::common::responses::{
-        history::hosted_call_result,
-        streaming::OutputItemKind,
-        utils::{
-            custom_tool_input, custom_tool_names, cut_call, decode_reasoning_content,
-            encode_reasoning_content, extract_tools_from_response_tools, function_call_status,
-            generation_failure_error, resolve_function_identity, response_status,
+    grpc::{
+        common::responses::{
+            history::hosted_call_result,
+            streaming::OutputItemKind,
+            utils::{
+                custom_tool_input, custom_tool_names, cut_call, decode_reasoning_content,
+                encode_reasoning_content, extract_tools_from_response_tools, function_call_status,
+                generation_failure_error, resolve_function_identity, response_status,
+            },
         },
+        proto_wrapper::ProtoOutputLogProbs,
+        regular::processor::ResponseProcessor,
+        spec::ChatResponseSpec,
+        utils::{in_chunks, requested_alternatives},
     },
 };
 
@@ -556,6 +566,16 @@ fn chat_tools(
     (tools, tool_choice)
 }
 
+/// Only `include` asks for scores. `top_logprobs` sets the number of alternatives.
+/// This gateway's streamed events do not carry logprobs yet.
+fn wants_output_text_logprobs(req: &ResponsesRequest) -> bool {
+    !req.stream.unwrap_or(false)
+        && req
+            .include
+            .as_deref()
+            .is_some_and(|fields| fields.contains(&IncludeField::MessageOutputTextLogprobs))
+}
+
 /// The chat request of the converted messages and tools, with the sampling,
 /// streaming and reasoning fields the Responses request sets.
 fn chat_request(
@@ -566,6 +586,7 @@ fn chat_request(
     tool_choice: Option<ToolChoice>,
 ) -> ChatCompletionRequest {
     let is_streaming = req.stream.unwrap_or(false);
+    let logprobs = wants_output_text_logprobs(req);
     ChatCompletionRequest {
         messages,
         model,
@@ -594,7 +615,10 @@ fn chat_request(
             None
         },
         parallel_tool_calls: req.parallel_tool_calls,
-        top_logprobs: req.top_logprobs,
+        logprobs,
+        // MLX disables scoring at zero. An omitted count requests the sampled
+        // score and leaves the answer's list of alternatives empty.
+        top_logprobs: req.top_logprobs.filter(|&count| !logprobs || count > 0),
         top_p: req.top_p,
         // The engine's stop list and the gateway's own trim of a matched
         // sequence both read the chat request's `stop`, on every turn.
@@ -921,7 +945,7 @@ pub(crate) fn chat_to_responses(
     // order), so items replayed in emitted order rebuild the same turn.
     let mut output: Vec<ResponseOutputItem> = Vec::new();
     output.extend(reasoning_output_item(choice, original_req));
-    output.extend(message_output_item(choice));
+    output.extend(message_output_item(choice, original_req)?);
     // The cut-call read comes before the calls become items: a custom tool's
     // item carries no status.
     let cut = cut_call(
@@ -996,18 +1020,36 @@ fn reasoning_output_item(
 
 /// The assistant's text as a message item, when it said any; a generation
 /// that failed leaves the message in progress.
-fn message_output_item(choice: &ChatChoice) -> Option<ResponseOutputItem> {
-    let content = choice.message.content.as_ref()?;
-    if content.is_empty() {
-        return None;
-    }
-    Some(ResponseOutputItem::Message {
+fn message_output_item(
+    choice: &ChatChoice,
+    request: &ResponsesRequest,
+) -> Result<Option<ResponseOutputItem>, String> {
+    let Some(content) = choice
+        .message
+        .content
+        .as_ref()
+        .filter(|text| !text.is_empty())
+    else {
+        return Ok(None);
+    };
+    let logprobs = match choice.logprobs.as_ref() {
+        Some(ChatLogProbs::Detailed {
+            content: Some(rows),
+            ..
+        }) if wants_output_text_logprobs(request) && scores_cover_text(rows, content) => {
+            let entries = serde_json::to_value(rows)
+                .map_err(|error| format!("Failed to serialize output text logprobs: {error}"))?;
+            Some(ChatLogProbs::Raw(entries))
+        }
+        _ => None,
+    };
+    Ok(Some(ResponseOutputItem::Message {
         id: OutputItemKind::Message.new_id(),
         role: "assistant".to_string(),
         content: vec![ResponseContentPart::OutputText {
             text: content.clone(),
             annotations: vec![],
-            logprobs: choice.logprobs.clone(),
+            logprobs,
         }],
         status: if matches!(choice.finish_reason.as_deref(), Some("failed" | "error")) {
             "in_progress"
@@ -1016,7 +1058,547 @@ fn message_output_item(choice: &ChatChoice) -> Option<ResponseOutputItem> {
         }
         .to_string(),
         phase: None,
+    }))
+}
+
+fn scores_cover_text(rows: &[ChatLogProbsContent], text: &str) -> bool {
+    let mut remaining = text.as_bytes();
+    for row in rows {
+        let Some(bytes) = row.bytes.as_deref().filter(|bytes| !bytes.is_empty()) else {
+            return false;
+        };
+        let Some(rest) = remaining.strip_prefix(bytes) else {
+            return false;
+        };
+        if row.top_logprobs.iter().any(|entry| entry.bytes.is_none()) {
+            return false;
+        }
+        remaining = rest;
+    }
+    remaining.is_empty()
+}
+
+impl ResponseProcessor {
+    /// Chat needs every generated score. A Responses turn uses the same processor
+    /// and needs just the scores of the output text, even in a tool loop.
+    pub(in crate::routers::grpc) fn responses_turn() -> &'static LocalKey<()> {
+        tokio::task_local! {
+            static TURN: ();
+        }
+        &TURN
+    }
+
+    /// Only whole tokens inside the parser's visible spans can score the answer.
+    /// Sampled tokens and alternatives keep their bytes at that decoder position.
+    pub(in super::super) async fn output_text_logprobs(
+        events: &Events<'_>,
+        ids: &[u32],
+        scores: ProtoOutputLogProbs<'_>,
+        tokenizer: &Arc<dyn TokenizerTrait>,
+        skip_special_tokens: bool,
+        request: &ChatResponseSpec,
+    ) -> Result<Option<ChatLogProbs>, String> {
+        if !request.logprobs {
+            return Ok(None);
+        }
+        let alternatives = requested_alternatives(request.top_logprobs);
+        let spans = answer_spans(events);
+        let Some(last) = spans.last() else {
+            return Ok(None);
+        };
+        let mut sequence = Sequence::new_with_options(Arc::clone(tokenizer), skip_special_tokens);
+        let (text, mut ends, first) = token_boundaries(ids, &mut sequence, last.end).await?;
+        let Some(prefix) = text.get(..last.end) else {
+            return Ok(None);
+        };
+        if !events.text().starts_with(prefix) {
+            return Ok(None);
+        }
+        let mut decoder = ScoreDecoder {
+            sequence: &sequence,
+            first,
+            fragments: HashMap::new(),
+        };
+        let Some(positions) = visible_positions(ids, &text, &mut ends, &spans, &mut decoder)?
+        else {
+            return Ok(None);
+        };
+        let mut rows = Vec::with_capacity(positions.len());
+        let incomplete = in_chunks(positions.len(), |chunk| {
+            for &index in &positions[chunk] {
+                let Some(score) = scores
+                    .position(index)
+                    .filter(|score| score.token_id == ids[index])
+                else {
+                    return Ok::<_, String>(true);
+                };
+                let bytes = &text.as_bytes()[ends[index]..ends[index + 1]];
+                let token = String::from_utf8_lossy(bytes).into_owned();
+                let mut top_logprobs =
+                    Vec::with_capacity(score.top_logprobs.len().min(alternatives));
+                for (id, logprob) in score.top_logprobs.iter().take(alternatives) {
+                    let (token, bytes) = if id == score.token_id {
+                        (token.clone(), bytes.to_vec())
+                    } else {
+                        let Some(bytes) = decoder.bytes_at(index, ScoredToken::Alternative(id))?
+                        else {
+                            continue;
+                        };
+                        (String::from_utf8_lossy(&bytes).into_owned(), bytes)
+                    };
+                    top_logprobs.push(TopLogProb {
+                        token,
+                        logprob,
+                        bytes: Some(bytes),
+                    });
+                }
+                rows.push(ChatLogProbsContent {
+                    token,
+                    logprob: score.logprob,
+                    bytes: Some(bytes.to_vec()),
+                    top_logprobs,
+                });
+            }
+            Ok(false)
+        })
+        .await?;
+        Ok((!incomplete).then_some(ChatLogProbs::Detailed {
+            content: Some(rows),
+            refusal: None,
+        }))
+    }
+}
+
+/// WordPiece and Metaspace distinguish the first kept token from every later
+/// one. Even a token that writes no bytes can take that first place.
+struct FirstToken {
+    index: usize,
+    id: u32,
+    text: String,
+}
+
+fn decode_at(
+    tokenizer: &dyn TokenizerTrait,
+    previous: Option<&FirstToken>,
+    id: u32,
+    skip_special_tokens: bool,
+) -> Result<String, String> {
+    let decode = |ids: &[u32]| {
+        tokenizer
+            .decode(ids, skip_special_tokens)
+            .map_err(|error| error.to_string())
+    };
+    if let Some(prefix) = previous {
+        let mut pair = decode(&[prefix.id, id])?;
+        if pair.starts_with(&prefix.text) {
+            pair.drain(..prefix.text.len());
+            return Ok(pair);
+        }
+    }
+    decode(&[id])
+}
+
+struct ScoreDecoder<'a> {
+    sequence: &'a Sequence,
+    first: Option<FirstToken>,
+    fragments: HashMap<u32, Option<Vec<u8>>>,
+}
+
+enum ScoredToken<'a> {
+    Sampled {
+        ids: &'a [u32],
+        text: &'a str,
+        start: usize,
+    },
+    Alternative(u32),
+}
+
+impl ScoreDecoder<'_> {
+    fn bytes_at(
+        &mut self,
+        index: usize,
+        source: ScoredToken<'_>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let (id, kind, skip) = match source {
+            ScoredToken::Sampled { ids, .. } => {
+                (ids[0], "scored", self.sequence.skip_special_tokens())
+            }
+            ScoredToken::Alternative(id) => {
+                if let Some(bytes) = self.fragments.get(&id) {
+                    return Ok(bytes.clone());
+                }
+                (id, "alternative", false)
+            }
+        };
+
+        let tokenizer = self.sequence.tokenizer().as_ref();
+        let previous = self.first.as_ref().filter(|prefix| prefix.index < index);
+        let token = decode_at(tokenizer, previous, id, skip)
+            .map_err(|error| format!("Failed to decode {kind} token {id}: {error}"))?;
+        if matches!(source, ScoredToken::Alternative(_))
+            && token.is_empty()
+            && tokenizer.id_to_token(id).is_none()
+        {
+            return Err(format!("Unknown alternative token {id}"));
+        }
+        if let Some(bytes) = vocabulary_bytes(tokenizer, id, &token) {
+            return Ok(Some(bytes));
+        }
+
+        // Candidates can reuse a rank's bytes. A sample must also fit the
+        // current emission, which can end partway through a repeated rank.
+        let bytes = match source {
+            ScoredToken::Sampled { ids, text, start } => {
+                let known = self.fragments.get(&id).and_then(Option::as_deref);
+                sampled_rank(self.sequence, ids, &token, text, start, known)
+            }
+            ScoredToken::Alternative(_) => complete_rank(tokenizer, id, &token),
+        };
+        self.fragments.insert(id, bytes.clone());
+        Ok(bytes)
+    }
+}
+
+fn answer_spans(events: &Events<'_>) -> Vec<Range<usize>> {
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut offset = 0_usize;
+    let mut refused_end = 0_usize;
+    for event in events {
+        let (part, visible) = match event {
+            Event::Content(part) | Event::Malformed { text: part, .. } => (part, true),
+            Event::Dropped { text, why } => {
+                offset += text.text.len();
+                if *why == DropReason::MalformedCall {
+                    refused_end = offset;
+                }
+                continue;
+            }
+            Event::Reasoning(part)
+            | Event::ToolCallStart { source: part, .. }
+            | Event::ToolCallArguments { source: part, .. }
+            | Event::ToolCallEnd { source: part, .. } => (part, false),
+            Event::ReasoningStart | Event::ReasoningEnd | Event::Finish { .. } => continue,
+        };
+        // A refused call released at the end repeats bytes already counted as dropped.
+        if visible && part.tokens.is_none() {
+            let Some(start) = refused_end.checked_sub(part.text.len()) else {
+                return Vec::new();
+            };
+            offset = start;
+        }
+        let end = offset + part.text.len();
+        if visible && end > offset {
+            match spans.last_mut() {
+                Some(previous) if previous.end == offset => previous.end = end,
+                _ => spans.push(offset..end),
+            }
+        }
+        offset = end;
+    }
+    spans
+}
+
+/// The stop decoder can release several tokens at once or just the prefix of one.
+/// Decode the same IDs in sequence before stop filtering, up to the last visible byte.
+async fn token_boundaries(
+    ids: &[u32],
+    sequence: &mut Sequence,
+    last_byte: usize,
+) -> Result<(String, Vec<usize>, Option<FirstToken>), String> {
+    let mut text = String::with_capacity(last_byte);
+    let mut ends = Vec::with_capacity(ids.len() + 1);
+    let mut first = None;
+    ends.push(0);
+    in_chunks(ids.len(), |chunk| {
+        for index in chunk {
+            let id = ids[index];
+            sequence
+                .append_token_into(id, &mut text)
+                .map_err(|error| format!("Failed to decode scored token {id}: {error}"))?;
+            if first.is_none() && !sequence.token_ids().is_empty() {
+                first = Some(FirstToken {
+                    index,
+                    id,
+                    text: decode_at(
+                        sequence.tokenizer().as_ref(),
+                        None,
+                        id,
+                        sequence.skip_special_tokens(),
+                    )?,
+                });
+            }
+            ends.push(text.len());
+            if text.len() >= last_byte {
+                return Ok::<_, String>(true);
+            }
+        }
+        Ok(false)
     })
+    .await?;
+    if text.len() < last_byte {
+        let tail = sequence
+            .finish()
+            .map_err(|error| format!("Failed to finish decoding scored tokens: {error}"))?;
+        text.push_str(&tail);
+        if let Some(end) = ends.last_mut() {
+            *end = text.len();
+        }
+    }
+    Ok((text, ends, first))
+}
+
+fn decode_for_alignment(sequence: &Sequence, ids: &[u32]) -> Option<String> {
+    match sequence
+        .tokenizer()
+        .decode(ids, sequence.skip_special_tokens())
+    {
+        Ok(text) => Some(text),
+        Err(error) => {
+            warn!(%error, "Could not align logprobs with the output text");
+            None
+        }
+    }
+}
+
+/// A partial character's display string has already lost its bytes. Recover
+/// them from the byte fallback or ByteLevel spelling, never from U+FFFD.
+fn vocabulary_bytes(tokenizer: &dyn TokenizerTrait, id: u32, decoded: &str) -> Option<Vec<u8>> {
+    if !decoded.contains(char::REPLACEMENT_CHARACTER) {
+        return Some(decoded.as_bytes().to_vec());
+    }
+    let piece = tokenizer.id_to_token(id)?;
+    if piece.contains(char::REPLACEMENT_CHARACTER) {
+        return Some(decoded.as_bytes().to_vec());
+    }
+    let bytes = if tokenizer.uses_byte_fallback() {
+        let hex = piece.strip_prefix("<0x")?.strip_suffix('>')?;
+        vec![u8::from_str_radix(hex, 16).ok()?]
+    } else {
+        piece
+            .chars()
+            .map(|ch| match u32::from(ch) {
+                n @ (0x21..=0x7e | 0xa1..=0xac | 0xae..=0xff) => Some(n as u8),
+                n @ 0x100..=0x120 => Some((n - 0x100) as u8),
+                n @ 0x121..=0x142 => Some((n - 0x121 + 0x7f) as u8),
+                0x143 => Some(0xad),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?
+    };
+    (String::from_utf8_lossy(&bytes) == decoded).then_some(bytes)
+}
+
+/// A rank with no spelling can begin or end inside a character. Only a
+/// complete, lossless join with other byte ranks reveals those bytes.
+fn complete_rank(tokenizer: &dyn TokenizerTrait, id: u32, decoded: &str) -> Option<Vec<u8>> {
+    fn flushed(decoder: &mut dyn IncrementalDecoder, ids: &[u32]) -> Option<String> {
+        decoder.reset();
+        let mut text = String::new();
+        for &id in ids {
+            decoder.step_into(id, &mut text).ok()?;
+        }
+        decoder.finish_into(&mut text).ok()?;
+        Some(text)
+    }
+
+    let mut decoder = tokenizer.incremental_decoder(false)?;
+    let decoder = decoder.as_mut();
+    let kept = flushed(decoder, &[id])?;
+    let body = kept.trim_start_matches(char::REPLACEMENT_CHARACTER);
+    let leading = (kept.len() - body.len()) / char::REPLACEMENT_CHARACTER.len_utf8();
+    if leading >= char::MAX.len_utf8() || body.contains(char::REPLACEMENT_CHARACTER) {
+        return None;
+    }
+
+    // Byte ranks cluster with the ASCII ranks, sometimes after reserved IDs.
+    let anchor = tokenizer.token_to_id("a").unwrap_or_default();
+    let radius = u32::from(u8::MAX);
+    let mut peers = anchor.saturating_sub(radius)
+        ..=anchor.saturating_add(radius).min(tokenizer.max_token_id()?);
+    let (prefix, joined, start) = if leading == 0 {
+        (None, kept.clone(), 0)
+    } else {
+        peers.clone().find_map(|peer| {
+            if !flushed(decoder, &[peer])?.is_empty() {
+                return None;
+            }
+            let joined = flushed(decoder, &[peer, id])?;
+            let head = joined.strip_suffix(body)?;
+            let ch = head.chars().next()?;
+            if ch == char::REPLACEMENT_CHARACTER
+                || head.len() != ch.len_utf8()
+                || head.len() <= leading
+            {
+                return None;
+            }
+            Some((Some(peer), joined, ch.len_utf8() - leading))
+        })?
+    };
+    let bytes = if kept == decoded {
+        joined.as_bytes()[start..].to_vec()
+    } else {
+        let mut trial = Vec::with_capacity(1 + char::MAX.len_utf8());
+        trial.extend(prefix);
+        trial.push(id);
+        let before = trial.len();
+        peers.find_map(|peer| {
+            let alone = flushed(decoder, &[peer])?;
+            if alone.is_empty()
+                || !alone
+                    .trim_start_matches(char::REPLACEMENT_CHARACTER)
+                    .is_empty()
+            {
+                return None;
+            }
+            let width = alone.len() / char::REPLACEMENT_CHARACTER.len_utf8();
+            trial.truncate(before);
+            for n in 1..=(char::MAX.len_utf8() - 1) / width {
+                trial.push(peer);
+                let whole = flushed(decoder, &trial)?;
+                let tail = whole.strip_prefix(joined.as_str())?;
+                if tail.is_empty() {
+                    continue;
+                }
+                let count = n * width;
+                if tail.chars().count() != 1
+                    || tail.len() <= count
+                    || (tail == "�" && tokenizer.decode(&[peer], false).ok()? != alone)
+                {
+                    return None;
+                }
+                return Some(whole.as_bytes()[start..whole.len() - count].to_vec());
+            }
+            None
+        })?
+    };
+    (String::from_utf8_lossy(&bytes) == decoded).then_some(bytes)
+}
+
+/// For a rank with no text spelling, joining its next bytes removes one
+/// replacement per orphan continuation. Literal U+FFFDs cancel in the count.
+fn sampled_rank(
+    sequence: &Sequence,
+    ids: &[u32],
+    decoded: &str,
+    text: &str,
+    start: usize,
+    known: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    // A character can need three more bytes. Skipped IDs supply none.
+    let mut end = ids.len().min(char::MAX.len_utf8());
+    let suffix = loop {
+        let suffix = decode_for_alignment(sequence, &ids[1..end])?;
+        if end == ids.len() || suffix.chars().count() >= char::MAX.len_utf8() - 1 {
+            break suffix;
+        }
+        end = ids.len().min(end * 2);
+    };
+    let joined = decode_for_alignment(sequence, &ids[..end])?;
+    let chars = decoded.chars().count();
+    let leading = chars.min(text.ceil_char_boundary(start) - start);
+    let trailing = (chars + suffix.chars().count()).checked_sub(joined.chars().count())?;
+    let extra = char::REPLACEMENT_CHARACTER.len_utf8() - 1;
+    let width = (joined.len() + trailing * extra).checked_sub(suffix.len() + leading * extra)?;
+    let bytes = text.as_bytes()[start..].get(..width)?;
+    if let Some(previous) = known {
+        return (previous == bytes).then(|| bytes.to_vec());
+    }
+    let rendered = &text[text.ceil_char_boundary(start)..text.ceil_char_boundary(start + width)];
+    if String::from_utf8_lossy(bytes) != decoded {
+        return None;
+    }
+    // A malformed sequence can render as the same character across a different split.
+    if rendered.contains(char::REPLACEMENT_CHARACTER)
+        && complete_rank(sequence.tokenizer().as_ref(), ids[0], decoded).as_deref() != Some(bytes)
+    {
+        return None;
+    }
+    Some(bytes.to_vec())
+}
+
+/// One emission can finish several tokens, or just a prefix at the end of
+/// input. Check each token's bytes, including the one that finished the run.
+fn split_emission(
+    ids: &[u32],
+    text: &str,
+    ends: &mut [usize],
+    group: Range<usize>,
+    decoder: &mut ScoreDecoder<'_>,
+) -> Result<bool, String> {
+    let mut start = ends[group.start];
+    let end = ends[group.end];
+    for index in group.clone() {
+        if start == end {
+            ends[index + 1..=group.end].fill(end);
+            break;
+        }
+        let sampled = ScoredToken::Sampled {
+            ids: &ids[index..group.end],
+            text: &text[..end],
+            start,
+        };
+        let Some(bytes) = decoder.bytes_at(index, sampled)? else {
+            return Ok(false);
+        };
+        if !text.as_bytes()[start..end].starts_with(&bytes) {
+            return Ok(false);
+        }
+        start += bytes.len();
+        ends[index + 1] = start;
+    }
+    Ok(start == end)
+}
+
+fn visible_positions(
+    ids: &[u32],
+    text: &str,
+    ends: &mut [usize],
+    spans: &[Range<usize>],
+    decoder: &mut ScoreDecoder<'_>,
+) -> Result<Option<Vec<usize>>, String> {
+    let mut visible = spans.iter().peekable();
+    let mut positions = Vec::new();
+    let mut pending = 0;
+    for index in 0..ends.len() - 1 {
+        let (start, end) = (ends[index], ends[index + 1]);
+        if end == start {
+            continue;
+        }
+        let group = pending..index + 1;
+        pending = group.end;
+        while visible.next_if(|span| span.end <= start).is_some() {}
+        let Some(span) = visible.peek() else {
+            break;
+        };
+        if end <= span.start {
+            continue;
+        }
+        if (group.len() > 1
+            || group.end == ends.len() - 1
+            || text[start..end].contains(char::REPLACEMENT_CHARACTER))
+            && !split_emission(ids, text, ends, group.clone(), decoder)?
+        {
+            return Ok(None);
+        }
+        for position in group {
+            let (from, to) = (ends[position], ends[position + 1]);
+            if from == to {
+                continue;
+            }
+            while visible.next_if(|span| span.end <= from).is_some() {}
+            let Some(span) = visible.peek() else {
+                break;
+            };
+            if to <= span.start {
+                continue;
+            }
+            if from < span.start || to > span.end {
+                return Ok(None);
+            }
+            positions.push(position);
+        }
+    }
+    Ok(Some(positions))
 }
 
 /// The assistant's tool calls as output items, in their order; a call to a

@@ -115,6 +115,17 @@ impl ResponseProcessor {
         choice.matched_stop = matched_stop;
         // The engine reports one logprob per generated token, including calls and reasoning.
         choice.logprobs = match complete.output_logprobs() {
+            Some(scores) if Self::responses_turn().try_get().is_ok() => {
+                Self::output_text_logprobs(
+                    &events,
+                    complete.output_ids(),
+                    scores,
+                    tokenizer,
+                    stop_decoder.skip_special_tokens(),
+                    original_request,
+                )
+                .await?
+            }
             Some(proto_logprobs) => Some(
                 utils::chat_logprobs_in_chunks(
                     proto_logprobs,
