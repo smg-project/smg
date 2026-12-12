@@ -571,6 +571,7 @@ async fn dial_pooled_encode_connection(
         Duration::from_millis(200),
         send_tokenspeed_encode_rpc(
             url.to_string(),
+            &[],
             EncodeRequest::default(),
             CountAtSend::default(),
         ),

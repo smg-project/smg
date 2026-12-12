@@ -1077,6 +1077,7 @@ jobs:
               - 'crates/mcp/**'
             rust-engine:
               - *rust-infra
+              - 'crates/peer_tls/**'
               - 'crates/grpc_client/**'
               - 'crates/engine_zmq_client/**'
               - 'crates/engine_zmq_adapter/**'
@@ -1110,6 +1111,7 @@ jobs:
               - 'examples/grand-central/**'
               - 'examples/wasm/wasm-guest-policy/**'
               - 'scripts/ci_install_wasm_tools.sh'
+              - 'crates/peer_tls/**'
               - 'crates/grpc_client/**'
               - 'crates/engine_zmq_client/**'
               - 'crates/engine_zmq_adapter/**'

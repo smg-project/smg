@@ -23,6 +23,13 @@
 //! the wire: the same closed loop over that wire's servicer, proto and mock
 //! engine, so a change to what the four share is read on each of them.
 //!
+//! `GENERATE_PATH_TLS=on` puts the gRPC listener under TLS, with the client
+//! dialing it under the files of a test authority and the method list
+//! holding the one method of the loop: the same closed loop over a
+//! connection that seals and opens every frame, so the two runs of one
+//! build, in turn, read what TLS costs a request and a token. Its rows end
+//! in `_tls`.
+//!
 //! Run: `cargo bench -p engine-servicer --bench generate_path`.
 #![allow(
     clippy::expect_used,
@@ -38,7 +45,7 @@ use std::{
     net::{SocketAddr, TcpStream},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -46,9 +53,9 @@ use std::{
 use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use engine_servicer::{
-    ServicerConfig, SglangModelInfo, SglangServicerConfig, SglangServicerServer,
-    TokenSpeedModelInfo, TokenSpeedServicerConfig, TokenSpeedServicerServer, TrtllmModelInfo,
-    TrtllmServicerConfig, TrtllmServicerServer, VllmModelInfo, VllmServicerConfig,
+    CallerRule, ServicerConfig, ServicerTls, SglangModelInfo, SglangServicerConfig,
+    SglangServicerServer, TokenSpeedModelInfo, TokenSpeedServicerConfig, TokenSpeedServicerServer,
+    TrtllmModelInfo, TrtllmServicerConfig, TrtllmServicerServer, VllmModelInfo, VllmServicerConfig,
     VllmServicerServer,
 };
 use engine_zmq_client::{
@@ -77,6 +84,7 @@ use engine_zmq_client::{
     EngineId,
 };
 use futures::{future::join_all, StreamExt};
+use hyper_util::rt::TokioIo;
 use smg_grpc_client::{
     sglang_proto as sg, sglang_proto::sglang_scheduler_client::SglangSchedulerClient,
     tokenspeed_proto as ts,
@@ -84,8 +92,12 @@ use smg_grpc_client::{
     trtllm_proto::trtllm_service_client::TrtllmServiceClient, vllm_proto as vllm,
     vllm_proto::vllm_engine_client::VllmEngineClient,
 };
+use smg_peer_tls::{
+    testing::{Pair, ENGINE, ROUTER},
+    Live,
+};
 use tokio::sync::mpsc;
-use tonic::transport::Channel;
+use tonic::transport::{Channel, Endpoint, Uri};
 
 /// The wire under the bench: its servicer, its proto and its mock engine.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,6 +129,17 @@ impl Wire {
             Self::Sglang => "sglang",
             Self::TokenSpeed => "tokenspeed",
             Self::Trtllm => "trtllm",
+        }
+    }
+
+    /// The full name of the wire's streamed generation, as a method list
+    /// holds it.
+    fn generate_method(self) -> &'static str {
+        match self {
+            Self::Vllm => "/vllm.grpc.engine.VllmEngine/Generate",
+            Self::Sglang => "/sglang.grpc.scheduler.SglangScheduler/Generate",
+            Self::TokenSpeed => "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/Generate",
+            Self::Trtllm => "/trtllm.TrtllmService/Generate",
         }
     }
 
@@ -158,6 +181,57 @@ fn tokens_per_request() -> u32 {
 
 fn metrics_on() -> bool {
     std::env::var("GENERATE_PATH_METRICS").is_ok_and(|value| value == "on")
+}
+
+fn tls_on() -> bool {
+    std::env::var("GENERATE_PATH_TLS").is_ok_and(|value| value == "on")
+}
+
+/// The two sides of the bed under TLS: a router and an engine of one test
+/// authority, each with its files, and the client's connections as the
+/// rules list them.
+struct TlsBed {
+    pair: Pair,
+    live: Arc<Mutex<Vec<Live>>>,
+}
+
+impl TlsBed {
+    fn new() -> Self {
+        Self {
+            pair: Pair::new(),
+            live: Arc::default(),
+        }
+    }
+
+    /// The listener's setting: the router may call the wire's generation.
+    fn listener(&self, wire: Wire) -> ServicerTls {
+        ServicerTls::new(
+            self.pair.listener_files.files(),
+            vec![CallerRule::new(ROUTER, [wire.generate_method()])],
+        )
+    }
+
+    /// The plain bed's channel, with the router's handshake under each of
+    /// its connections: TCP without Nagle, as the channel dials on its own.
+    async fn channel(&self, address: String) -> Channel {
+        let connector = self.pair.connector(&[ENGINE]);
+        let live = Arc::clone(&self.live);
+        Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect_with_connector(tower::service_fn(move |_: Uri| {
+                let (address, connector, live) =
+                    (address.clone(), connector.clone(), Arc::clone(&live));
+                async move {
+                    let tcp = tokio::net::TcpStream::connect(&address).await?;
+                    tcp.set_nodelay(true)?;
+                    let (stream, held) = connector.connect(tcp).await?;
+                    live.lock().unwrap().push(held);
+                    Ok::<_, std::io::Error>(TokioIo::new(stream))
+                }
+            }))
+            .await
+            .expect("the gRPC channel connects under TLS")
+    }
 }
 
 /// The concurrent streams of a closed loop (`GENERATE_PATH_STREAMS`, a
@@ -636,16 +710,19 @@ struct Bed {
     tokens: u32,
     sent: AtomicU64,
     _dir: tempfile::TempDir,
+    _tls: Option<TlsBed>,
 }
 
 impl Bed {
     async fn start(wire: Wire, tokens: u32, metrics: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let handshake = format!("ipc://{}", dir.path().join("handshake").display());
+        let tls = tls_on().then(TlsBed::new);
         let servicer = ServicerConfig {
             engine_startup_timeout: Duration::from_secs(30),
             engine_startup_ceiling: None,
             metrics_bind_address: metrics.then(|| "127.0.0.1:0".to_string()),
+            tls: tls.as_ref().map(|tls| tls.listener(wire)),
             ..ServicerConfig::new(
                 "127.0.0.1:0",
                 format!("ipc://{}", dir.path().join("engine").display()),
@@ -668,11 +745,14 @@ impl Bed {
             reason = "the mock engine answers until the bench's runtime drops"
         )]
         let _mock = tokio::spawn(answer_adds(wire, engine, tokens));
-        let channel = Channel::from_shared(format!("http://{}", server.address()))
-            .unwrap()
-            .connect()
-            .await
-            .expect("the gRPC channel connects");
+        let channel = match &tls {
+            Some(tls) => tls.channel(server.address()).await,
+            None => Channel::from_shared(format!("http://{}", server.address()))
+                .unwrap()
+                .connect()
+                .await
+                .expect("the gRPC channel connects"),
+        };
         Self {
             wire,
             server,
@@ -680,6 +760,7 @@ impl Bed {
             tokens,
             sent: AtomicU64::new(0),
             _dir: dir,
+            _tls: tls,
         }
     }
 
@@ -773,9 +854,10 @@ fn counted_run(runtime: &tokio::runtime::Runtime, requests: u64) {
     }
     eprintln!(
         "generate_path: {requests} requests x {tokens} tokens, {streams} at once, on the {} wire, \
-         metrics {}: {received} tokens in {:.3} s ({:.1} us per request)",
+         metrics {}, TLS {}: {received} tokens in {:.3} s ({:.1} us per request)",
         bed.wire.name(),
         if metrics { "on" } else { "off" },
+        if tls_on() { "on" } else { "off" },
         elapsed.as_secs_f64(),
         elapsed.as_secs_f64() * 1e6 / requests as f64
     );
@@ -834,8 +916,11 @@ fn bench_generate_path(c: &mut Criterion) {
         other => format!("_{}", other.name()),
     };
     let metrics_label = if metrics { "on" } else { "off" };
+    let tls_suffix = if tls_on() { "_tls" } else { "" };
     for streams in streams_per_loop() {
-        let id = format!("streams_{streams}_x_{tokens}_tokens_metrics_{metrics_label}{suffix}");
+        let id = format!(
+            "streams_{streams}_x_{tokens}_tokens_metrics_{metrics_label}{suffix}{tls_suffix}"
+        );
         group.throughput(Throughput::Elements(u64::from(tokens) * streams));
         group.bench_function(id, |b| b.iter(|| runtime.block_on(bed.requests(streams))));
     }

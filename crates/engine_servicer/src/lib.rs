@@ -57,6 +57,7 @@ mod stream;
 #[cfg(test)]
 #[path = "../tests/unit/testing.rs"]
 mod testing;
+mod tls;
 mod tokenizer_bundle;
 pub mod tokenspeed;
 mod trace_context;
@@ -79,6 +80,8 @@ pub use servicer_config::ServicerConfig;
 pub use sglang::{
     SglangMediaProcessor, SglangModelInfo, SglangServicerConfig, SglangServicerServer,
 };
+pub use smg_peer_tls::PeerTlsFiles;
+pub use tls::{CallerRule, ServicerTls, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_HANDSHAKES};
 pub use tokenspeed::{TokenSpeedModelInfo, TokenSpeedServicerConfig, TokenSpeedServicerServer};
 use tonic::Status;
 pub use trtllm::{TrtllmModelInfo, TrtllmServicerConfig, TrtllmServicerServer};

@@ -2849,3 +2849,55 @@ async fn a_listing_that_does_not_end_in_time_gives_way_with_a_warning() {
         ["Listing prompts from 'slow' did not end in time"]
     );
 }
+
+/// An orchestrator told to connect to no server dials none: a server of
+/// the configuration, a server a request names, and a server a request's
+/// own context adds are each refused before any connection reaches the
+/// address, which a listener there counts.
+#[tokio::test]
+async fn an_orchestrator_that_refuses_servers_dials_none() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/sse", listener.local_addr().unwrap());
+    let dialled = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&dialled);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the listener's task; the test aborts it at its end"
+    )]
+    let accepting = tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let orchestrator = McpOrchestrator::new_test();
+    orchestrator.refuse_servers();
+    let config = sse_server("tools", &url);
+
+    let refusals = [
+        orchestrator.connect_static_server(&config).await.err(),
+        orchestrator
+            .connect_dynamic_server(config.clone())
+            .await
+            .err(),
+        orchestrator
+            .create_request_context(
+                "request",
+                TenantContext::default(),
+                ApprovalMode::PolicyOnly,
+            )
+            .add_dynamic_server(&config)
+            .await
+            .err(),
+    ];
+    for refusal in refusals {
+        let Some(McpError::ServerAccessDenied(reason)) = refusal else {
+            panic!("not refused as a server this gateway does not connect to: {refusal:?}");
+        };
+        assert_eq!(reason, "tools: this gateway connects to no MCP server");
+    }
+    assert!(orchestrator.list_servers().is_empty());
+
+    accepting.abort();
+    assert_eq!(dialled.load(Ordering::SeqCst), 0);
+}

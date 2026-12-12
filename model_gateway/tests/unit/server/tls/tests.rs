@@ -7,7 +7,7 @@ use std::{
 
 use axum::{
     body::Body,
-    extract::{ConnectInfo, Extension},
+    extract::{ws::WebSocketUpgrade, ConnectInfo, Extension},
     routing::get,
     Json, Router,
 };
@@ -25,8 +25,17 @@ use openssl::{
     },
 };
 use serde_json::{json, Value};
+use smg_peer_tls::{
+    testing::{
+        bare_client, check_dates_ahead, lines, Authority, Issued, Pair, PlainFiles, GATEWAY, ROUTER,
+    },
+    Connector, Live, Reloaded, RETIRE_GRACE,
+};
 use tempfile::TempDir;
-use tokio::sync::mpsc;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::mpsc,
+};
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::*;
@@ -325,6 +334,18 @@ fn spawn_mtls_test_server_with_stream(
     validation: ActiveValidation,
     client_auth: Option<TlsClientAuthMode>,
 ) -> (SocketAddr, HttpsListenerHandle, watch::Sender<bool>) {
+    spawn_test_server_on(ListenerTlsState {
+        rustls_config,
+        active_validation: validation,
+        client_auth,
+        peer_rules: None,
+    })
+}
+
+/// [`spawn_mtls_test_server_with_stream`] on a listener's whole TLS state.
+fn spawn_test_server_on(
+    tls_state: ListenerTlsState,
+) -> (SocketAddr, HttpsListenerHandle, watch::Sender<bool>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let addr = listener.local_addr().expect("local addr");
     let handle = HttpsListenerHandle::new();
@@ -354,6 +375,18 @@ fn spawn_mtls_test_server_with_stream(
             ),
         )
         .route("/empty", get(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/echo",
+            get(|upgrade: WebSocketUpgrade| async move {
+                upgrade.on_upgrade(|mut socket| async move {
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if socket.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            }),
+        )
         .route(
             "/stream",
             get({
@@ -390,11 +423,7 @@ fn spawn_mtls_test_server_with_stream(
         tcp_listener: listener,
         local_addr: addr,
         router: app,
-        tls_state: ListenerTlsState {
-            rustls_config,
-            active_validation: validation,
-            client_auth,
-        },
+        tls_state,
         timeouts: ConnectionTimeouts::disabled(),
         listener: BoundedListener::Data,
         max_connections: 0,
@@ -1603,4 +1632,399 @@ async fn mtls_keepalive_connection_survives_server_cert_only_rotation() {
     .await
     .expect("server-cert-only keep-alive task");
     server_handle.shutdown();
+}
+
+/// The configuration of a listener under the peer rules: the router's files
+/// of `pair`, and `names` as the names of its clients.
+fn peer_rule_config(pair: &Pair, names: &[&str]) -> RouterConfig {
+    let files = pair.listener_files.files();
+    let path = |path: &Path| path.to_string_lossy().into_owned();
+    RouterConfig {
+        server_cert_path: Some(path(&files.cert_chain).into()),
+        server_key_path: Some(path(&files.private_key)),
+        server_client_tls: Some(Box::new(crate::config::ServerClientTlsConfig {
+            ca_paths: files.roots.iter().map(|root| path(root)).collect(),
+            ca_certs: vec![pair.authority.root_pem.clone().into_bytes()],
+            auth_mode: None,
+        })),
+        server_peer_rules: Some(Box::new(crate::config::PeerRules {
+            names: names.iter().map(|name| (*name).to_string()).collect(),
+            deny_list_path: files.deny_list.as_deref().map(path),
+            allow_list_path: files.allow_list.as_deref().map(path),
+        })),
+        ..RouterConfig::default()
+    }
+}
+
+/// A gateway that dials a router's HTTPS listener, the listener under the
+/// peer rules with the gateway's name as its clients'.
+fn gateway_and_router() -> Pair {
+    let authority = Authority::new();
+    let gateway = authority.issue(GATEWAY);
+    let router = authority.issue(ROUTER);
+    Pair::of(authority, gateway, router)
+}
+
+/// A client of the listener named `name`, on nobody's list yet: its
+/// certificate, and its dial of the router over HTTP/1.1.
+fn listener_client(pair: &Pair, name: &str) -> (Issued, PlainFiles) {
+    let issued = pair.authority.issue(name);
+    let files = PlainFiles::new(
+        &pair.authority,
+        &issued,
+        &[&issued.serial, &pair.listener.serial],
+    );
+    (issued, files)
+}
+
+fn http1_dial(files: &PlainFiles) -> Connector {
+    files
+        .trust()
+        .connector(Names::one_of([ROUTER]).expect("names"), &[b"http/1.1"])
+        .expect("a connector")
+}
+
+type PeerRuleStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+
+/// One connection of `dial` to the listener at `addr`, where the handshake
+/// passes on the client's side.
+async fn peer_rule_connect(
+    addr: SocketAddr,
+    dial: &Connector,
+) -> io::Result<(PeerRuleStream, Live)> {
+    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    dial.connect(tcp).await
+}
+
+/// `GET path` on `stream`, and what comes back until the listener closes
+/// the connection. `None` when it closes with no answer: a TLS 1.3 client
+/// learns of a refused handshake so.
+async fn peer_rule_get(stream: &mut PeerRuleStream, path: &str) -> Option<(u16, Value)> {
+    let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.ok()?;
+    let mut answer = Vec::new();
+    let _ = time::timeout(Duration::from_secs(5), stream.read_to_end(&mut answer)).await;
+    parse_http_json_response(&answer).ok()
+}
+
+/// Whether the listener ends `stream` within the limit: the read side
+/// comes to its end, or fails.
+async fn peer_rule_closed(stream: &mut PeerRuleStream) -> bool {
+    let mut sink = [0_u8; 4096];
+    time::timeout(Duration::from_secs(5), async {
+        loop {
+            match stream.read(&mut sink).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Under the peer rules the listener serves a client by its chain, its
+/// serial number and its URI name: the gateway is served and its request
+/// carries its identity, and a client of another role, one that is not on
+/// the allow list, one of another authority and one with no certificate
+/// are refused at the handshake.
+#[tokio::test]
+async fn a_gateway_peer_without_the_gateway_role_is_refused() {
+    let pair = gateway_and_router();
+    let (engine, engine_files) = listener_client(&pair, "spiffe://example/engine/org/model-a");
+    let (_unlisted, unlisted_files) = listener_client(&pair, GATEWAY);
+    let foreign = Authority::new().issue(GATEWAY);
+    let foreign_files = PlainFiles::new(
+        &pair.authority,
+        &foreign,
+        &[&foreign.serial, &pair.listener.serial],
+    );
+    // The engine and the stranger's gateway are on the allow list: the one
+    // is refused by its name alone, the other by its chain.
+    pair.listener_files.put(
+        "allow.txt",
+        &lines(&[&pair.dialer.serial, &engine.serial, &foreign.serial]),
+    );
+    let prepared = build_rustls_config_from_router(&peer_rule_config(&pair, &[GATEWAY]))
+        .expect("the files read")
+        .expect("a listener under TLS");
+    assert!(
+        prepared.reloader.is_none(),
+        "the rules watch their own files"
+    );
+    assert!(prepared.peer_trust.is_some());
+    let (addr, handle, _stop) = spawn_test_server_on(prepared.listener);
+
+    let (mut stream, _live) = peer_rule_connect(addr, &http1_dial(&pair.dialer_files))
+        .await
+        .expect("the gateway's handshake");
+    let (status, body) = peer_rule_get(&mut stream, "/whoami")
+        .await
+        .expect("the gateway is served");
+    assert_eq!(status, 200);
+    assert_eq!(body["authenticated"], true);
+    assert_eq!(body["spiffe_uri"], GATEWAY);
+
+    for (case, files) in [
+        ("another role", &engine_files),
+        ("not on the allow list", &unlisted_files),
+        ("another authority", &foreign_files),
+    ] {
+        match peer_rule_connect(addr, &http1_dial(files)).await {
+            Err(_) => {}
+            Ok((mut stream, _live)) => {
+                assert_eq!(peer_rule_get(&mut stream, "/whoami").await, None, "{case}");
+            }
+        }
+    }
+    let bare = tokio_rustls::TlsConnector::from(bare_client());
+    let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("a TCP connection");
+    if let Ok(mut stream) = bare.connect(smg_peer_tls::testing::any_name(), tcp).await {
+        let mut byte = [0_u8; 1];
+        let read = time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await;
+        assert!(
+            !matches!(read, Ok(Ok(read)) if read > 0),
+            "a client with no certificate is answered"
+        );
+    }
+    handle.shutdown();
+}
+
+/// A client whose serial number goes on the deny list loses its
+/// connections at once, the one with an answer in flight and the idle one,
+/// and connects no more. A client that still passes keeps its connection.
+#[tokio::test]
+async fn a_denied_client_loses_its_connection_to_the_listener() {
+    let pair = gateway_and_router();
+    let (second, second_files) = listener_client(&pair, GATEWAY);
+    pair.listener_files
+        .put("allow.txt", &lines(&[&pair.dialer.serial, &second.serial]));
+    let prepared = build_rustls_config_from_router(&peer_rule_config(&pair, &[GATEWAY]))
+        .expect("the files read")
+        .expect("a listener under TLS");
+    let trust = prepared.peer_trust.clone().expect("the rules' files");
+    let (addr, handle, _stop) = spawn_test_server_on(prepared.listener);
+
+    let denied = http1_dial(&pair.dialer_files);
+    let (mut streaming, _streaming_live) = peer_rule_connect(addr, &denied)
+        .await
+        .expect("the gateway's handshake");
+    streaming
+        .write_all(b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("a request");
+    let mut first = [0_u8; 64];
+    let read = time::timeout(Duration::from_secs(5), streaming.read(&mut first))
+        .await
+        .expect("the answer starts")
+        .expect("a read");
+    assert!(read > 0, "the stream is being served");
+    let (mut idle, _idle_live) = peer_rule_connect(addr, &denied)
+        .await
+        .expect("a second connection");
+    let (mut kept, _kept_live) = peer_rule_connect(addr, &http1_dial(&second_files))
+        .await
+        .expect("the other gateway's handshake");
+    // Each connection is on the listener's list once its handshake is done
+    // on the listener's side, which a client sees no sign of.
+    let listed = Instant::now() + Duration::from_secs(5);
+    while trust.live_connections() < 3 {
+        assert!(Instant::now() < listed, "the connections are not listed");
+        time::sleep(Duration::from_millis(10)).await;
+    }
+
+    pair.listener_files
+        .put("deny.txt", &lines(&[&pair.dialer.serial]));
+    assert!(matches!(
+        trust.reload(),
+        Reloaded::Changed { closed: 2, .. }
+    ));
+    assert!(
+        peer_rule_closed(&mut streaming).await,
+        "the answer in flight"
+    );
+    assert!(peer_rule_closed(&mut idle).await, "the idle connection");
+
+    match peer_rule_connect(addr, &denied).await {
+        Err(_) => {}
+        Ok((mut stream, _live)) => {
+            assert_eq!(peer_rule_get(&mut stream, "/whoami").await, None);
+        }
+    }
+    let (status, body) = peer_rule_get(&mut kept, "/whoami")
+        .await
+        .expect("the other gateway is served");
+    assert_eq!(status, 200);
+    assert_eq!(body["spiffe_uri"], GATEWAY);
+    handle.shutdown();
+}
+
+/// A client whose certificate runs out of date is not cut off: one that
+/// renewed in time holds another certificate by then. Its connections take
+/// no new request, so the idle one closes, and the answer in flight goes
+/// on. A connection still open when its time to finish is over is closed,
+/// and the client connects again with the certificate it holds.
+#[tokio::test]
+async fn a_client_whose_certificate_ran_out_of_date_keeps_its_answer_and_dials_again() {
+    // The certificates of a pair are good for an hour.
+    const OUT_OF_DATE: Duration = Duration::from_secs(2 * 60 * 60);
+
+    let pair = gateway_and_router();
+    let prepared = build_rustls_config_from_router(&peer_rule_config(&pair, &[GATEWAY]))
+        .expect("the files read")
+        .expect("a listener under TLS");
+    let trust = prepared.peer_trust.clone().expect("the rules' files");
+    let (addr, handle, _stop) = spawn_test_server_on(prepared.listener);
+
+    let dial = http1_dial(&pair.dialer_files);
+    let (mut streaming, _streaming_live) = peer_rule_connect(addr, &dial)
+        .await
+        .expect("the gateway's handshake");
+    streaming
+        .write_all(b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("a request");
+    let mut chunks = [0_u8; 4096];
+    let read = time::timeout(Duration::from_secs(5), streaming.read(&mut chunks))
+        .await
+        .expect("the answer starts")
+        .expect("a read");
+    assert!(read > 0, "the stream is being served");
+    let (mut idle, _idle_live) = peer_rule_connect(addr, &dial)
+        .await
+        .expect("a second connection");
+    let listed = Instant::now() + Duration::from_secs(5);
+    while trust.live_connections() < 2 {
+        assert!(Instant::now() < listed, "the connections are not listed");
+        time::sleep(Duration::from_millis(10)).await;
+    }
+
+    check_dates_ahead(&trust, OUT_OF_DATE);
+    assert!(peer_rule_closed(&mut idle).await, "the idle connection");
+    // What the answer had sent by now is read off, so the next read is of
+    // a chunk sent after the connection was retired.
+    time::sleep(Duration::from_millis(50)).await;
+    let _ = streaming.read(&mut chunks).await.expect("a read");
+    let read = time::timeout(Duration::from_secs(5), streaming.read(&mut chunks))
+        .await
+        .expect("the answer goes on")
+        .expect("a read");
+    assert!(read > 0, "the answer in flight ended with the retirement");
+
+    // The answer is still in flight when its time to finish is over.
+    check_dates_ahead(&trust, OUT_OF_DATE + RETIRE_GRACE);
+    assert!(
+        peer_rule_closed(&mut streaming).await,
+        "the answer in flight"
+    );
+
+    let (mut again, _again_live) = peer_rule_connect(addr, &dial)
+        .await
+        .expect("a new connection");
+    let (status, body) = peer_rule_get(&mut again, "/whoami")
+        .await
+        .expect("the gateway is served again");
+    assert_eq!(status, 200);
+    assert_eq!(body["spiffe_uri"], GATEWAY);
+    handle.shutdown();
+}
+
+/// A connection upgraded to a WebSocket leaves the task that served it:
+/// the task of the upgrade holds the stream from then on. The client keeps
+/// its place on the listener's list all the same, and loses the upgraded
+/// connection once it passes no more.
+#[tokio::test]
+async fn a_denied_client_loses_its_upgraded_connection_too() {
+    let pair = gateway_and_router();
+    let prepared = build_rustls_config_from_router(&peer_rule_config(&pair, &[GATEWAY]))
+        .expect("the files read")
+        .expect("a listener under TLS");
+    let trust = prepared.peer_trust.clone().expect("the rules' files");
+    let (addr, handle, _stop) = spawn_test_server_on(prepared.listener);
+
+    let (mut stream, _live) = peer_rule_connect(addr, &http1_dial(&pair.dialer_files))
+        .await
+        .expect("the gateway's handshake");
+    stream
+        .write_all(
+            b"GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+              Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .expect("a request");
+    // The answer's head, to its blank line.
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let byte = time::timeout(Duration::from_secs(5), stream.read_u8())
+            .await
+            .expect("the answer's head")
+            .expect("a read");
+        head.push(byte);
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 101"),
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+    // One text frame each way: the task of the upgrade serves the
+    // connection. A client masks its frames, and a key of zeros leaves the
+    // bytes as they are.
+    stream
+        .write_all(&[0x81, 0x84, 0, 0, 0, 0, b'p', b'i', b'n', b'g'])
+        .await
+        .expect("a frame");
+    let mut echoed = [0_u8; 6];
+    time::timeout(Duration::from_secs(5), stream.read_exact(&mut echoed))
+        .await
+        .expect("the echo")
+        .expect("a read");
+    assert_eq!(echoed, [0x81, 0x04, b'p', b'i', b'n', b'g']);
+    assert_eq!(
+        trust.live_connections(),
+        1,
+        "the upgraded connection keeps its place on the list"
+    );
+
+    pair.listener_files
+        .put("deny.txt", &lines(&[&pair.dialer.serial]));
+    assert!(matches!(
+        trust.reload(),
+        Reloaded::Changed { closed: 1, .. }
+    ));
+    assert!(
+        peer_rule_closed(&mut stream).await,
+        "the upgraded connection"
+    );
+    handle.shutdown();
+}
+
+/// Without a name for its clients the listener is not under the rules, and
+/// files that do not read refuse the start.
+#[test]
+fn the_listener_is_under_the_rules_only_with_all_of_them() {
+    let pair = gateway_and_router();
+    let mut config = peer_rule_config(&pair, &[]);
+    assert!(config.listener_peer_tls().is_none());
+    assert!(build_peer_rule_listener(&config)
+        .expect("nothing to read")
+        .is_none());
+
+    config = peer_rule_config(&pair, &[GATEWAY]);
+    config.server_key_path = Some(
+        pair.listener_files
+            .path("no-key.pem")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let Err(reason) = build_rustls_config_from_router(&config) else {
+        panic!("a listener without its key starts");
+    };
+    assert!(
+        reason.starts_with("the TLS files of the HTTPS listener: "),
+        "{reason}"
+    );
+    assert!(reason.contains("no-key.pem"), "{reason}");
 }

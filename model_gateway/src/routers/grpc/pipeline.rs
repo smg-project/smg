@@ -127,6 +127,10 @@ pub(crate) struct PipelineDeps {
     /// `--grouped-dp-sticky`: whether, and how, an attempt pins a sticky
     /// request to one engine of a grouped data-parallel worker.
     grouped_dp_sticky: GroupedDpSticky,
+    /// Whether a request may ask for its decision record in the
+    /// `x-smg-cache-trace` response header. Off under `--require-peer-tls`:
+    /// the record leaves with the answer and names the workers considered.
+    trace_header: bool,
 }
 
 impl PipelineDeps {
@@ -146,7 +150,16 @@ impl PipelineDeps {
             queue_timeout,
             request_timeout: None,
             grouped_dp_sticky: GroupedDpSticky::Off,
+            trace_header: true,
         }
+    }
+
+    /// Whether a request's `x-smg-cache-trace: 1` header gets it its
+    /// decision record in the response (it does unless this says no).
+    #[must_use]
+    pub(crate) fn with_trace_header(mut self, allowed: bool) -> Self {
+        self.trace_header = allowed;
+        self
     }
 
     /// Use the prepared-input handoff without replacing shared P/D routing.
@@ -198,6 +211,7 @@ impl PipelineDeps {
             queue_timeout: Duration::from_secs(60),
             request_timeout: None,
             grouped_dp_sticky: GroupedDpSticky::Off,
+            trace_header: true,
         }
     }
 }
@@ -233,6 +247,9 @@ pub(crate) struct RequestPipeline {
     /// How each attempt pins a sticky request to an engine of a grouped
     /// data-parallel worker.
     grouped_dp_sticky: GroupedDpSticky,
+    /// Whether a request may ask for its decision record in the response
+    /// (`PipelineDeps::with_trace_header`).
+    trace_header: bool,
 }
 
 /// Outcome of one full pipeline run.
@@ -396,6 +413,7 @@ impl RequestPipeline {
             worker_registry: deps.worker_registry.clone(),
             request_timeout: deps.request_timeout,
             grouped_dp_sticky: deps.grouped_dp_sticky,
+            trace_header: deps.trace_header,
         })
     }
 
@@ -614,7 +632,7 @@ impl RequestPipeline {
         metrics_endpoint: Option<&'static str>,
         retry_config: Option<&'a RetryConfig>,
     ) -> RunFuture<'a> {
-        let requested = cache_trace::requested(ctx.input.headers.as_ref());
+        let requested = self.trace_header && cache_trace::requested(ctx.input.headers.as_ref());
         if !cache_trace::enabled() && !requested {
             return Box::pin(self.run_inner(ctx, metrics_endpoint, retry_config));
         }

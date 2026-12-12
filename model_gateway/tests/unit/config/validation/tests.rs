@@ -1145,7 +1145,10 @@ fn worker_url_refusals_never_carry_the_url_raw() {
         .expect_err("refused")
         .to_string();
     assert!(tls.contains("grpcs://***@worker:50051"), "{tls}");
-    assert!(tls.contains("grpcs:// workers are not supported"), "{tls}");
+    assert!(
+        tls.contains("grpcs:// workers are dialled under TLS"),
+        "{tls}"
+    );
     assert!(!tls.contains("secret"), "{tls}");
     let echoed = validate_worker_url("10.0.0.5:8000")
         .expect_err("refused")
@@ -1378,7 +1381,7 @@ fn a_refusal_shows_the_scheme_alone_of_an_address_read_with_a_rank() {
         (
             "grpcs://s3cret-token@8080",
             "grpcs://***",
-            "grpcs:// workers are not supported",
+            "grpcs:// workers are dialled under TLS",
         ),
         (
             "HTTP://s3cret-token@8080",
@@ -1444,7 +1447,7 @@ fn a_listed_worker_url_is_asked_of_the_door_in_the_forms_it_is_stored_in() {
         ("http://adm1n:s3cret@99999999999", "Invalid URL format"),
         (
             "grpcs://adm1n:s3cret@w:9000",
-            "grpcs:// workers are not supported",
+            "grpcs:// workers are dialled under TLS",
         ),
         // The library reads it under `http://` and the door refuses it
         // there alone: under `grpc://` the door takes it.
@@ -2872,6 +2875,441 @@ fn test_validate_grpc_with_model_path() {
     assert!(result.is_ok());
 }
 
+/// A gRPC worker over TLS passes the start-up validation of a
+/// configuration that holds every part of its dial, and of no other.
+#[test]
+fn test_validate_grpcs_worker_url_is_taken_with_every_part_of_the_dial() {
+    let dial = WorkerTlsSourcePaths {
+        client_cert_path: Some("client.pem".to_string()),
+        client_key_path: Some("client-key.pem".to_string()),
+        ca_certs: vec![WorkerTlsCaSource::new("ca.pem", b"ca")],
+        peer_rules: PeerRules {
+            names: vec!["spiffe://example/engine/{model}".to_string()],
+            ..PeerRules::default()
+        },
+    };
+    let with = |dial: Option<WorkerTlsSourcePaths>| {
+        let mut config = RouterConfig::new(
+            RoutingMode::PrefillDecode {
+                prefill_urls: vec![("grpcs://prefill:50051".to_string(), None)],
+                decode_urls: vec!["grpcs://decode:50051".to_string()],
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            PolicyConfig::Random,
+        );
+        config.connection_mode = ConnectionMode::Grpc;
+        config.model_path = Some("meta-llama/Llama-3-8B".to_string());
+        config.worker_tls_source_paths = dial.map(Box::new);
+        ConfigValidator::validate(&config)
+    };
+    with(Some(dial.clone())).expect("grpcs:// workers with their dial");
+
+    let without = [
+        None,
+        Some(WorkerTlsSourcePaths {
+            client_cert_path: None,
+            ..dial.clone()
+        }),
+        Some(WorkerTlsSourcePaths {
+            client_key_path: None,
+            ..dial.clone()
+        }),
+        Some(WorkerTlsSourcePaths {
+            ca_certs: Vec::new(),
+            ..dial.clone()
+        }),
+        Some(WorkerTlsSourcePaths {
+            peer_rules: PeerRules::default(),
+            ..dial
+        }),
+    ];
+    for part_missing in without {
+        let text = with(part_missing.clone())
+            .expect_err("grpcs:// workers without their dial")
+            .to_string();
+        assert!(
+            text.contains("grpcs:// workers are dialled under TLS"),
+            "{part_missing:?}: {text}"
+        );
+    }
+}
+
+/// A configuration with the switch on and the peer rules at both of the
+/// gateway's ends: its HTTPS listener's, and its workers'.
+fn under_the_peer_tls_switch() -> RouterConfig {
+    let mut config = RouterConfig::new(
+        RoutingMode::Regular {
+            worker_urls: vec!["grpcs://worker:50051".to_string()],
+        },
+        PolicyConfig::Random,
+    );
+    config.connection_mode = ConnectionMode::Grpc;
+    config.model_path = Some("meta-llama/Llama-3-8B".to_string());
+    config.require_peer_tls = true;
+    config.worker_tls_source_paths = Some(Box::new(WorkerTlsSourcePaths {
+        client_cert_path: Some("client.pem".to_string()),
+        client_key_path: Some("client-key.pem".to_string()),
+        ca_certs: vec![WorkerTlsCaSource::new("ca.pem", b"ca")],
+        peer_rules: PeerRules {
+            names: vec!["spiffe://example/engine/{model}".to_string()],
+            ..PeerRules::default()
+        },
+    }));
+    // As a start holds them: each file by its path and by what it read.
+    config.server_cert = Some(b"certificate".to_vec());
+    config.server_cert_path = Some("server.pem".into());
+    config.server_key = Some(b"key".to_vec());
+    config.server_key_path = Some("server-key.pem".to_string());
+    config.server_client_tls = Some(Box::new(ServerClientTlsConfig {
+        ca_paths: vec!["client-ca.pem".to_string()],
+        ca_certs: vec![b"ca".to_vec()],
+        auth_mode: None,
+    }));
+    config.server_peer_rules = Some(Box::new(PeerRules {
+        names: vec!["spiffe://example/gateway".to_string()],
+        ..PeerRules::default()
+    }));
+    config
+}
+
+/// The listener's peer rules stand on files: its certificate, its key and
+/// the client CA certificates by their paths, and a name. Rules set beside
+/// less are refused, with the switch on or off: the listener would
+/// otherwise run under its other TLS settings, with no name and no serial
+/// checked. A configuration holds the three as loaded bytes with no path
+/// when a host hands them over itself.
+#[test]
+fn listener_peer_rules_without_the_files_they_stand_on_are_refused() {
+    let complete = || {
+        let mut config = under_the_peer_tls_switch();
+        config.require_peer_tls = false;
+        config
+    };
+    ConfigValidator::validate_server_tls(&complete()).expect("rules with their files");
+
+    type Change = fn(&mut RouterConfig);
+    let lacking: [(&str, Change); 4] = [
+        ("no path of the certificate", |config| {
+            config.server_cert_path = None;
+        }),
+        ("no path of the key", |config| config.server_key_path = None),
+        ("no path of a client CA certificate", |config| {
+            if let Some(client_tls) = config.server_client_tls.as_deref_mut() {
+                client_tls.ca_paths.clear();
+            }
+        }),
+        ("no name", |config| {
+            if let Some(rules) = config.server_peer_rules.as_deref_mut() {
+                rules.names.clear();
+            }
+        }),
+    ];
+    for (case, change) in lacking {
+        let mut config = complete();
+        change(&mut config);
+        let text = ConfigValidator::validate_server_tls(&config)
+            .expect_err(case)
+            .to_string();
+        assert!(
+            text.contains("the peer rules of the HTTPS listener's clients need"),
+            "{case}: {text}"
+        );
+
+        // Without rules the same listener is an ordinary one.
+        config.server_peer_rules = None;
+        ConfigValidator::validate_server_tls(&config).expect(case);
+    }
+}
+
+/// The switch's check of `config` in a process whose environment holds
+/// `variables` and no other.
+fn peer_tls_switch_check(config: &RouterConfig, variables: &[(&str, &str)]) -> ConfigResult<()> {
+    ConfigValidator::validate_peer_tls_switch(config, &|name| {
+        variables
+            .iter()
+            .find(|(variable, _)| *variable == name)
+            .map(|(_, value)| (*value).to_string())
+    })
+}
+
+/// With the switch on, a configuration passes only with the peer rules at
+/// both ends, and the refusal names the flags of the end that lacks them.
+/// With the switch off, the same configurations all pass.
+#[test]
+fn with_the_switch_on_a_configuration_needs_the_tls_settings_of_both_ends() {
+    peer_tls_switch_check(&under_the_peer_tls_switch(), &[]).expect("both ends under the rules");
+
+    type Change = fn(&mut RouterConfig);
+    let lacking: [(&str, Change, &str); 7] = [
+        (
+            "no dial of the workers",
+            |config| config.worker_tls_source_paths = None,
+            "--worker-peer-names",
+        ),
+        (
+            "no names of the workers",
+            |config| {
+                if let Some(dial) = config.worker_tls_source_paths.as_deref_mut() {
+                    dial.peer_rules.names.clear();
+                }
+            },
+            "--worker-peer-names",
+        ),
+        (
+            "no client key",
+            |config| {
+                if let Some(dial) = config.worker_tls_source_paths.as_deref_mut() {
+                    dial.client_key_path = None;
+                }
+            },
+            "--client-key-path",
+        ),
+        (
+            "no rules of the listener",
+            |config| config.server_peer_rules = None,
+            "--tls-client-peer-names",
+        ),
+        (
+            "no client CA of the listener",
+            |config| config.server_client_tls = None,
+            "--tls-client-ca-paths",
+        ),
+        (
+            "no certificate of the listener",
+            |config| config.server_cert_path = None,
+            "--tls-cert-path",
+        ),
+        (
+            "no key of the listener",
+            |config| config.server_key_path = None,
+            "--tls-key-path",
+        ),
+    ];
+    for (case, change, flag) in lacking {
+        let mut config = under_the_peer_tls_switch();
+        change(&mut config);
+        let text = peer_tls_switch_check(&config, &[])
+            .expect_err(case)
+            .to_string();
+        assert!(text.contains("--require-peer-tls"), "{case}: {text}");
+        assert!(text.contains(flag), "{case}: {text}");
+
+        config.require_peer_tls = false;
+        peer_tls_switch_check(&config, &[]).expect(case);
+    }
+}
+
+/// With the switch on, each feature that carries request text outside the
+/// connections under the peer rules is refused by name, whether a flag or
+/// an environment variable sets it. With the switch off, none is.
+#[test]
+fn with_the_switch_on_each_listed_feature_is_refused() {
+    type Change = fn(&mut RouterConfig);
+    let nothing: Change = |_| {};
+    let by_a_flag: [(Change, &str); 12] = [
+        (
+            |config| {
+                config.mode = RoutingMode::OpenAI {
+                    worker_urls: vec!["https://api.example.com".to_string()],
+                };
+            },
+            "an external provider",
+        ),
+        (
+            |config| {
+                config.mode = RoutingMode::Anthropic {
+                    worker_urls: vec!["https://api.example.com".to_string()],
+                };
+            },
+            "an external provider",
+        ),
+        (
+            |config| {
+                config.mode = RoutingMode::Gemini {
+                    worker_urls: vec!["https://api.example.com".to_string()],
+                };
+            },
+            "an external provider",
+        ),
+        (
+            |config| {
+                config.mcp_config = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "servers": [
+                            {"name": "tools", "protocol": "sse", "url": "http://tools.example/sse"}
+                        ]
+                    }))
+                    .expect("an MCP configuration"),
+                );
+            },
+            "MCP servers (--mcp-config-path)",
+        ),
+        (
+            |config| config.history_backend = HistoryBackend::Postgres,
+            "a history backend other than memory or none (--history-backend)",
+        ),
+        (
+            |config| config.history_backend = HistoryBackend::Redis,
+            "a history backend other than memory or none (--history-backend)",
+        ),
+        (
+            |config| config.multimodal_tensor_transport = Some(TransportMode::Shm),
+            "a media transport other than inline (--multimodal-tensor-transport)",
+        ),
+        (
+            |config| config.multimodal_tensor_transport = Some(TransportMode::Rdma),
+            "a media transport other than inline (--multimodal-tensor-transport)",
+        ),
+        (
+            |config| config.mm_pixel_rdma = true,
+            "the RDMA lane (--mm-pixel-rdma)",
+        ),
+        (
+            |config| config.rdma_listen_ip = Some("10.0.0.1".to_string()),
+            "the RDMA lane (--rdma-listen-ip)",
+        ),
+        (
+            |config| config.grand_central_address = Some("controller:7443".to_string()),
+            "a controller's worker list (--grand-central-address)",
+        ),
+        (
+            |config| config.rl.enabled = true,
+            "the RL proxy (--enable-rl)",
+        ),
+    ];
+    #[cfg(feature = "gateway-api")]
+    let by_a_flag = {
+        let gateway_api: (Change, &str) = (
+            |config| config.gateway_api.enabled = true,
+            "the Gateway API listeners (--gateway-api)",
+        );
+        by_a_flag.into_iter().chain([gateway_api])
+    };
+    let by_a_variable = [
+        (
+            ("SMG_MM_TENSOR_TRANSPORT", "shm"),
+            "a media transport other than inline (SMG_MM_TENSOR_TRANSPORT)",
+        ),
+        (
+            ("SMG_MM_TENSOR_TRANSPORT", " Auto "),
+            "a media transport other than inline (SMG_MM_TENSOR_TRANSPORT)",
+        ),
+        (
+            ("SMG_TOKENSPEED_MM_TENSOR_TRANSPORT", "rdma"),
+            "a media transport other than inline (SMG_MM_TENSOR_TRANSPORT)",
+        ),
+        (
+            ("SMG_MM_PIXEL_RDMA", "1"),
+            "the RDMA lane (SMG_MM_PIXEL_RDMA)",
+        ),
+        (
+            ("SMG_RDMA_LISTEN_IP", "10.0.0.1"),
+            "the RDMA lane (SMG_RDMA_LISTEN_IP)",
+        ),
+        (
+            ("SMG_CACHE_TRACE_HEADER", "1"),
+            "the cache-trace response header (SMG_CACHE_TRACE_HEADER)",
+        ),
+    ];
+    let cases = by_a_flag
+        .into_iter()
+        .map(|(change, feature)| (change, None, feature))
+        .chain(
+            by_a_variable
+                .into_iter()
+                .map(|(variable, feature)| (nothing, Some(variable), feature)),
+        );
+    for (change, variable, feature) in cases {
+        let mut config = under_the_peer_tls_switch();
+        change(&mut config);
+        let variables: Vec<(&str, &str)> = variable.into_iter().collect();
+        let text = peer_tls_switch_check(&config, &variables)
+            .expect_err(feature)
+            .to_string();
+        assert!(
+            text.contains(&format!(
+                "--require-peer-tls: the gateway cannot start with {feature}"
+            )),
+            "{feature}: {text}"
+        );
+
+        config.require_peer_tls = false;
+        peer_tls_switch_check(&config, &variables).expect(feature);
+    }
+
+    // What leaves each of them as it is by default passes with the switch on.
+    let mut config = under_the_peer_tls_switch();
+    config.multimodal_tensor_transport = Some(TransportMode::Inline);
+    config.history_backend = HistoryBackend::None;
+    config.mcp_config = Some(smg_mcp::McpConfig::default());
+    peer_tls_switch_check(
+        &config,
+        &[
+            ("SMG_MM_TENSOR_TRANSPORT", "inline"),
+            ("SMG_MM_PIXEL_RDMA", "0"),
+            ("SMG_RDMA_LISTEN_IP", "  "),
+            ("SMG_CACHE_TRACE_HEADER", "0"),
+        ],
+    )
+    .expect("the defaults, written out");
+}
+
+/// With the switch on, start-up refuses a worker of every scheme but
+/// `grpcs://`, in every list of workers a mode holds.
+#[test]
+fn with_the_switch_on_a_plaintext_worker_is_refused_at_start_up() {
+    let config = under_the_peer_tls_switch();
+    ConfigValidator::validate_routing_shapes(&config, config.door_settings())
+        .expect("a grpcs:// worker");
+
+    for plain in [
+        "grpc://worker:50051",
+        "http://worker:8000",
+        "https://worker:8443",
+        "tcp://worker:5555",
+        "ipc:///run/engine.sock",
+    ] {
+        let grpcs = || "grpcs://other:50051".to_string();
+        let modes = [
+            RoutingMode::Regular {
+                worker_urls: vec![grpcs(), plain.to_string()],
+            },
+            RoutingMode::PrefillDecode {
+                prefill_urls: vec![(plain.to_string(), None)],
+                decode_urls: vec![grpcs()],
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            RoutingMode::PrefillDecode {
+                prefill_urls: vec![(grpcs(), None)],
+                decode_urls: vec![plain.to_string()],
+                prefill_policy: None,
+                decode_policy: None,
+            },
+        ];
+        for mode in modes {
+            let mut config = under_the_peer_tls_switch();
+            config.mode = mode;
+            let text = ConfigValidator::validate_routing_shapes(&config, config.door_settings())
+                .expect_err(plain)
+                .to_string();
+            assert!(
+                text.contains("it takes grpcs:// workers and no other"),
+                "{plain}: {text}"
+            );
+
+            config.require_peer_tls = false;
+            let off = ConfigValidator::validate_routing_shapes(&config, config.door_settings());
+            assert!(
+                off.as_ref()
+                    .map_or_else(|error| !error.to_string().contains("no other"), |()| true),
+                "{plain}: {off:?}"
+            );
+        }
+    }
+}
+
 /// A gRPC worker over TLS is refused at start-up, by name and with the
 /// reason, rather than at its first call.
 #[test]
@@ -2889,10 +3327,10 @@ fn test_validate_grpcs_worker_url_is_refused() {
     let error = ConfigValidator::validate(&config).expect_err("grpcs:// is refused");
     let text = error.to_string();
     assert!(
-        text.contains("grpcs:// workers are not supported"),
+        text.contains("grpcs:// workers are dialled under TLS"),
         "{text}"
     );
-    assert!(text.contains("use grpc://"), "{text}");
+    assert!(text.contains("--worker-peer-names"), "{text}");
 }
 
 #[test]

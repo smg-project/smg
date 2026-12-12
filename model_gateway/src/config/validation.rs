@@ -9,7 +9,11 @@ use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smg_worker::identity::url_door::listed_worker_url_refusal;
 use smg_worker::{
-    identity::{basic::ConnectionMode, endpoint::Endpoint, url_door::worker_url_refusal},
+    identity::{
+        basic::ConnectionMode,
+        endpoint::Endpoint,
+        url_door::{worker_url_refusal, worker_url_refusal_under, DoorSettings, UrlRefusal},
+    },
     load::monitor::LEAST_POLL_INTERVAL,
 };
 use tokio::sync::Semaphore;
@@ -253,7 +257,18 @@ fn require_at_least_one<T: Copy + Into<f64> + std::fmt::Display>(
 /// reservation keyed on the raw URL would never match the registered
 /// worker.
 pub fn validate_worker_url(url: &str) -> ConfigResult<()> {
-    match worker_url_refusal(url) {
+    door_answer(worker_url_refusal(url))
+}
+
+/// [`validate_worker_url`] under `door` in place of the settings the
+/// process's host stated: a start validates its configuration before it
+/// states them, and reads them from that configuration.
+fn validate_worker_url_under(url: &str, door: DoorSettings) -> ConfigResult<()> {
+    door_answer(worker_url_refusal_under(url, door))
+}
+
+fn door_answer(refusal: Option<UrlRefusal>) -> ConfigResult<()> {
+    match refusal {
         None => Ok(()),
         Some(refusal) => Err(ConfigError::invalid_value(
             "worker_url",
@@ -434,9 +449,10 @@ pub fn available_cpus() -> usize {
 pub(crate) struct ConfigValidator;
 impl ConfigValidator {
     /// The shapes of the routing part: the mode, the bounds, the policy, the
-    /// routing-key headers and the cache boundaries. A start's first checks.
-    fn validate_routing_shapes(config: &RouterConfig) -> ConfigResult<()> {
-        Self::validate_mode(&config.mode)?;
+    /// routing-key headers and the cache boundaries, with the worker URLs
+    /// asked at `door`. A start's first checks.
+    fn validate_routing_shapes(config: &RouterConfig, door: DoorSettings) -> ConfigResult<()> {
+        Self::validate_mode(&config.mode, door)?;
         if config.is_sglang_epd()
             && (config.enable_igw
                 || config.connection_mode != ConnectionMode::Grpc
@@ -500,7 +516,22 @@ impl ConfigValidator {
     /// environment. `--print-policy-spec` runs these alone, over a
     /// configuration that holds the routing part alone. None reads a file.
     pub(crate) fn validate_routing(config: &RouterConfig) -> ConfigResult<()> {
-        Self::validate_routing_shapes(config)?;
+        // The settings that dial `grpcs://` workers are files, which a
+        // start reads and this does not: a `grpcs://` worker passes here,
+        // and a start asks for the files. The switch is of the routing
+        // part, so under it a worker of another scheme is refused here as
+        // a start refuses it.
+        let door = DoorSettings {
+            grpcs: true,
+            tls_only: config.require_peer_tls,
+        };
+        Self::validate_routing_at(config, door)
+    }
+
+    /// [`Self::validate_routing`], with the worker URLs asked at `door`: a
+    /// start asks them at the door its own settings open.
+    fn validate_routing_at(config: &RouterConfig, door: DoorSettings) -> ConfigResult<()> {
+        Self::validate_routing_shapes(config, door)?;
         Self::validate_overload_thresholds(config)?;
         Self::validate_tenant_resolution(config)?;
         if let Some(discovery) = &config.discovery {
@@ -510,8 +541,9 @@ impl ConfigValidator {
     }
 
     pub(crate) fn validate(config: &RouterConfig) -> ConfigResult<()> {
+        Self::validate_peer_tls_switch(config, &|name| std::env::var(name).ok())?;
         // Refuses an unloaded spec path before validate_scheduler_beside_a_waiting_pair reads it.
-        Self::validate_routing(config)?;
+        Self::validate_routing_at(config, config.door_settings())?;
         Self::validate_server_settings(config)?;
         Self::validate_server_tls(config)?;
         Self::validate_cors_allowed_origins(config)?;
@@ -626,6 +658,20 @@ impl ConfigValidator {
                     reason: "--tls-client-auth requires --tls-client-ca-paths".to_string(),
                 });
             }
+        }
+        // The listener's peer rules are read from files and watched there:
+        // the certificate, the key and the client CA certificates by their
+        // paths, and a name to hold a client to. Rules set beside less
+        // would leave the listener under its other TLS settings, with no
+        // name and no serial checked.
+        if config.server_peer_rules.is_some() && config.listener_peer_tls().is_none() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "the peer rules of the HTTPS listener's clients need the listener's \
+                         certificate, its key and the client CA certificates as file paths \
+                         (--tls-cert-path, --tls-key-path, --tls-client-ca-paths) and a name \
+                         (--tls-client-peer-names)"
+                    .to_string(),
+            });
         }
         Ok(())
     }
@@ -1115,7 +1161,7 @@ impl ConfigValidator {
         Ok(())
     }
 
-    fn validate_mode(mode: &RoutingMode) -> ConfigResult<()> {
+    fn validate_mode(mode: &RoutingMode, door: DoorSettings) -> ConfigResult<()> {
         match mode {
             // Allow empty URLs to support dynamic worker addition
             // URLs will be validated if provided
@@ -1124,7 +1170,7 @@ impl ConfigValidator {
             | RoutingMode::Anthropic { worker_urls }
             | RoutingMode::Gemini { worker_urls } => {
                 if !worker_urls.is_empty() {
-                    Self::validate_urls(worker_urls)?;
+                    Self::validate_urls(worker_urls, door)?;
                 }
             }
             RoutingMode::PrefillDecode {
@@ -1135,9 +1181,9 @@ impl ConfigValidator {
             } => {
                 // Allow empty URLs even without service discovery to support dynamic worker addition
                 // URLs will be validated if provided
-                Self::validate_url_port_urls(prefill_urls)?;
+                Self::validate_url_port_urls(prefill_urls, door)?;
                 if !decode_urls.is_empty() {
-                    Self::validate_urls(decode_urls)?;
+                    Self::validate_urls(decode_urls, door)?;
                 }
                 Self::validate_bootstrap_ports(prefill_urls)?;
 
@@ -1157,11 +1203,11 @@ impl ConfigValidator {
                 decode_policy,
             } => {
                 for urls in [encode_urls, prefill_urls] {
-                    Self::validate_url_port_urls(urls)?;
+                    Self::validate_url_port_urls(urls, door)?;
                     Self::validate_bootstrap_ports(urls)?;
                 }
                 if !decode_urls.is_empty() {
-                    Self::validate_urls(decode_urls)?;
+                    Self::validate_urls(decode_urls, door)?;
                 }
                 if let Some(policy) = encode_policy {
                     Self::validate_policy(policy)?;
@@ -1178,9 +1224,12 @@ impl ConfigValidator {
         Ok(())
     }
 
-    fn validate_url_port_urls(urls: &[(String, Option<u16>)]) -> ConfigResult<()> {
+    fn validate_url_port_urls(
+        urls: &[(String, Option<u16>)],
+        door: DoorSettings,
+    ) -> ConfigResult<()> {
         urls.iter()
-            .try_for_each(|(url, _)| validate_worker_url(url))
+            .try_for_each(|(url, _)| validate_worker_url_under(url, door))
     }
 
     fn validate_bootstrap_ports(urls: &[(String, Option<u16>)]) -> ConfigResult<()> {
@@ -2098,6 +2147,132 @@ impl ConfigValidator {
         Ok(())
     }
 
+    /// What a gateway that requires peer TLS (`--require-peer-tls`) does
+    /// not start with. First, anything less than the peer rules at both of
+    /// its ends: the HTTPS listener's and the workers'. Then each feature
+    /// that carries request text outside the connections under those
+    /// rules: an external provider, MCP servers, a history backend that
+    /// stores what it is given outside the gateway, a media transport other
+    /// than inline (shared memory, the RDMA lane), and the cache-trace
+    /// response header as a process setting. Then three that take or send
+    /// request text by a way of their own: a controller's worker list
+    /// (its workers pass no worker URL door), the Gateway API listeners
+    /// (they take requests beside the HTTPS listener), and the RL proxy
+    /// (it calls a worker's control address over HTTP). A feature set by an
+    /// environment variable is refused as one set by a flag is: `env` reads
+    /// the process's variables. The mesh is refused where its settings are
+    /// read, beside the flags. A plaintext worker is refused by the worker
+    /// URL door, under the same switch.
+    pub(crate) fn validate_peer_tls_switch(
+        config: &RouterConfig,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> ConfigResult<()> {
+        if !config.require_peer_tls {
+            return Ok(());
+        }
+        let refuse = |reason: String| {
+            Err(ConfigError::IncompatibleConfig {
+                reason: format!("--require-peer-tls: {reason}"),
+            })
+        };
+        if config.worker_peer_tls().is_none() {
+            return refuse(
+                "the gateway's TLS settings for its workers are not all set: it needs \
+                 --client-cert-path, --client-key-path, --ca-cert-paths and --worker-peer-names"
+                    .to_string(),
+            );
+        }
+        if config.listener_peer_tls().is_none() {
+            return refuse(
+                "the peer rules of the HTTPS listener are not all set: it needs \
+                 --tls-cert-path, --tls-key-path, --tls-client-ca-paths and \
+                 --tls-client-peer-names"
+                    .to_string(),
+            );
+        }
+        // A variable counts as set by its value less the blanks around it,
+        // in lowercase: the readers of these settings take them so.
+        let set = |name: &str| {
+            env(name)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .filter(|value| !value.is_empty())
+        };
+        let switched_on =
+            |name: &str| set(name).is_some_and(|value| !matches!(value.as_str(), "0" | "false"));
+        let other_transport = |name: &str| set(name).is_some_and(|value| value != "inline");
+        #[cfg(feature = "gateway-api")]
+        let gateway_api = config.gateway_api.enabled;
+        #[cfg(not(feature = "gateway-api"))]
+        let gateway_api = false;
+        let carried_outside = [
+            (
+                matches!(
+                    config.mode,
+                    RoutingMode::OpenAI { .. }
+                        | RoutingMode::Anthropic { .. }
+                        | RoutingMode::Gemini { .. }
+                ),
+                "an external provider (the openai, anthropic and gemini modes)",
+            ),
+            (
+                config
+                    .mcp_config
+                    .as_ref()
+                    .is_some_and(|mcp| !mcp.servers.is_empty()),
+                "MCP servers (--mcp-config-path)",
+            ),
+            (
+                !matches!(
+                    config.history_backend,
+                    HistoryBackend::Memory | HistoryBackend::None
+                ),
+                "a history backend other than memory or none (--history-backend)",
+            ),
+            (
+                config
+                    .multimodal_tensor_transport
+                    .is_some_and(|mode| mode != TransportMode::Inline),
+                "a media transport other than inline (--multimodal-tensor-transport)",
+            ),
+            (
+                other_transport("SMG_MM_TENSOR_TRANSPORT")
+                    || other_transport("SMG_TOKENSPEED_MM_TENSOR_TRANSPORT"),
+                "a media transport other than inline (SMG_MM_TENSOR_TRANSPORT)",
+            ),
+            (config.mm_pixel_rdma, "the RDMA lane (--mm-pixel-rdma)"),
+            (
+                switched_on("SMG_MM_PIXEL_RDMA"),
+                "the RDMA lane (SMG_MM_PIXEL_RDMA)",
+            ),
+            (
+                config.rdma_listen_ip.is_some(),
+                "the RDMA lane (--rdma-listen-ip)",
+            ),
+            (
+                set("SMG_RDMA_LISTEN_IP").is_some(),
+                "the RDMA lane (SMG_RDMA_LISTEN_IP)",
+            ),
+            (
+                // Read as its own reader does: `1` and nothing else.
+                env("SMG_CACHE_TRACE_HEADER").as_deref() == Some("1"),
+                "the cache-trace response header (SMG_CACHE_TRACE_HEADER)",
+            ),
+            (
+                config.grand_central_address.is_some(),
+                "a controller's worker list (--grand-central-address)",
+            ),
+            (gateway_api, "the Gateway API listeners (--gateway-api)"),
+            (config.rl.enabled, "the RL proxy (--enable-rl)"),
+        ];
+        match carried_outside.iter().find(|(set, _)| *set) {
+            Some((_, feature)) => refuse(format!(
+                "the gateway cannot start with {feature}, which carries request text outside \
+                 the connections under the peer rules"
+            )),
+            None => Ok(()),
+        }
+    }
+
     fn validate_mtls(config: &RouterConfig) -> ConfigResult<()> {
         if let Some(identity) = &config.client_identity {
             if identity.is_empty() {
@@ -2305,9 +2480,9 @@ impl ConfigValidator {
         Self::validate_mtls(config)
     }
 
-    fn validate_urls(urls: &[String]) -> ConfigResult<()> {
+    fn validate_urls(urls: &[String], door: DoorSettings) -> ConfigResult<()> {
         for url in urls {
-            validate_worker_url(url)?;
+            validate_worker_url_under(url, door)?;
         }
         Ok(())
     }

@@ -4,15 +4,16 @@ use llm_multimodal::jpeg_turbo::TurboJpegPolicy;
 use openai_protocol::worker::{MmProcessingMode, TransportMode};
 use smg_grand_central::document::operator::{Format, SpecRejected, MAX_DOCUMENT_BYTES};
 use smg_mcp::McpConfig;
+use smg_peer_tls::Names;
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType};
 
 use super::{
     validation::ConfigValidator, AccessLogField, CircuitBreakerConfig, ConfigError, ConfigResult,
     DiscoveryConfig, GroupedDpSticky, HealthCheckConfig, HistoryBackend, KubernetesDiscoveryConfig,
-    MemoryConfig, MetricsConfig, OracleConfig, PdPairingMode, PdReadinessConfig, PolicyConfig,
-    PostgresConfig, RedisConfig, RetryConfig, RouterConfig, RoutingKeyOverrideConfig, RoutingMode,
-    ServerClientTlsConfig, TenantApiKeyEntry, TlsClientAuthMode, TokenizerCacheConfig, TraceConfig,
-    WorkerTlsCaSource,
+    MemoryConfig, MetricsConfig, OracleConfig, PdPairingMode, PdReadinessConfig, PeerRules,
+    PolicyConfig, PostgresConfig, RedisConfig, RetryConfig, RouterConfig, RoutingKeyOverrideConfig,
+    RoutingMode, ServerClientTlsConfig, TenantApiKeyEntry, TlsClientAuthMode, TokenizerCacheConfig,
+    TraceConfig, WorkerTlsCaSource,
 };
 use crate::worker_tls_reload::combine_client_identity_pem;
 
@@ -46,10 +47,12 @@ pub struct RouterConfigBuilder {
     client_cert_path: Option<String>,
     client_key_path: Option<String>,
     ca_cert_paths: Vec<String>,
+    worker_peer_rules: PeerRules,
     server_cert_path: Option<String>,
     server_key_path: Option<String>,
     server_client_ca_paths: Vec<String>,
     server_client_auth: Option<TlsClientAuthMode>,
+    server_peer_rules: PeerRules,
     mcp_config_path: Option<String>,
 }
 
@@ -1034,10 +1037,36 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Require TLS under the peer rules at both ends, and nothing beside it
+    /// (`RouterConfig::require_peer_tls`).
+    pub fn require_peer_tls(mut self, required: bool) -> Self {
+        self.config.require_peer_tls = required;
+        self
+    }
+
     /// Files read during build()
     pub fn add_ca_certificates<S: Into<String>>(mut self, ca_cert_paths: Vec<S>) -> Self {
         self.ca_cert_paths
             .extend(ca_cert_paths.into_iter().map(|p| p.into()));
+        self
+    }
+
+    /// The rules a `grpcs://` worker's certificate passes by, beside the CA
+    /// certificates: the URI names it may carry, and the files of the
+    /// serial numbers refused and taken. The names are read during build();
+    /// the two files are read at start-up and again whenever they change.
+    pub fn worker_peer_rules(
+        mut self,
+        names: Vec<impl Into<String>>,
+        deny_list_path: Option<impl Into<String>>,
+        allow_list_path: Option<impl Into<String>>,
+    ) -> Self {
+        add_peer_rules(
+            &mut self.worker_peer_rules,
+            names,
+            deny_list_path,
+            allow_list_path,
+        );
         self
     }
 
@@ -1068,6 +1097,26 @@ impl RouterConfigBuilder {
     /// Inbound client certificate verification mode (`required` or `optional`).
     pub fn maybe_server_client_auth(mut self, mode: Option<TlsClientAuthMode>) -> Self {
         self.server_client_auth = mode;
+        self
+    }
+
+    /// The peer rules of the HTTPS listener's clients, beside the client CA
+    /// certificates: the URI names a client's certificate may carry, and
+    /// the files of the serial numbers refused and taken. The names are
+    /// read during build(); the files are read at start-up and again
+    /// whenever they change.
+    pub fn server_peer_rules(
+        mut self,
+        names: Vec<impl Into<String>>,
+        deny_list_path: Option<impl Into<String>>,
+        allow_list_path: Option<impl Into<String>>,
+    ) -> Self {
+        add_peer_rules(
+            &mut self.server_peer_rules,
+            names,
+            deny_list_path,
+            allow_list_path,
+        );
         self
     }
 
@@ -1161,6 +1210,39 @@ impl RouterConfigBuilder {
             self.config.ca_certificates.push(cert);
         }
 
+        // The rules of `grpcs://` workers stand on the three files above:
+        // given without them, they would be read by nobody.
+        if self.worker_peer_rules != PeerRules::default() {
+            let mut missing = Vec::new();
+            if pair.is_none() {
+                missing.extend(["--client-cert-path", "--client-key-path"]);
+            }
+            if self.ca_cert_paths.is_empty() {
+                missing.push("--ca-cert-paths");
+            }
+            if self.worker_peer_rules.names.is_empty() {
+                missing.push("--worker-peer-names");
+            }
+            if !missing.is_empty() {
+                return Err(ConfigError::ValidationFailed {
+                    reason: format!(
+                        "--worker-peer-names, --worker-deny-list-path and \
+                         --worker-allow-list-path are the rules of grpcs:// workers, which \
+                         also need {}",
+                        missing.join(", ")
+                    ),
+                });
+            }
+            Names::one_of(&self.worker_peer_rules.names).map_err(|e| {
+                ConfigError::invalid_value(
+                    "worker_peer_names",
+                    self.worker_peer_rules.names.join(" "),
+                    e.to_string(),
+                )
+            })?;
+            tls_sources.peer_rules.clone_from(&self.worker_peer_rules);
+        }
+
         if tls_sources.client_cert_path.is_some()
             || tls_sources.client_key_path.is_some()
             || !tls_sources.ca_certs.is_empty()
@@ -1213,6 +1295,53 @@ impl RouterConfigBuilder {
                 reason: "--tls-client-auth requires --tls-client-ca-paths".to_string(),
             });
         }
+        self.read_server_peer_rules()
+    }
+
+    /// The peer rules of the HTTPS listener stand on its certificate, its
+    /// key and the client CA certificates, need a name to hold a client to,
+    /// and take no client without a certificate.
+    fn read_server_peer_rules(mut self) -> ConfigResult<Self> {
+        let rules = std::mem::take(&mut self.server_peer_rules);
+        if rules == PeerRules::default() {
+            return Ok(self);
+        }
+        let mut missing = Vec::new();
+        if self.config.server_cert_path.is_none() {
+            missing.push("--tls-cert-path, --tls-key-path");
+        }
+        if self.config.server_client_ca_paths().is_empty() {
+            missing.push("--tls-client-ca-paths");
+        }
+        if rules.names.is_empty() {
+            missing.push("--tls-client-peer-names");
+        }
+        if !missing.is_empty() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: format!(
+                    "--tls-client-peer-names, --tls-client-deny-list-path and \
+                     --tls-client-allow-list-path are the rules of the HTTPS listener's \
+                     clients, which also need {}",
+                    missing.join(", ")
+                ),
+            });
+        }
+        if self.server_client_auth == Some(TlsClientAuthMode::Optional) {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--tls-client-auth optional cannot be set with \
+                         --tls-client-peer-names: under the rules every client presents a \
+                         certificate"
+                    .to_string(),
+            });
+        }
+        Names::one_of(&rules.names).map_err(|e| {
+            ConfigError::invalid_value(
+                "tls_client_peer_names",
+                rules.names.join(" "),
+                e.to_string(),
+            )
+        })?;
+        self.config.server_peer_rules = Some(Box::new(rules));
         Ok(self)
     }
 
@@ -1284,6 +1413,19 @@ fn cert_and_key<'a>(
             reason: format!("Both {flags} must be specified together"),
         }),
     }
+}
+
+/// Adds the names of one end's peer rules to `rules`, and sets its two
+/// files of serial numbers.
+fn add_peer_rules(
+    rules: &mut PeerRules,
+    names: Vec<impl Into<String>>,
+    deny_list_path: Option<impl Into<String>>,
+    allow_list_path: Option<impl Into<String>>,
+) {
+    rules.names.extend(names.into_iter().map(Into::into));
+    rules.deny_list_path = deny_list_path.map(Into::into);
+    rules.allow_list_path = allow_list_path.map(Into::into);
 }
 
 fn read_file(path: &str, what: &str) -> ConfigResult<Vec<u8>> {

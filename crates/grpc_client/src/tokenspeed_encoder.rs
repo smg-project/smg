@@ -66,6 +66,9 @@ impl TokenSpeedEncoderClient {
     /// A new endpoint's pool is built under the cache lock, of channels that
     /// dial on their first call: built with the lock released, every request
     /// of a burst dialled a pool of its own and dropped it.
+    ///
+    /// The pool's channels are bound to no model here. A caller that knows
+    /// its worker's models uses [`Self::connect_cached_for`].
     #[expect(
         clippy::unused_async,
         reason = "a published signature: the body no longer waits"
@@ -73,19 +76,56 @@ impl TokenSpeedEncoderClient {
     pub async fn connect_cached(
         endpoint: &str,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::pooled(endpoint, None)
+    }
+
+    /// [`Self::connect_cached`] for a worker of `models`: the pool's
+    /// channels are bound to them ([`Channel::bind_models`]), as the
+    /// worker's engine client is. Under TLS an encoder whose certificate
+    /// names another model is then refused at the dial, before a request's
+    /// images reach it. A pool bound to other models, or to none, is bound
+    /// again here: the worker at an address may come to serve another model.
+    pub fn connect_cached_for(
+        endpoint: &str,
+        models: &[&str],
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::pooled(endpoint, Some(models))
+    }
+
+    fn pooled(
+        endpoint: &str,
+        models: Option<&[&str]>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         // Round-robin, so concurrent images spread across the pool's sockets.
         let pick = |pool: &[Channel]| {
             pool[ENCODE_CONN_CURSOR.fetch_add(1, Ordering::Relaxed) % pool.len()].clone()
+        };
+        // A pool is bound whole, under the cache lock: its first channel
+        // says what all of them are bound to.
+        let bind = |pool: &[Channel]| {
+            let Some(models) = models else {
+                return;
+            };
+            let bound = pool[0]
+                .bound_models()
+                .is_some_and(|bound| bound.iter().map(String::as_str).eq(models.iter().copied()));
+            if !bound {
+                for channel in pool {
+                    channel.bind_models(models.iter().copied());
+                }
+            }
         };
         let mut cache = channel_cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(pool) = cache.get(endpoint) {
+            bind(pool);
             return Ok(Self::from_channel(pick(pool)));
         }
         let pool = (0..ENCODE_CONNS_PER_ENDPOINT)
             .map(|_| Channel::unconnected(endpoint, DEFAULT_CONNECT_TIMEOUT))
             .collect::<Result<Vec<_>, _>>()?;
+        bind(&pool);
         debug!(
             "pooling {ENCODE_CONNS_PER_ENDPOINT} connections to the TokenSpeed encoder at {}, each dialled on its first call",
             pool[0].peer()

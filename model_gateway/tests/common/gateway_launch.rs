@@ -172,10 +172,23 @@ pub fn launch(args: &[&str], until: Until, log_path: &Path) -> Launch {
 /// up for a tenth of a second must not go unnoticed. The caller holds
 /// [`serial`] from the moment it picked the ports.
 pub fn launch_with(args: &[String], watch: &[u16], until: Until, log_path: &Path) -> Launch {
+    launch_in(args, &[], watch, until, log_path)
+}
+
+/// [`launch_with`], the gateway's environment holding `variables` beside
+/// the test's own.
+pub fn launch_in(
+    args: &[String],
+    variables: &[(&str, &str)],
+    watch: &[u16],
+    until: Until,
+    log_path: &Path,
+) -> Launch {
     let log = File::create(log_path).expect("log file");
     let mut child = Command::new(env!("CARGO_BIN_EXE_smg"))
         .args(args)
         .env_remove("RUST_LOG")
+        .envs(variables.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone().expect("log handle")))
         .stderr(Stdio::from(log))

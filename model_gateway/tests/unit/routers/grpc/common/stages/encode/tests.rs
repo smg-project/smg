@@ -409,7 +409,8 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         ("a declined request", declining),
     ] {
         let sent =
-            send_tokenspeed_encode_rpc(with_secrets(port), request(), CountAtSend::default()).await;
+            send_tokenspeed_encode_rpc(with_secrets(port), &[], request(), CountAtSend::default())
+                .await;
         failures.push((what, port, sent.expect_err(what)));
     }
     for (what, port, mode) in [
@@ -458,6 +459,7 @@ async fn encode_sends_that_meet_a_new_endpoint_together_share_its_pool() {
             Duration::from_millis(200),
             send_tokenspeed_encode_rpc(
                 endpoint.clone(),
+                &[],
                 tokenspeed_encoder::EncodeRequest::default(),
                 CountAtSend::default(),
             ),

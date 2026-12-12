@@ -132,6 +132,38 @@ fn the_banner_names_the_spec_where_one_decides() {
     }
 }
 
+/// `--print-policy-spec` reads the routing part of a line as a start
+/// checks it, and reads no file. The settings that dial `grpcs://` workers
+/// are files, so the print takes a `grpcs://` worker without them, where
+/// it once refused every such line. `--require-peer-tls` is on the line
+/// itself: under it the print refuses a worker of another scheme, as a
+/// start does.
+#[test]
+fn the_print_takes_a_grpcs_worker_and_under_the_switch_no_other() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let grpcs = ["--worker-urls", "grpcs://worker:50051"];
+    let plain = ["--worker-urls", "grpc://worker:50051"];
+    let switch = ["--require-peer-tls"];
+
+    for flags in [&grpcs[..], &[&grpcs[..], &switch[..]].concat(), &plain[..]] {
+        if let Err(refused) = routed(&line(flags)) {
+            panic!("{flags:?}: {refused}");
+        }
+    }
+    let Err(refused) = routed(&line(&[&plain[..], &switch[..]].concat())) else {
+        panic!("a plain worker is printed under the switch");
+    };
+    assert!(
+        refused.contains("it takes grpcs:// workers and no other"),
+        "{refused}"
+    );
+}
+
 /// `--grand-central-address` reaches the router configuration as it was
 /// typed, and a line without it puts the gateway under no controller. The
 /// binary refuses the address beside the switch off and beside a worker

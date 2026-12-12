@@ -356,6 +356,7 @@ pub(crate) mod testing {
             health_endpoint: "/health".to_string(),
             zmq_startup_timeout_secs: DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
             request_timeout_secs: 30,
+            tls_only: false,
         }
     }
 

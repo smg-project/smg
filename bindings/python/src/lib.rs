@@ -709,6 +709,7 @@ struct Router {
     remove_unhealthy_workers: Option<bool>,
     request_id_headers: Option<Vec<String>>,
     request_timeout_secs: u64,
+    require_peer_tls: bool,
     retry_backoff_multiplier: f32,
     retry_initial_backoff_ms: u64,
     retry_jitter_factor: f32,
@@ -745,8 +746,11 @@ struct Router {
     tenant_rate_limit_config: Option<String>,
     tenant_rate_limit_enabled: bool,
     tenant_token_metrics_enabled: bool,
+    tls_client_allow_list_path: Option<String>,
     tls_client_auth: Option<String>,
     tls_client_ca_paths: Vec<String>,
+    tls_client_deny_list_path: Option<String>,
+    tls_client_peer_names: Vec<String>,
     tokenizer_cache_enable_l0: bool,
     tokenizer_cache_enable_l1: bool,
     tokenizer_cache_l0_max_entries: usize,
@@ -760,10 +764,13 @@ struct Router {
     upstream_pool_idle_timeout_secs: u64,
     webrtc_bind_addr: Option<String>,
     webrtc_stun_server: Option<String>,
+    worker_allow_list_path: Option<String>,
+    worker_deny_list_path: Option<String>,
     worker_overload_protection: bool,
     worker_overload_shed: bool,
     worker_overload_token_usage: Option<f64>,
     worker_overload_waiting_requests: Option<usize>,
+    worker_peer_names: Vec<String>,
     worker_ports_annotation: String,
     worker_stale_secs: u64,
     worker_stall_secs: u64,
@@ -1126,7 +1133,8 @@ impl Router {
         })
     }
 
-    /// The routing settings shared by startup and policy printing. No files are read here.
+    /// The routing settings shared by startup and policy printing. `require_peer_tls` is one
+    /// of them: it says what worker URLs pass. No files are read here.
     fn routing_part(&self) -> config::ConfigResult<config::RouterConfigBuilder> {
         use config::{
             DiscoveryConfig, KubernetesDiscoveryConfig, PolicyConfig as ConfigPolicyConfig,
@@ -1337,7 +1345,8 @@ impl Router {
                     .parse_assignment_mode(config::ManualAssignmentMode::Delegate)?,
                 headers: self.routing_key_headers.clone(),
             })
-            .dp_minimum_tokens_scheduler(self.dp_minimum_tokens_scheduler))
+            .dp_minimum_tokens_scheduler(self.dp_minimum_tokens_scheduler)
+            .require_peer_tls(self.require_peer_tls))
     }
 
     /// Convert Python settings through the shared validating configuration builder.
@@ -1644,6 +1653,11 @@ impl Router {
                 self.client_key_path.as_ref(),
             )
             .add_ca_certificates(self.ca_cert_paths.clone())
+            .worker_peer_rules(
+                self.worker_peer_names.clone(),
+                self.worker_deny_list_path.as_ref(),
+                self.worker_allow_list_path.as_ref(),
+            )
             .maybe_server_cert_and_key(
                 self.server_cert_path.as_ref(),
                 self.server_key_path.as_ref(),
@@ -1654,6 +1668,11 @@ impl Router {
                     .as_deref()
                     .map(str::parse)
                     .transpose()?,
+            )
+            .server_peer_rules(
+                self.tls_client_peer_names.clone(),
+                self.tls_client_deny_list_path.as_ref(),
+                self.tls_client_allow_list_path.as_ref(),
             )
             .build()
     }
@@ -1846,6 +1865,7 @@ impl Router {
         remove_unhealthy_workers = None,
         request_id_headers = None,
         request_timeout_secs = 1800,
+        require_peer_tls = false,
         retry_backoff_multiplier = 1.5,
         retry_initial_backoff_ms = 50,
         retry_jitter_factor = 0.2,
@@ -1880,8 +1900,11 @@ impl Router {
         tenant_rate_limit_config = None,
         tenant_rate_limit_enabled = false,
         tenant_token_metrics_enabled = false,
+        tls_client_allow_list_path = None,
         tls_client_auth = None,
         tls_client_ca_paths = vec![],
+        tls_client_deny_list_path = None,
+        tls_client_peer_names = vec![],
         tokenizer_cache_enable_l0 = false,
         tokenizer_cache_enable_l1 = false,
         tokenizer_cache_l0_max_entries = 10000,
@@ -1895,10 +1918,13 @@ impl Router {
         upstream_pool_idle_timeout_secs = 3,
         webrtc_bind_addr = None,
         webrtc_stun_server = None,
+        worker_allow_list_path = None,
+        worker_deny_list_path = None,
         worker_overload_protection = true,
         worker_overload_shed = false,
         worker_overload_token_usage = Some(0.8),
         worker_overload_waiting_requests = Some(8),
+        worker_peer_names = vec![],
         worker_ports_annotation = String::from("smg.ai/worker-ports"),
         worker_stale_secs = 15,
         worker_stall_secs = 2,
@@ -2098,6 +2124,7 @@ impl Router {
         remove_unhealthy_workers: Option<bool>,
         request_id_headers: Option<Vec<String>>,
         request_timeout_secs: u64,
+        require_peer_tls: bool,
         retry_backoff_multiplier: f32,
         retry_initial_backoff_ms: u64,
         retry_jitter_factor: f32,
@@ -2132,8 +2159,11 @@ impl Router {
         tenant_rate_limit_config: Option<String>,
         tenant_rate_limit_enabled: bool,
         tenant_token_metrics_enabled: bool,
+        tls_client_allow_list_path: Option<String>,
         tls_client_auth: Option<String>,
         tls_client_ca_paths: Vec<String>,
+        tls_client_deny_list_path: Option<String>,
+        tls_client_peer_names: Vec<String>,
         tokenizer_cache_enable_l0: bool,
         tokenizer_cache_enable_l1: bool,
         tokenizer_cache_l0_max_entries: usize,
@@ -2147,10 +2177,13 @@ impl Router {
         upstream_pool_idle_timeout_secs: u64,
         webrtc_bind_addr: Option<String>,
         webrtc_stun_server: Option<String>,
+        worker_allow_list_path: Option<String>,
+        worker_deny_list_path: Option<String>,
         worker_overload_protection: bool,
         worker_overload_shed: bool,
         worker_overload_token_usage: Option<f64>,
         worker_overload_waiting_requests: Option<usize>,
+        worker_peer_names: Vec<String>,
         worker_ports_annotation: String,
         worker_stale_secs: u64,
         worker_stall_secs: u64,
@@ -2415,6 +2448,7 @@ impl Router {
             remove_unhealthy_workers,
             request_id_headers,
             request_timeout_secs,
+            require_peer_tls,
             retry_backoff_multiplier,
             retry_initial_backoff_ms,
             retry_jitter_factor,
@@ -2449,8 +2483,11 @@ impl Router {
             tenant_rate_limit_config,
             tenant_rate_limit_enabled,
             tenant_token_metrics_enabled,
+            tls_client_allow_list_path,
             tls_client_auth,
             tls_client_ca_paths,
+            tls_client_deny_list_path,
+            tls_client_peer_names,
             tokenizer_cache_enable_l0,
             tokenizer_cache_enable_l1,
             tokenizer_cache_l0_max_entries,
@@ -2464,10 +2501,13 @@ impl Router {
             upstream_pool_idle_timeout_secs,
             webrtc_bind_addr,
             webrtc_stun_server,
+            worker_allow_list_path,
+            worker_deny_list_path,
             worker_overload_protection,
             worker_overload_shed,
             worker_overload_token_usage,
             worker_overload_waiting_requests,
+            worker_peer_names,
             worker_ports_annotation,
             worker_stale_secs,
             worker_stall_secs,

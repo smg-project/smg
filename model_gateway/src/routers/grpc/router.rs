@@ -173,6 +173,7 @@ impl GrpcRouter {
         )
         .with_request_timeout(request_timeout)
         .with_grouped_dp_sticky(grouped_dp_sticky)
+        .with_trace_header(!ctx.router_config.require_peer_tls)
         .with_prepared_input(ctx.router_config.is_sglang_epd());
 
         // Present in every mode: chat/generate, messages, completion.

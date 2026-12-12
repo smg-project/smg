@@ -28,6 +28,9 @@ jobs:
             path: crates/workflow
           - crate: kv-index
             path: crates/kv_index
+          # No internal dependency; the gRPC client of tier 3 depends on it.
+          - crate: smg-peer-tls
+            path: crates/peer_tls
     steps:
       - name: Refuse a release candidate
         shell: bash

@@ -2009,6 +2009,14 @@ pub(crate) fn failure_from(
     if candidates.is_empty() {
         return PlacementFailure::NoCandidates;
     }
+    // Read here alone, where a placement placed nobody: the read is of each
+    // worker's connection, and no routing decision pays for it.
+    if candidates
+        .iter()
+        .all(|worker| worker.peer_refusal().is_some())
+    {
+        return PlacementFailure::Refused(no_trusted_workers(model_id));
+    }
     if let Some(shed) = overload::shed_if_all_overloaded(candidates, model_id, shedding) {
         return PlacementFailure::AllOverloaded(shed);
     }
@@ -2023,6 +2031,10 @@ pub(crate) const NO_AVAILABLE_WORKERS_RETRY_AFTER_SECS: u32 = 1;
 /// The client-visible code of [`no_available_workers`], which the loggers
 /// downstream recognise the refusal by.
 pub(crate) const NO_AVAILABLE_WORKERS_CODE: &str = "no_available_workers";
+
+/// The client-visible code of [`no_trusted_workers`], which the loggers
+/// downstream recognise the refusal by.
+pub(crate) const NO_TRUSTED_WORKERS_CODE: &str = "no_trusted_workers";
 
 /// The client-visible code of the refusal for a model whose registered
 /// workers include none that processes media references, under a placement
@@ -2059,16 +2071,33 @@ pub(crate) fn no_available_workers_because(
     message: impl Into<String>,
     reason: impl Into<String>,
 ) -> Response {
-    let mut response = error::service_unavailable(NO_AVAILABLE_WORKERS_CODE, message.into());
-    response
-        .extensions_mut()
-        .insert(RefusalReason(reason.into()));
+    paced_pool_refusal(NO_AVAILABLE_WORKERS_CODE, message.into(), reason.into())
+}
+
+/// A pool's 503 under `code`: terminal for the retry layer and paced by
+/// the pool's `Retry-After`, with `reason` on the line.
+fn paced_pool_refusal(code: &'static str, message: String, reason: String) -> Response {
+    let mut response = error::service_unavailable(code, message);
+    response.extensions_mut().insert(RefusalReason(reason));
     mark_non_retryable(&mut response);
     response.headers_mut().insert(
         RETRY_AFTER,
         HeaderValue::from(NO_AVAILABLE_WORKERS_RETRY_AFTER_SECS),
     );
     response
+}
+
+/// The 503 for a pool whose every worker the gateway refuses by its
+/// certificate (`Worker::peer_refusal`): the trust roots, the serial lists
+/// or the names of `grpcs://` workers turn each of them away, or a worker's
+/// certificate names another model. Its own code, apart from
+/// [`no_available_workers`]: the workers may be up, and what clears the
+/// refusal is a change of the rules' files or a new certificate, not a
+/// worker's recovery. Terminal for the retry layer and paced by the same
+/// `Retry-After`, as the pool's other 503 is.
+pub(crate) fn no_trusted_workers(model_id: &str) -> Response {
+    let message = format!("No trusted workers for model '{model_id}'");
+    paced_pool_refusal(NO_TRUSTED_WORKERS_CODE, message.clone(), message)
 }
 
 /// The 503 for a model whose registered workers include none that processes
@@ -2669,6 +2698,12 @@ static NO_AVAILABLE_WORKERS_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
     REFUSAL_LOG_MODELS,
 );
 
+static NO_TRUSTED_WORKERS_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
+    REFUSAL_LINES_PER_SECOND,
+    Duration::from_secs(1),
+    REFUSAL_LOG_MODELS,
+);
+
 static MODEL_NOT_FOUND_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
     REFUSAL_LINES_PER_SECOND,
     Duration::from_secs(1),
@@ -2703,6 +2738,9 @@ pub(crate) struct RefusalSite<'a> {
 #[derive(Clone, Copy)]
 enum Refusal {
     NoAvailableWorkers,
+    /// Every worker of the model is refused by its certificate
+    /// ([`no_trusted_workers`]): keyed and capped like the pool's other 503.
+    NoTrustedWorkers,
     ModelNotFound,
     /// The model's workers process no media references, under a placement
     /// that forwards them ([`no_media_ref_capable_worker`]): a configuration
@@ -2719,6 +2757,7 @@ impl Refusal {
     fn of(response: &Response) -> Option<Self> {
         match error::extract_error_code_from_response(response) {
             NO_AVAILABLE_WORKERS_CODE => Some(Self::NoAvailableWorkers),
+            NO_TRUSTED_WORKERS_CODE => Some(Self::NoTrustedWorkers),
             MODEL_NOT_FOUND_CODE => Some(Self::ModelNotFound),
             NO_MEDIA_REF_CAPABLE_WORKER_CODE => Some(Self::NoMediaRefCapableWorker),
             NO_PLAN_BOUND_CODE => Some(Self::NoPlanBound),
@@ -2729,6 +2768,7 @@ impl Refusal {
     fn throttle(self) -> &'static KeyedLogThrottle {
         match self {
             Self::NoAvailableWorkers => &NO_AVAILABLE_WORKERS_LOG,
+            Self::NoTrustedWorkers => &NO_TRUSTED_WORKERS_LOG,
             Self::ModelNotFound => &MODEL_NOT_FOUND_LOG,
             Self::NoMediaRefCapableWorker => &NO_MEDIA_REF_CAPABLE_WORKER_LOG,
             Self::NoPlanBound => &NO_PLAN_BOUND_LOG,
@@ -2738,6 +2778,7 @@ impl Refusal {
     fn message(self) -> &'static str {
         match self {
             Self::NoAvailableWorkers => "No available workers for model",
+            Self::NoTrustedWorkers => "No trusted workers for model",
             Self::ModelNotFound => "No worker serves model",
             Self::NoMediaRefCapableWorker => "No worker processes media references for model",
             Self::NoPlanBound => "No plan of the policy spec in force for model",
@@ -2756,12 +2797,16 @@ impl Refusal {
     /// shares one allowance with every other such name, for the same reason.
     fn key(self, model_id: &str, registered: bool) -> &str {
         match self {
-            Self::NoAvailableWorkers | Self::NoMediaRefCapableWorker | Self::NoPlanBound
+            Self::NoAvailableWorkers
+            | Self::NoTrustedWorkers
+            | Self::NoMediaRefCapableWorker
+            | Self::NoPlanBound
                 if registered =>
             {
                 model_id
             }
             Self::NoAvailableWorkers
+            | Self::NoTrustedWorkers
             | Self::NoMediaRefCapableWorker
             | Self::NoPlanBound
             | Self::ModelNotFound => "",
@@ -2830,7 +2875,10 @@ pub(crate) fn report_refusal_under(
     // pool lookup per role, no walk over the workers; the 404 needs none.
     let registered = matches!(
         kind,
-        Refusal::NoAvailableWorkers | Refusal::NoMediaRefCapableWorker | Refusal::NoPlanBound
+        Refusal::NoAvailableWorkers
+            | Refusal::NoTrustedWorkers
+            | Refusal::NoMediaRefCapableWorker
+            | Refusal::NoPlanBound
     ) && site
         .pools
         .iter()

@@ -2,9 +2,11 @@
 //! resolves to in turn, under its share of the connect timeout; nodelay and
 //! the TCP keep-alive flag set, the idle time the kernel's), the HTTP/2
 //! handshake with the channel's profile, and the one task that drives the
-//! socket and keeps the connection alive with pings. `connect_io` takes any
-//! socket, so a TLS connector would slot in under it without touching the
-//! calls.
+//! socket and keeps the connection alive with pings. An `https://` origin
+//! gets a TLS handshake between the two, under the same connect timeout, and
+//! its connection is closed by this side when its peer no longer passes the
+//! rules it was dialled under. `connect_io` takes any socket, so the calls
+//! do not know which they ride.
 
 use std::{
     fmt,
@@ -13,7 +15,7 @@ use std::{
     pin::pin,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     task::{Context, Poll, Wake, Waker},
     time::Duration,
@@ -23,6 +25,7 @@ use h2::{
     client::{self, SendRequest},
     Ping, PingPong,
 };
+use smg_peer_tls::{refusal_of, Connector, Live, Peer, Refusal, Standing};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -31,7 +34,7 @@ use tokio::{
 use tonic::codegen::{http::Uri, Bytes};
 use tracing::{debug, info, warn};
 
-use super::{keep_alive_timeout_status, BoxError};
+use super::{keep_alive_timeout_status, peer_refused_status, BoxError, ALPN_H2};
 
 /// HTTP/2 keepalive: a ping every 30 seconds, answered within 10. The
 /// interval is bounded from below by the engines' gRPC servers, not by how
@@ -108,17 +111,50 @@ pub(super) struct Connection {
     pub(super) end: Arc<End>,
 }
 
+impl Connection {
+    /// Why this side refuses the connection's peer, once it does: the
+    /// rules changed under the connection. The reload that refused the peer
+    /// wrote the answer before it returned, so no call that asks after it
+    /// starts on the connection, whether or not the connection's task has
+    /// dropped it yet.
+    pub(super) fn refused(&self) -> Option<Refusal> {
+        self.end.standing.as_ref().and_then(Standing::refusal)
+    }
+
+    /// Whether the connection takes no new call: this side refuses its
+    /// peer, or the connection is retired. A retired one was opened with a
+    /// certificate that ran out of date, or that this side has replaced
+    /// with another. It serves the calls it has to their end, and a new
+    /// call dials: the handshake of that dial shows the certificates the
+    /// two sides hold now.
+    pub(super) fn retired(&self) -> bool {
+        self.end.standing.as_ref().is_some_and(Standing::is_retired)
+    }
+}
+
 /// How a connection ended, as the calls on it read their failures. h2
 /// reports a connection that went away as an I/O error with no frame
 /// reason, the same whether the socket failed under the call or this side
-/// dropped the connection at the keep-alive timeout; the difference is
-/// recorded here.
+/// dropped the connection, at the keep-alive timeout or for a peer that no
+/// longer passes its rules; the difference is recorded here.
 #[derive(Debug, Default)]
 pub(super) struct End {
     keep_alive_timed_out: AtomicBool,
+    /// Why this side closed the connection for its peer, once it has.
+    refused: OnceLock<Refusal>,
+    /// The peer as its certificate names it, on a connection under TLS.
+    pub(super) peer: Option<Arc<Peer>>,
+    /// Whether that peer still passes the rules, as their last reload left
+    /// it: read by the calls, ahead of the connection's task.
+    standing: Option<Standing>,
 }
 
 impl End {
+    /// Why this side closed the connection for its peer, when it has.
+    pub(super) fn refused(&self) -> Option<Refusal> {
+        self.refused.get().copied()
+    }
+
     /// The error a call reports for `error`, an h2 fault on this connection.
     /// A fault with a frame reason (a GOAWAY, a stream reset, a protocol
     /// error) is h2's own error, so tonic picks the gRPC code from the
@@ -127,10 +163,15 @@ impl End {
     /// channel gave it) and keeps the h2 error as its source, for
     /// `is_transport_failure`; when it was this side that ended the
     /// connection, at the keep-alive timeout, it is `UNAVAILABLE`
-    /// "keep-alive timed out", the answer tonic gave that case.
+    /// "keep-alive timed out", the answer tonic gave that case; when this
+    /// side closed it for its peer, `UNAVAILABLE` with the reason
+    /// ([`super::peer_refusal`] reads it).
     pub(super) fn failure(&self, error: h2::Error) -> BoxError {
         if error.reason().is_some() {
             return Box::new(error);
+        }
+        if let Some(refusal) = self.refused() {
+            return Box::new(peer_refused_status(refusal));
         }
         if self.keep_alive_timed_out.load(Ordering::Acquire) {
             return Box::new(keep_alive_timeout_status());
@@ -178,6 +219,9 @@ impl std::error::Error for KeepAliveTimeout {}
 pub(super) struct DialFailure {
     with_peer: String,
     without_peer: String,
+    /// The reason, when the dial failed because this side refused the peer
+    /// at the TLS handshake.
+    refusal: Option<Refusal>,
 }
 
 impl DialFailure {
@@ -188,6 +232,44 @@ impl DialFailure {
             Self {
                 with_peer: format!("{peer}: {error}"),
                 without_peer: error.to_string(),
+                refusal: None,
+            },
+        )
+    }
+
+    /// The TLS handshake with `peer` failed with `error`. This side's
+    /// refusal of the peer reads by its reason; any other failure (the
+    /// peer's alert, a socket that closed) in the handshake's own words.
+    fn handshake(peer: &dyn fmt::Display, error: &io::Error) -> io::Error {
+        let refusal = refusal_of(error);
+        let without_peer = match refusal {
+            Some(refusal) => refusal.to_string(),
+            None => format!("the TLS handshake failed: {error}"),
+        };
+        io::Error::new(
+            error.kind(),
+            Self {
+                with_peer: format!("{peer}: {without_peer}"),
+                without_peer,
+                refusal,
+            },
+        )
+    }
+
+    /// The certificate of `peer` passes the rules and names `model`, which
+    /// is none of the models the channel is bound to
+    /// ([`Channel::bind_models`](super::Channel::bind_models)): the name is
+    /// another worker's.
+    pub(super) fn other_model(peer: &dyn fmt::Display, model: &str) -> io::Error {
+        let refusal = Refusal::WrongName;
+        let without_peer =
+            format!("{refusal}: its certificate names the model {model:?}, not this worker's");
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            Self {
+                with_peer: format!("{peer}: {without_peer}"),
+                without_peer,
+                refusal: Some(refusal),
             },
         )
     }
@@ -199,6 +281,7 @@ impl DialFailure {
             Self {
                 with_peer: format!("no connection to {peer} within {within:?}"),
                 without_peer: format!("no connection within {within:?}"),
+                refusal: None,
             },
         )
     }
@@ -210,6 +293,7 @@ impl DialFailure {
             Self {
                 with_peer: format!("{host} resolves to no address"),
                 without_peer: "the host resolves to no address".to_owned(),
+                refusal: None,
             },
         )
     }
@@ -234,6 +318,7 @@ impl DialFailure {
             Self {
                 with_peer: text.clone(),
                 without_peer: text,
+                refusal: None,
             }
         })
     }
@@ -241,6 +326,11 @@ impl DialFailure {
     /// The failure as the dial worded it, less the peer's address.
     pub(super) fn without_peer(&self) -> &str {
         &self.without_peer
+    }
+
+    /// Why this side refused the peer, when that is what failed the dial.
+    pub(super) fn refusal(&self) -> Option<Refusal> {
+        self.refusal
     }
 }
 
@@ -253,10 +343,14 @@ impl fmt::Display for DialFailure {
 impl std::error::Error for DialFailure {}
 
 /// A connection to `origin`, dialled under `connect_timeout`: the TCP
-/// connect, the handshake, the connection's task started.
+/// connect, with `tls` the TLS handshake under the same timeout (it waits
+/// for the peer, so a peer that takes the connection and says nothing costs
+/// the timeout and no more), the HTTP/2 handshake, the connection's task
+/// started.
 pub(super) async fn connect(
     origin: &Uri,
     connect_timeout: Duration,
+    tls: Option<&Connector>,
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
     // takes the address inside them (the request's `:authority` keeps the
@@ -266,12 +360,31 @@ pub(super) async fn connect(
         .unwrap_or_default()
         .trim_start_matches('[')
         .trim_end_matches(']');
-    let port = origin.port_u16().unwrap_or(80);
+    let port = super::port_of(origin);
     let peer = super::peer_of(origin);
-    let socket = tokio::time::timeout(connect_timeout, connect_tcp(host, port, connect_timeout))
-        .await
-        .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
-    connect_io(socket, peer).await
+    let Some(tls) = tls else {
+        let socket =
+            tokio::time::timeout(connect_timeout, connect_tcp(host, port, connect_timeout))
+                .await
+                .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
+        return connect_io(socket, peer, None).await;
+    };
+    let (stream, live) = tokio::time::timeout(connect_timeout, async {
+        let socket = connect_tcp(host, port, connect_timeout).await?;
+        tls.connect(socket)
+            .await
+            .map_err(|e| DialFailure::handshake(&peer, &e))
+    })
+    .await
+    .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
+    if stream.get_ref().1.alpn_protocol() != Some(ALPN_H2) {
+        let no_h2 = io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the TLS handshake agreed on no HTTP/2 (ALPN h2)",
+        );
+        return Err(DialFailure::at(&peer, &no_h2).into());
+    }
+    connect_io(stream, peer, Some(live)).await
 }
 
 /// The TCP connection to `host:port` within `within`: each address the host
@@ -325,8 +438,15 @@ async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpS
 
 /// `io` as a connection of the channel's profile: the handshake, then one
 /// task for the connection's socket and keep-alive pings, for as long as it
-/// lives. Generic over the socket: a TLS stream would enter here.
-pub(super) async fn connect_io<IO>(io: IO, peer: String) -> Result<Connection, BoxError>
+/// lives. Generic over the socket: a plain one, or a TLS stream with `live`,
+/// its place on the list of connections that are checked again when the
+/// rules change. The task holds `live`, so the connection leaves the list
+/// when it ends.
+pub(super) async fn connect_io<IO>(
+    io: IO,
+    peer: String,
+    live: Option<Live>,
+) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -334,22 +454,58 @@ where
     let pings = driver
         .ping_pong()
         .ok_or("the connection handed out no ping handle")?;
-    let end = Arc::new(End::default());
+    let end = Arc::new(End {
+        peer: live.as_ref().map(|live| Arc::new(live.peer().clone())),
+        standing: live.as_ref().map(Live::standing),
+        ..End::default()
+    });
     let ended = Arc::clone(&end);
     #[expect(
         clippy::disallowed_methods,
         reason = "the connection's task lives as long as the connection, not as long as a request"
     )]
     tokio::spawn(async move {
-        match drive(driver, pings, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, &ended).await {
+        let driven = drive(driver, pings, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, &ended);
+        match until_refused(driven, live.as_ref(), &ended).await {
             Ok(()) => debug!("the connection to {peer} closed"),
-            Err(e) if ended.keep_alive_timed_out.load(Ordering::Acquire) => {
+            Err(e)
+                if ended.keep_alive_timed_out.load(Ordering::Acquire)
+                    || ended.refused().is_some() =>
+            {
                 warn!("the connection to {peer} was dropped: {e}");
             }
             Err(e) => info!("the connection to {peer} ended: {e}"),
         }
     });
     Ok(Connection { requests, end })
+}
+
+/// `driven`, a connection's task, to its end, or to the moment the peer of
+/// `live` no longer passes the rules: a new deny list holds its serial, a
+/// new allow list does not, the files stopped reading, or its certificate
+/// ran out of date and the connection outlived the time its calls had to
+/// finish. The connection is dropped then, which closes its socket and
+/// fails its calls, and `end` holds the reason first, so each of those
+/// calls reads it.
+pub(super) async fn until_refused(
+    driven: impl Future<Output = Result<(), BoxError>>,
+    live: Option<&Live>,
+    end: &End,
+) -> Result<(), BoxError> {
+    let Some(live) = live else {
+        return driven.await;
+    };
+    let mut driven = pin!(driven);
+    let refused = async {
+        let refusal = live.refused().await;
+        // The first reason stays: a connection is refused once.
+        let _ = end.refused.set(refusal);
+        refusal
+    };
+    tokio::select! {
+        ended = &mut driven => ended,
+        refusal = refused => Err(Box::new(refusal)),
+    }
 }
 
 /// The HTTP/2 handshake over `io` with the given receive windows and the

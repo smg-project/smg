@@ -50,6 +50,7 @@ use rustls::{
     RootCertStore, ServerConfig,
 };
 use sha2::{Digest, Sha256};
+use smg_peer_tls::{Acceptor, Live, Names, PeerTrust};
 use smg_service_discovery::fs_watch::notify;
 use tokio::{
     net::TcpListener as TokioTcpListener,
@@ -57,6 +58,7 @@ use tokio::{
     task::{self, JoinSet},
     time,
 };
+use tokio_util::either::Either as EitherStream;
 use tower::Service;
 use tracing::{error, info, warn};
 
@@ -301,12 +303,54 @@ pub(crate) struct ListenerTlsState {
     pub(crate) rustls_config: RustlsConfig,
     pub(crate) active_validation: ActiveValidation,
     pub(crate) client_auth: Option<TlsClientAuthMode>,
+    /// The peer rules of the listener's clients, where they are set: each
+    /// connection is listed under them, and closed when its client passes
+    /// them no more.
+    pub(crate) peer_rules: Option<Acceptor>,
 }
 
 /// Startup TLS runtime state built from [`RouterConfig`].
 pub(crate) struct PreparedServerTls {
     pub(crate) listener: ListenerTlsState,
     pub(crate) reloader: Option<Arc<TlsReloader>>,
+    /// The files of the listener's peer rules, where they are set. Their
+    /// watch reads them again when they change, with no setting to ask for
+    /// it: the lists are how a client is turned away while the gateway
+    /// serves.
+    pub(crate) peer_trust: Option<PeerTrust>,
+}
+
+/// The protocols of the HTTPS listener, in its order of choice.
+const LISTENER_ALPN: &[&[u8]] = &[b"h2", b"http/1.1"];
+
+/// The listener under the peer rules of `config`, where they are set: its
+/// certificate, the trust roots and the two lists come from the files, read
+/// here and again whenever they change, and a client passes by its chain,
+/// its serial number and its URI name. TLS 1.3 alone, with no session to
+/// resume.
+fn build_peer_rule_listener(config: &RouterConfig) -> Result<Option<PreparedServerTls>, String> {
+    let Some(settings) = config.listener_peer_tls() else {
+        return Ok(None);
+    };
+    let names = Names::one_of(&settings.names)
+        .map_err(|error| format!("--tls-client-peer-names: {error}"))?;
+    let trust = PeerTrust::load(settings.files)
+        .map_err(|error| format!("the TLS files of the HTTPS listener: {error}"))?;
+    let acceptor = trust
+        .acceptor(names, LISTENER_ALPN)
+        .map_err(|error| format!("the TLS of the HTTPS listener: {error}"))?;
+    Ok(Some(PreparedServerTls {
+        listener: ListenerTlsState {
+            rustls_config: RustlsConfig::from_config(acceptor.config()),
+            // The rules check each connection themselves, at the handshake
+            // and at every change of their files.
+            active_validation: active_validation(None),
+            client_auth: Some(TlsClientAuthMode::Required),
+            peer_rules: Some(acceptor),
+        },
+        reloader: None,
+        peer_trust: Some(trust),
+    }))
 }
 
 /// Builds the startup [`RustlsConfig`] and optional [`TlsReloader`] from
@@ -314,6 +358,9 @@ pub(crate) struct PreparedServerTls {
 pub(crate) fn build_rustls_config_from_router(
     config: &RouterConfig,
 ) -> Result<Option<PreparedServerTls>, String> {
+    if let Some(under_rules) = build_peer_rule_listener(config)? {
+        return Ok(Some(under_rules));
+    }
     match (&config.server_cert, &config.server_key) {
         (Some(cert), Some(key)) => {
             let client_auth = config.effective_server_client_auth();
@@ -354,8 +401,10 @@ pub(crate) fn build_rustls_config_from_router(
                     rustls_config,
                     active_validation: validation,
                     client_auth,
+                    peer_rules: None,
                 },
                 reloader,
+                peer_trust: None,
             }))
         }
         (None, None) => Ok(None),
@@ -578,6 +627,7 @@ async fn serve_https_listener(params: ReadyHttpsListener) {
                 let http_builder = http_builder.clone();
                 let active_validation = Arc::clone(&tls_state.active_validation);
                 let client_auth = tls_state.client_auth;
+                let peer_rules = tls_state.peer_rules.clone();
                 let mut conn_shutdown_rx = shutdown_rx.clone();
                 let counter = Arc::clone(&active_connections);
                 let (stale_tx, mut stale_rx) = watch::channel(false);
@@ -597,31 +647,105 @@ async fn serve_https_listener(params: ReadyHttpsListener) {
                     let Ok((stream, service)) = accepted else {
                         return;
                     };
+                    // Under the peer rules the connection is listed for as
+                    // long as it lives: a change of the files checks its
+                    // client again, and a client that passes no more loses
+                    // the connection at once, with what it has in flight.
+                    // A client whose certificate ran out of date is told to
+                    // dial again, and keeps what it has in flight.
+                    let listed = peer_rules.as_ref().map(|rules| {
+                        let (_, session) = stream.get_ref().get_ref().get_ref();
+                        rules.list(session.peer_certificates().unwrap_or_default())
+                    });
+                    let live = match listed.transpose() {
+                        Ok(live) => live,
+                        Err(refusal) => {
+                            warn!(
+                                %remote_addr,
+                                reason = refusal.code(),
+                                "a client that no longer passes is refused"
+                            );
+                            return;
+                        }
+                    };
+                    let standing = live.as_ref().map(Live::standing);
+                    let mut refused = pin!(async {
+                        match &standing {
+                            Some(standing) => standing.refused().await,
+                            None => pending().await,
+                        }
+                    });
+                    let mut retired = pin!(async {
+                        match &standing {
+                            Some(standing) => standing.retired().await,
+                            None => pending().await,
+                        }
+                    });
+                    let mut retiring = false;
+                    // An upgraded connection (a WebSocket) leaves this task:
+                    // the task of the upgrade holds the stream from then
+                    // on. So the stream itself carries the client's place
+                    // on the list, and fails once the client passes no more.
+                    let stream = match live {
+                        Some(live) => EitherStream::Left(live.guard(stream)),
+                        None => EitherStream::Right(stream),
+                    };
                     let io = TokioIo::new(stream);
                     let hyper_svc = TowerToHyperService::new(service);
                     let mut conn = pin!(http_builder.serve_connection_with_upgrades(io, hyper_svc));
-                    tokio::select! {
-                        biased;
-                        _ = &mut conn => {}
-                        signal = wait_graceful_or_immediate(&mut conn_shutdown_rx) => {
-                            if matches!(signal, ShutdownSignal::Graceful(_)) {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            // Ahead of the connection, which the refusal
+                            // fails as well: the line below names the
+                            // reason.
+                            refusal = &mut refused => {
+                                warn!(
+                                    %remote_addr,
+                                    reason = refusal.code(),
+                                    "a client that no longer passes loses its connection"
+                                );
+                            }
+                            _ = &mut conn => {}
+                            // The client's certificate ran out of date. One
+                            // that renewed in time holds another by now,
+                            // which only a new handshake shows. So the
+                            // connection takes no new request: HTTP/2 tells
+                            // the client to dial again, and HTTP/1.1 closes
+                            // after the answer in flight. What is in flight
+                            // goes on, until the refusal that ends the time
+                            // it has to finish.
+                            () = &mut retired, if !retiring => {
+                                info!(
+                                    %remote_addr,
+                                    "a client whose certificate ran out of date gets no new \
+                                     request on its connection"
+                                );
+                                conn.as_mut().graceful_shutdown();
+                                retiring = true;
+                                continue;
+                            }
+                            signal = wait_graceful_or_immediate(&mut conn_shutdown_rx) => {
+                                if matches!(signal, ShutdownSignal::Graceful(_)) {
+                                    conn.as_mut().graceful_shutdown();
+                                    tokio::select! {
+                                        biased;
+                                        _ = &mut conn => {}
+                                        () = wait_immediate(&mut conn_shutdown_rx) => {}
+                                    }
+                                }
+                            }
+                            () = wait_stale(&mut stale_rx) => {
                                 conn.as_mut().graceful_shutdown();
                                 tokio::select! {
                                     biased;
                                     _ = &mut conn => {}
                                     () = wait_immediate(&mut conn_shutdown_rx) => {}
+                                    () = time::sleep(STALE_CONN_DRAIN_DEADLINE) => {}
                                 }
                             }
                         }
-                        () = wait_stale(&mut stale_rx) => {
-                            conn.as_mut().graceful_shutdown();
-                            tokio::select! {
-                                biased;
-                                _ = &mut conn => {}
-                                () = wait_immediate(&mut conn_shutdown_rx) => {}
-                                () = time::sleep(STALE_CONN_DRAIN_DEADLINE) => {}
-                            }
-                        }
+                        break;
                     }
                 });
             }

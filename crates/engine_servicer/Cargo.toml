@@ -10,6 +10,12 @@ repository = "https://github.com/smg-project/smg"
 engine-zmq-adapter.workspace = true
 engine-zmq-client.workspace = true
 smg-grpc-client.workspace = true
+# The gRPC listener under TLS: the peer rules its clients pass, the files
+# they are read from, and the handshake.
+smg-peer-tls.workspace = true
+tokio-rustls = { version = "0.26", default-features = false }
+# The layer that holds each call to its client's method list.
+tower-layer = "0.3"
 llm-tokenizer.workspace = true
 openai-protocol.workspace = true
 # The `/metrics` endpoint: the gateway's recorder and exposition, on this
@@ -45,8 +51,21 @@ zip = "9.0"
 # The KV-event relay's SUB socket (vLLM's publisher is plain ZMQ PUB/SUB).
 zeromq.workspace = true
 
+[features]
+# The post-quantum hybrid key exchange (X25519MLKEM768) on the gRPC listener
+# under TLS, which then builds on aws-lc-rs.
+post-quantum = ["smg-peer-tls/post-quantum"]
+
 [dev-dependencies]
 engine-zmq-client = { workspace = true, features = ["mock-engine"] }
+# An authority that issues test certificates, and the files of each side.
+smg-peer-tls = { workspace = true, features = ["test-util"] }
+# A bare HTTP/2 client, for the ping of the keep-alive.
+h2 = "0.4.19"
+# The generate-path bench's client under TLS: tonic's channel over a
+# connection the bench hands it.
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["util"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 # The normalized KV-event streams' round trip into the gateway's reference index.
 kv-index.workspace = true

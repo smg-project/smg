@@ -15,6 +15,7 @@ mod policy_spec_print_startup_test;
 mod policy_spec_watch_startup_test;
 mod priority_scheduler_config_startup_test;
 mod rdma_listen_ip_startup_test;
+mod require_peer_tls_startup_test;
 mod secrets_auto_reload_startup_test;
 mod secrets_reload_startup_test;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

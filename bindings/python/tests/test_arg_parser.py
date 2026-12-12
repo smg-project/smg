@@ -1570,6 +1570,59 @@ class TestParseRouterArgs:
         with pytest.raises(SystemExit):
             parse_router_args(argv)
 
+    def test_peer_rule_flags_are_read(self):
+        """The peer rules of the listener and of grpcs:// workers reach the arguments."""
+        router_args = parse_router_args(
+            [
+                "--tls-client-peer-names",
+                "spiffe://example/client/a",
+                "spiffe://example/client/b",
+                "--tls-client-peer-names",
+                "spiffe://example/batch/*",
+                "--tls-client-deny-list-path",
+                "/rules/clients.deny",
+                "--tls-client-allow-list-path",
+                "/rules/clients.allow",
+                "--worker-peer-names",
+                "spiffe://example/engine/{model}",
+                "--worker-deny-list-path",
+                "/rules/workers.deny",
+                "--worker-allow-list-path",
+                "/rules/workers.allow",
+                "--require-peer-tls",
+            ]
+        )
+
+        assert router_args.tls_client_peer_names == [
+            "spiffe://example/client/a",
+            "spiffe://example/client/b",
+            "spiffe://example/batch/*",
+        ]
+        assert router_args.tls_client_deny_list_path == "/rules/clients.deny"
+        assert router_args.tls_client_allow_list_path == "/rules/clients.allow"
+        assert router_args.worker_peer_names == ["spiffe://example/engine/{model}"]
+        assert router_args.worker_deny_list_path == "/rules/workers.deny"
+        assert router_args.worker_allow_list_path == "/rules/workers.allow"
+        assert router_args.require_peer_tls is True
+
+    def test_peer_rule_flags_default_to_no_rules(self):
+        """With no flag there are no peer rules, and TLS is not required."""
+        router_args = parse_router_args([])
+
+        assert router_args.tls_client_peer_names == []
+        assert router_args.tls_client_deny_list_path is None
+        assert router_args.tls_client_allow_list_path is None
+        assert router_args.worker_peer_names == []
+        assert router_args.worker_deny_list_path is None
+        assert router_args.worker_allow_list_path is None
+        assert router_args.require_peer_tls is False
+
+    @pytest.mark.parametrize("flag", ["--tls-client-peer-names", "--worker-peer-names"])
+    def test_peer_names_reject_empty_flag(self, flag):
+        """A bare names flag must fail parsing: it would read as no rules."""
+        with pytest.raises(SystemExit):
+            parse_router_args([flag])
+
     def test_prefixed_repeated_selector_accumulates(self):
         """Repeated --router-selector occurrences accumulate in prefixed mode."""
         parser = argparse.ArgumentParser()

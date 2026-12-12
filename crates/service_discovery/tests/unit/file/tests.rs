@@ -484,7 +484,7 @@ async fn one_entry_the_door_refuses_refuses_its_manifest_whole() {
     for (refused, reason) in [
         (
             "grpcs://127.0.0.1:9000",
-            "grpcs:// workers are not supported",
+            "grpcs:// workers are dialled under TLS",
         ),
         (
             "tcp://adm1n:s3cret@127.0.0.1:31000",

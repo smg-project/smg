@@ -4,13 +4,13 @@
 //! configurations embed it next to the model facts they advertise, and the
 //! per-engine servers validate it the same way before they bind.
 
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
 use engine_zmq_adapter::{zmq_handshake_address, ZmqEngineClient};
 
 use crate::{
-    ServicerError, DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC, DEFAULT_ENGINE_SILENCE_TIMEOUT,
-    DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT,
+    ServicerError, ServicerTls, DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC,
+    DEFAULT_ENGINE_SILENCE_TIMEOUT, DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT,
 };
 
 /// How a servicer binds, where its engines dial in, how long their start may
@@ -70,6 +70,14 @@ pub struct ServicerConfig {
     /// `smg-warmup-<ordinal>`, the form of a launcher that draws no nonce.
     /// ASCII letters and digits.
     pub warmup_nonce: Option<String>,
+    /// The TLS of the gRPC listener: with `Some`, it serves only clients
+    /// whose certificate passes the peer rules, and each of them only the
+    /// methods of its rule. `None` serves the plain listener.
+    ///
+    /// The engine's wire (`ipc_base_url`, `handshake_address`) is plain
+    /// text. With `Some` it stays on this host: an `ipc://` path or a
+    /// loopback `tcp://` address, and any other is refused.
+    pub tls: Option<ServicerTls>,
 }
 
 impl ServicerConfig {
@@ -96,6 +104,7 @@ impl ServicerConfig {
             engine_prefill_tokens_per_sec: DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC,
             metrics_bind_address: None,
             warmup_nonce: None,
+            tls: None,
         }
     }
 
@@ -163,8 +172,43 @@ impl ServicerConfig {
         }) {
             return Err(invalid("warmup_nonce must be ASCII letters and digits"));
         }
+        if let Some(tls) = &self.tls {
+            tls.validate()?;
+            // Under TLS a caller of the gRPC side shows a certificate that
+            // passes. The engine's wire carries the same requests in plain
+            // text, with no check of who connects. So it stays on this
+            // host: an address another host reaches would be a way around
+            // the listener's rules.
+            for (field, address) in [
+                ("ipc_base_url", &self.ipc_base_url),
+                ("handshake_address", &self.handshake_address),
+            ] {
+                if !stays_on_this_host(address) {
+                    return Err(ServicerError::InvalidConfig(format!(
+                        "{field} must be ipc://<path> or a loopback tcp:// address when the \
+                         servicer serves under TLS: the engine's wire is plain text"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
+}
+
+/// Whether an engine address is one this host alone reaches: an `ipc://`
+/// path, or a `tcp://` address on the loopback interface.
+fn stays_on_this_host(address: &str) -> bool {
+    let Some(authority) = address.strip_prefix("tcp://") else {
+        return address.starts_with("ipc://");
+    };
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _port)| host);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The engine-silence bound of a connected engine: the window its silence may

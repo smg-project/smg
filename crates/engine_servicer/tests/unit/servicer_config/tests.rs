@@ -192,3 +192,83 @@ fn tcp_ipc_base_url_validates_host_port_and_matches_handshake() {
         );
     }
 }
+
+/// Under TLS the engine's wire stays on the servicer's host: it carries the
+/// requests in plain text, and an address another host reaches would be a
+/// way around the listener's rules. Without TLS such an address is taken,
+/// as before.
+#[test]
+fn a_servicer_under_tls_keeps_the_engines_wire_on_its_host() {
+    use smg_peer_tls::PeerTlsFiles;
+
+    use crate::{CallerRule, ServicerTls};
+
+    let under_tls = |ipc_base_url: &str, handshake_address: &str| {
+        let mut config = ServicerConfig::new("127.0.0.1:0", ipc_base_url, handshake_address);
+        config.tls = Some(ServicerTls::new(
+            PeerTlsFiles {
+                cert_chain: "/tls/chain.pem".into(),
+                private_key: "/tls/key.pem".into(),
+                roots: vec!["/tls/roots.pem".into()],
+                deny_list: None,
+                allow_list: None,
+            },
+            vec![CallerRule::new(
+                "spiffe://example/router",
+                ["/vllm.grpc.engine.VllmEngine/Generate"],
+            )],
+        ));
+        config.validate()
+    };
+
+    for (ipc_base_url, handshake_address) in [
+        ("ipc:///tmp/engine", "ipc:///tmp/handshake"),
+        ("ipc:///tmp/engine", "tcp://127.0.0.1:13345"),
+        ("tcp://127.0.0.1:13345", "tcp://127.0.0.1:13345"),
+        ("tcp://[::1]:13345", "tcp://[::1]:13345"),
+        ("tcp://localhost:13345", "tcp://localhost:13345"),
+    ] {
+        under_tls(ipc_base_url, handshake_address).unwrap_or_else(|error| {
+            panic!("{ipc_base_url} with {handshake_address} is refused: {error}")
+        });
+    }
+
+    for (ipc_base_url, handshake_address, field) in [
+        (
+            "tcp://10.0.0.5:13345",
+            "tcp://10.0.0.5:13345",
+            "ipc_base_url",
+        ),
+        ("tcp://leader:13345", "tcp://leader:13345", "ipc_base_url"),
+        (
+            "tcp://[fd00::5]:13345",
+            "tcp://[fd00::5]:13345",
+            "ipc_base_url",
+        ),
+        (
+            "ipc:///tmp/engine",
+            "tcp://10.0.0.5:13345",
+            "handshake_address",
+        ),
+    ] {
+        match under_tls(ipc_base_url, handshake_address) {
+            Err(ServicerError::InvalidConfig(message)) => assert_eq!(
+                message,
+                format!(
+                    "{field} must be ipc://<path> or a loopback tcp:// address when the \
+                     servicer serves under TLS: the engine's wire is plain text"
+                )
+            ),
+            other => panic!("{ipc_base_url} with {handshake_address}: {other:?}"),
+        }
+    }
+
+    // With no TLS the same address serves engines on other hosts.
+    ServicerConfig::new(
+        "127.0.0.1:0",
+        "tcp://10.0.0.5:13345",
+        "tcp://10.0.0.5:13345",
+    )
+    .validate()
+    .expect("a remote engine address without TLS");
+}

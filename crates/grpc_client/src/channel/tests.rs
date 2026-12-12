@@ -11,6 +11,7 @@ use std::{
 };
 
 use http_body::Frame;
+use smg_peer_tls::testing::{handshake, Pair, ROUTER};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::{TcpListener, TcpStream},
@@ -36,23 +37,91 @@ fn default_connect_timeout_is_below_the_kernel_syn_ceiling() {
 }
 
 #[test]
-fn an_endpoint_without_a_plain_http_origin_is_refused_before_any_dial() {
-    for endpoint in ["grpcs://worker:8443", "https://worker:8443", "worker:8080"] {
+fn an_endpoint_without_an_http_origin_is_refused_before_any_dial() {
+    for endpoint in ["worker:8080", "tcp://worker:8080", "ws://worker:8080"] {
         let refused = Channel::unconnected(endpoint, DEFAULT_CONNECT_TIMEOUT);
         assert!(refused.is_err(), "{endpoint}");
     }
     assert!(Channel::unconnected("grpc://worker:8080", DEFAULT_CONNECT_TIMEOUT).is_ok());
     assert!(Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).is_ok());
-    // The refusal names the peer as host:port, not the endpoint whole.
-    let refused = Channel::unconnected("grpcs://user:secret@worker:8443", DEFAULT_CONNECT_TIMEOUT)
-        .err()
-        .expect("a TLS endpoint is refused")
-        .to_string();
-    assert!(refused.starts_with("worker:8443: "), "{refused}");
+}
+
+/// A call's future is allocated for every request, and it holds whatever
+/// the call may await. The dial is the largest of those by far (the TCP
+/// connect, the TLS handshake, the HTTP/2 preface), and a call dials only
+/// when it finds no live connection. So the dial is held apart, and the
+/// future of a call stays small.
+#[test]
+fn the_future_of_a_call_does_not_hold_the_dial() {
+    let mut channel =
+        Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).expect("a channel");
+    let call = channel.call(request(
+        "/smg.test.Blast/Stream",
+        tonic::body::Body::empty(),
+    ));
+    // About 600 bytes as this is written, and more than 6,000 with the
+    // dial inline.
+    let size = size_of_val(&*call);
+    assert!(size <= 1024, "{size} bytes");
+}
+
+/// No test of this program sets the process's TLS dial, so a TLS endpoint
+/// meets none here. It is refused before any dial, in words that say what
+/// is missing, and the refusal names the peer as host and port, never the
+/// endpoint whole.
+#[test]
+fn a_grpcs_worker_without_the_tls_settings_is_refused_by_name() {
+    for endpoint in ["grpcs://worker:8443", "https://worker:8443"] {
+        let Err(refused) = Channel::unconnected(endpoint, DEFAULT_CONNECT_TIMEOUT) else {
+            panic!("{endpoint} has a channel with no TLS dial");
+        };
+        assert_eq!(
+            refused.to_string(),
+            "worker:8443: a grpcs (https) endpoint is dialled under TLS and no TLS dial is \
+             set: it needs a client certificate, its key and the trust roots",
+            "{endpoint}"
+        );
+    }
+    let Err(refused) = Channel::unconnected("grpcs://user:secret@worker", DEFAULT_CONNECT_TIMEOUT)
+    else {
+        panic!("a TLS endpoint has a channel with no TLS dial");
+    };
+    let refused = refused.to_string();
+    assert!(
+        refused.starts_with("worker:443: "),
+        "a TLS endpoint without a port is dialled at 443: {refused}"
+    );
     assert!(
         !refused.contains("secret"),
         "the refusal carries the userinfo: {refused}"
     );
+}
+
+/// With a dial, a TLS endpoint has a channel, its origin `https`, and a
+/// plain endpoint stays plain: the scheme says which the worker speaks.
+#[test]
+fn a_tls_endpoint_with_a_dial_keeps_its_scheme_and_a_plain_one_stays_plain() {
+    let pair = Pair::new();
+    let tls = pair.connector(&["spiffe://example/engine/{model}"]);
+    for (endpoint, scheme, under_tls) in [
+        ("grpcs://user:secret@worker:8443", "https", true),
+        ("https://worker", "https", true),
+        ("grpc://worker:8080", "http", false),
+        ("http://worker:8080", "http", false),
+    ] {
+        let Ok(channel) = Channel::unconnected_with(endpoint, DEFAULT_CONNECT_TIMEOUT, Some(&tls))
+        else {
+            panic!("{endpoint} has no channel");
+        };
+        assert_eq!(
+            channel.shared.origin.scheme_str(),
+            Some(scheme),
+            "{endpoint}"
+        );
+        assert_eq!(channel.shared.tls.is_some(), under_tls, "{endpoint}");
+        assert_eq!(channel.tls_peer(), None, "{endpoint}");
+        assert_eq!(channel.tls_refusal(), None, "{endpoint}");
+    }
 }
 
 /// The origin's authority, the `:authority` of every call, is the host and
@@ -202,6 +271,9 @@ where
         shared: Arc::new(Shared {
             origin: "http://unused.invalid".parse().expect("uri"),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            tls: None,
+            refused: Mutex::new(None),
+            models: Mutex::new(None),
             live: Mutex::new(Some(Connection { requests, end })),
             dial: tokio::sync::Mutex::new(None),
             dials: AtomicU64::new(0),
@@ -931,7 +1003,10 @@ async fn the_profile_survives_unread_token_frames() {
 /// Serve `io` at the frame level: the server preface, SETTINGS and
 /// PING acknowledged (pings only when `answer_pings`), a count of the
 /// pings received, everything else ignored. Ends when the client closes.
-async fn serve_frames(io: DuplexStream, answer_pings: bool, pings: Arc<AtomicUsize>) {
+async fn serve_frames<IO>(io: IO, answer_pings: bool, pings: Arc<AtomicUsize>)
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite,
+{
     let (mut reader, mut writer) = tokio::io::split(io);
     let mut preface = [0u8; 24];
     reader
@@ -968,6 +1043,41 @@ async fn serve_frames(io: DuplexStream, answer_pings: bool, pings: Arc<AtomicUsi
 #[tokio::test]
 async fn a_silent_peer_is_dropped_at_the_keep_alive_timeout() {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    a_silent_peer_is_dropped(client_io, server_io).await;
+}
+
+/// The same under TLS: the pings are HTTP/2 frames inside the TLS records,
+/// so a peer that keeps its TLS connection and answers no ping is dropped
+/// all the same.
+#[tokio::test]
+async fn a_silent_peer_is_dropped_at_the_keep_alive_timeout_over_tls() {
+    let (client_io, server_io, _held) = tls_pipe().await;
+    a_silent_peer_is_dropped(client_io, server_io).await;
+}
+
+/// The two ends of one TLS 1.3 connection over a pipe in memory, a router's
+/// and an engine's, with what keeps the connection on each side's list.
+async fn tls_pipe() -> (
+    impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    impl Sized,
+) {
+    let pair = Pair::new();
+    let (dialed, accepted) = handshake(
+        &pair.connector(&["spiffe://example/engine/{model}"]),
+        &pair.acceptor(&[ROUTER]),
+    )
+    .await;
+    let (client_io, client_live) = dialed.expect("a dial that passes");
+    let (server_io, server_live) = accepted.expect("an accept that passes");
+    (client_io, server_io, (pair, client_live, server_live))
+}
+
+async fn a_silent_peer_is_dropped<C, S>(client_io: C, server_io: S)
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
     let pings = Arc::new(AtomicUsize::new(0));
     #[expect(clippy::disallowed_methods, reason = "test-only frame-level peer")]
     tokio::spawn(serve_frames(server_io, false, Arc::clone(&pings)));
@@ -1021,6 +1131,21 @@ async fn a_silent_peer_is_dropped_at_the_keep_alive_timeout() {
 #[tokio::test]
 async fn pings_go_out_on_the_interval_while_the_peer_answers_them() {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    pings_go_out_while_the_peer_answers(client_io, server_io).await;
+}
+
+/// The same under TLS.
+#[tokio::test]
+async fn pings_go_out_on_the_interval_while_the_peer_answers_them_over_tls() {
+    let (client_io, server_io, _held) = tls_pipe().await;
+    pings_go_out_while_the_peer_answers(client_io, server_io).await;
+}
+
+async fn pings_go_out_while_the_peer_answers<C, S>(client_io: C, server_io: S)
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
     let pings = Arc::new(AtomicUsize::new(0));
     #[expect(clippy::disallowed_methods, reason = "test-only frame-level peer")]
     tokio::spawn(serve_frames(server_io, true, Arc::clone(&pings)));

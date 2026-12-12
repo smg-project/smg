@@ -44,6 +44,7 @@ pub mod server;
 pub mod tenant;
 pub mod version;
 pub mod wasm;
+pub mod worker_peer_tls;
 pub mod worker_tls_reload;
 pub mod workflow;
 

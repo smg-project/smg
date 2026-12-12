@@ -1943,6 +1943,48 @@ async fn a_request_header_opts_into_the_decision_record_with_its_worker() {
     }
 }
 
+/// The pipeline of a gateway that requires peer TLS sends no decision
+/// record: a request with `x-smg-cache-trace: 1` is answered as one without
+/// the header is.
+#[tokio::test]
+async fn with_the_switch_on_no_cache_trace_header_is_sent() {
+    let port = spawn_stub(GatedScheduler::default()).await;
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let worker = register_worker(&worker_registry, port, WorkerType::Regular);
+    let deps = PipelineDeps::new(
+        worker_registry.clone(),
+        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        None,
+        None,
+        Duration::from_secs(60),
+    )
+    .with_trace_header(false);
+    let pipeline = RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps)
+        .expect("completion pipeline");
+    let components = components(worker_registry).await;
+
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-smg-cache-trace", http::HeaderValue::from_static("1"));
+    let response = pipeline
+        .execute_completion(
+            completion_request(false),
+            Some(headers),
+            MODEL.to_string(),
+            components,
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(response.headers()["x-smg-routed-worker-id"], worker.url());
+    // The process switch is another matter, which a gateway that requires
+    // peer TLS refuses to start with.
+    if !std::env::var("SMG_CACHE_TRACE_HEADER").is_ok_and(|v| v == "1") {
+        assert!(response.headers().get("x-smg-cache-trace").is_none());
+    }
+}
+
 async fn run_completion(
     pipeline: RequestPipeline,
     components: Arc<SharedComponents>,
