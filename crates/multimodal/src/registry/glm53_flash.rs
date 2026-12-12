@@ -582,7 +582,11 @@ mod tests {
     /// usable top-level mean beside a malformed nested one loads with the
     /// top-level values. Built by hand without the nested object applied
     /// (typed field empty, the nested value in `extra`), a nested list of
-    /// numbers loads and an unreadable nested value is refused.
+    /// numbers loads and an unreadable nested value is refused. So does the
+    /// config an override of `null` makes, by the steps the gateway lays an
+    /// engine's processor kwargs over a config with: the parsed config
+    /// serialized, the `null` laid over the key, and the result read back
+    /// without the nested object applied.
     #[test]
     fn a_config_with_no_usable_normalization_is_refused_at_load() {
         let config = json!({"model_type":"glm53_flash", "image_token_id":IMAGE_ID});
@@ -717,6 +721,32 @@ mod tests {
                             if reason.contains("cannot be read as a list of numbers")
                     ),
                     "{key} {modality}"
+                );
+            }
+        }
+        let nested = PreProcessorConfig::from_value(json!({
+            "media_proc_cfg": { "image_mean": [0.25, 0.5, 0.75], "image_std": [0.1, 0.2, 0.3] },
+        }))
+        .unwrap();
+        for key in ["image_mean", "image_std"] {
+            let mut laid = serde_json::to_value(&nested).unwrap();
+            laid[key] = Value::Null;
+            let read: PreProcessorConfig = serde_json::from_value(laid).unwrap();
+            let typed = if key == "image_mean" {
+                &read.image_mean
+            } else {
+                &read.image_std
+            };
+            assert!(
+                typed.is_none() && read.extra.contains_key("media_proc_cfg"),
+                "{key}: the override leaves the typed field empty beside the nested value"
+            );
+            for modality in [Modality::Image, Modality::Video] {
+                assert!(
+                    Glm53FlashSpec
+                        .vision_processor(&config, &read, modality)
+                        .is_ok(),
+                    "{key} {modality}: a null laid over a nested value that reads loads"
                 );
             }
         }

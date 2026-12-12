@@ -3136,47 +3136,6 @@ mod processor_kwargs_tests {
         );
     }
 
-    /// A glm53_flash config whose mean and std are nested under
-    /// `media_proc_cfg`, given a `null` override of either, still makes its
-    /// vision processor for image and video: the overlay reads the config
-    /// back without applying the nested object, so the typed field is empty
-    /// beside a nested value that reads.
-    #[test]
-    fn a_null_override_beside_a_nested_mean_or_std_still_makes_the_processor() {
-        let model = serde_json::json!({"model_type": "glm53_flash", "image_token_id": 154854});
-        let preprocessor = PreProcessorConfig::from_json(
-            r#"{"media_proc_cfg": {"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}}"#,
-        )
-        .unwrap();
-        let loaded =
-            MultimodalModelConfig::new(model.clone(), preprocessor.clone(), Some(preprocessor));
-        let tokenizer = llm_tokenizer::MockTokenizer::new();
-        let metadata = ModelMetadata {
-            model_id: "glm-5.3-flash",
-            tokenizer: &RegistryTokenizer(&tokenizer),
-            config: &model,
-        };
-        let registry = ModelRegistry::default();
-        let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
-        for key in ["image_mean", "image_std"] {
-            let overridden =
-                apply_processor_kwargs(&loaded, &kwargs(serde_json::json!({ key: null })))
-                    .unwrap()
-                    .unwrap();
-            for (modality, read) in [
-                (Modality::Image, &overridden.preprocessor_config),
-                (
-                    Modality::Video,
-                    overridden.video_preprocessor_config.as_ref().unwrap(),
-                ),
-            ] {
-                if let Err(error) = spec.vision_processor(&model, read, modality) {
-                    panic!("{key} null, {modality}: {error}");
-                }
-            }
-        }
-    }
-
     /// A knob the engine's processor takes and this pipeline has no field
     /// for would silently change the pixels; it is refused by name.
     #[test]
