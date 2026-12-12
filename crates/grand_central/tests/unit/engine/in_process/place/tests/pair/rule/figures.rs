@@ -14,6 +14,7 @@
 use tokio::{task::yield_now, time::advance};
 
 use super::{
+    super::target::TARGET,
     turns::{calls_of, id_at, placed_by},
     *,
 };
@@ -51,15 +52,20 @@ async fn loads_kept(engine: &InProcess) {
     panic!("the task keeps no load snapshot");
 }
 
-/// The place, on one list of a pair under `least_load` on both sides, that
+/// The place, on one list of a pair under `least_load` on that side, that
 /// a pair is sent to: the prefills' list (`0`) or the decodes' (`1`), of
 /// three workers. The list's first worker reports a long queue, and its
 /// third an empty one. Its second reports nothing and holds four requests.
 /// Where `ruled`, the pair's rule refuses the third worker of the list.
 /// Else the list holds its first two workers alone. The other list holds
 /// three workers that report nothing.
-async fn silent_sent_to(list: usize, ruled: bool) -> usize {
-    let engine = paired_under("least_load", "least_load");
+async fn silent_sent_to(list: usize, ruled: bool, names_prefill: bool) -> usize {
+    let prefill = if names_prefill {
+        "consistent_hashing"
+    } else {
+        "least_load"
+    };
+    let engine = paired_under(prefill, "least_load");
     let mut counts = [3, 3];
     if !ruled {
         counts[list] = 2;
@@ -94,9 +100,21 @@ async fn silent_sent_to(list: usize, ruled: bool) -> usize {
     let refused = ruled.then(|| id_at(&lists, list, 2));
     let admits = |worker: &dyn Worker| Some(worker_id(worker)) != refused;
     let rule: Option<WorkerRule<'_>> = if ruled { Some(&admits) } else { None };
-    let placed = placed_by(engine, &lists, rule);
+    let classes = lists.every();
+    let mut request = PlaceRequest {
+        admits: rule,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    if names_prefill {
+        request.headers = &[(TARGET, "1")];
+    }
+    let placement = engine.place(&request).expect("a placement");
+    let (prefill, decode) = lists.places(&placement);
     task.abort();
-    placed[list]
+    if names_prefill {
+        assert_eq!(prefill, 1, "the prefill is held");
+    }
+    [prefill, decode][list]
 }
 
 /// Under `least_load` a silent worker of a pair is costed over the workers the rule takes.
@@ -104,10 +122,21 @@ async fn silent_sent_to(list: usize, ruled: bool) -> usize {
 async fn a_silent_worker_of_a_pair_is_costed_over_the_workers_a_routes_rule_takes() {
     // Counted in, the refused worker's empty queue would make the silent worker the cheapest.
     for list in 0..2 {
-        let alone = silent_sent_to(list, false).await;
-        let ruled = silent_sent_to(list, true).await;
+        let alone = silent_sent_to(list, false, false).await;
+        let ruled = silent_sent_to(list, true, false).await;
         assert_eq!((alone, ruled), (0, 0), "list {list}: (alone, ruled)");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_named_prefill_scores_only_the_decodes_the_route_accepts() {
+    let alone = silent_sent_to(1, false, true).await;
+    let ruled = silent_sent_to(1, true, true).await;
+    assert_eq!(
+        (alone, ruled),
+        (0, 0),
+        "a rejected empty queue changes no score"
+    );
 }
 
 /// Under `bucket` a pair's balance test reads the prefills the rule takes.

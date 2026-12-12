@@ -1514,7 +1514,10 @@ impl InProcess {
         if held.lease.generation != document.spec.generation() {
             let stood = document.stood_at(held.lease.generation);
             self.told_of(stood, document.spec.engine(), held, said);
-            return self.lease_said(held, said);
+            // What was kept of this lease's charge went with its own
+            // document's engine: nobody reads the listing for it.
+            self.lease_said(held, said, None);
+            return;
         }
         if document.settles_alone {
             return self.told_settling(document, held, said);
@@ -1527,24 +1530,32 @@ impl InProcess {
 
     /// [`Self::told_own`] under a document one of whose admissions may put
     /// a placed request out ([`InForce::lists`]). The word is told as
-    /// there, or with the limits' part under a document that states a
-    /// limit of tokens too ([`Self::told_settling`]). Behind it the engine
-    /// reads the word for the request it may have listed
-    /// ([`Self::lease_said`]): a request's placement ends with its lease's
-    /// last word, and no arrival puts out a request whose placement is
-    /// gone. The room of a request put out goes on there, behind the end
-    /// that the word told.
+    /// there. Behind it the engine reads the word for the request it may
+    /// have listed ([`Self::lease_said`]): a request's placement ends with
+    /// its lease's last word, and no arrival puts out a request whose
+    /// placement is gone. The room of a request put out goes on there,
+    /// behind the end that the word told.
+    ///
+    /// Under a document that states a limit of tokens too, the limits
+    /// take their part of the word last ([`Self::settling`]): the read of
+    /// the listing says whether the word ends the charge untrued, since
+    /// the charge of a request that stands put out ahead of its first
+    /// byte is trued up once. It is lent the charges that the document
+    /// keeps, and reads them for such a request alone. A document that
+    /// states no such limit reads no word of a charge there.
     ///
     /// A function of its own, out of line: a document whose admissions
     /// state no such right runs none of it.
     #[inline(never)]
     fn told_listed(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
-        if document.settles {
-            self.told_settling(document, held, said);
-        } else {
-            self.told_own(document, held, said);
+        self.told_own(document, held, said);
+        if !document.settles {
+            self.lease_said(held, said, None);
+            return;
         }
-        self.lease_said(held, said);
+        let admitted = document.spec.engine().admitted();
+        let untrued = self.lease_said(held, said, admitted.map(|admitted| &**admitted));
+        self.settling(document, held, said, untrued);
     }
 
     /// One word of a lease of `document`'s own, out of line: it is told
@@ -1617,6 +1628,24 @@ impl InProcess {
     #[inline(never)]
     fn told_settling(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         self.told_own(document, held, said);
+        self.settling(document, held, said, false);
+    }
+
+    /// The limits' part of a word, behind its telling
+    /// ([`Self::told_settling`]). `untrued` says that the word ends the
+    /// charge untrued, as a give-up's does ([`Admitted::given_up`]): the
+    /// word ended the placement of a request that stands put out ahead of
+    /// its first byte, and that request's charge is trued up once
+    /// ([`Self::lease_said`]). Its second run trues it up, by the word
+    /// made again. Trued up at both ends, that request was given the rest
+    /// of its estimate back twice.
+    ///
+    /// In line at its two callers: a document that lists no placed request
+    /// tells the word as it did, with no listing known.
+    ///
+    /// [`Admitted::given_up`]: crate::engine::framework::admission::Admitted::given_up
+    #[inline(always)]
+    fn settling(&self, document: &InForce, held: &HeldDecision<'_>, said: Said, untrued: bool) {
         let Some(admitted) = document.spec.engine().admitted() else {
             return;
         };
@@ -1630,6 +1659,9 @@ impl InProcess {
                         admitted.went(key);
                     }
                 }
+            }
+            Said::Completed(_) | Said::Released(..) if untrued => {
+                admitted.given_up(held, || self.clock.micros(Instant::now()));
             }
             Said::Completed(outcome) if pair && outcome.side == Side::Prefill => {
                 admitted.never_went(held);

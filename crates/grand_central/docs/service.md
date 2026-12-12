@@ -38,7 +38,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 
 Then use the service:
 
-- Register workers with `RegisterWorker` on the control listener, through a gRPC client of your own: no command-line client ships.
+- Register workers with `RegisterWorker` on the control listener through a gRPC client of your own.
   The call takes a `RegisterWorkerRequest` of [the contract](../contracts/grand_central.proto): under `spec` the worker's `url`, its `wire` and `role` (a first registration states both), its `models` and its `health_policy`.
 
 - A registration's `spec.health_policy` sets its probes, and one left unset takes the controller's defaults: see [Probes](worker-rows.md#probes).
@@ -584,11 +584,11 @@ The `client` feature turns on `follower` and `controller` together.
 
 - `--grand-central` takes `on` or `off`, and its default is `off`.
 
-- `--grand-central-address` takes `HOST:PORT`, and has no default.
+- `--grand-central-address` takes one `HOST:PORT` or a comma-separated list for [several replicas](run-as-a-service.md#6-run-more-than-one-controller) and has no default.
 
 - `--grand-central-ca-cert-path` takes a `PATH`, needs `--grand-central-address`, and has no default.
 
-- `--grand-central-address HOST:PORT` puts the SMG gateway under the service.
+- `--grand-central-address` puts the SMG gateway under the service.
   It needs `--grand-central on`.
   The start refuses the address together with `--worker-urls`, `--encode`, `--prefill`, `--decode`, `--service-discovery` or `--discovery-provider`.
 
@@ -941,7 +941,6 @@ The `client` feature turns on `follower` and `controller` together.
 **What stays with the host.**
 The host handles dispatch, fallbacks, retries and lease ownership.
 It handles reconnection too, unless it starts a [`LinkKeeper`](#a-keeper-of-the-link).
-There is no bundled operator CLI.
 
 [Reference client](../src/service/client.rs) · [Worker watcher](../src/service/watcher.rs)
 
@@ -957,7 +956,7 @@ There is no bundled operator CLI.
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
 | Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_SESSIONS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_PLUGINS`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. A synced standby answers `SLICE_WORKERS`, `SLICE_SPEC`, `SLICE_PLUGINS` and `SLICE_KV_INDEX`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
-| Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
+| Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | [Read, preview, apply or roll back a spec](run-as-a-service.md#5-change-the-spec) with `smg spec` under the [update rules](guarantees.md#updating-a-spec). |
 | Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby, or for the one a caller names. |
 | Control | `WatchRegime` | The leader's overload word and counts for each model and zone, at an interval. |
 | Replication | `Replicate` | A standby follows the leader's term. It replays retained events or restores a snapshot. |
@@ -2151,9 +2150,9 @@ Its lease stays on file.
 - Behind each event of the watch it tells the link the key of a worker that entered the list or left it.
   The link's next `Hello` states that key beside the worker of a lease and of a pin, for [a controller that lists the worker under another id](guarantees.md#when-a-gateway-meets-a-new-leader).
 
-- After a session's end, or a dial that fails, it waits and dials the link again in place.
-  The wait is 250 ms at first and doubles each time, up to five seconds.
-  For 30 seconds it is cut at one second, and then it doubles on from there.
+- After a session ends or a dial fails, the keeper retries the same link at the next address.
+  The wait starts at 250 ms and doubles up to five seconds.
+  For 30 seconds the wait is capped at one second, then doubles from there.
 
 - Those 30 seconds start with the keeper, and again at the end of a session that stood five seconds.
   A session that ended sooner behind its welcome starts none.
@@ -2162,8 +2161,8 @@ Its lease stays on file.
   One controller's gateways lose their sessions at one instant, and dial at instants of their own from that wait on.
   No wait is longer than the doubling makes it.
 
-- A replica that does not lead names the leader, and the keeper dials that leader at once.
-  It follows two such words in a row, then waits.
+- When a replica names the leader, the keeper tries that leader at once without advancing through the list.
+  After two redirects in a row, it waits before trying the next listed address.
 
 - The wait starts again at 250 ms once the watch tells an event at a place.
   A quiet fleet tells none, so a session opened again with no change keeps the last wait.

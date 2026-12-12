@@ -1138,6 +1138,10 @@
               "type": "null"
             }
           ]
+        },
+        "session_key_keeps_overloaded_owner": {
+          "description": "While a `single` binding steers (`shed_when_all_vetoed: false`) among regular\nworkers, let a session key bypass `not-overloaded` for the whole ring walk.\nThe owner is the first worker the key maps to. It can take the request even\nafter reaching a load threshold. If it is down, an overloaded successor can\nwin ahead of a free worker. Session keys come from a configured header,\nrequest ID (`rid`) or issued session ID. Client keys do not qualify.\nOnly a lone ring without `prefix_tokens` or `bounded_load` under bare\n`best` accepts `true`. In `smg.policy/v1` that ring defaults to `true`.\nAll others default to `false`, which keeps the overload filter in effect.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -1940,8 +1944,12 @@
           ]
         },
         "can_preempt": {
-          "description": "Whether a request of the queue's bands that would wait may put one\nplaced request of a lower band out, where that request has sent no\nbyte of its answer (default `false`). Written `true` only where\nanother queue's band lies under the queue: with none there, nobody\ncould be put out. It acts under `enforce` alone.",
+          "description": "Whether a request of the queue's bands that would wait may evict one\nplaced request of a lower queue (default `false`). The lower queue\nsays how far that reaches (`preemptible`). Written `true` only where\na queue under it states a `preemptible` other than `never`: with\nnone there, nobody could be evicted. It acts under `enforce` alone.",
           "type": "boolean"
+        },
+        "preemptible": {
+          "description": "When a higher queue may evict this queue's placed requests.\n`never` (the default) protects every request. Under `before_first_byte`\nor `always`, an embedded host can stop a request evicted before its\nfirst response byte and put it back at the front of this queue.\nA request put back cannot be evicted again. Under `always`, a host\nthat keeps watching for eviction can also end a stream with an error\nafter its first byte.\nThe standalone SMG gateway and the controller both treat `always`\nas `before_first_byte` and never requeue. On eviction the gateway\nreturns HTTP 503 before sending headers. If headers have already\ngone out, the body ends without a data frame.\nEnabling eviction in a bound admission without a higher queue that\nsets `can_preempt: true` gives a startup warning. The spec still loads.",
+          "$ref": "#/$defs/QueuePreemptible"
         }
       },
       "additionalProperties": false
@@ -1973,6 +1981,26 @@
           "description": "Tenants take turns in a ring: the next tenant whose earliest ticket\nfits goes, and requests of no tenant take turns as one tenant.\nNo ticket passes a starved one.",
           "type": "string",
           "const": "tenant-fair"
+        }
+      ]
+    },
+    "QueuePreemptible": {
+      "description": "How far an eviction reaches into the placed requests of one queue of an\nadmission's scheduler, as that queue states it (`preemptible`). The\nqueue whose requests evict states `can_preempt`.",
+      "oneOf": [
+        {
+          "description": "No request of the queue is evicted.",
+          "type": "string",
+          "const": "never"
+        },
+        {
+          "description": "A request may be evicted only before its first response byte.\nAn embedded host can resume it at the front of its queue.",
+          "type": "string",
+          "const": "before_first_byte"
+        },
+        {
+          "description": "As under `before_first_byte`, but a host that keeps watching for\neviction can also end a stream with an error after its first byte.\nThe SMG gateway treats this as `before_first_byte`.",
+          "type": "string",
+          "const": "always"
         }
       ]
     },
@@ -2344,7 +2372,7 @@
           "type": "null"
         },
         "shed_when_all_vetoed": {
-          "description": "Shed with a 503 when every usable worker is vetoed, instead of\nfalling back to the least-vetoed one. The same word decides what a\nsession key does while its own worker is vetoed, where the ring\nalone places the request: under the single plan, in a profile whose\nonly scorer is `consistent-hash` with no `prefix_tokens` and no\n`bounded_load`, picked by `best` with no parameters, under no\nsessions rule or one that delegates. A rule with an in-flight cap\nkeeps the key only under a host that counts the key's requests, as\nthe controller's own service does. A rule with\n`inflight_cap: 65535` has no cap. Set, the key moves on: under a\nsessions rule to its next routable pin, and to the ring's next\nworker where no pin stands or no rule does. Unset, the key stays\non its worker over the veto. Everywhere else a keyed request\nkeeps the veto. The word is the overload veto's alone: a worker\nthe liveness check doubts still takes a request no other worker\ncan, unless it is over its thresholds too.",
+          "description": "Return HTTP 503 when the overload filter excludes every usable worker.\nWith shedding off, the binding steers instead. Under the `single` plan\nover regular workers, `session_key_keeps_overloaded_owner` can then\nkeep a session on its overloaded owner even if another worker is\nfree. If the binding has a sessions rule, it must delegate to the\nring. A routable pin takes precedence. If the rule caps requests in\nflight, the host must count them per key, as the controller does.\nA rule with `inflight_cap: 65535` has no cap. With shedding on, an\noverloaded owner yields to the next routable pin or eligible ring\nmember. This setting affects only the overload veto. A worker the\nliveness check doubts still takes a request no other worker can,\nunless it is overloaded too.",
           "type": "boolean",
           "default": false
         }

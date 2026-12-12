@@ -26,7 +26,10 @@
 
 use std::{
     collections::hash_map::Entry,
-    sync::{atomic::AtomicU32, Arc},
+    sync::{
+        atomic::{AtomicBool, AtomicU32},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -116,6 +119,7 @@ fn waiter_until(deadline: Instant, seed: u64, terms: Terms) -> Arc<Waiter> {
         deadline,
         seed,
         terms,
+        taken: AtomicBool::new(false),
     })
 }
 

@@ -1,10 +1,7 @@
-//! `--check-policy-spec` says whether a start of its command line would take
-//! the file of `--policy-spec`, and starts nothing. A spec that a start would
-//! take is one line on stdout and a zero exit. One that a start would refuse
-//! is the start's own `Error:` line on stderr and exit 1. A line that the
-//! parser refuses is exit 2, as at a start. A warning that a start logs
-//! while it checks the spec is a `WARNING:` row on stderr, in the start's
-//! own words, and changes no exit.
+//! `--check-policy-spec` checks the file as startup would and starts nothing.
+//! Success prints a pass line, the stages and built-in picker settings to stdout and exits 0.
+//! A refusal prints the startup error to stderr and exits 1. A parser error exits 2.
+//! Warnings from the check go to stderr as `WARNING:` rows and leave the exit code unchanged.
 
 use std::{
     io::{self, Write},
@@ -13,6 +10,8 @@ use std::{
 };
 
 use smg_grand_central::document::PolicySpec;
+
+const ROUND_ROBIN_ROW: &str = r#"- "round_robin": filter=["healthy", "not-overloaded", "not-tried"] score=[] pick="round-robin""#;
 
 /// A spec with a hold: an admission under `enforce`. A gateway takes it,
 /// but for one whose priority scheduler is on.
@@ -103,6 +102,17 @@ fn held_port() -> io::Result<(TcpListener, String)> {
     Ok((held, port.to_string()))
 }
 
+/// The pass line stays first so its existing readers can still use it.
+fn rows_behind_the_pass<'a>(stdout: &'a str, path: &str) -> Vec<&'a str> {
+    let passes = format!("Grand Central: the policy spec {path} passes this gateway's checks");
+    let mut lines = stdout.lines();
+    assert_eq!(lines.next(), Some(passes.as_str()), "{stdout}");
+    assert!(stdout.ends_with('\n'), "{stdout}");
+    let heading = "Grand Central: stages named by each profile";
+    assert_eq!(lines.next(), Some(heading), "{stdout}");
+    lines.collect()
+}
+
 /// Whether `stderr` is one `Error:` line that holds `Grand Central:`.
 fn is_the_starts_refusal(stderr: &str) -> bool {
     let one_line = stderr
@@ -112,12 +122,13 @@ fn is_the_starts_refusal(stderr: &str) -> bool {
 }
 
 #[test]
-fn a_spec_that_a_start_would_take_is_one_line_and_a_zero_exit() {
+fn a_passing_check_lists_stages_by_profile_and_exits_zero() {
+    const BEST: &str = r#"- "default": filter=["healthy", "not-overloaded", "not-tried"] score=["least-load"] pick="best""#;
     let preset = PolicySpec::preset("round_robin").expect("a preset");
     let preset = serde_yaml::to_string(&preset).expect("the preset as YAML");
     // The port is held: a start of this line could not bind it.
     let (_held, port) = held_port().expect("a held port");
-    for words in [preset.as_str(), HOLDING] {
+    for (words, row) in [(preset.as_str(), ROUND_ROBIN_ROW), (HOLDING, BEST)] {
         let file = file_of(words).expect("a spec file");
         let path = file.path().to_str().expect("a UTF-8 path");
         let more = [
@@ -130,10 +141,94 @@ fn a_spec_that_a_start_would_take_is_one_line_and_a_zero_exit() {
         let answer = run(&line(path, &more)).expect("the binary runs");
         assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
         assert_eq!(text(&answer.stderr), "");
-        let passes =
-            format!("Grand Central: the policy spec {path} passes this gateway's checks\n");
-        assert_eq!(text(&answer.stdout), passes);
+        let said = text(&answer.stdout);
+        assert_eq!(rows_behind_the_pass(&said, path), [row]);
     }
+}
+
+#[test]
+fn the_same_profile_shows_which_picker_parameters_the_spec_sets() {
+    let (_held, port) = held_port().expect("a held port");
+    for (pick, expected) in [
+        ("best", r#""best""#),
+        ("{best: {sample: 4}}", r#"{"best":{"sample":4}}"#),
+        (
+            "{best-with-temperature: {temperature: 0.5}}",
+            r#"{"best-with-temperature":{"temperature":0.5}}"#,
+        ),
+    ] {
+        let document = format!(
+            r#"apiVersion: smg.policy/v1
+profiles:
+  live:
+    filter: [healthy]
+    score: [least-requests]
+    pick: {pick}
+bindings:
+  - match: {{ model: "*" }}
+    profile: live
+"#
+        );
+        let file = file_of(&document).expect("a spec file");
+        let path = file.path().to_str().expect("a UTF-8 path");
+        let answer =
+            run(&line(path, &["--port", &port, "--check-policy-spec"])).expect("the binary runs");
+        assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
+        let row =
+            format!(r#"- "live": filter=["healthy"] score=["least-requests"] pick={expected}"#);
+        assert_eq!(
+            rows_behind_the_pass(&text(&answer.stdout), path),
+            [row.as_str()]
+        );
+    }
+}
+
+#[test]
+fn a_closed_stdout_pipe_leaves_a_passing_check_successful() {
+    let file = file_of(HOLDING).expect("a spec file");
+    let path = file.path().to_str().expect("a UTF-8 path");
+    let (reader, writer) = io::pipe().expect("a stdout pipe");
+    drop(reader);
+    let answer = Command::new(env!("CARGO_BIN_EXE_smg"))
+        .args(line(path, &["--check-policy-spec"]))
+        .stdout(writer)
+        .output()
+        .expect("the binary runs");
+    assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
+    assert_eq!(text(&answer.stderr), "");
+}
+
+#[test]
+fn the_check_lists_each_declared_profile_once_regardless_of_its_bindings() {
+    let document = r#"apiVersion: smg.policy/v1
+profiles:
+  trial: { score: [{ least-requests: { weight: 2 } }], pick: best }
+  "spare\nprofile": { pick: random }
+  live: { filter: [healthy], pick: round-robin }
+  beside: { filter: [healthy], pick: random }
+bindings:
+  - match: { model: "first" }
+    profile: live
+    canary: { profile: trial, percent: 5 }
+  - match: { model: "*" }
+    profile: live
+    shadow: beside
+"#;
+    let file = file_of(document).expect("a spec file");
+    let path = file.path().to_str().expect("a UTF-8 path");
+    let (_held, port) = held_port().expect("a held port");
+    let answer =
+        run(&line(path, &["--port", &port, "--check-policy-spec"])).expect("the binary runs");
+    assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
+    assert_eq!(
+        rows_behind_the_pass(&text(&answer.stdout), path),
+        [
+            r#"- "beside": filter=["healthy"] score=[] pick="random""#,
+            r#"- "live": filter=["healthy"] score=[] pick="round-robin""#,
+            r#"- "spare\nprofile": filter=[] score=[] pick="random""#,
+            r#"- "trial": filter=[] score=["least-requests"] pick="best""#,
+        ]
+    );
 }
 
 #[test]
@@ -156,8 +251,10 @@ fn a_spec_that_leaves_requests_out_passes_with_the_starts_warning_on_stderr() {
     let started = run(&start).expect("the binary runs");
     let logged = text(&started.stdout);
     assert_eq!(checked.status.code(), Some(0), "{}", text(&checked.stderr));
-    let passes = format!("Grand Central: the policy spec {path} passes this gateway's checks\n");
-    assert_eq!(text(&checked.stdout), passes);
+    assert_eq!(
+        rows_behind_the_pass(&text(&checked.stdout), path),
+        [ROUND_ROBIN_ROW]
+    );
     // One row in the shape of the command line's own warnings: no clock,
     // no level and no source file stand in it.
     let row = "WARNING: Grand Central: the policy spec in force binds no plan for the requests \
@@ -194,8 +291,13 @@ fn a_spec_that_the_engine_warns_of_passes_with_its_warnings_on_stderr() {
     let logged = text(&started.stdout);
     let said = text(&checked.stderr);
     assert_eq!(checked.status.code(), Some(0), "{said}");
-    let passes = format!("Grand Central: the policy spec {path} passes this gateway's checks\n");
-    assert_eq!(text(&checked.stdout), passes);
+    assert_eq!(
+        rows_behind_the_pass(&text(&checked.stdout), path),
+        [
+            r#"- "rest": filter=["healthy"] score=[] pick="round-robin""#,
+            r#"- "ring": filter=["healthy"] score=["consistent-hash"] pick="best""#,
+        ]
+    );
     let rows: Vec<&str> = said.lines().collect();
     let [of_depth, of_ring] = rows.as_slice() else {
         panic!(

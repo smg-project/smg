@@ -764,8 +764,12 @@ fn scheduler_queues(run: &Run, held: bool) -> (Vec<(i32, String)>, String) {
         _ => {}
     }
     // Under `--put-out` the queue of the requests' band says
-    // `can_preempt`: the bench's `waited` file writes it.
-    own.extend(super::waited::queue(run, waiting).map(|words| (0, words)));
+    // `can_preempt`: the bench's `waited` file writes it. Each queue
+    // under it then lets its requests be put out (`preemptible`): the
+    // validator takes the right over such a queue alone.
+    let right = super::waited::queue(run, waiting);
+    let puts_out = right.is_some();
+    own.extend(right.map(|words| (0, words)));
     // Under `--queues` every queue holds the run's tickets and ages.
     let spread = format!(r#""size":{waiting},"timeout_ms":1000,"starvation_threshold_ms":400"#);
     if run.queues != 0 && run.ticketed.by_many() && own.is_empty() {
@@ -776,8 +780,14 @@ fn scheduler_queues(run: &Run, held: bool) -> (Vec<(i32, String)>, String) {
     // a queue of its own, and one queue a stretch of the held bands
     // between them, with the cap and the wait of every band that no
     // queue of its own names.
-    let stretch =
-        |last: i32| format!(r#"{{"priority":{last},"size":{waiting},"timeout_ms":1000}}"#);
+    let stretch = |last: i32| {
+        let reach = if puts_out && last < 0 {
+            r#","preemptible":"before_first_byte""#
+        } else {
+            ""
+        };
+        format!(r#"{{"priority":{last},"size":{waiting},"timeout_ms":1000{reach}}}"#)
+    };
     let mut queues = Vec::new();
     let mut least = None;
     // Under `--queues` a queue goes under the lowest only where that one reserves or puts out.

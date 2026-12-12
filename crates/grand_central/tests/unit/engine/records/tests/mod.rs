@@ -432,10 +432,11 @@ fn the_hash_ring_with_no_load_bound_rests_its_rows() {
     });
     assert_eq!(read(bounded), 1, "a bound reads the count");
     let beside = staged("consistent_hashing", &|profile| {
-        profile.score.push("least-requests".into());
+        profile.score = vec![ring(None, None), "least-requests".into()];
     });
     assert_eq!(read(beside), 1, "a second scorer reads the count");
     let by_count = staged("consistent_hashing", &|profile| {
+        profile.score = vec![ring(None, None)];
         profile.pick = "count-first".into();
     });
     assert_eq!(read(by_count), 1, "count-first: it reads the count");
