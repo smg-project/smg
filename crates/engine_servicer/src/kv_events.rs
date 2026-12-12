@@ -148,15 +148,16 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::RangeInclusive,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
+    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use engine_zmq_adapter::ZmqEngineClient;
 use engine_zmq_client::codec::TrailingTolerant;
 use futures::stream;
+use parking_lot::MutexGuard;
 use smg_grpc_client::common_proto::{self as common};
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{broadcast, watch, Notify};
 use tonic::Status;
 use tracing::{debug, error, info, warn};
 use zeromq::{
@@ -167,7 +168,7 @@ use zeromq::{
 use crate::{
     engine_link::EngineLink,
     kv_history::{EncodedBatch, History, Window},
-    kv_state::{LiveState, RankCut, Snapshot, SnapshotChunks},
+    kv_state::{LiveState, RankCut, SnapshotChunks, SnapshotCopy},
     kv_wire::{low64_big_endian, Counts as WireCounts, Normalizer, WireBatch, WireEvent},
     servicer::{KvRelayState, Shared as ServicerShared},
     BoxStream,
@@ -226,6 +227,32 @@ const KNOCKS_PER_LOG: u64 = 60;
 /// Live batches a slow subscriber may fall behind before it is refilled from
 /// the history.
 const LIVE_CHANNEL: usize = 4_096;
+/// Slots a snapshot copies per hold of the relay's lock (about a millisecond
+/// in a release build).
+const SNAPSHOT_COPY_STEP: usize = 16_384;
+
+#[cfg(test)]
+thread_local! {
+    /// The live channel's capacity for relays built on this thread, so a test
+    /// can make a subscriber fall behind without thousands of batches.
+    static LIVE_CHANNEL_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(LIVE_CHANNEL) };
+    /// What a snapshot build run on this thread panics with, if anything.
+    static SNAPSHOT_BUILD_PANIC_FOR_TEST: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// Run once a snapshot build on this thread has copied the state, before
+    /// it checks for subscribers.
+    static SNAPSHOT_COPIED_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn live_channel_capacity() -> usize {
+    #[cfg(test)]
+    {
+        LIVE_CHANNEL_FOR_TEST.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        LIVE_CHANNEL
+    }
+}
 /// A relay summary line (relay and normalizer counters) every this many
 /// relayed batches, so a live run shows them before the relay closes.
 const SUMMARY_EVERY_BATCHES: u64 = 500;
@@ -959,6 +986,15 @@ pub struct RelayCounts {
     pub served_from_history: u64,
     /// Subscriptions that began with a state snapshot.
     pub served_snapshots: u64,
+    /// State snapshots cut and built (subscribers that come meanwhile share
+    /// one).
+    pub snapshots_built: u64,
+    /// Snapshot builds dropped unfinished because every subscriber waiting
+    /// for them left.
+    pub snapshots_abandoned: u64,
+    /// Snapshot builds that panicked; their subscribers end with `INTERNAL`
+    /// naming the panic.
+    pub snapshots_failed: u64,
     /// Subscriptions refused because their cursor was outside the window.
     pub out_of_range: u64,
     /// Sequence gaps seen on the publisher's socket.
@@ -1020,6 +1056,9 @@ struct Shared {
     failed: Option<String>,
     /// Ranks whose subscription reached its publisher.
     subscribed: usize,
+    /// The snapshot being built or served, which a subscriber from zero
+    /// joins.
+    snapshot_build: Weak<SnapshotBuild>,
 }
 
 /// How the publisher task classified a sequence against the cursor.
@@ -1170,8 +1209,10 @@ impl Shared {
     }
 }
 
-fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
+/// The relay's lock. A `parking_lot` mutex, so a snapshot copy can hand it
+/// over fairly between its steps ([`MutexGuard::unlock_fair`]).
+fn lock(shared: &parking_lot::Mutex<Shared>) -> MutexGuard<'_, Shared> {
+    shared.lock()
 }
 
 /// What the live channel carries to subscribers.
@@ -1241,7 +1282,7 @@ impl LiveBatch {
 /// their histories and the live channel its subscribers read.
 pub struct KvEventRelay {
     config: Arc<RelayConfig>,
-    shared: Arc<Mutex<Shared>>,
+    shared: Arc<parking_lot::Mutex<Shared>>,
     live: broadcast::Sender<Live>,
     /// The publisher tasks, one per source.
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -1290,7 +1331,7 @@ impl KvEventRelay {
             !config.sources.is_empty(),
             "a KV event relay needs at least one rank source"
         );
-        let (live, _) = broadcast::channel(LIVE_CHANNEL);
+        let (live, _) = broadcast::channel(live_channel_capacity());
         let ranks = config
             .sources
             .iter()
@@ -1302,7 +1343,7 @@ impl KvEventRelay {
             .map(|_| Arc::new(Notify::new()))
             .collect();
         Arc::new(Self {
-            shared: Arc::new(Mutex::new(Shared {
+            shared: Arc::new(parking_lot::Mutex::new(Shared {
                 ranks,
                 state: LiveState::new(),
                 generation: 0,
@@ -1311,6 +1352,7 @@ impl KvEventRelay {
                 event_id: 0,
                 failed: None,
                 subscribed: 0,
+                snapshot_build: Weak::new(),
             })),
             config: Arc::new(config),
             live,
@@ -1464,6 +1506,8 @@ impl KvEventRelay {
         let cursor = request.start_sequence_number;
         let records_before_first_batch = request.load_records_before_first_batch;
         let label = self.config.label();
+        // Declared before the lock's guard, so dropped after it.
+        let mut rejected_build = None;
         let (rx, serve) = {
             let mut shared = lock(&self.shared);
             if let Some(error) = &shared.failed {
@@ -1489,36 +1533,62 @@ impl KvEventRelay {
                 } else if shared.relayed_anything() {
                     // A window no longer reaches back to its publisher's
                     // first batch: the live set as of each rank's cursor,
-                    // taken under the guard that admits batches, so every
+                    // cut under the guard that admits batches, so every
                     // later batch reaches this subscriber through the live
-                    // channel.
-                    let started = Instant::now();
-                    let snapshot = shared.state.snapshot();
-                    let collected = started.elapsed();
+                    // channel (after the windows since the cut, for one
+                    // that joins a build in flight).
                     shared.counts.served_snapshots += 1;
-                    let cuts: BTreeMap<Option<i32>, RankCut> = self
-                        .config
-                        .sources
-                        .iter()
-                        .zip(&shared.ranks)
-                        .filter_map(|(source, record)| {
-                            let through = record.cursor?;
-                            Some((
-                                Some(source.rank),
-                                RankCut {
-                                    through,
-                                    unknown_before: record.unknown_before(),
-                                },
-                            ))
-                        })
-                        .collect();
-                    Serve::Snapshot {
-                        snapshot,
-                        cuts,
-                        collected,
-                        oldest: shared.oldest(),
-                        holes: shared.holes(),
-                        unknown_before: shared.unknown_before(),
+                    match self.join_snapshot(&shared, &mut rejected_build) {
+                        Some((build, replay)) => Serve::Snapshot {
+                            build,
+                            replay,
+                            copy: None,
+                        },
+                        None => {
+                            let cuts: BTreeMap<Option<i32>, RankCut> = self
+                                .config
+                                .sources
+                                .iter()
+                                .zip(&shared.ranks)
+                                .filter_map(|(source, record)| {
+                                    let through = record.cursor?;
+                                    Some((
+                                        Some(source.rank),
+                                        RankCut {
+                                            through,
+                                            unknown_before: record.unknown_before(),
+                                        },
+                                    ))
+                                })
+                                .collect();
+                            // Only the cut here: the copy runs in steps on
+                            // the blocking pool.
+                            let copy = shared.state.begin_snapshot();
+                            shared.counts.snapshots_built += 1;
+                            let (done, built) = watch::channel(None);
+                            let build = Arc::new(SnapshotBuild {
+                                cuts,
+                                generation: shared.generation,
+                                timestamp: unix_seconds(),
+                                built,
+                            });
+                            shared.snapshot_build = Arc::downgrade(&build);
+                            let pending = PendingCopy {
+                                shared: Arc::clone(&self.shared),
+                                copy: Some(copy),
+                                build: Arc::downgrade(&build),
+                                done,
+                                endpoint: label.to_string(),
+                                oldest: shared.oldest(),
+                                holes: shared.holes(),
+                                unknown_before: shared.unknown_before(),
+                            };
+                            Serve::Snapshot {
+                                build,
+                                replay: Vec::new(),
+                                copy: Some(pending),
+                            }
+                        }
                     }
                 } else {
                     // Nothing relayed yet: a publisher may have spoken
@@ -1612,37 +1682,23 @@ impl KvEventRelay {
                 (batches, last_sent, SnapshotPhase::None)
             }
             Serve::Snapshot {
-                snapshot,
-                cuts,
-                collected,
-                oldest,
-                holes,
-                unknown_before,
+                build,
+                replay,
+                copy,
             } => {
                 info!(
                     endpoint = %label,
-                    through = ?cuts.values().map(|cut| cut.through).collect::<Vec<_>>(),
-                    blocks = snapshot.blocks,
-                    entries = snapshot.entries(),
-                    ranks = snapshot.ranks.len(),
-                    collected_us = u64::try_from(collected.as_micros()).unwrap_or(u64::MAX),
-                    oldest,
-                    holes,
-                    unknown_before,
+                    through = ?build.cuts.values().map(|cut| cut.through).collect::<Vec<_>>(),
+                    joined = copy.is_none(),
+                    replayed = replay.len(),
                     "SubscribeKvEvents: a window no longer starts at its publisher's first \
                      batch; serving a state snapshot"
                 );
-                let timestamp = unix_seconds();
-                let sent = cuts
-                    .iter()
-                    .map(|(rank, cut)| (*rank, cut.through))
-                    .collect();
-                // Ordering and sizing the chunks is a pass over every live
-                // block: off the runtime's workers, and off the lock.
-                let ordering = tokio::task::spawn_blocking(move || {
-                    SnapshotChunks::new(snapshot, &cuts, timestamp)
-                });
-                (Vec::new(), sent, SnapshotPhase::Ordering(ordering))
+                if let Some(copy) = copy {
+                    // Off the runtime's workers, in short holds of the lock.
+                    drop(tokio::task::spawn_blocking(move || copy.run()));
+                }
+                (replay, BTreeMap::new(), SnapshotPhase::Building(build))
             }
             Serve::Live => (Vec::new(), BTreeMap::new(), SnapshotPhase::None),
         };
@@ -1680,6 +1736,201 @@ impl KvEventRelay {
             |mut subscriber| async move { subscriber.next().await.map(|item| (item, subscriber)) },
         )))
     }
+
+    /// The build in flight or served, and what each rank relayed since its
+    /// cut; `None` when it cannot be joined: none, failed, cut before a
+    /// restart, a window that no longer reaches back to its cut, or a rank
+    /// whose unknown count settled otherwise since (a start replay that was
+    /// still relaying at the cut).
+    /// A build it refuses goes to `rejected`, to be dropped after the lock:
+    /// it may be the last reference to a whole snapshot.
+    fn join_snapshot(
+        &self,
+        shared: &Shared,
+        rejected: &mut Option<Arc<SnapshotBuild>>,
+    ) -> Option<(Arc<SnapshotBuild>, Vec<EncodedBatch>)> {
+        let build = shared.snapshot_build.upgrade()?;
+        match self.since_cut(shared, &build) {
+            Some(replay) => Some((build, replay)),
+            None => {
+                *rejected = Some(build);
+                None
+            }
+        }
+    }
+
+    /// What each rank relayed since `build`'s cut, when it can be joined.
+    fn since_cut(&self, shared: &Shared, build: &SnapshotBuild) -> Option<Vec<EncodedBatch>> {
+        let failed = match &*build.built.borrow() {
+            Some(built) => built.is_err(),
+            // A build whose sender is gone without an outcome stopped.
+            None => build.built.has_changed().is_err(),
+        };
+        if failed || build.generation != shared.generation {
+            return None;
+        }
+        let mut replay = Vec::new();
+        for (source, record) in self.config.sources.iter().zip(&shared.ranks) {
+            let since = match build.cuts.get(&Some(source.rank)) {
+                Some(cut) if cut.unknown_before != record.unknown_before() => return None,
+                Some(cut) => record.history.after(cut.through).ok()?,
+                None if record.history.is_empty() => Vec::new(),
+                None if record.history.complete_from_start() => record.history.all(),
+                None => return None,
+            };
+            replay.extend(since);
+        }
+        Some(replay)
+    }
+}
+
+/// One state snapshot, shared by the subscribers from zero that come while
+/// it is built or served.
+struct SnapshotBuild {
+    /// Each rank's cursor and unknown count at the cut.
+    cuts: BTreeMap<Option<i32>, RankCut>,
+    /// The relay's restart count at the cut: a restart since leaves it
+    /// unjoinable.
+    generation: u64,
+    timestamp: f64,
+    /// The build's outcome once done; the sender dropped without one is a
+    /// build that stopped.
+    built: watch::Receiver<Option<Built>>,
+}
+
+/// A snapshot build's outcome: its ordered chunks, or the panic that ended
+/// it.
+type Built = Result<Arc<SnapshotChunks>, String>;
+
+/// A build's stepped copy on the blocking pool; what the state keeps for it
+/// is released if it is dropped unfinished.
+struct PendingCopy {
+    shared: Arc<parking_lot::Mutex<Shared>>,
+    copy: Option<SnapshotCopy>,
+    build: Weak<SnapshotBuild>,
+    done: watch::Sender<Option<Built>>,
+    endpoint: String,
+    oldest: Option<u64>,
+    holes: usize,
+    unknown_before: u64,
+}
+
+impl Drop for PendingCopy {
+    fn drop(&mut self) {
+        if let Some(copy) = self.copy.take() {
+            // Dropped after the lock is released.
+            let retired = lock(&self.shared).state.abandon_snapshot(&copy);
+            drop(retired);
+        }
+    }
+}
+
+impl PendingCopy {
+    /// Build the snapshot and hand its outcome to every subscriber waiting
+    /// for it; a panic is caught, counted and handed on as the outcome.
+    fn run(mut self) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build())) {
+            Ok(Some(chunks)) => {
+                let _ = self.done.send(Some(Ok(Arc::new(chunks))));
+            }
+            Ok(None) => {}
+            Err(panic) => {
+                let reason = panic
+                    .downcast_ref::<&str>()
+                    .map(|reason| (*reason).to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "a panic without a message".to_string());
+                {
+                    let mut shared = lock(&self.shared);
+                    shared.counts.snapshots_failed += 1;
+                    // Under the lock joins are decided under: no subscriber
+                    // joins the failed build after this.
+                    let _ = self.done.send(Some(Err(reason.clone())));
+                }
+                warn!(
+                    endpoint = %self.endpoint,
+                    reason,
+                    "SubscribeKvEvents: the state snapshot build panicked; its subscribers end \
+                     with INTERNAL"
+                );
+            }
+        }
+    }
+
+    /// The ordered chunks, or `None` when every subscriber waiting for them
+    /// left.
+    fn build(&mut self) -> Option<SnapshotChunks> {
+        #[cfg(test)]
+        if let Some(reason) = SNAPSHOT_BUILD_PANIC_FOR_TEST.with(std::cell::Cell::get) {
+            panic!("{reason}");
+        }
+        let started = Instant::now();
+        let (mut steps, mut longest_hold) = (0u64, Duration::ZERO);
+        loop {
+            let copy = self.copy.as_mut()?;
+            let mut shared = lock(&self.shared);
+            if self.build.strong_count() == 0 {
+                let retired = shared.state.abandon_snapshot(copy);
+                shared.counts.snapshots_abandoned += 1;
+                drop(shared);
+                drop(retired);
+                self.copy = None;
+                info!(
+                    endpoint = %self.endpoint,
+                    steps,
+                    "SubscribeKvEvents: every subscriber waiting for the state snapshot left; \
+                     its copy is dropped"
+                );
+                return None;
+            }
+            let hold = Instant::now();
+            let (complete, retired) = shared.state.copy_snapshot(copy, SNAPSHOT_COPY_STEP);
+            longest_hold = longest_hold.max(hold.elapsed());
+            // A waiting publisher task or subscribe call takes the lock
+            // before the next step; what the step retired is dropped after.
+            MutexGuard::unlock_fair(shared);
+            drop(retired);
+            steps += 1;
+            if complete {
+                break;
+            }
+        }
+        let snapshot = self.copy.take()?.finish();
+        let collected = started.elapsed();
+        #[cfg(test)]
+        if let Some(copied) = SNAPSHOT_COPIED_FOR_TEST.with(std::cell::RefCell::take) {
+            copied();
+        }
+        let Some(build) = self.build.upgrade() else {
+            lock(&self.shared).counts.snapshots_abandoned += 1;
+            info!(
+                endpoint = %self.endpoint,
+                steps,
+                "SubscribeKvEvents: every subscriber waiting for the state snapshot left as its \
+                 copy completed; it is dropped"
+            );
+            return None;
+        };
+        let (blocks, entries, ranks) = (snapshot.blocks, snapshot.entries(), snapshot.ranks.len());
+        let chunks = SnapshotChunks::new(snapshot, &build.cuts, build.timestamp);
+        info!(
+            endpoint = %self.endpoint,
+            through = ?build.cuts.values().map(|cut| cut.through).collect::<Vec<_>>(),
+            blocks,
+            entries,
+            ranks,
+            chunks = chunks.chunk_count(),
+            collected_us = u64::try_from(collected.as_micros()).unwrap_or(u64::MAX),
+            longest_hold_us = u64::try_from(longest_hold.as_micros()).unwrap_or(u64::MAX),
+            steps,
+            built_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            oldest = self.oldest,
+            holes = self.holes,
+            unknown_before = self.unknown_before,
+            "SubscribeKvEvents: state snapshot built"
+        );
+        Some(chunks)
+    }
 }
 
 /// What a subscription begins with, decided under the relay's lock.
@@ -1690,13 +1941,12 @@ enum Serve {
         last_sent: BTreeMap<Option<i32>, u64>,
     },
     Snapshot {
-        snapshot: Snapshot,
-        /// Each rank's cursor and unknown count at the cut.
-        cuts: BTreeMap<Option<i32>, RankCut>,
-        collected: Duration,
-        oldest: Option<u64>,
-        holes: usize,
-        unknown_before: u64,
+        build: Arc<SnapshotBuild>,
+        /// What was relayed since the build's cut, for a subscriber that
+        /// joined it late.
+        replay: Vec<EncodedBatch>,
+        /// The copy to start, for the subscriber that cut the snapshot.
+        copy: Option<PendingCopy>,
     },
     Live,
 }
@@ -1704,9 +1954,16 @@ enum Serve {
 /// Where a subscription's snapshot stands.
 enum SnapshotPhase {
     None,
-    /// Being ordered and sized on the blocking pool; awaited at the first poll.
-    Ordering(tokio::task::JoinHandle<SnapshotChunks>),
-    Serving(SnapshotChunks),
+    /// Being copied, ordered and sized on the blocking pool; awaited at the
+    /// first poll.
+    Building(Arc<SnapshotBuild>),
+    /// The shared chunks from `next` on; the build is held so later
+    /// subscribers can join it.
+    Serving {
+        _build: Arc<SnapshotBuild>,
+        chunks: Arc<SnapshotChunks>,
+        next: u32,
+    },
 }
 
 /// Seconds since the Unix epoch, the way the engines stamp their batches.
@@ -1731,7 +1988,7 @@ struct Subscriber {
     sent: BTreeMap<Option<i32>, u64>,
     /// The ranks of the relay's sources, in source order.
     ranks: Vec<i32>,
-    shared: Arc<Mutex<Shared>>,
+    shared: Arc<parking_lot::Mutex<Shared>>,
     endpoint: String,
     done: bool,
     /// The servicer's load for the record on every batch; `None` sends
@@ -1862,14 +2119,23 @@ impl Subscriber {
                 return Some(Ok(batch));
             }
             match &mut self.snapshot {
-                SnapshotPhase::Ordering(ordering) => {
-                    let chunks = match ordering.await {
-                        Ok(chunks) => chunks,
-                        Err(error) => {
+                SnapshotPhase::Building(build) => {
+                    let build = Arc::clone(build);
+                    let mut built = build.built.clone();
+                    let outcome = match built.wait_for(Option::is_some).await {
+                        Ok(outcome) => outcome.clone(),
+                        Err(_) => None,
+                    };
+                    let chunks = match outcome {
+                        Some(Ok(chunks)) => chunks,
+                        failed => {
+                            let reason = failed
+                                .and_then(Result::err)
+                                .unwrap_or_else(|| "its build stopped".to_string());
                             self.done = true;
                             return Some(Err(Status::internal(format!(
-                                "SubscribeKvEvents: the snapshot of {} could not be ordered: \
-                                 {error}",
+                                "SubscribeKvEvents: the snapshot of {} could not be built: \
+                                 {reason}",
                                 self.endpoint
                             ))));
                         }
@@ -1880,11 +2146,19 @@ impl Subscriber {
                         blocks = chunks.blocks(),
                         "SubscribeKvEvents: snapshot ordered"
                     );
-                    self.snapshot = SnapshotPhase::Serving(chunks);
+                    // Each rank's live batches continue after its cut.
+                    self.sent
+                        .extend(build.cuts.iter().map(|(rank, cut)| (*rank, cut.through)));
+                    self.snapshot = SnapshotPhase::Serving {
+                        _build: build,
+                        chunks,
+                        next: 0,
+                    };
                     continue;
                 }
-                SnapshotPhase::Serving(chunks) => {
-                    if let Some(chunk) = chunks.next_chunk() {
+                SnapshotPhase::Serving { chunks, next, .. } => {
+                    if let Some(chunk) = chunks.chunk(*next) {
+                        *next += 1;
                         return Some(Ok(self.stamped(chunk)));
                     }
                     self.snapshot = SnapshotPhase::None;
@@ -2024,7 +2298,7 @@ fn decode(payload: &[u8], sequence: u64) -> Decoded {
 async fn run(
     config: Arc<RelayConfig>,
     index: usize,
-    shared: Arc<Mutex<Shared>>,
+    shared: Arc<parking_lot::Mutex<Shared>>,
     live: broadcast::Sender<Live>,
     prime_request: Arc<Notify>,
     load_source: Arc<OnceLock<Arc<dyn LoadSource>>>,
@@ -2189,7 +2463,7 @@ struct Relaying<'a> {
     config: &'a RelayConfig,
     source: &'a RankSource,
     index: usize,
-    shared: &'a Mutex<Shared>,
+    shared: &'a parking_lot::Mutex<Shared>,
     live: &'a broadcast::Sender<Live>,
     /// This rank's normalizer (its state is the rank's own).
     normalizer: Normalizer,
