@@ -82,15 +82,28 @@ const BLOCKS: usize = 0x1100;
 /// The place in `AT` of a block the table does not hold.
 const NOT_HELD: u8 = u8::MAX;
 
-/// For each block, where its entries start in `ENTRIES`, in blocks.
-static AT: [u8; BLOCKS] = places();
+/// For each block, where its entries start in `ENTRIES`, in blocks, or
+/// `NOT_HELD`.
+static AT: [u8; BLOCKS] = PLACES;
+const PLACES: [u8; BLOCKS] = places();
 
-/// How many blocks the table holds.
+/// How many blocks of entries the table has: the shared block of removed
+/// characters and one for each block it holds.
 const HELD: usize = held(&marked());
 // The places of `AT` are bytes, and `NOT_HELD` is one of them.
 const _: () = assert!(HELD < NOT_HELD as usize);
+// Every place of `AT` but `NOT_HELD` is a block of `ENTRIES`, so that the
+// slot `raw_entry` reads is in bounds.
+const _: () = {
+    let mut block = 0;
+    while block < BLOCKS {
+        assert!(PLACES[block] == NOT_HELD || (PLACES[block] as usize) < HELD);
+        block += 1;
+    }
+};
 
-/// The entries of the blocks the table holds, in the order of the blocks.
+/// The entries: the shared block of removed characters, then the blocks
+/// the table holds, in the order of the blocks.
 static ENTRIES: [u32; HELD << 8] = entries();
 
 /// The entry of `c`, or `None` where the table does not hold its block: then
@@ -107,16 +120,25 @@ pub(super) fn classes_of(c: char) -> Option<u32> {
     raw_entry(c).map(|entry| entry & CLASSES)
 }
 
+/// The entry of `c` with its classes, where the table holds its block.
 #[inline(always)]
 fn raw_entry(c: char) -> Option<u32> {
     let c = u32::from(c);
-    let at = *AT.get((c >> 8) as usize)?;
+    // A block below 0x1100: a `char` is at most U+10FFFF.
+    let block = (c >> 8) as usize;
+    debug_assert!(block < BLOCKS, "U+{c:04X} is past the code space");
+    let at = AT[block];
     if at == NOT_HELD {
         return None;
     }
-    ENTRIES
-        .get((usize::from(at) << 8) | (c & 0xFF) as usize)
-        .copied()
+    // A place below `HELD` (asserted when the crate is compiled) and an
+    // offset below 256: a slot below the length of `ENTRIES`.
+    let slot = (usize::from(at) << 8) | (c & 0xFF) as usize;
+    debug_assert!(
+        slot < ENTRIES.len(),
+        "the place of block {block:#X} is past the entries: AT and ENTRIES disagree"
+    );
+    Some(ENTRIES[slot])
 }
 
 /// The last whitespace of Unicode (the test
@@ -201,52 +223,51 @@ const fn places() -> [u8; BLOCKS] {
     at
 }
 
-/// Sets the entry of `c` to `entry`, where the table holds its block.
-const fn set(entries: &mut [u32; HELD << 8], at: &[u8; BLOCKS], c: u32, entry: u32) {
+/// The slot of `c` in `ENTRIES`, where the table holds its block on its
+/// own (not in the shared block of removed characters).
+const fn own_slot(at: &[u8; BLOCKS], c: u32) -> Option<usize> {
     let place = at[(c >> 8) as usize];
-    if place != NOT_HELD && place != 0 {
-        entries[((place as usize) << 8) | (c & 0xFF) as usize] = entry;
+    if place == NOT_HELD || place == 0 {
+        None
+    } else {
+        Some(((place as usize) << 8) | (c & 0xFF) as usize)
     }
 }
 
-/// Adds `bits` to the entry of each character of `class` the table holds
-/// on its own.
-const fn add_class(
-    entries: &mut [u32; HELD << 8],
-    at: &[u8; BLOCKS],
-    class: &[(u32, u32)],
-    bits: u32,
-) {
-    let mut i = 0;
-    while i < class.len() {
-        let (first, last) = class[i];
-        let mut c = first;
-        while c <= last {
-            let place = at[(c >> 8) as usize];
-            if place != NOT_HELD && place != 0 {
-                entries[((place as usize) << 8) | (c & 0xFF) as usize] |= bits;
-            }
-            c += 1;
-        }
-        i += 1;
+/// Sets the entry of `c`, a character of a list below the marker, to
+/// `entry`. The lists name characters of the blocks the table holds alone:
+/// a block left out of `MORE_BLOCKS` that a list still names stops the
+/// build here.
+const fn set_listed(entries: &mut [u32; HELD << 8], at: &[u8; BLOCKS], c: u32, entry: u32) {
+    match own_slot(at, c) {
+        Some(slot) => entries[slot] = entry,
+        None => panic!("a list of known.rs names a character of a block the table does not hold"),
     }
 }
 
-/// Sets each character of `class` to `entry`, or to `entry` with the
-/// character itself where `itself`.
+/// Sets each character of `class` the table holds on its own to `entry`,
+/// or to `entry` with the character itself where `itself`, or, where
+/// `add`, adds `entry` to its entry.
 const fn set_class(
     entries: &mut [u32; HELD << 8],
     at: &[u8; BLOCKS],
     class: &[(u32, u32)],
     entry: u32,
     itself: bool,
+    add: bool,
 ) {
     let mut i = 0;
     while i < class.len() {
         let (first, last) = class[i];
         let mut c = first;
         while c <= last {
-            set(entries, at, c, if itself { entry | c } else { entry });
+            if let Some(slot) = own_slot(at, c) {
+                if add {
+                    entries[slot] |= entry;
+                } else {
+                    entries[slot] = if itself { entry | c } else { entry };
+                }
+            }
             c += 1;
         }
         i += 1;
@@ -264,27 +285,35 @@ const fn entries() -> [u32; HELD << 8] {
     // A character joins the word as itself, unless a class or a list below
     // says otherwise.
     let mut block = 0;
-    while block < BLOCKS {
-        let place = at[block];
-        if place != NOT_HELD && place != 0 {
+    while block < BLOCKS as u32 {
+        if let Some(first) = own_slot(&at, block << 8) {
             let mut low = 0;
             while low < 0x100 {
-                entries[((place as usize) << 8) | low] = JOINS | ((block as u32) << 8) | low as u32;
+                entries[first + low as usize] = JOINS | (block << 8) | low;
                 low += 1;
             }
         }
         block += 1;
     }
-    set_class(&mut entries, &at, classes::PUNCTUATION, ALONE, true);
-    set_class(&mut entries, &at, classes::NONSPACING_MARK, JOINS, false);
+    set_class(&mut entries, &at, classes::PUNCTUATION, ALONE, true, false);
+    set_class(
+        &mut entries,
+        &at,
+        classes::NONSPACING_MARK,
+        JOINS,
+        false,
+        false,
+    );
     let mut c = 0;
     while c <= LAST_SPACE {
         if is_space(c) {
-            set(&mut entries, &at, c, SPACE);
+            if let Some(slot) = own_slot(&at, c) {
+                entries[slot] = SPACE;
+            }
         }
         c += 1;
     }
-    set_class(&mut entries, &at, classes::REMOVED, REMOVED, false);
+    set_class(&mut entries, &at, classes::REMOVED, REMOVED, false, false);
     let mut i = 0;
     while i < JOINS_AS.len() + ALONE_AS.len() {
         let ((c, to), kind) = if i < JOINS_AS.len() {
@@ -292,26 +321,40 @@ const fn entries() -> [u32; HELD << 8] {
         } else {
             (ALONE_AS[i - JOINS_AS.len()], ALONE)
         };
-        set(&mut entries, &at, c, kind | to);
+        set_listed(&mut entries, &at, c, kind | to);
         i += 1;
     }
     let mut i = 0;
     while i < TO_GENERAL.len() {
-        set(&mut entries, &at, TO_GENERAL[i], GENERAL);
+        set_listed(&mut entries, &at, TO_GENERAL[i], GENERAL);
         i += 1;
     }
     let mut i = 0;
     while i < ALONE_IN_RUN_AS.len() {
-        set(&mut entries, &at, ALONE_IN_RUN_AS[i], ALONE_IN_RUN);
+        set_listed(&mut entries, &at, ALONE_IN_RUN_AS[i], ALONE_IN_RUN);
         i += 1;
     }
     let mut i = 0;
     while i < STARTERS_AS.len() {
-        set(&mut entries, &at, STARTERS_AS[i], STARTERS);
+        set_listed(&mut entries, &at, STARTERS_AS[i], STARTERS);
         i += 1;
     }
-    add_class(&mut entries, &at, classes::NONSPACING_MARK, MARK);
-    add_class(&mut entries, &at, classes::PUNCTUATION, PUNCTUATION);
+    set_class(
+        &mut entries,
+        &at,
+        classes::NONSPACING_MARK,
+        MARK,
+        false,
+        true,
+    );
+    set_class(
+        &mut entries,
+        &at,
+        classes::PUNCTUATION,
+        PUNCTUATION,
+        false,
+        true,
+    );
     entries
 }
 

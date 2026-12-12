@@ -672,6 +672,11 @@ impl WordPieceEncoder {
             // `known::STARTERS`, or an entry that leaves one character under
             // the strip and the lowercase: here the lowercase is off.
             _ => {
+                debug_assert!(
+                    entry == known::STARTERS || !self.rules.lowercase,
+                    "U+{:04X}: an entry that says what the strip and the lowercase leave reached the general path",
+                    u32::from(c)
+                );
                 self.decomposed(c, run);
                 return next;
             }
@@ -730,6 +735,10 @@ impl WordPieceEncoder {
 
     /// What an entry of the table of `known` says a character leaves.
     fn leave(&self, entry: u32, run: &mut Run<'_>) {
+        debug_assert!(
+            matches!(entry & !known::CHAR_MASK, known::JOINS | known::ALONE),
+            "entry {entry:#X} says nothing a character leaves"
+        );
         let left = char::from_u32(entry & known::CHAR_MASK).filter(|&c| c != '\0');
         if entry & !known::CHAR_MASK == known::ALONE {
             self.end_word(run);
