@@ -272,8 +272,13 @@ impl WireWriter {
     /// `false`, with `dst` as it was, where this writer holds no formula for
     /// a patch layout; its caller then walks the patches through the tables.
     pub(crate) fn write_patches(&self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) -> bool {
-        debug_assert_eq!(rgb.len(), layout.image.0 * layout.image.1 * 3);
-        debug_assert_eq!(dst.len(), layout.cells() * self.element_size());
+        debug_assert_eq!(Some(rgb.len()), layout.image_bytes());
+        debug_assert_eq!(
+            Some(dst.len()),
+            layout
+                .cells()
+                .and_then(|cells| cells.checked_mul(self.element_size()))
+        );
         #[cfg(target_arch = "x86_64")]
         if let Self::Half {
             tables,
@@ -304,9 +309,17 @@ pub(crate) struct PatchGrid {
 
 impl PatchGrid {
     /// The cells of the grid: three channels of `patch` by `patch` cells per
-    /// patch.
-    fn cells(&self) -> usize {
-        self.grid.0 * self.grid.1 * 3 * self.patch * self.patch
+    /// patch. `None` where the count overflows `usize`, which no buffer's
+    /// length can then equal.
+    fn cells(&self) -> Option<usize> {
+        [self.grid.1, 3, self.patch, self.patch]
+            .into_iter()
+            .try_fold(self.grid.0, usize::checked_mul)
+    }
+
+    /// The image's bytes, three a pixel: `None` where they overflow `usize`.
+    fn image_bytes(&self) -> Option<usize> {
+        self.image.0.checked_mul(self.image.1)?.checked_mul(3)
     }
 
     /// Walks the patches in wire order over `dst`, two bytes per cell, a
@@ -324,7 +337,8 @@ impl PatchGrid {
     ///
     /// # Panics
     ///
-    /// Where `rgb` is not the image's bytes or `dst` not the grid's cells.
+    /// Where `rgb` is not the image's bytes or `dst` not the grid's cells,
+    /// a count of either that overflows `usize` included.
     #[cfg(target_arch = "x86_64")]
     #[inline]
     fn rows(
@@ -339,17 +353,24 @@ impl PatchGrid {
         let patch = self.patch;
         // The walk's one length check, once an image: over other lengths the
         // chunk iterators below would end early and leave cells of `dst` as
-        // they were, where an index per row would stop the request.
+        // they were, where an index per row would stop the request. Both
+        // counts are checked products, so a layout whose count overflows
+        // stops here; past it, a patch's bytes are at most `dst`'s, and a
+        // pixel's offset is taken only on the image, below `rgb`'s.
         assert!(
-            rgb.len() == image_w * image_h * 3 && dst.len() == self.cells() * 2,
+            Some(rgb.len()) == self.image_bytes()
+                && Some(dst.len()) == self.cells().and_then(|cells| cells.checked_mul(2)),
             "a patch grid over slices of other lengths than its layout's"
         );
-        if patch == 0 {
+        // No cells: a side of the grid or of a patch is zero.
+        if dst.is_empty() {
             return;
         }
-        let stride = (image_w * 3).max(1);
+        // An image of no rows takes no pixel, whatever its width.
+        let stride = image_w.saturating_mul(3).max(1);
         let row_bytes = patch * 2;
-        let mut patches = dst.chunks_exact_mut(3 * patch * row_bytes);
+        let block_bytes = patch * row_bytes;
+        let mut patches = dst.chunks_exact_mut(3 * block_bytes);
         for top in (0..grid_h).map(|row| row * patch) {
             for left in (0..grid_w).map(|column| column * patch) {
                 let Some(cells) = patches.next() else {
@@ -370,8 +391,8 @@ impl PatchGrid {
                 };
                 // The three channel blocks, each cut to its rows on the image;
                 // the rows below take the pad.
-                let (red, rest) = cells.split_at_mut(patch * row_bytes);
-                let (green, blue) = rest.split_at_mut(patch * row_bytes);
+                let (red, rest) = cells.split_at_mut(block_bytes);
+                let (green, blue) = rest.split_at_mut(block_bytes);
                 let [red, green, blue] = padded([red, green, blue], rows_inside * row_bytes, pad);
                 let rows = red
                     .chunks_exact_mut(row_bytes)
@@ -1582,7 +1603,7 @@ mod tests {
             };
             for layout in patch_layouts() {
                 let rgb = image_bytes(&layout);
-                let untouched = vec![0xAAu8; layout.cells() * writer.element_size()];
+                let untouched = vec![0xAAu8; layout.cells().unwrap() * writer.element_size()];
                 let expected = if by_formula {
                     patches_by_cell(&rgb, &layout, word)
                 } else {
@@ -1701,7 +1722,7 @@ mod tests {
             patch: 4,
         };
         let rgb = image_bytes(&layout);
-        let mut wire = vec![0xAAu8; layout.cells() * 2 - wire_short];
+        let mut wire = vec![0xAAu8; layout.cells().unwrap() * 2 - wire_short];
         vector::write_bf16_patches_scalar(
             &mut wire,
             &rgb[..rgb.len() - image_short],
@@ -1728,6 +1749,49 @@ mod tests {
     #[should_panic(expected = "a patch grid over slices of other lengths")]
     fn a_patch_walk_over_a_short_image_stops_at_its_length_check() {
         walk_short_slices(0, 3);
+    }
+
+    /// The patch formula over empty slices, for a layout one of whose counts
+    /// overflows `usize`.
+    #[cfg(target_arch = "x86_64")]
+    fn walk_empty_slices(layout: PatchGrid) {
+        let norm = three_channel_norm();
+        vector::write_bf16_patches_scalar(
+            &mut [],
+            &[],
+            &layout,
+            [[0; 2]; 3],
+            norm.scale,
+            norm.offset,
+            norm.divisor.map(|divisor| 1.0 / divisor),
+        );
+    }
+
+    /// A grid whose cells overflow `usize` stops the walk at its length
+    /// check: a wrapped count (here zero) would pass it over an empty buffer.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "a patch grid over slices of other lengths")]
+    fn a_grid_whose_cells_overflow_stops_at_the_length_check() {
+        let half = 1 << (usize::BITS / 2);
+        walk_empty_slices(PatchGrid {
+            image: (0, 0),
+            grid: (half, half),
+            patch: 1,
+        });
+    }
+
+    /// An image whose bytes overflow `usize` stops the walk the same way.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "a patch grid over slices of other lengths")]
+    fn an_image_whose_bytes_overflow_stops_at_the_length_check() {
+        let half = 1 << (usize::BITS / 2);
+        walk_empty_slices(PatchGrid {
+            image: (half, half),
+            grid: (0, 1),
+            patch: 1,
+        });
     }
 
     /// Tables no formula reproduces (arbitrary words) still come out as the
