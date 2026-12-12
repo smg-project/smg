@@ -428,6 +428,15 @@ impl SglangServicerServer {
                 "native media processing cannot be combined with encode disaggregation",
             ));
         }
+        // A language-side worker sends each request's media references on
+        // to the encoders, in plain text and with no check of who answers:
+        // half of a request's path under TLS would read as all of it.
+        if config.encode_dispatcher.is_some() && config.servicer.tls.is_some() {
+            return Err(invalid(
+                "a language-only worker cannot serve under TLS: its encode dispatch sends \
+                 media references to the encoders in plain text",
+            ));
+        }
         if config.model.model_path.trim().is_empty() {
             return Err(invalid("model_path must not be empty"));
         }

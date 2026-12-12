@@ -4801,19 +4801,15 @@ fn managed_test_config(role: &str) -> ManagedConfig {
     }
 }
 
-/// A managed pool's media comes through the encoder server, whose listener
-/// has no TLS: the pool's servicer refuses a TLS setting by that reason,
-/// before it reads a file or binds.
-#[test]
-fn a_managed_pool_refuses_tls() {
+/// A TLS setting whose files are in `dir` and do not exist: one for a start
+/// that is refused before it reads a file.
+fn tls_with_no_files(dir: &std::path::Path) -> crate::ServicerTls {
     use crate::{CallerRule, PeerTlsFiles, ServicerTls};
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
-    config.servicer.tls = Some(ServicerTls::new(
+    ServicerTls::new(
         PeerTlsFiles {
-            cert_chain: dir.path().join("chain.pem"),
-            private_key: dir.path().join("key.pem"),
-            roots: vec![dir.path().join("roots.pem")],
+            cert_chain: dir.join("chain.pem"),
+            private_key: dir.join("key.pem"),
+            roots: vec![dir.join("roots.pem")],
             deny_list: None,
             allow_list: None,
         },
@@ -4821,7 +4817,36 @@ fn a_managed_pool_refuses_tls() {
             "spiffe://example/router",
             ["/sglang.grpc.scheduler.SglangScheduler/Generate"],
         )],
-    ));
+    )
+}
+
+/// A language-side worker sends each request's media references on to the
+/// encoders in plain text: its servicer refuses a TLS setting by that
+/// reason, before it reads a file or binds.
+#[test]
+fn a_language_only_worker_refuses_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
+    ScriptedDispatcher::new(DispatchAnswer::Encoders).configure(1)(&mut config);
+    config.servicer.tls = Some(tls_with_no_files(dir.path()));
+    let Err(ServicerError::InvalidConfig(reason)) = SglangServicerServer::start(config) else {
+        panic!("a language-only worker under TLS starts");
+    };
+    assert_eq!(
+        reason,
+        "a language-only worker cannot serve under TLS: its encode dispatch sends media \
+         references to the encoders in plain text"
+    );
+}
+
+/// A managed pool's media comes through the encoder server, whose listener
+/// has no TLS: the pool's servicer refuses a TLS setting by that reason,
+/// before it reads a file or binds.
+#[test]
+fn a_managed_pool_refuses_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
+    config.servicer.tls = Some(tls_with_no_files(dir.path()));
     let Err(ServicerError::InvalidConfig(reason)) =
         SglangServicerServer::start_managed(config, managed_test_config("decode"))
     else {

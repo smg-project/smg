@@ -1877,6 +1877,9 @@ Under TLS:
   length during serving compiles then.
 - SGLang's managed prefill/decode workers are refused: the managed encoder's
   listener has no TLS.
+- SGLang's language-side workers (`--language-only`) are refused: the encode
+  dispatch sends each request's media references to the encoders in plain
+  text.
 - `smg serve` refuses to start: it dials the workers it starts in plain text.
   Start the workers and the router apart to put TLS between them.
 
