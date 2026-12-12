@@ -548,7 +548,7 @@ pub trait LoadConsumer: Send + Sync {
 
 /// Authoritative managed rank count recorded from a native `GetLoads` poll
 /// for one worker incarnation.
-type PolledRankCount = (Weak<dyn Worker>, usize);
+type PolledRankCount = (Weak<dyn Worker>, usize, Instant);
 
 /// Bounded retry state for the fallback poll that establishes a decode
 /// worker's authoritative managed rank width or recovers missing per-rank KV
@@ -570,8 +570,11 @@ enum WidthProbeState {
         owner_loop: u64,
     },
     /// A populated answer that lists every rank it declares arrived (with or
-    /// without verifying rank width), or the endpoint reported `Unsupported`.
-    /// A partial answer backs off and retries instead of settling.
+    /// without verifying rank width) without discarding a positive capacity
+    /// for a live rank still lacking one, or the endpoint reported
+    /// `Unsupported`. A partial answer or a freshness conflict leaving a live
+    /// rank without capacity backs off and retries instead of settling (and
+    /// re-arms from `Settled` if hit on an ordinary poll).
     Settled,
 }
 
@@ -589,6 +592,15 @@ struct PushedFile {
     /// worker, `dp_size` for an unpinned worker that declares it, `None` when
     /// the worker's total rank count is unknown).
     managed_ranks: Option<usize>,
+    /// Observation instant of `managed_ranks` when learned from an
+    /// authoritative poll/probe, used to prevent delayed replies from
+    /// restoring an obsolete worker width.
+    managed_ranks_at: Option<Instant>,
+    /// Latest complete authoritative rank list (`!dp_rank_count_unverified &&
+    /// ranks_are_dp_ranks() && lists_every_rank()`) and its observation
+    /// instant, used to filter delayed replies and reject obsolete capacities
+    /// for ranks removed by a newer complete poll.
+    authoritative_ranks: Option<(Instant, Vec<i32>)>,
     /// When each row of the report last had each of its two fixed token
     /// counts stated: one statement a row, in the rows' order. A row comes
     /// and goes with its statement ([`Self::retain_rows`]).
@@ -603,11 +615,11 @@ struct PushedFile {
     /// backoff on transient fetch failures.
     width_probe: WidthProbeState,
     /// Latest observation instant at which each rank's KV capacity was
-    /// observed (a pushed record's receipt time when stating `TOTAL_TOKENS`,
-    /// an ordinary poll's or decode probe's request start time, or an
-    /// authoritative rank removal), used to reject delayed poll/probe values
-    /// older than a newer capacity statement (including explicit zero
-    /// capacity and removed ranks).
+    /// observed (a pushed record's receipt time minus `record.age()` when
+    /// stating `TOTAL_TOKENS`, an ordinary poll's or decode probe's request
+    /// start time, or an authoritative rank removal), used to reject delayed
+    /// poll/probe values older than a newer capacity statement (including
+    /// explicit zero capacity and removed ranks).
     rank_kv_capacity_at: FxHashMap<i32, Instant>,
     /// The pusher stands in the flush's queue: a record of the same window
     /// queues it once.
@@ -616,11 +628,15 @@ struct PushedFile {
 
 impl PushedFile {
     /// An empty report that the first record of `pusher` starts.
-    fn started_by(pusher: &Arc<dyn Worker>, polled_ranks: Option<usize>) -> Self {
-        let managed_ranks = if pusher.dp_rank().is_some() {
-            Some(1)
+    fn started_by(pusher: &Arc<dyn Worker>, polled_ranks: Option<(usize, Instant)>) -> Self {
+        let (managed_ranks, managed_ranks_at) = if pusher.dp_rank().is_some() {
+            (Some(1), None)
+        } else if let Some(dp_size) = pusher.dp_size().filter(|&n| n > 0) {
+            (Some(dp_size), None)
+        } else if let Some((count, observed_at)) = polled_ranks {
+            (Some(count), Some(observed_at))
         } else {
-            pusher.dp_size().filter(|&n| n > 0).or(polled_ranks)
+            (None, None)
         };
         let report = WorkerLoadResponse {
             dp_rank_count_unverified: managed_ranks.is_none(),
@@ -630,6 +646,8 @@ impl PushedFile {
             report,
             pusher: Arc::clone(pusher),
             managed_ranks,
+            managed_ranks_at,
+            authoritative_ranks: None,
             counts_stated: Vec::new(),
             series_held: false,
             width_probe: WidthProbeState::Ready {
@@ -643,50 +661,56 @@ impl PushedFile {
 
     /// Records the latest observation instant at which a rank's capacity was
     /// explicitly stated (on the push stream with `TOTAL_TOKENS`, on an
-    /// ordinary poll row overwrite, or on an authoritative rank removal) and
-    /// clears any older probe-learned fallback capacity for that rank.
-    fn record_stated_capacity(&mut self, dp_rank: i32, observed_at: Instant) {
-        self.rank_kv_capacity_at
-            .entry(dp_rank)
-            .and_modify(|prev| {
-                if observed_at > *prev {
-                    *prev = observed_at;
-                }
-            })
-            .or_insert(observed_at);
+    /// ordinary poll row overwrite, or on an authoritative rank removal).
+    /// Returns `true` and clears any older probe-learned fallback capacity for
+    /// that rank when `observed_at` is at least as new as any prior
+    /// observation; returns `false` without clearing a newer fallback when
+    /// `observed_at` predates an existing observation.
+    fn record_stated_capacity(&mut self, dp_rank: i32, observed_at: Instant) -> bool {
+        if self
+            .rank_kv_capacity_at
+            .get(&dp_rank)
+            .is_some_and(|&prev| observed_at < prev)
+        {
+            return false;
+        }
+        self.rank_kv_capacity_at.insert(dp_rank, observed_at);
         self.report.remove_rank_kv_capacity(dp_rank);
+        true
     }
 
     /// Applies per-rank KV capacities from a poll or decode probe started at
     /// `observed_at` (ignoring any rank in `skip_ranks` and any rank whose
     /// latest recorded capacity observation is newer than `observed_at`).
-    /// Positive capacities merge into `report.rank_kv_capacities`; explicit
-    /// zero capacities evict stale cached entries; complete authoritative
-    /// responses also prune cached ranks they omit. Returns `(changed,
-    /// skipped_stale_positive)`, where `changed` reports whether
-    /// `report.rank_kv_capacities` changed and `skipped_stale_positive` is
-    /// `true` when a positive capacity for a live rank lacking capacity was
-    /// discarded because a newer observation already exists for that rank.
+    /// Positive capacities merge into `report.rank_kv_capacities` (and mark
+    /// matching zero-capacity rows as `TOTAL_TOKENS`-kept without copying
+    /// probe capacity into public row fields); explicit zero capacities evict
+    /// stale cached entries; complete authoritative responses also prune
+    /// cached ranks they omit. Returns `(changed, conflict_at)`, where
+    /// `changed` reports whether `report.rank_kv_capacities` or fallback row
+    /// markers changed and `conflict_at` holds the latest conflicting
+    /// observation instant when a positive capacity for a live rank lacking
+    /// capacity was discarded as stale.
     fn apply_polled_kv_capacities(
         &mut self,
         load: &WorkerLoadResponse,
         observed_at: Instant,
         skip_ranks: &[i32],
-    ) -> (bool, bool) {
+    ) -> (bool, Option<Instant>) {
         if !load.ranks_are_dp_ranks() {
-            return (false, false);
+            return (false, None);
         }
         let mut changed = false;
-        let mut skipped_stale_positive = false;
+        let mut conflict_at: Option<Instant> = None;
         let mut positive: Vec<(i32, i32)> = Vec::new();
         for entry in &load.loads {
             if skip_ranks.contains(&entry.dp_rank) {
                 continue;
             }
-            if self
+            if let Some(&prev) = self
                 .rank_kv_capacity_at
                 .get(&entry.dp_rank)
-                .is_some_and(|&prev| observed_at < prev)
+                .filter(|&&prev| observed_at < prev)
             {
                 if entry.max_total_num_tokens > 0
                     && self.report.loads.iter().any(|row| {
@@ -695,7 +719,7 @@ impl PushedFile {
                             && self.report.fallback_rank_kv_capacity(row.dp_rank).is_none()
                     })
                 {
-                    skipped_stale_positive = true;
+                    conflict_at = Some(conflict_at.map_or(prev, |cur| cur.max(prev)));
                 }
                 continue;
             }
@@ -706,8 +730,23 @@ impl PushedFile {
                 changed = true;
             }
         }
-        if !positive.is_empty() && self.report.merge_rank_kv_capacities(positive) {
-            changed = true;
+        if !positive.is_empty() {
+            for &(rank, _) in &positive {
+                if let Some(row) = self
+                    .report
+                    .loads
+                    .iter_mut()
+                    .find(|row| row.dp_rank == rank && row.max_total_num_tokens <= 0)
+                {
+                    if !row.kept.contains(LoadTelemetry::TOTAL_TOKENS) {
+                        row.kept.insert(LoadTelemetry::TOTAL_TOKENS);
+                        changed = true;
+                    }
+                }
+            }
+            if self.report.merge_rank_kv_capacities(positive) {
+                changed = true;
+            }
         }
         if !load.dp_rank_count_unverified && load.lists_every_rank() {
             let omitted: Vec<i32> =
@@ -733,7 +772,7 @@ impl PushedFile {
                 }
             }
         }
-        (changed, skipped_stale_positive)
+        (changed, conflict_at)
     }
 
     /// Whether this decode worker still needs a one-shot width/capacity probe:
@@ -752,12 +791,38 @@ impl PushedFile {
     }
 
     /// Records the engine's declared managed rank count from an authoritative
-    /// native `GetLoads` poll so unpinned workers whose `spec.dp_size` was not
-    /// set still verify pushed rank coverage.
-    fn record_polled_ranks(&mut self, declared: usize) {
-        if self.pusher.dp_rank().is_none() && declared > 0 {
+    /// native `GetLoads` poll started at `observed_at` so unpinned workers
+    /// whose `spec.dp_size` was not set verify pushed rank coverage without
+    /// letting delayed replies restore an obsolete width.
+    fn record_polled_ranks(&mut self, declared: usize, observed_at: Instant) -> bool {
+        if self.pusher.dp_rank().is_none()
+            && declared > 0
+            && self.managed_ranks_at.is_none_or(|prev| observed_at >= prev)
+        {
             self.managed_ranks = Some(declared);
+            self.managed_ranks_at = Some(observed_at);
             self.update_dp_rank_count();
+            return true;
+        }
+        false
+    }
+
+    /// Records the latest complete authoritative rank list (`lists_every_rank`)
+    /// so delayed replies started before a rank was removed can be filtered to
+    /// the current rank set and width.
+    fn record_authoritative_ranks(&mut self, load: &WorkerLoadResponse, observed_at: Instant) {
+        if !load.dp_rank_count_unverified
+            && load.ranks_are_dp_ranks()
+            && load.lists_every_rank()
+            && self
+                .authoritative_ranks
+                .as_ref()
+                .is_none_or(|(prev_at, _)| observed_at >= *prev_at)
+        {
+            let mut ranks: Vec<i32> = load.loads.iter().map(|entry| entry.dp_rank).collect();
+            ranks.sort_unstable();
+            ranks.dedup();
+            self.authoritative_ranks = Some((observed_at, ranks));
         }
     }
 
@@ -1269,7 +1334,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 .polled_rank_counts
                 .lock()
                 .get(url)
-                .and_then(|(w, n)| Weak::ptr_eq(w, &Arc::downgrade(worker)).then_some(*n));
+                .and_then(|(w, n, at)| {
+                    Weak::ptr_eq(w, &Arc::downgrade(worker)).then_some((*n, *at))
+                });
             let started = PushedFile::started_by(worker, polled_ranks);
             if let Some(left) = reports.insert(url.to_string(), started) {
                 // The report replaced was a worker's whose eviction is still
@@ -1324,12 +1391,23 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         };
         // When a pushed record explicitly states `max_total_num_tokens`
-        // (whether positive or explicit zero), record its observation instant
-        // and clear any older probe-learned fallback capacity for that rank so
-        // an explicit zero heartbeat or delayed poll can never revive an
-        // obsolete probed value.
+        // (whether positive or explicit zero), date the capacity observation
+        // by receipt time minus `record.age()` (ignoring the extra one-way
+        // wire margin) and clear any older probe-learned fallback capacity for
+        // that rank. If an aged zero-capacity heartbeat is older than a newer
+        // probe-learned fallback, keep that fallback active without mutating
+        // public row fields.
         if record.telemetry().contains(LoadTelemetry::TOTAL_TOKENS) {
-            file.record_stated_capacity(dp_rank, received_at);
+            let capacity_at = received_at.checked_sub(record.age()).unwrap_or(received_at);
+            let fresh_cap = file.record_stated_capacity(dp_rank, capacity_at);
+            if !fresh_cap
+                && file.report.loads[at].max_total_num_tokens <= 0
+                && file.report.fallback_rank_kv_capacity(dp_rank).is_some()
+            {
+                file.report.loads[at]
+                    .kept
+                    .insert(LoadTelemetry::TOTAL_TOKENS);
+            }
         }
         let report = &mut file.report;
         // A token count the entry keeps is offered by name as old as its
@@ -1434,7 +1512,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut reports = self.pushed_reports.lock();
         let worker = self.worker_registry.get_by_url(url);
         if let Some(worker) = worker.as_ref() {
-            self.record_polled_rank_count(worker, load);
+            self.record_polled_rank_count(worker, load, polled_at);
         }
         let mut ranks = PolledRanks::default();
         if let Some(classic) = self.classic.as_ref() {
@@ -1455,17 +1533,21 @@ impl<G: Generation> WorkerMonitor<G> {
 
     /// The file's half of a poll's answer with rows for one member (`load`,
     /// the report of `url`), by the ranks the sink named for the member's
-    /// engine: the row of a rank whose stream is the newer stays and is
-    /// handed back, any other takes the answer's entry for it, and the row
-    /// of a rank that leaves is dropped, so the worker's next pushed record
-    /// does not publish it again. A worker with no pushed record on file has
-    /// no report to lay: the poll's report stands on its own. Returns the
-    /// rows of the newer ranks, the report on file's sample instant when there
-    /// are any, and any fallback KV capacities preserved from the poll for
-    /// newer core-only rows. `polled_at` is the instant the poll's report is
+    /// engine: the row of a rank whose stream or prior poll is newer stays and
+    /// is handed back, any other takes the answer's entry for it (keeping
+    /// probe-derived fallback capacities in `rank_kv_capacities` rather than
+    /// copying them into public row fields), and the row of a rank that leaves
+    /// is dropped, so the worker's next pushed record does not publish it
+    /// again. A worker with no pushed record on file has no report to lay: the
+    /// poll's report stands on its own. Returns a [`LaidPolled`] carrying the
+    /// preserved newer rows, their sample instant, fallback KV capacities,
+    /// ranks whose probe-derived fallback stays out-of-band on the published
+    /// poll, the latest authoritative rank filter for delayed replies, and any
+    /// freshness-conflict instant that discarded a positive capacity for a
+    /// live rank lacking one. `polled_at` is the instant the poll's report is
     /// dated at (response time), while `capacity_at` is the request start time
-    /// used to order capacity observations against pushed heartbeats and
-    /// decode probes.
+    /// used to order capacity and width observations against pushed heartbeats,
+    /// overlapping polls, and decode probes.
     fn lay_polled(
         reports: &mut FxHashMap<String, PushedFile>,
         url: &str,
@@ -1490,63 +1572,94 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         if !load.dp_rank_count_unverified {
             if let Some(declared) = usize::try_from(load.dp_rank_count).ok().filter(|&n| n > 0) {
-                file.record_polled_ranks(declared);
+                file.record_polled_ranks(declared, capacity_at);
             }
         }
+        file.record_authoritative_ranks(load, capacity_at);
+        let authoritative_ranks = file
+            .authoritative_ranks
+            .as_ref()
+            .and_then(|(auth_at, auth)| (capacity_at < *auth_at).then(|| auth.clone()));
         let on_file = file.report.loads.len();
         let mut newer = Vec::new();
+        let mut has_stream_newer = false;
         let mut overwritten_ranks: Vec<i32> = Vec::new();
         let mut skip_fallback_ranks: Vec<i32> = Vec::new();
-        let mut preserved_totals: Vec<(i32, i32)> = Vec::new();
-        let mut skipped_stale_positive = false;
+        let mut keep_fallback_ranks: Vec<i32> = Vec::new();
+        let mut preserve_row_ranks: Vec<i32> = Vec::new();
+        let mut fallback_only_ranks: Vec<(i32, bool)> = Vec::new();
+        let mut conflict_at: Option<Instant> = None;
+        if let Some(ref auth) = authoritative_ranks {
+            for entry in &load.loads {
+                if !auth.contains(&entry.dp_rank) {
+                    skip_fallback_ranks.push(entry.dp_rank);
+                }
+            }
+        }
         for row in &file.report.loads {
-            if ranks.newer.contains(&row.dp_rank)
-                || !file
-                    .rank_kv_capacity_at
-                    .get(&row.dp_rank)
-                    .is_some_and(|&prev| capacity_at < prev)
-            {
+            if ranks.newer.contains(&row.dp_rank) {
                 continue;
             }
+            let Some(&prev) = file
+                .rank_kv_capacity_at
+                .get(&row.dp_rank)
+                .filter(|&&prev| capacity_at < prev)
+            else {
+                continue;
+            };
             let Some(entry) = load.loads.iter().find(|entry| entry.dp_rank == row.dp_rank) else {
                 continue;
             };
-            let accepted = if row.max_total_num_tokens > 0 {
-                row.max_total_num_tokens
-            } else if row.kept.contains(LoadTelemetry::TOTAL_TOKENS) {
-                file.report
-                    .fallback_rank_kv_capacity(row.dp_rank)
-                    .unwrap_or(0)
+            if row.kept.contains(LoadTelemetry::TOTAL_TOKENS) {
+                // Core-only row with a newer probe observation: keep probe
+                // capacity out-of-band in `rank_kv_capacities` instead of
+                // copying it into public fixed-count row fields.
+                let has_fallback = file.report.fallback_rank_kv_capacity(row.dp_rank).is_some();
+                if entry.max_total_num_tokens > 0 && !has_fallback {
+                    conflict_at = Some(conflict_at.map_or(prev, |cur| cur.max(prev)));
+                }
+                fallback_only_ranks.push((row.dp_rank, has_fallback));
             } else {
-                0
-            };
-            if entry.max_total_num_tokens > 0 && accepted <= 0 {
-                skipped_stale_positive = true;
+                // A newer poll or `TOTAL_TOKENS` push owns this row's capacity
+                // and occupancy together: preserve the whole row on both file
+                // and published poll so capacity and ratio never mix.
+                preserve_row_ranks.push(row.dp_rank);
+                if entry.max_total_num_tokens > 0 && row.max_total_num_tokens <= 0 {
+                    conflict_at = Some(conflict_at.map_or(prev, |cur| cur.max(prev)));
+                }
             }
-            preserved_totals.push((row.dp_rank, accepted));
         }
         file.retain_rows(|row, stated| {
             if ranks.newer.contains(&row.dp_rank) {
                 if row.max_total_num_tokens > 0 || !row.kept.contains(LoadTelemetry::TOTAL_TOKENS) {
                     skip_fallback_ranks.push(row.dp_rank);
                 }
+                has_stream_newer = true;
+                newer.push(row.clone());
+                return true;
+            }
+            if preserve_row_ranks.contains(&row.dp_rank) {
+                skip_fallback_ranks.push(row.dp_rank);
                 newer.push(row.clone());
                 return true;
             }
             if let Some(entry) = load.loads.iter().find(|entry| entry.dp_rank == row.dp_rank) {
-                // The row is the answer's from here: sampled at the poll's
-                // instant, with both counts stated then. When a newer
-                // capacity observation already stands on file (for example
-                // from an overlapping poll in another model group), preserve
-                // its accepted `max_total_num_tokens` on both the file and
-                // the published poll report.
-                row.clone_from(entry);
-                if let Some(&(_, accepted_cap)) = preserved_totals
+                if fallback_only_ranks
                     .iter()
-                    .find(|&&(rank, _)| rank == row.dp_rank)
+                    .any(|&(rank, _)| rank == row.dp_rank)
                 {
-                    row.max_total_num_tokens = accepted_cap;
+                    row.clone_from(entry);
+                    row.max_total_num_tokens = 0;
+                    row.kept.insert(LoadTelemetry::TOTAL_TOKENS);
+                    row.sampled_at = Some(polled_at);
+                    *stated = CountsStated::default();
+                    keep_fallback_ranks.push(row.dp_rank);
+                    skip_fallback_ranks.push(row.dp_rank);
+                    return true;
                 }
+                // The row is the answer's from here: sampled at the poll's
+                // instant, with both counts stated then.
+                row.clone_from(entry);
                 row.sampled_at = Some(polled_at);
                 *stated = CountsStated::both(polled_at);
                 overwritten_ranks.push(row.dp_rank);
@@ -1561,25 +1674,28 @@ impl<G: Generation> WorkerMonitor<G> {
         for &rank in &ranks.leaving {
             file.record_stated_capacity(rank, capacity_at);
         }
-        let (_, skipped_fallback_positive) =
+        let (_, fallback_conflict_at) =
             file.apply_polled_kv_capacities(load, capacity_at, &skip_fallback_ranks);
-        skipped_stale_positive |= skipped_fallback_positive;
+        if let Some(at) = fallback_conflict_at {
+            conflict_at = Some(conflict_at.map_or(at, |cur| cur.max(at)));
+        }
         if file.report.loads.len() < on_file {
             file.update_dp_rank_count();
         }
         let report = &mut file.report;
-        let sampled_at = if newer.is_empty() {
-            None
-        } else {
+        let sampled_at = if has_stream_newer {
             report.sampled_at
+        } else {
+            newer.iter().filter_map(|row| row.sampled_at).min()
         };
         let fallback_caps = report.rank_kv_capacities.clone();
         LaidPolled {
             newer,
             sampled_at,
             fallback_caps,
-            preserved_totals,
-            skipped_stale_positive,
+            keep_fallback_ranks,
+            authoritative_ranks,
+            conflict_at,
         }
     }
 
@@ -1763,7 +1879,7 @@ impl<G: Generation> WorkerMonitor<G> {
             for (worker, response) in engine.iter() {
                 kept.push(match response {
                     Some(load) if !load.loads.is_empty() => {
-                        self.record_polled_rank_count(worker, load);
+                        self.record_polled_rank_count(worker, load, polled_at);
                         let laid = Self::lay_polled(
                             &mut reports,
                             worker.url(),
@@ -1773,7 +1889,9 @@ impl<G: Generation> WorkerMonitor<G> {
                             read_at,
                             polled_at,
                         );
-                        if load.lists_every_rank() && !laid.skipped_stale_positive {
+                        if let Some(conflict_at) = laid.conflict_at {
+                            self.rearm_width_probe_on_conflict(&mut reports, worker, conflict_at);
+                        } else if load.lists_every_rank() {
                             Self::settle_width_probe(&mut reports, worker);
                         }
                         laid
@@ -1799,8 +1917,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 newer,
                 sampled_at: stream_sampled_at,
                 fallback_caps,
-                preserved_totals,
-                skipped_stale_positive: _,
+                keep_fallback_ranks,
+                authoritative_ranks,
+                conflict_at: _,
             },
         ) in engine.iter_mut().zip(kept)
         {
@@ -1813,13 +1932,19 @@ impl<G: Generation> WorkerMonitor<G> {
             // in-flight dispatches once more until the next report, the
             // safe side.
             load.sampled_at = Some(stream_sampled_at.map_or(read_at, |at| at.min(read_at)));
+            if let Some(auth_ranks) = authoritative_ranks {
+                load.loads
+                    .retain(|entry| auth_ranks.contains(&entry.dp_rank));
+                load.dp_rank_count = i32::try_from(auth_ranks.len()).unwrap_or(i32::MAX);
+            }
             let polled_rows = load.loads.len();
-            if !newer.is_empty() {
+            if !newer.is_empty() || !keep_fallback_ranks.is_empty() {
                 load.rank_kv_capacities = fallback_caps;
             }
-            for (rank, accepted_cap) in preserved_totals {
+            for rank in keep_fallback_ranks {
                 if let Some(entry) = load.loads.iter_mut().find(|entry| entry.dp_rank == rank) {
-                    entry.max_total_num_tokens = accepted_cap;
+                    entry.max_total_num_tokens = 0;
+                    entry.kept.insert(LoadTelemetry::TOTAL_TOKENS);
                 }
             }
             for row in newer {
@@ -2237,7 +2362,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // current handle in the registry across lag recovery so heartbeats
         // arriving before the next poll keep verified rank coverage; drop
         // removed or replaced workers immediately (`stop()` clears all).
-        self.polled_rank_counts.lock().retain(|_, (owner, _)| {
+        self.polled_rank_counts.lock().retain(|_, (owner, _, _)| {
             owner
                 .upgrade()
                 .is_some_and(|worker| self.worker_registry.is_current_handle(&worker))
@@ -2395,7 +2520,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let mut polled_counts = self.polled_rank_counts.lock();
             if polled_counts
                 .get(url)
-                .is_some_and(|(w, _)| Weak::ptr_eq(w, &Arc::downgrade(worker)))
+                .is_some_and(|(w, _, _)| Weak::ptr_eq(w, &Arc::downgrade(worker)))
             {
                 polled_counts.remove(url);
             }
@@ -2556,17 +2681,59 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
+    /// Re-arms a settled or ready decode probe with capped backoff when an
+    /// ordinary poll discards a stale positive capacity while a live rank
+    /// still lacks capacity, so subsequent core-only pushes can recover.
+    fn rearm_width_probe_on_conflict(
+        &self,
+        reports: &mut FxHashMap<String, PushedFile>,
+        worker: &Arc<dyn Worker>,
+        conflict_at: Instant,
+    ) {
+        let Some(file) = reports.get_mut(worker.url()) else {
+            return;
+        };
+        if !Arc::ptr_eq(&file.pusher, worker) {
+            return;
+        }
+        let interval = group_interval(std::slice::from_ref(worker), self.default_interval);
+        match file.width_probe {
+            WidthProbeState::Settled => {
+                file.width_probe = WidthProbeState::Ready {
+                    failures: 1,
+                    next_retry_at: Some(conflict_at + interval),
+                };
+            }
+            WidthProbeState::Ready {
+                failures,
+                next_retry_at,
+            } => {
+                let next_failures = failures.saturating_add(1);
+                let shift = (next_failures - 1).min(4);
+                let retry_at = conflict_at + interval.saturating_mul(1u32 << shift);
+                file.width_probe = WidthProbeState::Ready {
+                    failures: next_failures,
+                    next_retry_at: Some(next_retry_at.map_or(retry_at, |prev| prev.max(retry_at))),
+                };
+            }
+            WidthProbeState::InFlight { .. } => {}
+        }
+    }
+
     /// Applies the answer of an out-of-band decode width/capacity probe
     /// without invoking `sink.fetch_failed` or modifying published pushed rows
     /// / overload verdicts. A complete populated answer (`lists_every_rank()`)
-    /// settles the probe; a partial answer keeps the verified width and
-    /// partial capacities while backing off so omitted ranks can retry.
-    /// Per-rank KV capacities are merged, evicted on explicit zero, or pruned
-    /// when omitted by a complete authoritative response (ignoring samples
-    /// older than a newer capacity observation), leaving `named_values()` and
-    /// `/loads` untouched while preserving newer pushed usage.
-    /// `FetchFailure::Unsupported` settles immediately; transient failures and
-    /// empty startup responses retry with capped `1x..=16x` backoff.
+    /// settles the probe unless a positive capacity it carried for a live
+    /// rank still lacking one was discarded as older than a newer capacity
+    /// observation; that conflict, like a partial answer (which keeps the
+    /// verified width and partial capacities), backs off so the missing ranks
+    /// can retry. Per-rank KV capacities are merged, evicted on explicit zero,
+    /// or pruned when omitted by a complete authoritative response (ignoring
+    /// samples older than a newer capacity observation), leaving
+    /// `named_values()` and `/loads` untouched while preserving newer pushed
+    /// usage. `FetchFailure::Unsupported` settles immediately; transient
+    /// failures and empty startup responses retry with capped `1x..=16x`
+    /// backoff.
     fn apply_width_probe_result(
         &self,
         engine: &[(Arc<dyn Worker>, Option<WorkerLoadResponse>)],
@@ -2592,7 +2759,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         Self::record_width_probe_failure(&mut reports, worker, polled_at);
                         continue;
                     }
-                    self.record_polled_rank_count(worker, load);
+                    self.record_polled_rank_count(worker, load, polled_at);
                     let mut reports = self.pushed_reports.lock();
                     let mut retry = declared.is_some() && !load.lists_every_rank();
                     if let Some(file) = reports
@@ -2601,15 +2768,17 @@ impl<G: Generation> WorkerMonitor<G> {
                     {
                         let mut updated = false;
                         if let Some(declared) = declared {
-                            file.record_polled_ranks(declared);
-                            updated = true;
+                            if file.record_polled_ranks(declared, polled_at) {
+                                updated = true;
+                            }
                         }
-                        let (caps_changed, skipped_stale_positive) =
+                        file.record_authoritative_ranks(load, polled_at);
+                        let (caps_changed, conflict_at) =
                             file.apply_polled_kv_capacities(load, polled_at, &[]);
                         if caps_changed {
                             updated = true;
                         }
-                        if skipped_stale_positive {
+                        if conflict_at.is_some() {
                             retry = true;
                         }
                         if !retry {
@@ -2649,10 +2818,17 @@ impl<G: Generation> WorkerMonitor<G> {
     }
 
     /// Records the engine's declared managed rank count from an authoritative
-    /// single-engine native poll (excluding Prometheus gauge scrapes, truncated
-    /// answers, retired worker handles, and gateway fleet rollups), including
-    /// ratio-only native responses whose token capacity is still zero.
-    fn record_polled_rank_count(&self, worker: &Arc<dyn Worker>, load: &WorkerLoadResponse) {
+    /// single-engine native poll started at `observed_at` (excluding
+    /// Prometheus gauge scrapes, truncated answers, retired worker handles,
+    /// gateway fleet rollups, and polls older than a previously recorded width
+    /// for the same worker), including ratio-only native responses whose token
+    /// capacity is still zero.
+    fn record_polled_rank_count(
+        &self,
+        worker: &Arc<dyn Worker>,
+        load: &WorkerLoadResponse,
+        observed_at: Instant,
+    ) {
         if worker.dp_rank().is_some()
             || !self.worker_registry.is_current_handle(worker)
             || load.dp_rank_count_unverified
@@ -2663,9 +2839,17 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some(declared) = usize::try_from(load.dp_rank_count).ok().filter(|&n| n > 0) else {
             return;
         };
-        self.polled_rank_counts
-            .lock()
-            .insert(worker.url().to_string(), (Arc::downgrade(worker), declared));
+        let mut counts = self.polled_rank_counts.lock();
+        let weak = Arc::downgrade(worker);
+        if counts
+            .get(worker.url())
+            .is_some_and(|(prev_w, _, prev_at)| {
+                Weak::ptr_eq(prev_w, &weak) && observed_at < *prev_at
+            })
+        {
+            return;
+        }
+        counts.insert(worker.url().to_string(), (weak, declared, observed_at));
     }
 
     /// Apply every queued eviction in one snapshot rebuild, and sentinel the
@@ -3983,18 +4167,21 @@ impl OpenFetches {
     }
 }
 
-/// Outcome of [`WorkerMonitor::lay_polled`]: rows kept from the push stream,
-/// their sample instant, any probe/poll fallback KV capacities preserved for
-/// core-only rows, any accepted capacities preserved over stale overlapping
-/// poll rows, and whether a stale positive capacity for a live rank lacking
-/// capacity was discarded.
+/// Outcome of [`WorkerMonitor::lay_polled`]: rows kept from the push stream or
+/// newer polls, their sample instant, fallback KV capacities preserved
+/// out-of-band, ranks whose probe-derived fallback stays in
+/// `rank_kv_capacities` without copying into public row fields, the latest
+/// authoritative rank list used to filter delayed replies, and the latest
+/// conflicting observation instant when a stale positive capacity for a live
+/// rank lacking capacity was discarded.
 #[derive(Default)]
 struct LaidPolled {
     newer: Vec<SchedulerLoadSnapshot>,
     sampled_at: Option<Instant>,
     fallback_caps: Option<Arc<[(i32, i32)]>>,
-    preserved_totals: Vec<(i32, i32)>,
-    skipped_stale_positive: bool,
+    keep_fallback_ranks: Vec<i32>,
+    authoritative_ranks: Option<Vec<i32>>,
+    conflict_at: Option<Instant>,
 }
 
 /// Outcome of one open engine fetch in [`OpenFetches`].
@@ -7980,10 +8167,12 @@ mod native_loads_tests {
             None
         );
 
-        // Overlapping polls from two model groups on an existing row: if the
-        // newer poll reports explicit zero (or 100k) and an older poll
-        // returning 200k arrives afterward, both the published older poll and
-        // subsequent core-only pushes must retain the newer accepted capacity.
+        // Overlapping polls from two model groups on an existing row:
+        // (1) If the newer poll reports explicit zero (settling the probe) and
+        // an older poll returning 200k arrives afterward, both the published
+        // older poll and subsequent core-only pushes retain zero AND the
+        // freshness conflict re-arms the probe with backoff so capacity
+        // recovers once available.
         let overlap_worker: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://decode-overlap-polls:8000")
                 .worker_type(WorkerType::Decode)
@@ -8045,12 +8234,8 @@ mod native_loads_tests {
         );
         let mut ov_core = PushedRecord::requests(2, 0);
         ov_core.snapshot.token_usage = 0.50;
-        monitor.apply_pushed_load(
-            &overlap_worker,
-            0,
-            &ov_core,
-            t_ov_newer + Duration::from_millis(50),
-        );
+        let t_ov_core = t_ov_newer + Duration::from_millis(50);
+        monitor.apply_pushed_load(&overlap_worker, 0, &ov_core, t_ov_core);
         monitor.flush_pushed();
         assert_eq!(
             monitor
@@ -8063,11 +8248,230 @@ mod native_loads_tests {
             None,
             "next core-only push after overlapping zero/200k polls must keep zero capacity"
         );
+        let ov_interval = group_interval(
+            std::slice::from_ref(&overlap_worker),
+            monitor.default_interval,
+        );
+        assert!(
+            !monitor.take_unverified_width_probe(&overlap_worker, t_ov_core, ov_interval, loop_a),
+            "re-armed probe after ordinary-poll conflict must respect backoff"
+        );
+        let t_ov_retry = t_ov_newer + ov_interval;
+        assert!(
+            monitor.take_unverified_width_probe(&overlap_worker, t_ov_retry, ov_interval, loop_a),
+            "ordinary-poll freshness conflict must re-arm settled probe so core-only push recovers"
+        );
+        monitor.apply_width_probe_result(
+            &[(
+                Arc::clone(&overlap_worker),
+                Some(WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        max_total_num_tokens: 200_000,
+                        token_usage: 0.50,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )],
+            None,
+            t_ov_retry,
+        );
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(overlap_worker.url())
+                .expect("overlap recovered")
+                .0
+                .total_active_kv_tokens(),
+            Some(100_000),
+            "retry probe after ordinary-poll conflict must recover active KV capacity"
+        );
+
+        // (2) Overlapping polls with two different positive capacities must
+        // preserve the newer poll's capacity AND occupancy ratio together
+        // (60% of 100k = 60,000, never 30% of 100k = 30,000).
+        let pos_overlap_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-pos-overlap:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 1)
+                .build(),
+        );
+        pos_overlap_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&pos_overlap_worker)).unwrap();
+        let t_po0 = t_ov_retry + Duration::from_secs(1);
+        monitor.apply_pushed_load(&pos_overlap_worker, 0, &ov_init, t_po0);
+        let t_po_older = t_po0 + Duration::from_millis(200);
+        let t_po_newer = t_po0 + Duration::from_millis(400);
+        let mut newer_100k_60pct = vec![(
+            Arc::clone(&pos_overlap_worker),
+            Some(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 2,
+                    num_used_tokens: 60_000,
+                    max_total_num_tokens: 100_000,
+                    token_usage: 0.60,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )];
+        monitor.reconcile_engine(&mut newer_100k_60pct, t_po_newer);
+        let mut older_200k_30pct = vec![(
+            Arc::clone(&pos_overlap_worker),
+            Some(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 2,
+                    num_used_tokens: 60_000,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.30,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )];
+        monitor.reconcile_engine(&mut older_200k_30pct, t_po_older);
+        assert_eq!(
+            older_200k_30pct[0]
+                .1
+                .as_ref()
+                .expect("positive overlap reconciled")
+                .total_active_kv_tokens(),
+            Some(60_000),
+            "delayed overlapping poll must keep newer capacity and occupancy together (60% of 100k)"
+        );
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(pos_overlap_worker.url())
+                .expect("stored positive overlap")
+                .0
+                .total_active_kv_tokens(),
+            Some(60_000),
+            "stored row must keep newer capacity and occupancy together"
+        );
+
+        // (3) Probe-derived fallback capacity for a core-only row reconciled
+        // against an older ratio-only poll must stay out-of-band in
+        // `rank_kv_capacities` without copying 200k into public fixed-count
+        // telemetry (`/loads` or `named_values()`).
+        let ratio_poll_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-ratio-probe-race:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 1)
+                .build(),
+        );
+        ratio_poll_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&ratio_poll_worker)).unwrap();
+        let t_rp0 = t_po_newer + Duration::from_secs(1);
+        let mut rp_core = PushedRecord::requests(2, 0);
+        rp_core.snapshot.token_usage = 0.50;
+        monitor.apply_pushed_load(&ratio_poll_worker, 0, &rp_core, t_rp0);
+        let t_rp_poll = t_rp0 + Duration::from_millis(100);
+        let t_rp_probe = t_rp0 + Duration::from_millis(200);
+        assert!(monitor.take_unverified_width_probe(
+            &ratio_poll_worker,
+            t_rp_probe,
+            probe_interval,
+            loop_a
+        ));
+        monitor.apply_width_probe_result(
+            &[(
+                Arc::clone(&ratio_poll_worker),
+                Some(WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        max_total_num_tokens: 200_000,
+                        token_usage: 0.10,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )],
+            None,
+            t_rp_probe,
+        );
+        let mut older_ratio_poll = vec![(
+            Arc::clone(&ratio_poll_worker),
+            Some(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 2,
+                    num_used_tokens: 0,
+                    max_total_num_tokens: 0,
+                    token_usage: 0.40,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )];
+        monitor.reconcile_engine(&mut older_ratio_poll, t_rp_poll);
+        let reconciled_ratio = older_ratio_poll[0]
+            .1
+            .as_ref()
+            .expect("ratio poll reconciled");
+        assert_eq!(
+            reconciled_ratio.loads[0].max_total_num_tokens, 0,
+            "probe-derived capacity must not leak into public poll row"
+        );
+        assert_eq!(
+            reconciled_ratio.loads[0].named_values().count(),
+            0,
+            "named_values() must not expose probe-derived capacity with zero used count"
+        );
+        assert_eq!(
+            reconciled_ratio.total_active_kv_tokens(),
+            Some(80_000),
+            "reconciled ratio poll must still price active KV via out-of-band rank_kv_capacities"
+        );
+        let stored_ratio = monitor
+            .pushed_reports
+            .lock()
+            .get(ratio_poll_worker.url())
+            .expect("stored ratio poll")
+            .report
+            .clone();
+        assert_eq!(stored_ratio.loads[0].max_total_num_tokens, 0);
+        assert_eq!(stored_ratio.loads[0].named_values().count(), 0);
+        assert_eq!(stored_ratio.total_active_kv_tokens(), Some(80_000));
+        let mut rp_core_next = PushedRecord::requests(2, 0);
+        rp_core_next.snapshot.token_usage = 0.35;
+        monitor.apply_pushed_load(
+            &ratio_poll_worker,
+            0,
+            &rp_core_next,
+            t_rp_probe + Duration::from_millis(50),
+        );
+        monitor.flush_pushed();
+        let flushed_ratio = monitor
+            .load_state
+            .snapshot()
+            .report(ratio_poll_worker.url())
+            .expect("flushed core push after ratio poll")
+            .0
+            .clone();
+        assert_eq!(flushed_ratio.loads[0].max_total_num_tokens, 0);
+        assert_eq!(flushed_ratio.loads[0].named_values().count(), 0);
+        assert_eq!(flushed_ratio.total_active_kv_tokens(), Some(70_000));
 
         // Delayed poll after an authoritative complete poll removed rank 1:
-        // retaining the removal timestamp prevents an older reply from another
-        // model group from caching rank 1's obsolete 200k capacity for a
-        // subsequent core-only push.
+        // retaining the latest authoritative rank list and removal timestamp
+        // strips rank 1 from the delayed reply, keeps width at 1, and prevents
+        // caching rank 1's obsolete 200k capacity for a subsequent core-only push.
         let remove_worker: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://decode-remove-rank:8000")
                 .worker_type(WorkerType::Decode)
@@ -8077,7 +8481,7 @@ mod native_loads_tests {
         );
         remove_worker.set_status(WorkerStatus::Ready);
         registry.register(Arc::clone(&remove_worker)).unwrap();
-        let t_rm0 = t_ov_newer + Duration::from_secs(1);
+        let t_rm0 = t_rp_probe + Duration::from_secs(1);
         let mut rm_init = PushedRecord::requests(1, 0)
             .used_tokens(20_000)
             .total_tokens(200_000);
@@ -8128,6 +8532,37 @@ mod native_loads_tests {
             }),
         )];
         monitor.reconcile_engine(&mut delayed_two_ranks, t_rm_older);
+        let reconciled_delayed = delayed_two_ranks[0]
+            .1
+            .as_ref()
+            .expect("delayed reply filtered");
+        assert_eq!(
+            reconciled_delayed.dp_rank_count, 1,
+            "delayed reply must not restore obsolete 2-rank worker width"
+        );
+        assert_eq!(
+            reconciled_delayed
+                .loads
+                .iter()
+                .map(|r| r.dp_rank)
+                .collect::<Vec<_>>(),
+            vec![0],
+            "delayed reply must drop removed rank 1"
+        );
+        assert_eq!(
+            reconciled_delayed.total_active_kv_tokens(),
+            Some(20_000),
+            "filtered delayed reply must report only rank 0's 20,000 active tokens"
+        );
+        assert_eq!(
+            monitor
+                .polled_rank_counts
+                .lock()
+                .get(remove_worker.url())
+                .map(|&(_, n, _)| n),
+            Some(1),
+            "polled_rank_counts must keep newer width 1"
+        );
         let mut rm_rank1_core = PushedRecord::requests(1, 0);
         rm_rank1_core.snapshot.token_usage = 0.50;
         monitor.apply_pushed_load(
@@ -8149,8 +8584,85 @@ mod native_loads_tests {
             "delayed poll older than authoritative rank removal must not cache obsolete capacity"
         );
 
-        // Freshness conflict during a complete probe: when a newer
-        // zero-capacity heartbeat arrives while a complete probe is in flight,
+        // Aged zero-capacity heartbeat (1s old when arriving 5 ms after a
+        // probe starts) must NOT discard the probe's newer positive capacity
+        // (while an age-zero heartbeat arriving 5 ms after a probe starts DOES
+        // discard it and backs off for recovery below).
+        let aged_hb_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-aged-hb:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 1)
+                .build(),
+        );
+        aged_hb_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&aged_hb_worker)).unwrap();
+        let t_ag0 = t_rm_newer + Duration::from_secs(2);
+        let mut ag_core = PushedRecord::requests(2, 0);
+        ag_core.snapshot.token_usage = 0.60;
+        monitor.apply_pushed_load(&aged_hb_worker, 0, &ag_core, t_ag0);
+        assert!(monitor.take_unverified_width_probe(
+            &aged_hb_worker,
+            t_ag0,
+            probe_interval,
+            loop_a
+        ));
+        let mut aged_zero_hb = PushedRecord::requests(2, 0).used_tokens(0).total_tokens(0);
+        aged_zero_hb.snapshot.token_usage = 0.60;
+        aged_zero_hb.age = Duration::from_secs(1);
+        let t_ag_hb = t_ag0 + Duration::from_millis(5);
+        assert!(t_ag_hb.checked_sub(aged_zero_hb.age).is_some());
+        monitor.apply_pushed_load(&aged_hb_worker, 0, &aged_zero_hb, t_ag_hb);
+        let ag_probe_ans = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_total_num_tokens: 200_000,
+                token_usage: 0.10,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        monitor.apply_width_probe_result(
+            &[(Arc::clone(&aged_hb_worker), Some(ag_probe_ans))],
+            None,
+            t_ag0,
+        );
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(aged_hb_worker.url())
+                .expect("probe beats 1s-aged zero heartbeat")
+                .0
+                .total_active_kv_tokens(),
+            Some(120_000),
+            "1s-old zero-capacity heartbeat arriving 5ms after probe start must not discard newer probe capacity"
+        );
+        // A second 1s-old zero-capacity heartbeat arriving after the probe
+        // completes must also leave the newer probe fallback active.
+        monitor.apply_pushed_load(
+            &aged_hb_worker,
+            0,
+            &aged_zero_hb,
+            t_ag0 + Duration::from_millis(10),
+        );
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(aged_hb_worker.url())
+                .expect("stale aged heartbeat preserves probe fallback")
+                .0
+                .total_active_kv_tokens(),
+            Some(120_000),
+            "stale 1s-old zero heartbeat arriving after probe must not clear newer probe capacity"
+        );
+
+        // Freshness conflict during a complete probe: when a newer age-zero
+        // zero-capacity heartbeat arrives 5 ms after a complete probe starts,
         // the stale positive probe capacity is discarded AND the probe retries
         // with backoff once a subsequent core-only push needs capacity rather
         // than settling permanently.
@@ -8164,7 +8676,7 @@ mod native_loads_tests {
         );
         conflict_worker.set_status(WorkerStatus::Ready);
         registry.register(Arc::clone(&conflict_worker)).unwrap();
-        let t_cf0 = t_rm_newer + Duration::from_secs(1);
+        let t_cf0 = t_ag0 + Duration::from_secs(1);
         let mut cf_core = PushedRecord::requests(2, 0);
         cf_core.snapshot.token_usage = 0.60;
         monitor.apply_pushed_load(&conflict_worker, 0, &cf_core, t_cf0);

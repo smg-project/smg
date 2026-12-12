@@ -1316,10 +1316,19 @@ async def test_every_relayed_batch_carries_the_servicers_load_record(bridge):
     assert [batch.load.sample for batch in seen] == [1, 2]
     assert all(not batch.load.load_only for batch in seen)
     assert all(batch.load.running_requests == 1 for batch in seen)
-    # The telemetry rides the first record only; the core rides every batch.
-    assert seen[0].load.cache_hit_rate == 0.5 and seen[0].load.max_total_num_tokens == 400
-    assert not seen[1].load.HasField("cache_hit_rate")
-    assert seen[1].load.token_usage == 0.25
+    # The telemetry rides each rank's first record; subsequent batches on a seen
+    # rank carry the core fields only.
+    assert all(
+        batch.load.cache_hit_rate == 0.5 and batch.load.max_total_num_tokens == 400
+        for batch in seen
+    )
+    await bridge.publish(0, 1)
+    follow_up = await read(call)
+    assert (follow_up.dp_rank, follow_up.sequence_number) == (0, 1)
+    assert follow_up.load.sample == 3
+    assert not follow_up.load.load_only
+    assert not follow_up.load.HasField("cache_hit_rate")
+    assert follow_up.load.token_usage == 0.25
     call.cancel()
 
 
