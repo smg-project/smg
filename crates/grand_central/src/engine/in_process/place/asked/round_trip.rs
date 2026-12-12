@@ -1,4 +1,4 @@
-//! A frame owns its wait. Resuming a kept wait sends no second frame.
+//! Each newly queued frame counts once. Only a readable decision or Busy answers it.
 
 use std::{
     ops::Deref,
@@ -58,9 +58,14 @@ impl Wait {
         }
     }
 
-    fn finish<T>(mut self, answer: T) -> (T, bool) {
+    fn finish(mut self, heard: bool) -> Option<bool> {
         self.cancelled = None;
-        (answer, self.queued)
+        self.queued.then_some(heard)
+    }
+
+    fn finish_pair<G>(self, reply: Answer<G>) -> (Answer<G>, Option<bool>) {
+        let heard = matches!(&reply, Ok(_) | Err((Some(DecisionUnavailable::Busy(_)), _)));
+        (reply, self.finish(heard))
     }
 
     pub(super) async fn answered<D: Deref<Target: DecisionEngine>>(
@@ -68,7 +73,7 @@ impl Wait {
         link: &Link,
         (request, made): Frame,
         wait: Duration,
-    ) -> (Answer<DecisionGuard<D>>, bool) {
+    ) -> (Answer<DecisionGuard<D>>, Option<bool>) {
         let mut beside = None;
         let held = DecisionGuard::answered(
             link,
@@ -79,7 +84,7 @@ impl Wait {
             remember(&mut beside),
         )
         .await;
-        self.finish(answer(held, beside, None))
+        self.finish_pair(answer(held, beside, None))
     }
 
     pub(super) async fn keeping<D: Deref<Target: DecisionEngine>>(
@@ -87,7 +92,7 @@ impl Wait {
         link: &Link,
         (request, made): Frame,
         waits: (Duration, Duration),
-    ) -> (Answer<DecisionGuard<D>>, bool) {
+    ) -> (Answer<DecisionGuard<D>>, Option<bool>) {
         let (mut beside, mut kept) = (None, None);
         let held = DecisionGuard::answered_keeping(
             link,
@@ -99,7 +104,7 @@ impl Wait {
             &mut kept,
         )
         .await;
-        self.finish(answer(held, beside, kept))
+        self.finish_pair(answer(held, beside, kept))
     }
 
     pub(super) async fn decode(
@@ -108,9 +113,10 @@ impl Wait {
         (request, made): Frame,
         lease: LeaseId,
         wait: Duration,
-    ) -> (DecodeAnswer, bool) {
+    ) -> (DecodeAnswer, Option<bool>) {
         let answer = DecodeAnswer::of(link, request, lease, made, wait, &mut self.queued).await;
-        self.finish(answer)
+        let heard = matches!(&answer, DecodeAnswer::Kept(_) | DecodeAnswer::Picked(_));
+        (answer, self.finish(heard))
     }
 }
 

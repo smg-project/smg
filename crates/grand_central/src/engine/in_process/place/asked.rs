@@ -179,8 +179,7 @@ pub struct Asked<'k, G> {
     /// zero nothing is asked, so a request that states a ticket has no
     /// ask to make again ([`asks_again`]).
     asks: bool,
-    /// A resumed wait queues no new frame.
-    queued: bool,
+    heard: Option<bool>,
     /// The ticket of the answer's queue, until the second half takes it
     /// ([`Unfiled`]): none for any other answer.
     unfiled: Option<Unfiled>,
@@ -198,7 +197,7 @@ enum Ask<'k> {
     Apart(Apart<'k>),
 }
 
-type Apart<'k> = Pin<Box<dyn Future<Output = (Answered, bool)> + Send + 'k>>;
+type Apart<'k> = Pin<Box<dyn Future<Output = (Answered, Option<bool>)> + Send + 'k>>;
 
 /// The ticket of a queue that an asker read and has not placed yet
 /// ([`Asked::place`]). A queue bears no lease, so its ticket would keep
@@ -470,10 +469,10 @@ impl InProcess {
         let named = Box::<[u8]>::from(profile);
         let asks = !wait.is_zero();
         async move {
-            let (answer, queued) = match ask {
+            let (answer, heard) = match ask {
                 Ok(Ask::Frame(frame)) => Wait::new(cancelled).answered(link, frame, waits).await,
                 Ok(Ask::Apart(apart)) => apart.await,
-                Err(unasked) => (Err((unasked, None)), false),
+                Err(unasked) => (Err((unasked, None)), None),
             };
             // A queue's ticket is read off the answer where it lies, in
             // its box and behind the wait: the answer moves once, as an
@@ -490,7 +489,7 @@ impl InProcess {
                 answer,
                 named,
                 asks,
-                queued,
+                heard,
                 unfiled,
             }
         }
@@ -533,7 +532,7 @@ fn waiting(link: &Link, kept: Box<KeptAsk>) -> Apart<'_> {
     Box::pin(async move {
         let mut beside = None;
         let held = Held::answered_kept(link, *kept, remember(&mut beside)).await;
-        (answer(held, beside, None), false)
+        (answer(held, beside, None), None)
     })
 }
 
@@ -1282,28 +1281,11 @@ impl<G: Generation> Asked<'_, G> {
         cause.as_ref()
     }
 
-    /// Whether this ask received a decision or [`DecisionUnavailable::Busy`]
-    /// before its wait expired. No round trip is reported for a wait on a
-    /// kept ask, an unsent frame, an unreadable answer or a session loss.
+    /// Whether a new frame received a readable decision or [`DecisionUnavailable::Busy`]
+    /// within the wait. An unsent frame or a resumed wait gives `None`.
     #[must_use]
     pub fn heard(&self) -> Option<bool> {
-        if !self.queued {
-            return None;
-        }
-        match &self.answer {
-            Ok(_) | Err((Some(DecisionUnavailable::Busy(_)), _)) => Some(true),
-            Err((Some(DecisionUnavailable::Late), _)) => Some(false),
-            Err((
-                None
-                | Some(
-                    DecisionUnavailable::Ended
-                    | DecisionUnavailable::NoCredit
-                    | DecisionUnavailable::InFlight
-                    | DecisionUnavailable::Unsent(_),
-                ),
-                _,
-            )) => None,
-        }
+        self.heard
     }
 
     /// Why the host may place the request, including a skipped ask. An answer gives `None`.
@@ -1773,7 +1755,7 @@ pub struct DecodeAsked<'k, G> {
     /// The call's frame and the instant it was written at, until it is
     /// sent, and the wait its answer is given.
     ask: Option<Frame>,
-    queued: bool,
+    heard: Option<bool>,
     wait: Duration,
     /// What the call was answered. A frame that was not written did not
     /// leave.
@@ -1807,7 +1789,7 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
             objects,
             over: None,
             ask: None,
-            queued: false,
+            heard: None,
             wait: Duration::ZERO,
             answer: None,
             refused,
@@ -1846,22 +1828,17 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
             objects,
             over: Some((link, lease)),
             ask,
-            queued: false,
+            heard: None,
             wait,
             answer,
             refused: None,
         }
     }
 
-    /// Whether the controller answered this decode call. A lost answer
-    /// counts as unanswered only if the link queued the frame.
+    /// Whether the controller answered this call, as for [`Asked::heard`].
     #[must_use]
     pub fn heard(&self) -> Option<bool> {
-        match self.answer.as_ref()? {
-            DecodeAnswer::NotSent => None,
-            DecodeAnswer::Lost => self.queued.then_some(false),
-            DecodeAnswer::Kept(_) | DecodeAnswer::Picked(_) => Some(true),
-        }
+        self.heard
     }
 
     /// The call's wait: its frame sent over its link, and its answer read.
@@ -1876,9 +1853,9 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
     ) -> Self {
         if let (Some((link, lease)), Some(frame)) = (&self.over, self.ask.take()) {
             let pending = Wait::new(cancelled);
-            let (answer, queued) = pending.decode(link, frame, *lease, self.wait).await;
+            let (answer, heard) = pending.decode(link, frame, *lease, self.wait).await;
             self.answer = Some(answer);
-            self.queued = queued;
+            self.heard = heard;
         }
         self
     }

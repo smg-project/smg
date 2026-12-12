@@ -314,23 +314,23 @@ An untraced request has none, nor has a decode picked behind its prefill.
 
 ### The controller's round trip
 
-`smg_router_controller_ask_duration_seconds` times each ask a gateway sends its controller for a pair, from the start of the ask to the answer or the wait's end.
+`smg_router_controller_ask_duration_seconds` records one sample per frame the gateway queues for a pair or its later decode.
+It measures from the start of the ask until the answer arrives or the wait ends.
 
 - `kind` is `pair` for a pair's ask and `decode` for its decode asked again after the prefill.
-- `outcome` is `answered` when the controller returns a decision or `Busy` within the wait.
-  It is `unanswered` when the wait expires, the gateway cancels it, or a sent decode call loses its answer.
+- `outcome` is `answered` when the gateway reads a decision or `Busy` within the wait.
+  It is `unanswered` if the wait expires, the gateway cancels it, the session ends or the gateway cannot read the reply.
 - If a ticket keeps the first ask alive, the first wait records `unanswered`.
   Waiting again on that frame adds no observation.
   A new frame counts separately.
-- An ask that never left the gateway is not observed: one with no session or no credit, or of a request the gateway's engine decides without asking.
-  Nor is a decode the gateway placed itself behind a first answer that came late.
-- A pair's ask whose session ends under it or whose answer cannot be read is not observed either.
+- No sample is recorded if the session ends before the frame is queued or the link has no credit.
+  A request or decode the gateway places without asking also adds no sample.
 - The name takes the duration buckets (`--prometheus-duration-buckets`): give the list edges under a millisecond to read a round trip on a local network.
 
 The gateway normally waits 5 ms.
 An ask with a controller ticket can wait longer if the ticket has more time left.
 Without those longer waits, an `answered` p99 near 5 ms means the controller is close to missing the deadline.
-The [host placement counter](#requests-a-gateway-placed-by-itself) counts a locally placed attempt once when its first leg goes out.
+The [host placement counter](#requests-a-gateway-placed-by-itself) counts each locally placed attempt once, when the gateway first hands it to the transport.
 
 ### The match ratio
 

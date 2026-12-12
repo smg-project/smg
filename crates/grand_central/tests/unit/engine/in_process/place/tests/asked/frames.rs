@@ -577,6 +577,63 @@ async fn nothing_of_a_request_that_is_not_asked_is_made() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pair_and_its_decode_count_one_round_trip_per_queued_frame() {
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        ClosedBeforeSend,
+        ClosedAfterSend,
+        Unreadable,
+        Timeout,
+        Busy,
+        Pick,
+    }
+
+    async fn finish<T>(peer: &mut Peer, ask: impl Future<Output = T>, end: End, pick: Answer) -> T {
+        let mut ask = pin!(ask);
+        if !matches!(end, End::ClosedBeforeSend) {
+            assert!(poll(ask.as_mut()).is_pending());
+            peer.requests.next().await.expect("the frame left");
+        }
+        let term = peer.link.term_floor();
+        match end {
+            End::ClosedBeforeSend | End::ClosedAfterSend => peer.end_session().await,
+            End::Unreadable => peer.answer(1, term, Answer::Decision(proto::Decision::default())),
+            End::Timeout => {}
+            End::Busy => peer.answer(1, term, Answer::Busy(proto::Busy::default())),
+            End::Pick => peer.answer(1, term, pick),
+        }
+        ask.await
+    }
+
+    for (end, expected) in [
+        (End::ClosedBeforeSend, None),
+        (End::ClosedAfterSend, Some(false)),
+        (End::Unreadable, Some(false)),
+        (End::Timeout, Some(false)),
+        (End::Busy, Some(true)),
+        (End::Pick, Some(true)),
+    ] {
+        let mut peer = Peer::speaking(2, 2);
+        peer.read_hello().await;
+        let pair = PairHost::of(later(), 2, 0, &peer);
+        let ask = pair.host.ask(&again(&pair));
+        let pick = pairs_under(&[pair.rows(0)], &[proto::Side::Prefill]);
+        let asked = finish(&mut peer, ask, end, pick).await;
+        assert_eq!(asked.heard(), expected, "pair {end:?}");
+
+        let mut peer = Peer::speaking(2, 2);
+        peer.read_hello().await;
+        let pair = PairHost::of(later(), 2, 0, &peer);
+        let request = again(&pair);
+        let mut placement = chosen(&pair, &mut peer, &request).await;
+        let ask = placement.decode_asked(&pair.host.objects, &request, WAIT);
+        let pick = pairs_under(&[pair.rows(0)], &[proto::Side::Decode]);
+        let asked = finish(&mut peer, ask, end, pick).await;
+        assert_eq!(asked.heard(), expected, "decode {end:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_lost_decode_counts_only_if_its_frame_left() {
     for sent in [false, true] {
         let mut peer = Peer::speaking(2, 2);

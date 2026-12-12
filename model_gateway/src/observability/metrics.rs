@@ -811,7 +811,7 @@ pub(crate) fn init_metrics() {
     );
     describe_histogram!(
         CONTROLLER_ASK_DURATION_SECONDS,
-        "Round trip of each controller ask for a pair or its later decode, by kind (pair or decode) and outcome (answered for a decision or Busy, unanswered for a timeout, cancellation or lost decode answer). Measured from the start of the ask until the answer or the end of the wait. Excludes unsent frames, waits on a kept ask and pair asks whose session ended"
+        "Time from the start of a controller ask until the answer or the end of the wait, once per newly queued frame, by kind (pair or decode) and outcome (answered for a readable decision or Busy, unanswered for a timeout, cancellation, session loss or unreadable reply)"
     );
     describe_histogram!(
         "smg_router_tpot_seconds",
