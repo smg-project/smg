@@ -28,7 +28,7 @@ mod classes;
 mod known;
 
 #[cfg(test)]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 
 use serde_json::Value;
@@ -89,6 +89,14 @@ struct Work {
 #[cfg(test)]
 thread_local! {
     static WORK: Cell<Work> = const { Cell::new(Work { table_reads: 0, general_runs: 0, class_searches: 0 }) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While a test collects them, the words the encodes of this thread
+    /// end, each behind a line feed: their normalized text, which decides
+    /// their ids. The encodes then look up no pieces.
+    static ENDED_WORDS: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Counts one piece of the work of `Work` in test builds; nothing in others.
@@ -813,6 +821,20 @@ impl WordPieceEncoder {
     /// over the model's bound.
     fn end_word(&self, run: &mut Run<'_>) {
         if run.word.chars == 0 {
+            return;
+        }
+        #[cfg(test)]
+        if ENDED_WORDS
+            .with_borrow_mut(|words| {
+                words.as_mut().map(|words| {
+                    words.push('\n');
+                    words.push_str(&run.word.text);
+                })
+            })
+            .is_some()
+        {
+            // The test that collects the words reads no ids.
+            run.word.clear();
             return;
         }
         if run.word.chars > self.max_chars {

@@ -2,14 +2,19 @@
 //! blocks of 256 code points, as fixed data: built when the crate is
 //! compiled, read by encodes, written by none.
 //!
+//! Two arrays hold it. `AT` has one byte for each of the 0x1100 blocks of
+//! the code space: where the block's entries start in `ENTRIES`, counted in
+//! blocks, or `NOT_HELD`. `ENTRIES` has 256 entries for each block of
+//! entries: first one that every block `clean_text` removes whole shares,
+//! then one for each block the table holds, in the order of the blocks.
+//!
 //! The table holds every block with a character `clean_text` removes or a
-//! whitespace (the blocks removed whole share one block of entries), and
-//! every block with a character the library does not leave as itself under
-//! some rule set (the generated `MORE_BLOCKS`). A character of a block it
-//! does not hold is then itself under every rule: a starter with no
-//! decomposition and no case, no punctuation, and neither removed nor a
-//! whitespace; the ideographs and the Hangul syllables, whose blocks it
-//! leaves out, go by rule. An entry says what an uncased `BertNormalizer`
+//! whitespace, and every block with a character the library does not leave
+//! as itself under some rule set (the generated `MORE_BLOCKS`). A character
+//! of a block it does not hold is then itself under every rule: a starter
+//! with no decomposition and no case, no punctuation, and neither removed
+//! nor a whitespace; the ideographs and the Hangul syllables, whose blocks
+//! it leaves out, go by rule. An entry says what an uncased `BertNormalizer`
 //! and the pre-tokenizer make of the character alone: removed, a
 //! whitespace, the one character it leaves (joining the word or a word of
 //! its own), the parts of a decomposition of starters (`STARTERS`), or the
@@ -20,12 +25,24 @@
 //! removed mark takes its place with it. Beside that, an entry keeps its
 //! character's classes, which hold under every rule set.
 //!
-//! The entries follow `classes`, amended by the generated lists at the end:
-//! regenerate them with
-//! `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_exceptions -- --ignored --nocapture`
-//! and replace the lists below the marker with the output. The test
-//! `the_known_table_is_what_the_library_makes` fails with the code point
-//! where an entry and the library part ways.
+//! The entries are made when the crate is compiled, from the classes of
+//! `classes` (read off the library) amended by the lists below the marker
+//! at the end of this file. Those lists are read off the library too, by
+//! `wordpiece::tests::known_lists`, from what the crates the general path
+//! calls make of each character, at the versions `Cargo.lock` pins:
+//! `tokenizers` 0.23.2 (its `BertNormalizer` and `BertPreTokenizer`, and
+//! through them `unicode_categories` 0.1.1), `unicode-normalization-alignments`
+//! 0.1.12 (the canonical decomposition, which the library and the general
+//! path both call), and the case and whitespace tables of the standard
+//! library of the toolchain `rust-toolchain.toml` pins. Print them again
+//! with
+//! `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_lists -- --ignored --nocapture`
+//! and replace everything below the marker with the output. Two tests hold
+//! the table to the library: `the_lists_of_known_are_what_the_library_makes`
+//! fails when the lists below the marker are not what that prints, byte for
+//! byte, and `every_code_point_leaves_the_words_of_the_library_under_every_rule_set`
+//! fails with the code point and the rule set where the encoder and the
+//! library part ways.
 
 use super::classes;
 
@@ -759,8 +776,8 @@ const STARTERS_AS: &[u32] = &[
     0x1B40, 0x1B41, 0x1134B, 0x1134C, 0x114BC, 0x114BE, 0x115BA, 0x115BB,
 ];
 
-/// The blocks the table holds beyond those with a removed character or a
-/// whitespace.
+/// The blocks with a character beyond ASCII the library does not leave as
+/// itself under some rule set (the ideographs and the syllables apart).
 #[rustfmt::skip]
 const MORE_BLOCKS: &[u32] = &[
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,

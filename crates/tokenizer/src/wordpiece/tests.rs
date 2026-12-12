@@ -11,7 +11,8 @@ use tokenizers::{
 use unicode_normalization_alignments::char::{canonical_combining_class, decompose_canonical};
 
 use super::{
-    classes, in_class, is_cjk, known, removed, WordPieceEncoder, Work, HANGUL, MAX_ADDED, WORK,
+    classes, in_class, is_cjk, known, removed, WordPieceEncoder, Work, ENDED_WORDS, HANGUL,
+    MAX_ADDED, WORK,
 };
 use crate::{
     encode_path::EncodePath,
@@ -383,6 +384,197 @@ fn every_code_point_under(flags: Flags) {
             );
         }
         panic!("the code points from U+{first:04X} differ only together under {flags:?}");
+    }
+}
+
+/// The 16 rule sets a tokenizer file can ask for (an unset `strip_accents`
+/// takes the lowercase's value, so it is one of these).
+fn every_rule_set() -> impl Iterator<Item = Flags> {
+    (0..16u8).map(|bits| Flags {
+        clean_text: bits & 8 != 0,
+        handle_chinese_chars: bits & 4 != 0,
+        strip_accents: Some(bits & 2 != 0),
+        lowercase: bits & 1 != 0,
+    })
+}
+
+/// The words the crate's encoder ends on `text`, each behind a line feed,
+/// into `words`, whose buffer it reuses.
+fn direct_words(ours: &HuggingFaceTokenizer, text: &str, words: &mut String) {
+    words.clear();
+    ENDED_WORDS.set(Some(std::mem::take(words)));
+    direct_ids(ours, text, false);
+    *words = ENDED_WORDS.take().expect("the words were collected");
+}
+
+/// Whether the library's pre-tokenizer sets each code point apart, by the
+/// class of `classes` (held to the pre-tokenizer itself by
+/// `every_code_point_leaves_the_words_of_the_library_under_every_rule_set`).
+fn punctuation_of_every_code_point() -> Vec<bool> {
+    (0..=0x10_FFFF)
+        .map(|code| char::from_u32(code).is_some_and(punctuation))
+        .collect()
+}
+
+/// The words the library's normalizer leaves of `text`, cut as its
+/// pre-tokenizer cuts (a whitespace ends a word, a character of
+/// `punctuation` is a word of its own), each behind a line feed, into
+/// `words`.
+fn library_words(
+    normalizer: &BertNormalizer,
+    punctuation: &[bool],
+    text: &str,
+    words: &mut String,
+) {
+    words.clear();
+    let mut normalized = NormalizedString::from(text);
+    normalizer
+        .normalize(&mut normalized)
+        .expect("the normalizer runs");
+    let mut in_word = false;
+    for c in normalized.get().chars() {
+        if c.is_whitespace() {
+            in_word = false;
+        } else if punctuation[u32::from(c) as usize] {
+            words.push('\n');
+            words.push(c);
+            in_word = false;
+        } else {
+            if !in_word {
+                words.push('\n');
+            }
+            words.push(c);
+            in_word = true;
+        }
+    }
+}
+
+/// The words the library's pre-tokenizer cuts `text` into, each behind a
+/// line feed, into `words`.
+fn pre_tokenized_words(text: &str, words: &mut String) {
+    words.clear();
+    let mut split = PreTokenizedString::from(text);
+    BertPreTokenizer
+        .pre_tokenize(&mut split)
+        .expect("the pre-tokenizer runs");
+    for (word, _, _) in split.get_splits(OffsetReferential::Original, OffsetType::Byte) {
+        words.push('\n');
+        words.push_str(word);
+    }
+}
+
+/// A code point between two letters, behind a space: a word that the
+/// character's answer joins, cuts or leaves whole.
+fn between_letters(c: char, text: &mut String) {
+    text.push('x');
+    text.push(c);
+    text.push('y');
+    text.push(' ');
+}
+
+/// The text of the `count` code points from `first`, each between two
+/// letters, into `text`.
+fn chunk_text(first: u32, count: u32, text: &mut String) {
+    text.clear();
+    for c in (first..first + count).filter_map(char::from_u32) {
+        between_letters(c, text);
+    }
+}
+
+/// Every code point from U+0000 to U+10FFFF under `flags`, between two
+/// letters: the words the encoder ends against the words the library's
+/// normalizer leaves, cut by `punctuation`.
+fn every_code_point_leaves_the_words_of_the_library_under(flags: Flags, punctuation: &[bool]) {
+    const CHUNK: u32 = 0x1000;
+    let normalizer = BertNormalizer::new(
+        flags.clean_text,
+        flags.handle_chinese_chars,
+        flags.strip_accents,
+        flags.lowercase,
+    );
+    let (_, encoder) = pair(&definition(flags));
+    let (mut text, mut ours, mut theirs) = (String::new(), String::new(), String::new());
+    for first in (0..=0x10_FFFF).step_by(CHUNK as usize) {
+        chunk_text(first, CHUNK, &mut text);
+        direct_words(&encoder, &text, &mut ours);
+        library_words(&normalizer, punctuation, &text, &mut theirs);
+        if ours == theirs {
+            continue;
+        }
+        for code in first..first + CHUNK {
+            chunk_text(code, 1, &mut text);
+            direct_words(&encoder, &text, &mut ours);
+            library_words(&normalizer, punctuation, &text, &mut theirs);
+            assert_eq!(ours, theirs, "U+{code:04X} in {text:?} under {flags:?}");
+        }
+        panic!("the code points from U+{first:04X} differ only together under {flags:?}");
+    }
+}
+
+/// Every code point from U+0000 to U+10FFFF under each of the 16 rule
+/// sets, alone, between two letters and doubled: the words the encoder
+/// ends (the table's answer where it holds the character, the general path
+/// or the rules where it does not) against the words the library's
+/// normalizer leaves, cut as its pre-tokenizer cuts; and, once, the
+/// pre-tokenizer itself on every code point between two letters, which
+/// holds that cut. A word's text decides its ids under any vocabulary.
+/// A table that parts from the library, through a dependency that moves
+/// the Unicode data or a rule of the normalizer, or through an entry, a
+/// block or a list of `known` edited by hand, fails here with the code
+/// point and the rule set. A surrogate is no `char` and never reaches the
+/// encoder (lossy decoding makes it U+FFFD). The rule sets run on threads
+/// of their own.
+#[test]
+fn every_code_point_leaves_the_words_of_the_library_under_every_rule_set() {
+    let punctuation = punctuation_of_every_code_point();
+    // The pre-tokenizer first, then each rule set.
+    let jobs: Vec<Option<Flags>> = std::iter::once(None)
+        .chain(every_rule_set().map(Some))
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(jobs.len()));
+    std::thread::scope(|scope| {
+        for thread in 0..threads {
+            let (jobs, punctuation) = (&jobs, &punctuation);
+            scope.spawn(move || {
+                for job in jobs.iter().skip(thread).step_by(threads) {
+                    match *job {
+                        None => the_pre_tokenizer_cuts_as_the_class_says(punctuation),
+                        Some(flags) => {
+                            every_code_point_leaves_the_words_of_the_library_under(
+                                flags,
+                                punctuation,
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// The library's pre-tokenizer on every code point between two letters,
+/// against the cut `library_words` makes with `punctuation`.
+fn the_pre_tokenizer_cuts_as_the_class_says(punctuation: &[bool]) {
+    const CHUNK: u32 = 0x1000;
+    let (mut text, mut ours, mut theirs) = (String::new(), String::new(), String::new());
+    let none = BertNormalizer::new(false, false, Some(false), false);
+    for first in (0..=0x10_FFFF).step_by(CHUNK as usize) {
+        chunk_text(first, CHUNK, &mut text);
+        library_words(&none, punctuation, &text, &mut ours);
+        pre_tokenized_words(&text, &mut theirs);
+        if ours == theirs {
+            continue;
+        }
+        for code in first..first + CHUNK {
+            chunk_text(code, 1, &mut text);
+            library_words(&none, punctuation, &text, &mut ours);
+            pre_tokenized_words(&text, &mut theirs);
+            assert_eq!(
+                ours, theirs,
+                "U+{code:04X}: the pre-tokenizer against the class"
+            );
+        }
+        panic!("the code points from U+{first:04X} differ only together");
     }
 }
 
@@ -1121,18 +1313,37 @@ fn print_the_class_tables() {
     println!("// END");
 }
 
-/// Prints the lists of `known.rs`: where the library leaves of a character
-/// the table holds another entry than the classes give it.
-///
-/// Run: `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_exceptions -- --ignored --nocapture`
-/// and replace the lists below the file's marker with the output.
-#[test]
-#[ignore = "prints the lists of wordpiece/known.rs"]
-#[expect(clippy::print_stdout)]
-fn print_the_known_exceptions() {
+/// The text of `known.rs` below its marker, read off the library: the
+/// blocks the table holds beyond those with a removed character or a
+/// whitespace (each block with a character beyond ASCII the library does
+/// not leave as itself under some rule set, the ideographs and the
+/// syllables apart), and, for every character beyond ASCII in a block the
+/// table holds, where what an uncased normalizer and the pre-tokenizer make
+/// of it alone (`known_entry_of`) is not what its classes give
+/// (`known_default_of`). It reads the table of `known` nowhere, so it
+/// prints what the table should be, not what it is.
+fn known_lists() -> String {
+    let mut more_blocks: Vec<u32> = (0x80..=0x10_FFFF)
+        .filter_map(char::from_u32)
+        .filter(|&c| !removed(c) && !c.is_whitespace() && !by_rule(c) && !plain(c))
+        .map(|c| u32::from(c) >> 8)
+        .collect();
+    more_blocks.dedup();
+    let mut held_blocks = vec![false; 0x1100];
+    for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+        if removed(c) || c.is_whitespace() {
+            held_blocks[(u32::from(c) >> 8) as usize] = true;
+        }
+    }
+    for &block in &more_blocks {
+        held_blocks[block as usize] = true;
+    }
     let (mut joins, mut alone) = (Vec::new(), Vec::new());
     let (mut general, mut alone_in_run, mut starters) = (Vec::new(), Vec::new(), Vec::new());
-    for c in held() {
+    let held = (0x80..=0x10_FFFF)
+        .filter_map(char::from_u32)
+        .filter(|&c| held_blocks[(u32::from(c) >> 8) as usize]);
+    for c in held {
         let entry = known_entry_of(c);
         if entry == known_default_of(c) {
             continue;
@@ -1147,13 +1358,7 @@ fn print_the_known_exceptions() {
             _ => general.push(format!("0x{code:04X},")),
         }
     }
-    let mut blocks: Vec<u32> = (0x80..=0x10_FFFF)
-        .filter_map(char::from_u32)
-        .filter(|&c| !removed(c) && !c.is_whitespace() && !by_rule(c) && !plain(c))
-        .map(|c| u32::from(c) >> 8)
-        .collect();
-    blocks.dedup();
-    let blocks: Vec<String> = blocks
+    let more_blocks: Vec<String> = more_blocks
         .iter()
         .map(|block| format!("0x{block:02X},"))
         .collect();
@@ -1190,21 +1395,52 @@ fn print_the_known_exceptions() {
         ),
         (
             "MORE_BLOCKS: &[u32]",
-            "The blocks the table holds beyond those with a removed character or a\n/// whitespace.",
-            blocks,
+            "The blocks with a character beyond ASCII the library does not leave as\n/// itself under some rule set (the ideographs and the syllables apart).",
+            more_blocks,
             12,
         ),
     ];
-    println!("\n// BEGIN");
+    let mut text = String::new();
     for (name, doc, items, per_line) in lists {
-        println!("/// {doc}");
-        println!("#[rustfmt::skip]");
-        println!("const {name} = &[");
+        text.push_str(&format!(
+            "\n/// {doc}\n#[rustfmt::skip]\nconst {name} = &[\n"
+        ));
         for line in items.chunks(per_line) {
-            println!("    {}", line.join(" "));
+            text.push_str(&format!("    {}\n", line.join(" ")));
         }
-        println!("];");
-        println!();
+        text.push_str("];\n");
     }
-    println!("// END");
+    text
+}
+
+/// The marker in `known.rs` below which its generated lists stand.
+const KNOWN_MARKER: &str = "// GENERATED: everything below this line.\n";
+
+/// `known.rs` below its marker is what `known_lists` prints from the
+/// library, byte for byte: a dependency that moves what the library makes
+/// of a character, or an edit of the lists by hand, fails here (print the
+/// lists again with `print_the_known_lists`).
+#[test]
+fn the_lists_of_known_are_what_the_library_makes() {
+    let file = include_str!("known.rs");
+    let at = file.find(KNOWN_MARKER).expect("known.rs has its marker");
+    let lists = known_lists();
+    assert!(
+        file[at + KNOWN_MARKER.len()..] == lists,
+        "known.rs below its marker is not what the library makes; print it again with\n\
+         cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_lists -- --ignored --nocapture"
+    );
+}
+
+/// Prints the text of `known.rs` below its marker (`known_lists`), the
+/// lists that amend what the classes give, read off the library.
+///
+/// Run: `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_lists -- --ignored --nocapture`
+/// and replace everything below the file's marker with the output between
+/// the lines `// BEGIN` and `// END`.
+#[test]
+#[ignore = "prints the lists of wordpiece/known.rs"]
+#[expect(clippy::print_stdout)]
+fn print_the_known_lists() {
+    print!("\n// BEGIN\n{}// END\n", known_lists());
 }
