@@ -1092,25 +1092,24 @@ impl<G: Generation> WorkerRegistry<G> {
             .collect()
     }
 
-    /// Distinct canonical models with at least one worker serving them.
-    /// Wildcard workers carry no model and contribute nothing.
+    /// Counts each key in the model index that has at least one worker.
+    /// Workers with neither a model card nor a `model_id` label share the
+    /// `unknown` key, which counts once.
     ///
-    /// A kept count: the registry moves it where a model takes its first
-    /// worker and where it loses its last, so a request reads one word and
-    /// no shard of the model index. It goes up ahead of a model's first
-    /// worker and down behind its last: a read never falls under the models
-    /// the index holds.
+    /// The count rises before a key gains its first worker and falls after
+    /// it loses its last, so a read is never below the keys the index holds.
+    /// A read loads the counter without locking the index.
     pub fn model_count(&self) -> usize {
         self.served_models.load(Ordering::Relaxed)
     }
 
-    /// Whether at least one worker serves this name, as a canonical model ID
-    /// or as an alias.
+    /// Returns `true` for the model IDs listed by [`Self::get_models`]
+    /// and their registered aliases.
     ///
     /// [`Self::get_models`] lists canonical IDs only, so a membership test
-    /// written against it rejects every alias. Endpoints that gate on "is
-    /// this model servable" use this instead. The `unknown` wildcard is not a
-    /// registered name and stays rejected.
+    /// written against it rejects every alias. An endpoint that asks whether
+    /// a model can be served uses this instead. `contains_model("unknown")`
+    /// returns `true` when a worker is indexed under `unknown`.
     pub fn contains_model(&self, model_id: &str) -> bool {
         if self.model_has_workers(model_id) {
             return true;
