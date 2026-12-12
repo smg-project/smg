@@ -329,6 +329,10 @@ fn dp_rank_token_loads(report: &WorkerLoadResponse) -> HashMap<isize, isize> {
         .collect()
 }
 
+/// Monotonic identifier assigned to each spawned group polling loop so an
+/// aborted loop resets only its own in-flight width probes.
+static NEXT_GROUP_LOOP_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Per-group polling loop state.
 struct GroupState {
     handle: JoinHandle<()>,
@@ -337,6 +341,8 @@ struct GroupState {
     /// at its next tick, and a tick ends at the next beat at the latest
     /// ([`WorkerMonitor::ask_joined`]).
     joins: Arc<Joined>,
+    /// Unique identifier of the spawned [`group_monitor_loop`] task.
+    loop_id: u64,
 }
 
 /// The workers that joined a group and that its loop has yet to ask, the
@@ -554,12 +560,13 @@ enum WidthProbeState {
         failures: u32,
         next_retry_at: Option<Instant>,
     },
-    /// A probe RPC is currently in flight (reclaimed if a group restart drops
-    /// the fetch future or if it outlives the poll deadline).
+    /// A probe RPC is currently in flight (reclaimed if its owning group loop
+    /// is aborted or if it outlives the poll deadline).
     InFlight {
         failures: u32,
         interval: Duration,
         claimed_at: Instant,
+        owner_loop: u64,
     },
     /// A populated poll answered (with or without verifying rank width) or the
     /// endpoint reported `Unsupported`.
@@ -592,6 +599,10 @@ struct PushedFile {
     /// Fallback-poll probe state for establishing an unverified decode worker's
     /// managed rank width with bounded backoff on transient fetch failures.
     width_probe: WidthProbeState,
+    /// Fixed token counts (`max_total_num_tokens`, `num_used_tokens`, `polled_at`)
+    /// observed by a native width probe for ranks that had not pushed yet when
+    /// the probe answered, applied if their first pushed record is core-only.
+    polled_rank_tokens: FxHashMap<i32, (i32, i32, Instant)>,
     /// The pusher stands in the flush's queue: a record of the same window
     /// queues it once.
     queued: bool,
@@ -619,8 +630,44 @@ impl PushedFile {
                 failures: 0,
                 next_retry_at: None,
             },
+            polled_rank_tokens: FxHashMap::default(),
             queued: false,
         }
+    }
+
+    /// Merges polled fixed token counts (`max_total_num_tokens`, `num_used_tokens`,
+    /// stated at `polled_at`) into row `at` for whichever count the pushed stream
+    /// has never stated yet, updating `counts_stated[at]` and kept-age fields so
+    /// `named_values()` and `/loads` JSON round-trips stay consistent while
+    /// preserving the row's newer pushed occupancy.
+    fn backfill_rank_tokens(
+        &mut self,
+        at: usize,
+        total: i32,
+        used: i32,
+        polled_at: Instant,
+    ) -> bool {
+        let Some(row) = self.report.loads.get_mut(at) else {
+            return false;
+        };
+        let Some(stated) = self.counts_stated.get_mut(at) else {
+            return false;
+        };
+        let row_at = row.sampled_at.unwrap_or(polled_at);
+        let mut changed = false;
+        if stated.total.is_none() && row.kept.contains(LoadTelemetry::TOTAL_TOKENS) && total > 0 {
+            row.max_total_num_tokens = total;
+            stated.total = Some(polled_at);
+            row.kept_total_tokens_age_ms = age_at(&mut stated.total, true, row_at);
+            changed = true;
+        }
+        if stated.used.is_none() && row.kept.contains(LoadTelemetry::USED_TOKENS) {
+            row.num_used_tokens = used;
+            stated.used = Some(polled_at);
+            row.kept_used_tokens_age_ms = age_at(&mut stated.used, true, row_at);
+            changed = true;
+        }
+        changed
     }
 
     /// Records the engine's declared managed rank count from an authoritative
@@ -1190,8 +1237,13 @@ impl<G: Generation> WorkerMonitor<G> {
             Err(at) => {
                 report.loads.insert(at, fresh);
                 file.update_dp_rank_count();
-                // A row that is new on the file has had nothing stated.
+                // A row that is new on the file has had nothing stated; apply
+                // any fixed token counts already learned from a width probe
+                // before dating the record's kept counts.
                 file.counts_stated.insert(at, CountsStated::default());
+                if let Some((total, used, polled_at)) = file.polled_rank_tokens.remove(&dp_rank) {
+                    file.backfill_rank_tokens(at, total, used, polled_at);
+                }
                 at
             }
         };
@@ -2059,25 +2111,26 @@ impl<G: Generation> WorkerMonitor<G> {
 
         let desired_interval = group_interval(&workers, self.default_interval);
 
-        let (needs_start, restarted) = {
+        let (needs_start, aborted_loop) = {
             let mut handles = self.group_handles.lock();
             match handles.get(key) {
-                Some(state) if state.interval == desired_interval => (false, false),
+                Some(state) if state.interval == desired_interval => (false, None),
                 Some(_) => {
                     // Interval changed — stop the old loop and fall
                     // through to start a fresh one below.
-                    if let Some(old) = handles.remove(key) {
+                    let aborted = handles.remove(key).map(|old| {
                         debug!("Restarting load monitor group {key} with new interval {desired_interval:?}");
                         old.handle.abort();
-                    }
-                    (true, true)
+                        old.loop_id
+                    });
+                    (true, aborted)
                 }
-                None => (true, false),
+                None => (true, None),
             }
         };
 
-        if restarted {
-            self.reset_group_inflight_width_probes(key);
+        if let Some(loop_id) = aborted_loop {
+            self.reset_loop_inflight_width_probes(loop_id);
         }
         if needs_start {
             self.spawn_group_loop(key.clone(), desired_interval);
@@ -2101,6 +2154,7 @@ impl<G: Generation> WorkerMonitor<G> {
         if let Some(state) = removed {
             info!("Stopping load monitor for empty group {key}");
             state.handle.abort();
+            self.reset_loop_inflight_width_probes(state.loop_id);
         }
     }
 
@@ -2200,6 +2254,7 @@ impl<G: Generation> WorkerMonitor<G> {
         worker: &Arc<dyn Worker>,
         now: Instant,
         interval: Duration,
+        owner_loop: u64,
     ) -> bool {
         let mut reports = self.pushed_reports.lock();
         let Some(file) = reports.get_mut(worker.url()) else {
@@ -2217,6 +2272,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     failures,
                     interval,
                     claimed_at: now,
+                    owner_loop,
                 };
                 true
             }
@@ -2229,6 +2285,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     failures,
                     interval,
                     claimed_at: now,
+                    owner_loop,
                 };
                 true
             }
@@ -2250,13 +2307,19 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    /// Resets `InFlight` width probes belonging to `key` back to `Ready` after
-    /// that group's loop is aborted, leaving unrelated groups' probes intact.
-    fn reset_group_inflight_width_probes(&self, key: &WorkerGroupKey) {
+    /// Resets only `InFlight` width probes claimed by `aborted_loop` back to
+    /// `Ready`, leaving probes owned by other group loops intact (even for a
+    /// worker serving multiple models).
+    fn reset_loop_inflight_width_probes(&self, aborted_loop: u64) {
         let mut reports = self.pushed_reports.lock();
         for file in reports.values_mut() {
-            if let WidthProbeState::InFlight { failures, .. } = file.width_probe {
-                if group_keys_for_worker(&file.pusher).contains(key) {
+            if let WidthProbeState::InFlight {
+                failures,
+                owner_loop,
+                ..
+            } = file.width_probe
+            {
+                if owner_loop == aborted_loop {
                     file.width_probe = WidthProbeState::Ready {
                         failures,
                         next_retry_at: None,
@@ -2353,17 +2416,31 @@ impl<G: Generation> WorkerMonitor<G> {
                         if load.ranks_are_dp_ranks() {
                             for polled_row in &load.loads {
                                 if polled_row.max_total_num_tokens > 0 {
-                                    if let Ok(at) = file
+                                    match file
                                         .report
                                         .loads
                                         .binary_search_by_key(&polled_row.dp_rank, |row| {
                                             row.dp_rank
-                                        })
-                                    {
-                                        if file.report.loads[at].max_total_num_tokens <= 0 {
-                                            file.report.loads[at].max_total_num_tokens =
-                                                polled_row.max_total_num_tokens;
-                                            updated = true;
+                                        }) {
+                                        Ok(at) => {
+                                            if file.backfill_rank_tokens(
+                                                at,
+                                                polled_row.max_total_num_tokens,
+                                                polled_row.num_used_tokens,
+                                                polled_at,
+                                            ) {
+                                                updated = true;
+                                            }
+                                        }
+                                        Err(_) => {
+                                            file.polled_rank_tokens.insert(
+                                                polled_row.dp_rank,
+                                                (
+                                                    polled_row.max_total_num_tokens,
+                                                    polled_row.num_used_tokens,
+                                                    polled_at,
+                                                ),
+                                            );
                                         }
                                     }
                                 }
@@ -2529,6 +2606,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // Same `Weak<Self>` rationale as `start_event_loop`: the
         // group loop is owned by `group_handles` on the monitor, so
         // it must not own a strong reference back to the monitor.
+        let loop_id = NEXT_GROUP_LOOP_ID.fetch_add(1, Ordering::Relaxed);
         let monitor = Arc::downgrade(self);
         let group_key = key.clone();
         let joins = Arc::new(Joined::default());
@@ -2539,7 +2617,7 @@ impl<G: Generation> WorkerMonitor<G> {
             reason = "Group polling loop runs for the lifetime of the group; the JoinHandle is stored in group_handles and aborted on group removal, or at the monitor's stop or drop"
         )]
         let handle = tokio::spawn(async move {
-            group_monitor_loop(monitor, group_key, interval, joined).await;
+            group_monitor_loop(monitor, group_key, interval, joined, loop_id).await;
         });
 
         let replaced = {
@@ -2551,12 +2629,13 @@ impl<G: Generation> WorkerMonitor<G> {
                 handle,
                 interval,
                 joins,
+                loop_id,
             };
-            handles.insert(key.clone(), state)
+            handles.insert(key, state)
         };
         if let Some(replaced) = replaced {
             replaced.handle.abort();
-            self.reset_group_inflight_width_probes(&key);
+            self.reset_loop_inflight_width_probes(replaced.loop_id);
         }
     }
 
@@ -3637,6 +3716,7 @@ async fn group_monitor_loop<G: Generation>(
     group_key: WorkerGroupKey,
     interval: Duration,
     joins: Arc<Joined>,
+    loop_id: u64,
 ) {
     let mut interval_timer = tokio::time::interval(interval);
     // A tick ends at the next one at the latest, so no fetch overruns one.
@@ -3645,7 +3725,7 @@ async fn group_monitor_loop<G: Generation>(
     // between them.
     interval_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    let mut open = OpenFetches::default();
+    let mut open = OpenFetches::for_loop(loop_id);
     // The timer's next beat: its first comes at once, ahead of any join.
     let mut next = tokio::time::Instant::now();
     loop {
@@ -3712,6 +3792,18 @@ struct OpenFetches {
     /// The first member of each of those fetches: its engine is asked no
     /// second time while the fetch is open.
     asked: Vec<Arc<dyn Worker>>,
+    /// Identifier of the owning [`group_monitor_loop`] (`0` in tests).
+    loop_id: u64,
+}
+
+impl OpenFetches {
+    /// Creates an empty fetch set owned by `loop_id`.
+    fn for_loop(loop_id: u64) -> Self {
+        Self {
+            loop_id,
+            ..Self::default()
+        }
+    }
 }
 
 /// Outcome of one open engine fetch in [`OpenFetches`].
@@ -3781,7 +3873,7 @@ impl OpenFetches {
             if mode != PollMode::Suppressed {
                 polled.push(Arc::clone(worker));
             } else if worker.worker_type() == &crate::worker::WorkerType::Decode
-                && monitor.take_unverified_width_probe(worker, now, interval)
+                && monitor.take_unverified_width_probe(worker, now, interval, self.loop_id)
             {
                 // Out-of-band width-only probe for an unpinned decode worker
                 // whose push stream is fresh: kept separate from ordinary
@@ -7346,9 +7438,13 @@ mod native_loads_tests {
         // Pushing before the first poll leaves the unpinned worker unverified:
         // an empty startup poll does not settle width discovery, a transient
         // width-probe failure preserves the live pushed report and retries
-        // with bounded backoff, a dropped group loop resets InFlight, and a
-        // populated ratio-only native answer immediately verifies and publishes.
+        // with capped 1x..=16x backoff, a dropped group loop resets only its
+        // own InFlight claims, and a populated native answer backfills both
+        // capacity and used tokens with sample ages for existing AND not-yet-
+        // seen ranks.
         let probe_interval = Duration::from_secs(1);
+        let loop_a = 101u64;
+        let loop_b = 202u64;
         monitor.apply_pushed_load(&grpc_single, 0, &record(1), t0);
         monitor.flush_pushed();
         let mut empty_startup = vec![(
@@ -7357,18 +7453,24 @@ mod native_loads_tests {
         )];
         monitor.reconcile_engine(&mut empty_startup, t0);
         assert!(
-            monitor.take_unverified_width_probe(&grpc_single, t0, probe_interval),
+            monitor.take_unverified_width_probe(&grpc_single, t0, probe_interval, loop_a),
             "empty startup poll must not settle width discovery"
         );
         assert!(
-            !monitor.take_unverified_width_probe(&grpc_single, t0, probe_interval),
+            !monitor.take_unverified_width_probe(&grpc_single, t0, probe_interval, loop_a),
             "in-flight width probe must not overlap"
         );
-        // Dropping an in-flight fetch on group restart resets InFlight to Ready.
-        monitor.reset_inflight_width_probes();
+        // Aborting an unrelated loop B leaves loop A's live claim intact.
+        monitor.reset_loop_inflight_width_probes(loop_b);
         assert!(
-            monitor.take_unverified_width_probe(&grpc_single, t0, probe_interval),
-            "reset_inflight_width_probes must allow immediate retry"
+            !monitor.take_unverified_width_probe(&grpc_single, t0, probe_interval, loop_b),
+            "unrelated loop abort must not clear another loop's live probe"
+        );
+        // Aborting loop A resets its claim so it can retry immediately.
+        monitor.reset_loop_inflight_width_probes(loop_a);
+        assert!(
+            monitor.take_unverified_width_probe(&grpc_single, t0, probe_interval, loop_a),
+            "aborting owning loop must reset its InFlight probe"
         );
         // Transient fetch failures keep the live pushed report intact and retry
         // with capped 1x..=16x exponential backoff even past 5 failures.
@@ -7388,28 +7490,39 @@ mod native_loads_tests {
             let mid = retry_at + backoff / 2;
             monitor.apply_pushed_load(&grpc_single, 0, &record(1), mid);
             assert!(
-                !monitor.take_unverified_width_probe(&grpc_single, mid, probe_interval),
+                !monitor.take_unverified_width_probe(&grpc_single, mid, probe_interval, loop_a),
                 "retry step {step} must wait until bounded backoff elapses"
             );
             retry_at += backoff;
             assert!(
-                monitor.take_unverified_width_probe(&grpc_single, retry_at, probe_interval),
+                monitor.take_unverified_width_probe(&grpc_single, retry_at, probe_interval, loop_a),
                 "transient failure step {step} must still retry at capped 16x backoff"
             );
         }
         let t_retry = retry_at;
-        // A populated native poll verifies width AND backfills missing
-        // `max_total_num_tokens` on core-only pushed rows while preserving
-        // their newer pushed occupancy.
+        // A populated native poll verifies width (2 ranks) AND backfills both
+        // capacity and used tokens (with sample ages) for rank 0 (already on
+        // file) and caches rank 1's counts until rank 1's first core-only push.
         let mut polled_with_cap = WorkerLoadResponse {
-            dp_rank_count: 1,
-            loads: vec![SchedulerLoadSnapshot {
-                dp_rank: 0,
-                num_running_reqs: 0,
-                max_total_num_tokens: 200_000,
-                token_usage: 0.0,
-                ..Default::default()
-            }],
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 0,
+                    num_used_tokens: 45_000,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.225,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 0,
+                    num_used_tokens: 12_000,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.06,
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         };
         polled_with_cap.sampled_at = Some(t_retry);
@@ -7419,10 +7532,17 @@ mod native_loads_tests {
             !monitor.take_unverified_width_probe(
                 &grpc_single,
                 t_retry + Duration::from_secs(60),
-                probe_interval
+                probe_interval,
+                loop_a,
             ),
-            "verified worker must stay Suppressed"
+            "settled worker must stay Suppressed"
         );
+        // Rank 0's next core-only push keeps BOTH backfilled counts + ages,
+        // and rank 1's first core-only push inherits its cached polled counts.
+        let t_next = t_retry + Duration::from_millis(25);
+        monitor.apply_pushed_load(&grpc_single, 0, &record(1), t_next);
+        monitor.apply_pushed_load(&grpc_single, 1, &record(1), t_next);
+        monitor.flush_pushed();
         let after_probe = monitor
             .load_state
             .snapshot()
@@ -7430,17 +7550,25 @@ mod native_loads_tests {
             .expect("grpc single verified")
             .0
             .clone();
-        assert_eq!(after_probe.dp_rank_count, 1);
+        assert_eq!(after_probe.dp_rank_count, 2);
         assert!(!after_probe.dp_rank_count_unverified);
-        assert_eq!(after_probe.verified_dp_rank_count(), Some(1));
-        assert_eq!(
-            after_probe.loads[0].max_total_num_tokens, 200_000,
-            "width probe must backfill missing capacity on core-only pushed rows"
-        );
-        assert_eq!(
-            after_probe.loads[0].num_running_reqs, 1,
-            "capacity backfill must preserve newer pushed occupancy"
-        );
+        assert_eq!(after_probe.verified_dp_rank_count(), Some(2));
+        for (rank_idx, expected_used) in [(0usize, 45_000), (1usize, 12_000)] {
+            let row = &after_probe.loads[rank_idx];
+            assert_eq!(row.max_total_num_tokens, 200_000);
+            assert_eq!(row.num_used_tokens, expected_used);
+            assert_eq!(row.num_running_reqs, 1);
+            assert!(row.kept_total_tokens_age_ms.is_some());
+            assert!(row.kept_used_tokens_age_ms.is_some());
+            let names: Vec<String> = row.named_values().map(|v| v.name.to_string()).collect();
+            assert!(names.iter().any(|n| n == "kv_tokens_capacity"));
+            assert!(names.iter().any(|n| n == "kv_tokens_used"));
+            // JSON round-trip through a stacked gateway preserves both counts.
+            let roundtrip: SchedulerLoadSnapshot =
+                serde_json::from_str(&serde_json::to_string(row).unwrap()).unwrap();
+            assert_eq!(roundtrip.max_total_num_tokens, 200_000);
+            assert_eq!(roundtrip.num_used_tokens, expected_used);
+        }
 
         // An answer that cannot verify width (e.g. Prometheus scrape) or
         // `FetchFailure::Unsupported` settles the probe immediately.
@@ -7456,7 +7584,12 @@ mod native_loads_tests {
             .register(Arc::clone(&unverified_answer_worker))
             .unwrap();
         monitor.apply_pushed_load(&unverified_answer_worker, 0, &record(1), t0);
-        assert!(monitor.take_unverified_width_probe(&unverified_answer_worker, t0, probe_interval));
+        assert!(monitor.take_unverified_width_probe(
+            &unverified_answer_worker,
+            t0,
+            probe_interval,
+            loop_a,
+        ));
         let scrape_answer = WorkerLoadResponse {
             dp_rank_count: 1,
             dp_rank_count_unverified: true,
@@ -7474,7 +7607,8 @@ mod native_loads_tests {
             !monitor.take_unverified_width_probe(
                 &unverified_answer_worker,
                 t0 + Duration::from_secs(60),
-                probe_interval
+                probe_interval,
+                loop_a,
             ),
             "an unverifiable answer must settle the probe and stop overriding Suppressed"
         );
@@ -7489,14 +7623,20 @@ mod native_loads_tests {
         unsupported_worker.set_status(WorkerStatus::Ready);
         registry.register(Arc::clone(&unsupported_worker)).unwrap();
         monitor.apply_pushed_load(&unsupported_worker, 0, &record(1), t0);
-        assert!(monitor.take_unverified_width_probe(&unsupported_worker, t0, probe_interval));
+        assert!(monitor.take_unverified_width_probe(
+            &unsupported_worker,
+            t0,
+            probe_interval,
+            loop_a,
+        ));
         let unsupported_probe = vec![(Arc::clone(&unsupported_worker), None)];
         monitor.apply_width_probe_result(&unsupported_probe, Some(FetchFailure::Unsupported), t0);
         assert!(
             !monitor.take_unverified_width_probe(
                 &unsupported_worker,
                 t0 + Duration::from_secs(60),
-                probe_interval
+                probe_interval,
+                loop_a,
             ),
             "Unsupported must settle the probe immediately without retrying"
         );
