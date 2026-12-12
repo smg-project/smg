@@ -665,7 +665,8 @@ pub struct PlaceRequest<'a> {
     /// decision too, of each available worker the request's number counts.
     /// For a pair that names its worker it is asked there too, in each
     /// list's order, of workers that meet the request's hard demands at
-    /// places the caller states for the list and does not mask. Where both
+    /// places the caller states for the list and, but for the decodes where
+    /// the prefill's side alone reads the name, does not mask. Where both
     /// sides read the name, they are the available workers of the two
     /// lists and, where the rule takes no available decode under a binding
     /// that steers a pool all over its thresholds, the decodes that pass

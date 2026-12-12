@@ -1570,6 +1570,26 @@ fn a_named_prefill_keeps_the_labelled_decode_its_host_masks() {
     assert_eq!(named(engine, &lists, masked(), "0"), unnamed);
 }
 
+/// A pair that names its prefill alone does not count a prefill whose one partner is masked,
+/// with its decodes available or all over their thresholds.
+#[test]
+fn a_named_prefills_number_skips_a_prefill_whose_one_partner_is_masked() {
+    let engine = stock("consistent_hashing", "round_robin");
+    let lists = Lists::of(2, 2);
+    let classes = PartnerClasses::number(2, [&[0_u32][..], &[1][..]]);
+    let masked = || PairLists {
+        decode_stalled: &[0],
+        ..lists.under(&classes, &Open)
+    };
+    for overloaded in [false, true] {
+        for decode in lists.decodes.iter() {
+            decode.set_overloaded(overloaded);
+        }
+        let answer = named(engine, &lists, masked(), "0");
+        assert_eq!(answer, Ok((1, 1)), "overloaded={overloaded}");
+    }
+}
+
 /// The count of a pair that names its prefill alone asks the rule once of each decode,
 /// though every decode is over its thresholds: a decode it refused at its first ask is
 /// not counted as the prefill's partner.
