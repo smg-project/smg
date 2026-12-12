@@ -592,11 +592,16 @@ impl WordPieceEncoder {
             }
             return next;
         }
-        // The entries that say what a character leaves (`leave` takes
-        // those two kinds and no other) are for these rules when the strip
-        // and the lowercase hold (`clean_text` changes only the removed
-        // characters, read above).
-        if matches!(entry & !known::CHAR_MASK, known::JOINS | known::ALONE)
+        // The entries that say what a character leaves are for these rules
+        // when the strip and the lowercase hold (`clean_text` changes only
+        // the removed characters, read above). Every other kind is named
+        // here, three compares where a test of the kinds `leave` takes
+        // costs the pass more instructions; the test
+        // `every_entry_goes_to_one_place_in_the_pass` fails when a kind is
+        // added without a place.
+        if entry != known::GENERAL
+            && entry != known::ALONE_IN_RUN
+            && entry != known::STARTERS
             && self.rules.strip_accents
             && self.rules.lowercase
         {

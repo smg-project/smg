@@ -765,6 +765,29 @@ fn the_known_table_is_what_the_library_makes() {
     }
 }
 
+/// Every entry of the table goes to exactly one place in the pass: it is
+/// removed, or one of the three entries the pass names before `leave`
+/// (`known::GENERAL`, `known::ALONE_IN_RUN`, `known::STARTERS`, which go
+/// on to the general path), or of a kind `leave` decodes (`known::JOINS`,
+/// `known::ALONE`). A kind added to `known` without a place in the pass
+/// fails here with the code point.
+#[test]
+fn every_entry_goes_to_one_place_in_the_pass() {
+    for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+        let Some(entry) = known::entry(c) else {
+            continue;
+        };
+        let removed = known::is_removed(entry);
+        let named = [known::GENERAL, known::ALONE_IN_RUN, known::STARTERS].contains(&entry);
+        let left = matches!(entry & !known::CHAR_MASK, known::JOINS | known::ALONE);
+        let places = [removed, named, left]
+            .into_iter()
+            .filter(|&place| place)
+            .count();
+        assert_eq!(places, 1, "U+{:04X}, entry {entry:#X}", u32::from(c));
+    }
+}
+
 /// The table is what lets the encoder skip the class searches under
 /// `clean_text`: every removed character and every whitespace is in a block
 /// it holds, and no ideograph `handle_chinese_chars` sets apart is. Without
