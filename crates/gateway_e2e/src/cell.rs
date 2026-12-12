@@ -29,7 +29,11 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::{files, metrics::Metric, suite};
+use crate::{
+    files,
+    metrics::{Metric, COUNTED_AT_DECISION},
+    suite,
+};
 
 /// The file of a cell's workers, script and expected answers.
 pub const CELL_FILE: &str = "cell.yaml";
@@ -876,7 +880,17 @@ impl Cell {
                         );
                     }
                 }
-                Expectation::Metric(metric) => metric.check(&filled).with_context(at)?,
+                Expectation::Metric(metric) => {
+                    metric.check(&filled).with_context(at)?;
+                    let name = metric.name.as_str();
+                    if let Some(held) = held_at.filter(|_| !COUNTED_AT_DECISION.contains(&name)) {
+                        bail!(
+                            "{}: `{name}` can move when a held request of step {held} is placed, \
+                             after the script's end: read it in an `until`",
+                            at()
+                        );
+                    }
+                }
             }
         }
         // A send that no entry reads would pass whatever its answers are.

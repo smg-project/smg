@@ -341,67 +341,62 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - The leader can release a stalled restore after 60 seconds.
 
-- An unsynced standby takes the lease two renew periods later than a synced one would, 2 seconds at the default timings.
-  So a synced standby that looks at the lease each renew period takes it first, when the leader goes silent or releases with no successor named.
+- At default lease settings, a synced standby leads within 4 s of the leader's death and an unsynced standby within 6 s.
+  These bounds assume the lease stops changing, the standby checks on time and the lease store responds without delay.
 
-- A standby's kept frame counts only for the take it came from, matched by holder and acquire stamp.
-  The one rule decides taking the lease first, serving reads and readiness.
-  Each frame of the replication stream states its sender's take.
+- The first check can take up to 1 s to see the last renewal.
+  The standby waits 3 s from that check, plus two renew periods (2 s) if unsynced.
+  It measures the wait between the ends of lease reads.
 
-- While a holder holds the lease, the take the lease records is that holder's.
-  After a lost record, it is the take this standby last read held.
-  After a release, it is that take where the release keeps its stamp, and none otherwise.
+- If the stream breaks when the leader dies, the 6 s bound applies.
+  Losing sync during the wait keeps the same first check as its starting point.
+  Regaining sync restores eligibility for the shorter wait.
 
-- A record with no holder, under a term below the one last read held, is a lost record, not a release.
+- A standby loses sync immediately when its leader requests a restore, the replication stream ends or the leader changes.
+  Cancellation, a stream timeout, a rejected event and an unreadable frame all end the stream.
 
-- That frame must also be within the sync bound of its first sight of the record.
-  The bound is the load poll interval, and never under 2 seconds.
+- To regain sync the standby must apply a complete snapshot and catch up to the head the leader reports.
+  A new stream after a break asks for a snapshot even under the same leader.
 
-- The leader's word to restore from a snapshot ends a standby's sync at once, as an event that does not land and a value it cannot read do.
-  A standby inside a restore is not synced until a frame leaves it at its leader's head.
+- The last frame at the head must be younger than the load poll interval, with a minimum bound of 2 s.
+  Reads and readiness check its age now.
+  The election checks the current frame against the first sight of the unchanged lease record.
 
-- A release keeps its take's stamp, so a release under a higher term it was told still counts.
-  A frame of another take proves nothing: an earlier holder's, or the same holder's before it took the lease again.
+- Each frame identifies the leader by holder, acquire stamp and term.
+  A partial identity or a change on the stream ends it.
+  A frame may arrive before the lease read that confirms it.
 
-- The first frame of a stream from another take forgets the kept frame, at the head or not.
+- An older leader sends none of those fields.
+  The standby uses the holder and term it dialed.
+  Seeing that holder take the lease again invalidates the old stream too.
 
-- A take read held since the frame's take ends the frame's count, even one of the same stamp.
-  A release whose stamp differs from the take last read held counts no frame.
+- Older leaders can also omit the log head.
+  With no reported head outstanding, an applied batch or a completed restore counts as caught up.
 
-- The gap: a take unseen between two reads is not told apart where its release keeps the stamp read last, or where its record is lost (#11642).
-  Such a take leads only a renew deadline after its write, past the next read, while reads succeed.
+- A release keeps the acquire stamp, even when the leader raises the term on release.
+  A matching release alone preserves a live stream's frame.
+  A missing record or a release below the last held term also leaves the last known holder as the reference.
 
-- After a failed read of the lease, or a release that keeps another stamp, no release or lost record counts a frame until a take is read held again.
-  So a synced standby waits the two renew periods, 2 seconds at the default timings.
+- A failed lease read, a holder under a regressed term or a release with another stamp invalidates the match.
+  A release or missing record cannot establish it again.
 
-- A leader that takes again and releases between two of a standby's reads leaves its new take unread.
-  A synced standby counts no frame for that release, and waits the two renew periods.
+- A standby can miss an acquisition between checks if its record disappears or its release carries the same stamp (#11642).
+  The lease alone cannot distinguish those cases.
 
-- A frame that states no take, from a leader of an older build, counts for every take of its holder.
-  After such a leader takes again, its earlier take's frame counts until the sync bound lapses.
+- A synced standby can take an ordinary release at its first check.
+  An unsynced standby waits two extra renew periods, including on a restart with no running leader.
+  A release that states a remaining wait adds it to both times.
 
-- A frame states its take whole: holder, stamp and term.
-  One that states a part of them is a value the standby cannot read, and ends its sync.
+- A matching `StepDown` nomination lets the named successor take the release immediately, even unsynced.
+  Other standbys that read the name check again after one renew period.
+  If unsynced, they wait two renew periods from their first sight of the release.
 
-- The frame is the one the standby holds at each read.
-  A frame of the recorded take counts whether it came before that read or after it.
+- The name must match the acquisition the standby last saw held and its release.
+  An older leader names no acquisition, so the standby checks the dialed holder and term.
+  An older standby binds the name by the dialed term.
 
-- The wait runs from the end of the read that first showed the record, and is checked at the end of each later read.
-
-- The successor a `StepDown` named takes at once, synced or not.
-  Another standby that read the name waits one renew period, then takes under the same rule as any other.
-
-- The name binds to the take its leader states it left, where that is the take the standby last read held.
-  A leader of an older build states none: the name binds to a take of the holder and term the standby dialed.
-
-- A standby of an older build reads the name and skips the take beside it: it binds by the dialed term.
-
-- With replication on, a replica that restarts with no running leader holds no frame, so it takes the lease two renew periods later than before.
-  That covers a crash restart of one replica, a clean stop and start, and two replicas restarted together.
-
-- A first start with no lease record, and a rolling update with a synced standby running, take as fast as before.
-
-- A replica that copies nothing from its leader waits no extra time, so with replication off every standby takes the lease as fast as a synced one.
+- A first start with no lease record incurs no extra wait for sync.
+  With replication off, the election never adds a wait for sync.
 
 ### Statuses
 
@@ -796,7 +791,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - `--spec-store` uses an existing directory with a lock and support for hard links.
   It runs with a process-local lease.
 
-- Startup loads the newest file, or starts with no spec in an empty store.
+- Startup loads the newest file that runs, or starts with no spec in an empty store.
   An empty store can report ready.
   Until the first apply its controller answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
 
@@ -806,7 +801,34 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - As a rule startup runs the newest file under the number in its name.
   It does so also where the host's store already runs that spec under a lower number.
-  Where the newest file does not run, the spec store is not bound, and no older file is tried.
+
+- Where newer files do not run, startup runs the newest one that does: so a spec an older build stored under a looser rule stops no start.
+  A file does not run where this build cannot parse it, or its validator refuses it.
+
+- Each refused file counts once in `smg_policy_spec_apply_total{result="rejected"}` and logs one `policy spec rejected` line with its number and reason.
+
+- `smg_grand_central_spec_store_refused` counts the refused files above the running spec, until an apply runs above them.
+  It is the series to alert on: the start counts its refusals before the first scrape, so the counter's rate shows none.
+
+- A file that cannot be read refuses the start, and no older file is tried: a fault of the storage never starts an older spec.
+  A link under a file's name is not followed, and only a regular file is read.
+
+- After the start, the running spec is the file it applied: its number, digest and bytes.
+  Where the host's store runs a higher number already, the start is refused.
+
+- A refused file stays on file, and the read call answers its bytes as stored.
+  Where this build cannot parse them, as for an unknown key, the answer has no digest and no mode.
+
+- The read call refuses a file over the size bound, by that bound.
+
+- The next apply takes a number above a refused file, and a rollback to it is refused with its reason.
+
+- Where no file runs, the spec store is not bound, and the refusal names the newest file and its reason.
+
+- Where a refused file holds the largest number a `u64` holds, no number is left: each change is refused as `no number is left`, its dry run too.
+  The running spec applied again is no change, and is answered, as is an audit that composes it again.
+
+- To go on from there, stop the controller and move that file out of the store: the next start numbers above the files left.
 
 **A generation the store refuses behind its write.**
 
@@ -814,13 +836,13 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The store tries to remove that file again before its next write.
 
-- A process that starts before that write reads it as a generation on file, and runs it if it is the newest.
+- A process that starts before that write reads it as a generation on file, and runs it if it is the newest that runs.
 
 ### Generation numbers
 
 - A zero or omitted number starts at 1 and increments on change.
   A file can claim a higher number.
-  Behind the largest number a `u64` holds, a change that states none is refused.
+  Behind the largest number a `u64` holds, a change that states none is refused as `no number is left`.
 
 - Enforce through the store takes the next number.
 

@@ -556,6 +556,7 @@ admissions:                          # at most 16
         uncached_tokens_per_minute:
         cached_tokens_per_minute:
         output_tokens_per_minute:
+        input_tokens_per_minute:
         burst_s: 60                  # 1 to 60; the seconds of each amount that a counter holds
         mode: count-only             # count-only | enforce
         refusal:                     # how the limit's refusal is answered
@@ -616,6 +617,7 @@ A limit is a budget for a minute:
 | `uncached_tokens_per_minute` | The budget in uncached input tokens, from 1 to 4294967295. | No budget of its own |
 | `cached_tokens_per_minute` | The budget in cached input tokens, from 1 to 4294967295. | No budget of its own |
 | `output_tokens_per_minute` | The budget in output tokens, from 1 to 4294967295. | No budget of its own |
+| `input_tokens_per_minute` | The budget in input tokens, cached or not, from 1 to 4294967295. | No budget of its own |
 | `burst_s` | The seconds of each amount that a limit's counter holds, from 1 to 60. | `60` |
 | `mode` | `count-only` judges and counts. `enforce` also refuses. | `count-only` |
 | `refusal` | The answer to a request that the limit refuses: a `status`, and `headers` added as written. | Status 429, no header |
@@ -830,10 +832,10 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - Under `sent.uncached_tokens` an end frees the request's real remainder, which can be less than its booked estimate: the room is then owed.
 
-- A limit states one amount at least, of the five.
+- A limit states one amount at least, of the six.
   A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.
 
-- A budget of one kind of token runs in a host's own process and under a controller: [the rate limit](rate-limit.md#three-kinds-of-tokens) says what each kind is.
+- A budget of one kind of token runs in a host's own process and under a controller: [the rate limit](rate-limit.md#kinds-of-tokens) says what each kind is.
 
 - A binding names an admission of the section: `admission: NAME`.
 
@@ -1709,6 +1711,20 @@ It also says what a decision does when the overload veto refuses every usable wo
 
 A binding with no block takes the defaults; a block reads as in `overload: { shed_when_all_vetoed: true }`.
 
+**The block needs the filter.**
+The decision's overload veto runs only in the `not-overloaded` filter.
+A block with `enabled` or `shed_when_all_vetoed` true asks for that veto.
+Such a spec is refused where a profile that can decide the binding's requests does not list the filter.
+
+Those profiles are the binding's own and its canary's.
+Under `override: allowed` they also include every profile the binding would load under as its own, since a request may name it.
+A shadow is not one, nor a profile the binding's plan or sessions rule refuses.
+So `overload: {}` needs the filter, while a binding with no block does not, though the engine treats the two alike.
+
+Fix such specs before upgrading: a gateway refuses to start from one, and a controller refuses a store whose newest generation holds one.
+A standby on the new build stops following a leader's generation that holds one.
+An older gateway under such a spec with `shed_when_all_vetoed: true` still shed a request at dispatch when its picked worker was overloaded.
+
 **No threshold in a spec.**
 The block names no threshold.
 A spec that names a number under `waiting_requests` or `token_usage` is refused when it is applied, by the field's path.
@@ -1909,7 +1925,7 @@ These rules hold where a store tells the session table of its workers, as a stan
 - The table records keys again once keys leave it: at the sweep after their `ttl_s` ends, or with a worker the table forgets.
 
 - Under a rule with no expiry, a key that holds no pin can also leave when its request pins none.
-  Such a request is shed, placed by a fallback with no pin, or refused at its commit by every target.
+  Such a request is shed, placed by a fallback with no pin, refused at its commit by every target, or released as a late decision.
 
 - The key stays where another request read it, or where a walk took its row out under its own request's decision.
   It then holds its room with no pin until a request of the key pins a worker.
@@ -3108,8 +3124,12 @@ Each role is one *side* of the plan, with a profile of its own.
 
 A single request passes over a binding of `pd-pair` or `epd`.
 A spec writes its `pd-pair` and `epd` bindings first.
-Behind one that asks a fact of the request, it writes one for the same models that asks none, ahead of the `single` binding.
+Behind one that asks a fact of the request, it writes one of the same plan, `overload` block and models that asks none, ahead of the `single` binding.
 A pair's request passes over no binding: it is declined where the first binding that matches it is of the `single` plan.
+
+A start warns where a `pd-pair` or `epd` binding stands behind a `single` binding that shares a model with it.
+It does not warn where a binding ahead of the `single` one takes those pairs first.
+Such a binding asks nothing of the request, and names every model of the `single` binding or of the pair's.
 
 A pair needs `pd-pair` or `epd`, and a request with encode items needs `epd`.
 

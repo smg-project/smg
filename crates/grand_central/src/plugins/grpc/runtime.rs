@@ -48,11 +48,8 @@ use crate::{
 /// own queue is in front of it.
 const OBSERVE_WINDOW: usize = 64;
 
-/// Frames one `Decide` stream holds unanswered at most, the hello's
-/// `max_in_flight`: a decision opens one frame per phase per bound set of
-/// the plugin and a pair plan opens both sides before either is read, so
-/// this is two bound sets on each of the four phases. A frame past it is
-/// not sent.
+/// Frames one `Decide` stream holds unanswered at most, the hello's `max_in_flight`; more are not
+/// sent. One per phase per bound set; a pair plan opens both sides before either is read, so 2x4.
 pub(crate) const WINDOW: usize = 8;
 
 /// How often the I/O thread stamps its witness while a frame is in flight.
@@ -62,21 +59,16 @@ const WITNESS_TICK: Duration = Duration::from_millis(1);
 /// runs at least this often. A longer gap is a stall, the host's.
 pub(crate) const PROMISE_MICROS: u64 = 4_000;
 
-/// How long a lane that failed leaves its plugin alone before a decision
-/// asks for the next stream, whatever the breaker is set to: a socket that
-/// refuses at once is dialled once a pause, never once a decision.
+/// How long a failed lane leaves its plugin alone before a decision asks for the next stream,
+/// whatever the breaker is set to: a socket that refuses at once is dialled once a pause.
 pub(crate) const RECONNECT_PAUSE: Duration = Duration::from_millis(100);
 
-/// How long an `Observe` call stands before its end shows the plugin was
-/// up: the end of such a call starts an outage and a streak anew, so each
-/// says its line again. It bounds the lines' rate, one a stand and a pause
-/// at worst (a plugin that holds each call just past it); two outages with
-/// less than a stand of standing between them are one line.
+/// How long an `Observe` call stands before its end shows the plugin was up and starts an outage
+/// and a streak anew ([`Said`]), which bounds the lines to one a stand and a pause at worst.
 const STAND: Duration = Duration::from_secs(60);
 
-/// The most bytes of the plugin's own words an error or a log line carries:
-/// an ack's reason and a status's message are the peer's, of any length
-/// the transport lets through.
+/// The most bytes of the plugin's own words an error or a log line carries: an ack's reason and
+/// a status's message are the peer's, of any length the transport lets through.
 const PEER_TEXT: usize = 256;
 
 /// `text` cut to [`PEER_TEXT`] bytes at a character's start; a cut text
@@ -178,17 +170,11 @@ impl Witness {
         self.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// Whether the I/O thread stalled while an answer was owed from `from`
-    /// to `until`: it has not run for longer than its promise at `until`,
-    /// or the last gap it closed crosses the two. The gap is exclusive at
-    /// both ends. Its first is the microsecond the thread last ran in: an
-    /// answer owed only until then met a running thread. Its second is the
-    /// microsecond the thread came back in: a frame that took flight then
-    /// waited on it for less than the witness's unit, and a later miss of
-    /// it is not the thread's. A frame whose own budget is no longer than
-    /// the promise is excused only where another frame's flight already
-    /// shows the thread stalled: alone it misses before the thread can be
-    /// seen late, and its miss is nobody's to say ([`Self::vouches_for`]).
+    /// Whether the I/O thread stalled while an answer was owed from `from` to `until`: it has not
+    /// run for longer than its promise at `until`, or the last gap it closed crosses the two, ends
+    /// exclusive (an answer owed only until its last run met a running thread; one owed from its
+    /// return waited under a unit, its miss not the thread's). A frame whose budget is within
+    /// the promise is excused only where another's flight shows the stall ([`Self::vouches_for`]).
     fn stalled_between(&self, from: Instant, until: Instant) -> bool {
         let (from, until) = (self.micros(from), self.micros(until));
         if until.saturating_sub(self.ran.load(Ordering::Relaxed)) > PROMISE_MICROS {
@@ -277,9 +263,8 @@ struct Stand {
     fixed: u32,
     /// How many settled streams stand on it: with none the version is free.
     standing: usize,
-    /// The settles that fixed a version, the last one with them. A stream
-    /// that settles where none stands and ends between two looks of the
-    /// events task shows in this count alone.
+    /// The settles that fixed a version, the last one with them: a stream that settles where none
+    /// stands and ends between two looks of the events task shows in this count alone.
     settles: u64,
 }
 
@@ -857,10 +842,9 @@ impl Runtime {
     ) -> Result<Arc<Self>, io::Error> {
         let (commands, rx) = mpsc::unbounded_channel();
         let witness = Arc::new(Witness::new());
-        // The I/O thread builds its event loop and says how that went before
-        // the constructor returns: a host that cannot build one reads the
-        // error where it asked. The thread's closure owns no loop, so a
-        // thread that cannot start drops nothing that blocks on the caller.
+        // The I/O thread says whether its event loop built before the constructor returns, so a
+        // host that cannot build one reads the error where it asked. The closure owns no loop, so
+        // a thread that cannot start drops nothing that blocks on the caller.
         let (built, building) = sync_channel(1);
         let io = thread::Builder::new()
             .name("smg-policy-grpc".to_owned())
@@ -990,10 +974,9 @@ async fn run_commands(
                 None => break,
             },
             Some(ended) = streams.join_next() => {
-                // A stream's task ends by returning. One that panicked did
-                // so in the host's own code (the clock a build handed the
-                // runtime); its lane's state had moved, so the stream is
-                // asked for again, and this line says what happened.
+                // A stream's task ends by returning; one that panicked did so in the host's
+                // own code (the clock a build handed the runtime). Its lane's state had moved,
+                // so the stream is asked for again, and this line says what happened.
                 if let Some(error) = ended.err().filter(tokio::task::JoinError::is_panic) {
                     tracing::error!(%error, "a plugin stream's task panicked");
                 }
@@ -1251,19 +1234,15 @@ where
     let Some(mut queue) = lane.queue.lock().take() else {
         return;
     };
-    // The events sent, one count for this load of the plugin. An event's
-    // number is that count plus the highest count of refusals an event has
-    // carried: both only grow, so a number never goes down, on one stream or
-    // across two, and a gap is what the plugin lost.
+    // The events sent, one count for this load of the plugin. An event's number is that count
+    // plus the highest count of refusals an event has carried: both only grow, so a number never
+    // goes down, on one stream or across two, and a gap is what the plugin lost.
     let mut sent = 0_u64;
     // The refusals the events carried, the highest so far.
     let mut lost = 0_u64;
-    // A turn that panicked did so in the host's own code (the plugin's
-    // telling of a failure). The queue, the counts and the lines said are
-    // held here, outside the turn: the events raised meanwhile wait in the
-    // queue, the numbers go on, a line said stays said, and the stream is
-    // asked for again a pause later. No decision asks for this stream, as
-    // one does for a `Decide` stream.
+    // The queue, counts and lines said live outside the turn, which panics only in the host's
+    // own code (the plugin's telling of a failure): events wait in the queue, numbers go on, a
+    // line said stays said, and the stream is asked for again a pause later (no decision asks).
     let mut said = Said::default();
     // The event a turn took and could not write: the next turn to find room
     // writes it first, in the same call or the next.
@@ -1329,17 +1308,11 @@ async fn open_observe(
     Ok((call, tx))
 }
 
-/// The `Observe` calls of one plugin, each opened when the one before it
-/// ended, until the plugin is dropped. A call names the version the
-/// plugin's `Decide` streams last fixed: none opens before one has settled
-/// (the events wait in the queue), and a call lives under the version it
-/// named until a settle fixes another, when it is ended and the next names
-/// that one. With no stream standing the last version holds, so a call that
-/// ends is opened again under it. A word that version has no kind for ends
-/// the call that takes it then: the word is kept, the events behind it
-/// wait in the queue, and the next call opens once a stream stands, the
-/// version fixed carries the word, or a stream has settled since the word
-/// was kept, though it has ended.
+/// The `Observe` calls of one plugin, each opened when the one before ended, until the plugin is
+/// dropped. A call names the version the plugin's `Decide` streams last fixed (none opens before
+/// a settle) and ends when a settle fixes another; with no stream standing, an ended call reopens
+/// under the last. A word that version has no kind for ends the call that takes it then, and is
+/// kept: the next opens once a stream stands, the fixed version carries it, or one settled since.
 async fn observe_streams<O, F, C, T>(
     lane: &ObserveLane,
     queue: &mut mpsc::Receiver<proto::ObserveRequest>,
@@ -1359,11 +1332,9 @@ async fn observe_streams<O, F, C, T>(
         if lane.events.strong_count() == 0 {
             return;
         }
-        // The wait for the first settle is cut each frame: the plugin may
-        // have been dropped meanwhile. A word kept waits the same way, for
-        // a stream that stands, a version fixed that carries it, or a
-        // settle since it was kept: a stream that settled and ended says
-        // what becomes of the word as one that stands does.
+        // The wait is cut each frame: the plugin may have been dropped meanwhile. A kept word
+        // waits for a stream that stands, a fixed version that carries it, or a settle since it
+        // was kept: a stream that settled and ended decides the word as a standing one does.
         let (since, under) = kept
             .as_ref()
             .map_or((0, 0), |kept| (carried_since(&kept.word), kept.settles));
@@ -1445,9 +1416,8 @@ struct Requests<'a> {
     version: u32,
     /// The plugin's version, as its `Decide` streams stand on it.
     spoken: &'a Spoken,
-    /// The event a turn took and could not write, in this call or the one
-    /// before: the next turn to find room writes it first, or keeps it in
-    /// turn.
+    /// The event a turn took and could not write, in this call or the one before: the next turn
+    /// to find room writes it first, or keeps it in turn.
     kept: &'a mut Option<Kept>,
 }
 
@@ -1466,10 +1436,8 @@ struct Kept {
 enum Turn {
     /// The plugin was dropped: its queue closed.
     Dropped,
-    /// The host ended the call for the next one: a settle fixed another
-    /// version than it named, or it took a word it cannot carry while no
-    /// stream stood on its version. `stood` says whether it had stood
-    /// [`STAND`] or longer.
+    /// The host ended the call for the next: a settle fixed another version, or it took a word
+    /// it cannot carry while no stream stood on its version. `stood`: it ran [`STAND`] or longer.
     Moved { stood: bool },
     /// The call ended with its plugin loaded.
     Ended(Ended),
@@ -1500,17 +1468,11 @@ enum Found {
     Closed,
 }
 
-/// One `Observe` call until it ends, the queue's events forwarded into it,
-/// the word kept from the call before ahead of them. The host ends it for
-/// the next call in two cases: `moved`, a settle fixed another version than
-/// the call named; or the call took a word it cannot carry while no stream
-/// stood on its version, and the word is kept.
-///
-/// A call's end shows on two sides, and the select takes either first: the
-/// call's own outcome, or a turn that finds the call's receiver gone as it
-/// asks for the stream's room. A turn that saw the end first waits for the
-/// outcome, no longer than `frame`, so the same end is said from either
-/// side; the end is dated where it was first seen.
+/// One `Observe` call until it ends, the queue's events forwarded after the word kept from the call
+/// before. The host ends it for the next call when `moved` (a settle fixed another version) or
+/// when it takes a word it cannot carry while no stream stands on its version (the word is kept).
+/// Its end shows by its outcome or by a turn finding its receiver gone; that turn waits up to
+/// `frame` for the outcome, so the same end is said from either side, dated where first seen.
 async fn forward<C, T, M>(
     call: C,
     requests: Requests<'_>,
@@ -1534,15 +1496,9 @@ where
     tokio::pin!(moved);
     let opened = tokio::time::Instant::now();
     let (outcome, at) = loop {
-        // One event: the word kept first, then the queue's next. It is
-        // judged as it is taken, room or none: a word the call's version
-        // has no kind for does not wait behind a full window. Any other
-        // event needs the stream's room. With room at hand it is written
-        // at once. With none it rests in the task's keep, unnumbered, so a
-        // turn cut short there, by a move or by the call's end, leaves it
-        // for the next call. The wait for room is cut each frame, as the
-        // wait for a settle is: a plugin dropped while its call's window
-        // is full is read at the cut, and its task ends with it.
+        // One event, the kept word first. A word the call's version has no kind for is judged
+        // before room, so it does not wait behind a full window. Without room an event is kept,
+        // unnumbered, for the next turn with room; that wait is cut each frame to see a drop.
         let send = async {
             let (mut event, under) = match kept.take() {
                 Some(kept) => (kept.word, Some(kept.settles)),
@@ -1556,15 +1512,9 @@ where
                     .event
                     .as_ref()
                     .is_some_and(|event| view::since(event) > version);
-                // A word the call's version has no kind for is not written
-                // and takes no number. While a stream stands on that
-                // version no stream of the plugin hears the word: it is let
-                // go, and the refusals it carried still count. So is a word
-                // kept since before a settle that fixed that version, though
-                // the stream has ended: the settle said what becomes of it.
-                // Otherwise the version is free or has moved: the word is
-                // kept, and the call that opens next writes it first. One
-                // reading judges the word and dates its keeping.
+                // Not written, unnumbered. Let go, refusals counted, if a stream stands on this
+                // version (none of the plugin's hears it) or settled on it since it was kept; else
+                // kept for the next call to write first. One reading judges it and dates the keep.
                 if newer {
                     let stand = spoken.stand();
                     let fixed = stand.fixed == version;

@@ -232,7 +232,7 @@ async fn a_bad_edit_is_counted_rejected_and_the_spec_in_force_decides_on() {
 fn spec_saying(pick: &str, pairing: &str, enabled: bool) -> String {
     let block = format!("    overload: {{ enabled: {enabled} }}\n");
     format!(
-        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: {pick}\
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy, not-overloaded]\n    pick: {pick}\
          \nplans:\n  pd-pair: {{ pairing: {pairing} }}\nbindings:\n  - match: {{ model: \"*\" }}\
          \n    plan: pd-pair\n    profile: {{ prefill: default, decode: default }}\n\
          {block}  - match: {{ model: \"*\" }}\n    profile: default\n{block}"

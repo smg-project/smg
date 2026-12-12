@@ -88,7 +88,7 @@ One keeps every pick or shed that is counted.
 ## The service's metrics
 
 The admin `/metrics` endpoint exports the following series.
-A spec source adds the three spec series.
+A spec source adds the four spec series.
 
 | Metric | What it measures |
 |---|---|
@@ -107,6 +107,7 @@ A spec source adds the three spec series.
 | `smg_policy_spec_generation` | Standing spec generation, as a gauge's float: exact up to 2^53. |
 | `smg_policy_spec_apply_total` | Applies by `result` (`applied` or `rejected`). |
 | `smg_grand_central_spec_file_differs` | 1 while this replica's standby is synced, no restore without a generation stands, and its spec file differs from the generation it runs: another digest or `generation` line. 0 otherwise. |
+| `smg_grand_central_spec_store_refused` | Generations on file in a spec store above the spec the controller runs: ones its start refused, until an apply runs above them. 0 otherwise. |
 | `smg_grand_central_decide_busy_total` | Busy answers by wire `reason`. |
 | `smg_grand_central_decide_no_decision_total` | Unspecified Busy by `cause` (`fault`, `pair_side`, `prompt_text`, `decider_gone`, `lease_ids_spent`, `document_awaited`, or `no_member`). `no_member`: a side issued on a worker whose slot neither the decision's world nor the store's lookup names. |
 | `smg_grand_central_decide_hashes_cut_total` | Requests that reached a decision with a hash list longer than the generation reads. |
@@ -114,6 +115,7 @@ A spec source adds the three spec series.
 | `smg_grand_central_decide_asked_again_total` | Requests whose `again` mark the decider acted on, by `earlier_lease` (`none` or `ended`). |
 | `smg_grand_central_decide_candidates_undialed_total` | Candidates removed by the asking gateway's wire constraints. |
 | `smg_grand_central_decide_budget_outlasted_total` | Decisions cut at the final decision check because the budget or dispatch span was too short. |
+| `smg_grand_central_decide_seconds` | Histogram from receipt to the decider's last clock read before answering, by `outcome`. It excludes early stream refusals, including a full queue. The stream may send a `decision` as `Busy`. |
 | `smg_grand_central_members_outside_list` | Members whose runtime family or zone a configured list does not hold, by `list`: `engines` for `view.runtimes`, or `zones`. A member that names none is not counted. |
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
@@ -134,6 +136,12 @@ This is the series a gateway publishes for its own probes, under the same name, 
 
 - A probe is not counted when its worker left before the outcome came back.
   The count names a worker's type by the worker, and adds no label value a gateway does not write.
+
+**`smg_grand_central_decide_seconds`.**
+The histogram includes queue time and has bounds from 10 µs to 100 ms.
+The decider's answer sets `outcome` to `decision` or `busy`.
+The stream can answer `Busy` before a request reaches a decider or replace a decision if the term or dispatch check fails.
+Both kinds of `Busy` increase `smg_grand_central_decide_busy_total` without increasing the histogram's `busy` count.
 
 **`smg_grand_central_decide_no_decision_total`.**
 Its `document_awaited` counts the requests of a controller that holds no spec.
@@ -564,7 +572,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
 
 - `amount` names the first amount that had no room, under `refused` and `would-refuse`.
-  It is `requests`, `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`.
+  It is `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`.
 
 - Each of those two results has a row for each amount that the limit states or has counted, and their sum is the result's count.
   Any other result's row bears no label.

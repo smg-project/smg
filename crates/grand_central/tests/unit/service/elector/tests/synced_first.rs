@@ -44,15 +44,37 @@ fn a_synced_standby_takes_a_silent_leaders_lease_first_in_every_order() {
                 let taker = steps.into_iter().find_map(|(at, out_of_sync)| {
                     let elector = if out_of_sync { &mut c } else { &mut b };
                     let tick = elector.tick(at).expect("a step");
-                    matches!(tick, TickOutcome::Acquired { .. }).then_some(out_of_sync)
+                    matches!(tick, TickOutcome::Acquired { .. }).then_some((out_of_sync, at - t0))
                 });
                 assert_eq!(
                     taker,
-                    Some(false),
+                    Some((false, tenth * synced_phase + 3 * S)),
                     "phases {synced_phase}/{unsynced_phase} tenths, out of sync first: {unsynced_first}"
                 );
             }
         }
+    }
+}
+
+#[test]
+fn failover_from_the_last_renewal_takes_at_most_four_seconds_synced_and_six_unsynced() {
+    for (unsynced, bound) in [(false, 4 * S), (true, 6 * S)] {
+        let lease = MemoryLease::new();
+        let died = Instant::now() + AHEAD;
+        candidate(&lease, "a@host:1").lead_at(died);
+        let mut b = standby(&lease, "b@host:2", unsynced, settings());
+        let first = died + settings().renew_period;
+        assert!(following(
+            b.tick(first).expect("first sight of the last renewal")
+        ));
+        let before = died + bound - Duration::from_micros(1);
+        assert!(following(b.tick(before).expect("still waiting")));
+        assert_eq!(
+            b.tick(died + bound).expect("take at the bound"),
+            TickOutcome::Acquired { term: 2 }
+        );
+        assert_eq!(b.fence().leader_term(died + bound), Some(2));
+        assert_eq!(b.took_unsynced(), unsynced);
     }
 }
 

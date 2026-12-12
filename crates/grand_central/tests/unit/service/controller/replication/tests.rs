@@ -1592,10 +1592,10 @@ fn a_take_the_log_rejects_admits_no_feed_and_syncs_no_standby() {
         holder: IDENTITY.to_owned(),
         stamp,
     };
-    writer.follow_take(&of(frame.acquired_at_micros));
+    writer.follow_take(&of(frame.acquired_at_micros), frame.acquired_term);
     writer.applied(again);
-    lag.tell(Some(&of(real)));
+    lag.tell(Some((&of(real), 3)));
     assert!(!lag.unsynced_at(again));
-    lag.tell(Some(&of(refused)));
+    lag.tell(Some((&of(refused), 2)));
     assert!(lag.unsynced_at(again), "the rejected take");
 }

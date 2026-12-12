@@ -290,7 +290,7 @@ fn the_look_finds_room_exactly_where_the_charge_does() {
     let (mut with_room, mut without) = (0, 0);
     for (requests, tokens) in [(Some(3), None), (None, Some(20)), (Some(3), Some(20))] {
         // At a share of a half: a request and a half, and ten tokens.
-        let budget = Budget::of([requests, tokens, None, None, None], 0.5);
+        let budget = Budget::of([requests, tokens, None, None, None, None], 0.5);
         for halves in 0..=4_u32 {
             for quarters in 0..=44_u32 {
                 for asked in [0.0, 0.25, 1.0, 9.75, 10.0, 10.25] {

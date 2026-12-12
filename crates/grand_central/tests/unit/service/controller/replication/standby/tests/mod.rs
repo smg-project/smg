@@ -58,6 +58,10 @@ impl Lag {
 }
 
 impl LagWriter {
+    pub(in crate::service::controller) fn follow_take(&self, take: &Take, term: u64) {
+        self.set_stream(Some((take.clone(), term)));
+    }
+
     /// A case's lag whose frames count for every reader: the take the lease
     /// records is the one its frames come from.
     pub(in crate::service::controller) fn of_one_take(&self) {
@@ -65,8 +69,8 @@ impl LagWriter {
             holder: "leader@case".to_owned(),
             stamp: 1,
         };
-        *self.lag.lease.lock() = Some(take.clone());
-        self.follow_take(&take);
+        self.lag.takes.lock().lease = Some((take.clone(), 1));
+        self.follow_take(&take, 1);
     }
 
     /// The lag this writer writes. The cases of a standby read the count of

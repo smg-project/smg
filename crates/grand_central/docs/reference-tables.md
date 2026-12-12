@@ -131,7 +131,7 @@ Time on a ticket between two asks does not count.
 The overload refusal's 503 carries `worker_overload_protection_shed`.
 
 To keep a pair's request from the 501, a spec writes its `pd-pair` and `epd` bindings first.
-Behind one that asks a fact of the request, it writes one for the same models that asks none, ahead of the `single` binding.
+Behind one that asks a fact of the request, it writes one of the same plan, `overload` block and models that asks none, ahead of the `single` binding.
 
 [How a decision works](how-a-decision-works.md#the-three-outcomes) has the gateway's answers to the other refusals.
 

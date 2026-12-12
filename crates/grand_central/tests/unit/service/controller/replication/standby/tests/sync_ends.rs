@@ -1,48 +1,45 @@
-//! What a stream leaves of a standby's sync: the first batch that shows the
-//! standby holds less than its leader ends it, and a frame at the head starts it again.
+//! A standby loses its sync as soon as its stream or leader changes or a restore starts.
 
 use std::sync::atomic::AtomicBool;
 
 use super::{
-    lag::{standby_reading, take},
+    lag::{standby_reading_stream, take},
     stream::{heartbeat, resync, standing_by, worded, Bed, FIVE},
+    takes::take_of,
     *,
 };
-use crate::service::elector::MemoryLease;
+use crate::service::{controller::replication::MESSAGE_BYTES, elector::MemoryLease};
 
-/// What a leader's stream says behind a frame that left its standby at the head.
 #[derive(Clone, Copy, Debug)]
-enum Says {
-    NothingMore,
+enum End {
+    Eof,
+    Transport,
+    Deposed,
+    UnreadMessage,
+    Oversized,
     EventPastAGap,
     UnreadEvent,
     EventsBesideTheWord,
     PartBesideTheWord,
     TheWord,
-    /// The word, then a heartbeat where a part is owed.
     NoPartBehindTheWord,
-    /// The word and the first of its snapshot's two parts.
     TheWordAndOnePart,
-    /// The same, then the word again.
     TheWordAgain,
-    /// The word and a snapshot of an older term: the word ends the sync, not the refusal (#11909).
-    ASnapshotItsLogRefuses,
-    /// The word and its snapshot whole, which leaves the standby at the head.
-    TheWholeSnapshot,
+    RefusedSnapshot,
+    WholeSnapshot,
 }
 
-/// What the stream's end does next, and whether the standby holds a frame that counts behind it.
-async fn left_by(says: Says) -> (Next, bool) {
+async fn next_after(end: End) -> Next {
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (_elector, standing, standby) = standing_by(&bed, 3 * FIVE);
     let leader = led();
-    if matches!(says, Says::ASnapshotItsLogRefuses) {
+    if matches!(end, End::RefusedSnapshot) {
         leader.0.set_term(9);
     }
-    let now = Instant::now();
+    let lag = standby.lag.lag();
+    let now = lag.origin;
     follow(&standby.follower, &leader.1, now);
     let place = standby.follower.place();
-    // The leader writes on: its last event is past a gap, its snapshot two parts.
     a_page_and_one(&leader.0);
     let past = batch(&entries(&leader.1, place).pop().expect("the leader wrote"));
     let unread = proto::ReplicationBatch {
@@ -53,222 +50,422 @@ async fn left_by(says: Says) -> (Next, bool) {
         snapshot: Some(proto::ReplicationSnapshot::default()),
         ..resync()
     };
-    let word_and = |parts: Vec<proto::ReplicationBatch>| [vec![resync()], parts].concat();
-    // The batches, and whether the stream stands behind them: the case breaks one that does.
-    let (batches, stands) = match says {
-        Says::NothingMore => (Vec::new(), true),
-        Says::EventPastAGap => (vec![past], false),
-        Says::UnreadEvent => (vec![unread], false),
-        Says::EventsBesideTheWord => (vec![worded(&past)], false),
-        Says::PartBesideTheWord => (vec![part], false),
-        Says::TheWord => (vec![resync()], true),
-        Says::NoPartBehindTheWord => (vec![resync(), heartbeat(place)], false),
-        Says::TheWordAndOnePart => (word_and(vec![snapshot(&leader, now).remove(0)]), true),
-        Says::TheWordAgain => {
-            let first = snapshot(&leader, now).remove(0);
-            (word_and(vec![first, resync()]), true)
-        }
-        Says::ASnapshotItsLogRefuses => (word_and(snapshot(&led(), now)), false),
-        Says::TheWholeSnapshot => (word_and(snapshot(&leader, now)), true),
-    };
     standing.send_replace(bed.holds("leader-1", 1));
     let named = standby.shared.leader_elsewhere();
     let applied = AtomicBool::new(false);
-    let mut turns = standby.lag.lag().turns();
-    let held = || standby.shared.sync(Instant::now()).is_some();
+    let mut turns = lag.turns();
     let script = async {
         let mut opened = bed.opened().await;
         assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
-        // A heartbeat that states no head: the standby reads synced.
-        let _ = turns.borrow_and_update();
-        opened.says(proto::ReplicationBatch::default()).await;
-        let turned = timeout(FIVE, turns.changed()).await;
-        assert!(matches!(turned, Ok(Ok(()))), "the heartbeat's turn");
-        assert!(held(), "at the heartbeat");
-        for batch in batches {
-            opened.says(batch).await;
+        opened.says(heartbeat(place)).await;
+        timeout(FIVE, turns.changed())
+            .await
+            .expect("heartbeat")
+            .expect("live lag");
+        assert!(lag.synced(now), "{end:?} starts synced");
+        match end {
+            End::Eof => {}
+            End::Transport => opened.refuses(Status::unavailable("gone")).await,
+            End::Deposed => opened.refuses(Status::aborted("deposed")).await,
+            End::UnreadMessage => opened.refuses(Status::internal("decode error")).await,
+            End::Oversized => {
+                opened
+                    .says(proto::ReplicationBatch {
+                        acquired_by: "x".repeat(MESSAGE_BYTES),
+                        acquired_at_micros: 7,
+                        acquired_term: 1,
+                        ..heartbeat(place)
+                    })
+                    .await;
+            }
+            End::EventPastAGap => opened.says(past).await,
+            End::UnreadEvent => opened.says(unread).await,
+            End::EventsBesideTheWord => opened.says(worded(&past)).await,
+            End::PartBesideTheWord => opened.says(part).await,
+            End::TheWord
+            | End::NoPartBehindTheWord
+            | End::TheWordAndOnePart
+            | End::TheWordAgain
+            | End::RefusedSnapshot
+            | End::WholeSnapshot => {
+                opened.says(resync()).await;
+                timeout(FIVE, turns.changed())
+                    .await
+                    .expect("the word alone ends sync")
+                    .expect("live lag");
+                assert!(lag.unsynced_at(now), "{end:?} before the first part");
+                let parts = match end {
+                    End::TheWord => Vec::new(),
+                    End::NoPartBehindTheWord => vec![heartbeat(place)],
+                    End::TheWordAndOnePart => vec![snapshot(&leader, now).remove(0)],
+                    End::TheWordAgain => vec![snapshot(&leader, now).remove(0), resync()],
+                    End::RefusedSnapshot => snapshot(&led(), now),
+                    End::WholeSnapshot => snapshot(&leader, now),
+                    _ => panic!("no restore for {end:?}"),
+                };
+                for part in parts {
+                    opened.says(part).await;
+                }
+                if matches!(end, End::WholeSnapshot) {
+                    assert!(matches!(opened.frame().await, Some(Frame::Ack(_))));
+                    assert!(lag.synced(now), "restored at the head on the live stream");
+                }
+            }
         }
-        if stands {
-            opened.refuses(Status::unavailable("gone")).await;
-        }
-        opened
     };
-    let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
-    (ended.next, held())
-}
-
-/// The rule, every case: the leader's word, an event that does not land and an unread value end it.
-#[tokio::test]
-async fn a_sync_ends_at_the_first_batch_that_shows_the_standby_holds_less_than_its_leader() {
-    use Says::*;
-    let table = [
-        (NothingMore, Next::Wait, true),
-        (EventPastAGap, Next::Join, false),
-        (UnreadEvent, Next::Wait, false),
-        (EventsBesideTheWord, Next::Wait, false),
-        (PartBesideTheWord, Next::Wait, false),
-        (TheWord, Next::Wait, false),
-        (NoPartBehindTheWord, Next::Wait, false),
-        (TheWordAndOnePart, Next::Wait, false),
-        (TheWordAgain, Next::Wait, false),
-        (ASnapshotItsLogRefuses, Next::Lease, false),
-        (TheWholeSnapshot, Next::Wait, true),
-    ];
-    let mut wrong = Vec::new();
-    for (says, next, synced) in table {
-        let got = left_by(says).await;
-        if got != (next, synced) {
-            wrong.push(format!("{says:?}: {got:?}, want {:?}", (next, synced)));
-        }
+    let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
+    let status = match end {
+        End::Transport => Some(Code::Unavailable),
+        End::Deposed => Some(Code::Aborted),
+        End::UnreadMessage => Some(Code::Internal),
+        End::Oversized => Some(Code::OutOfRange),
+        _ => None,
+    };
+    if let Some(code) = status {
+        let why = ended.why.as_deref().expect("stream status");
+        assert!(why.starts_with(&format!("{code:?}: ")), "{end:?}: {why}");
     }
-    assert!(wrong.is_empty(), "(the next step, synced): {wrong:#?}");
+    let starts = 1 + u64::from(matches!(end, End::WholeSnapshot));
+    assert_eq!(*lag.syncs().borrow(), starts, "{end:?} started a sync");
+    assert!(standby.shared.sync(now).is_none(), "{end:?} kept a frame");
+    assert!(lag.unsynced_at(now), "{end:?} kept election priority");
+    assert!(lag.heard().is_some(), "{end:?} lost the probe seed");
+    ended.next
 }
 
-/// Whether a stream's first frame, at the head, states its take's holder, stamp and term.
-type States = (bool, bool, bool);
+#[tokio::test]
+async fn a_sync_ends_at_the_restore_request_or_the_end_of_the_stream() {
+    use End::*;
+    for (end, next) in [
+        (Eof, Next::Wait),
+        (Transport, Next::Wait),
+        (Deposed, Next::Lease),
+        (UnreadMessage, Next::Wait),
+        (Oversized, Next::Wait),
+        (EventPastAGap, Next::Join),
+        (UnreadEvent, Next::Wait),
+        (EventsBesideTheWord, Next::Wait),
+        (PartBesideTheWord, Next::Wait),
+        (TheWord, Next::Wait),
+        (NoPartBehindTheWord, Next::Wait),
+        (TheWordAndOnePart, Next::Wait),
+        (TheWordAgain, Next::Wait),
+        (RefusedSnapshot, Next::Lease),
+        (WholeSnapshot, Next::Wait),
+    ] {
+        assert_eq!(next_after(end).await, next, "{end:?}");
+    }
+}
 
-/// Whether that frame counts for the take it states, and for another take of the dialled holder.
-async fn counted(states: States) -> (bool, bool) {
+#[tokio::test]
+async fn cancelling_a_live_stream_ends_its_sync_even_if_the_lease_still_matches() {
     let mut bed = Bed::new().await;
-    // A stream left standing ends inside the sync bound: its frame is read while it would count.
-    let (_elector, standing, standby) = standing_by(&bed, Duration::from_secs(1));
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
     standing.send_replace(bed.holds("leader-1", 1));
     let named = standby.shared.leader_elsewhere();
-    let holder = format!("leader-1@{}", bed.addr);
-    let (by, at, under) = states;
-    let frame = proto::ReplicationBatch {
-        acquired_by: if by { holder.clone() } else { String::new() },
-        acquired_at_micros: if at { 7 } else { 0 },
-        acquired_term: u64::from(under),
-        ..proto::ReplicationBatch::default()
-    };
+    let lag = standby.lag.lag();
+    let mut turns = lag.turns();
     let applied = AtomicBool::new(false);
     let script = async {
         let mut opened = bed.opened().await;
         assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
-        opened.says(frame).await;
-        // A part of a take ends the stream there: the case breaks one that stands.
-        if by == at && at == under {
-            opened.refuses(Status::unavailable("gone")).await;
-        }
+        opened.says(proto::ReplicationBatch::default()).await;
+        timeout(FIVE, turns.changed())
+            .await
+            .expect("heartbeat")
+            .expect("live lag");
+        assert!(lag.synced(lag.origin));
         opened
     };
-    let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
-    assert_eq!(ended.next, Next::Wait);
-    let lag = standby.lag.lag();
-    let counts = |stamp| {
-        lag.tell(Some(&take(&holder, stamp)));
-        !lag.unsynced_at(Instant::now())
+    let mut opened = tokio::select! {
+        opened = script => opened,
+        _ = standby.stream(&named, &applied) => panic!("the stream ended before cancellation"),
     };
-    (counts(7), counts(8))
+    assert!(lag.unsynced_at(lag.origin));
+    standby.lag.applied(lag.origin);
+    assert!(
+        lag.unsynced_at(lag.origin),
+        "the stream can no longer publish"
+    );
+    assert_eq!(opened.frame().await, None);
 }
 
-/// A take is read off a frame whole, or as none stated: a part of one counts for no take.
-#[tokio::test]
-async fn a_frame_counts_for_the_take_it_states_whole_or_as_dialled_where_it_states_none() {
-    let (yes, no) = (true, false);
-    let table = [
-        // An older build's leader: every take of the dialled holder.
-        ((no, no, no), (yes, yes)),
-        ((yes, yes, yes), (yes, no)),
-        ((no, yes, yes), (no, no)),
-        ((yes, no, yes), (no, no)),
-        ((yes, yes, no), (no, no)),
-        ((yes, no, no), (no, no)),
-        ((no, yes, no), (no, no)),
-        ((no, no, yes), (no, no)),
-    ];
-    let mut wrong = Vec::new();
-    for (states, want) in table {
-        let got = counted(states).await;
-        if got != want {
-            wrong.push(format!("{states:?}: {got:?}, want {want:?}"));
+#[test]
+fn a_change_of_leader_ends_sync_even_if_the_old_lease_returns_before_the_stream_turns() {
+    let a = take("a", 7);
+    for next in [take("b", 7), take("a", 8)] {
+        for frame in [a.clone(), take("a", 0)] {
+            let (writer, lag) = Lag::new(FIVE);
+            writer.follow();
+            lag.tell(Some((&a, 1)));
+            writer.follow_take(&frame, 1);
+            writer.applied(lag.origin);
+            assert!(lag.synced(lag.origin));
+            lag.tell(Some((&next, 1)));
+            assert!(lag.unsynced_at(lag.origin), "{frame:?} to {next:?}");
+            lag.tell(Some((&a, 1)));
+            assert!(
+                lag.unsynced_at(lag.origin),
+                "the lease alone revived {frame:?}"
+            );
+            let late = lag.origin + Duration::from_secs(1);
+            writer.applied(late);
+            assert!(lag.unsynced_at(late), "a late frame revived {frame:?}");
+            assert_eq!(lag.heard(), Some(lag.origin), "the last valid frame");
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "(holder, stamp, term): (its take, another): {wrong:#?}"
-    );
 }
 
-/// A stream's first frame, short of its head, ends the sync only where another take sends it.
 #[tokio::test]
-async fn a_first_frame_of_another_take_ends_the_sync_kept_from_the_take_before() {
-    let mut kept = Vec::new();
-    for stamp in [7, 8] {
-        let mut bed = Bed::new().await;
-        let (_elector, standing, standby) = standing_by(&bed, FIVE);
-        standing.send_replace(bed.holds("leader-1", 1));
-        let named = standby.shared.leader_elsewhere();
-        let holder = format!("leader-1@{}", bed.addr);
-        let lag = Arc::clone(standby.lag.lag());
-        lag.tell(Some(&take(&holder, 7)));
-        let applied = AtomicBool::new(false);
-        // Take 7's frame at the head; then a stream of `stamp`'s take, inside a replay.
-        for (stamp, head_seq) in [(7, 0), (stamp, 9)] {
+async fn a_first_frame_delayed_past_a_retake_must_identify_the_new_acquisition() {
+    let mut bed = Bed::new().await;
+    for (term, stamp) in [(2, 7), (1, 8)] {
+        for stated in [None, Some((1, 7)), Some((term, stamp))] {
+            let current = stated == Some((term, stamp));
+            let (_elector, standing, standby) = standing_by(&bed, FIVE);
+            let first = bed.holds("leader-1", 1);
+            let held = take(&first.holder, 7);
+            standing.send_replace(first);
+            let dialed = standby.shared.leader_elsewhere();
+            let lag = standby.lag.lag();
+            lag.tell(Some((&held, 1)));
+            let leader = led();
+            follow(&standby.follower, &leader.1, lag.origin);
+            let place = standby.follower.place();
+            leader.0.upsert(facts("http://b:8000", 1));
+            let mut frame = batch(&entries(&leader.1, place)[0]);
+            if let Some((under, at)) = stated {
+                frame.acquired_by.clone_from(&held.holder);
+                frame.acquired_at_micros = at;
+                frame.acquired_term = under;
+            }
+            let applied = AtomicBool::new(false);
             let script = async {
                 let mut opened = bed.opened().await;
                 assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
-                let frame = proto::ReplicationBatch {
-                    acquired_by: holder.clone(),
-                    acquired_at_micros: stamp,
-                    acquired_term: 1,
-                    head_seq,
-                    ..proto::ReplicationBatch::default()
-                };
+                lag.tell(Some((&take(&held.holder, stamp), term)));
                 opened.says(frame).await;
-                opened.refuses(Status::unavailable("gone")).await;
-                opened
+                let ack = opened.frame().await;
+                if current {
+                    assert!(matches!(ack, Some(Frame::Ack(_))));
+                }
+                assert_eq!(
+                    lag.synced(lag.origin),
+                    current,
+                    "{term}/{stamp}, {stated:?}"
+                );
             };
-            let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
-            assert_eq!(ended.next, Next::Wait);
+            let _ = tokio::join!(standby.stream(&dialed, &applied), script);
+            assert_eq!(*lag.syncs().borrow(), u64::from(current));
         }
-        kept.push(!lag.unsynced_at(Instant::now()));
     }
-    assert_eq!(kept, [true, false], "the same take, then another");
 }
 
-/// A standby told to restore, its leader gone before a part, takes the lease as one out of sync.
+#[tokio::test]
+async fn a_stream_that_lost_its_lease_must_redial_even_if_the_same_lease_returns() {
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let lag = standby.lag.lag();
+    let holds = bed.holds("leader-1", 1);
+    standing.send_replace(holds.clone());
+    let named = standby.shared.leader_elsewhere();
+    let mut turns = lag.turns();
+    let applied = AtomicBool::new(false);
+    let script = async {
+        let mut opened = bed.opened().await;
+        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+        opened.says(proto::ReplicationBatch::default()).await;
+        timeout(FIVE, turns.changed())
+            .await
+            .expect("heartbeat")
+            .expect("live lag");
+        assert!(lag.synced(lag.origin));
+        lag.tell(None);
+        standing.send_replace(holds);
+        opened.says(proto::ReplicationBatch::default()).await;
+    };
+    let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
+    assert_eq!(ended.next, Next::Turn);
+    assert!(lag.unsynced_at(lag.origin));
+    assert_eq!(*lag.syncs().borrow(), 1);
+}
+
+/// The three fields of a take can be absent together only on an older stream.
+#[tokio::test]
+async fn a_frame_states_one_whole_take_or_none_for_the_entire_stream() {
+    for mask in 0..8 {
+        for first in [true, false] {
+            let mut bed = Bed::new().await;
+            let (_elector, standing, standby) = standing_by(&bed, FIVE);
+            let holds = bed.holds("leader-1", 1);
+            let holder = holds.holder.clone();
+            standing.send_replace(holds);
+            let named = standby.shared.leader_elsewhere();
+            let lag = standby.lag.lag();
+            lag.tell(Some((&take(&holder, 7), 1)));
+            let leader = led();
+            follow(&standby.follower, &leader.1, lag.origin);
+            let place = standby.follower.place();
+            leader.0.upsert(facts("http://b:8000", 1));
+            let entry = entries(&leader.1, place).remove(0);
+            let batch = proto::ReplicationBatch {
+                acquired_by: if mask & 1 == 0 {
+                    String::new()
+                } else {
+                    holder.clone()
+                },
+                acquired_at_micros: if mask & 2 == 0 { 0 } else { 7 },
+                acquired_term: if mask & 4 == 0 { 0 } else { 1 },
+                ..batch(&entry)
+            };
+            let valid = mask == 7 || (first && mask == 0);
+            let applied = AtomicBool::new(false);
+            let script = async {
+                let mut opened = bed.opened().await;
+                assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+                if !first {
+                    opened
+                        .says(proto::ReplicationBatch {
+                            acquired_by: holder,
+                            acquired_at_micros: 7,
+                            acquired_term: 1,
+                            ..heartbeat(place)
+                        })
+                        .await;
+                }
+                opened.says(batch).await;
+                let ack = opened.frame().await;
+                assert_eq!(
+                    matches!(ack, Some(Frame::Ack(_))),
+                    valid,
+                    "mask {mask}, first {first}"
+                );
+                assert_eq!(lag.synced(lag.origin), valid, "mask {mask}, first {first}");
+            };
+            let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
+            assert_eq!(ended.next, Next::Wait);
+            assert_eq!(
+                standby.follower.place(),
+                if valid { entry.at } else { place }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_batch_that_changes_the_holder_stamp_or_term_cannot_write_under_the_first_take() {
+    let mut bed = Bed::new().await;
+    for changed in ["holder", "stamp", "term", "legacy"] {
+        let (_elector, standing, standby) = standing_by(&bed, FIVE);
+        let holds = bed.holds("leader-1", 1);
+        let holder = holds.holder.clone();
+        standing.send_replace(holds);
+        let named = standby.shared.leader_elsewhere();
+        let lag = standby.lag.lag();
+        lag.tell(Some((&take(&holder, 7), 1)));
+        let mut turns = lag.turns();
+        let leader = led();
+        follow(&standby.follower, &leader.1, lag.origin);
+        let place = standby.follower.place();
+        leader.0.upsert(facts("http://b:8000", 1));
+        let entry = entries(&leader.1, place).remove(0);
+        let applied = AtomicBool::new(false);
+        let script = async {
+            let mut opened = bed.opened().await;
+            assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+            let beat = if changed == "legacy" {
+                heartbeat(place)
+            } else {
+                proto::ReplicationBatch {
+                    acquired_by: holder.clone(),
+                    acquired_at_micros: 7,
+                    acquired_term: 1,
+                    ..heartbeat(place)
+                }
+            };
+            opened.says(beat).await;
+            timeout(FIVE, turns.changed())
+                .await
+                .expect("heartbeat")
+                .expect("live lag");
+            assert!(lag.synced(lag.origin));
+            opened
+                .says(proto::ReplicationBatch {
+                    acquired_by: if changed == "holder" {
+                        "other".to_owned()
+                    } else {
+                        holder
+                    },
+                    acquired_at_micros: if changed == "stamp" { 8 } else { 7 },
+                    acquired_term: if changed == "term" { 2 } else { 1 },
+                    ..batch(&entry)
+                })
+                .await;
+        };
+        let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
+        assert_eq!(ended.next, Next::Wait);
+        assert_eq!(standby.follower.place(), place, "{changed}");
+        assert!(lag.unsynced_at(lag.origin));
+    }
+}
+
 #[tokio::test]
 async fn a_standby_inside_a_restore_waits_two_renew_periods_more_for_a_silent_leaders_lease() {
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby) = standing_by(&bed, FIVE);
-    let lag = Arc::clone(standby.lag.lag());
+    let (_elector, standing, standby) = standing_by(&bed, 3 * FIVE);
+    let lag = standby.lag.lag();
     let lease = MemoryLease::new();
     let holds = bed.holds("leader-1", 1);
     let settings = ElectionSettings::default();
     let mut a =
         Elector::new(Box::new(lease.clone()), &holds.holder, settings).expect("valid settings");
-    a.lead_at(Instant::now() + Duration::from_secs(3));
-    let mut b = standby_reading(&lease, &lag);
+    let (mut b, saw) = standby_reading_stream(&lease, lag);
+    a.lead_at(saw);
     standing.send_replace(holds);
     let named = standby.shared.leader_elsewhere();
+    let (term, held) = take_of(&lease);
+    lag.tell(Some((&held, term)));
     let applied = AtomicBool::new(false);
-    // A frame at the head on one stream; on the next the word, a stream's first batch.
-    for batch in [proto::ReplicationBatch::default(), resync()] {
-        let script = async {
-            let mut opened = bed.opened().await;
-            assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
-            opened.says(batch).await;
-            opened.refuses(Status::unavailable("gone")).await;
-            opened
+    let script = async {
+        let mut opened = bed.opened().await;
+        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+        let mut turns = lag.turns();
+        let frame = proto::ReplicationBatch {
+            acquired_by: held.holder,
+            acquired_at_micros: held.stamp,
+            acquired_term: term,
+            ..proto::ReplicationBatch::default()
         };
-        let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
-        assert_eq!(ended.next, Next::Wait);
-    }
-    // b's first sight of a's record, which a renews no more.
-    let saw = Instant::now();
-    let held = b.tick(saw).expect("a look");
-    assert!(matches!(held, TickOutcome::Following { term: 1, .. }));
-    let late = saw + settings.duration + 2 * settings.renew_period;
-    let early = b.tick(late - Duration::from_micros(1)).expect("a look");
-    assert!(
-        matches!(early, TickOutcome::Following { term: 1, .. }),
-        "before two renew periods more: {early:?}"
-    );
-    let took = b.tick(late + settings.renew_period).expect("the take");
-    assert_eq!(
-        (took, b.took_unsynced()),
-        (TickOutcome::Acquired { term: 2 }, true)
-    );
+        opened.says(frame.clone()).await;
+        timeout(FIVE, turns.changed())
+            .await
+            .expect("heartbeat")
+            .expect("live lag");
+        assert!(lag.synced(lag.origin));
+        let tick = b.tick(saw).expect("a look");
+        assert!(matches!(tick, TickOutcome::Following { term: 1, .. }));
+        opened
+            .says(proto::ReplicationBatch {
+                resync_required: true,
+                ..frame
+            })
+            .await;
+        timeout(FIVE, turns.changed())
+            .await
+            .expect("the restore starts")
+            .expect("live lag");
+        let late = saw + settings.duration + 2 * settings.renew_period;
+        let early = b.tick(late - Duration::from_micros(1)).expect("a look");
+        assert!(
+            matches!(early, TickOutcome::Following { term: 1, .. }),
+            "{early:?}"
+        );
+        let took = b.tick(late).expect("the take");
+        assert_eq!(
+            (took, b.took_unsynced()),
+            (TickOutcome::Acquired { term: 2 }, true)
+        );
+    };
+    let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
+    assert_eq!(ended.next, Next::Wait);
 }

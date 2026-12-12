@@ -1,0 +1,13 @@
+# Every request takes the one binding, which holds it to the workers that
+# carry the label. The gateway labels a worker with the `max_model_len` its
+# model list states.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536]
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    labels: [max_model_len=65536]
+    profile: rr

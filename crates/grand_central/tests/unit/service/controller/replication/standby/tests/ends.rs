@@ -68,11 +68,6 @@ async fn a_stream_is_followed_under_the_term_its_frames_state_not_the_one_dialed
 #[tokio::test]
 async fn a_stream_that_ends_with_a_successors_name_says_it_to_the_election() {
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby) = standing_by(&bed, FIVE);
-    let (door, said) = Said::door();
-    standby.shared.told_through(door);
-    standing.send_replace(bed.holds("leader-1", 7));
-    let leader = standby.shared.leader_elsewhere();
     // An older leader states no take: the name goes with the holder
     // dialed, no stamp, and the term dialed.
     let dialed = Take {
@@ -93,6 +88,11 @@ async fn a_stream_that_ends_with_a_successors_name_says_it_to_the_election() {
         (left.clone(), Vec::new()),
         (not_leader(Code::Aborted, words, String::new()), Vec::new()),
     ] {
+        let (_elector, standing, standby) = standing_by(&bed, FIVE);
+        let (door, said) = Said::door();
+        standby.shared.told_through(door);
+        standing.send_replace(bed.holds("leader-1", 7));
+        let leader = standby.shared.leader_elsewhere();
         let applied = AtomicBool::new(false);
         let script = async {
             let mut opened = bed.opened().await;
@@ -105,8 +105,8 @@ async fn a_stream_that_ends_with_a_successors_name_says_it_to_the_election() {
         let why = format!("Aborted: {words}");
         assert_eq!(ended.why.as_deref(), Some(why.as_str()));
         assert_eq!(said.named(), says);
+        assert_eq!(standby.shared.generations.synced_term(), 7);
     }
-    assert_eq!(standby.shared.generations.synced_term(), 7);
 }
 
 /// Who names the successor: a leader of this build, which states the take

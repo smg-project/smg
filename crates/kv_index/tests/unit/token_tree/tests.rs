@@ -1491,6 +1491,274 @@ fn test_iter_entries_pre_order_lex_sorted() {
     assert!(pos_a < pos_b, "page-key 0..16 < 100..116");
 }
 
+#[test]
+fn test_iter_entries_reconstructs_full_token_path_after_mid_walk_split() {
+    let tree = TokenTree::new();
+    let prefix_a: Vec<TokenId> = (0..16).collect();
+    let mut prefix_b: Vec<TokenId> = (100..116).collect();
+    prefix_b.extend(200..216);
+    tree.insert_tokens(&prefix_a, "w0");
+    tree.insert_tokens(&prefix_b, "w1");
+
+    let mut iter = tree.iter_entries();
+    let mut seen_a = false;
+    for (p, _) in iter.by_ref() {
+        if p == prefix_a {
+            seen_a = true;
+            break;
+        }
+    }
+    assert!(seen_a, "must reach prefix_a before splitting prefix_b");
+
+    // Split `prefix_b` into `[100..116]` -> `[200..216]`.
+    let mut split_sibling: Vec<TokenId> = (100..116).collect();
+    split_sibling.extend(300..316);
+    tree.insert_tokens(&split_sibling, "w2");
+
+    let remaining: Vec<(Vec<TokenId>, Vec<String>)> = iter
+        .map(|(p, ts)| (p, ts.into_iter().map(|(t, _)| t.to_string()).collect()))
+        .collect();
+    let suffix_only: Vec<TokenId> = (200..216).collect();
+    assert!(
+        remaining
+            .iter()
+            .any(|(p, ts)| p == &prefix_b && ts == &["w1"]),
+        "resumed token walk must emit complete prefix_b after split, got: {remaining:?}"
+    );
+    assert!(
+        !remaining.iter().any(|(p, _)| p == &suffix_only),
+        "resumed token walk must never emit contracted suffix alone, got: {remaining:?}"
+    );
+}
+
+#[test]
+fn iter_entries_truncates_shared_tokens_across_splits_and_deep_chains() {
+    let tree = TokenTree::new();
+    let p_prefix = make_tokens(10, 3);
+    // Pick child pages whose TokenPageKeys sort deterministically in pre-order.
+    let mut leaves: Vec<Vec<TokenId>> = (300u32..320)
+        .step_by(20)
+        .chain([500u32, 600, 700])
+        .map(|b| make_tokens(b, 2))
+        .collect();
+    leaves.sort_by_key(|t| page_key_of(t, PAGE_SIZE));
+    let mut p_c = p_prefix.clone();
+    p_c.extend_from_slice(&leaves[0][..PAGE_SIZE]);
+    let mut p_d = p_prefix.clone();
+    p_d.extend_from_slice(&leaves[1]);
+    let mut p_d_split = p_prefix.clone();
+    p_d_split.extend_from_slice(&leaves[1][..PAGE_SIZE]);
+
+    // Pick a sibling directly under `make_tokens(10, 1)` that visits after `p_prefix[PAGE_SIZE..]`.
+    let sub_key = page_key_of(&p_prefix[PAGE_SIZE..], PAGE_SIZE);
+    let later_leaf = (900u32..)
+        .map(|b| make_tokens(b, 1))
+        .find(|t| page_key_of(t, PAGE_SIZE) > sub_key)
+        .expect("find later TokenPageKey");
+    let mut p_z = make_tokens(10, 1);
+    p_z.extend_from_slice(&later_leaf);
+
+    tree.insert_tokens(&p_prefix, "w0");
+    tree.insert_tokens(&p_c, "w1");
+    tree.insert_tokens(&p_d, "w2");
+    tree.insert_tokens(&p_z, "w3");
+
+    let mut iter = tree.iter_entries();
+    let mut saw_c = false;
+    for (tokens, _) in iter.by_ref() {
+        if tokens == p_c {
+            saw_c = true;
+            break;
+        }
+    }
+    assert!(saw_c, "iterator must visit p_c before pausing");
+
+    // Split an ancestor edge inside `p_prefix` and the queued sibling `p_d`.
+    tree.insert_tokens(&make_tokens(10, 2), "w4");
+    tree.insert_tokens(&p_d_split, "w5");
+
+    let remaining: Vec<Vec<TokenId>> = iter.map(|(t, _)| t).collect();
+    assert!(
+        remaining.iter().any(|t| t == &p_d),
+        "resumed walk must rebuild full p_d after split, got: {remaining:?}"
+    );
+    assert!(
+        remaining.iter().any(|t| t == &p_z),
+        "resumed walk must truncate tokens before sibling p_z, got: {remaining:?}"
+    );
+    assert!(
+        !remaining.iter().any(|t| t == &later_leaf),
+        "resumed walk must never emit contracted sibling suffix alone, got: {remaining:?}"
+    );
+
+    // Deep chain keeps a single shared token buffer instead of per-frame clones.
+    let deep = TokenTree::new();
+    let depth = 120;
+    let full = make_tokens(1, depth);
+    for pages in (1..=depth).rev() {
+        deep.insert_tokens(&full[..pages * PAGE_SIZE], "w0");
+    }
+    let mut deep_iter = deep.iter_entries();
+    let mut count = 0;
+    for (tokens, _) in deep_iter.by_ref() {
+        count += 1;
+        if tokens.len() == full.len() {
+            break;
+        }
+    }
+    assert_eq!(count, depth + 1, "expected root plus {depth} depth nodes");
+    assert_eq!(deep_iter.stack.len(), depth);
+    assert_eq!(deep_iter.path.len(), full.len());
+    assert!(
+        size_of::<EntryFrame>() <= size_of::<(NodeRef, usize, std::vec::IntoIter<NodeRef>)>(),
+        "EntryFrame must store only a prefix length, not an owned Vec"
+    );
+}
+
+#[test]
+fn iter_entries_skips_detached_and_replaced_queued_children() {
+    let tree = TokenTree::new();
+    let prefix = make_tokens(1, 1);
+    let mut suffixes = [make_tokens(100, 1), make_tokens(200, 1)];
+    suffixes.sort_by_key(|s| page_key_of(s, PAGE_SIZE));
+    let mut left = prefix.clone();
+    left.extend_from_slice(&suffixes[0]);
+    let mut right = prefix.clone();
+    right.extend_from_slice(&suffixes[1]);
+    tree.insert_tokens(&left, "w0");
+    tree.insert_tokens(&right, "w1");
+
+    let mut iter = tree.iter_entries();
+    let mut saw_left = false;
+    for (tokens, _) in iter.by_ref() {
+        if tokens == left {
+            saw_left = true;
+            break;
+        }
+    }
+    assert!(saw_left, "iterator must reach `left` first");
+    assert!(
+        iter.stack
+            .last()
+            .is_some_and(|frame| frame.remaining_children.len() == 1),
+        "`right` must still be queued on the paused parent frame"
+    );
+
+    // Replace `right` with a fresh node while leaving the old queued node's
+    // tenant map intact so only attachment verification suppresses it.
+    let prefix_key = page_key_of(&prefix, PAGE_SIZE);
+    let right_key = page_key_of(&suffixes[1], PAGE_SIZE);
+    let prefix_node = Arc::clone(tree.root.children.get(&prefix_key).unwrap().value());
+    let replacement = Arc::new(Node::new(suffixes[1].clone()));
+    replacement.set_parent(&prefix_node, right_key);
+    replacement.touch_tenant(&intern_tenant("w2"), 2, false);
+    prefix_node.children.insert(right_key, replacement);
+
+    let remaining: Vec<Vec<TokenId>> = iter.map(|(t, _)| t).collect();
+    assert!(
+        remaining.is_empty(),
+        "iterator must skip detached/replaced queued child `right`, got: {remaining:?}"
+    );
+}
+
+#[test]
+fn iter_entries_releases_root_when_exhausted_while_active_iter_outlives_tree() {
+    let tree = TokenTree::new();
+    tree.insert_tokens(&make_tokens(1, 1), "w0");
+
+    let root_weak = Arc::downgrade(&tree.root);
+    let mut active = tree.iter_entries();
+    assert!(active.next().is_some());
+
+    let mut exhausted = tree.iter_entries();
+    while exhausted.next().is_some() {}
+    assert!(exhausted.root.is_none());
+    assert!(exhausted.stack.is_empty());
+
+    drop(tree);
+    assert!(root_weak.upgrade().is_some());
+
+    drop(active);
+    assert!(root_weak.upgrade().is_none());
+}
+
+#[test]
+fn entries_iter_skips_subtrees_detached_by_clear() {
+    let tree = TokenTree::new();
+    let alpha = make_tokens(1, 1);
+    let beta = make_tokens(100, 1);
+    tree.insert_tokens(&alpha, "w1");
+    tree.insert_tokens(&beta, "w1");
+
+    let mut iter = tree.iter_entries();
+    assert_eq!(iter.next().expect("root").0, Vec::<TokenId>::new());
+    assert_eq!(iter.next().expect("alpha").0, alpha);
+
+    tree.clear();
+    assert!(
+        iter.next().is_none(),
+        "paused iterator must skip children detached by clear()"
+    );
+
+    // Pause at a deep interior frame (two edges below root) with a sibling
+    // leaf still queued and clear.
+    let mut deep_leaves = [make_tokens(500, 1), make_tokens(600, 1)];
+    deep_leaves.sort_by_key(|s| page_key_of(s, PAGE_SIZE));
+    let mut deep_a = make_tokens(1, 2);
+    deep_a.extend_from_slice(&deep_leaves[0]);
+    let mut deep_b = make_tokens(1, 2);
+    deep_b.extend_from_slice(&deep_leaves[1]);
+    let mut deep_other = make_tokens(1, 1);
+    deep_other.extend(make_tokens(900, 1));
+    tree.insert_tokens(&deep_a, "w1");
+    tree.insert_tokens(&deep_b, "w1");
+    tree.insert_tokens(&deep_other, "w1");
+
+    let mut deep_iter = tree.iter_entries();
+    let mut saw_deep_a = false;
+    for (tokens, _) in deep_iter.by_ref() {
+        if tokens == deep_a {
+            saw_deep_a = true;
+            break;
+        }
+    }
+    assert!(saw_deep_a);
+    assert!(
+        deep_iter
+            .stack
+            .last()
+            .is_some_and(|frame| frame.remaining_children.len() == 1),
+        "`deep_b` must still be queued on the deep interior frame before clear()"
+    );
+    tree.clear();
+    assert!(
+        deep_iter.next().is_none(),
+        "paused deep iterator must skip descendants detached by clear()"
+    );
+}
+
+#[test]
+fn clear_advances_epoch_after_wiping_root_so_concurrent_iter_sees_no_stale_root() {
+    let tree = TokenTree::new();
+    tree.insert_tokens(&make_tokens(1, 1), "w1");
+    let mut captured: Option<EntriesIter> = None;
+    tree.clear_inner(|| {
+        let iter = tree.iter_entries();
+        assert!(
+            iter.pending.is_some(),
+            "iterator created before root tenants are cleared must capture pending root"
+        );
+        captured = Some(iter);
+    });
+    let yielded: Vec<_> = captured
+        .expect("callback must run during clear_inner")
+        .collect();
+    assert!(
+        yielded.is_empty(),
+        "iterator observed after clear() returned must never yield stale entries: {yielded:?}"
+    );
+}
+
 /// Build the same sequence of operations two ways — `match_prefix_with_counts`
 /// + `insert_tokens` (the legacy pair) vs the fused `match_and_insert` — and
 /// assert the returned match results and the resulting per-tenant token
@@ -3167,4 +3435,51 @@ fn dropping_the_tree_leaves_a_held_entry_its_children() {
 
     drop(middle);
     assert!(leaf.upgrade().is_none(), "the last owner frees the rest");
+}
+
+#[test]
+fn entry_by_hash_returns_path_and_tenants_for_live_hash() {
+    let tree = TokenTree::new();
+    let tokens = make_tokens(1, 2);
+    let hash = crate::hash_token_path(&tokens);
+    assert!(tree.entry_by_hash(0).is_none());
+    assert!(tree.entry_by_hash(hash).is_none());
+
+    tree.insert_tokens_with_hash(&tokens, "http://w1:8000", hash);
+    let mut split_sibling = make_tokens(1, 1);
+    split_sibling.extend(make_tokens(500, 1));
+    tree.insert_tokens(&split_sibling, "http://w2:8000");
+
+    let (found_tokens, tenants) = tree.entry_by_hash(hash).expect("hashed path exists");
+    assert_eq!(found_tokens, tokens);
+    assert_eq!(tenants.len(), 1);
+    assert_eq!(tenants[0].0.as_ref(), "http://w1:8000");
+    assert!(tree.entry_by_hash(hash.wrapping_add(1)).is_none());
+
+    // A tentative map entry whose node now carries another hash is rejected.
+    let node = tree
+        .hashed
+        .get(&hash)
+        .and_then(|e| e.value().upgrade())
+        .expect("live hashed node");
+    let tentative = hash.wrapping_add(2);
+    tree.hashed.insert(tentative, Arc::downgrade(&node));
+    assert!(
+        tree.entry_by_hash(tentative).is_none(),
+        "entry_by_hash must reject tentative map entries whose node carries a different hash"
+    );
+    tree.hashed.remove(&tentative);
+
+    // Detached nodes must return None even while an Arc still keeps `node` and
+    // its stale `parent` link alive.
+    tree.remove_tenant_all(&intern_tenant("http://w1:8000"));
+    assert!(tree.entry_by_hash(hash).is_none());
+    assert!(tree.path_of(&node).is_none());
+
+    // Clearing the tree invalidates any live hashed lookup too.
+    let next_tokens = make_tokens(200, 1);
+    tree.insert_tokens_with_hash(&next_tokens, "http://w3:8000", 77);
+    assert!(tree.entry_by_hash(77).is_some());
+    tree.clear();
+    assert!(tree.entry_by_hash(77).is_none());
 }

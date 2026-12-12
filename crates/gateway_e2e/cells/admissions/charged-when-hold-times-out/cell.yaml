@@ -1,0 +1,69 @@
+shows: A request whose hold times out with 429 policy_hold_timeout keeps its rate-limit charge, so once the worker is free again a retry past the budget is refused with 429 policy_rate_limit_exceeded.
+
+workers:
+  # One decode pass every 250 ms: a request of 24 output tokens runs 6 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676). This
+  # request is of band 0, which no queue holds, and takes the first of the
+  # 3 charges: dropping it with #11676 means a budget of 2 in spec.yaml.
+  - send:
+      as: prime
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      gateway_reads: { worker: a, running: 1 }
+      within_ms: 2000
+  # Bulk, band -100: held behind `ahead`, which runs 4 seconds more at the least.
+  - send:
+      as: timed-out
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      gateway_reads: { worker: a, running: 0 }
+  - send: { as: after }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: timed-out
+      status: 429
+      code: policy_hold_timeout
+  # rate-limit.md, "A charge is kept": the timed-out request spent the last
+  # of the 3, so the wait is for one request's refill, 20 seconds at most.
+  - answers:
+      of: after
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 1, max: 20 }
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "-100", end: waited }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, result: passed }
+      is: 3
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, result: refused, amount: requests }
+      is: 1

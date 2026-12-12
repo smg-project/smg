@@ -61,6 +61,9 @@ env:
   OPENAI_PLACEHOLDER_KEY: sk-placeholder-the-sidecar-holds-the-key
   ANTHROPIC_PLACEHOLDER_KEY: sk-ant-placeholder-the-sidecar-holds-the-key
 
+# Every job runs the runner image's own python3 (3.12 on Ubuntu 24.04): the scripts need only
+# the standard library, and actions/setup-python downloaded Python on every job, which GitHub
+# rate limits under load.
 jobs:
   # The status note, posted the moment a review run is admitted so the pull request shows what is
   # happening while Codex works; the post job turns it into the outcome, and finish-status into
@@ -89,17 +92,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
-
       - uses: ./.github/actions/codex-posting-token
         id: app-token
 
       - name: Say that the review is under way
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: python scripts/codex_review_post.py announce --state reviewing
+        run: python3 scripts/codex_review_post.py announce --state reviewing
 
   codex:
     name: Codex review
@@ -144,15 +143,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
-
       - name: Gate the run and resolve what it does
         id: context
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python scripts/codex_review_post.py context --out-dir .codex-review
+        run: python3 scripts/codex_review_post.py context --out-dir .codex-review
 
       - name: Check out the pull request head into ./pr and write the diffs
         if: steps.context.outputs.skip != 'true'
@@ -178,7 +173,7 @@ jobs:
           git clone --quiet --depth 1 --filter=blob:none --sparse \
             https://github.com/anthropics/claude-plugins-official.git "$RUNNER_TEMP/claude-plugins-official"
           git -C "$RUNNER_TEMP/claude-plugins-official" sparse-checkout set plugins/pr-review-toolkit
-          python scripts/codex_review_skills.py \
+          python3 scripts/codex_review_skills.py \
             --target "$HOME/.agents/skills" \
             --guide "$RUNNER_TEMP/smg-dev-guide" \
             --agents "$RUNNER_TEMP/claude-plugins-official/plugins/pr-review-toolkit/agents"
@@ -238,10 +233,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
-
       - uses: actions/download-artifact@v8
         with:
           name: codex-review-${{ github.run_id }}
@@ -255,12 +246,15 @@ jobs:
       - name: Post to the pull request
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: python scripts/codex_review_post.py post --dir .codex-review
+        run: python3 scripts/codex_review_post.py post --dir .codex-review
 
   finish-status:
     name: Codex review status (failed)
     needs: codex
-    if: always() && needs.codex.result == 'failure' && needs.codex.outputs.mode == 'review'
+    # An empty mode means the codex job died before its context step; the script then resolves it.
+    if: >-
+      always() && needs.codex.result == 'failure'
+      && (needs.codex.outputs.mode == 'review' || needs.codex.outputs.mode == '')
     runs-on: ${{ vars.SMG_RUNNER_REVIEW || 'k8s-runner-cpu' }}
     timeout-minutes: 10
     permissions:
@@ -272,17 +266,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
-
       - uses: ./.github/actions/codex-posting-token
         id: app-token
 
       - name: Say that the review failed
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: python scripts/codex_review_post.py announce --state failed
+        run: python3 scripts/codex_review_post.py announce --state failed
 
   # Claude grades Codex's findings here, right after the posting, rather than on the
   # pull_request_review event the App-posted review raises: one pass per review, no extra run.

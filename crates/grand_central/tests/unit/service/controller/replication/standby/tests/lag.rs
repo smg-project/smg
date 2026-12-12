@@ -7,6 +7,7 @@ use crate::service::elector::MemoryLease;
 #[test]
 fn the_lag_is_the_age_of_the_last_applied_frame() {
     let (writer, lag) = Lag::new(Duration::from_secs(1));
+    writer.of_one_take();
     let at = Instant::now();
     let millis = |now| lag.age(now).map(|age| age.as_millis());
     assert_eq!(millis(at), None);
@@ -25,10 +26,7 @@ pub(super) fn take(holder: &str, stamp: u64) -> Take {
     }
 }
 
-/// Every reader's one rule, over the frame's take, the take the lease
-/// records and the frame's age: the frame counts where the holders and the
-/// stamps agree, or it states no stamp and the holders agree, and it is
-/// within the bound.
+/// Within one term, a frame needs a matching holder, a matching stamp if stated, and a recent head.
 #[test]
 fn a_kept_frame_counts_only_for_its_own_take_and_inside_the_bound() {
     let within = Duration::from_secs(10);
@@ -42,10 +40,10 @@ fn a_kept_frame_counts_only_for_its_own_take_and_inside_the_bound() {
                 let at = Instant::now();
                 writer.follow();
                 if let Some(frame) = frame {
-                    writer.follow_take(frame);
+                    writer.follow_take(frame, 1);
                     writer.applied(at);
                 }
-                lag.tell(lease.as_ref());
+                lag.tell(lease.as_ref().map(|take| (take, 1)));
                 let read = lag.read(at + Duration::from_secs(age));
                 let synced = read.is_some_and(|(_, lapse)| lapse.synced());
                 // One holder, and its stamp or none: a's frame of stamp 11
@@ -69,6 +67,15 @@ pub(super) fn standby_reading(lease: &MemoryLease, lag: &Arc<Lag>) -> Elector {
     standby
 }
 
+/// Run lease reads an hour ahead of the host, translating their instants back to the live stream.
+pub(super) fn standby_reading_stream(lease: &MemoryLease, lag: &Arc<Lag>) -> (Elector, Instant) {
+    let ahead = Duration::from_secs(3_600);
+    let mut standby = standby_reading(lease, lag);
+    let read = Arc::clone(lag);
+    standby.unsynced_at(move |at| read.unsynced_at(at - ahead));
+    (standby, lag.origin + ahead)
+}
+
 #[test]
 fn a_standby_at_its_leaders_head_takes_a_release_at_its_next_look_and_a_named_one_at_once() {
     let settings = ElectionSettings::default();
@@ -85,7 +92,7 @@ fn a_standby_at_its_leaders_head_takes_a_release_at_its_next_look_and_a_named_on
         let (writer, lag) = Lag::new(synced_within(Duration::from_secs(10)));
         writer.follow();
         let leads = take_of(&lease).1;
-        writer.follow_take(&leads);
+        writer.follow_take(&leads, 1);
         let mut b = standby_reading(&lease, &lag);
         let following = b.tick(t0).expect("a look");
         assert!(matches!(following, TickOutcome::Following { term: 1, .. }));
@@ -118,7 +125,7 @@ fn the_sync_holds_under_the_bound_and_turns_by_the_clock_of_the_write() {
     let turns = lag.turns();
     let turned = || *turns.borrow();
     // A frame dated `at`, written when the clock reads `wrote`.
-    let write = |at, wrote| writer.turn(writer.store(at), wrote);
+    let write = |at, wrote| writer.applied_with(at, || wrote);
     let start = Instant::now();
     // Before any frame: not synced, nothing to lapse, no turn told.
     assert!(!lag.synced(start));
@@ -175,7 +182,7 @@ fn a_bound_the_clock_cannot_add_to_a_frame_never_lapses() {
     assert_eq!(lag.read(frame + day), Some((day, Lapse::Never)));
     assert!(lag.synced(frame + day));
     // No reader read such a sync gone: the next frame tells no turn.
-    writer.turn(writer.store(frame + day), frame + day);
+    writer.applied_with(frame + day, || frame + day);
     assert_eq!(*turns.borrow(), 1);
 }
 
@@ -246,13 +253,11 @@ fn an_applied_frame_dated_before_the_lapse_and_written_after_it_tells_a_turn() {
     let (writer, lag) = Lag::new(bound);
     writer.of_one_take();
     let turns = lag.turns();
-    let first = Instant::now();
-    writer.applied(first);
+    let first = lag.origin;
+    writer.applied_with(first, || first);
     assert_eq!(*turns.borrow(), 1);
-    // The bound passes with no frame.
-    std::thread::sleep(bound + Duration::from_millis(10));
-    // A frame dated inside the bound, written now.
-    writer.applied(first + bound - Duration::from_millis(1));
+    let dated = first + bound - Duration::from_millis(1);
+    writer.applied_with(dated, || first + bound + Duration::from_millis(10));
     assert_eq!(*turns.borrow(), 2);
 }
 

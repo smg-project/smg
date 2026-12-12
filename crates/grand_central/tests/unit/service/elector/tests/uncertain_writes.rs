@@ -1274,13 +1274,7 @@ fn a_take_out_of_sync_that_landed_in_doubt_still_says_it_waited() {
 #[test]
 fn a_take_past_a_lost_take_in_doubt_stamps_above_it() {
     let mut lease = MemoryLease::new();
-    let ahead = u64::try_from(
-        (SystemTime::now() + Duration::from_secs(3_600))
-            .duration_since(UNIX_EPOCH)
-            .expect("after the epoch")
-            .as_micros(),
-    )
-    .expect("a stamp");
+    let ahead = u64::MAX / 2;
     let held = LeaseRecord {
         acquired_at_micros: ahead,
         renewed_at_micros: ahead,
@@ -1312,13 +1306,9 @@ fn a_take_past_a_lost_take_in_doubt_stamps_above_it() {
         .expect("the take landed")
         .acquired_at_micros;
     lease.lose();
-    let mut took = None;
-    for step in 5..20 {
-        if let TickOutcome::Acquired { .. } = b.tick(t0 + step * S).expect("a step") {
-            took = b.observed().map(|record| record.acquired_at_micros);
-            break;
-        }
-    }
-    let took = took.expect("a take past the lost one");
+    assert_eq!(in_doubt, ahead + 1);
+    let next = b.tick(t0 + 5 * S).expect("a step");
+    assert!(matches!(next, TickOutcome::Acquired { .. }), "{next:?}");
+    let took = b.observed().expect("the next take").acquired_at_micros;
     assert!(took > in_doubt, "{took} not above {in_doubt}");
 }

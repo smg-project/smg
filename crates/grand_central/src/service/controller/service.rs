@@ -1139,11 +1139,9 @@ pub(crate) fn successor(ended: &Status) -> Option<String> {
     Some(named.successor_id).filter(|id| !id.is_empty())
 }
 
-/// The successor `ended` names ([`successor`]), and the take that the
-/// leader left with its term ([`names_successor`]): none from a leader of
-/// an older build, which sends no `TakeLeft`. A `TakeLeft` that does not
-/// decode, or lacks its holder, stamp or term, binds the name to nothing:
-/// `None`, as no name.
+/// The named successor and the take the leader left. Older leaders omit
+/// `TakeLeft`. An undecodable detail or a missing holder, stamp or term
+/// invalidates the nomination.
 pub(crate) fn nomination(ended: &Status) -> Option<(String, Option<(Take, u64)>)> {
     let successor = successor(ended)?;
     let Some(left) = detail(ended, TAKE_LEFT) else {

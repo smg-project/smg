@@ -73,7 +73,7 @@ fn a_frame_of_a_holders_last_take_counts_for_no_read_of_its_next() {
         );
         take_of(&lease).1
     };
-    writer.follow_take(&take_of(&lease).1);
+    writer.follow_take(&take_of(&lease).1, 1);
     writer.applied(t0);
     look(&mut b, t0, 1);
     assert!(counts(&lag, t0), "a frame of the take the lease records");
@@ -84,13 +84,14 @@ fn a_frame_of_a_holders_last_take_counts_for_no_read_of_its_next() {
         !counts(&lag, at),
         "the first take's frame, read at the second"
     );
-    writer.follow_take(&second);
+    writer.follow_take(&second, 2);
     writer.applied(at);
     assert!(counts(&lag, at), "the second take's frame");
     // A frame of a third take, applied before the lease is read at it.
     let third = retake(&mut a, t0 + 2 * p, 3);
     let at = t0 + 2 * p;
-    writer.follow_take(&third);
+    writer.follow_take(&third, 3);
+    assert!(lag.age(at).is_none(), "no frame of the third take yet");
     writer.applied(at);
     assert!(!counts(&lag, at), "the lease still read at the second take");
     let at = t0 + 2 * p + p / 10;
@@ -115,7 +116,7 @@ fn a_take_of_a_lost_record_ends_the_last_leaders_frames_count_at_its_write() {
     let (writer, lag) = Lag::new(synced_within(Duration::from_secs(10)));
     writer.follow();
     let mut b = standby_reading(&lease, &lag);
-    writer.follow_take(&take_of(&lease).1);
+    writer.follow_take(&take_of(&lease).1, 1);
     writer.applied(t0);
     assert!(matches!(
         b.tick(t0).expect("a look"),
@@ -129,12 +130,8 @@ fn a_take_of_a_lost_record_ends_the_last_leaders_frames_count_at_its_write() {
     assert!(!counts(&lag, at), "a's frame, read at b's own take");
 }
 
-/// The gap a frame of no stamp leaves: a leader of an older build states
-/// no take, so its frame is matched by holder alone, and one of its takes'
-/// frame counts for its next take until the sync bound lapses. It closes
-/// once no leader of an older build is left.
 #[test]
-fn an_older_builds_frame_counts_for_its_holders_next_take_until_the_bound() {
+fn an_older_builds_frame_stops_counting_when_its_holder_takes_again() {
     let p = Duration::from_secs(1);
     let stamp = 1_000_000;
     let lease = MemoryLease::new();
@@ -147,8 +144,9 @@ fn an_older_builds_frame_counts_for_its_holders_next_take_until_the_bound() {
         b.tick(t0).expect("a look"),
         TickOutcome::Following { .. }
     ));
-    writer.follow_take(&take("a@host:1", 0));
+    writer.follow_take(&take("a@host:1", 0), 1);
     writer.applied(t0);
+    assert!(counts(&lag, t0));
     // a restarts and takes again under a later stamp; no frame of it came.
     write(&lease, "", 1, stamp);
     write(&lease, "a@host:1", 2, stamp + 1);
@@ -158,9 +156,49 @@ fn an_older_builds_frame_counts_for_its_holders_next_take_until_the_bound() {
         TickOutcome::Following { term: 2, .. }
     ));
     assert!(
-        counts(&lag, at),
+        !counts(&lag, at),
         "the first take's frame, read at the second"
     );
+}
+
+#[test]
+fn a_new_held_term_ends_sync_even_if_the_holder_and_stamp_repeat() {
+    let lease = MemoryLease::new();
+    let (writer, lag) = Lag::new(Duration::from_secs(10));
+    writer.follow();
+    let mut b = standby_reading(&lease, &lag);
+    let at = lag.origin + Duration::from_secs(3_600);
+    write(&lease, "a@host:1", 1, 7);
+    b.tick(at).expect("the first term");
+    writer.follow_take(&take("a@host:1", 7), 1);
+    writer.applied(at);
+    assert!(counts(&lag, at));
+    write(&lease, "a@host:1", 2, 7);
+    b.tick(at).expect("the new term");
+    assert!(!counts(&lag, at));
+}
+
+#[test]
+fn restoring_an_old_lease_cannot_restore_sync_with_its_holder() {
+    let lease = MemoryLease::new();
+    let (writer, lag) = Lag::new(Duration::from_secs(10));
+    writer.follow();
+    let mut b = standby_reading(&lease, &lag);
+    let at = Instant::now() + Duration::from_secs(3_600);
+    write(&lease, "a@host:1", 1, 7);
+    b.tick(at).expect("first leader");
+    writer.follow_take(&take("a@host:1", 7), 1);
+    writer.applied(at);
+    assert!(counts(&lag, at));
+    write(&lease, "c@host:3", 2, 8);
+    b.tick(at).expect("another leader");
+    assert!(!counts(&lag, at));
+    write(&lease, "a@host:1", 1, 7);
+    b.tick(at).expect("old lease");
+    assert!(!counts(&lag, at), "the old frame");
+    writer.follow_take(&take("a@host:1", 7), 1);
+    writer.applied(at);
+    assert!(!counts(&lag, at), "a frame under a regressed term");
 }
 
 /// A lease whose reads fail while `fails` is set.
@@ -230,17 +268,19 @@ fn takes_behind(since: Since, reads: Reads) -> (Option<u32>, bool) {
     };
     let mut b = Elector::new(Box::new(backend), "b@host:2", settings).expect("valid");
     elect_synced_first(&mut b, &lag);
-    writer.follow_take(&held);
+    writer.follow_take(&held, 1);
     writer.applied(t0);
     assert!(matches!(
         b.tick(t0).expect("a look"),
         TickOutcome::Following { .. }
     ));
+    assert!(counts(&lag, t0));
     match since {
         Since::Nothing => {}
         Since::AFailedRead => {
             fails.store(true, Relaxed);
             assert!(b.tick(t0 + p).is_err(), "the read fails");
+            assert!(!counts(&lag, t0 + p), "before the next successful read");
             fails.store(false, Relaxed);
         }
         Since::AnotherTakesRelease => {
@@ -322,7 +362,7 @@ fn takes_after_equal_stamps(sees_c: bool) -> (u32, bool) {
         b.tick(t0).expect("a look"),
         TickOutcome::Following { .. }
     ));
-    writer.follow_take(&take("a@host:1", stamp));
+    writer.follow_take(&take("a@host:1", stamp), 1);
     writer.applied(t0 + p / 2);
     lease.lose();
     write(&lease, "c@host:3", 2, stamp);
@@ -483,8 +523,8 @@ fn takes(held: LagHolds, event: Change) -> (u32, bool) {
         writer.follow();
     }
     match held {
-        LagHolds::ThisHolder => writer.follow_take(&this.1),
-        LagHolds::EarlierHolder => writer.follow_take(&before.1),
+        LagHolds::ThisHolder => writer.follow_take(&this.1, this.0),
+        LagHolds::EarlierHolder => writer.follow_take(&before.1, before.0),
         LagHolds::Never | LagHolds::Off => {}
     }
     if matches!(held, LagHolds::ThisHolder | LagHolds::EarlierHolder) {

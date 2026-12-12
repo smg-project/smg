@@ -442,6 +442,8 @@ pub enum LimitAmount {
     /// The part of the prompts that a worker takes from a cache: a budget
     /// of cached input tokens.
     CachedTokens,
+    /// The whole of the prompts, cached or not: a budget of input tokens.
+    InputTokens,
 }
 
 impl LimitAmount {
@@ -455,6 +457,7 @@ impl LimitAmount {
             Self::OutputTokens => "output_tokens",
             Self::UncachedTokens => "uncached_tokens",
             Self::CachedTokens => "cached_tokens",
+            Self::InputTokens => "input_tokens",
         }
     }
 }
@@ -927,7 +930,7 @@ pub enum PlacedBy {
 /// a pick the binding's sessions rule placed, whether that rule keeps it
 /// from the profile ([`RulePlaced::Untold`]).
 ///
-/// A booked word is its plain word with one bit more ([`Self::BOOKED`]),
+/// A booked word is its plain word with one bit more (`Self::BOOKED`),
 /// and the word of a pick kept from the profile holds a bit that no other
 /// plain word holds. So each of the two is read by one test of the byte,
 /// booked or not.

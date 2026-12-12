@@ -4,15 +4,18 @@
 
 use std::{
     cell::Cell,
+    future::Future,
+    pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc,
     },
+    task::{Context, Waker},
     thread,
     time::{Duration, Instant},
 };
 
-use tokio::{sync::watch, task::JoinSet};
+use tokio::sync::watch;
 
 use super::{
     super::{one_switch, Generations, NOT_ABOVE, NUMBER},
@@ -570,6 +573,7 @@ fn a_comparison_reads_the_term_it_led_once() {
 fn a_file_is_reported_by_the_rule_in_every_case() {
     for (led, lost, stream, differs) in cases() {
         let (journal, door, lag) = synced_door();
+        lag.of_one_take();
         if !differs {
             door.shown(Some(RANDOM.as_bytes()), Format::Yaml);
         }
@@ -615,8 +619,8 @@ fn a_frame_of_a_stream_before_a_take_counts_for_no_sync_after_it() {
         holder: "leader@case".to_owned(),
         stamp: 2,
     };
-    door.lag.tell(Some(&next));
-    lag.follow_take(&next);
+    door.lag.tell(Some((&next, 5)));
+    lag.follow_take(&next, 5);
     lag.applied(Instant::now());
     let successor = warned(&|| synced(&door, 5));
     assert_eq!(
@@ -626,53 +630,30 @@ fn a_frame_of_a_stream_before_a_take_counts_for_no_sync_after_it() {
     );
 }
 
-/// A frame of a take lands before this replica's election reads that take
-/// held: the read that starts the sync compares the file, with no look at
-/// the file and no further frame.
-#[tokio::test]
-async fn a_sync_the_leases_take_starts_compares_the_file() {
-    let mut said_at_the_start = Vec::new();
-    for task_runs_before_the_read in [true, false] {
-        said_at_the_start.push(warnings_at_a_sync_start(task_runs_before_the_read).await);
-    }
-    assert_eq!(
-        said_at_the_start,
-        [1, 1],
-        "the sync's start compared the file"
-    );
-}
-
-/// The warnings at a sync's start, the comparison task first run before the lease's read or after.
-async fn warnings_at_a_sync_start(task_runs_before_the_read: bool) -> usize {
-    let (_journal, door, lag) = synced_door();
-    let door = Arc::new(door);
-    let (said, _kept) = warnings();
-    let (_stop, stopped) = watch::channel(false);
-    let compare = Arc::clone(&door).compares_at_syncs(stopped);
-    let mut compares = JoinSet::new();
-    let take = Take {
-        holder: "leader@case".to_owned(),
-        stamp: 1,
-    };
-    lag.follow_take(&take);
-    door.streams_under(9);
-    lag.applied(Instant::now());
-    if task_runs_before_the_read {
-        compares.spawn(compare);
-        tokio::task::yield_now().await;
-        assert_eq!(said(), 0);
-        door.lag.tell(Some(&take));
-    } else {
-        door.lag.tell(Some(&take));
-        compares.spawn(compare);
-    }
-    for _ in 0..100 {
-        if said() > 0 {
-            break;
+#[test]
+fn a_sync_the_leases_take_starts_compares_the_file() {
+    for polled_before in [true, false] {
+        let (_journal, door, lag) = synced_door();
+        let door = Arc::new(door);
+        let (said, _kept) = warnings();
+        let (_stop, stopped) = watch::channel(false);
+        let mut compare = pin!(Arc::clone(&door).compares_at_syncs(stopped));
+        let mut context = Context::from_waker(Waker::noop());
+        let take = Take {
+            holder: "leader@case".to_owned(),
+            stamp: 1,
+        };
+        lag.follow_take(&take, 9);
+        door.streams_under(9);
+        lag.applied(Instant::now());
+        if polled_before {
+            assert!(compare.as_mut().poll(&mut context).is_pending());
         }
-        tokio::task::yield_now().await;
+        assert_eq!(said(), 0, "the lease has not been read");
+        door.lag.tell(Some((&take, 9)));
+        assert!(compare.as_mut().poll(&mut context).is_pending());
+        assert_eq!(said(), 1, "polled before the lease read: {polled_before}");
     }
-    said()
 }
 
 /// A door following `RANDOM` whose file holds `LEAST_LOAD`, over a journal the test moves.

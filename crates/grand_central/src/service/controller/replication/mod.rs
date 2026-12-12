@@ -903,7 +903,6 @@ fn leads(fence: &Fence, term: u64, now: Instant) -> Result<Take, Status> {
         .ok_or_else(|| no_longer_leads(term))
 }
 
-/// The end of a stream whose replica does not lead `term`.
 fn no_longer_leads(term: u64) -> Status {
     Status::aborted(format!("this replica no longer leads term {term}"))
 }

@@ -138,7 +138,8 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 - The new run restores that gateway's leases and pins on the workers it has registered again, by the keys that the pages behind its `Hello` list (`HelloPage`).
   [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
 
-- A synced standby under a shared lease keeps the rows and their statuses through its leader's restart; `smg_grand_central_replication_synced` reads 1 on it.
+- A standby under a shared lease keeps the worker rows and statuses it has replicated when its leader restarts.
+  Its `smg_grand_central_replication_synced` drops to 0 as soon as the stream ends.
 
 - The two shared lease types, the file and the named `Lease`, are exclusive.
 
@@ -1272,12 +1273,10 @@ The controller also records it on the served worker's circuit breaker, under a l
 - A watch held so ends with `SnapshotRequired` when its standby takes the lead: a leader holds no position past its own head.
   A standby that takes the lead over no row holds the watch on, as the leader of an unproven list.
 
-- A watch on a standby stays open while that standby is synced with its leader.
-  A restore that lands while it still reads synced ends the watch with `SnapshotRequired`.
-  A standby that asks to be restored is no longer synced: its watch ends `UNAVAILABLE` ahead of the restore.
+- A watch that finds its standby out of sync ends with `UNAVAILABLE` and the known leader.
+  The watcher can resume from its position at any synced replica.
 
-- A standby that is no longer synced ends its open watches as it answers a new one: `UNAVAILABLE`, with the leader it knows.
-  The watcher opens the watch again from its position, at any synced replica, and misses no event.
+- If the standby has already restored and caught up, a watch whose position the log lost gets `SnapshotRequired`.
 
 - A change of leader ends a watch on a standby, and that standby's own take can end it too.
   A watch that finds its replica leading first stands under the new term, and ends with `ABORTED` as a leader's does.
@@ -1484,8 +1483,8 @@ The spec slice includes retained generations with a store.
 
 - A standby skips the wait only for the release of the leader it followed, seen within one renew deadline of its last look at that leader's lease.
 
-- Where the named standby is gone, a synced standby that read its name takes one renew period later, as before.
-  One out of sync with its leader takes two renew periods after its first sight of the release.
+- Reading the name at the end of the stream also ends sync.
+  If the successor is gone, another standby that read the name still waits two renew periods from its first sight of the release.
   `Leader` says who took.
 
 - Where no standby reads the name, the take comes one look later.
@@ -1548,7 +1547,12 @@ A replica under a shared lease that cannot follow logs a warning and reads `smg_
 It starts a takeover with no worker list and no spec generations from its old leader.
 
 A standby leaves its stream at once when its lease names another leader or another term.
-While the lease names nobody under that term, the stream stands until the leader ends it, or sends nothing for 3 s.
+A release under the same term leaves the stream open so the leader can name its successor.
+The standby leaves after 3 s without a frame.
+
+A new leader, a broken stream or a request to restore ends sync immediately.
+The standby regains it once it has restored the whole snapshot and applied the log through the leader's head.
+[Replication](guarantees.md#replication) gives the failover bounds.
 
 ### A pushed policy spec
 
