@@ -1098,10 +1098,22 @@ impl RequestPipeline {
         stream_start: Option<StreamStartupSender>,
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
+        let has_budget = request
+            .resolved_thinking_token_budget()
+            .is_ok_and(|budget| budget.is_some());
         let run = {
             let mut ctx = Box::new(RequestContext::for_chat(
                 request, headers, model_id, components,
             ));
+            if has_budget {
+                let response = error::bad_request(
+                    "unsupported_thinking_token_budget",
+                    "This gRPC route cannot enforce a finite thinking_token_budget",
+                );
+                self.record_request(ENDPOINT, &ctx.input.model_id, ctx.is_streaming());
+                self.record_error(Some(ENDPOINT), &ctx.input.model_id, &response);
+                return response;
+            }
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run_signalling(ctx, Some(ENDPOINT), retry_config, stream_start)
