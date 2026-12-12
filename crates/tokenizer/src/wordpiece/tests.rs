@@ -477,19 +477,49 @@ fn between_letters(c: char, text: &mut String) {
     text.push(' ');
 }
 
-/// The text of the `count` code points from `first`, each between two
-/// letters, into `text`.
-fn chunk_text(first: u32, count: u32, text: &mut String) {
+/// A code point after a letter and before U+1D165, a mark the strip keeps
+/// of a high class (216): where the code point leaves a mark of a higher
+/// class, the decomposition sorts U+1D165 before it, which no entry that
+/// answers the code point alone can say.
+fn before_a_high_mark(c: char, text: &mut String) {
+    text.push('x');
+    text.push(c);
+    text.push('\u{1d165}');
+    text.push('y');
+    text.push(' ');
+}
+
+/// A code point after a letter and before U+1B44, a mark the strip keeps of
+/// a low class (9), which the decomposition sorts before any mark of a
+/// higher class the code point leaves.
+fn before_a_low_mark(c: char, text: &mut String) {
+    text.push('x');
+    text.push(c);
+    text.push('\u{1b44}');
+    text.push('y');
+    text.push(' ');
+}
+
+/// The forms the walk writes each code point in.
+const FORMS: [fn(char, &mut String); 3] = [between_letters, before_a_high_mark, before_a_low_mark];
+
+/// The text of the `count` code points from `first`, each in `form`, into
+/// `text`.
+fn chunk_text(first: u32, count: u32, form: fn(char, &mut String), text: &mut String) {
     text.clear();
     for c in (first..first + count).filter_map(char::from_u32) {
-        between_letters(c, text);
+        form(c, text);
     }
 }
 
-/// Every code point from U+0000 to U+10FFFF under `flags`, between two
-/// letters: the words the encoder ends against the words the library's
-/// normalizer leaves, cut by `punctuation`.
-fn every_code_point_leaves_the_words_of_the_library_under(flags: Flags, punctuation: &[bool]) {
+/// Every code point from U+0000 to U+10FFFF under `flags`, each in `form`:
+/// the words the encoder ends against the words the library's normalizer
+/// leaves, cut by `punctuation`.
+fn every_code_point_leaves_the_words_of_the_library_under(
+    flags: Flags,
+    form: fn(char, &mut String),
+    punctuation: &[bool],
+) {
     const CHUNK: u32 = 0x1000;
     let normalizer = BertNormalizer::new(
         flags.clean_text,
@@ -500,14 +530,14 @@ fn every_code_point_leaves_the_words_of_the_library_under(flags: Flags, punctuat
     let (_, encoder) = pair(&definition(flags));
     let (mut text, mut ours, mut theirs) = (String::new(), String::new(), String::new());
     for first in (0..=0x10_FFFF).step_by(CHUNK as usize) {
-        chunk_text(first, CHUNK, &mut text);
+        chunk_text(first, CHUNK, form, &mut text);
         direct_words(&encoder, &text, &mut ours);
         library_words(normalizer, punctuation, &text, &mut theirs);
         if ours == theirs {
             continue;
         }
         for code in first..first + CHUNK {
-            chunk_text(code, 1, &mut text);
+            chunk_text(code, 1, form, &mut text);
             direct_words(&encoder, &text, &mut ours);
             library_words(normalizer, punctuation, &text, &mut theirs);
             assert_eq!(ours, theirs, "U+{code:04X} in {text:?} under {flags:?}");
@@ -517,24 +547,31 @@ fn every_code_point_leaves_the_words_of_the_library_under(flags: Flags, punctuat
 }
 
 /// Every code point from U+0000 to U+10FFFF under each of the 16 rule
-/// sets, alone, between two letters and doubled: the words the encoder
-/// ends (the table's answer where it holds the character, the general path
-/// or the rules where it does not) against the words the library's
+/// sets, in each of the three forms of `FORMS`: `x{c}y`, `x{c}\u{1d165}y`
+/// and `x{c}\u{1b44}y`, each behind a space. The words the encoder ends
+/// (the table's answer where it holds the character, the general path or
+/// the rules where it does not) are compared with the words the library's
 /// normalizer leaves, cut as its pre-tokenizer cuts; and, once, the
 /// pre-tokenizer itself on every code point between two letters, which
-/// holds that cut. A word's text decides its ids under any vocabulary.
-/// A table that parts from the library, through a dependency that moves
-/// the Unicode data or a rule of the normalizer, or through an entry, a
-/// block or a list of `known` edited by hand, fails here with the code
-/// point and the rule set. A surrogate is no `char` and never reaches the
-/// encoder (lossy decoding makes it U+FFFD). The rule sets run on threads
-/// of their own.
+/// holds that cut. A word's text decides its ids under any vocabulary. The
+/// first form checks what each character leaves; the two with a kept mark
+/// after it check that a character the table answers alone (by its entry,
+/// or as one of `known::ALONE_IN_RUN` before a byte of ASCII) is one the
+/// canonical order cannot move past a mark of either class. A table that
+/// parts from the library, through a dependency that moves the Unicode
+/// data or a rule of the normalizer, or through an entry, a block or a
+/// list of `known` edited by hand, fails here with the code point and the
+/// rule set. A surrogate is no `char` and never reaches the encoder (lossy
+/// decoding makes it U+FFFD). The rule sets and forms run on threads of
+/// their own.
 #[test]
 fn every_code_point_leaves_the_words_of_the_library_under_every_rule_set() {
     let punctuation = punctuation_of_every_code_point();
-    // The pre-tokenizer first, then each rule set.
-    let jobs: Vec<Option<Flags>> = std::iter::once(None)
-        .chain(every_rule_set().map(Some))
+    // The pre-tokenizer first, then each rule set in each form.
+    let jobs: Vec<Option<(Flags, fn(char, &mut String))>> = std::iter::once(None)
+        .chain(
+            every_rule_set().flat_map(|flags| FORMS.iter().map(move |&form| Some((flags, form)))),
+        )
         .collect();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(jobs.len()));
     std::thread::scope(|scope| {
@@ -544,9 +581,10 @@ fn every_code_point_leaves_the_words_of_the_library_under_every_rule_set() {
                 for job in jobs.iter().skip(thread).step_by(threads) {
                     match *job {
                         None => the_pre_tokenizer_cuts_as_the_class_says(punctuation),
-                        Some(flags) => {
+                        Some((flags, form)) => {
                             every_code_point_leaves_the_words_of_the_library_under(
                                 flags,
+                                form,
                                 punctuation,
                             );
                         }
@@ -564,14 +602,14 @@ fn the_pre_tokenizer_cuts_as_the_class_says(punctuation: &[bool]) {
     let (mut text, mut ours, mut theirs) = (String::new(), String::new(), String::new());
     let none = BertNormalizer::new(false, false, Some(false), false);
     for first in (0..=0x10_FFFF).step_by(CHUNK as usize) {
-        chunk_text(first, CHUNK, &mut text);
+        chunk_text(first, CHUNK, between_letters, &mut text);
         library_words(none, punctuation, &text, &mut ours);
         pre_tokenized_words(&text, &mut theirs);
         if ours == theirs {
             continue;
         }
         for code in first..first + CHUNK {
-            chunk_text(code, 1, &mut text);
+            chunk_text(code, 1, between_letters, &mut text);
             library_words(none, punctuation, &text, &mut ours);
             pre_tokenized_words(&text, &mut theirs);
             assert_eq!(
