@@ -155,15 +155,19 @@ impl Heard {
         assert_eq!(status, StatusCode::OK, "a prompt of {} ids", prompt.len());
     }
 
-    /// One read of the controller's admin page: the sum of the rows of the
-    /// series family `family` that hold every label of `labels`.
-    async fn counted(&self, family: &str, labels: &[&str]) -> u64 {
+    async fn metrics(&self) -> String {
         let client = crate::server::http_client_builder().no_proxy().build();
         let page = client
             .expect("a client")
             .get(format!("http://{}/metrics", self.admin));
         let page = page.send().await.expect("the admin listener answers");
-        let page = page.text().await.expect("the page's text");
+        page.text().await.expect("the page's text")
+    }
+
+    /// One read of the controller's admin page: the sum of the rows of the
+    /// series family `family` that hold every label of `labels`.
+    async fn counted(&self, family: &str, labels: &[&str]) -> u64 {
+        let page = self.metrics().await;
         let held = |row: &&str| labels.iter().all(|label| row.contains(*label));
         let rows = page
             .lines()

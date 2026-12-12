@@ -2188,7 +2188,7 @@ pub(crate) fn issue_decode(
         if hears {
             decode_taken(stages, lease);
             if stages.puts_out() {
-                admitted.counted_side(lease.0, Side::Decode, Some(tokens));
+                admitted.counted_side(lease.0, Side::Decode, Some((tokens, 0)));
             }
         }
         // Under a limit of tokens the charge waits for the pair's next word.

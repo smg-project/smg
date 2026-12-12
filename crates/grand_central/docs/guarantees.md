@@ -511,7 +511,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   One that waits for its dispatch is left to its five seconds.
   Without the word, no side is released.
 
-- At that word the controller first drops each ticket that it holds of that gateway, so the room that a release frees goes to a request that waits.
+- At that word the controller first drops each ticket that it holds of that gateway, so the capacity that a release frees goes to a request that waits.
 
 - A session that a newer one replaced drops no ticket and releases nothing more by the word.
   It asks ahead of the drop and of each release, so it ends no ticket and no lease of the newer one.

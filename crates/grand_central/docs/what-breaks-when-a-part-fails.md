@@ -302,9 +302,9 @@ A refusal says which stage or check removed the last worker.
 - A report older than `view.max_report_age_ms` no longer counts.
 - The stages that read a worker's load then do what they do with no report, such as counting requests in flight.
 - They are `least-load`, `resident-work`, `least-cost`, `has-room` where the spec gives it a rule, and the load gates of `prefix-affinity` and `warmup-slice`.
-- An admission watches *load limits*: each compares the summed load of one *pool* of workers with a *ceiling*.
+- An admission watches *load limits*: each compares the load of every worker of one *pool* with that worker's *ceiling*.
 - A pool is the workers that serve one model, or one side of them: the prefill, the decode or the encode workers.
-- The ceiling is the load at which the load limit has no room left: under `enforce`, the admission then makes its low-priority requests wait.
+- A worker at its ceiling is *overloaded*: under `enforce`, the admission makes its low-priority requests wait while every worker of the pool is.
 - A load limit that reads a `load.` name leaves out each worker with no fresh report.
 - A load limit that reads `sent.` terms alone counts every worker, with or without a report.
 - Where no worker is left, the admission's low-priority requests wait, up to their longest wait.

@@ -75,7 +75,7 @@ Over any other it refuses the field as not in this build.
 | `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
 | `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, and a canary by `tenants`. With `stating_priorities`, a tenant's `max_priority`. |
 | `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. With `stating_tenants`, a tenant's `max_priority`. |
-| `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | No field. `share: auto` follows the count there, and hands out nothing until a first count. Without `stating_hosts` a host is one host alone and takes the whole. |
+| `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | `share: auto` follows the count. Before the first count, load limits allow one request and rate limits stay shut. Without `stating_hosts` the host takes the whole. |
 | `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
 | `holding_labels` | It decides every request through the engine over worker lists (`InProcess`). That engine holds a binding's requests to the workers that carry its labels. | `labels` on a binding. |
 | `keying_by_binding` | It reads the key by binding through `InProcess::place`, `InProcess::place_overriding`, or `AppliedSpec::key_sources_of` in its own maker. | Beside a match on a request fact, bindings that can take the same request may read different keys through their `sessions` rules. |
@@ -112,7 +112,7 @@ A host that links the library runs an admission under `mode: count-only`, and un
 This holds there in this build:
 
 - `InProcess::admission_counts` tells the host each admission's counts, by band and by answer.
-  `InProcess::admission_load_limits` tells each load limit's use, its ceiling and the workers it counts.
+  `InProcess::admission_load_limits` tells each load limit's sums over the workers it counts, which judge no request: their loads, their ceilings and their number.
   `InProcess::render_series` writes both as a scrape's text, and the engine logs a load limit's turns.
 
 - A placing call judges its request once, at its first ask.

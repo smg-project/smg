@@ -236,7 +236,7 @@ fn a_send_in_flight_counts_until_its_end_is_told() {
     assert_eq!(
         counted(engine, Some(-100)),
         (0, 1),
-        "the load limit stands crossed"
+        "no worker has capacity under the load limit"
     );
     drop(flying);
     swept(engine);

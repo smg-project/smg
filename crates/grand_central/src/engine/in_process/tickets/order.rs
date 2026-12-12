@@ -531,7 +531,7 @@ pub(super) trait Chooses: Sized {
 
     /// The band's next ticket by the order: one look. The order reads the
     /// ticket in `tickets` and hands it back in hand, so a look is one
-    /// lookup. A look writes no sum: the pass's booking judges again.
+    /// lookup. A look writes no count: the pass's turn judges again.
     ///
     /// Each look consumes at least one ticket of the order's reach,
     /// whatever it answers: the pass asks again behind every answer but

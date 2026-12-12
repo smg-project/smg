@@ -451,6 +451,12 @@ One that is on, with its scheduler in `count-only`, runs in an SMG gateway, in t
 The engine judges each request of a held band against the load limits and counts it as `passed` or `would-hold`.
 It places the request at once.
 
+A load limit is read on each worker by itself.
+A worker is *overloaded* once its load reaches its ceiling, the `limit` less its headroom, and *has capacity* again once the load falls to the `reopen_at_percent` mark.
+A request of a held band passes while each pool on its road has a worker with capacity.
+An arriving request takes no turn, so requests that arrive together can pick one worker and stand over its ceiling.
+The word is a load limit's here: the filter `not-overloaded` reads a worker's overload verdict, and no load limit.
+
 A limit of one that is on runs in the same three hosts.
 The engine charges each request once, at its first decision: one request, and the size its host states of its body.
 A limit in `enforce` refuses a request it has no room for: the engine sheds it under the name `admission-limit`, with a retry hint, and charges it nowhere.
@@ -461,22 +467,22 @@ The standalone service charges a request at the ask it decides, by the size the 
 It counts each limit's whole amount, once for every gateway, and reads no `share`.
 A gateway under it still counts what it decides alone, by its `share`.
 
-Under `count-only` at a `share` of 1 a judged request keeps no part of a load limit booked: its part reaches the load limit at its send.
+Under `count-only` at a `share` of 1 a judged request keeps no booking: its part reaches a worker at its send, not at its pick.
 The same holds under `auto` in a host that states no count of hosts.
-So requests that arrive together are judged against the same room, and `would-hold` reads low under a burst.
+So requests that are picked and not yet sent stand on no worker's load, and `would-hold` reads low under a burst.
 [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
 
-At a `share` under 1, and under `auto` in a host that states its count, a request that passes keeps its part booked until its send, as under `enforce`.
-Requests that arrive together are then judged with each other's parts.
+At a `share` under 1, and under `auto` in a host that states its count, a request that passes keeps its booking until its send, as under `enforce`.
+An arrival sees earlier picks, but requests that arrive before any pick can pass together.
 Such a spec pays what one that holds requests pays for each word of a lease and for a pair: [Cost](admission.md#cost) has the counts.
-The standalone service judges at the whole `share`, whatever the spec states: a controller keeps one room for every gateway.
+The standalone service judges at the whole `share`, whatever the spec states: a controller judges each worker once for every gateway.
 
-A gateway's part is `share` of what the workers' reports leave of the ceiling, and its requests that no report states yet count against it.
-A gateway keeps its other requests inside that part, and one request more may pass it where the room holds that request.
-So a request that asks more than one gateway's part still gets its turn.
+With `share` under 1 a gateway keeps to its part of each worker.
+A worker's load then reads what its report holds of others, and the gateway's own sends and picks divided by the share.
+An example: under a share of a quarter, a worker that can hold 12 takes three of the gateway's requests, and no fourth.
+Where the part is no whole number of requests, the request that reaches it still goes: at 2.25, three go.
 
-Gateways whose shares sum to 1 can still exceed the room, by one request each.
-A request can be as large as the room, so at the worst that is as many rooms as there are gateways.
+So gateways whose shares sum to 1 can still take a worker past its ceiling, by the request that reaches each one's part.
 
 `share: auto` gives a host one part of as many as there are hosts that decide alone under the spec.
 It is the default: a `share` left out reads `auto`.
@@ -485,8 +491,11 @@ Each limit's part follows at the engine's next upkeep, and a counter keeps what 
 
 In a host that states its count, the part is nothing until a first count is stated.
 A rate limit then has room for no request: where it refuses one, the retry hint is one second.
-A load limit then has room for one request at a time, where the room holds it.
-A load limit of `load.max_running` whose counted worker states no window bounds nothing then either.
+The host may pass one request across all its auto load limits if the required workers have capacity.
+
+A missing running window leaves that worker unbounded under `load.max_running`.
+The host still waits for the count before passing a second request.
+The gauge `smg_policy_hosts_wait_seconds` tells how long a spec waited for that count.
 
 A program that links the library states its count: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the call.
 A host that states no count is one host alone: `auto` reads the whole there, and the host says so in one line at a document's start.
@@ -496,8 +505,8 @@ The standalone service takes the word and judges at the whole share, as it does 
 Beneath a controller, `auto` in a spec that the controller pushes parts by the controller's count of its gateways.
 No gateway case proves that path yet: [What works where](what-works-where.md) has the row.
 
-Under `enforce` the engine holds a request of a held band that finds no room.
-A load limit is crossed, its part does not fit, or a ticket of its model waits ahead.
+Under `enforce` the engine holds a request of a held band that finds no worker with capacity.
+A pool on its road has none, or a ticket of its model waits ahead.
 The engine does so in a host that says it holds requests, as an SMG gateway whose priority scheduler is off does, and any other host refuses `enforce`.
 
 A held request waits on a ticket for its queue's `timeout_ms` at most.
@@ -507,16 +516,16 @@ At the scheduler's cap of tickets the next request is shed under `admission`.
 A request's priority picks its queue in `scheduler.queues` and plays no part in the order within it.
 Each queue's `size` and `timeout_ms` set its cap and longest wait.
 A queue at its `size` sheds the same way, while the other queues still take tickets.
-A queue's `reserved_share` keeps that share of every load limit free of the bands under the queue.
-Such a band is held at its own ceiling, while a request of the queue's bands is still placed.
+A queue's `reserved_share` keeps that share of each worker's ceiling free of the bands under the queue.
+For such a band a worker is overloaded at the band's own mark, while a request of the queue's bands is still placed.
 
-A queue may state `starvation_threshold_ms` too: once its bands' first ticket has waited that long, it goes ahead of every higher band where it fits.
-No reserve holds such a ticket back: it is tried against each load limit's whole ceiling.
+A queue may state `starvation_threshold_ms` too: once its bands' first ticket has waited that long, it goes ahead of every higher band.
+No reserve holds such a ticket back: it is judged by each worker's whole ceiling.
 
 A queue that ages may also state `order`.
-Under `first-fit` the earliest ticket in the queue that fits goes where the queue's first one does not.
-Under `best-fit` the ticket that fills the tightest load limit best goes, at every turn of the queue.
-Under `smallest-first` the smallest ticket in the queue that fits goes first.
+Under `first-fit` the earliest ticket in the queue that fits one worker's remaining capacity goes where the queue's first one does not.
+Under `best-fit` the ticket that leaves that worker the least remaining capacity goes, at every turn of the queue.
+Under `smallest-first` the smallest ticket in the queue goes first.
 Under `tenant-fair` a queue's tenants take turns, each with its earliest ticket.
 
 A queue may say `can_preempt: true`.
@@ -527,9 +536,10 @@ It holds a request for a gateway that says it holds requests, and sheds any othe
 Such a gateway asks the controller again at the turn the controller tells, with the ticket.
 It holds an encode request of an `epd` binding the same way, with an item or with none: the request takes a ticket, and no encoder until its turn.
 
-A request that passes books its part on the load limits until its send is counted.
-A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
-Such a request is in no load limit from that decision to its send.
+The pick of a request that passes puts its part on the picked worker until its send is counted.
+A waiting request takes a turn first: one goes for each worker with capacity.
+A retry keeps no booking, and neither does a decision that a placing call makes again behind a pick it gave up.
+Such a request stands on no worker's load from that decision to its send.
 The counts are `passed`, `held`, `full` and `closed`, and `band-full` where a queue is at its own `size` while the scheduler has room.
 
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
@@ -549,7 +559,7 @@ A value shown is the default or an example, and an empty value has no default:
 ```text
 admissions:                          # at most 16
   batch:                             # an example name
-    share: auto                      # a host's part of the room and of the budgets: above 0 to 1, or auto
+    share: auto                      # a host's part of each worker's ceiling and of the budgets: above 0 to 1, or auto
     rate_limits:                     # at most 4; each a budget for a minute
       - by: tenant                   # tenant | admission
         requests_per_minute:         # unset = no budget
@@ -583,7 +593,7 @@ admissions:                          # at most 16
         - priority:                  # one whole number; unset = the top queue, one at most
           size:                      # required; the most tickets of the queue's bands
           timeout_ms:                # required; the longest that a ticket of the queue waits
-          reserved_share: 0          # the share of every ceiling that the bands under the queue leave free
+          reserved_share: 0          # the share of each worker's ceiling that the bands under the queue leave free
           starvation_threshold_ms:   # unset = no ageing
           order: fifo                # fifo | first-fit | best-fit | smallest-first | tenant-fair; each but fifo needs starvation_threshold_ms
           can_preempt: false         # true only over another queue's band
@@ -596,12 +606,12 @@ admissions:                          # at most 16
 |---|---|---|
 | `load_limits` | The load limits by role, at most 4 over all roles. With none, the admission holds no request and writes no `scheduler`. | None |
 | `scheduler` | The queues that hold requests for the load limits: its `mode`, its `retry_after_s`, its `size` and its `queues`. | Required with a load limit |
-| `share` | A host's part of each load limit's room and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
+| `share` | A host's part of each worker's ceiling and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
 A load limit's `sent.` metrics leave out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms` ([The load limits](admission.md#the-load-limits)).
 `load_limits` is a map from a role to a list of one load limit or more: `single`, `prefill`, `decode` or `encode`.
-A load limit reads one pool as the filter `has-room` reads one worker:
+A load limit reads each worker of one pool as the filter `has-room` reads one worker:
 
 | Field | What it holds | Default |
 |---|---|---|
@@ -609,8 +619,8 @@ A load limit reads one pool as the filter `has-room` reads one worker:
 | `metrics` | A list of one or more metrics measured against the limit. | Required |
 | `metrics[].name` | A `load.` or `sent.` name, or `signal.<name>`. No `request.` or `candidate.` name, and no name twice in one load limit. | Required |
 | `metrics[].multiplier` | What one unit of the value counts. Above 0, at most 1e15. | `1` |
-| `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. | `0` |
-| `reopen_at_percent` | The percent of the ceiling at which a crossed load limit clears: a whole number from 1 to 100. | `90` |
+| `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. What is left is the worker's ceiling. | `0` |
+| `reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again: a whole number from 1 to 100. | `90` |
 
 A limit is a budget for a minute:
 
@@ -667,7 +677,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 | `priority` | The queue's priority, a signed 32-bit integer. The reader refuses a range here. | Unset: the top queue, holding every priority above the others (one queue at most) |
 | `size` | The most tickets of those bands in one host, from 1 to 65535, and at most a written cap. | Required |
 | `timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | Required |
-| `reserved_share` | The share of every load limit that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
+| `reserved_share` | The share of each worker's ceiling that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` in a queue that ages. | `fifo` |
 | `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower band out, before its first data frame. `true` only over another queue's band. | `false` |
@@ -725,18 +735,20 @@ A queue states what the scheduler keeps for the priorities it holds:
 - Under a controller a queue's `size` is the fleet's, as the scheduler's cap is.
   Where its controller gives no answer, a gateway bounds its own tickets by each queue's `size` too.
 
-- A band's ceiling on a load limit is the load limit's ceiling, less the `reserved_share` of every queue above the band.
-  A request fits under its band's ceiling, and a load limit is crossed and clears for a band by that ceiling.
+- An example of a reserve: a worker's ceiling is 10, and the queue above a band reserves a share of 0.2.
+  For that band the worker is overloaded from a load of 8 on, and the last 2 stay free for the bands above.
 
-- The `reserved_share` of a scheduler's queues sum under 1, so the lowest band keeps a part of every load limit.
-  Under `count-only` a request at its band's ceiling is placed and counted `would-hold`.
+- A band's mark on a worker is the worker's ceiling, less the `reserved_share` of every queue above the band.
+  A worker is overloaded for a band at that mark, and has capacity again at `reopen_at_percent` percent of it.
 
-- A request larger than its band's ceiling does not fit, though the load limit's whole ceiling could take it.
-  Under `enforce` it waits for a larger pool, its queue's threshold or its ticket's end, and under `count-only` it counts as `would-hold`.
-  So keep each band's ceiling over its largest request.
+- The `reserved_share` of a scheduler's queues sum under 1, so the lowest band keeps a part of every worker's ceiling.
+  Under `count-only` a request that finds no worker with capacity for its band is placed and counted `would-hold`.
 
-- Under a controller a band's ceiling is one number for the fleet.
-  With no controller each gateway takes it inside its `share`, but for one request.
+- An idle worker has capacity for every band.
+  A request may pass on arrival even when its size exceeds its band's mark.
+
+- Under a controller a band's mark is one number for the fleet.
+  With no controller each gateway takes it inside its `share`.
 
 - A pushed spec that changes `queues` puts no ticket out, and each ticket keeps the wait it was told.
   The later queues count the tickets that wait, each by its band.
@@ -744,28 +756,35 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - Once the first ticket of a queue's bands has waited the queue's `starvation_threshold_ms`, it is starved.
   Only that ticket is asked its age: a ticket behind it in the queue waits.
-  Where room opens, the starved tickets are tried first, the lowest band's before the others.
+  Where a worker has capacity again, the starved tickets are tried first, the lowest band's before the others.
 
-- A starved ticket that fits takes its turn ahead of every higher band, and ahead of a request that arrives.
-  Where none fits, the order goes on without them.
+- A starved ticket that finds a worker with capacity takes its turn ahead of every higher band, and ahead of a request that arrives.
+  Where none does, the order goes on without them.
   A starved turn that is taken up counts as `aged` among the tickets' ends.
 
-- A starved ticket is tried against each load limit's whole ceiling: no `reserved_share` holds it back.
-  So a request larger than its band's ceiling gets its turn once it is starved, where the whole ceiling takes it.
+- A starved ticket uses each worker's whole ceiling.
+  It skips both the `reserved_share` of higher queues and the size check of `first-fit` or `best-fit`.
 
 - A queue that states no threshold does not age.
   A threshold stands under its queue's `timeout_ms`, since a ticket ends at that wait.
+
+- A ticket fits where each pool on its road has a worker with capacity for its band.
+  `fifo`, `smallest-first` and `tenant-fair` ask no more of a ticket.
+
+- `order: first-fit` and `order: best-fit` also set the ticket's part against one worker's remaining capacity, in each pool on its road.
+  The same worker must have room under every load limit of its role.
+  The ticket order checks current loads, including picks awaiting dispatch.
 
 - Under `order: first-fit` a queue's turn reads on where its first ticket does not fit.
   It reads the queue's first 32 tickets at the most, and each one that fits takes its turn.
 
 - Under `order: best-fit` every turn of a queue reads its first 32 tickets again.
-  Of those that fit, the one whose part leaves the least room on the tightest load limit goes.
+  Of those that fit, the one leaving the least room under the tightest load limit goes.
   A tie goes to the earliest.
 
-- The tightest load limit is the one whose room is the smallest share of its band's ceiling.
-  Only a load limit that names a `sent.` metric can be it.
-  A tie goes to the first by role (`single`, `prefill`, `decode`, `encode`), then by place in that role's list.
+- For each limit that names a `sent.` metric, take the worker with the most room for the band.
+  The tightest limit leaves the smallest fraction of that worker's mark.
+  Ties follow role order (`single`, `prefill`, `decode`, `encode`), then list order.
 
 - Where no load limit can be the tightest, the tickets that fit tie, and the earliest goes, as under `first-fit`.
 

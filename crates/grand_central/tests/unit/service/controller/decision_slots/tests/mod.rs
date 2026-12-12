@@ -86,6 +86,7 @@ mod answer_times;
 #[path = "deciders/busy.rs"]
 mod busy;
 mod canary_holders;
+mod each_worker;
 pub(crate) mod encode;
 #[path = "deciders/faults.rs"]
 mod faults;

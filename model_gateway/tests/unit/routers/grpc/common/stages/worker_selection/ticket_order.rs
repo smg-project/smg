@@ -235,28 +235,13 @@ fn sized_spec(order: &str) -> PolicySpec {
     serde_json::from_value(text).expect("a spec whose load limit reads tokens")
 }
 
-/// Under `first-fit` its controller places a small request while a large
-/// one of its band waits. The controller's spec sizes a request by its
-/// tokens on a load limit of ten tokens a worker, and its queue of the band
-/// -100 says `first-fit` ([`sized_spec`]). The gateway takes that spec,
-/// and every request is of the class `bulk`. Two requests of five and of
-/// four tokens are placed, so one token stays free. A request of eight
-/// tokens then waits, and one of two tokens waits behind it: the
-/// controller's page counts two held requests.
-///
-/// The request of four tokens is let go. Five tokens are free: room for
-/// the small request alone. The controller turns its ticket past the
-/// band's first one, and the small request is placed while the large one
-/// still waits. The large one is placed once the other two are let go.
-///
-/// In the pair mode each request is a pair, and the load limit reads the
-/// prefill workers.
+/// Four tokens fit the second request alone.
 async fn first_fit_places_a_small_request_past_a_large_one(mode: WorkerSelectionMode) {
     let urls = ["grpc://127.0.0.1:8448", "grpc://127.0.0.1:8462"];
     let (served, app, stage) = Box::pin(stage_holding(sized_spec("first-fit"), mode, urls)).await;
     let sized = |size| Box::pin(kept_turn(&stage, accepted_now(&app), Some("bulk"), size));
-    let (stays, placed) = sized(5).await;
-    assert!(placed, "the load limit has room for five tokens");
+    let (stays, placed) = sized(6).await;
+    assert!(placed, "the load limit has room for six tokens");
     let (leaves, placed) = sized(4).await;
     assert!(placed, "the load limit has room for four more");
 
@@ -325,33 +310,13 @@ async fn until_held<F: Future + Unpin>(served: &Served, filed: u64, waiting: &mu
     until_its_page(served, "a ticket of the band -100", drive, its_ticket).await;
 }
 
-/// Under `tenant-fair` its controller places another tenant's request
-/// while a tenant's second one waits. The controller's spec sizes a
-/// request by its tokens on a load limit of ten tokens a worker, and its
-/// queue of the band -100 says `tenant-fair` ([`sized_spec`]). The gateway
-/// takes that spec, and every request is of the class `bulk`. Two requests
-/// of five and of four tokens are placed, so one token stays free. Two
-/// requests of one tenant then wait, and one of another tenant behind
-/// them, each of two tokens: the controller's page counts three held
-/// requests.
-///
-/// The request of four tokens is let go. Five tokens are free: room for
-/// two of the three. The controller turns the first tenant's first ticket
-/// and then the other tenant's, past the first tenant's second one. Both
-/// requests are placed while that second one still waits. It is placed
-/// once the others are let go.
-///
-/// The stage reads each request's tenant from the request and tells the
-/// controller, which keeps a line of tickets for each tenant it is told.
-///
-/// In the pair mode each request is a pair, and the load limit reads the
-/// prefill workers.
+/// Four tokens allow exactly two turns, one for each tenant.
 async fn tenant_fair_turns_another_tenant_past_a_tenants_second(mode: WorkerSelectionMode) {
     let urls = ["grpc://127.0.0.1:8449", "grpc://127.0.0.1:8463"];
     let (served, app, stage) = Box::pin(stage_holding(sized_spec("tenant-fair"), mode, urls)).await;
     let sized = |size| Box::pin(kept_turn(&stage, accepted_now(&app), Some("bulk"), size));
-    let (stays, placed) = sized(5).await;
-    assert!(placed, "the load limit has room for five tokens");
+    let (stays, placed) = sized(6).await;
+    assert!(placed, "the load limit has room for six tokens");
     let (leaves, placed) = sized(4).await;
     assert!(placed, "the load limit has room for four more");
 
@@ -404,31 +369,15 @@ async fn under_tenant_fair_its_controller_places_another_tenants_pair_past_a_ten
     Box::pin(tenant_fair_turns_another_tenant_past_a_tenants_second(mode)).await;
 }
 
-/// Under `best-fit` its controller places the request that leaves the
-/// least room, past its band's first one. The controller's spec sizes a
-/// request by its tokens on a load limit of ten tokens a worker, and its
-/// queue of the band -100 says `best-fit` ([`sized_spec`]). The gateway
-/// takes that spec, and every request is of the class `bulk`. Two requests
-/// of five and of four tokens are placed, so one token stays free. A
-/// request of two tokens then waits, and one of five tokens waits behind
-/// it: the controller's page counts two held requests.
-///
-/// The request of four tokens is let go. Five tokens are free, and both
-/// fit: the first would leave three of them free, and the later one none.
-/// The controller turns the later one's ticket past the band's first one,
-/// and that request is placed while the first still waits: no room is
-/// left. The first is placed once the other two are let go.
-///
-/// In the pair mode each request is a pair, and the load limit reads the
-/// prefill workers.
+/// Five tokens fit either ticket. Only the later one fills the worker.
 async fn best_fit_places_the_request_that_leaves_the_least_room(mode: WorkerSelectionMode) {
     let urls = ["grpc://127.0.0.1:8450", "grpc://127.0.0.1:8464"];
     let (served, app, stage) = Box::pin(stage_holding(sized_spec("best-fit"), mode, urls)).await;
     let sized = |size| Box::pin(kept_turn(&stage, accepted_now(&app), Some("bulk"), size));
     let (stays, placed) = sized(5).await;
     assert!(placed, "the load limit has room for five tokens");
-    let (leaves, placed) = sized(4).await;
-    assert!(placed, "the load limit has room for four more");
+    let (leaves, placed) = sized(5).await;
+    assert!(placed, "five more fill the worker");
 
     let mut small = sized(2);
     until_held(&served, 1, &mut [&mut small]).await;

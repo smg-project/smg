@@ -66,6 +66,16 @@ impl<'d> Loaded<'_, 'd> {
         self.document.spec.engine().credits_a_remainder()
     }
 
+    /// Wakes the orders of tickets where a word told under this document
+    /// owes it ([`InProcess::wake_owed`]). A controller asks it behind a
+    /// lease's word that ended a booking, as a host's own engine does
+    /// behind the words of its own leases.
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn wake_owed_orders(self) {
+        self.object.wake_owed(self.document);
+    }
+
     /// Whether the document this value holds is the one in force on its
     /// engine: one atomic load of the engine's number, compared with the
     /// document's own, and no read of the engine's cell. The test an entry

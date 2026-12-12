@@ -32,6 +32,16 @@ fn full_at_two_decodes() -> Bed {
 /// The store of [`full_at_two_pairs`] under load limits that count
 /// `sends[0]` sends a prefill and `sends[1]` a decode.
 fn full_at(sends: [u32; 2]) -> Bed {
+    pair_bed(full_document(sends))
+}
+
+/// The document of [`full_at`] on [`one_each_bed`], each limit doubled: the
+/// one worker of a role holds what the two of [`full_at`] hold.
+fn one_each_full_at(sends: [u32; 2]) -> Bed {
+    one_each_bed(full_document(sends.map(|sends| sends * 2)))
+}
+
+fn full_document(sends: [u32; 2]) -> AppliedSpec {
     let presets = PolicySpec::pair_presets(TURNS, TURNS);
     let load_limits = serde_json::json!({
         "prefill": [{
@@ -45,7 +55,7 @@ fn full_at(sends: [u32; 2]) -> Bed {
         }],
     });
     let document = presets.expect("presets of this build");
-    pair_bed(granting(document, load_limits, true))
+    granting(document, load_limits, true)
 }
 
 /// The frame of the pair `n` at its prefill in the band -5: an arrival of
@@ -153,11 +163,6 @@ fn a_pair_put_out_between_its_sends_is_counted_at_its_last_word() {
     assert!(session.take_named().is_empty(), "one arrival names one");
 }
 
-/// A pair whose decode ends as a request that ran leaves the list at that
-/// word: a byte of its answer went, and nobody puts it out from there. A
-/// try that named it is lost. Its host then ends the prefill by a
-/// completion of the class cancelled, which is the pair's last word:
-/// nothing is counted as put out, and no room is owed.
 #[test]
 fn a_pair_whose_decode_sent_a_byte_is_put_out_by_nobody() {
     let bed = full_at_two_pairs();
@@ -167,7 +172,7 @@ fn a_pair_whose_decode_sent_a_byte_is_put_out_by_nobody() {
     let [_, (named, decode)] = two_sent(&bed, &hand, false);
     let decode = decode.expect("the decode is issued with its prefill");
     send(&bed, &hand, &named, proto::Side::Decode);
-    let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+    let ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
     assert_eq!(session.take_named(), [named.id.0]);
 
     let ran = proto::Completed {
@@ -176,12 +181,14 @@ fn a_pair_whose_decode_sent_a_byte_is_put_out_by_nobody() {
     };
     completed(store, &hand, &ran).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 1], "the try was lost to a first byte");
+    assert!(session.take().is_empty(), "both prefills are full");
     let prefill = given_up(&named, proto::Side::Prefill, named.booked);
     completed(store, &hand, &prefill).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 1], "the pair left the list before");
     assert_eq!(counted_out(store), None, "a byte of its answer went");
+    assert!(session.take().is_empty(), "the last word owes no turn");
     pass(store);
-    assert!(turned(store, GATEWAY).is_empty(), "no room is owed");
+    assert_eq!(session.take(), [ticket], "one prefill has room again");
 }
 
 /// A pair that sends its decode later stands chosen on that side. Its
@@ -296,7 +303,7 @@ fn a_listed_pair_holds_the_decodes_while_the_counts_hold_its_decode() {
         (false, &[Called, Late, Called], true),
     ];
     for (issued, words, held) in rows {
-        let bed = full_at_two_decodes();
+        let bed = one_each_full_at([4, 1]);
         let store = &bed.0;
         let hand = open(store, GATEWAY);
         let session = session_of(store, GATEWAY);
@@ -350,7 +357,7 @@ fn a_counted_decode_frees_the_tokens_of_its_call_before_and_after_dispatch() {
             "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
             "decode": [{ "limit": 256, "metrics": [{ "name": "sent.tokens" }] }],
         });
-        let bed = pair_bed(granting(document, limits, true));
+        let bed = one_each_bed(granting(document, limits, true));
         let store = &bed.0;
         let hand = open(store, GATEWAY);
         let session = session_of(store, GATEWAY);
@@ -371,11 +378,7 @@ fn a_counted_decode_frees_the_tokens_of_its_call_before_and_after_dispatch() {
 #[test]
 fn a_pair_whose_prefill_ended_can_free_only_decode_room() {
     for (prefills, sent_first) in [(true, true), (false, true), (true, false), (false, false)] {
-        let bed = if prefills {
-            full_at_two_pairs()
-        } else {
-            full_at_two_decodes()
-        };
+        let bed = full_at(if prefills { [1, 4] } else { [4, 1] });
         let store = &bed.0;
         let hand = open(store, GATEWAY);
         let session = session_of(store, GATEWAY);
@@ -391,18 +394,16 @@ fn a_pair_whose_prefill_ended_can_free_only_decode_room() {
         }
         pass(store);
         assert_eq!(booked_on(store).0, [1.0, 2.0]);
-        let (next, victim) = if prefills {
-            let _unsent = pair_of(&bed, 3, false);
-            (4, older)
+        let answer = pair_answered(&bed, arrival(3), false);
+        let case = format!("prefills {prefills}, sent first {sent_first}");
+        if prefills {
+            // The ended prefill's worker has room again: nobody is put out.
+            assert!(matches!(answer, Decision::Pick(_)), "{case}: {answer:?}");
+            assert!(session.take_named().is_empty(), "{case}");
         } else {
-            (3, newer)
-        };
-        let _ticket = ticket_of(&pair_answered(&bed, arrival(next), false));
-        assert_eq!(
-            session.take_named(),
-            [victim.id.0],
-            "prefills {prefills}, sent first {sent_first}"
-        );
+            let _ticket = ticket_of(&answer);
+            assert_eq!(session.take_named(), [newer.id.0], "{case}");
+        }
     }
 }
 

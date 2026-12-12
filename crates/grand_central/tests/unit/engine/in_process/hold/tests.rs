@@ -1,7 +1,9 @@
 //! The cases of an admission that holds requests in a host's own
-//! process: a request of a held band passes while its part fits and books
-//! that part until its send is counted or it is given up, a request with
-//! no room takes a ticket, and the ticket's turn comes when room opens.
+//! process: a request of a held band passes while a worker has room and
+//! books its part on the worker that its placing call picks, until its
+//! send is counted or it is given up; a request that finds no worker with
+//! room takes a ticket, and the ticket's turn comes when a worker has room
+//! again.
 
 use std::{sync::Arc, time::Instant};
 
@@ -22,7 +24,7 @@ use crate::{
         framework::{
             admission::{
                 booked::{
-                    tests::{booked, room},
+                    tests::{booked, on_workers, room},
                     Key,
                 },
                 edges::tests::logged,
@@ -50,6 +52,8 @@ use crate::{
 
 mod bands;
 mod decode_call;
+mod dispatched;
+mod each_worker;
 mod limits;
 mod order;
 mod pushed;
@@ -118,7 +122,7 @@ fn hosted(document: &PolicySpec) -> &'static InProcess {
 
 /// `document` under the generation `number`, whose first binding names
 /// the admission `batch`: on, under `count-only`, holding every band under
-/// zero, with `load_limits` and the part `share` of each load limit's room.
+/// zero, with `load_limits` and the part `share` of each worker's limit.
 fn logging(mut document: PolicySpec, number: u64, load_limits: Value, share: f64) -> PolicySpec {
     let written = json!({
         "share": share,
@@ -174,13 +178,26 @@ fn counted(engine: &InProcess, result: AdmissionResult) -> u64 {
     count
 }
 
-/// The use of each load limit of `engine`, and how many requests book a part.
+/// What the workers that each load limit of `engine` counts hold together,
+/// as the engine tells it, and how many requests' parts stand on a worker
+/// ahead of their send.
 fn held(engine: &InProcess) -> (Vec<f64>, usize) {
     let mut used = Vec::new();
     engine.admission_load_limits(|load_limit| used.push(load_limit.used));
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
     (used, booked(admitted.expect("an admission is on")))
+}
+
+/// What each worker holds under each load limit of `engine`, in the order
+/// of the workers' addresses, and the turns that are out: the requests that
+/// passed and hold no worker yet. A worker's load is what its last restate
+/// stated and what its host put on it since: a pick that is not sent yet,
+/// and a send.
+fn stood(engine: &InProcess) -> (Vec<Vec<f64>>, u32) {
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted();
+    on_workers(admitted.expect("an admission is on"))
 }
 
 /// One request of the band `priority` over `lists`, at the decision
@@ -199,15 +216,9 @@ fn request(
     }
 }
 
-/// A request of a held band that fits books its part on the load limits at its
-/// decision: the load limit reads it ahead of its send. The send moves the part
-/// from the booking to the count of sends, so the load limit reads the request
-/// once. A request given up ahead of its send books its part no more. A
-/// request of a band the admission does not hold, and a later decision of
-/// a call, book nothing and are not counted.
 #[test]
 fn a_request_that_passes_books_its_part_until_its_send_or_its_release() {
-    // Two workers of two sends each: the load limit's ceiling is four.
+    // Two workers, each overloaded at two sends.
     let load_limits =
         json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
@@ -225,10 +236,17 @@ fn a_request_that_passes_books_its_part_until_its_send_or_its_release() {
         (vec![2.0], 2),
         "each part is in the load limit ahead of its send"
     );
+    assert_eq!(
+        stood(engine),
+        (vec![vec![1.0, 1.0]], 0),
+        "each on the worker its call picked, and no turn is out behind a placing call"
+    );
     first.sent(Side::Single);
     assert_eq!(held(engine), (vec![2.0], 1), "a send is read once");
+    assert_eq!(stood(engine).0, [[1.0, 1.0]], "the send moves no load");
     drop(second);
     assert_eq!(held(engine), (vec![1.0], 0), "given up ahead of its send");
+    assert_eq!(stood(engine).0, [[0.0, 1.0]], "its worker holds it no more");
     let unheld = [place(0, 0), place(100, 0), place(-100, 1)];
     assert_eq!(held(engine), (vec![1.0], 0), "no part of theirs is booked");
     assert_eq!(counted(engine, AdmissionResult::Passed), 2);
@@ -242,7 +260,7 @@ fn a_request_that_passes_books_its_part_until_its_send_or_its_release() {
 /// given up.
 #[test]
 fn an_unbooked_requests_words_count_its_send_and_end_no_booking() {
-    // Two workers of two sends each: the load limit's ceiling is four.
+    // Two workers, each overloaded at two sends.
     let load_limits =
         json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
@@ -263,19 +281,11 @@ fn an_unbooked_requests_words_count_its_send_and_end_no_booking() {
     assert_eq!(held(engine), (vec![1.0], 0), "the send stays counted");
 }
 
-/// Under `count-only` at a `share` under 1 a request of a held band that
-/// passes books its part as under `enforce`, in a host that does not say
-/// it holds requests. Requests that arrive together are judged against
-/// the room the others left, and this host uses its share of that room
-/// and one part more: the count says what `enforce` would hold. No
-/// request waits: one that does not pass is counted `would-hold` and
-/// placed at once with no part booked, and its send reaches the load limit
-/// as ever. A send and a release end a booking.
 #[test]
 fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
-    // Four workers of two sends each: the load limit's ceiling is eight,
-    // and this host's half of its room is four. A request passes where
-    // the host's other parts stand inside that half: four, and one more.
+    // Four workers, each overloaded at two sends: this host's half of each
+    // is one. A request passes while a worker holds none of this host's:
+    // four of them, one a worker.
     let load_limits =
         json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = log_hosted(&logging(stock("round_robin"), 1, load_limits, 0.5));
@@ -287,45 +297,42 @@ fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
     };
     let mut first = place();
     let second = place();
-    let passed = [place(), place(), place()];
+    let passed = [place(), place()];
     let mut over = place();
     let also_over = place();
     assert_eq!(
         counted(engine, AdmissionResult::Passed),
-        5,
-        "its half and one part more"
+        4,
+        "one a worker: its half of each"
     );
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 2);
     assert_eq!(
         held(engine),
-        (vec![5.0], 5),
-        "each pass is in the load limit ahead of its send, and no other request"
+        (vec![4.0], 4),
+        "each pass is on its worker ahead of its send, and no other request"
     );
+    assert_eq!(stood(engine), (vec![vec![1.0; 4]], 0));
     first.sent(Side::Single);
-    assert_eq!(held(engine), (vec![5.0], 4), "a send is read once");
+    assert_eq!(held(engine), (vec![4.0], 3), "a send is read once");
     over.sent(Side::Single);
-    assert_eq!(held(engine), (vec![6.0], 4), "read at its send alone");
-    drop(second);
-    assert_eq!(held(engine), (vec![5.0], 3), "given up ahead of its send");
-    // Two sends and three bookings stand one part over this host's half:
-    // the next request does not pass until a booking ends.
+    assert_eq!(held(engine), (vec![5.0], 3), "read at its send alone");
+    // Each worker still holds one request of this host or more: the next
+    // request does not pass until a booking ends.
     let third_over = place();
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 3);
-    drop(passed);
+    drop(second);
+    assert_eq!(held(engine), (vec![4.0], 2), "given up ahead of its send");
     let fits = place();
-    assert_eq!(counted(engine, AdmissionResult::Passed), 6);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 5);
+    drop(passed);
     assert_eq!(held(engine), (vec![3.0], 1));
     drop((first, over, also_over, third_over, fits));
     assert_eq!(held(engine), (vec![2.0], 0), "the two sends");
 }
 
-/// Under `count-only` at the whole share a pass books nothing: requests
-/// that arrive together are each judged against the same room, so the
-/// count reads low under a burst. The document hears no word of a lease
-/// for a booking, and a send reaches the load limit as ever.
 #[test]
 fn a_count_only_admission_at_the_whole_share_books_nothing_behind_its_judgment() {
-    // Two workers of two sends each: the load limit's ceiling is four.
+    // Two workers, each overloaded at two sends.
     let load_limits =
         json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = log_hosted(&logging(stock("round_robin"), 1, load_limits, 1.0));
@@ -339,12 +346,12 @@ fn a_count_only_admission_at_the_whole_share_books_nothing_behind_its_judgment()
     assert_eq!(
         counted(engine, AdmissionResult::Passed),
         6,
-        "each against the same room"
+        "each finds both workers with room"
     );
     assert_eq!(
-        held(engine),
-        (vec![0.0], 0),
-        "no part outlives its judgment"
+        (held(engine), stood(engine).1),
+        ((vec![0.0], 0), 0),
+        "no part stands on a worker, and no turn is out"
     );
     let document = engine.in_force();
     let admitted = document
@@ -361,7 +368,7 @@ fn a_count_only_admission_at_the_whole_share_books_nothing_behind_its_judgment()
     assert_eq!(
         counted(engine, AdmissionResult::WouldHold),
         1,
-        "at its ceiling"
+        "each worker stands at its limit"
     );
     drop((burst, late));
 }
@@ -373,7 +380,7 @@ fn a_count_only_admission_at_the_whole_share_books_nothing_behind_its_judgment()
 /// request's seed are both asked.
 #[test]
 fn an_end_that_finds_no_booking_allocates_nothing() {
-    // Two workers of four sends each: the load limit's ceiling is eight.
+    // Two workers, each overloaded at four sends.
     let load_limits =
         json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
@@ -394,7 +401,7 @@ fn an_end_that_finds_no_booking_allocates_nothing() {
 /// of its send, it books its part no more.
 #[test]
 fn a_request_its_rule_keeps_from_the_profile_books_until_its_send_or_its_release() {
-    // Two workers of four sends each: the load limit's ceiling is eight.
+    // Two workers, each overloaded at four sends.
     let load_limits =
         json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = holding(stock("round_robin"), 1, load_limits, 8);
@@ -433,6 +440,11 @@ fn a_request_its_rule_keeps_from_the_profile_books_until_its_send_or_its_release
         (vec![3.0], 2),
         "each part is in the load limit ahead of its send"
     );
+    assert_eq!(
+        stood(engine).0,
+        [[0.0, 3.0]],
+        "the pin's worker holds the three, and the other worker none"
+    );
     kept.sent(Side::Single);
     assert!(own_count_holds(), "the admissions' own count took the send");
     assert_eq!(held(engine), (vec![3.0], 1), "a send is read once");
@@ -442,16 +454,9 @@ fn a_request_its_rule_keeps_from_the_profile_books_until_its_send_or_its_release
     assert_eq!(held(engine), (vec![2.0], 0));
 }
 
-/// A request of a held band with no room takes a ticket, and the
-/// admission's one queue holds its `size` tickets at the most: the next request is
-/// shed under the admission's name, with a retry hint of the admission's
-/// range. Room opens where a booked request is given up: the upkeep's pass
-/// reads the load limits again and gives the ticket its turn, with its part
-/// booked. The request placed again with its ticket passes on that
-/// booking, and is not counted a second time.
 #[tokio::test]
 async fn a_request_with_no_room_waits_on_a_ticket_until_room_opens() {
-    // Two workers of one send each: the load limit's ceiling is two.
+    // Two workers, each overloaded at one send.
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 1));
@@ -463,9 +468,10 @@ async fn a_request_with_no_room_waits_on_a_ticket_until_room_opens() {
     };
     let fitted: Vec<_> = (0..2).map(|_| place(None).expect("room")).collect();
     assert_eq!(held(engine), (vec![2.0], 2));
+    assert_eq!(stood(engine).0, [[1.0, 1.0]], "each worker at its limit");
     let waits = place(None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the load limit is full: {waits:?}");
+        panic!("no worker has room: {waits:?}");
     };
     assert_eq!(counted(engine, AdmissionResult::Held), 1);
     let full = place(None).map(|_| ());
@@ -489,9 +495,9 @@ async fn a_request_with_no_room_waits_on_a_ticket_until_room_opens() {
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     assert_eq!(
-        held(engine).0,
-        [1.0],
-        "the turn books the ticket's part at once"
+        (held(engine), stood(engine).1),
+        ((vec![0.0], 0), 1),
+        "the turn is out, and no worker holds its part yet"
     );
     let placed = place(Some(ticket)).expect("its turn came");
     assert_eq!(
@@ -499,7 +505,11 @@ async fn a_request_with_no_room_waits_on_a_ticket_until_room_opens() {
         2,
         "a turn is the ticket's: it is not counted again"
     );
-    assert_eq!(held(engine), (vec![1.0], 1));
+    assert_eq!(
+        (held(engine), stood(engine).1),
+        ((vec![1.0], 1), 0),
+        "the pick ends the turn and puts the part on its worker"
+    );
     drop(placed);
     assert_eq!(held(engine), (vec![0.0], 0));
 }
@@ -511,7 +521,7 @@ async fn a_request_with_no_room_waits_on_a_ticket_until_room_opens() {
 /// was counted where it was issued.
 #[tokio::test]
 async fn a_pass_under_a_ticket_not_on_file_is_counted_as_a_new_arrivals() {
-    // Two workers of one send each: the load limit's ceiling is two.
+    // Two workers, each overloaded at one send.
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 1));
@@ -530,7 +540,7 @@ async fn a_pass_under_a_ticket_not_on_file_is_counted_as_a_new_arrivals() {
     let second = place(None).expect("room");
     let waits = place(None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the load limit is full: {waits:?}");
+        panic!("no worker has room: {waits:?}");
     };
     assert_eq!(counted(engine, AdmissionResult::Passed), 2);
 
@@ -555,7 +565,7 @@ async fn a_pass_under_a_ticket_not_on_file_is_counted_as_a_new_arrivals() {
 /// same number counts as any new arrival's: the word is a host's own.
 #[test]
 fn no_answer_is_counted_to_a_request_on_a_ticket_its_host_minted_itself() {
-    // Two workers of one send each: the load limit's ceiling is two.
+    // Two workers, each overloaded at one send.
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let document = holding(stock("round_robin"), 1, load_limits, 1);
@@ -609,59 +619,6 @@ fn no_answer_is_counted_to_a_request_on_a_ticket_its_host_minted_itself() {
     assert_eq!(counts(served), [1, 0, 0, 0], "a new arrival's pass");
 }
 
-/// A turn books the part its ticket was issued for, and that part is what
-/// ends behind the request's send, where the request states another size
-/// at its turn: an estimate at first, a count then. The load limit then reads
-/// the send alone, by the size it was sent with.
-#[tokio::test]
-async fn a_request_that_states_another_size_at_its_turn_ends_the_part_its_turn_booked() {
-    // Two workers of a hundred tokens each: the load limit's ceiling is two
-    // hundred.
-    let load_limits =
-        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }] });
-    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 1));
-    let list = pool(2);
-    let members = PublishedList::new(Arc::clone(&list));
-    let ids = [7_u32; 180];
-    let place = |tokens: usize, ticket: Option<Ticket>| {
-        let prompt = Prompt {
-            tokens: Some(&ids[..tokens]),
-            ..Prompt::NONE
-        };
-        let lists = WorkerLists::Single(members.lent());
-        engine.place(&PlaceRequest {
-            prompt,
-            ..request(-100, 0, ticket, lists)
-        })
-    };
-    let first = place(150, None).expect("room");
-    assert_eq!(held(engine), (vec![150.0], 1));
-    let waits = place(100, None).map(|_| ());
-    let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the load limit has no room for it: {waits:?}");
-    };
-    drop(first);
-    engine.sweep(Instant::now());
-    assert_eq!(engine.turn(ticket).await, Turn::Now);
-    assert_eq!(
-        held(engine).0,
-        [100.0],
-        "the turn books the part its ticket was issued for"
-    );
-    let mut placed = place(180, Some(ticket)).expect("its turn came");
-    assert_eq!(
-        held(engine),
-        (vec![100.0], 1),
-        "the turn's booking stands, by its own part"
-    );
-    placed.sent(Side::Single);
-    assert_eq!(
-        held(engine),
-        (vec![180.0], 0),
-        "the send alone: the booking ended by the part that was booked"
-    );
-}
-
 /// The close of the step ends a waiting ticket with a retry hint, and a
 /// request that would take a ticket behind it is declined under the
 /// close's name. A request that fits passes all the same.
@@ -679,7 +636,7 @@ async fn the_close_ends_a_ticket_and_declines_what_would_wait() {
     let fitted: Vec<_> = (0..2).map(|_| place().expect("room")).collect();
     let waits = place().map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
-        panic!("the load limit is full: {waits:?}");
+        panic!("no worker has room: {waits:?}");
     };
     engine.close_admission();
     let ended = engine.turn(ticket).await;
@@ -713,16 +670,9 @@ async fn the_close_ends_a_ticket_and_declines_what_would_wait() {
     drop(fits);
 }
 
-/// A controller states what the step reads of a gateway's ask, at the
-/// entry that issues no lease. A request with no room takes a ticket
-/// whose number bears the term's word. Asked again with that ticket while
-/// it waits, it is answered the same ticket, and the hold is counted
-/// once. The ask of a gateway that holds no request is shed under the
-/// admission's name, as at the cap. At its turn the ask that states the
-/// ticket passes on the turn's booking, and is not counted again.
 #[test]
 fn a_controllers_ask_states_its_ticket_its_term_and_whether_its_gateway_holds() {
-    // Two workers of one send each: the load limit's ceiling is two.
+    // Two workers, each overloaded at one send.
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
@@ -754,7 +704,7 @@ fn a_controllers_ask_states_its_ticket_its_term_and_whether_its_gateway_holds() 
 
     let waits = ask(1, None, true);
     let Decision::Queue(queue) = &waits else {
-        panic!("the load limit is full: {waits:?}");
+        panic!("no worker has room: {waits:?}");
     };
     let ticket = queue.ticket;
     assert_eq!(
@@ -784,7 +734,11 @@ fn a_controllers_ask_states_its_ticket_its_term_and_whether_its_gateway_holds() 
 
     drop(fitted);
     engine.sweep(Instant::now());
-    assert_eq!(held(engine).0, [1.0], "the turn books the ticket's part");
+    assert_eq!(
+        (held(engine).0, stood(engine).1),
+        (vec![0.0], 1),
+        "the ticket's turn is out, and holds no part"
+    );
     let turned = ask(1, Some(ticket), true);
     assert!(turned.pick().is_some(), "its turn came: {turned:?}");
     assert_eq!(
@@ -802,7 +756,7 @@ fn a_controllers_ask_states_its_ticket_its_term_and_whether_its_gateway_holds() 
 /// and counted no more.
 #[test]
 fn a_new_leader_counts_the_hold_of_an_older_leaders_ticket() {
-    // Two workers of one send each: the load limit's ceiling is two.
+    // Two workers, each overloaded at one send.
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
@@ -835,7 +789,7 @@ fn a_new_leader_counts_the_hold_of_an_older_leaders_ticket() {
 
     let waits = ask();
     let Decision::Queue(queue) = &waits else {
-        panic!("the load limit is full: {waits:?}");
+        panic!("no worker has room: {waits:?}");
     };
     assert_eq!(queue.ticket, older, "the number an older leader minted");
     let filed = counted(engine, AdmissionResult::Held);
@@ -898,6 +852,16 @@ impl Sides {
         }
     }
 
+    /// [`Self::two`] with its second prefill not ready: no load limit
+    /// counts that worker and no profile picks it, so a case knows which
+    /// prefill takes each pair. A profile that reads holders draws among
+    /// the prefills that hold equally little of a prompt.
+    fn one_prefill() -> Self {
+        let sides = Self::two();
+        sides.published[0].workers()[1].set_status(WorkerStatus::NotReady);
+        sides
+    }
+
     /// The two lists as a pair's caller hands them: every worker is
     /// admitted, and its host holds neither side to places.
     fn lists(&self) -> PairLists<'_> {
@@ -925,15 +889,9 @@ impl Sides {
     }
 }
 
-/// A pair books its part on the load limits of both its roles, under its lease.
-/// The prefills' part books on to the prefill's send. A decode issued with
-/// its prefill is in the count of sends from that issue, so the decodes'
-/// part ends behind the decision: the load limit reads the decode once. A pair
-/// given up ends its prefill's part, and no word takes a counted decode
-/// back. A pair with no room on one pool takes a ticket and books none.
 #[test]
 fn a_pair_books_its_prefill_to_its_send_and_its_decode_to_its_issue() {
-    // Two prefills of two sends each, and two decodes of four.
+    // Two prefills, each overloaded at two sends, and two decodes at four.
     let load_limits = json!({
         "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
         "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
@@ -958,31 +916,32 @@ fn a_pair_books_its_prefill_to_its_send_and_its_decode_to_its_issue() {
     drop(second);
     assert_eq!(held(engine), (vec![1.0, 2.0], 0), "given up whole");
 
-    // The prefills' load limit holds four: three more pairs fit, and the next
-    // takes a ticket.
-    let fitted: Vec<_> = (0..3).map(|_| place().expect("room")).collect();
-    assert_eq!(held(engine), (vec![4.0, 5.0], 3));
+    // A pair passes while a prefill has room, and its profile's turn then
+    // names its prefill: the round robin puts three of the next four on
+    // the prefill that holds the send, and the other prefill has room
+    // until its second. The pair behind them takes a ticket.
+    let fitted: Vec<_> = (0..4).map(|_| place().expect("room")).collect();
+    assert_eq!(held(engine), (vec![5.0, 6.0], 4));
+    assert_eq!(
+        stood(engine),
+        (vec![vec![2.0, 3.0], vec![3.0, 3.0]], 0),
+        "each part on the workers its call picked"
+    );
     let waits = place().map(|_| ());
     assert!(
         matches!(waits, Err(Unplaced::Held(_))),
-        "the prefills' load limit is full: {waits:?}"
+        "no prefill has room: {waits:?}"
     );
-    assert_eq!(counted(engine, AdmissionResult::Passed), 5);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 6);
     assert_eq!(counted(engine, AdmissionResult::Held), 1);
-    assert_eq!(held(engine), (vec![4.0, 5.0], 3), "a held pair books none");
+    assert_eq!(held(engine), (vec![5.0, 6.0], 4), "a held pair books none");
     drop((first, fitted));
 }
 
-/// A pair of a held band under `count-only` at a `share` under 1 takes the
-/// road of a pair whose admission holds requests. It is judged once, and
-/// a pass books its part on both pools under its lease, as under
-/// `enforce`. This host places its share of a pool's room and one pair
-/// more: the pair behind that one is counted `would-hold` and placed at
-/// once, with no part booked.
 #[test]
 fn a_pair_under_count_only_at_a_share_under_one_books_as_under_enforce() {
-    // Two prefills of four sends each, and two decodes of eight: this
-    // host's half of the prefills' room is four.
+    // Two prefills, each overloaded at four sends, and two decodes at
+    // eight: this host's half of each prefill is two.
     let load_limits = json!({
         "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
         "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
@@ -1001,16 +960,17 @@ fn a_pair_under_count_only_at_a_share_under_one_books_as_under_enforce() {
     first.sent(Side::Prefill);
     assert_eq!(held(engine), (vec![1.0, 1.0], 0), "the prefill is a send");
 
-    // Three more pairs fill this host's half of the prefills' room, and
-    // one pair more passes beside them: the host's other parts stand
-    // inside the half. The next does not pass: its decode is a send at its
-    // issue, and its prefill is in no load limit ahead of its send.
-    let fitted: Vec<_> = (0..4).map(|_| place()).collect();
-    assert_eq!(held(engine), (vec![5.0, 5.0], 4));
+    // Three more pairs pass: one beside the send on its prefill, and two
+    // on the other prefill. Each prefill then holds this host's half. The
+    // next does not pass: its decode is a send at its issue, and its
+    // prefill is on no worker ahead of its send.
+    let fitted: Vec<_> = (0..3).map(|_| place()).collect();
+    assert_eq!(held(engine), (vec![4.0, 4.0], 3));
+    assert_eq!(stood(engine).0, [[2.0, 2.0], [2.0, 2.0]]);
     let over = place();
-    assert_eq!(counted(engine, AdmissionResult::Passed), 5);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 4);
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 1);
-    assert_eq!(held(engine), (vec![5.0, 6.0], 4), "it books none");
+    assert_eq!(held(engine), (vec![4.0, 5.0], 3), "it books none");
     drop((first, fitted, over));
 }
 
@@ -1050,8 +1010,7 @@ fn asked(engine: &InProcess, lists: WorkerLists<'_>, seed: u64) -> Decision {
 /// that stayed booked at the half would leave the fifth ask no room.
 #[test]
 fn a_controllers_single_under_count_only_is_counted_once_and_keeps_no_booking() {
-    // Four workers of two sends each: the load limit's ceiling is eight, and a
-    // half of its room is four.
+    // Four workers, each overloaded at two sends: a half of each is one.
     let load_limits =
         json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = served(&logging(stock("round_robin"), 1, load_limits, 0.5));
@@ -1072,8 +1031,8 @@ fn a_controllers_single_under_count_only_is_counted_once_and_keeps_no_booking() 
 /// alone.
 #[test]
 fn a_controllers_pair_under_count_only_is_counted_once_and_keeps_no_booking() {
-    // Two prefills of four sends each, and two decodes of eight: a half
-    // of the prefills' room is four.
+    // Two prefills, each overloaded at four sends, and two decodes at
+    // eight: a half of each prefill is two.
     let load_limits = json!({
         "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
         "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
@@ -1317,8 +1276,8 @@ fn a_kept_decode_issued_with_its_prefill_books_on_past_its_prefills_end() {
 /// its send, and the load limit reads the pair once all along.
 #[test]
 fn a_kept_side_books_on_to_its_send_under_count_only_at_a_share_under_one() {
-    // Two workers a side of four sends each: this host's half of each
-    // pool's room is four.
+    // Two workers a side, each overloaded at four sends: this host's half
+    // of each worker is two.
     let load_limits = json!({
         "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
         "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
@@ -1506,12 +1465,6 @@ fn panicking(mut document: PolicySpec) -> &'static InProcess {
     )))
 }
 
-/// A request that books its part and whose decision unwinds leaves no part
-/// on the load limits: the booking ends where the panic passes it. Over a
-/// load limit of four sends, six requests in a row pass the step and fault
-/// at their decision. None is held behind a part a fault left, and the load
-/// limit reads nothing. So it is for a pair, on the load limits of both its
-/// roles.
 #[test]
 fn a_decision_that_panics_leaves_no_part_booked() {
     let faulted = Some(Unplaced::Refused(DecisionRefused::Faulted));
@@ -1524,7 +1477,7 @@ fn a_decision_that_panics_leaves_no_part_booked() {
         assert_eq!(engine.place(&request).err(), faulted);
     }
     assert_eq!(counted(engine, AdmissionResult::Passed), 6);
-    assert_eq!(held(engine), (vec![0.0], 0));
+    assert_eq!((held(engine), stood(engine).1), ((vec![0.0], 0), 0));
 
     let load_limits = json!({
         "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
@@ -1615,10 +1568,6 @@ fn a_document_that_may_put_a_request_out_tells_no_lease_in_line() {
     assert_eq!(words(&engine), 5);
 }
 
-/// A thread keeps a document for one entry more behind an apply, and may
-/// be told there a lease the next document issued. The document in force
-/// tells that word: the request's send ends its booking on the load limits of
-/// the document that booked it, and the load limit reads the request once.
 #[test]
 fn a_lease_of_the_next_document_is_told_by_the_document_in_force() {
     let load_limits =
@@ -1664,12 +1613,9 @@ fn a_lease_of_the_next_document_is_told_by_the_document_in_force() {
     );
 }
 
-/// The hold is the admission's for a request that names its profile: it
-/// books its part on the load limits every request of its binding reads, waits
-/// on a ticket where they are full, and its send ends its booking there.
 #[test]
 fn a_request_that_names_its_profile_is_held_by_its_bindings_admission() {
-    // Two workers of one send each: the load limit's ceiling is two.
+    // Two workers, each overloaded at one send.
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = stock("round_robin");
@@ -1708,7 +1654,7 @@ fn a_request_that_names_its_profile_is_held_by_its_bindings_admission() {
     let waits = engine.place_overriding(&asked(), b"other").map(|_| ());
     assert!(
         matches!(waits, Err(Unplaced::Held(_))),
-        "the load limit is full, whichever profile a request names: {waits:?}"
+        "no worker has room, whichever profile a request names: {waits:?}"
     );
     named.sent(Side::Single);
     assert_eq!(held(engine), (vec![2.0], 1), "its send is read once");
@@ -1790,7 +1736,7 @@ fn the_step_holds_its_callers_word_to_the_load_limits_own() {
 /// asked. The others wait on.
 #[tokio::test]
 async fn a_ticket_that_waits_across_a_pushed_spec_has_a_list_asked() {
-    // One worker of one send: the load limit's ceiling is one.
+    // One worker, overloaded at one send.
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits.clone(), 8));
@@ -1802,7 +1748,7 @@ async fn a_ticket_that_waits_across_a_pushed_spec_has_a_list_asked() {
     let fitted = place(None).expect("room");
     let waits = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
         Err(Unplaced::Held(ticket)) => ticket,
-        other => panic!("the load limit is full: {other:?}"),
+        other => panic!("no worker has room: {other:?}"),
     };
     let (first, second) = (waits(place(None)), waits(place(None)));
 
@@ -1869,11 +1815,6 @@ fn a_chosen_decode_its_host_gives_up_by_name_leaves_with_its_prefill() {
     );
 }
 
-/// A split pair whose host gives up its prefill side before it went out
-/// says that side's release alone. A decode issued with that prefill,
-/// that its sessions rule keeps from the profile, is still to go: its
-/// part stays on the decodes' load limit past that release, as past its
-/// prefill's end, until its send, which the admissions' own count takes.
 #[test]
 fn a_kept_decode_issued_with_its_prefill_books_on_past_its_prefills_release() {
     let load_limits = json!({
@@ -1973,11 +1914,6 @@ fn panicking_at_an_end(mut document: PolicySpec) -> &'static InProcess {
     )))
 }
 
-/// A stage that panics at a lease's word is held and counted, and the
-/// word goes on for nobody behind it. The booking ends all the same: it
-/// ends ahead of the stages' word. A single given up ahead of its send, a
-/// pair given up whole, and a prefill that ends with its decode still
-/// chosen leave no part on the load limits.
 #[test]
 fn a_stage_that_panics_at_a_leases_end_leaves_no_part_booked() {
     let load_limits =

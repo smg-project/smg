@@ -1,22 +1,23 @@
-//! The sums of the `sent.` metrics, and the look's credit of each listed request, under seeded
-//! sequences of every move that touches them, against both made fresh from the live requests.
+//! Each worker's own counts, the turns out and the look's credit of each listed request, under
+//! seeded sequences of every move that touches them, against all three made fresh from the live
+//! requests.
 
 use std::{
-    sync::Arc,
+    sync::{atomic::Ordering::Relaxed, Arc},
     time::{Duration, Instant},
 };
 
 use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
 
 use super::{
-    churn::Seeded, list, load_limit, look::putting_out, Admitted, LoadLimitRule, LoadLimits, Part,
-    Worker, DECODES, FIRST, MAX_AGE, MODEL,
+    list, load_limit, look::putting_out, Admitted, LoadLimitRule, LoadLimits, Part, Worker,
+    DECODES, FIRST, MAX_AGE, MODEL,
 };
 use crate::{
     engine::{
-        decision::Target,
+        decision::{Pair, Target},
         framework::admission::{
-            booked::{Booked, Left},
+            booked::{Booked, Key, Left},
             put_out::Listed,
         },
         records::{worker_id, DecisionClock},
@@ -29,20 +30,41 @@ use crate::{
     },
 };
 
+/// A seeded sequence (SplitMix64): the same steps on every run.
+struct Seeded(u64);
+
+impl Seeded {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
 /// The floor of the count of tokens left to prefill.
 const FLOOR: u32 = 16;
-/// Each worker's capacity: no booking is ever refused.
+/// Each worker's capacity: no worker is ever overloaded.
 const ROOMY: f64 = 1e9;
 /// The workers of the first pool, then of the decodes'.
 const SIZES: [usize; 2] = [3, 2];
 /// Every side a word may name.
 const ANY_SIDE: [Side; 4] = [Side::Single, Side::Prefill, Side::Decode, Side::Encode];
 
-/// One side of a request: booked on its pool, sent to a worker with what it held of the prompt,
-/// or sent by a dispatch that named no target.
+/// One side of a request: picked, its part on a worker's member as that member joined (`None`
+/// where no load limit counted the worker); sent to a worker with what it held of the prompt; or
+/// sent by a dispatch that named no target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stands {
-    Booked,
+    Picked {
+        worker: usize,
+        joined: Option<u32>,
+    },
     Sent {
         worker: usize,
         held: u32,
@@ -51,8 +73,10 @@ enum Stands {
     Untaken,
 }
 
-/// A live request: its numbers, its listing and its sides, the first pool's and the decodes'.
+/// A live request: its key, its numbers, its listing and its sides, the first pool's and the
+/// decodes'.
 struct Request {
+    key: Key,
     part: Part,
     listed: Arc<Listed>,
     sides: [Option<Stands>; 2],
@@ -60,14 +84,24 @@ struct Request {
 
 impl Request {
     /// What the request holds of pool `pool`'s counts by its side there: one request, its tokens
-    /// and its tokens left to prefill, as a booking or a send counts them.
+    /// and its tokens left to prefill, as a pick or a send counts them.
     fn holds(&self, pool: usize) -> [i64; 3] {
         let tokens = i64::from(self.part.tokens);
         match self.sides[pool] {
-            Some(Stands::Booked) => [1, tokens, i64::from(Left(self.part).whole().uncached)],
+            Some(Stands::Picked { .. }) => [1, tokens, booked_left(pool, self.part)],
             Some(Stands::Sent { held, .. }) => [1, tokens, uncached(pool, self.part.tokens, held)],
             _ => [0; 3],
         }
+    }
+}
+
+/// What a pick counts of its part's tokens left to prefill on pool `pool`: its estimate, on the
+/// first pool alone.
+fn booked_left(pool: usize, part: Part) -> i64 {
+    if pool == 0 {
+        i64::from(Left(part).whole().uncached)
+    } else {
+        0
     }
 }
 
@@ -81,16 +115,17 @@ fn uncached(pool: usize, tokens: u32, held: u32) -> i64 {
     }
 }
 
-/// One worker as the sums should hold it: whether its pool counts it, what its last restate
-/// stated of its live sends, and what was sent to it since.
+/// One worker as its member should hold it: whether its pool counts it, how many times it joined,
+/// what its last restate stated of its live sends, and what was sent to it since.
 #[derive(Clone, Copy, Debug, Default)]
 struct Kept {
     counted: bool,
+    joined: u32,
     held: [i64; 3],
     since: [i64; 3],
 }
 
-/// The room, the counts its load limits read, and what the sums should hold.
+/// The room, the counts its load limits read, and what each worker should hold.
 struct Bed {
     admitted: Admitted,
     load_limits: Arc<LoadLimits>,
@@ -104,6 +139,10 @@ struct Bed {
     loads: Arc<LoadSnapshot>,
     kept: [Vec<Kept>; 2],
     requests: Vec<Request>,
+    /// The turns out, the earliest first: each a part, its pools and its band.
+    turns: Vec<(Part, u8, i32)>,
+    /// The seed of the next request's key.
+    keys: u64,
     /// The microseconds of the sequence's clock: one more for each move.
     micros: u64,
 }
@@ -201,6 +240,8 @@ impl Bed {
             loads,
             kept,
             requests: Vec::new(),
+            turns: Vec::new(),
+            keys: 0,
             micros: 10,
         };
         for pool in 0..2 {
@@ -244,20 +285,27 @@ impl Bed {
         let mut live = [0; 3];
         for request in &self.requests {
             let side = request.sides[pool];
-            if let Some(Stands::Sent {
-                worker: to, held, ..
-            }) = side
-            {
-                if to == worker {
-                    let tokens = request.part.tokens;
-                    let sent = [1, i64::from(tokens), uncached(pool, tokens, held)];
-                    live.iter_mut()
-                        .zip(sent)
-                        .for_each(|(sum, sent)| *sum += sent);
-                }
+            if matches!(side, Some(Stands::Sent { worker: to, .. }) if to == worker) {
+                add(&mut live, request.holds(pool));
             }
         }
         live
+    }
+
+    /// What the picks that stand on a worker's member count: the parts that no send took yet.
+    fn picked(&self, pool: usize, worker: usize) -> [i64; 3] {
+        let member = Some(self.kept[pool][worker].joined);
+        let mut picked = [0; 3];
+        for request in &self.requests {
+            let on = Some(Stands::Picked {
+                worker,
+                joined: member,
+            });
+            if request.sides[pool] == on {
+                add(&mut picked, request.holds(pool));
+            }
+        }
+        picked
     }
 
     /// The model of a restate of the counted workers: of `only` alone, or of every one.
@@ -267,11 +315,8 @@ impl Bed {
                 let named = only.is_none_or(|only| only == (pool, worker));
                 if named && self.kept[pool][worker].counted {
                     let held = self.live(pool, worker);
-                    self.kept[pool][worker] = Kept {
-                        counted: true,
-                        held,
-                        since: [0; 3],
-                    };
+                    let kept = &mut self.kept[pool][worker];
+                    (kept.held, kept.since) = (held, [0; 3]);
                 }
             }
         }
@@ -292,103 +337,145 @@ impl Bed {
         }
     }
 
-    /// A request of `part` books and is listed, on the first pool or as a pair on both.
-    fn book(&mut self, part: Part, pair: bool, band: i32) {
+    /// How many turns are out on `pool`.
+    fn out(&self, pool: usize) -> usize {
+        let on = |turn: &&(Part, u8, i32)| turn.1 & (1 << pool) != 0;
+        self.turns.iter().filter(on).count()
+    }
+
+    /// A waiting request of `part` asks its turn, on the first pool or as a pair on both. The
+    /// turn stands where each pool has a counted worker beyond the turns out, and is no load.
+    fn turn(&mut self, part: Part, pair: bool, band: i32) {
         let pools = if pair { FIRST | DECODES } else { FIRST };
-        assert!(self.load_limits.book(Left(part), pools), "the room is wide");
-        let list = self.load_limits.put_out_list().expect("a right is stated");
-        let listed = list
-            .list(part, pools, band)
-            .expect("a band under the right");
-        let sides = [Some(Stands::Booked), pair.then_some(Stands::Booked)];
-        self.requests.push(Request {
-            part,
-            listed,
-            sides,
-        });
+        let free = |pool: usize| self.kept[pool].iter().filter(|kept| kept.counted).count();
+        let stands = (0..2).all(|pool| free(pool) > self.out(pool));
+        let took = self.load_limits.book(Left(part), pools);
+        assert_eq!(took, stands, "a turn for each worker with room");
+        if took {
+            self.turns.push((part, pools, band));
+        }
     }
 
-    /// The send of request `at`'s side on `pool`, whose word names `named`: to `worker` holding
-    /// `held` of the prompt, or by a dispatch that names no target (`None`). The counts take a
-    /// single's send as a single's, and a side that stood booked ends its booking.
-    fn send(&mut self, at: usize, pool: usize, named: Side, to: Option<(usize, u32)>) {
-        let (part, pools) = (self.requests[at].part, [FIRST, DECODES][pool]);
-        let side = [Side::Single, Side::Decode][pool];
-        let booked = self.requests[at].sides[pool] == Some(Stands::Booked);
-        let held = to.map(|(worker, held)| {
-            let sent = Duration::from_micros(self.micros);
-            let (lease, target) = (self.lease(part.tokens, sent), self.target(pool, worker));
-            self.whole.dispatched(&lease, &target, side, 0, || true);
-            if pool == 0 {
-                self.remainder
-                    .dispatched_holding(&lease, &target, side, 0, || true, held);
-            }
-            let id = self.ids[pool][worker];
-            let tokens = Part {
-                tokens: part.tokens,
-                uncached: 0,
-            };
-            if pool == 0 {
-                self.admitted.sent_left(id, 0, tokens, held);
-            } else {
-                self.admitted.sent(id, 0, tokens);
-            }
-            let kept = &mut self.kept[pool][worker];
-            if kept.counted {
-                let counts = [1, i64::from(part.tokens), uncached(pool, part.tokens, held)];
-                kept.since
-                    .iter_mut()
-                    .zip(counts)
-                    .for_each(|(sum, count)| *sum += count);
-            }
-            self.requests[at].sides[pool] = Some(Stands::Sent {
+    /// The earliest turn ends: its request is given up, or its placing call picks a worker of
+    /// each of its pools, where its part goes, and it is listed.
+    fn place(&mut self, given_up: bool, picks: [usize; 2]) {
+        let (part, pools, band) = self.turns.remove(0);
+        if given_up {
+            self.load_limits.unbook(pools);
+            return;
+        }
+        let pair = pools & DECODES != 0;
+        let decode = pair.then(|| Pair {
+            decode_id: self.ids[1][picks[1]],
+            ..Pair::default()
+        });
+        let target = Target {
+            pair: decode,
+            ..self.target(0, picks[0])
+        };
+        self.keys += 1;
+        let key = Key::Seed(self.keys);
+        let load_limits = &self.load_limits;
+        assert!(self.admitted.record(key, load_limits, part, pools, &target));
+        load_limits.unbook(pools);
+        let listed = self
+            .admitted
+            .list_placed(load_limits, (part, pools, band), &target);
+        let on = |pool: usize, worker: usize| {
+            let kept = self.kept[pool][worker];
+            Stands::Picked {
                 worker,
-                held,
-                at: sent,
-            });
-            held
+                joined: kept.counted.then_some(kept.joined),
+            }
+        };
+        self.requests.push(Request {
+            key,
+            part,
+            listed: listed.expect("a band under the right"),
+            sides: [Some(on(0, picks[0])), pair.then(|| on(1, picks[1]))],
         });
-        if to.is_none() {
-            self.requests[at].sides[pool] = Some(Stands::Untaken);
-        }
-        if booked {
-            self.load_limits.unbook(part, pools);
-        }
-        let listed = Arc::clone(&self.requests[at].listed);
-        let counted = held.map(|held| if pool == 0 { held } else { part.tokens });
-        self.load_limits.sent_listed(&listed, named, counted);
     }
 
-    /// Request `at` ends: each send ends in the counts and each booking ends. A request put out
-    /// restates the workers it was sent to, or `restate` where it was sent nowhere.
+    fn send(&mut self, at: usize, pool: usize, named: Side, to: Option<(usize, u32)>) {
+        let (part, key) = (self.requests[at].part, self.requests[at].key);
+        let (bit, side) = ([FIRST, DECODES][pool], [Side::Single, Side::Decode][pool]);
+        let stood = self.requests[at].sides[pool];
+        let Some((worker, held)) = to else {
+            self.admitted.unbook(key, bit);
+            self.requests[at].sides[pool] = Some(Stands::Untaken);
+            let listed = Arc::clone(&self.requests[at].listed);
+            self.load_limits.sent_listed(&listed, named, None);
+            return;
+        };
+        let sent = Duration::from_micros(self.micros);
+        let (lease, target) = (self.lease(part.tokens, sent), self.target(pool, worker));
+        self.whole.dispatched(&lease, &target, side, 0, || true);
+        if pool == 0 {
+            self.remainder
+                .dispatched_holding(&lease, &target, side, 0, || true, held);
+        }
+        let id = self.ids[pool][worker];
+        let tokens = Part {
+            tokens: part.tokens,
+            uncached: 0,
+        };
+        let stated = if pool == 0 { held } else { 0 };
+        let moved = self
+            .admitted
+            .sent_booked(key, bit, (id, 0), (tokens, Some(stated)));
+        let kept = &mut self.kept[pool][worker];
+        let member = Some(Stands::Picked {
+            worker,
+            joined: Some(kept.joined),
+        });
+        assert_eq!(
+            moved,
+            kept.counted && stood == member,
+            "only the same member can convert a booking"
+        );
+        if !moved {
+            self.admitted.sent_left(id, 0, tokens, stated);
+        }
+        if kept.counted {
+            let counts = [1, i64::from(part.tokens), uncached(pool, part.tokens, held)];
+            add(&mut kept.since, counts);
+        }
+        self.requests[at].sides[pool] = Some(Stands::Sent {
+            worker,
+            held,
+            at: sent,
+        });
+        let listed = Arc::clone(&self.requests[at].listed);
+        self.load_limits
+            .sent_listed(&listed, named, Some((part.tokens, held)));
+    }
+
+    /// Request `at` ends: each send ends in the counts and each part that still stands comes off
+    /// its worker. A request put out restates the workers it was sent to, or `restate` where it
+    /// was sent nowhere.
     fn end(&mut self, at: usize, out: bool, restate: (usize, usize)) {
         let request = self.requests.swap_remove(at);
         let mut went = Vec::new();
         for (pool, side) in request.sides.iter().enumerate() {
-            match *side {
-                Some(Stands::Sent {
-                    worker,
-                    held,
-                    at: sent,
-                }) => {
-                    let lease = self.lease(request.part.tokens, sent);
-                    let (rank, side) = (
-                        (self.ids[pool][worker], 0),
-                        [Side::Single, Side::Decode][pool],
-                    );
-                    self.whole.send_ended(0, rank, &lease, side, held);
-                    if pool == 0 {
-                        self.remainder.send_ended(0, rank, &lease, side, held);
-                    }
-                    went.push((pool, worker));
+            if let Some(Stands::Sent {
+                worker,
+                held,
+                at: sent,
+            }) = *side
+            {
+                let lease = self.lease(request.part.tokens, sent);
+                let (rank, side) = (
+                    (self.ids[pool][worker], 0),
+                    [Side::Single, Side::Decode][pool],
+                );
+                self.whole.send_ended(0, rank, &lease, side, held);
+                if pool == 0 {
+                    self.remainder.send_ended(0, rank, &lease, side, held);
                 }
-                Some(Stands::Booked) => {
-                    self.load_limits
-                        .unbook(request.part, [FIRST, DECODES][pool]);
-                }
-                _ => {}
+                went.push((pool, worker));
             }
         }
+        self.admitted.unbook(request.key, FIRST | DECODES);
         let list = self.load_limits.put_out_list().expect("a right is stated");
         let _ = list.ended(&request.listed);
         if out {
@@ -421,65 +508,81 @@ impl Bed {
         uses
     }
 
-    /// Each load limit's use made fresh: the counted workers' restated and since parts, and the
-    /// live bookings.
+    /// What a worker's member holds of the host's parts, made fresh: the picks that stand on it,
+    /// and the sends since its restate.
+    fn on(&self, pool: usize, worker: usize) -> [i64; 3] {
+        let mut on = self.picked(pool, worker);
+        add(&mut on, self.kept[pool][worker].since);
+        on
+    }
+
+    /// Each load limit's use made fresh: what each counted worker's restate stated, and what its
+    /// member holds since.
     fn fresh(&self) -> Vec<f64> {
         let weights = WEIGHTS.iter();
         let fresh = weights.map(|&(pool, weights)| {
-            let workers = self.kept[pool].iter().filter(|kept| kept.counted);
+            let workers = (0..SIZES[pool]).filter(|worker| self.kept[pool][*worker].counted);
             let held: i64 = workers
-                .map(|kept| weighed(kept.held, weights) + weighed(kept.since, weights))
+                .map(|worker| {
+                    let stated = weighed(self.kept[pool][worker].held, weights);
+                    stated + weighed(self.on(pool, worker), weights)
+                })
                 .sum();
-            let booked = self
-                .requests
-                .iter()
-                .filter(|request| request.sides[pool] == Some(Stands::Booked));
-            let booked: i64 = booked
-                .map(|request| weighed(request.holds(pool), weights))
-                .sum();
-            (held + booked) as f64
+            held as f64
         });
         fresh.collect()
     }
 
-    /// Whether the side of `request` on `pool` stands in its pool's sums, so that its end frees
-    /// what it holds: a request sent to a worker the pool no longer counts frees nothing, as the
-    /// page says.
-    fn counted(&self, request: &Request, pool: usize) -> bool {
-        match request.sides[pool] {
-            Some(Stands::Sent { worker, .. }) => self.kept[pool][worker].counted,
-            _ => true,
-        }
-    }
-
-    /// The checks of one step: every use against the fresh one, and every listed request's credit
-    /// against what it holds.
+    /// The checks of one step: each counted worker's own counts and each pool's turns out against
+    /// the fresh ones, every use against the fresh one, and every listed request's credit against
+    /// what it holds.
     fn check(&self, seed: u64, step: usize) {
-        let fresh = self.fresh();
-        assert_eq!(self.uses(), fresh, "seed {seed}, step {step}: the sums");
-        let look = self.load_limits.preemption_sums();
-        for (rule, observed) in look.into_iter().enumerate() {
-            let pool = WEIGHTS[rule].0;
-            let workers = self.kept[pool].iter().filter(|kept| kept.counted).count();
-            let expected = (fresh[rule], ROOMY * workers as f64);
-            assert_eq!(observed, expected, "seed {seed}, step {step}, rule {rule}");
+        for pool in 0..2 {
+            let out = self.load_limits.pools[pool].turns_out.load(Relaxed);
+            assert_eq!(
+                out as usize,
+                self.out(pool),
+                "seed {seed}, step {step}: the turns out on pool {pool}"
+            );
+            for worker in 0..SIZES[pool] {
+                let named = (self.ids[pool][worker], 0);
+                let member = self.admitted.member_of(&self.load_limits, pool, named);
+                let counted = self.kept[pool][worker].counted;
+                assert_eq!(member.is_some(), counted, "seed {seed}, step {step}");
+                if let Some(member) = member {
+                    let (requests, tokens, left) = member.load.on.read();
+                    assert_eq!(
+                        [requests, tokens, left],
+                        self.on(pool, worker),
+                        "seed {seed}, step {step}: worker {worker} of pool {pool}"
+                    );
+                }
+            }
         }
+        assert_eq!(
+            self.uses(),
+            self.fresh(),
+            "seed {seed}, step {step}: the uses"
+        );
         for request in &self.requests {
             for (rule, &(pool, weights)) in WEIGHTS.iter().enumerate() {
                 let frees = weighed(self.load_limits.frees(&request.listed, pool), weights);
                 let holds = weighed(request.holds(pool), weights);
-                if self.counted(request, pool) {
-                    assert_eq!(
-                        frees, holds,
-                        "seed {seed}, step {step}, rule {rule}: the credit of {:?}",
-                        request.sides
-                    );
-                } else {
-                    assert!(frees >= holds, "seed {seed}, step {step}, rule {rule}");
-                }
+                assert_eq!(
+                    frees, holds,
+                    "seed {seed}, step {step}, rule {rule}: the credit of {:?}",
+                    request.sides
+                );
             }
         }
     }
+}
+
+/// Adds `counts` to `sum`, count by count.
+fn add(sum: &mut [i64; 3], counts: [i64; 3]) {
+    sum.iter_mut()
+        .zip(counts)
+        .for_each(|(sum, count)| *sum += count);
 }
 
 /// One seeded sequence of `steps` moves, checked behind each, and ended with nothing live.
@@ -489,24 +592,33 @@ fn drifted(seed: u64, steps: usize) {
     for step in 0..steps {
         bed.micros += 10;
         let live = bed.requests.len();
-        match seeded.below(16) {
-            0..=4 => {
+        match seeded.below(18) {
+            0..=3 => {
                 let tokens = 1 + seeded.below(64) as u32;
                 let uncached = seeded.below(u64::from(tokens) + 1) as u32;
                 let band = -50 - seeded.below(50) as i32;
-                bed.book(Part { tokens, uncached }, seeded.below(4) == 0, band);
+                bed.turn(Part { tokens, uncached }, seeded.below(4) == 0, band);
+            }
+            4 | 16 | 17 if !bed.turns.is_empty() => {
+                let picks = [0, 1].map(|pool| seeded.below(SIZES[pool] as u64) as usize);
+                bed.place(seeded.below(5) == 0, picks);
             }
             5..=8 if live > 0 => {
-                // A booked side, or a decode that a dispatch naming no target left chosen.
+                // A picked side, or a decode that a dispatch naming no target left chosen.
                 let at = seeded.below(live as u64) as usize;
                 let sides = bed.requests[at].sides;
                 let sendable = (0..2).filter(|&pool| {
-                    let stands = sides[pool];
-                    stands == Some(Stands::Booked) || (pool == 1 && stands == Some(Stands::Untaken))
+                    let picked = matches!(sides[pool], Some(Stands::Picked { .. }));
+                    picked || (pool == 1 && sides[pool] == Some(Stands::Untaken))
                 });
                 if let Some(pool) = sendable.min() {
                     let to = (seeded.below(4) != 0).then(|| {
-                        let worker = seeded.below(SIZES[pool] as u64) as usize;
+                        // Its picked worker three times in four, and else any of the pool.
+                        let any = seeded.below(SIZES[pool] as u64) as usize;
+                        let worker = match sides[pool] {
+                            Some(Stands::Picked { worker, .. }) if seeded.below(4) != 0 => worker,
+                            _ => any,
+                        };
                         let tokens = bed.requests[at].part.tokens;
                         (worker, seeded.below(u64::from(tokens) + 1) as u32)
                     });
@@ -544,8 +656,10 @@ fn drifted(seed: u64, steps: usize) {
                 let others = bed.kept[pool].iter().filter(|kept| kept.counted).count();
                 let kept = &mut bed.kept[pool][worker];
                 if !kept.counted || others > 1 {
+                    // A worker that joins again stands on a new member.
                     *kept = Kept {
                         counted: !kept.counted,
+                        joined: kept.joined + 1,
                         ..Kept::default()
                     };
                     bed.staff(pool);
@@ -555,13 +669,16 @@ fn drifted(seed: u64, steps: usize) {
         }
         bed.check(seed, step);
     }
+    while !bed.turns.is_empty() {
+        bed.place(true, [0, 0]);
+    }
     while !bed.requests.is_empty() {
         bed.end(0, false, (0, 0));
     }
-    for pool in 0..2 {
-        bed.kept[pool]
-            .iter_mut()
-            .for_each(|kept| kept.counted = true);
+    for pool in 0..bed.kept.len() {
+        for kept in &mut bed.kept[pool] {
+            (kept.counted, kept.joined) = (true, kept.joined + u32::from(!kept.counted));
+        }
         bed.staff(pool);
     }
     bed.micros += 10;
@@ -574,11 +691,71 @@ fn drifted(seed: u64, steps: usize) {
     );
 }
 
-/// Whatever moves came in whatever order, the sums read as sums made fresh of the live requests,
-/// each listed request's credit is what it holds, and with nothing live every sum is 0.
 #[test]
-fn the_sent_sums_and_each_credit_read_as_fresh_ones_under_seeded_moves() {
+fn each_workers_counts_and_each_credit_read_as_fresh_ones_under_seeded_moves() {
     for seed in 1..=300 {
         drifted(seed, 300);
     }
+}
+
+#[test]
+fn a_send_after_the_worker_rejoins_counts_on_the_new_member_before_a_restate() {
+    let mut bed = Bed::new();
+    let part = Part {
+        tokens: 64,
+        uncached: 16,
+    };
+    bed.turn(part, false, -50);
+    bed.place(false, [0, 0]);
+    for counted in [false, true] {
+        let kept = &mut bed.kept[0][0];
+        kept.counted = counted;
+        kept.joined += 1;
+        bed.staff(0);
+    }
+    bed.send(0, 0, Side::Single, Some((0, 8)));
+    bed.check(0, 0);
+    assert_eq!(bed.on(0, 0), [1, 64, 56]);
+}
+
+#[test]
+fn each_dispatch_replaces_only_its_own_side_of_the_listing() {
+    let mut bed = Bed::new();
+    bed.turn(
+        Part {
+            tokens: 80,
+            uncached: 70,
+        },
+        true,
+        -50,
+    );
+    bed.place(false, [0, 0]);
+    let limits = &bed.load_limits;
+    let listed = &bed.requests[0].listed;
+    let credits = || [0, 1].map(|pool| limits.frees(listed, pool));
+    assert_eq!(credits(), [[1, 80, 70], [1, 80, 0]]);
+    limits.sent_listed(listed, Side::Prefill, Some((100, 20)));
+    assert_eq!(credits(), [[1, 100, 80], [1, 80, 0]]);
+    limits.sent_listed(listed, Side::Decode, None);
+    assert_eq!(credits(), [[1, 100, 80], [0; 3]]);
+    limits.sent_listed(listed, Side::Decode, Some((40, 0)));
+    assert_eq!(credits(), [[1, 100, 80], [1, 40, 0]]);
+}
+
+/// A decode's credit is what a count of sends holds of it: under 2^31 tokens.
+#[test]
+fn a_decode_is_credited_no_more_than_its_count_holds() {
+    let mut bed = Bed::new();
+    bed.turn(
+        Part {
+            tokens: 80,
+            uncached: 70,
+        },
+        true,
+        -50,
+    );
+    bed.place(false, [0, 0]);
+    let (limits, listed) = (&bed.load_limits, &bed.requests[0].listed);
+    limits.sent_listed(listed, Side::Decode, Some((1 << 31, 0)));
+    assert_eq!(limits.frees(listed, 1), [1, (1 << 31) - 1, 0]);
 }

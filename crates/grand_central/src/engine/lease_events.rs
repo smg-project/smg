@@ -30,7 +30,7 @@ use super::{
     decision::{Decision, Target},
     decision_engine::HeldDecision,
     framework::{admission::booked::Key, Engine, Issuing, Stated},
-    view::{Session, WorkerId},
+    view::{tokens_or_text, Session, WorkerId},
 };
 use crate::tracking::{
     lease::{Lease, ReleaseReason, Said, Side},
@@ -76,16 +76,18 @@ fn held_at(decision: &Decision, lease: &Lease, index: usize) -> u32 {
     pick.share_at(index).held_of(lease.prompt_size())
 }
 
-/// The tokens of its prompt that the worker of a send of `side` to the
-/// target at `index` holds, as an admission's load limits take that send
-/// ([`single`], [`pair`]): the decision's statement, and none for a
-/// decode or a side that the admissions' own count takes whole
-/// ([`stages_hear`]). A single's send is [`SINGLE_SEND`]'s.
-pub(crate) fn held_at_send(held: &HeldDecision<'_>, side: Side, index: u8) -> u32 {
-    if side == Side::Decode || !stages_hear(held.decision, side) {
-        return 0;
+/// The prompt size and its held prefix as charged at dispatch. A decode
+/// carries its own prompt size and takes no credit for the cached prefix.
+pub(crate) fn held_at_send(held: &HeldDecision<'_>, side: Side, index: u8) -> (u32, u32) {
+    if side == Side::Decode {
+        return (tokens_or_text(held.decode.tokens, held.decode.bytes), 0);
     }
-    held_at(held.decision, held.lease, usize::from(index))
+    let cached = if stages_hear(held.decision, side) {
+        held_at(held.decision, held.lease, usize::from(index))
+    } else {
+        0
+    };
+    (held.lease.prompt_size(), cached)
 }
 
 /// The side the counts take a single's send on, whatever side its frame

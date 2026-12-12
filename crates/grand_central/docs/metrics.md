@@ -197,9 +197,9 @@ This is the family an embedded gateway publishes, with its labels and their valu
 - The fleet's count is the sum over the replicas' endpoints.
 
 **The engine's own families.**
-The page ends with the families of a spec's admissions, the refusals by reason and name and, last under any spec, `smg_policy_hosts`.
+The page ends with the families of a spec's admissions, the refusals by reason and name and, last under any spec, `smg_policy_hosts` and `smg_policy_hosts_wait_seconds`.
 The engine writes them as text at each scrape, so the table above lists none, and no recorder of the controller holds one.
-[Admissions](#admissions) and [Refusals by reason and name](#refusals-by-reason-and-name) have them, and [The spec's generation](#the-specs-generation) has the gauge.
+[Admissions](#admissions) and [Refusals by reason and name](#refusals-by-reason-and-name) have them, and [The spec's generation](#the-specs-generation) has those two gauges.
 On the controller's page that gauge reads the count of gateways that its frames stated last.
 
 ## Plugin stats
@@ -249,11 +249,11 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_cache_aware_prefix_margin_held_total` | — | Open. An embedded successor requires the scorer to report whether the margin held without an extra read. Otherwise the counter ends with classic routing. |
 | — | `smg_policy_shadow_decisions_total{binding,side,kind}` | New with the engine: shadow decisions beside live ones. See [Shadow decisions](#shadow-decisions). |
 | — | `smg_policy_faults_total{kind}` | New with the engine: panics the engine held and counted. See [Faults of the engine](#faults-of-the-engine). |
-| — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}`, `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}`, `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}`, `smg_policy_admission_rate_limit_counters{admission,rate_limit}`, `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
+| — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}`, `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}`, `smg_policy_admission_load_limit_workers_without_window{admission,model,role,load_limit}`, `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}`, `smg_policy_admission_rate_limit_counters{admission,rate_limit}`, `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
 | — | `smg_policy_admission_preempted_total{admission,band,by_band}` | New with the engine: the placed requests that a request of a queue that says `can_preempt` put out. See [Admissions](#admissions). |
 | — | `smg_policy_sheds_total{reason,name}` | New with the engine: the refusals it answered, by reason and name. See [Refusals by reason and name](#refusals-by-reason-and-name). |
 | — | `smg_policy_spec_generation`, `smg_policy_spec_apply_total{result}` | New with the engine: the spec the gateway's engine runs, and the specs it was handed. See [The spec's generation](#the-specs-generation). |
-| — | `smg_policy_hosts` | New with the engine: the count of hosts that an admission's `share: auto` divides by. See [The spec's generation](#the-specs-generation). |
+| — | `smg_policy_hosts`, `smg_policy_hosts_wait_seconds` | New with the engine: the count of hosts that an admission's `share: auto` divides by, and the wait for a first count. See [The spec's generation](#the-specs-generation). |
 | — | — | Planned addition. An embedded writer is pending for `smg_policy_leases{kind,state}`. |
 | — | — | Planned renames of the standalone controller's `smg_grand_central_decide_busy_total` to `smg_policy_fallback_total{reason}` for fallback and of its `smg_grand_central_decide_budget_outlasted_total` to `smg_policy_deadline_misses_total` for decision deadlines. No code writes the new names yet. |
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
@@ -426,6 +426,12 @@ The engine writes them as text at each scrape, with the admissions' families (`I
 - An SMG gateway states no count of its own in this build: its gauge reads the count that its controller told last, and 0 with no controller.
   A controller's own gauge reads the count that its frames stated last.
 
+- `smg_policy_hosts_wait_seconds` is how long the spec in force waited for a first count of hosts, or has waited so far.
+  The engine's upkeep measures it, and it reads 0 under a spec that never waited.
+
+- While that wait lasts, an admission's `share: auto` is a part of nothing.
+  The host may pass one request across all its auto load limits if the required workers have capacity.
+
 - `smg_policy_spec_apply_total{result}` counts the specs the engine was handed.
   `applied` counts each spec it put in force, the spec of its start among them.
   `rejected` counts each refusal of a spec, where the spec before stays in force.
@@ -458,10 +464,12 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - A scheduler of one queue that states its range, its `size` and its `timeout_ms` alone writes no `band-full` row.
 
-- `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}` is a load limit's use over its ceiling in one model's pool.
-  At 1 the load limit is crossed.
+- `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}` is the summed load of a load limit's counted workers over their summed ceilings, in one model's pool.
   A load limit that counts no worker reads 1.
   An encoders' load limit whose pool has no list that holds a worker reads 0: it closes nothing.
+
+- Each worker is judged by itself, so a value under 1 does not say that every worker has capacity.
+  No request is judged by the ratio: it can read under 1 while requests wait, and over 1 while they pass.
 
 - A gateway under a controller writes no row of either gauge for a load limit that reads a load report.
   It hears none, so that load limit counts nothing there: read it on the controller's page.
@@ -473,8 +481,12 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   Under `count-only` every request is placed, and under `enforce` the bands that no queue takes are counted and not judged.
   A report's figure also counts work that ended since.
 
-- The ratio reads 0 under a limit of `load.max_running` while a worker that the load limit counts states no running window.
-  The load limit holds nobody for that time.
+- A worker that states no running window, under a limit of `load.max_running`, is in neither sum of the ratio.
+  Such a worker always has capacity under that load limit.
+  Where every counted worker states none, the ratio reads 0.
+
+- `smg_policy_admission_load_limit_workers_without_window{admission,model,role,load_limit}` is the counted workers that state no running window.
+  It reads 0 under a load limit whose `limit` is not `load.max_running`.
 
 - `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}` is the workers the load limit counts.
   Zero says its reports are stale, or that the encoders' pool has no list that holds a worker.
@@ -623,18 +635,19 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 The engine also writes a log line where a load limit turns, and none at a request: each names the admission, the model and the load limit.
 It warns where a load limit counts no worker, and says where it counts one again.
-Such a load limit stands crossed from the warning until its clearing is said.
-It says where a load limit crosses and where it clears, with the use and the ceiling.
+No worker of its pool has capacity from the warning until that line.
+No line says that a worker turns overloaded or has capacity again.
 A gateway under a controller writes none of these lines for a load limit that reads a load report.
+
+It warns once for each worker that states no running window under a limit of `load.max_running`, by the worker's name.
 
 It warns where a rate limit by tenant passes requests uncounted, once a spec for each cause: a request with no tenant, and a new tenant past that limit's 65,536.
 The program whose engine judged the request writes it: a controller for what it decides, and a gateway for what it decides by itself.
 
 An encoders' load limit with no list that holds a worker gets a warning of its own: it closes nothing.
 
-A request that finds a load limit at its ceiling leaves the telling to the next restate, within a second.
-A crossing that is gone at that restate leaves no log line.
-A new spec's engine starts each load limit anew: it says again a load limit it finds crossed, and says no clearing of one the spec before left crossed.
+A restate says each turn once: at a load report, at a change of a pool's lists and at the upkeep's pass.
+A new spec's engine starts each load limit anew: it says again a load limit that it finds with no counted worker.
 
 A host's `InProcess::close_admission` writes the step's close to the log once, with the requests the close refuses.
 It writes the line under a spec whose bindings name an admission, and wherever the close ended a ticket.

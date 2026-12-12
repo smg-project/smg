@@ -43,15 +43,20 @@ use super::{
     tickets::Rooms,
     Asker, InProcess, Loaded, PoolMembers,
 };
-use crate::engine::{
-    decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
-    framework::{
-        admission::{
-            AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, DECODES, ENCODERS, FIRST,
+use crate::{
+    engine::{
+        decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
+        framework::{
+            admission::{
+                AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, DECODES, ENCODERS,
+                FIRST,
+            },
+            limits::{self, Charged, Held, Limit, NoRoom},
         },
-        limits::{self, Charged, Held, Limit, NoRoom},
+        view::{Phase, RequestFacts, WireModes},
+        HeldDecision,
     },
-    view::{Phase, RequestFacts, WireModes},
+    tracking::lease::{Said, Side},
 };
 
 /// A list's word of its model's admission ([`PoolMembers::load_limits`]): the
@@ -1263,8 +1268,8 @@ impl InProcess {
     }
 
     /// The load limits' part of the upkeep at `now`: every worker's part is
-    /// restated, so a report that grew stale and a worker that turned not
-    /// ready leave the sums, and so does a worker no standing list names.
+    /// restated, so a worker whose report grew stale, one that turned not
+    /// ready and one that no standing list names are counted no more.
     /// The limits' part follows it: each limit drops the counters that
     /// have filled again, and says once why it passed a request uncounted.
     ///
@@ -1311,8 +1316,8 @@ impl InProcess {
     /// of the document in force that a binding names has a `share` of `auto`, written or left out,
     /// in a host that says it states the count of hosts
     /// ([`StageRegistry::stating_hosts`](crate::stages::StageRegistry::stating_hosts)), and the
-    /// amounts of that document stand at no count of hosts yet. Such an admission hands out
-    /// nothing of its part meanwhile.
+    /// amounts of that document stand at no count of hosts yet. The gateway can pass one
+    /// request under its auto load limits while it waits.
     ///
     /// A count that the host states ([`Self::set_hosts`]) is put in force at the engine's next
     /// upkeep, so the answer turns `false` at that pass, a second behind the first count at the
@@ -1332,6 +1337,7 @@ impl InProcess {
     /// admissions follows it pays one test.
     pub(super) fn follow_hosts(&self, document: &InForce, now: Instant) {
         if let Some(admitted) = document.spec.engine().admitted() {
+            admitted.share_first(&self.first);
             admitted.turn(|| self.hosts.load(Acquire), &self.clock, now);
         }
     }
@@ -1340,6 +1346,51 @@ impl InProcess {
     /// while it stated none: the one row of `smg_policy_hosts`.
     pub(super) fn hosts_stated(&self) -> u32 {
         self.hosts.load(Relaxed)
+    }
+
+    /// Wakes the orders of tickets where a call of `document` owes it: a
+    /// turn ended at a pick or was given up, or a part came off a worker
+    /// that has room again, while a ticket waited. One test of the
+    /// admissions' word, in line behind each such call
+    /// ([`Admitted::takes_owed`]): under a document whose orders are owed
+    /// nothing it is all a request pays.
+    ///
+    /// [`Admitted::takes_owed`]: crate::engine::framework::admission::Admitted::takes_owed
+    #[inline(always)]
+    pub(super) fn wake_owed(&self, document: &InForce) {
+        let admitted = document.spec.engine().admitted();
+        if admitted.is_some_and(|admitted| admitted.takes_owed()) {
+            self.woken(document);
+        }
+    }
+
+    /// A release, a prefill ending before decode, or a dispatch that revises a
+    /// booking can give a worker room. Wake the next ticket in that same call.
+    #[inline(always)]
+    pub(super) fn told_in_line(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        let sends = document.spec.engine();
+        self.told_of(sends, sends, held, said);
+        let frees = match said {
+            Said::Released(..) => true,
+            Said::Completed(ended) => ended.side == Side::Prefill,
+            Said::Dispatched(..) => sends.admitted().is_some_and(|admitted| admitted.holds()),
+        };
+        if frees {
+            self.wake_owed(document);
+        }
+    }
+
+    /// The wake that [`Self::wake_owed`] owes, out of line: each order of
+    /// tickets is woken on the load limits as they stand, at the instant
+    /// of the clock that the upkeep's pass and a report's telling read.
+    /// So a ticket's wait is one length for the three: under a host whose
+    /// clock stands still, a wake behind a release reads the age that the
+    /// next pass reads.
+    #[cold]
+    #[inline(never)]
+    fn woken(&self, document: &InForce) {
+        let now = tokio::time::Instant::now().into_std();
+        self.tickets.reported(document, now);
     }
 }
 

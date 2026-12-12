@@ -12,6 +12,8 @@ use std::{
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
+use smg_worker::identity::basic::Worker;
+
 use super::{
     super::{counted, in_order_spec, validated},
     *,
@@ -423,17 +425,17 @@ fn a_cached_budgets_refusal_takes_no_ticket_and_no_pick() {
     assert_eq!(held(engine).1, 0, "nothing booked");
 }
 
-/// The engine behind a request that took a ticket under a full load limit, with
-/// the ticket and the two requests that fill the load limit. One request of a
-/// band that is not held was sent its prompt and has ended, so its worker
-/// holds the prompt. The held request of that prompt was charged where it
-/// took its ticket, inside its first decision and by its estimate: its
-/// whole body as cached.
-fn held_under_a_full_load_limit<'a>(
-    members: &'a PublishedList,
-    entry: &'a Entry<'a>,
-) -> (&'static InProcess, Ticket, Vec<Placement<'a>>) {
-    // Two workers of a send and a half each: the load limit's ceiling is three.
+/// The engine behind a request that took a ticket while each worker stood
+/// over its mark, with the ticket and the three requests that keep the
+/// workers there. One request of a band that is not held was sent its
+/// prompt and has ended, so its worker holds the prompt. The held request
+/// of that prompt was charged where it took its ticket, inside its first
+/// decision and by its estimate: its whole body as cached.
+fn held_under_a_full_load_limit(
+    members: &PublishedList,
+    entry: &Entry<'_>,
+) -> (&'static InProcess, Ticket, Vec<Placement<'static>>) {
+    // Each worker has room at one send and closes at two.
     let load_limits =
         json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
     let document = holding(stock("cache_aware"), 1, load_limits, 8);
@@ -441,6 +443,7 @@ fn held_under_a_full_load_limit<'a>(
     let whole = f64::from(PROMPT);
     let warm = engine.place(&stating(0, None, members, entry));
     let mut warm = warm.expect("a placement");
+    let holder = Arc::clone(&warm.worker);
     warm.sent(Side::Single);
     warm.ended(Side::Single, good(0));
     drop(warm);
@@ -450,9 +453,23 @@ fn held_under_a_full_load_limit<'a>(
         "its send stands on the load limit"
     );
     stand(engine, whole, 0.0);
-    // Two requests of no body fill the load limit.
-    let bare = || engine.place(&request(-100, 0, None, WorkerLists::Single(members.lent())));
-    let fitted: Vec<_> = (0..2).map(|_| bare().expect("room")).collect();
+    // One bodyless pick beside the warm send and two on the other worker
+    // bring each to two, past its mark of 1.5.
+    let mut fitted = Vec::new();
+    for worker in members.workers().iter() {
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        let bare = PlaceRequest {
+            admits: Some(&admits),
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        };
+        let sent = usize::from(Arc::ptr_eq(worker, &holder));
+        for _ in sent..2 {
+            let placed = engine.place(&bare).expect("room on the requested worker");
+            assert!(Arc::ptr_eq(&placed.worker, worker));
+            fitted.push(placed.kept());
+        }
+    }
+    assert_eq!(held(engine), (vec![4.0], 3), "one send and three picks");
     let waits = engine
         .place(&stating(-100, None, members, entry))
         .map(|_| ());
@@ -460,7 +477,8 @@ fn held_under_a_full_load_limit<'a>(
         panic!("the load limit is full: {waits:?}");
     };
     stand(engine, whole, whole);
-    assert_eq!(charged(engine), 4, "charged where it took its ticket");
+    // One warm request, three bodyless requests and the ticket's request.
+    assert_eq!(charged(engine), 5, "charged where it took its ticket");
     (engine, ticket, fitted)
 }
 
@@ -484,7 +502,9 @@ async fn a_held_request_is_charged_once_and_its_turn_ends_by_what_its_ticket_kep
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     let placed = engine.place(&stating(-100, Some(ticket), &members, &entry));
     let mut placed = placed.expect("its turn came");
-    assert_eq!(charged(engine), 4, "a ticket's turn charges nothing");
+    // The five charges include the ticket. The warm send cost 4,096
+    // uncached tokens and the ticket cost 4,096 cached tokens.
+    assert_eq!(charged(engine), 5, "a ticket's turn charges nothing");
     stand(engine, whole, whole);
     assert_eq!(words(engine), 1, "the word made again");
     placed.sent(Side::Single);
@@ -507,15 +527,16 @@ fn a_hold_that_ends_with_no_turn_keeps_its_charge() {
     let (engine, ticket, fitted) = held_under_a_full_load_limit(&members, &entry);
     let whole = f64::from(PROMPT);
 
-    assert_eq!(words(engine), 2, "of the two that fill the load limit");
+    assert_eq!(words(engine), 3, "one for each bodyless pick");
     engine.give_up(ticket, ReleaseReason::ClientGone);
     stand(engine, whole, whole);
-    assert_eq!(words(engine), 2, "a ticket leaves no word");
+    assert_eq!(words(engine), 3, "a ticket leaves no word");
     drop(fitted);
     engine.sweep(Instant::now());
     let again = engine.place(&stating(-100, None, &members, &entry));
     let again = again.expect("room on the load limit");
-    assert_eq!(charged(engine), 5, "a new arrival");
+    // The sixth charge adds 4,096 to the ticket's 4,096 cached tokens.
+    assert_eq!(charged(engine), 6, "a new arrival");
     stand(engine, whole, 2.0 * whole);
     drop(again);
 }

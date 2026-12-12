@@ -299,20 +299,10 @@ fn an_encode_request_handed_made_is_asked_in_its_band_as_cut() {
     assert!(page.contains(counted), "the call is counted: {page}");
 }
 
-/// An admission under `count-only` at a `share` under 1 keeps a booking. At
-/// an entry that issues no lease the request takes the admission's step
-/// and its booking ends at once, as a pair's does there. It is counted
-/// against the room that the kept bookings leave, and no part of it stays
-/// booked: four requests in a row pass at each such entry, where kept parts
-/// would leave the fourth no room. The entry that issues a lease keeps the
-/// booking under the pair's lease, as a pair's is kept. So three requests
-/// pass there and book, this host's half of the room and one part more,
-/// and the fourth counts `would-hold` and is placed at once with no part
-/// booked.
 #[test]
 fn an_encode_request_under_a_share_books_under_its_lease_alone() {
-    // Two prefills of two sends each: this host's half of that room is two,
-    // and it places one part more.
+    // Two prefills of two sends each: this host's half of a prefill's room
+    // is one.
     let host = admitting_at(100, 2, 0.5);
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
     let keys = [Identity::plain("item")];
@@ -354,19 +344,17 @@ fn an_encode_request_under_a_share_books_under_its_lease_alone() {
     }
     assert_eq!(judged(entry), (8, 0), "a deciding thread's entry");
     assert_eq!(booked(), [0.0], "no part stays booked");
+    // The second finds a prefill with room whichever prefill took the
+    // first.
     let mut leases = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..2 {
         let leased = entry.decide_encode_at(&asks, items, &mut placed, || now);
         let (leased, _) = leased.expect("a decision");
         assert!(leased.lease.is_some(), "no lease: {:?}", leased.decision);
         leases.push(leased);
     }
-    assert_eq!(judged(entry), (11, 1), "the entry that issues a lease");
-    assert_eq!(
-        booked(),
-        [3.0],
-        "the half and one part more stay booked under their leases"
-    );
+    assert_eq!(judged(entry), (10, 0), "the entry that issues a lease");
+    assert_eq!(booked(), [2.0], "both parts stay booked under a lease");
 }
 
 /// A request that its decision declines ahead of its pass is asked nothing

@@ -1405,16 +1405,18 @@ impl Placement<'_> {
         self.held.guard().is_some()
     }
 
-    /// The seed of the placement's request and the number of its lease,
-    /// for the engine's call that lists a placed request
-    /// (`InProcess::preemptible`): the admission step left the request
-    /// under that seed, and its listing ends at that lease's last word.
-    /// `None` for a placement that holds no lease.
+    /// The seed of the placement's request, the number of its lease and
+    /// the target its host takes, for the engine's call that lists a
+    /// placed request (`InProcess::preemptible`): the admission step left
+    /// the request under that seed, its listing ends at that lease's last
+    /// word, and its part stands on that target's workers. `None` for a
+    /// placement that holds no lease.
     #[cfg(feature = "in-process")]
-    pub(crate) fn seed_and_lease(&self) -> Option<(u64, u64)> {
+    pub(crate) fn listed_as(&self) -> Option<(u64, u64, crate::engine::Target)> {
         let held = self.held.guard()?;
         let leased = held.lease()?;
-        Some((held.decision().trace().seed, leased.lease.id.0))
+        let seed = held.decision().trace().seed;
+        Some((seed, leased.lease.id.0, *held.target()))
     }
 
     /// The wait of a request that its controller's answer placed, for a

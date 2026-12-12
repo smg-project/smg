@@ -53,6 +53,7 @@ mod labels;
 mod limits;
 mod shared;
 mod told;
+mod window;
 
 /// `document` under the generation `number`, whose first binding names
 /// the admission `batch`: on, under `count-only`, holding every band under
@@ -208,7 +209,7 @@ fn a_request_of_a_held_band_is_judged_counted_and_placed_at_once() {
     drop((first, fifth, other, unheld));
 }
 
-/// The role's ceiling is the windows' sum, each at the percent that the headroom leaves.
+/// Each worker's ceiling is its own window, at the percent that the headroom leaves.
 #[test]
 fn a_load_limit_of_the_running_window_holds_each_worker_to_its_own() {
     let load_limits = json!({ "single": [{
@@ -228,7 +229,8 @@ fn a_load_limit_of_the_running_window_holds_each_worker_to_its_own() {
         worker.set_status(WorkerStatus::Ready);
         Arc::new(worker)
     };
-    // Windows of 2 and 6: a half of each is four in all.
+    // Windows of 2 and 6: a half of each is 1 and 3. The rotation sends by turns, and the
+    // worker of 6 has the fifth.
     let list: Arc<[_]> = [2, 6].into_iter().enumerate().map(windowed).collect();
     let members = PublishedList::new(Arc::clone(&list));
     let sent = || {
@@ -239,10 +241,20 @@ fn a_load_limit_of_the_running_window_holds_each_worker_to_its_own() {
     };
     let first: Vec<_> = (0..4).map(|_| sent()).collect();
     assert_eq!(counted(engine, Some(-100)), (4, 0));
-    assert_eq!(load_limits_of(engine), [(4.0, 4.0, 2)], "1 of 2, 3 of 6");
+    assert_eq!(
+        load_limits_of(engine),
+        [(4.0, 4.0, 2)],
+        "2 over 1, 2 under 3"
+    );
     let fifth = sent();
-    assert_eq!(counted(engine, Some(-100)), (4, 1), "at the ceiling");
-    drop((first, fifth));
+    assert_eq!(counted(engine, Some(-100)), (5, 0), "one stood under its 3");
+    let sixth = sent();
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (5, 1),
+        "each at its own ceiling"
+    );
+    drop((first, fifth, sixth));
 }
 
 /// The admission of a pair's caller in these cases: every worker is
@@ -529,8 +541,8 @@ fn a_pair_handed_made_is_judged_in_its_band_as_cut_to_its_tenants_highest() {
 /// lease's word would end it.
 #[test]
 fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothing() {
-    // Two prefills of two sends each: this host's half of that room is two,
-    // and it places one part more.
+    // Two prefills of two sends each: this host's half of a prefill's room
+    // is one.
     let load_limits =
         json!({ "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -556,8 +568,8 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
         lists.decide(engine, None, now, &mut request, None)
     };
 
-    // Four in a row pass: a part that stayed booked would leave the
-    // fourth no room, behind the half and its one part more.
+    // Four in a row pass: a part that stayed booked on each prefill would
+    // leave the third no room.
     for _ in 0..4 {
         let own = decide();
         assert!(own.pick().is_some(), "no pick: {own:?}");
@@ -573,26 +585,26 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
         "nothing stays booked"
     );
 
-    // Three placed pairs keep their parts booked: this host's half and
-    // one part more.
+    // Two placed pairs keep their parts booked, one on each prefill: this
+    // host's half of each.
     let placing = request(-100, 0, WorkerLists::Pair(lists));
     let place = |_| engine.place(&placing).expect("a placement");
-    let placed: Vec<_> = (0..3).map(place).collect();
+    let placed: Vec<_> = (0..2).map(place).collect();
     assert_eq!(
         counted(engine, Some(-100)),
-        (7, 0),
+        (6, 0),
         "a placed pair is counted once"
     );
     assert_eq!(
         load_limits_of(engine),
-        [(3.0, 4.0, 2)],
-        "three parts stand booked"
+        [(2.0, 4.0, 2)],
+        "two parts stand booked"
     );
     let own = decide();
     assert!(own.pick().is_some(), "placed at once: {own:?}");
     assert_eq!(
         counted(engine, Some(-100)),
-        (7, 1),
+        (6, 1),
         "judged against the room the kept bookings leave"
     );
     let asked = engine.decide_without_lease(&Hands(stated, lists), now);
@@ -600,12 +612,12 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
     assert!(asked.pick().is_some(), "no pick: {asked:?}");
     assert_eq!(
         counted(engine, Some(-100)),
-        (7, 2),
+        (6, 2),
         "a deciding thread's first decision"
     );
     assert_eq!(
         load_limits_of(engine),
-        [(3.0, 4.0, 2)],
+        [(2.0, 4.0, 2)],
         "neither books a part"
     );
     drop(placed);

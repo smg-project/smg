@@ -1,12 +1,12 @@
 //! The order `smallest-first` in a host's own process, from the document
-//! to the turn. Where room opens, the smallest waiting request in a queue
-//! that fits takes it, ahead of an earlier and larger one.
+//! to the turn: where a worker has room again, the smallest waiting
+//! request of a band takes the turn, ahead of an earlier and larger one.
 
 use super::*;
 
 /// The engine of a document whose admission holds the band -100 in a
 /// queue of its own, which ages and states `order`. Its one load limit
-/// reads the tokens sent: two workers of a hundred tokens each.
+/// reads the tokens sent: each of two workers holds a hundred.
 fn ordered(order: &str) -> &'static InProcess {
     let load_limits =
         json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }] });
@@ -27,11 +27,6 @@ fn ordered(order: &str) -> &'static InProcess {
     hosted(&document)
 }
 
-/// Two requests wait where the load limit is full: a larger one, and then
-/// a smaller one. Room opens that takes either of them, and not both.
-/// Under `smallest-first` the smaller one takes it, with its part booked,
-/// and the earlier one waits on. Under `first-fit` the earlier one fits,
-/// so it goes, and the smaller one waits.
 #[tokio::test]
 async fn the_smaller_waiting_request_takes_the_room_under_smallest_first_alone() {
     let ids = [7_u32; 150];
@@ -51,29 +46,33 @@ async fn the_smaller_waiting_request_takes_the_room_under_smallest_first_alone()
         };
         let waits = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
             Err(Unplaced::Held(ticket)) => ticket,
-            other => panic!("no room for it: {other:?}"),
+            other => panic!("no worker has room for it: {other:?}"),
         };
-        let fitted = place(150, None).expect("room");
+        // Each worker takes one request of its whole limit.
+        let stays = place(100, None).expect("room");
+        let ends = place(100, None).expect("room");
         let large = waits(place(130, None));
         let small = waits(place(80, None));
-        assert_eq!(held(engine), (vec![150.0], 1), "{order}: both wait");
+        assert_eq!(held(engine), (vec![200.0], 2), "{order}: both wait");
 
-        drop(fitted);
+        // One request is given up: its worker has room again.
+        drop(ends);
         engine.sweep(Instant::now());
-        let (turned, tokens, booked) = if by_size {
-            (small, 80, 80.0)
+        let (turned, tokens, placed_on) = if by_size {
+            (small, 80, 180.0)
         } else {
-            (large, 130, 130.0)
+            (large, 130, 230.0)
         };
         // Bounded: under another order the other request takes the room,
         // and this one's turn would not come before its longest wait.
         let within = core::time::Duration::from_secs(10);
         let turn = tokio::time::timeout(within, engine.turn(turned)).await;
         assert_eq!(turn.ok(), Some(Turn::Now), "{order}");
-        assert_eq!(held(engine).0, [booked], "{order}: one part is booked");
+        // A turn puts no part on a worker: its request's pick does.
+        assert_eq!(held(engine), (vec![100.0], 1), "{order}: one turn out");
         let placed = place(tokens, Some(turned)).expect("its turn came");
-        assert_eq!(held(engine), (vec![booked], 1), "{order}: on its booking");
+        assert_eq!(held(engine), (vec![placed_on], 2), "{order}: its pick");
         assert_eq!(counted(engine, AdmissionResult::Held), 2, "{order}");
-        drop(placed);
+        drop((stays, placed));
     }
 }

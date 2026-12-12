@@ -86,19 +86,19 @@ No flag is new.
 
 ## Room and budget
 
-**A load limit guards room, and a rate limit guards a budget.**
+**A load limit guards the workers' capacity, and a rate limit guards a budget.**
 
 | | A load limit | A rate limit |
 |---|---|---|
 | What it guards | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
-| Whose number | The pool's: one worker's capacity times its workers, against what they report. | The operator's. No report moves it. |
+| Whose number | Each worker's: its capacity, against what it reports. | The operator's. No report moves it. |
 | A request over it | Waits for its turn, where its band may wait. | Is refused, with the time to try again. |
 | What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. A good end that states its counts can give a limit of tokens some back. |
-| Counted over | One model's pool. | Every model that the admission's bindings take. |
+| Counted over | Each worker of one model's pool. | Every model that the admission's bindings take. |
 
 **One count of requests serves both.**
 The engine counts each send once: one request, and its prompt's tokens.
-Those are `sent.requests` and `sent.tokens`, the part that a held request books on a load limit.
+Those are `sent.requests` and `sent.tokens`, the part that a pick puts on its worker under a load limit.
 A limit takes one request from its budget as well, and of tokens the body's own size, which a gateway states beside the prompt's.
 Both are counted where the engine decides, so one `share` gives each host its part of both, and a controller owns both counts.
 
@@ -167,7 +167,7 @@ A limit is one entry of an admission's `rate_limits` list.
 | `mode` | `count-only` judges and counts. `enforce` also refuses. | The two words. | `count-only` |
 
 - A limit may state requests, tokens or both, in the gateway limiter's own two words.
-  The admission's `share` serves a budget as it serves a load limit's room.
+  The admission's `share` serves a budget as it serves each worker's ceiling.
 
 - **A limit may state a kind's budget too**, alone or beside the two.
   `tokens_per_minute` counts every token of a request, whatever its kind.

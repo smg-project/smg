@@ -1,0 +1,103 @@
+//! Ticket orders share a band level. Only `first-fit` and `best-fit` size
+//! tickets against the remaining room on individual workers.
+
+use std::time::Duration;
+
+use super::{put_out, Measure, Part, Room, Terms};
+use crate::engine::framework::admission::{booked::Under, BandEntries, LoadLimits, TicketEnd};
+
+impl Room for LoadLimits {
+    fn holds(&self, band: i32) -> bool {
+        Self::holds(self, band)
+    }
+
+    fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+        let Some(band) = band else {
+            return Self::book(self, part, pools);
+        };
+        let entries = self.entries();
+        let part = Under {
+            part,
+            level: entries.level_of(band),
+        };
+        (!entries.sizes(band) || self.fits(part, pools)) && Self::book(self, part, pools)
+    }
+
+    fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+        let entries = self.entries();
+        let part = Under {
+            part,
+            level: entries.level_of(band),
+        };
+        if entries.sizes(band) {
+            self.fits(part, pools)
+        } else {
+            Self::candidate(self, part)
+        }
+    }
+
+    fn arrives(&self, part: Part, _: u8, band: i32) -> bool {
+        let level = self.entries().level_of(band);
+        Self::candidate(self, Under { part, level }) && self.pass_first()
+    }
+
+    fn measure(&self, band: i32) -> Measure {
+        Self::measure(self, self.hold().entries.level_of(band))
+    }
+
+    fn unbook(&self, _: Part, pools: u8) {
+        Self::unbook(self, pools);
+    }
+
+    fn unstaffed(&self) -> bool {
+        Self::unstaffed(self)
+    }
+
+    fn unlisted(&self) -> bool {
+        Self::unlisted(self)
+    }
+
+    fn number(&self) -> u64 {
+        Self::number(self)
+    }
+
+    fn waits(&self, any: bool) {
+        Self::waits(self, any);
+    }
+
+    fn terms(&self) -> Terms {
+        let hold = self.hold();
+        Terms {
+            queue_timeout: Duration::from_millis(hold.queue_timeout_ms.into()),
+            queue_size: hold.queue_size,
+            retry_after: hold.retry_after_s,
+        }
+    }
+
+    fn entries(&self) -> &BandEntries {
+        &self.hold().entries
+    }
+
+    fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+        Self::ended(self, band, end, waited);
+    }
+
+    fn put_out(&self, _: Part, _: u8, band: i32) -> bool {
+        Self::put_out(self, band).is_some()
+    }
+
+    fn sought(&self, band: i32) -> (bool, bool) {
+        Self::sought(self, band)
+    }
+
+    fn took_turn(&self, part: Part, pools: u8, band: i32, seed: u64) {
+        if self.prices_sends() {
+            put_out::offer(self, part, pools, band, seed);
+        }
+    }
+
+    fn owing(&self) -> Option<&LoadLimits> {
+        let list = self.put_out_list()?;
+        list.take_owed().then_some(self)
+    }
+}

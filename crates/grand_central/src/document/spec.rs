@@ -1749,22 +1749,20 @@ fn metrics_required(schema: &mut Schema) {
     }
 }
 
-/// One load limit of an admission: what the workers of one role carry
-/// against what they can carry. A worker's load is each metric times its
-/// multiplier, added up. The load limit's ceiling is the limit less the
-/// headroom, summed over the role's workers. A crossed load limit clears
-/// where the role's load is back at `reopen_at_percent` of that ceiling.
+/// A load limit applies separately to each worker of a role. Its load is the sum of its
+/// metrics times their multipliers. It is overloaded when the load reaches its ceiling,
+/// the limit less headroom. It has capacity again below that ceiling and at or below
+/// `reopen_at_percent` of it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = metrics_required)]
 #[non_exhaustive]
 pub struct AdmissionLoadLimit {
-    /// The most for one worker, in the units of `metrics`: a number from
-    /// 1e-12 to 1e12, a declared signal written `signal.<name>` (a value
-    /// above zero reads within those bounds), or `load.max_running`, the most
-    /// requests the worker runs at once, by its fresh report, else by its
-    /// registration's label. A worker that states neither has no ceiling,
-    /// and a role that counts it holds nobody under the limit. Required.
+    /// Each worker's limit in metric units. Use a number from 1e-12 to 1e12, a declared
+    /// `signal.<name>` (positive values are clamped to that range), or `load.max_running`.
+    /// The running window comes from the latest fresh report or the registration label.
+    /// A worker with neither has capacity under this limit. The engine warns once and
+    /// counts it in `smg_policy_admission_load_limit_workers_without_window`. Required.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CapacityOrWindow")]
     pub limit: Option<Capacity>,
@@ -1774,15 +1772,15 @@ pub struct AdmissionLoadLimit {
     #[serde(default = "AdmissionLoadLimit::no_metrics")]
     #[schemars(extend("minItems" = 1))]
     pub metrics: Vec<LoadLimitMetric>,
-    /// The percent of the ceiling at which a crossed load limit clears: a
-    /// whole number from 1 to 100 (default 90).
+    /// An overloaded worker reopens below its ceiling and at or below this percentage
+    /// of it. A whole number from 1 to 100 (default 90).
     #[serde(
         default = "AdmissionLoadLimit::default_reopen",
         skip_serializing_if = "AdmissionLoadLimit::reopens_by_default"
     )]
     #[schemars(extend("minimum" = 1, "maximum" = 100, "multipleOf" = 1))]
     pub reopen_at_percent: f64,
-    /// The percent of the limit kept free: a whole number from 0 to 99.
+    /// The percentage kept free on each worker, a whole number from 0 to 99.
     #[serde(default, skip_serializing_if = "is_default")]
     #[schemars(extend("minimum" = 0, "maximum" = 99, "multipleOf" = 1))]
     pub headroom_percent: f64,
@@ -1819,8 +1817,8 @@ pub struct AdmissionLoadLimit {
 }
 
 impl AdmissionLoadLimit {
-    /// The percent of its ceiling at which a load limit clears where the
-    /// document writes none.
+    /// The percent of its ceiling at which an overloaded worker has
+    /// capacity again where the document writes none.
     const REOPEN_AT_PERCENT: f64 = 90.0;
 
     /// The one name of a load limit's metrics that no stage's rule takes:
@@ -1987,9 +1985,9 @@ impl AdmissionRateLimit {
     }
 }
 
-/// The order in which a queue's waiting tickets take their turns where
-/// room opens. The queue of the higher priority goes first, but for a
-/// starved ticket.
+/// Higher queues go first unless a ticket has starved. Within a queue, `first-fit`
+/// and `best-fit` require a ticket to fit one worker in each required role.
+/// That worker must have room under all the role's load limits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -2000,19 +1998,15 @@ pub enum QueueOrder {
     /// The earliest of the queue's first 32 tickets whose part fits goes.
     /// No ticket passes a starved one.
     FirstFit,
-    /// Of the queue's first 32 tickets whose part fits, the one that leaves
-    /// the least room on the tightest load limit goes, at every turn of
-    /// the queue. A tie goes to the earliest. No ticket passes a starved
-    /// one.
+    /// Of the candidates in the first 32 tickets, choose the one leaving the least room on
+    /// the tightest load limit. Ties go to the earliest. No ticket passes a starved one.
     BestFit,
-    /// The smallest of the queue's 32 smallest tickets whose part fits
-    /// goes: by its tokens left to prefill where a load limit of the
-    /// admission reads them, and else by its prompt's tokens. A tie goes
-    /// to the earliest. No ticket passes a starved one.
+    /// Take the smallest of the queue's 32 smallest tickets, by tokens left to prefill
+    /// where a load limit counts them, otherwise by prompt tokens. Ties go to the
+    /// earliest. No ticket passes a starved one.
     SmallestFirst,
-    /// Tenants take turns in a ring: the next tenant whose earliest ticket
-    /// fits goes, and requests of no tenant take turns as one tenant.
-    /// No ticket passes a starved one.
+    /// Take the next tenant's earliest ticket. Requests without a tenant share a turn
+    /// in the ring. No ticket passes a starved one.
     TenantFair,
 }
 
@@ -2050,18 +2044,15 @@ pub struct AdmissionQueue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
     pub timeout_ms: Option<u32>,
-    /// The share of every load limit's ceiling that the bands under the
-    /// queue leave free, but for a starved ticket: from 0 to under 1
-    /// (default 0). A scheduler's shares sum under 1, and a queue reserves
-    /// only where another queue's band lies under it.
+    /// The share of each worker's ceiling that lower bands leave free unless starved.
+    /// From 0 to under 1 (default 0). The shares must total less than 1. Only a queue
+    /// with a band below it can reserve a share.
     #[serde(default, skip_serializing_if = "is_default")]
     #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
     pub reserved_share: f64,
-    /// The age, in milliseconds, at which the first waiting ticket of the
-    /// queue's bands is starved: where room opens, it is tried ahead of
-    /// every higher band, against each load limit's whole ceiling: no
-    /// queue's `reserved_share` holds it back. From 1 to under the queue's
-    /// `timeout_ms`. Left out, the queue's tickets do not age.
+    /// After this many milliseconds, the first waiting ticket goes ahead of higher
+    /// bands when a worker has room. It can use the worker's whole ceiling. From 1
+    /// to under the queue's `timeout_ms`. Omit this field to disable ageing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
     pub starvation_threshold_ms: Option<u32>,
@@ -2189,23 +2180,18 @@ impl AdmissionScheduler {
     }
 }
 
-/// An admission of a document's `admissions`, which its bindings name: a
-/// hold, a list of rate limits, or both. With a load limit it is a hold: it
-/// states a scheduler, and keeps one cap in a host, and one order and its
-/// load limits' sums for each model. An admission that a binding names is
-/// on. One that no binding names is checked for its shape and does
-/// nothing.
+/// A binding can name an admission with load limits, rate limits or both. Load limits
+/// require a scheduler. The host keeps one queue cap per admission, with separate orders
+/// and worker counts for each model. Unused admissions are checked only for their shape.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Admission {
-    /// The part of a load limit's room and of a rate limit's budget one
-    /// host may use, where several hosts decide alone: a number above 0,
-    /// at most 1, or `auto`, the default. Under `auto` the part is 1 over
-    /// the count of hosts that decide alone under the spec, as each host
-    /// states it to its engine. A host that states a count hands out
-    /// nothing of its part until its first. A host that states none is
-    /// one host alone, and its part is the whole.
+    /// The host's share of each worker's room and each rate limit's budget. Use a number
+    /// above 0 and at most 1, or `auto` (default) to divide by the number of hosts.
+    /// Until the first count, a host that reports counts may pass one request under its
+    /// load limits. Rate limits stay shut. `smg_policy_hosts_wait_seconds` records the wait.
+    /// A host without `stating_hosts` takes the whole share.
     //
     // The schema's text of the key ends above: it is this doc comment.
     // In Rust the field reads 0 under `auto`, written or left out
