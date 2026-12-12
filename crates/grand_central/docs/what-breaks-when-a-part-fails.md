@@ -94,6 +94,7 @@ This table says what each section of this page means for such a gateway:
 - With no lease flag, the restarted controller treats a held request that asks again as a new arrival: the request keeps no place from before the restart.
 - A controller on a lease file or a named `Lease` takes the lead again in the way a new leader does: [The leader changes](#the-leader-changes) has the rules.
 - It first waits out its earlier run's lease, `--lease-duration-ms`, unless that run gave the lease up at its shutdown.
+- Where it copies a leader's list, it holds no frame of a leader at its start, and waits two renew periods more in both cases.
 - It keeps the number of a *ticket*, a held request's place in the hold, that its earlier run issued: that request keeps its place among the held requests that asked.
 - A request that reaches the controller before the first watch does is decided over the workers registered again by then.
 - With no worker registered yet for its model, the controller answers that request `Busy` too, until the list is proven.
@@ -138,12 +139,16 @@ This table says what each section of this page means for such a gateway:
 - Controllers that run together are called replicas, and share one lease: a file, or a named Kubernetes `Lease`.
 - The controller that holds the lease leads; the others are standbys, and one of them takes over when the leader fails.
 - A leader renews the lease every `--lease-renew-period-ms`, 1 second by default, and each standby looks at the lease as often.
-- When the leader fails, the lease stops changing: a standby takes it once it has seen it unchanged for `--lease-duration-ms`, 3 seconds by default.
-- A leader that shuts down gives the lease up, and a standby takes it at its next look.
+- A standby waits for the lease to stand unchanged for `--lease-duration-ms`, 3 seconds by default.
+  A clean shutdown normally releases it at once.
+- An unsynced standby waits two renew periods more in either case.
+- With checks on time, [failover](guarantees.md#replication) takes up to 4 s from the leader's death for a synced standby and 6 s for an unsynced one by default.
 - A standby copies its leader's worker list over the leader's replication listener, `--replication-listen`.
 - It copies only where `--identity-as-told` lists `replication` and the controllers start without `--tls-cert`.
 - So under TLS no standby copies it: each replica writes `this replica follows no leader` in its log at its start, with the reason.
-- `smg_grand_central_replication_synced` reads 1 on a standby that has its leader's list; where standbys copy it, alarm on a standby that reads 0, as [What to alert on](watch-it.md#what-to-alert-on) says.
+- `smg_grand_central_replication_synced` drops to 0 on a restore request, a rejected event or a change of leader, and once the last frame is older than the sync bound.
+- It returns to 1 when a frame leaves the standby at its leader's head; after a restore request, once the snapshot is restored and caught up.
+  [What to alert on](watch-it.md#what-to-alert-on) covers a standby that stays at 0.
 - [Run more than one controller](run-as-a-service.md#6-run-more-than-one-controller) has the setup.
 - Such a standby keeps the worker list and each worker's status: its list counts as proven at once, and a worker that a `RegisterWorker` call registered stays.
 - A standby that copied nothing takes over with no worker, as a restarted controller does.

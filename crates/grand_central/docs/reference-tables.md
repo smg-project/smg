@@ -89,7 +89,7 @@ The leader holds the election's *lease* and renews it.
 | `--lease-name` | None | Elects the leader through a Kubernetes `Lease` of this name, in a build with the `kubernetes` feature. |
 | `--lease-namespace` | The Kubernetes client's namespace | The namespace of that `Lease`, in a build with the same feature. |
 | `--advertise-address` | The gateway listener's address, unless that is a wildcard | The address at which gateways and standbys reach this replica. |
-| `--lease-duration-ms` | 3000 | The milliseconds a lease may stay unrenewed before a standby takes it. |
+| `--lease-duration-ms` | 3000 | The milliseconds a lease may stay unrenewed before a standby takes it. One out of sync with its leader waits two renew periods more. |
 | `--lease-renew-deadline-ms` | 2000 | The milliseconds a leader keeps leading after the start of its last renewal. |
 | `--lease-renew-period-ms` | 1000 | The milliseconds between two renewals by the leader, and between two checks by a standby. |
 | `--load-monitor-interval` | 10 | The whole seconds between two polls of a worker's load, 1 at the least. |
