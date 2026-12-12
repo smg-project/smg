@@ -422,7 +422,7 @@ impl Engine {
     /// The side (`0` prefill, `1` decode, `2` encode) and what this build
     /// does not support of its profile, which the validator prints after
     /// that side's path. The engine is left unchanged.
-    /// - `ROWS_ON_A_SIDE`: it needs a different column from its side.
+    /// - `ROWS_ON_A_SIDE`: it needs a different column or accounting time from its side.
     /// - `ROWS_BESIDE_A_MATCH`: only the canary needs a column beside a request match.
     /// - `RING_OF_ITS_OWN`: it reads a hash ring by another place than the side's own profile
     ///   states; stricter than the encode pass needs, so one rule covers the three sides.
@@ -443,7 +443,10 @@ impl Engine {
         let lives = live_sides(binding);
         let marks = |at: u16| self.marks.get(usize::from(at)).copied();
         let check = |side, live, second| {
-            if side_reads_another_column(live, second, &self.named_by, &self.profile_needs) {
+            let by = &self.named_by;
+            if side_reads_another_column(live, second, by, &self.profile_needs)
+                || accounts_apart(by, live, second)
+            {
                 return Err((side, ROWS_ON_A_SIDE));
             }
             let (live, second) = (usize::from(live), usize::from(second));
@@ -822,4 +825,14 @@ impl Engine {
 #[cfg(feature = "in-process")]
 fn own_decode(binding: &super::Binding) -> u16 {
     live_sides(binding)[1]
+}
+
+/// Whether both profiles read sent prefixes, under different accounting times.
+fn accounts_apart(named_by: &[super::NamedBy], live: u16, second: u16) -> bool {
+    let sent = |at: u16| {
+        named_by
+            .get(usize::from(at))
+            .and_then(super::NamedBy::sent_prefixes)
+    };
+    matches!((sent(live), sent(second)), (Some((_, own)), Some((_, other))) if own != other)
 }

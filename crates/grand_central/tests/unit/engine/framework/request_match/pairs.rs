@@ -1155,8 +1155,12 @@ fn a_second_holder_table_on_a_pairs_side_is_refused_at_the_later_binding() {
 }
 
 fn matched_pair_with_canary(plan: &str, side: &str, profile: ProfileSpec) -> PolicySpec {
+    pair_with_canary(SIZED, plan, side, profile)
+}
+
+fn pair_with_canary(matcher: &str, plan: &str, side: &str, profile: ProfileSpec) -> PolicySpec {
     let canary = serde_json::json!({"profile": {side: "trial"}, "percent": 5});
-    let mut spec = document(&format!(r#"{{{SIZED},{plan},"canary":{canary}}}"#));
+    let mut spec = document(&format!(r#"{{{matcher},{plan},"canary":{canary}}}"#));
     spec.profiles.insert("trial".into(), profile);
     spec
 }
@@ -1194,12 +1198,14 @@ fn a_matched_epd_canary_cannot_read_the_index_on_any_side() {
 }
 
 #[test]
-fn a_matched_pairs_canary_must_share_its_sides_accounting_time() {
+fn a_pairs_canary_must_share_its_sides_accounting_time_with_or_without_a_match() {
     let catalog = StageRegistry::builtin().following_first_decisions();
-    for (side, own) in [("prefill", "second"), ("decode", "third")] {
+    let sides = [("prefill", "second"), ("decode", "third")];
+    let matchers = [SIZED, r#""match":{"model":"m"}"#];
+    for ((side, own), matcher) in sides.into_iter().flat_map(|s| matchers.map(|m| (s, m))) {
         for source in ["merged", "index", "predictor"] {
             let base = prefix_profile(source, 250);
-            let mut spec = matched_pair_with_canary(PAIR, side, base.clone());
+            let mut spec = pair_with_canary(matcher, PAIR, side, base.clone());
             spec.profiles.insert(own.to_owned(), base);
             assert_eq!(lacks_in(&spec, &catalog), None, "{side} {source}");
             spec.profiles

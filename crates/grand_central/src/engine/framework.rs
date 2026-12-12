@@ -7334,12 +7334,15 @@ impl Held {
     }
 }
 
+/// Whether a request's prefill side looks up who holds its prompt, and states the overlap.
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PrefillHolders {
-    /// A shadow may need the column even when the live pick states no overlap.
+    /// Look up, state nothing: a shadow may need the column the live pick does not state.
     Unstated,
+    /// Look up and state the overlap.
     Stated,
+    /// No lookup, and no send recorded.
     Unnamed,
 }
 
@@ -7554,7 +7557,8 @@ fn side_shadows(binding: &Binding, live: &[bool], marks: &[Marks]) -> [SideShado
 
 /// Whether a shadow or canary needs a different column from the live side.
 /// Each side has one warmup rule and one way to read sent prefixes.
-/// A profile that reads no holders needs neither.
+/// A profile that reads no holders needs neither. A canary's accounting
+/// time is compared apart ([`Engine::decides_a_pairs_share`]).
 fn side_reads_another_column(
     live: u16,
     second: u16,
@@ -7563,7 +7567,7 @@ fn side_reads_another_column(
 ) -> bool {
     let carried = |index: u16| {
         let by = named_by.get(usize::from(index))?;
-        Some((by.rule, by.sent_prefixes()))
+        Some((by.rule, by.sent.then_some(by.sent_alone)))
     };
     let column = needs
         .get(usize::from(second))
@@ -12732,6 +12736,7 @@ impl Engine {
             .is_some_and(|(_, index, _)| self.profile_needs[usize::from(index)].affinity)
     }
 
+    /// Whether `facts`' prefill side looks up holders, by the profile that decides it.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn prefill_holders(&self, facts: &RequestFacts<'_>) -> PrefillHolders {
