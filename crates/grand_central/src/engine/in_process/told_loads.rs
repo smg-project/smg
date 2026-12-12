@@ -39,10 +39,10 @@
 //! upkeep took was told ahead of the read.
 //!
 //! **Which reports.** Stages hear the first report and each change of
-//! report time, even one that moves back. A poll can carry a push's time
-//! and change the rank count or samples. The task compares those with the
-//! previous snapshot before replacing it. If that snapshot has no report
-//! left for the worker, only the last time ([`Joined::told_at`]) remains.
+//! report time, rank count or rank samples, even one that moves back. A
+//! poll can carry a push's time and change the ranks. The task compares
+//! each report with the last one told for the worker ([`Joined::told`]),
+//! so a snapshot with no report for it in between changes nothing.
 //! A store's host tells every record at every publication and leaves a
 //! stage to tell new from old.
 //! The follow reads a worker again at a registration or a
@@ -113,8 +113,8 @@
 //! document owes a whole read of the registry ([`InProcess::apply`]),
 //! so each worker's report is told to its stages. Where a stage keeps reports,
 //! a snapshot is at hand for decisions behind its telling: the registry's
-//! ready words, a lookup for each joined worker and a second for a repeated
-//! instant, one conversion of each new report, its named values where a
+//! ready words, a lookup for each joined worker, a comparison of its rank
+//! samples, one conversion of each new report, its named values where a
 //! stage reads them, and the stages' own work at each. The task allocates
 //! its row of named values at the first report and grows it only for a
 //! document with more signals. After that, one rank costs no allocation
@@ -196,17 +196,8 @@ impl InProcess {
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
         let (report, sampled_at) = newest.report(&worker.address)?;
-        if worker.told_at.replace(Some(sampled_at)) == Some(sampled_at) {
-            let kept = self.loads.newest();
-            let (previous, at) = kept.as_ref()?.report_or_kept(&worker.address)?;
-            if std::ptr::eq(previous, report) {
-                return None;
-            }
-            let mut samples = Vec::new();
-            report_samples(previous, at, &mut samples);
-            if !report_samples(report, sampled_at, &mut samples) {
-                return None;
-            }
+        if !report_samples(report, sampled_at, &mut worker.told.borrow_mut()) {
+            return None;
         }
         self.held(move || {
             let clock = &self.clock;

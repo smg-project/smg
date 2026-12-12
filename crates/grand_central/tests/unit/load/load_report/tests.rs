@@ -62,6 +62,7 @@ pub(crate) fn poll_steps(pushed: Instant) -> impl Iterator<Item = Publication> {
     refreshed.loads.reverse();
     let earlier = ranked_load(quiet, &[live, (7, Some(later))]);
     let idle = ranked_load(pushed, &[(0, Some(pushed)), (0, Some(quiet))]);
+    let busy = ranked_load(pushed, &[(0, Some(pushed)), (5, Some(pushed))]);
     [
         (Some(both(3, Some(quiet))), Some((5, quiet))),
         (Some(reversed), None),
@@ -82,6 +83,9 @@ pub(crate) fn poll_steps(pushed: Instant) -> impl Iterator<Item = Publication> {
         (Some(idle.clone()), Some((0, quiet))),
         (None, None),
         (Some(idle), None),
+        (None, None),
+        (Some(busy.clone()), Some((5, pushed))),
+        (Some(busy), None),
     ]
     .into_iter()
 }

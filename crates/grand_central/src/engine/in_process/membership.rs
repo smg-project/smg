@@ -24,7 +24,7 @@
 //! reads of each, by the new spec's stages.
 
 use std::{
-    cell::Cell,
+    cell::RefCell,
     fmt,
     future::pending,
     mem, ptr,
@@ -32,7 +32,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock, Weak,
     },
-    time::Instant,
 };
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -54,6 +53,7 @@ use crate::{
         records::{stated_rank, stated_ranks, stated_role, worker_id},
         view::{FixedFacts, Role, WorkerId},
     },
+    load::load_report::ReportSample,
     stages::Lifecycle,
     tracking::lease::Membership,
 };
@@ -234,9 +234,10 @@ pub(super) struct Joined {
     /// report of several rows is told its named values where it lists
     /// that many.
     pub(super) ranks: usize,
-    /// The sample instant of the last report the stages were notified of
-    /// for this record: none until its first.
-    pub(super) told_at: Cell<Option<Instant>>,
+    /// The samples of the last report the stages were told for this
+    /// record ([`report_samples`](crate::load::load_report::report_samples)):
+    /// none until its first.
+    pub(super) told: RefCell<Vec<ReportSample>>,
 }
 
 impl Joined {
@@ -247,7 +248,7 @@ impl Joined {
             role: stated_role(spec),
             dp_rank: stated_rank(spec),
             ranks: stated_ranks(spec),
-            told_at: Cell::new(None),
+            told: RefCell::default(),
         }
     }
 }

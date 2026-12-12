@@ -118,6 +118,7 @@ fn narrow(count: impl Into<i128>) -> u32 {
     u32::try_from(count.into().max(0)).unwrap_or(u32::MAX)
 }
 
+/// One sample of a report: its header first, then one per rank.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ReportSample {
     Report { width: i32, at: Instant },
@@ -126,6 +127,8 @@ pub(crate) enum ReportSample {
 
 /// A poll can carry a push's time and update other ranks. Compare the
 /// report time, width and rank samples across gaps, ignoring rank order.
+/// Returns whether `report` at `at` differs from `previous` (always, when
+/// `previous` is empty), and leaves `previous` holding its samples.
 pub(crate) fn report_samples(
     report: &WorkerLoadResponse,
     at: Instant,
