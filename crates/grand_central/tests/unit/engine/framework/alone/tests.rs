@@ -1098,7 +1098,7 @@ fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
         labelled.bindings[at].labels = vec!["tier=gold".to_owned()];
         turned.push((format!("a label on binding {at}"), labelled));
         let load_limit = serde_json::json!({
-            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }],
+            "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
             "scheduler": {
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],

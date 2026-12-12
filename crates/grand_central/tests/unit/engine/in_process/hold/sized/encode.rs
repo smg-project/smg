@@ -3,7 +3,7 @@
 //! sized as its pair is, with an item as with none: by its prefills'
 //! column, inside its decision. Its part is its pair's: its estimate on the
 //! prefills, and its whole prompt on the decodes. No count takes an
-//! encoder's send, so no load limit of the encoders reads the term.
+//! encoder's send, so no load limit of the encoders reads the metric.
 
 use super::*;
 use crate::{
@@ -507,11 +507,11 @@ fn no_step_takes_a_request_with_an_item_of_a_pairs_binding() {
 /// and the first one's request is placed with its item's encoder.
 #[tokio::test(start_paused = true)]
 async fn a_crossed_line_of_the_encoders_holds_a_sized_request_with_an_item_and_one_with_none() {
-    let lines = json!([
-        { "pool": "prefill", "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 1_000_000 },
-        { "pool": "decode", "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 1_000_000 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let lines = json!({
+        "prefill": [{ "limit": 1_000_000, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+        "decode": [{ "limit": 1_000_000, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+        "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+    });
     let mut document = keyed_by_block(encode_presets());
     document.view.max_report_age_ms = Some(15_000);
     let engine = hosted(&holding(document, 1, lines, 8));
@@ -608,7 +608,7 @@ fn beside_another_model(mut document: PolicySpec, beside: PolicySpec) -> PolicyS
 /// The document's word for an encode request is of its `epd` bindings: it
 /// stands where one of them names an admission one of whose load limits
 /// reads the tokens left to prefill, wherever that binding stands in the
-/// list. A document that sizes its pairs alone states the term, and no
+/// list. A document that sizes its pairs alone states the metric, and no
 /// encode request of it runs the sized road: one of another model's `epd`
 /// binding, which names no admission, pays the one test of the word. So
 /// does a request of an `epd` binding whose prefill profile reads no holder
@@ -685,9 +685,9 @@ fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
 
     // This model's own binding names an admission of whole sends.
     let whole = json!({
-        "load_limits": [
-            { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1000 },
-        ],
+        "load_limits": {
+            "prefill": [{ "limit": 1000, "metrics": [{ "name": "sent.requests" }] }],
+        },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
@@ -711,5 +711,5 @@ fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
     let three = Three::new();
     let held = place(engine, &three);
     assert!(held.is_ok(), "room: {held:?}");
-    assert_eq!(may(engine, &three), (true, true), "they read the term");
+    assert_eq!(may(engine, &three), (true, true), "they read the metric");
 }

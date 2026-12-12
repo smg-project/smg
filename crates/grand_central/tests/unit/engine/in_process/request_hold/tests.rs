@@ -33,7 +33,7 @@ use crate::{
 /// three seconds.
 fn holding(queue_size: u16, wait_ms: u32) -> &'static InProcess {
     let written = json!({
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 3, "max": 3 },
