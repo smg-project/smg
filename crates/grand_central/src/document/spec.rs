@@ -42,6 +42,7 @@ use crate::{
 mod digest;
 mod presets;
 mod refusal;
+mod report_age;
 pub(crate) mod routing_key;
 mod stages;
 mod validate;
@@ -3227,9 +3228,8 @@ impl PolicySpec {
         self.sessions.get(binding.sessions.as_ref()?)
     }
 
-    /// Whether a binding names the admission `name`: such an admission is
-    /// on. One that no binding names is checked for its shape and does
-    /// nothing.
+    /// Whether a binding names the admission `name`. The validator checks
+    /// unbound admissions for shape, but they stay inactive.
     #[must_use]
     pub fn names_admission(&self, name: &str) -> bool {
         let mut named = self.bindings.iter().flat_map(|binding| &binding.admission);
