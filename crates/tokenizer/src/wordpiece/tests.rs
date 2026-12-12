@@ -1573,23 +1573,69 @@ fn known_lists() -> String {
     text
 }
 
-/// The marker in `known.rs` below which its generated lists stand.
-const KNOWN_MARKER: &str = "// GENERATED: everything below this line.\n";
+/// The line in `known.rs` below which its generated lists stand.
+const KNOWN_MARKER: &str = "// GENERATED: everything below this line.";
+
+/// Whether `file`, a text of `known.rs`, holds `lists` below its marker:
+/// line for line, so that a checkout with CRLF endings holds them too, and
+/// without blank lines at either end of the generated part, so that what
+/// is pasted below the marker may start or end with one or not.
+fn holds_the_lists(file: &str, lists: &str) -> bool {
+    let mut lines = file.lines();
+    if !lines.any(|line| line == KNOWN_MARKER) {
+        return false;
+    }
+    let trim = |lines: &[&str]| -> (usize, usize) {
+        let first = lines
+            .iter()
+            .position(|line| !line.is_empty())
+            .unwrap_or(lines.len());
+        let last = lines
+            .iter()
+            .rposition(|line| !line.is_empty())
+            .map_or(first, |at| at + 1);
+        (first, last)
+    };
+    let ours: Vec<&str> = lines.collect();
+    let theirs: Vec<&str> = lists.lines().collect();
+    let ((a, b), (c, d)) = (trim(&ours), trim(&theirs));
+    ours[a..b] == theirs[c..d]
+}
 
 /// `known.rs` below its marker is what `known_lists` prints from the
-/// library, byte for byte: a dependency that moves what the library makes
-/// of a character, or an edit of the lists by hand, fails here (print the
-/// lists again with `print_the_known_lists`).
+/// library, line for line: a dependency or a compiler that moves what the
+/// library makes of a character, or an edit of the lists by hand, fails
+/// here (print the lists again with `print_the_known_lists`).
 #[test]
 fn the_lists_of_known_are_what_the_library_makes() {
-    let file = include_str!("known.rs");
-    let at = file.find(KNOWN_MARKER).expect("known.rs has its marker");
-    let lists = known_lists();
     assert!(
-        file[at + KNOWN_MARKER.len()..] == lists,
+        holds_the_lists(include_str!("known.rs"), &known_lists()),
         "known.rs below its marker is not what the library makes; print it again with\n\
          cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_lists -- --ignored --nocapture"
     );
+}
+
+/// The comparison of the lists reads lines: `known.rs` with CRLF endings
+/// holds them, with or without a blank line after the marker; with one
+/// entry changed, or without its marker, it does not.
+#[test]
+fn the_lists_of_known_compare_line_for_line() {
+    let file = include_str!("known.rs");
+    let lists = known_lists();
+    let crlf = file.replace('\n', "\r\n");
+    assert!(holds_the_lists(&crlf, &lists));
+    let marker_line = format!("{KNOWN_MARKER}\n");
+    let tight = file.replace(&format!("{marker_line}\n"), &marker_line);
+    assert_ne!(tight, file, "known.rs has a blank line after its marker");
+    assert!(holds_the_lists(&tight, &lists));
+    let changed = file.replacen("(0x0410, 0x0430)", "(0x0410, 0x0431)", 1);
+    assert_ne!(changed, file, "known.rs maps U+0410 to U+0430");
+    assert!(!holds_the_lists(&changed, &lists));
+    assert!(!holds_the_lists(&changed.replace('\n', "\r\n"), &lists));
+    assert!(!holds_the_lists(
+        &file.replace(KNOWN_MARKER, "// moved"),
+        &lists
+    ));
 }
 
 /// Prints the text of `known.rs` below its marker (`known_lists`), the

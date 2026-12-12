@@ -55,7 +55,7 @@
 //! the direct encoder (`WordPieceEncoder::from_tokenizer`): the library's
 //! pipeline then encodes, with its ids and at its speed, until the lists
 //! are printed again under the new versions. After a toolchain bump the
-//! byte-for-byte test fails until they are. `unicode_categories`, which
+//! test of the lists fails until they are. `unicode_categories`, which
 //! `tokenizers` asks for as `0.1` (0.1.1 is its last release), carries no
 //! version a build can read, so a later 0.1 release that moved its classes
 //! would go unseen here.
