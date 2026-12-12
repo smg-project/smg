@@ -1497,6 +1497,131 @@ mod tests {
         assert!(TextShapes::of(empty.iter()).may_be(""));
     }
 
+    /// A tokenizer of `pieces` (each on its id, no merges) under `decoder`.
+    fn tokenizer_of(decoder: DecoderWrapper, pieces: &[(&str, u32)]) -> Tokenizer {
+        let vocab: Vocab = pieces
+            .iter()
+            .map(|&(piece, id)| (piece.to_owned(), id))
+            .collect();
+        let model = BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .expect("a model");
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_decoder(Some(decoder));
+        tokenizer
+    }
+
+    /// A decoder of each decode table's (byte-level, the byte-fallback
+    /// chain, `WordPiece`, `Metaspace`), each with a piece in its style.
+    fn each_tables_decoder() -> [(DecoderWrapper, &'static str); 4] {
+        use tokenizers::decoders::{
+            byte_fallback::ByteFallback, byte_level::ByteLevel, fuse::Fuse, metaspace::Metaspace,
+            sequence::Sequence, wordpiece::WordPiece,
+        };
+        let chain = Sequence::new(vec![
+            tokenizers::normalizers::Replace::new("\u{2581}", " ")
+                .expect("a replace")
+                .into(),
+            ByteFallback::new().into(),
+            Fuse::new().into(),
+        ]);
+        [
+            (ByteLevel::default().into(), "\u{120}c"),
+            (chain.into(), "\u{2581}c"),
+            (WordPiece::new("##".to_owned(), true).into(), "##c"),
+            (Metaspace::default().into(), "\u{2581}c"),
+        ]
+    }
+
+    /// The decode table `tokenizer`'s decoder takes, built as the load
+    /// builds it (with the model's largest id and without): each id from 0
+    /// to past the largest, alone, with special tokens kept and skipped,
+    /// renders what the `tokenizers` decode renders.
+    fn assert_the_decode_table_renders_each_id_as_tokenizers(tokenizer: &Tokenizer) {
+        use crate::{
+            byte_fallback::PieceTable, byte_level::ByteLevelTable, token_text::TokenTextTable,
+        };
+        let max_id = tokenizer.get_vocab(true).into_values().max().expect("ids");
+        let model_max_id = tokenizer.get_vocab(false).into_values().max();
+        for model_max_id in [None, model_max_id] {
+            let byte_level = ByteLevelTable::build_with_max_id(tokenizer, model_max_id, None);
+            let pieces = PieceTable::build_with_max_id(tokenizer, model_max_id, None);
+            let texts = TokenTextTable::build_with_max_id(tokenizer, model_max_id, None);
+            let built = [byte_level.is_some(), pieces.is_some(), texts.is_some()];
+            assert_eq!(built.iter().filter(|&&b| b).count(), 1, "one table");
+            let render = |id: u32, skip: bool| {
+                let ids = [id];
+                byte_level
+                    .as_ref()
+                    .map(|table| table.decode(&ids, skip))
+                    .or_else(|| pieces.as_ref().map(|table| table.render(&ids, skip)))
+                    .or_else(|| texts.as_ref().map(|table| table.render(&ids, skip)))
+            };
+            for id in 0..=max_id + 1 {
+                for skip in [false, true] {
+                    assert_eq!(
+                        render(id, skip),
+                        Some(tokenizer.decode(&[id], skip).expect("a decode")),
+                        "id {id}, skip {skip}, model's largest id {model_max_id:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An added token on a model piece's id, with another text, decodes as
+    /// the added token under each table's decoder. `tokenizers` gives an
+    /// added token the model's size as its id, which is the last piece's
+    /// where the model's ids have a hole. The added token is special, so a
+    /// table that took the piece's text would render that text, with
+    /// special tokens kept and skipped.
+    #[test]
+    fn an_added_token_on_a_pieces_id_decodes_as_the_added_token() {
+        for (decoder, piece) in each_tables_decoder() {
+            let mut tokenizer = tokenizer_of(decoder, &[("a", 0), ("b", 1), (piece, 3)]);
+            tokenizer
+                .add_special_tokens([AddedToken::from("<new>", true)])
+                .expect("a special token");
+            tokenizer
+                .add_tokens([AddedToken::from("<txt>", false)])
+                .expect("a token");
+            assert_eq!(tokenizer.token_to_id("<new>"), Some(3), "{piece}");
+            assert_eq!(tokenizer.get_model().id_to_token(3).as_deref(), Some(piece));
+            assert_the_decode_table_renders_each_id_as_tokenizers(&tokenizer);
+        }
+    }
+
+    /// A normalized added token decodes in its normalized spelling, as the
+    /// `tokenizers` decode reads it, under each table's decoder. The
+    /// normalizer lowercases: a table that took the token's content would
+    /// render another text, and would skip the special one, whose
+    /// normalized spelling is no special token's and is kept.
+    #[test]
+    fn a_normalized_added_token_decodes_in_its_normalized_spelling() {
+        for (decoder, piece) in each_tables_decoder() {
+            let mut tokenizer = tokenizer_of(decoder, &[("a", 0), ("b", 1), (piece, 2)]);
+            tokenizer
+                .with_normalizer(Some(tokenizers::normalizers::Lowercase))
+                .expect("a normalizer");
+            tokenizer
+                .add_special_tokens([AddedToken::from("<UP>", true).normalized(true)])
+                .expect("a special token");
+            tokenizer
+                .add_tokens([AddedToken::from("<Mixed>", false).normalized(true)])
+                .expect("a token");
+            for (content, spelling) in [("<UP>", "<up>"), ("<Mixed>", "<mixed>")] {
+                let id = tokenizer.token_to_id(content).expect("an id");
+                assert_eq!(
+                    tokenizer.id_to_token(id).as_deref(),
+                    Some(spelling),
+                    "{piece}"
+                );
+            }
+            assert_the_decode_table_renders_each_id_as_tokenizers(&tokenizer);
+        }
+    }
+
     /// A listing's entries are its tokens by id: the pairs the walk by id
     /// gives, an empty token and a multi-byte one among them, and the same
     /// pairs when the walk is taken again.
