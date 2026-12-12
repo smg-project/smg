@@ -1056,6 +1056,7 @@ const fn limit_amount(amount: Option<LimitAmount>) -> proto::LimitAmount {
         Some(LimitAmount::OutputTokens) => proto::LimitAmount::OutputTokens,
         Some(LimitAmount::UncachedTokens) => proto::LimitAmount::UncachedTokens,
         Some(LimitAmount::CachedTokens) => proto::LimitAmount::CachedTokens,
+        Some(LimitAmount::InputTokens) => proto::LimitAmount::InputTokens,
     }
 }
 

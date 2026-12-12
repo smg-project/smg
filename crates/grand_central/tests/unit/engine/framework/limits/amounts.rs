@@ -49,10 +49,11 @@ fn an_amount_is_counted_at_its_place_in_the_refusals_order() {
         LimitAmount::OutputTokens,
         LimitAmount::UncachedTokens,
         LimitAmount::CachedTokens,
+        LimitAmount::InputTokens,
     ];
     assert_eq!(AMOUNTS, order);
     assert!(order.is_sorted(), "the order a refusal names them in");
-    assert_eq!((PLAIN, EVERY), (2, 5));
+    assert_eq!((PLAIN, EVERY), (2, 6));
 }
 
 /// A refusal names the amount that had no room for its request: the
@@ -84,10 +85,10 @@ fn a_refusal_names_the_first_amount_with_no_room() {
     assert_eq!(counts.results, [2, 3, 0, 0, 0]);
     assert_eq!(
         counts.refused,
-        [2, 1, 0, 0, 0],
+        [2, 1, 0, 0, 0, 0],
         "twice by requests, once by tokens"
     );
-    assert_eq!(counts.would_refuse, [0, 0, 0, 0, 0]);
+    assert_eq!(counts.would_refuse, [0, 0, 0, 0, 0, 0]);
 }
 
 /// A request that asks more than a whole budget is refused with no retry,
@@ -113,7 +114,7 @@ fn a_request_no_retry_helps_names_its_amount() {
         })
     );
     let counts = by_tenant[0].read();
-    assert_eq!((counts.refused, counts.counters), ([0, 1, 0, 0, 0], 0));
+    assert_eq!((counts.refused, counts.counters), ([0, 1, 0, 0, 0, 0], 0));
 }
 
 /// Where several limits refuse one request, its refusal names the first
@@ -140,14 +141,14 @@ fn several_limits_name_the_first_amount_in_the_order_whatever_their_place() {
             Some(LimitAmount::Requests),
             "the tokens' limit first: {tokens_first}"
         );
-        assert_eq!(limits[tokens_at].read().refused, [0, 1, 0, 0, 0]);
-        assert_eq!(limits[1 - tokens_at].read().refused, [1, 0, 0, 0, 0]);
+        assert_eq!(limits[tokens_at].read().refused, [0, 1, 0, 0, 0, 0]);
+        assert_eq!(limits[1 - tokens_at].read().refused, [1, 0, 0, 0, 0, 0]);
         // Another tenant has its request left: the tokens alone lack.
         assert_eq!(lacking(&limits, b, 20, MINUTE), Some(LimitAmount::Tokens));
-        assert_eq!(limits[tokens_at].read().refused, [0, 2, 0, 0, 0]);
+        assert_eq!(limits[tokens_at].read().refused, [0, 2, 0, 0, 0, 0]);
         assert_eq!(
             limits[1 - tokens_at].read().refused,
-            [1, 0, 0, 0, 0],
+            [1, 0, 0, 0, 0, 0],
             "the tenant's limit had room for it"
         );
     }
@@ -166,8 +167,8 @@ fn the_judge_that_marks_names_the_amount_too() {
         judge_marking(&limits, NOBODY, 20, MINUTE, |_| ()).map_err(|no_room| no_room.amount),
         Err(Some(LimitAmount::Requests))
     );
-    assert_eq!(limits[0].read().refused, [0, 1, 0, 0, 0]);
-    assert_eq!(limits[1].read().refused, [1, 0, 0, 0, 0]);
+    assert_eq!(limits[0].read().refused, [0, 1, 0, 0, 0, 0]);
+    assert_eq!(limits[1].read().refused, [1, 0, 0, 0, 0, 0]);
 }
 
 /// A limit that does not enforce counts the request it would refuse under
@@ -188,8 +189,12 @@ fn a_limit_that_does_not_enforce_counts_what_it_would_refuse_by_amount() {
     );
     let counts = limit.read();
     assert_eq!(counts.results, [2, 0, 2, 0, 0]);
-    assert_eq!(counts.would_refuse, [1, 1, 0, 0, 0], "once by each amount");
-    assert_eq!(counts.refused, [0, 0, 0, 0, 0]);
+    assert_eq!(
+        counts.would_refuse,
+        [1, 1, 0, 0, 0, 0],
+        "once by each amount"
+    );
+    assert_eq!(counts.refused, [0, 0, 0, 0, 0, 0]);
 
     // One request a minute is enforced, and fifty tokens a tenant are
     // counted.
@@ -206,13 +211,13 @@ fn a_limit_that_does_not_enforce_counts_what_it_would_refuse_by_amount() {
     );
     assert_eq!(
         limits[1].read().would_refuse,
-        [0, 1, 0, 0, 0],
+        [0, 1, 0, 0, 0, 0],
         "ten tokens are left"
     );
     assert_eq!(lacking(&limits, a, 5, MINUTE), Some(LimitAmount::Requests));
     assert_eq!(
         limits[1].read().would_refuse,
-        [0, 1, 0, 0, 0],
+        [0, 1, 0, 0, 0, 0],
         "it has room for five tokens"
     );
     // A tenant that the counted limit never saw has its whole budget, and
@@ -221,7 +226,7 @@ fn a_limit_that_does_not_enforce_counts_what_it_would_refuse_by_amount() {
         lacking(&limits, tenant(2), 51, MINUTE),
         Some(LimitAmount::Requests)
     );
-    assert_eq!(limits[1].read().would_refuse, [0, 2, 0, 0, 0]);
+    assert_eq!(limits[1].read().would_refuse, [0, 2, 0, 0, 0, 0]);
     assert_eq!(limits[1].read().counters, 1, "a look takes no counter");
 }
 
@@ -267,7 +272,7 @@ fn a_limit_that_does_not_enforce_tells_the_amount_it_would_refuse_by() {
     let refused = judge(&limits, true, NOBODY, 0, MINUTE, tell);
     assert!(refused.is_some(), "the limit that enforces refuses");
     assert!(told.take().is_empty(), "a refused request tells nothing");
-    assert_eq!(limits[1].read().would_refuse, [1, 0, 0, 0, 0]);
+    assert_eq!(limits[1].read().would_refuse, [1, 0, 0, 0, 0, 0]);
 }
 
 /// The requests of many threads are each counted once under one amount,
@@ -291,7 +296,7 @@ fn the_counts_by_amount_sum_to_the_results_count_over_every_lock() {
     });
     let counts = limits[0].read();
     assert_eq!(counts.results, [800, 800, 0, 0, 0]);
-    assert_eq!(counts.refused, [800, 0, 0, 0, 0]);
+    assert_eq!(counts.refused, [800, 0, 0, 0, 0, 0]);
 }
 
 /// A limit's rows by amount are those of the amounts it states, in the

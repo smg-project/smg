@@ -13,11 +13,15 @@ pub(super) const A_MICRO: u32 = 60_000_000;
 
 /// A limit by `by` in `enforce` that states `requests` and `tokens` for a
 /// minute, and for the kinds what `kinds` states: the output's tokens,
-/// the uncached input's and the cached input's.
+/// the uncached input's and the cached input's, and no budget of the
+/// whole input.
 fn by_kind(by: RateLimitBy, plain: (Option<u32>, Option<u32>), kinds: [Option<u32>; 3]) -> Limit {
     let (requests, tokens) = plain;
+    let [output, uncached, cached] = kinds;
     let limit = Limit::new(by, requests, tokens, 1.0);
-    limit.with_kinds(kinds, 1.0).enforcing(true)
+    limit
+        .with_kinds([output, uncached, cached, None], 1.0)
+        .enforcing(true)
 }
 
 /// The word of the request of `tenant` with `tokens` tokens that `limits`
@@ -44,7 +48,7 @@ fn ended(limits: &[Limit], word: Charged, counts: (u32, u32, u32), now: u64) {
 
 /// What the one counter of a limit by admission has spent of each amount,
 /// in the refusal's order.
-fn spent(limit: &Limit) -> [f64; 5] {
+fn spent(limit: &Limit) -> [f64; 6] {
     AMOUNTS.map(|amount| limit.spent_of(NOBODY, amount).expect("an amount it keeps"))
 }
 
@@ -70,7 +74,7 @@ fn a_decision_charges_the_whole_body_as_uncached_and_no_other_kind() {
     )];
     let word = charged(&limits, NOBODY, 60, MINUTE);
     assert!(word.any(), "a limit by kind reads its request's end");
-    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 60.0, 0.0]);
+    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 60.0, 0.0, 60.0]);
     // Forty uncached tokens are left: a second body of sixty lacks twenty,
     // which a fifth of a minute fills.
     assert_eq!(
@@ -79,13 +83,13 @@ fn a_decision_charges_the_whole_body_as_uncached_and_no_other_kind() {
     );
     assert_eq!(
         spent(&limits[0]),
-        [1.0, 60.0, 0.0, 60.0, 0.0],
+        [1.0, 60.0, 0.0, 60.0, 0.0, 60.0],
         "nothing taken"
     );
     let counts = limits[0].read();
     assert_eq!(counts.results, [1, 1, 0, 0, 0]);
-    assert_eq!(counts.refused, [0, 0, 0, 1, 0]);
-    assert_eq!(counts.states, [false, false, true, true, true]);
+    assert_eq!(counts.refused, [0, 0, 0, 1, 0, 0]);
+    assert_eq!(counts.states, [false, false, true, true, true, false]);
     // A body over the whole uncached budget: no retry helps.
     assert_eq!(
         judge_marking(&limits, NOBODY, 101, MINUTE, |_| ()),
@@ -107,11 +111,11 @@ fn a_good_end_corrects_each_kinds_budget_and_tells_its_tokens() {
         [Some(300), Some(1_000), Some(500)],
     )];
     let word = charged(&limits, NOBODY, 60, MINUTE);
-    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 60.0, 0.0]);
+    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 60.0, 0.0, 60.0]);
     // A prompt of eighty tokens, fifty of them cached, and an answer of
     // twenty.
     ended(&limits, word, (80, 50, 20), MINUTE);
-    assert_eq!(spent(&limits[0]), [1.0, 100.0, 20.0, 30.0, 50.0]);
+    assert_eq!(spent(&limits[0]), [1.0, 100.0, 20.0, 30.0, 50.0, 80.0]);
     assert_eq!(limits[0].read().told, Some([30, 50, 20]));
     assert_eq!(limits[0].tally(), ([1, 0, 0, 0, 0], 1), "counted once");
 }
@@ -129,7 +133,7 @@ fn an_end_that_states_its_output_alone_moves_no_input_budget() {
     )];
     let word = charged(&limits, NOBODY, 60, MINUTE);
     ended(&limits, word, (0, 7, 20), MINUTE);
-    assert_eq!(spent(&limits[0]), [1.0, 80.0, 20.0, 60.0, 0.0]);
+    assert_eq!(spent(&limits[0]), [1.0, 80.0, 20.0, 60.0, 0.0, 60.0]);
     assert_eq!(limits[0].read().told, Some([0, 0, 20]));
 
     let word = charged(&limits, NOBODY, 60, MINUTE);
@@ -140,7 +144,7 @@ fn an_end_that_states_its_output_alone_moves_no_input_budget() {
     };
     let no_clock = || -> u64 { panic!("an end that moves nothing reads no clock") };
     true_up(&limits, true, word, counts, no_clock);
-    assert_eq!(spent(&limits[0]), [2.0, 140.0, 20.0, 120.0, 0.0]);
+    assert_eq!(spent(&limits[0]), [2.0, 140.0, 20.0, 120.0, 0.0, 120.0]);
     assert_eq!(limits[0].read().told, Some([0, 0, 20]));
 }
 
@@ -157,7 +161,7 @@ fn a_cached_count_is_held_to_the_prompts_and_a_give_back_stops_at_full() {
     let word = charged(&limits, NOBODY, 60, MINUTE);
     // Forty tokens of prompt, and ninety said to be cached.
     ended(&limits, word, (40, 90, 0), MINUTE);
-    assert_eq!(spent(&limits[0]), [1.0, 40.0, 0.0, 0.0, 40.0]);
+    assert_eq!(spent(&limits[0]), [1.0, 40.0, 0.0, 0.0, 40.0, 40.0]);
     assert_eq!(limits[0].read().told, Some([0, 40, 0]));
 
     // A minute later every budget is full again. An end of a request
@@ -165,7 +169,7 @@ fn a_cached_count_is_held_to_the_prompts_and_a_give_back_stops_at_full() {
     // nothing is spent of it, and nothing less than nothing.
     let word = charged(&limits, NOBODY, 60, MINUTE);
     ended(&limits, word, (60, 60, 0), 3 * MINUTE);
-    let [_, _, _, uncached, cached] = spent(&limits[0]);
+    let [_, _, _, uncached, cached, _] = spent(&limits[0]);
     assert_eq!((uncached, cached), (0.0, 60.0));
 }
 
@@ -194,9 +198,9 @@ fn a_budget_in_debt_has_no_room_until_the_refill_has_paid() {
     );
     let paid = MINUTE + 30 * SECOND;
     assert!(judge_marking(&limits, NOBODY, 0, paid, |_| ()).is_ok());
-    let [_, _, output, _, _] = spent(&limits[0]);
+    let [_, _, output, _, _, _] = spent(&limits[0]);
     assert_eq!(output, f64::from(A_MICRO), "nothing is left, and no debt");
-    assert_eq!(limits[0].read().refused, [0, 0, 2, 0, 0]);
+    assert_eq!(limits[0].read().refused, [0, 0, 2, 0, 0, 0]);
 }
 
 /// The cached budget is charged at a request's end alone, so it refuses
@@ -219,7 +223,7 @@ fn a_cached_budget_in_debt_refuses_under_its_own_amount() {
 
 /// One limit by admission in `enforce` that states `tokens` for a minute
 /// and what `kinds` states, with buckets of `seconds` of its amounts.
-fn of_seconds(tokens: Option<u32>, kinds: [Option<u32>; 3], seconds: u32) -> [Limit; 1] {
+fn of_seconds(tokens: Option<u32>, kinds: [Option<u32>; 4], seconds: u32) -> [Limit; 1] {
     let limit = Limit::new(RateLimitBy::Admission, None, tokens, 1.0);
     [limit
         .with_kinds(kinds, 1.0)
@@ -235,7 +239,7 @@ fn of_seconds(tokens: Option<u32>, kinds: [Option<u32>; 3], seconds: u32) -> [Li
 #[test]
 fn a_kinds_bucket_holds_its_seconds_and_a_debt_is_paid_down_to_it() {
     // Six seconds of a token a microsecond: a bucket of six million.
-    let limits = of_seconds(None, [Some(A_MICRO), None, None], 6);
+    let limits = of_seconds(None, [Some(A_MICRO), None, None, None], 6);
     let word = charged(&limits, NOBODY, 0, MINUTE);
     // An answer of half a minute's amount: twenty-four seconds over the
     // bucket.
@@ -250,10 +254,10 @@ fn a_kinds_bucket_holds_its_seconds_and_a_debt_is_paid_down_to_it() {
         "a second over the bucket is left"
     );
     assert!(judge_marking(&limits, NOBODY, 0, MINUTE + 24 * SECOND, |_| ()).is_ok());
-    let [_, _, output, _, _] = spent(&limits[0]);
+    let [_, _, output, _, _, _] = spent(&limits[0]);
     assert_eq!(output, f64::from(A_MICRO / 10), "the bucket's six million");
 
-    let whole = of_seconds(None, [Some(A_MICRO), None, None], 60);
+    let whole = of_seconds(None, [Some(A_MICRO), None, None, None], 60);
     let word = charged(&whole, NOBODY, 0, MINUTE);
     ended(&whole, word, (0, 0, A_MICRO / 2), MINUTE);
     assert!(judge_marking(&whole, NOBODY, 0, MINUTE, |_| ()).is_ok());
@@ -268,26 +272,29 @@ fn a_kinds_bucket_holds_its_seconds_and_a_debt_is_paid_down_to_it() {
 fn a_request_over_a_minutes_amount_names_its_budget_under_a_short_bucket() {
     // Six thousand tokens a minute and a million uncached, under a second
     // of burst: buckets of a hundred and of a sixtieth of the million.
-    let limits = of_seconds(Some(6_000), [None, Some(1_000_000), None], 1);
+    let limits = of_seconds(Some(6_000), [None, Some(1_000_000), None, None], 1);
     assert_eq!(
         judge_marking(&limits, NOBODY, 6_001, MINUTE, |_| ()),
         Err(out_of(LimitAmount::Tokens, 0))
     );
-    assert_eq!(spent(&limits[0]), [0.0; 5], "nothing taken");
+    assert_eq!(spent(&limits[0]), [0.0; 6], "nothing taken");
     assert!(judge_marking(&limits, NOBODY, 6_000, MINUTE, |_| ()).is_ok());
     assert_eq!(
         judge_marking(&limits, NOBODY, 10, MINUTE, |_| ()),
         Err(out_of(LimitAmount::Tokens, 60))
     );
-    assert_eq!(limits[0].read().refused, [0, 2, 0, 0, 0]);
+    assert_eq!(limits[0].read().refused, [0, 2, 0, 0, 0, 0]);
 }
 
-/// A counter of five numbers names the first amount with no room in the
+/// A counter of six numbers names the first amount with no room in the
 /// refusal's order: the requests, the tokens of every kind together, the
-/// output's, the uncached input's, the cached input's.
+/// output's, the uncached input's, the cached input's, the whole input's.
 #[test]
-fn a_counter_of_five_names_the_first_amount_with_no_room() {
-    let budget = Budget::of([Some(2), Some(100), Some(50), Some(80), Some(40)], 1.0);
+fn a_counter_of_six_names_the_first_amount_with_no_room() {
+    let budget = Budget::of(
+        [Some(2), Some(100), Some(50), Some(80), Some(40), Some(90)],
+        1.0,
+    );
     for (first, amount) in AMOUNTS.into_iter().enumerate() {
         // Each amount from `first` on is spent past its budget.
         let mut spent = [0.0; EVERY];
@@ -306,22 +313,26 @@ fn a_counter_of_five_names_the_first_amount_with_no_room() {
 }
 
 /// The look says no wait exactly where the charge finds room, over a
-/// counter of five numbers too, and what a request takes behind a look is
+/// counter of six numbers too, and what a request takes behind a look is
 /// what a charge takes. The output's and the cached input's numbers are
 /// taken nothing of.
 #[test]
-fn a_counter_of_five_finds_room_exactly_where_its_look_says_no_wait() {
+fn a_counter_of_six_finds_room_exactly_where_its_look_says_no_wait() {
     // At a share of a half: a request and a half, ten tokens, five of
-    // output, ten uncached, two and a half cached.
-    let budget = Budget::of([Some(3), Some(20), Some(10), Some(20), Some(5)], 0.5);
+    // output, ten uncached, two and a half cached, ten of input.
+    let budget = Budget::of(
+        [Some(3), Some(20), Some(10), Some(20), Some(5), Some(20)],
+        0.5,
+    );
     let (mut with_room, mut without) = (0, 0);
     for halves in 0..=4_u32 {
         for tokens in [0.0, 5.0, 9.75, 10.0, 10.25] {
             for output in [0.0, 4.75, 5.0, 5.25] {
-                for uncached in [0.0, 9.75, 10.0, 10.25] {
+                for (uncached, input) in [(0.0, 0.0), (9.75, 0.0), (10.0, 9.0), (0.0, 10.25)] {
                     for (cached, asked) in [(0.0, 0.0), (2.5, 0.25), (2.75, 1.0), (0.0, 1.0)] {
+                        let requests = f64::from(halves) / 2.0;
                         let stood = Counter::<EVERY> {
-                            spent: [f64::from(halves) / 2.0, tokens, output, uncached, cached],
+                            spent: [requests, tokens, output, uncached, cached, input],
                             refilled_at: 0,
                         };
                         let (mut charged, mut taken) = (stood, stood);
@@ -337,7 +348,7 @@ fn a_counter_of_five_finds_room_exactly_where_its_look_says_no_wait() {
                                 charged.spent.map(f64::to_bits),
                                 "{stood:?} asked {asked}"
                             );
-                            let [_, _, of_output, _, of_cached] = charged.spent;
+                            let [_, _, of_output, _, of_cached, _] = charged.spent;
                             assert_eq!((of_output, of_cached), (output, cached));
                             with_room += 1;
                         } else {
@@ -351,14 +362,14 @@ fn a_counter_of_five_finds_room_exactly_where_its_look_says_no_wait() {
     assert!(with_room > 100 && without > 100, "{with_room} {without}");
 }
 
-/// A limit that states a kind keeps five numbers a counter, and with its
-/// key a slot of fifty-six bytes. A limit that states none keeps the slot
+/// A limit that states a kind keeps six numbers a counter, and with its
+/// key a slot of sixty-four bytes. A limit that states none keeps the slot
 /// of thirty-two bytes and a shard as wide as it was: the three sums that
 /// it never writes lie inside the shard's own line.
 #[test]
-fn a_slot_by_kind_takes_fifty_six_bytes_and_one_with_no_kind_thirty_two() {
-    assert_eq!(size_of::<Counter<EVERY>>(), 48);
-    assert_eq!(size_of::<(u64, Counter<EVERY>)>(), 56);
+fn a_slot_by_kind_takes_sixty_four_bytes_and_one_with_no_kind_thirty_two() {
+    assert_eq!(size_of::<Counter<EVERY>>(), 56);
+    assert_eq!(size_of::<(u64, Counter<EVERY>)>(), 64);
     assert_eq!(size_of::<(u64, Counter<PLAIN>)>(), 32);
     assert_eq!(size_of::<Shard<PLAIN>>(), 128);
     assert_eq!(size_of::<Shard<EVERY>>(), 256);
@@ -370,7 +381,7 @@ fn a_slot_by_kind_takes_fifty_six_bytes_and_one_with_no_kind_thirty_two() {
 #[test]
 fn a_limit_keeps_the_slot_that_its_amounts_ask_for() {
     let plain = Limit::new(RateLimitBy::Tenant, Some(1), Some(10), 1.0);
-    let with_none = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0).with_kinds([None; 3], 1.0);
+    let with_none = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0).with_kinds([None; 4], 1.0);
     for limit in [&plain, &with_none] {
         assert!(!limit.counts_by_kind());
         assert_eq!(limit.read().told, None);
@@ -379,16 +390,18 @@ fn a_limit_keeps_the_slot_that_its_amounts_ask_for() {
     assert!(plain.counts_tokens() && !with_none.counts_tokens());
 
     for kinds in [
-        [Some(5), None, None],
-        [None, Some(5), None],
-        [None, None, Some(5)],
+        [Some(5), None, None, None],
+        [None, Some(5), None, None],
+        [None, None, Some(5), None],
+        [None, None, None, Some(5)],
     ] {
         let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0).with_kinds(kinds, 1.0);
         assert!(limit.counts_by_kind() && limit.counts_tokens(), "{kinds:?}");
         assert_eq!(limit.read().told, Some([0, 0, 0]), "its rows of zero");
         assert!(limit.state.get().is_none(), "a read makes no state");
-        let [output, uncached, cached] = kinds.map(|kind| kind.is_some());
-        assert_eq!(limit.read().states, [true, false, output, uncached, cached]);
+        let [output, uncached, cached, input] = kinds.map(|kind| kind.is_some());
+        let states = [true, false, output, uncached, cached, input];
+        assert_eq!(limit.read().states, states);
         assert!(matches!(limit.state().counters, Slot::ByKind(_)));
     }
 }
@@ -461,7 +474,7 @@ fn a_list_with_a_limit_by_kind_trues_each_limit_up_by_what_it_keeps() {
     // eighty of its tokens were cached.
     ended(&limits, word, (100, 80, 0), MINUTE);
     assert_eq!(limits[0].spent(NOBODY), Some(100.0));
-    let [_, tokens, _, uncached, cached] = spent(&limits[1]);
+    let [_, tokens, _, uncached, cached, _] = spent(&limits[1]);
     assert_eq!((tokens, uncached, cached), (100.0, 20.0, 80.0));
     assert_eq!(limits[0].read().told, None);
     assert_eq!(limits[1].read().told, Some([20, 80, 0]));
@@ -505,14 +518,14 @@ fn a_list_with_a_limit_by_kind_trues_each_limit_up_by_what_it_keeps() {
 #[test]
 fn a_limit_by_kind_that_does_not_enforce_counts_what_it_would_refuse_by_kind() {
     let limit = Limit::new(RateLimitBy::Admission, Some(9), None, 1.0);
-    let limit = limit.with_kinds([None, Some(100), None], 1.0);
+    let limit = limit.with_kinds([None, Some(100), None, None], 1.0);
     assert_eq!(limit.charge(NOBODY, 60, MINUTE, |_| ()), Answer::Passed);
     assert_eq!(
         limit.charge(NOBODY, 60, MINUTE, |_| ()),
         Answer::WouldRefuse
     );
     let counts = limit.read();
-    assert_eq!(counts.would_refuse, [0, 0, 0, 1, 0]);
+    assert_eq!(counts.would_refuse, [0, 0, 0, 1, 0, 0]);
     let rows = counts.by_amount(Answer::WouldRefuse as usize);
     assert_eq!(
         rows.map(|rows| rows.collect::<Vec<_>>()),
@@ -539,11 +552,11 @@ fn a_limit_that_changes_its_slot_starts_full_and_one_that_keeps_it_goes_on() {
     let standing = plain();
     assert_eq!(standing.passes(5, MINUTE), 2);
     assert_eq!(counted(&standing), 3);
-    let first_kind = plain().with_kinds([Some(10), None, None], 1.0);
+    let first_kind = plain().with_kinds([Some(10), None, None, None], 1.0);
     first_kind.succeed(&standing);
     assert_eq!(counted(&first_kind), 0, "another slot: from zero");
     assert_eq!(first_kind.passes(5, MINUTE), 2, "another slot: full");
-    let changed = plain().with_kinds([Some(20), None, None], 1.0);
+    let changed = plain().with_kinds([Some(20), None, None, None], 1.0);
     changed.succeed(&first_kind);
     assert_eq!(counted(&changed), 3, "the same slot: its counts go on");
     assert_eq!(changed.passes(5, MINUTE), 0, "the same slot: it goes on");
@@ -598,19 +611,19 @@ fn a_word_that_takes_alone_takes_each_kinds_part_and_gives_none_back() {
         [Some(300), Some(1_000), Some(500)],
     )];
     let _first = charged(&limits, NOBODY, 100, MINUTE);
-    assert_eq!(spent(&limits[0]), [1.0, 100.0, 0.0, 100.0, 0.0]);
+    assert_eq!(spent(&limits[0]), [1.0, 100.0, 0.0, 100.0, 0.0, 100.0]);
     let retry = Charged::again(&limits, 0, NOBODY, 100, false);
     // Forty tokens of prompt, thirty of them cached, and an answer of
     // five: the tokens of every kind would get fifty-five back, and the
     // uncached budget ninety. Neither gets any. The output's budget and
     // the cached input's take their parts.
     ended(&limits, retry, (40, 30, 5), MINUTE);
-    assert_eq!(spent(&limits[0]), [1.0, 100.0, 5.0, 100.0, 30.0]);
+    assert_eq!(spent(&limits[0]), [1.0, 100.0, 5.0, 100.0, 30.0, 100.0]);
     assert_eq!(limits[0].read().told, Some([10, 30, 5]));
     // A prompt of a hundred and fifty tokens, none of them cached, and an
     // answer of ten: sixty over the request's size, fifty of them uncached.
     ended(&limits, retry, (150, 0, 10), MINUTE);
-    assert_eq!(spent(&limits[0]), [1.0, 160.0, 15.0, 150.0, 30.0]);
+    assert_eq!(spent(&limits[0]), [1.0, 160.0, 15.0, 150.0, 30.0, 150.0]);
     assert_eq!(limits[0].read().told, Some([160, 30, 15]));
 }
 

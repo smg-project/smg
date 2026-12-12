@@ -299,7 +299,8 @@ impl InProcess {
     ///
     ///   `amount` names the first amount that had no room for the
     ///   request, under `refused` and `would-refuse`: `requests`,
-    ///   `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`,
+    ///   `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or
+    ///   `input_tokens`,
     ///   a row for each amount the limit states, and for one that it
     ///   counted under a document before. Their sum is the
     ///   result's count. A row of another result bears no such label.
