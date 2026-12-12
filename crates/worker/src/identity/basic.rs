@@ -44,13 +44,14 @@ use crate::{
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
     registry::event::{WorkerConnected, WorkerSignal},
     runtime::{
-        routing_state_series, AVAILABLE_CODE, CIRCUIT_OPEN_CODE, ROUTING_STATE_SERIES, STALE_BIT,
+        routing_state_series, WindowLabels, AVAILABLE_CODE, CIRCUIT_OPEN_CODE,
+        ROUTING_STATE_SERIES, STALE_BIT,
     },
     worker::{ProviderType, WorkerInfo, WorkerModels, WorkerStatus},
 };
 pub use crate::{
     load::inflight::{WorkerLoadGuard, WorkerRoutingKeyLoad},
-    runtime::{RoutingState, StallReason, WorkerRuntime},
+    runtime::{RoutingState, RunningWindow, StallReason, WorkerRuntime, WINDOW_LABELS},
     worker::{ProfileOptions, RuntimeType, WorkerType},
 };
 
@@ -98,22 +99,13 @@ fn context_length_from(models: &WorkerModels, model_id: &str) -> Option<u32> {
         .and_then(|card| card.context_length)
 }
 
-/// The labels that name a worker's running window, in the order the reader
-/// (`Worker::max_running_requests`) prefers them.
-pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
-
 /// The running window `labels` name. Whoever builds a worker's metadata
 /// reads it here once, into [`WorkerMetadata::running_window`].
 pub fn running_window(labels: &HashMap<String, String>) -> Option<u16> {
-    WINDOW_LABELS
-        .iter()
-        .find_map(|key| labels.get(*key))
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|n| *n > 0)
-        // A figure wider than the count (an explicit flag above 65535 on
-        // a large engine) saturates: a window that wide is the widest the
-        // gate and the capacity sum can use, not no window at all.
-        .map(|n| u16::try_from(n).unwrap_or(u16::MAX))
+    WindowLabels::read(labels, 1)
+        .ok()?
+        .for_worker(false)
+        .slots()
 }
 
 /// The labels that name a model's context window (one spelling per engine
@@ -431,29 +423,14 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Worker-reported in-flight capacity, if available.
-    ///
-    /// Reads the window parsed once at construction from the running-window
-    /// label ([`WorkerMetadata::running_window`]), which the metadata
-    /// discovery pipeline populates (Step 4 of the worker lifecycle).
-    /// Returns `None` when the worker hasn't reported a value or reports
-    /// zero (zero is meaningless for capacity accounting).
-    ///
-    /// Engines spell the same window two ways, `max_num_seqs` and
-    /// `max_running_requests`, and both are the count of requests the
-    /// scheduler will run at once, so both are read here rather than
-    /// leaving the workers of one spelling looking like
-    /// non-reporters. `max_num_seqs` wins when a worker reports both:
-    /// it is the authoritative name for the engines that use it, and
-    /// it is the order the servicer's load report reads them in,
-    /// so the label and the `GetLoads` report cannot disagree.
-    ///
-    /// `WorkerCapacity` uses this to derive total fleet capacity when
-    /// every worker reports; falls back to a configured per-worker
-    /// estimate otherwise. The PD admission gate uses it as the decode
-    /// side's admission bound.
+    /// The live window, shared by all handles that claim the same rooms.
+    fn running_window(&self) -> RunningWindow {
+        RunningWindow::from(self.metadata().running_window)
+    }
+
+    /// The scheduler's limit in the width used by capacity and decode admission.
     fn max_running_requests(&self) -> Option<u16> {
-        self.metadata().running_window
+        self.running_window().slots()
     }
 
     /// Whether this worker can serve the Realtime API (WS/WebRTC/REST
@@ -1461,7 +1438,7 @@ impl BasicWorker {
     /// pair the replaced instance published.
     fn install_shared_state_from_basic(&self, other: &BasicWorker) {
         let shared_runtime = other.shared_runtime();
-        shared_runtime.bump_revision();
+        shared_runtime.replace_worker(&self.runtime.load());
         self.runtime.store(shared_runtime);
 
         let existing_cb = self.circuit_breaker.load();
@@ -1889,6 +1866,10 @@ impl Worker for BasicWorker {
             );
         }
         self.update_running_requests_metrics(runtime.load());
+    }
+
+    fn running_window(&self) -> RunningWindow {
+        self.runtime.load().running_window()
     }
 
     fn try_admit_pd(&self, count: usize, window: usize) -> bool {

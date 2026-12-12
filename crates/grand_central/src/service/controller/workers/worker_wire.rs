@@ -379,10 +379,9 @@ pub(crate) fn event(
 }
 
 /// The wire bytes of these facts' row under `labels` (its own, or those a
-/// patch would leave), with its id, incarnation, revision, status and a
-/// patch's overload block at their widest: a status change, a later revision
-/// or a patched block adds no byte. Must agree with [`told`], held by the pin
-/// over the cases' full row: a text the row gains is stated in that row first.
+/// patch would leave). Reserve the widest numbers and overload block so a
+/// later status, revision or engine window cannot take the row over its bound.
+/// Must agree with `told` on the full row.
 fn weight(facts: &WorkerFacts, labels: &BTreeMap<String, String>) -> usize {
     use prost::encoding::{btree_map, encoded_len_varint, key_len, string};
     // A length's own bytes, and a text under its tag: nothing when empty.
@@ -396,6 +395,7 @@ fn weight(facts: &WorkerFacts, labels: &BTreeMap<String, String>) -> usize {
     };
     let mut row = numbers(WorkerId(u64::MAX), facts, WorkerStatus::Ready, u64::MAX);
     row.incarnation = u64::MAX;
+    row.max_running = u32::MAX;
     row.overload = Some(proto::OverloadThresholds {
         queue_limit: Some(u32::MAX),
         kv_usage_permille: Some(1_000),

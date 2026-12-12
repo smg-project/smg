@@ -98,7 +98,7 @@ fn admission_window(worker: &dyn Worker) -> Option<u16> {
     if PD_ADMISSION_DISABLED.load(Ordering::Relaxed) {
         None
     } else {
-        worker.max_running_requests()
+        worker.running_window().slots()
     }
 }
 
@@ -194,7 +194,7 @@ enum Claim {
 async fn claim_within(
     wait: Duration,
     wake: Option<&Notify>,
-    try_claim: impl Fn() -> bool,
+    mut try_claim: impl FnMut() -> bool,
 ) -> Claim {
     let deadline = Instant::now() + wait;
     let mut first = true;
@@ -270,11 +270,16 @@ pub(crate) async fn admit_decode(
     // included.
     let place = Place::take(decode.as_ref(), rooms);
     let wake = place.wake();
+    let mut current = Some(window);
     let claim = claim_within(wait, wake.as_deref(), || {
-        place.may_claim() && decode.try_admit_pd(rooms, window)
+        current = admission_window(decode.as_ref()).map(usize::from);
+        current.is_none_or(|limit| place.may_claim() && decode.try_admit_pd(rooms, limit))
     })
     .await;
     drop(place);
+    let Some(window) = current else {
+        return Ok(None);
+    };
     match claim {
         Claim::Immediate => Ok(Some(PdAdmissionGuard {
             worker: Arc::clone(decode),
@@ -351,8 +356,7 @@ pub(crate) fn try_admit_decode(decode: &Arc<dyn Worker>, rooms: usize) -> Tried 
 /// Whether `decode`'s gate would seat one more room now: its running window
 /// has a room that none of the places already waiting at the gate is in line
 /// for. A worker that reports no window always would, as the gate abstains
-/// there. Two atomic reads, so a selection can ask it of every partner of a
-/// pick.
+/// there. Selection needs no queue lock to check each partner.
 ///
 /// A wider place ahead (a batched plan) counts every room it needs, though
 /// the gate itself lets a narrower newcomer pass it: the answer is "no" more
@@ -362,21 +366,14 @@ pub(crate) fn has_free_room(decode: &dyn Worker) -> bool {
         .is_none_or(|window| decode.pd_admitted() + decode.pd_waiting_rooms() < usize::from(window))
 }
 
-/// Announce a decode worker's admission bound as it registers.
-///
-/// `admit_decode` abstains for a worker that reports no window, which used to
-/// be invisible: the admission families only appear once the gate acts, so an
-/// operator who turned on PD in front of such engines saw no series and
-/// believed the bound existed (the vLLM servicer reported no window at all
-/// until it advertised `max_num_seqs`). Say it once where the worker joins,
-/// and publish the window (`smg_pd_admission_window`, 0 for none) so "off" is
-/// a number on the scrape. Workers of any other type are not the gate's.
+/// A decode worker without a bound never trips the gate. Publish zero
+/// for it so the gauge names that worker even before the first dispatch.
 pub(crate) fn announce_decode_window(worker: &dyn Worker) {
     if !matches!(worker.worker_type(), WorkerType::Decode) {
         return;
     }
     let window = admission_window(worker);
-    Metrics::set_pd_admission_window(worker.url(), window);
+    Metrics::set_pd_admission_window(worker.redacted_url(), window);
     match window {
         Some(window) => debug!(
             worker = worker.redacted_url(),
@@ -385,9 +382,7 @@ pub(crate) fn announce_decode_window(worker: &dyn Worker) {
         None if PD_ADMISSION_DISABLED.load(Ordering::Relaxed) => {}
         None => warn!(
             worker = worker.redacted_url(),
-            "PD admission is off for this decode worker: it reports no running window (no \
-             `max_num_seqs` or `max_running_requests` label), so a burst wider than its \
-             scheduler runs at once queues at the engine instead of waiting at the gateway"
+            "PD admission is off for this decode worker. It reports no running window, so bursts can queue at the engine"
         ),
     }
 }

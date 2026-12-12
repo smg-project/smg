@@ -3,6 +3,8 @@
 
 use std::{sync::Arc, time::Instant};
 
+#[cfg(feature = "controller")]
+use smg_worker::identity::basic::RunningWindow;
 use smg_worker::identity::basic::Worker;
 
 use super::{found::facts, membership_writer::RowRevision, object::row_status};
@@ -18,10 +20,7 @@ use crate::{
 /// holder keeps one beside each object, and the two together state the row
 /// ([`Objects::row_of`](super::Objects::row_of)).
 ///
-/// Of the 26 facts a row states it holds 20 as stated and one bit of a
-/// twenty-first, the engine. Of the facts the object holds whole it keeps
-/// one, the models: the key, the role, the labels, the cache block size
-/// and the bootstrap port are the object's alone, and so is the status.
+/// It keeps 20 of the row's 26 facts and whether the row named the engine.
 ///
 /// The models stand twice because the object's can move behind its row:
 /// a gateway's refresh of a worker's cards sets them on the object and
@@ -40,7 +39,7 @@ use crate::{
 /// decides nothing by a label of the row before, so the labels stand
 /// once, on the object.
 ///
-/// Nine facts stand twice, in a narrower form on the object and stated
+/// Ten facts stand twice, in a narrower form on the object and stated
 /// here; of the engine one bit stands here. The rank and the width share
 /// a line:
 ///
@@ -54,14 +53,14 @@ use crate::{
 /// | `overload` | the thresholds its host's monitor judges by, the row's own over the host's defaults, its own alone for an external row or while the host's document switches the defaults off, or none | which of them the row stated |
 /// | `drain_settle_secs` | the window in force | a window stated equal to the object's default, which reads back as none with no word of the row |
 /// | `http_version` | the version its host dials it by: HTTP/2 where the row states it and the host's own clients are built for HTTP/2 upstreams | what the worker answered where its host dials another way, and HTTP/1.1 apart from none found |
+/// | `max_running` | the current limit, which a label can override | the number published in the row |
 ///
-/// Eleven are not carried to the object: the incarnation, and the facts a
-/// decision or a collector reads of the row alone. Five of them have a
+/// Ten are not carried to the object: the incarnation, and the facts a
+/// decision or a collector reads of the row alone. Four of them have a
 /// place of the object's own that no row fills: its priority is unsigned,
-/// it derives its pairing facts at its build, it reads its admission
-/// window off a label, its cards state context windows of their own
-/// beside a label that says how it processes media by reference, and a
-/// label says whether it takes images.
+/// it derives its pairing facts at its build, its cards state context
+/// windows of their own beside a label that says how it processes media
+/// by reference, and a label says whether it takes images.
 /// The row's id and revision, who made it and when stand here too.
 ///
 /// It stays inside the crate: its readers are the crate's own, and a fact
@@ -191,6 +190,30 @@ impl RowRemainder {
             wire_number: *wire_number,
             models: models.as_slice().into(),
         }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn request_engine_window(&self, worker: &dyn Worker) {
+        if self.maker == Registrant::Control
+            && self.reachable_from == Reachability::Any
+            && worker.metadata().running_window.is_none()
+        {
+            if let Some(runtime) = worker.runtime_state() {
+                runtime.request_engine_window();
+            }
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn follow_window(&self, worker: &dyn Worker) {
+        if let Some(runtime) = worker.runtime_state() {
+            let stated = worker.metadata().running_window;
+            runtime.follow_window(RunningWindow::from_registration(stated, self.max_running));
+        }
+    }
+
+    pub(super) fn window_changed(&self, window: Option<u32>) -> bool {
+        self.maker == Registrant::Control && self.max_running != window
     }
 
     /// The row `worker` and this remainder state together: the six facts

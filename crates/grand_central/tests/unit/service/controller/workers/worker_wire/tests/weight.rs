@@ -7,8 +7,13 @@ use crate::store::HttpVersion;
 #[test]
 fn a_row_at_its_bound_is_taken_and_one_byte_over_is_refused_whole() {
     assert_eq!(ROW_BYTES, 16_384);
-    let made = facts(&weighing(ROW_BYTES), None).expect("a row at its bound");
+    let spec = weighing(ROW_BYTES);
+    let mut made = facts(&spec, None).expect("a row at its bound");
     assert_eq!(weight(&made), ROW_BYTES);
+    assert_eq!(made.max_running, None);
+    made.max_running = Some(u32::MAX);
+    assert_eq!(weight(&made), ROW_BYTES);
+    assert_eq!(facts(&spec, Some(&made)), Ok(made));
     assert_eq!(
         facts(&weighing(ROW_BYTES + 1), None).map(|_| ()),
         Err(refused("spec", "a row is at most 16384 bytes on the wire"))
@@ -72,6 +77,7 @@ fn a_rows_weight_is_its_bytes_on_the_wire_with_its_numbers_at_their_widest() {
         };
         let mut told = row(&widest);
         told.incarnation = u64::MAX;
+        told.max_running = u32::MAX;
         told.overload = Some(proto::OverloadThresholds {
             queue_limit: Some(u32::MAX),
             kv_usage_permille: Some(1_000),

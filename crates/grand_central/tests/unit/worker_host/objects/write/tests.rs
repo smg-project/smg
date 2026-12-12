@@ -1175,23 +1175,33 @@ fn a_write_over_a_row_written_around_the_holder_is_refused_and_lays_nothing() {
     fn lay(replica: &Replica, next: WorkerFacts, read: &WorkerRow) -> Option<MembershipChange> {
         let now = Instant::now();
         let (change, row) = WorkerRow::laid_over(next, Some(read), Registrant::Control, now);
-        let seen = Some(read.revision);
-        replica
-            .objects
-            .lay_decided(&replica.store, change, &row, seen, None, None)
+        let seen = Some((read.id, read.revision));
+        replica.objects.lay_decided(
+            &replica.store,
+            change,
+            row,
+            seen,
+            None,
+            WindowSource::Registration,
+        )
     }
     let writes: [(&str, Write); 4] = [
         ("a registration in place", |replica, read| {
             lay(replica, facts(1, "iron"), &read)
         }),
         ("a patch", |replica, mut read| {
-            let seen = Some(read.revision);
+            let seen = Some((read.id, read.revision));
             read.facts.priority = 7;
             read.revision += 1;
             let change = MembershipChange::Relabelled { id: read.id };
-            replica
-                .objects
-                .lay_decided(&replica.store, change, &read, seen, None, None)
+            replica.objects.lay_decided(
+                &replica.store,
+                change,
+                read,
+                seen,
+                None,
+                WindowSource::Registration,
+            )
         }),
         ("a key's next life", |replica, read| {
             lay(replica, facts(2, "gold"), &read)

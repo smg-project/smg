@@ -7,20 +7,18 @@ use std::sync::Arc;
 use smg_worker::{
     identity::basic::Worker,
     registry::{event::WorkerEvent, WorkerId, WorkerOrigin},
+    worker::WorkerStatus,
 };
 use tokio::sync::broadcast::error::RecvError;
 
 use super::steps::local::{
     submit_tokenizer_job::submit_tokenizer_job, ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
 };
-use crate::app_context::AppContext;
+use crate::{app_context::AppContext, routers::common::pd_admission::announce_decode_window};
 
-/// Spawns the task that follows the registry's events. With tokenizer
-/// autoload on it also walks the registry at its start and after a lag, when
-/// an event had no reader; with autoload off it walks nothing.
+/// Follow registry events. Recover the current decode windows and tokenizers
+/// at startup and after lag.
 pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
-    // With autoload off the gateway manages no tokenizer: the task then
-    // follows the removals alone.
     let manages_tokenizers = !app_context.router_config.disable_tokenizer_autoload;
     let mut events = app_context.worker_registry.subscribe_events();
     let app_context = Arc::downgrade(app_context);
@@ -34,6 +32,27 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
             let Some(context) = app_context.upgrade() else {
                 break;
             };
+            if context.follows_controller() {
+                match &event {
+                    None => {
+                        for worker in context.worker_registry.get_all() {
+                            if worker.is_healthy() {
+                                announce_decode_window(worker.as_ref());
+                            }
+                        }
+                    }
+                    Some(
+                        WorkerEvent::Registered { worker, .. }
+                        | WorkerEvent::Replaced { new: worker, .. }
+                        | WorkerEvent::StatusChanged {
+                            worker,
+                            new_status: WorkerStatus::Ready,
+                            ..
+                        },
+                    ) if worker.is_healthy() => announce_decode_window(worker.as_ref()),
+                    _ => {}
+                }
+            }
             // The removal workflow's step drops the encode connections pooled
             // to its worker's URL; a worker a peer's tombstone took ran none.
             // A URL a worker stands under again by the time this event is read

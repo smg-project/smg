@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use smg_worker::{
+    common_proto::EngineLoad,
     connection::engine::{EngineConnector, HealthAnswer},
     health::port::{HealthSink, ProbeAnswer},
     identity::basic::Worker,
@@ -23,6 +24,7 @@ use crate::{
     store::{
         GatewayId, HealthPolicy, MemoryStore, Reachability, Registrant, WorkerFacts, WorkerStatus,
     },
+    worker_host::{load_monitor, WindowSource},
 };
 
 const A: &str = "grpc://a:9000";
@@ -103,7 +105,9 @@ impl Replica {
         let store = Arc::new(MemoryStore::new());
         let engine = Arc::new(engine);
         let connector = Arc::new(
-            ScriptedConnector::default().with_engine(RuntimeType::default(), Arc::clone(&engine)),
+            ScriptedConnector::default()
+                .with_engine(RuntimeType::default(), Arc::clone(&engine))
+                .with_engine(RuntimeType::Sglang, Arc::clone(&engine)),
         );
         let dials: Arc<dyn EngineConnector> = connector.clone();
         let workers = Arc::new(WorkerObjects::with_connector(
@@ -455,6 +459,42 @@ async fn an_outcome_behind_its_terms_end_is_not_written() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unchecked_ready_worker_supplies_a_window_without_a_health_verdict() {
+    use std::num::NonZeroU32;
+
+    let engine = ScriptedAnswers::reporting(Ok(&[("max_num_seqs", "12")]));
+    engine.set_health(Ok(says(false)));
+    let mut replica = Replica::over(engine).expect("a replica");
+    let mut unchecked = facts(A, 1);
+    unchecked.health.probes = false;
+    let id = replica.register(unchecked);
+    let holder = replica.workers.holder();
+    let row = || holder.read_row(id).expect("the row");
+    holder.connect_row(&replica.store, id, row().revision);
+    assert_eq!(row().status, WorkerStatus::Ready);
+    let term = replica.lead().expect("a term");
+    assert!(comes(|| row().facts.max_running == Some(12)).await);
+    let (_, worker) = replica.object(id).expect("worker");
+    let state = worker.runtime_state().expect("runtime");
+    state.report_window_for_test(NonZeroU32::new(8).expect("positive"));
+    let mut changed = row().facts;
+    changed.labels.insert("tier".into(), "fast".into());
+    holder
+        .upsert_under(
+            &replica.store,
+            changed,
+            Registrant::Control,
+            Some(term),
+            WindowSource::Engine,
+        )
+        .expect("same worker with a new label");
+    assert!(comes(|| row().facts.max_running == Some(8)).await);
+    assert_eq!(replica.counted(WorkerType::Regular), [0, 0]);
+    assert_eq!(row().status, WorkerStatus::Ready);
+    assert!(replica.stopped().await);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_row_whose_policy_turns_probes_off_is_not_probed() {
     let mut replica = Replica::new().expect("a replica");
     replica.lead().expect("a term");
@@ -741,6 +781,232 @@ async fn a_take_reads_again_the_engine_id_a_kv_workers_row_states() {
         );
     }
     assert!(replica.stopped().await, "the task ends at the stop");
+}
+
+fn engine_with_window() -> ScriptedAnswers {
+    let engine = ScriptedAnswers::reporting(Ok(&[("max_running_requests", "8")]));
+    engine.set_health(Ok(says(true)));
+    engine
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_leader_reads_new_and_replaced_workers_but_leaves_discovery_alone() {
+    let mut replica = Replica::over(engine_with_window()).expect("a replica");
+    let holder = replica.workers.holder();
+    let provider = Registrant::provider("discovery", A).expect("a provider");
+    let mut discovered = facts(A, 1);
+    discovered
+        .labels
+        .insert("max_num_seqs".to_owned(), "4".to_owned());
+    let found = holder
+        .upsert(&replica.store, discovered, provider)
+        .expect("discovery")
+        .id();
+    let term = replica.lead().expect("a term");
+    assert!(comes(|| replica.status(found) == Some(WorkerStatus::Ready)).await);
+    let row = |id| holder.told_row(&replica.store, id).expect("the worker");
+    assert_eq!(row(found).facts.max_running, None);
+    let (_, worker) = replica.object(found).expect("the discovered worker");
+    assert_eq!(worker.max_running_requests(), Some(4));
+
+    let register = |facts, window| {
+        holder
+            .upsert_under(
+                &replica.store,
+                facts,
+                Registrant::Control,
+                Some(term),
+                window,
+            )
+            .expect("registration")
+            .id()
+    };
+    for (key, source, expected) in [
+        (B, WindowSource::Engine, 8),
+        (C, WindowSource::Registration, 12),
+    ] {
+        let mut stated = facts(key, 1);
+        stated.max_running = Some(12);
+        let first = register(stated, source);
+        assert!(comes(|| replica.status(first) == Some(WorkerStatus::Ready)).await);
+        let mut next = row(first).facts;
+        assert_eq!(next.max_running, Some(expected));
+        next.incarnation += 1;
+        let second = register(next, WindowSource::Engine);
+        assert_ne!(first, second);
+        assert_eq!(row(second).facts.max_running, None);
+        assert_eq!(replica.status(second), Some(WorkerStatus::Ready));
+        assert!(comes(|| row(second).facts.max_running == Some(8)).await);
+    }
+    assert!(replica.stopped().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn publishing_the_window_does_not_skip_the_interval_between_successes() {
+    let mut replica = Replica::over(engine_with_window()).expect("a replica");
+    let term = replica.lead().expect("a term");
+    let holder = replica.workers.holder();
+    let mut registered = facts(A, 1);
+    registered.health.success_threshold = 2;
+    let row = holder
+        .upsert_under(
+            &replica.store,
+            registered,
+            Registrant::Control,
+            Some(term),
+            WindowSource::Engine,
+        )
+        .expect("registration")
+        .id();
+
+    assert!(comes(|| replica.counted(WorkerType::Regular) == [0, 2]).await);
+    let pending = holder.told_row(&replica.store, row).expect("the row");
+    assert_eq!(pending.status, WorkerStatus::Pending);
+    assert_eq!(pending.facts.max_running, Some(8));
+    assert!(pending.facts.labels.is_empty());
+    let (_, worker) = replica.object(row).expect("the worker");
+    assert_eq!(worker.max_running_requests(), Some(8));
+
+    time::advance(INTERVAL + INTERVAL / 2).await;
+    assert!(comes(|| replica.status(row) == Some(WorkerStatus::Ready)).await);
+    let ready = holder.told_row(&replica.store, row).expect("the row");
+    assert_eq!(ready.revision, pending.revision);
+    assert_eq!(ready.facts.max_running, Some(8));
+    assert!(replica.stopped().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_leader_reads_pending_and_ready_workers_windows() {
+    let leader = Replica::new().expect("a leader");
+    let mut replica = Replica::over(engine_with_window()).expect("a replica");
+    let pending = leader.register(facts(A, 1));
+    let mut stale = facts(B, 1);
+    stale.max_running = Some(4);
+    let ready = leader.register(stale);
+    let mut explicit = facts(C, 1);
+    explicit.labels.insert("max_num_seqs".into(), "3".into());
+    let labelled = leader.register(explicit);
+    let mut snapshot = leader.workers.holder().checkpoint(&leader.store);
+    for row in &mut snapshot.rows {
+        if row.id == ready {
+            row.status = WorkerStatus::Ready;
+        }
+    }
+    let holder = replica.workers.holder();
+    assert!(holder.restore_from(&replica.store, snapshot));
+    let store = Arc::clone(&replica.store);
+    let window = |id| {
+        holder
+            .told_row(&store, id)
+            .and_then(|row| row.facts.max_running)
+    };
+    assert_eq!(replica.status(pending), Some(WorkerStatus::Pending));
+    assert_eq!(replica.status(ready), Some(WorkerStatus::Ready));
+    assert_eq!(window(pending), None);
+    assert_eq!(window(ready), Some(4));
+
+    replica.lead().expect("a term");
+    assert!(comes(|| replica.status(pending) == Some(WorkerStatus::Ready)).await);
+    assert_eq!(window(pending), Some(8));
+    time::advance(INTERVAL + INTERVAL / 2).await;
+    assert!(comes(|| window(ready) == Some(8)).await);
+    assert_eq!(replica.status(ready), Some(WorkerStatus::Ready));
+    assert!(comes(|| replica.status(labelled) == Some(WorkerStatus::Ready)).await);
+    let (_, worker) = replica.object(labelled).expect("labelled worker");
+    assert_eq!(worker.max_running_requests(), Some(3));
+    assert_eq!(window(labelled), None);
+    assert!(replica.stopped().await);
+    assert!(leader.stopped().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_former_leader_follows_the_new_leaders_window_on_the_same_worker() {
+    let mut replica = Replica::over(engine_with_window()).expect("replica");
+    let id = replica.register(facts(A, 1));
+    replica.lead().expect("first term");
+    assert!(comes(|| ready(&replica, id)).await);
+    let (_, old) = replica.object(id).expect("worker");
+    let state = old.runtime_state().expect("runtime");
+    assert_eq!(old.max_running_requests(), Some(8));
+
+    assert!(replica.elector.release().expect("release"));
+    replica.role.send_replace(None);
+    let holder = replica.workers.holder();
+    let mut snapshot = holder.checkpoint(&replica.store);
+    let row = snapshot.rows.first_mut().expect("one row");
+    row.revision += 1;
+    row.facts.max_running = Some(3);
+    assert!(holder.restore_from(&replica.store, snapshot));
+    assert!(comes(|| !state.reads_engine_window()).await);
+    let (_, current) = replica.object(id).expect("same worker");
+    assert_eq!(current.max_running_requests(), Some(3));
+    assert_eq!(old.max_running_requests(), Some(3));
+    assert!(replica.stopped().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_or_failed_read_keeps_the_last_window_of_the_same_engine() {
+    let malformed = [("max_running_requests", "unknown")];
+    for (runtime, answer, expected) in [
+        ("", Ok(&[][..]), Some(8)),
+        ("", Err(tonic::Code::Unavailable), Some(8)),
+        ("", Ok(&malformed[..]), Some(8)),
+        ("sglang", Ok(&[][..]), Some(8)),
+    ] {
+        let engine = ScriptedAnswers::reporting(answer);
+        engine.set_health(Ok(says(true)));
+        let mut replica = Replica::over(engine).expect("a replica");
+        let mut stale = facts(A, 1);
+        stale.engine_kind = runtime.to_owned();
+        stale.max_running = Some(8);
+        let id = replica.register(stale);
+        replica.lead().expect("a term");
+
+        assert!(comes(|| replica.status(id) == Some(WorkerStatus::Ready)).await);
+        let (_, worker) = replica.object(id).expect("the worker");
+        assert_eq!(worker.max_running_requests(), expected);
+        let holder = replica.workers.holder();
+        let row = holder.told_row(&replica.store, id).expect("the row");
+        assert_eq!(row.facts.max_running, expected.map(u32::from));
+        assert!(row.facts.labels.is_empty());
+        assert!(replica.stopped().await);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_rank_corrects_the_provisional_window_on_the_row_and_every_handle() {
+    let engine =
+        ScriptedAnswers::reporting(Ok(&[("max_running_requests", "2048"), ("dp_size", "2")]));
+    engine.set_health(Ok(says(true)));
+    let mut replica = Replica::over(engine).expect("a replica");
+    let mut facts = facts(A, 1);
+    facts.engine_kind = "sglang".to_owned();
+    let id = replica.register(facts);
+    replica.lead().expect("a term");
+    assert!(comes(|| replica.status(id) == Some(WorkerStatus::Ready)).await);
+    let holder = replica.workers.holder();
+    let row = || holder.told_row(&replica.store, id).expect("a row");
+    let before = row();
+    assert_eq!(before.facts.max_running, Some(2048));
+    let (_, worker) = replica.object(id).expect("a worker");
+    let monitor = load_monitor(&holder, INTERVAL);
+    let push = |rank, max_running_requests| {
+        let sample = EngineLoad {
+            max_running_requests,
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&worker, rank, &sample, time::Instant::now().into_std());
+    };
+    push(0, 2048);
+    assert_eq!(worker.max_running_requests(), Some(2048));
+    push(1, 1024);
+    assert!(comes(|| row().facts.max_running == Some(1024)).await);
+    assert_eq!(row().revision, before.revision + 1);
+    assert!(row().facts.labels.is_empty());
+    assert_eq!(worker.max_running_requests(), Some(1024));
+    let (_, current) = replica.object(id).expect("the replacement");
+    assert_eq!(current.max_running_requests(), Some(1024));
+    assert!(replica.stopped().await);
 }
 
 /// The grid's arithmetic, a row probed once a minute. A row waits for its

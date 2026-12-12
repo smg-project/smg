@@ -346,7 +346,7 @@ fn run_cell(
 }
 
 /// The counted runs a cell at one pool size owes, by the counted lengths. Their counts do
-/// not follow the machine's load, so they may run beside other runs ([`count_beside`]).
+/// not follow the machine's load, so they may run beside other runs (`count_beside`).
 #[derive(Clone, Debug)]
 pub struct Count {
     /// The record's name, `side/cell/workers/rrepeat`.

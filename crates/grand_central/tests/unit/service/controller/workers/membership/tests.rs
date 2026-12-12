@@ -52,6 +52,7 @@ mod objects;
 mod provider;
 mod ranks;
 mod registration;
+mod running_window;
 mod term;
 mod turn;
 

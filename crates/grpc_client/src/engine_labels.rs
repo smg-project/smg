@@ -93,6 +93,7 @@ impl ServerInfo {
                 if let Some(ref args) = info.server_args {
                     pick_prost_fields(&mut labels, args, SGLANG_GRPC_KEYS);
                 }
+                scheduler_window(&mut labels, info.scheduler_info.as_ref());
                 if !info.sglang_version.is_empty() {
                     labels.insert("version".to_string(), info.sglang_version.clone());
                 }
@@ -106,6 +107,7 @@ impl ServerInfo {
                 if let Some(ref args) = info.server_args {
                     pick_prost_fields(&mut labels, args, TOKENSPEED_GRPC_KEYS);
                 }
+                scheduler_window(&mut labels, info.scheduler_info.as_ref());
                 // TokenSpeed's global request window is shared by its attention-DP ranks.
                 labels.insert("enable_dp_attention".to_string(), "true".to_string());
                 if !info.tokenspeed_version.is_empty() {
@@ -152,6 +154,25 @@ impl ServerInfo {
                 }
                 labels
             }
+        }
+    }
+}
+
+fn scheduler_window(labels: &mut HashMap<String, String>, scheduler: Option<&prost_types::Struct>) {
+    const KEY: &str = "max_running_requests";
+    let Some(scheduler) = scheduler else {
+        return;
+    };
+    let positive = |value: &String| value.parse::<u64>().is_ok_and(|count| count > 0);
+    if labels.get(KEY).is_some_and(positive) {
+        return;
+    }
+    let configured = labels.remove(KEY);
+    pick_prost_fields(labels, scheduler, &[KEY]);
+    if !labels.get(KEY).is_some_and(positive) {
+        labels.remove(KEY);
+        if let Some(value) = configured {
+            labels.insert(KEY.to_owned(), value);
         }
     }
 }
@@ -647,6 +668,42 @@ mod tests {
     fn number_value(n: f64) -> prost_types::Value {
         prost_types::Value {
             kind: Some(prost_types::value::Kind::NumberValue(n)),
+        }
+    }
+
+    #[test]
+    fn the_handshake_supplies_the_running_window_when_the_launcher_leaves_it_unset() {
+        let window = "max_running_requests";
+        for (configured, computed, expected) in [
+            (None, 16.0, Some("16")),
+            (Some(number_value(0.0)), 16.0, Some("16")),
+            (Some(string_value("unknown")), 16.0, Some("16")),
+            (Some(number_value(8.0)), 16.0, Some("8")),
+            (None, 0.0, None),
+            (None, -1.0, None),
+        ] {
+            let mut args = prost_types::Struct::default();
+            args.fields.insert("attn_dp_size".into(), number_value(4.0));
+            if let Some(value) = configured {
+                args.fields.insert(window.into(), value);
+            }
+            let scheduler = prost_types::Struct {
+                fields: BTreeMap::from([(window.into(), number_value(computed))]),
+            };
+            let info = ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+                server_args: Some(args.clone()),
+                scheduler_info: Some(scheduler.clone()),
+                ..Default::default()
+            }));
+            let labels = info.to_labels();
+            assert_eq!(labels.get(window).map(String::as_str), expected);
+            assert_eq!(labels["attn_dp_size"], "4");
+            let info = ServerInfo::TokenSpeed(Box::new(tokenspeed_proto::GetServerInfoResponse {
+                server_args: Some(args),
+                scheduler_info: Some(scheduler),
+                ..Default::default()
+            }));
+            assert_eq!(info.to_labels().get(window).map(String::as_str), expected);
         }
     }
 

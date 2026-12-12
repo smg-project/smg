@@ -695,3 +695,50 @@ fn a_probe_writes_the_engine_id_onto_a_row_at_its_bound_of_labels() {
     };
     assert_eq!(written.facts.bounded(&Registrant::Control), Err(past));
 }
+
+#[test]
+fn a_changed_window_and_engine_id_reach_followers_in_one_revision_before_ready() {
+    use std::num::NonZeroU32;
+
+    let replica = Replica::new(1, true).expect("a registered worker");
+    let adapter = replica.adapter();
+    let row = || {
+        replica
+            .objects
+            .told_row_under(&replica.store, URL)
+            .expect("the worker")
+    };
+    let before = row();
+    let worker = replica.object();
+    let runtime = worker.runtime_state().expect("worker runtime");
+    runtime.report_window_for_test(NonZeroU32::new(8).expect("positive window"));
+    assert!(worker.refresh_kv_engine_id(Some("engine-2".to_owned())));
+    let pass = |revision| adapter.probe_outcome(&replica.id, true, revision, ObjectStatus::Pending);
+
+    assert_eq!(pass(replica.revision), ProbeAnswer::Stale);
+    let published = row();
+    assert_eq!(published.status, RowStatus::Pending);
+    assert_eq!(published.revision, before.revision + 1);
+    assert_eq!(published.facts.max_running, Some(8));
+    assert_eq!(published.facts.labels.len(), 1);
+    let followed = object(&published);
+    assert_eq!(followed.max_running_requests(), Some(8));
+    assert!(!followed
+        .metadata()
+        .spec
+        .labels
+        .contains_key("max_running_requests"));
+    assert_eq!(followed.kv_engine_id().as_deref(), Some("engine-2"));
+
+    let current = replica.object().revision();
+    assert_eq!(pass(replica.revision), ProbeAnswer::Stale);
+    assert_eq!(
+        pass(current),
+        ProbeAnswer::Moved {
+            old: ObjectStatus::Pending,
+            new: ObjectStatus::Ready,
+        }
+    );
+    assert_eq!(row().revision, published.revision);
+    replica.assert_statuses(Some(RowStatus::Ready), ObjectStatus::Ready);
+}

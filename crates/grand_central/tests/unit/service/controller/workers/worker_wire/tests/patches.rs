@@ -229,8 +229,7 @@ fn a_patch_is_held_to_the_bounds_of_the_row_it_would_make() {
             "a row is at most 16384 bytes on the wire"
         ))
     );
-    // A row at its bound takes a patch of the overload block alone and
-    // stays within it at its widest: the block was weighed so.
+    // Both the patch and a later engine window fit at their widest.
     let brim = facts(&weighing(ROW_BYTES), None).expect("a row at its bound");
     let block = proto::PatchWorkerRequest {
         overload: Some(proto::OverloadThresholds {
@@ -242,6 +241,7 @@ fn a_patch_is_held_to_the_bounds_of_the_row_it_would_make() {
     let made = patch(&block, &brim).expect("a patch in order");
     let stated = WorkerFacts {
         overload: made.and_then(|patch| patch.overload).expect("the block"),
+        max_running: Some(u32::MAX),
         ..brim
     };
     let mut widest = row(&WorkerRow {

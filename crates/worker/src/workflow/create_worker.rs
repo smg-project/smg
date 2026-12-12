@@ -29,6 +29,7 @@ use crate::{
     model_card::ModelCard,
     model_type::ModelType,
     registry::WorkerOrigin,
+    runtime::WindowLabels,
     worker::{ConstrainedDecoding, GrammarStart, HealthCheckConfig, WorkerSpec, WorkerType},
     UNKNOWN_MODEL_ID,
 };
@@ -796,9 +797,10 @@ pub fn labels_for_rank(
     let Some((_, size)) = dp.filter(|(_, size)| *size > 1) else {
         return labels;
     };
-    let Some(width) = attention_dp_width(&labels, size) else {
+    let width = WindowLabels::EMPTY.attention_width(&labels, size);
+    if width == 1 {
         return labels;
-    };
+    }
     // A hand-set window is the worker's only window (the merge dropped the
     // discovered one): nothing to share.
     if WINDOW_LABELS
@@ -815,7 +817,7 @@ pub fn labels_for_rank(
         else {
             continue;
         };
-        let share = (window / width).max(1);
+        let share = WindowLabels::rank_share(window, width);
         labels.insert(key.to_string(), share.to_string());
     }
     labels
@@ -845,25 +847,8 @@ pub fn report_for_rank(
     mapped
 }
 
-/// The labels that size a rank's share of the engine's window
-/// (`attention_dp_width`).
+/// The labels that size a rank's share of the engine's window.
 pub const DP_WIDTH_LABELS: [&str; 2] = ["attn_dp_size", "enable_dp_attention"];
-
-/// Read the width that shares a window. A reported attention-DP width
-/// excludes replicas. With only the attention-DP flag, use the rank count.
-fn attention_dp_width(labels: &HashMap<String, String>, size: usize) -> Option<u64> {
-    let resolved = labels
-        .get("attn_dp_size")
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|width| *width > 1);
-    if resolved.is_some() {
-        return resolved;
-    }
-    labels
-        .get("enable_dp_attention")
-        .is_some_and(|value| value == "true")
-        .then_some(size as u64)
-}
 
 /// The refusal of a create for an address that already has a worker.
 fn already_exists(url: &str) -> WorkflowError {

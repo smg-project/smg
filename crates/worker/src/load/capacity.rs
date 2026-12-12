@@ -11,7 +11,7 @@ use futures::FutureExt as _;
 use tokio::sync::{broadcast, watch};
 
 use crate::{
-    identity::basic::Worker,
+    identity::basic::{RunningWindow, Worker},
     registry::{event::WorkerEvent, Generation, WorkerRegistry},
 };
 
@@ -337,10 +337,7 @@ async fn run_event_loop<G: Generation>(
         let source_changed = new_source_raw != old_source_raw;
 
         if capacity_changed {
-            // send() returns Err if there are no subscribers; we don't care.
-            // The stored watch value is still updated, so late subscribers
-            // see the latest.
-            let _ = t.watch_tx.send(new_capacity);
+            t.watch_tx.send_replace(new_capacity);
         }
 
         if capacity_changed || source_changed {
@@ -362,7 +359,7 @@ async fn run_event_loop<G: Generation>(
 
 /// Compute capacity and source tier from settings + a snapshot of healthy workers.
 ///
-/// Pure function: no I/O, no atomics. Easily unit-testable.
+/// Each worker supplies its current running window.
 /// Callers are responsible for filtering `workers` to only healthy ones.
 pub(super) fn recompute(
     settings: &CapacityTrackerSettings,
@@ -386,9 +383,11 @@ pub(super) fn recompute(
     let mut sum_reported: u32 = 0;
     let mut non_reporters: usize = 0;
     for w in workers {
-        match w.max_running_requests() {
-            Some(n) => sum_reported = sum_reported.saturating_add(u32::from(n)),
-            None => non_reporters += 1,
+        match w.running_window() {
+            RunningWindow::Reported(n) | RunningWindow::Provisional(n) => {
+                sum_reported = sum_reported.saturating_add(n.get());
+            }
+            RunningWindow::Unreported => non_reporters += 1,
         }
     }
 
@@ -561,6 +560,33 @@ mod tests {
     use tokio::time::timeout;
 
     use crate::{test_support::WorkerRegistry, worker::WorkerStatus};
+
+    #[tokio::test]
+    async fn a_late_subscriber_sees_the_window_that_replaced_an_estimate() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let url = "http://w1";
+        let id = registry
+            .register(worker_with_capacity(url, None))
+            .expect("registered");
+        registry.transition_status(&id, WorkerStatus::Ready);
+        let tracker =
+            WorkerCapacity::spawn(Arc::clone(&registry), CapacityTrackerSettings::default());
+        assert_eq!(tracker.source(), CapacitySource::Mixed);
+
+        let reported = BasicWorkerBuilder::new(url)
+            .reported_window(Some(2))
+            .build();
+        assert!(registry.replace(&id, Arc::new(reported)));
+        timeout(Duration::from_secs(2), async {
+            while tracker.source() != CapacitySource::WorkerReported {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("capacity follows the replacement");
+        assert_eq!(tracker.current(), 2);
+        assert_eq!(*tracker.watch().borrow(), 2);
+    }
 
     #[tokio::test]
     async fn test_event_task_recomputes_on_registered() {

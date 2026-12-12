@@ -2529,7 +2529,7 @@ mod tests {
         loop {
             match rx.try_recv().ok()? {
                 WorkerSignal::Connected(connected) => return Some(connected),
-                WorkerSignal::LivenessMoved { .. } => {}
+                WorkerSignal::LivenessMoved { .. } | WorkerSignal::WindowChanged(_) => {}
             }
         }
     }

@@ -1,8 +1,5 @@
-//! The port between the health collector and the sink of what its facts mean
-//! for a worker: the three calls of a sink and the answer of the first. The
-//! collector (the probe schedule of [`manager`](super::manager)) says what
-//! it read: one probe's outcome, a worker's connect signal, and that a
-//! worker's liveness veto moved. The sink keeps the status, the consecutive
+//! The health collector reports probes, connections, liveness and running
+//! windows to the sink. The sink keeps the status, the consecutive
 //! counts, the thresholds they are held to and the revision guard, and
 //! answers what a probe or a connect signal did to the status.
 //!
@@ -33,8 +30,7 @@ pub enum ProbeAnswer {
     Stale,
 }
 
-/// Where the health collector's facts go. Every call is cold: a probe, a
-/// connect signal, a move of the liveness veto.
+/// Where the health collector's facts go.
 ///
 /// The collector calls a sink from its loop and judges no outcome itself:
 /// what a fact did to the status is the sink's answer. Its schedule still
@@ -60,6 +56,9 @@ pub enum ProbeAnswer {
 /// [guarded]: crate::registry::WorkerRegistry::transition_status_if_revision
 /// [applied]: crate::registry::WorkerRegistry::apply_if_revision
 pub trait HealthSink: Send + Sync {
+    /// Publish the latest window after a report, a replacement or a missed event.
+    fn window_changed(&self, _worker_id: &WorkerId, _revision: u64) {}
+
     /// One probe of the worker passed or failed. `revision` is the worker's
     /// revision at the probe's launch: the outcome of a worker replaced
     /// since is [`ProbeAnswer::Stale`]. `launched` is the status the probe

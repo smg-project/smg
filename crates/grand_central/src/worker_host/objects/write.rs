@@ -42,12 +42,10 @@
 //! between the store's yes and the object's end returns early or unwraps a
 //! result.
 //!
-//! A patch tells the store the whole row read back from the object, and
-//! the store writes it whole. One thing in a controller sets a fact of an
-//! object behind its build: its health loop reads the engine's KV transfer
-//! id again ([`Objects::tell_engine_id`]). A gateway's refresh of a
-//! worker's models sets one in a gateway. Any other change that sets one
-//! writes the table at the row's next patch.
+//! A patch writes the whole row read back from the object. This includes
+//! any KV transfer id the controller has refreshed, even when the patch
+//! changes only the running window. It also includes any model changes
+//! a gateway made on the object.
 //!
 //! A row changed in place lays an object that keeps the standing one's KV
 //! transfer engine state ([`Objects::build_in_place`]). A key's next life
@@ -70,14 +68,82 @@
 
 use std::{sync::atomic::Ordering::Release, time::Instant};
 
-use smg_worker::registry::{Generation, WorkerId as ObjectId};
+use smg_worker::{
+    identity::basic::Worker,
+    registry::{Generation, WorkerId as ObjectId},
+    workflow::DP_WIDTH_LABELS,
+};
+use tracing::warn;
 
 use super::{leave_whole, Objects, OldLife};
 use crate::{
     engine::view::WorkerId,
-    store::{MembershipChange, MemoryStore, Registrant, WorkerFacts, WorkerPatch, WorkerRow},
-    worker_host::found::untold_engine_id,
+    store::{
+        MembershipChange, MemoryStore, Reachability, Registrant, WorkerFacts, WorkerPatch,
+        WorkerRow,
+    },
+    worker_host::{
+        found::untold_engine_id,
+        object::{dial_address, runtime},
+        WindowSource,
+    },
 };
+
+impl WindowSource {
+    /// A registration may predate the last probe. Keep its latest count
+    /// only for the same engine, incarnation and rank share.
+    fn carry_count(self, before: Option<&WorkerRow>, row: &mut WorkerRow) -> bool {
+        if self == Self::Registration || row.maker != Registrant::Control {
+            return false;
+        }
+        let same = before.filter(|old| {
+            old.id == row.id
+                && dial_address(&old.facts) == dial_address(&row.facts)
+                && (old.facts.engine_kind == row.facts.engine_kind
+                    || runtime(&old.facts.engine_kind) == runtime(&row.facts.engine_kind))
+                && old.facts.dp_size == row.facts.dp_size
+                && old.facts.dp_rank == row.facts.dp_rank
+                && DP_WIDTH_LABELS
+                    .iter()
+                    .all(|&key| old.facts.labels.get(key) == row.facts.labels.get(key))
+        });
+        if self == Self::Engine || same.is_none() {
+            row.facts.max_running = same.and_then(|old| old.facts.max_running);
+        }
+        same.is_some()
+    }
+
+    fn install(
+        self,
+        row: &WorkerRow,
+        same_share: bool,
+        previous: Option<&dyn Worker>,
+        worker: &dyn Worker,
+    ) {
+        let prior = previous.and_then(Worker::runtime_state);
+        if self == Self::Registration
+            || row.maker != Registrant::Control
+            || row.facts.reachable_from != Reachability::Any
+            || worker.metadata().running_window.is_some()
+        {
+            if let Some(runtime) = prior {
+                runtime.follow_window(worker.running_window());
+            }
+            return;
+        }
+        if same_share {
+            let was_labelled = previous.is_some_and(|old| old.metadata().running_window.is_some());
+            if prior.is_some_and(|state| state.reads_engine_window())
+                || (self == Self::Patch && !was_labelled)
+            {
+                return;
+            }
+        }
+        if let Some(runtime) = worker.runtime_state() {
+            runtime.request_engine_window();
+        }
+    }
+}
 
 impl<G: Generation> Objects<G> {
     /// Lay a registration's `facts`, by `maker`, over the object that
@@ -99,7 +165,7 @@ impl<G: Generation> Objects<G> {
         facts: WorkerFacts,
         maker: Registrant,
     ) -> Option<MembershipChange> {
-        self.upsert_under(store, facts, maker, None)
+        self.upsert_under(store, facts, maker, None, WindowSource::Registration)
     }
 
     /// [`Self::upsert`] under `term`, the term its caller's write is made
@@ -113,15 +179,13 @@ impl<G: Generation> Objects<G> {
         facts: WorkerFacts,
         maker: Registrant,
         term: Option<u64>,
+        window: WindowSource,
     ) -> Option<MembershipChange> {
         let _turn = self.turn.lock();
         let standing = self.row_under(&facts.key);
-        let seen = standing.as_ref().map(|row| row.revision);
         let (change, row) = WorkerRow::laid_over(facts, standing.as_ref(), maker, Instant::now());
-        // A change over the standing row, in place or a key's next life:
-        // the store is handed the row before it.
-        let mut before = standing.and_then(|standing| self.row_before(standing.id));
-        self.lay_decided(store, change, &row, seen, before.as_mut(), term)
+        let seen = standing.map(|row| (row.id, row.revision));
+        self.lay_decided(store, change, row, seen, term, window)
     }
 
     /// Write `patch` over the row `id` where its object was built at
@@ -149,25 +213,29 @@ impl<G: Generation> Objects<G> {
         term: Option<u64>,
     ) -> Option<MembershipChange> {
         let _turn = self.turn.lock();
-        self.patch_in_turn(store, id, patch, revision, term)
+        self.patch_in_turn(store, id, revision, term, |facts| patch.laid_on(facts))
     }
 
-    /// [`Self::patch_under`] inside the holder's turn, which its caller
-    /// holds.
     fn patch_in_turn(
         &self,
         store: &MemoryStore,
         id: WorkerId,
-        patch: WorkerPatch,
         revision: u64,
         term: Option<u64>,
+        update: impl FnOnce(&mut WorkerFacts),
     ) -> Option<MembershipChange> {
         let mut row = self.guarded(id, revision)?;
-        let mut before = self.row_before(id);
-        patch.laid_on(&mut row.facts);
+        update(&mut row.facts);
         row.revision += 1;
         let change = MembershipChange::Relabelled { id };
-        self.lay_decided(store, change, &row, Some(revision), before.as_mut(), term)
+        self.lay_decided(
+            store,
+            change,
+            row,
+            Some((id, revision)),
+            term,
+            WindowSource::Patch,
+        )
     }
 
     /// Write the row of the object under `object` again where the KV
@@ -206,15 +274,77 @@ impl<G: Generation> Objects<G> {
         }
         let _turn = self.turn.lock();
         let standing = self.standing_of(object, &worker)?;
-        let unchanged = WorkerPatch::default();
+        self.patch_in_turn(store, standing.row, standing.revision, Some(term), |_| {})?;
+        self.registry.get(object).map(|laid| laid.revision())
+    }
+
+    /// An engine may have restarted while this replica was on standby.
+    /// Take each row and its worker together so a replacement cannot
+    /// inherit the previous worker's choice to read the engine.
+    #[cfg(feature = "controller")]
+    pub(crate) fn refresh_engine_facts(&self) {
+        use smg_worker::worker::{ConnectionMode, WorkerType};
+
+        let _turn = self.turn.lock();
+        for (id, worker) in self.registry.get_all_with_ids() {
+            if let Some(row) = self.remainder(&id) {
+                row.request_engine_window(worker.as_ref());
+            }
+            let spec = &worker.metadata().spec;
+            let pairs = matches!(spec.worker_type, WorkerType::Prefill | WorkerType::Decode);
+            let over_grpc = spec.connection_mode == ConnectionMode::Grpc;
+            if pairs && over_grpc && spec.kv_connector.is_some() {
+                worker.set_kv_engine_id_confirmed(false);
+            }
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn follow_windows(&self) {
+        // A snapshot from the next leader may already have landed.
+        let _turn = self.turn.lock();
+        for (id, worker) in self.registry.get_all_with_ids() {
+            if let Some(row) = self.remainder(&id) {
+                row.follow_window(worker.as_ref());
+            }
+        }
+    }
+
+    /// Return the worker revision after publishing a changed window, or
+    /// `None` if the probe is stale or the store refused the write.
+    pub(crate) fn publish_window(
+        &self,
+        store: &MemoryStore,
+        object: &ObjectId,
+        revision: u64,
+        term: u64,
+    ) -> Option<u64> {
+        let worker = self.registry.get(object)?;
+        if worker.revision() != revision {
+            return None;
+        }
+        let Some(runtime) = worker.runtime_state() else {
+            return Some(revision);
+        };
+        let Some(window) = runtime.engine_window(revision) else {
+            return Some(revision);
+        };
+        if !self.remainder(object)?.window_changed(window.count()) {
+            return Some(revision);
+        }
+        let _turn = self.turn.lock();
+        let standing = self.standing_of(object, &worker)?;
+        let window = runtime.engine_window(revision)?.count();
         self.patch_in_turn(
             store,
             standing.row,
-            unchanged,
             standing.revision,
             Some(term),
+            |facts| {
+                facts.max_running = window;
+            },
         )?;
-        self.registry.get(object).map(|laid| laid.revision())
+        Some(runtime.revision())
     }
 
     /// Remove the row `id` where its object was built at `revision`.
@@ -257,34 +387,31 @@ impl<G: Generation> Objects<G> {
         (row.revision == revision).then_some(row)
     }
 
-    /// The decided `change` and the `row` it leaves, over a row read back
-    /// at the revision `seen` in the holder's turn. The row's object is
-    /// built, the store is told, and the object is put in the registry. A
-    /// change the store does not take builds an object nobody sees, and
-    /// nothing is laid. `before` is the row before the change, where one
-    /// stood ([`Self::row_before`]): the store is handed it. `term` is the
-    /// term the write is made under, where its caller names one. The
-    /// store's journal takes the write, and the status told behind a
-    /// change in place, only while the store leads it.
+    /// The store checks the previous row and revision before the new object
+    /// enters the registry. A fenced write and its status updates require
+    /// the store to lead the given term.
     fn lay_decided(
         &self,
         store: &MemoryStore,
         change: MembershipChange,
-        row: &WorkerRow,
-        seen: Option<u64>,
-        before: Option<&mut WorkerRow>,
+        mut row: WorkerRow,
+        seen: Option<(WorkerId, u64)>,
         term: Option<u64>,
+        window: WindowSource,
     ) -> Option<MembershipChange> {
+        let mut before = seen.and_then(|(id, _)| self.row_before(id));
+        let revision = seen.map(|(_, revision)| revision);
         // A change in place lays its object in the standing one's place,
         // with that object's KV transfer engine state.
         let in_place = matches!(
             change,
             MembershipChange::Relabelled { .. } | MembershipChange::Resized { .. }
         );
+        let same_share = window.carry_count(before.as_ref(), &mut row);
         let built = if in_place {
-            self.build_in_place(row)
+            self.build_in_place(&row)
         } else {
-            self.build(row)
+            self.build(&row)
         };
         // A key's next life takes its old life's row out with the store's
         // write, and the put lays its object in the place of that life's,
@@ -299,9 +426,21 @@ impl<G: Generation> Objects<G> {
         if next_life {
             self.leaving.fetch_add(1, Release);
         }
-        let told = store.follow_objects(change, Some(row.clone()), seen, before, term);
+        let told = store.follow_objects(change, Some(row.clone()), revision, before.as_mut(), term);
         if told {
-            self.put(row, built, old);
+            let previous = seen.and_then(|(id, _)| self.object_of(id));
+            window.install(&row, same_share, previous.as_deref(), built.as_ref());
+            if window == WindowSource::Engine
+                && !in_place
+                && !row.facts.health.probes
+                && built.max_running_requests().is_none()
+            {
+                warn!(
+                    worker = ?row.id,
+                    "No running window yet. Set max_running_requests or max_num_seqs to supply one"
+                );
+            }
+            self.put(&row, built, old);
         }
         if next_life {
             self.leaving.fetch_sub(1, Release);

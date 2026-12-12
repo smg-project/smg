@@ -10,6 +10,8 @@
 pub mod bootstrap_probe;
 #[cfg(feature = "runtime")]
 pub mod circuit_breaker;
+#[cfg(feature = "workflow")]
+pub(crate) mod engine_window;
 #[cfg(feature = "runtime")]
 pub mod liveness;
 #[cfg(feature = "runtime")]

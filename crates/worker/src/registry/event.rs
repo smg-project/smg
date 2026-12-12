@@ -60,9 +60,8 @@ pub struct WorkerConnected {
     pub revision: u64,
 }
 
-/// What a worker object says to the manager's loop from a place that holds
-/// no registry handle. Both ride one unbounded channel, whose sender the
-/// registry hands each worker built for it
+/// Signals to the manager from workers and their load monitor. The
+/// registry supplies the sender
 /// ([`WorkerRegistry::connect_signal_sender`][sender]).
 ///
 /// [sender]: crate::registry::WorkerRegistry::connect_signal_sender
@@ -82,6 +81,8 @@ pub enum WorkerSignal {
     ///
     /// [told]: crate::health::port::HealthSink::liveness_moved
     LivenessMoved { url: String },
+    /// Publish the latest observation, including any change since this signal.
+    WindowChanged(WorkerId),
 }
 
 impl From<WorkerConnected> for WorkerSignal {

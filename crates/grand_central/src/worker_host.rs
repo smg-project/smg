@@ -34,7 +34,8 @@
 //! | `drain_settle_secs` | the checks' drain window, where the row states one; else the object's default |
 //! | `http_version` | the object's HTTP client and its `http2` word, under a holder whose host handed it clients built for HTTP/2 upstreams ([`Objects::with_http_clients`]): the prior-knowledge client where the row states HTTP/2 on a clear-text URL, else the client of HTTP/1.1. [`facts()`] keeps the standing row's: the object holds the version its own host dials by. A controller's own door states what its registration's probes found |
 //! | `signals`, `reachable_from` | not carried: the object has no field for them, and a collector reads them of the row by the id the holder keeps. A host that is no gateway has the object of a row one gateway alone reaches built with its checks off ([`Objects::with_host_local_unchecked`]) |
-//! | `zone`, `max_running`, `priority` | not carried: a decision's facts, read of the store's rows and never of an object |
+//! | `max_running` | the live running window unless a label supplies a positive limit |
+//! | `zone`, `priority` | read only from the row |
 //! | `encode` | not carried to the object: a decision's fact, read of the store's rows. [`facts()`] takes an encoder's and a prefill's of the worker's own parts, as a gateway's own selection reads a worker: the form of its runtime, the role its labels state on a connector, whether it takes an item's references, and under a prepared input its contract. The standing row has no word in it. A worker of another role keeps the standing row's |
 //! | `vision` | not carried to the object: a decision's fact, which the holder keeps beside the object and lends with each list (`Objects::lent`). [`facts()`] takes it of the worker's `supports_vision` label, as a gateway's own selection reads that label: no images where the label says `false`, images for any other value and for no label. The standing row has no word in it |
 //! | `demand_facts` | not carried to the object: a decision's facts, which the holder keeps beside the object and lends with each list (`Objects::lent`). [`facts()`] keeps the standing row's number of the worker's runtime and its way to decide a constraint. It takes whether the worker processes media by reference, and whether by its registering host's own pipeline, of the worker crate's rule over the worker's runtime, its wire and its `mm_processor` label, as a gateway's own selection reads them: the standing row has no word in either. The block's context window goes a third way. A worker on the gRPC wire whose cards each state a window above zero states the widest over the standing row's, and a replacement by id states the worker's alone ([`Over::Replaced`]). The cards of the object a holder builds of a row state the window its labels name, where they name one: that window is not the row's, which the row keeps |
@@ -53,16 +54,13 @@
 //! derives it at the object's build, from its address where its wire
 //! carries a host.
 //!
-//! One of these facts can move behind an object's build: the KV transfer
-//! engine id in force on it, which a host's health loop reads again of an
-//! engine that came back. [`facts()`] reads the id in force. On a replica
-//! that leads, [`HealthAdapter`] has the row written again where the id
-//! left the one the object was built with, ahead of the status the same
-//! probe gives, and the object laid in its place is built with it. The
-//! engine's own word stands over a label an operator wrote. A registration
-//! that stays in the row's life and states no such label keeps the row's.
-//! Each door states it, as it states a row's stream and its life: the
-//! host's own, and a served controller's registration call.
+//! On the leader, [`HealthAdapter`] publishes changes to the running
+//! window and KV transfer engine id before it reports the probe's verdict.
+//! A window label takes precedence over the engine's window. For the KV
+//! id, [`facts()`] reads the current id, including one the health loop
+//! read on recovery. That id overrides an operator's label. Both local
+//! and control registrations keep the id when they omit the label and
+//! the worker's incarnation stays the same.
 //!
 //! A new object starts at its row's status. A replacement takes the
 //! standing object's running state, including its status. From there an
@@ -197,6 +195,13 @@ pub use steps::{
 
 /// The provider name used by the host's own discovery source.
 pub const DISCOVERY: &str = "discovery";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowSource {
+    Engine,
+    Registration,
+    Patch,
+}
 
 #[cfg(all(test, feature = "controller"))]
 #[path = "../tests/unit/worker_host/tests.rs"]

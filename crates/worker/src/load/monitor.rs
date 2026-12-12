@@ -112,6 +112,8 @@ use tracing::{debug, info, warn};
 
 #[cfg(feature = "workflow")]
 use crate::connection::engine::EngineConnector;
+#[cfg(feature = "workflow")]
+use crate::health::engine_window;
 use crate::{
     connection::engine::LoadSource,
     health::liveness,
@@ -1051,27 +1053,16 @@ impl<G: Generation> WorkerMonitor<G> {
             .get_mut(url)
             .filter(|file| Arc::ptr_eq(&file.pusher, worker));
         if on_file.is_none() {
-            // A report is on file for the registry's worker at its URL
-            // alone, by identity, and holds that worker's records alone.
-            // Its status is not read: a worker that is not `Ready` still
-            // feeds the sink and the wedged rule, and the publish fence
-            // holds its rows back. A host ends a worker's stream after the
-            // registry let the worker go, and starts its successor's with
-            // no word to the monitor. So a record can land behind its
-            // worker's eviction or ahead of its predecessor's: it starts a
-            // report for the registry's worker and is dropped for any other.
+            // A record can arrive after eviction or before the predecessor's
+            // eviction. Only the registry's worker can start a report, even
+            // while unready. The publish fence holds back unready rows.
             if !self.worker_registry.is_current_handle(worker) {
                 return;
             }
             let started = PushedFile::started_by(worker);
             if let Some(left) = reports.insert(url.to_string(), started) {
-                // The report replaced was a worker's whose eviction is still
-                // to come. The sink forgets it here, under this hold, so the
-                // receipts are this worker's alone. Its series go with it,
-                // every rank it held: this record writes its own rank
-                // below, and the others read the sentinel until this
-                // worker reports them. A series that a poll of this worker
-                // wrote, with the row it published, is not cleared.
+                // Forget the predecessor's receipts and series under the
+                // same lock. Keep any series this worker's poll published.
                 self.sink.forget(&left.pusher);
                 self.clear_series(&reports, &left.pusher, Some(&left.report));
             }
@@ -1128,6 +1119,10 @@ impl<G: Generation> WorkerMonitor<G> {
         // together.
         self.sink
             .record(worker, dp_rank, &*report, received_at, sampled_at);
+        #[cfg(feature = "workflow")]
+        if let Some(state) = runtime.as_deref() {
+            engine_window::on_load_report(&self.worker_registry, worker, state, report, 0);
+        }
         liveness::on_load_report(
             worker,
             runtime.as_deref(),
@@ -3600,6 +3595,8 @@ async fn poll_group<G: Generation>(
             } else {
                 monitor.reconcile_engine(&mut engine, asked_at)
             };
+            #[cfg(feature = "workflow")]
+            let polled = engine_window::polled_ranks(&engine);
             for ((worker, response), carries_rank_capacity) in
                 engine.into_iter().zip(carries_rank_capacity)
             {
@@ -3611,13 +3608,13 @@ async fn poll_group<G: Generation>(
                 if load.loads.is_empty() {
                     continue;
                 }
-                // The wedged rule reads the queue depth off every report.
-                let waiting: i64 = load
-                    .loads
-                    .iter()
-                    .map(|rank| i64::from(rank.num_waiting_reqs))
-                    .sum();
+                let waiting = load.total_waiting_reqs();
                 let state = worker.runtime_state();
+                #[cfg(feature = "workflow")]
+                if let Some(state) = state.as_deref() {
+                    let registry = &monitor.worker_registry;
+                    engine_window::on_load_report(registry, &worker, state, &load, polled);
+                }
                 liveness::on_load_report(&worker, state.as_deref(), waiting, None, false, None);
                 group_loads.push((worker, load, carries_rank_capacity));
             }

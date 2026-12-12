@@ -23,6 +23,10 @@ use tokio::sync::Notify;
 use crate::identity::basic::Worker;
 use crate::{identity::basic::WorkerRoutingKeyLoad, worker::WorkerStatus};
 
+mod window;
+pub(crate) use window::WindowLabels;
+pub use window::{RunningWindow, WINDOW_LABELS};
+
 /// Why the liveness tracker vetoes a worker (see the `liveness` module).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -189,28 +193,21 @@ pub struct WorkerRuntime {
     consecutive_successes: AtomicUsize,
     total_pending_probes: AtomicUsize,
     load_counter: AtomicUsize,
-    /// Bootstrap rooms the PD admission gate has claimed on this worker and
-    /// not yet released. Separate from `load_counter` because admission must
-    /// *claim* against the engine's running window rather than read it: two
-    /// dispatches that both saw the last free slot would both send, which is
-    /// the over-window burst the gate exists to prevent. Lives here so a
-    /// same-URL replacement inherits the rooms the engine still holds.
+    /// Each PD dispatch claims rooms atomically. Reading `load_counter`
+    /// would let two dispatches take the last slot. A same-URL replacement
+    /// inherits the claims.
     pd_admitted: AtomicUsize,
-    /// Rooms the places in `pd_queue` are waiting for, kept beside the
-    /// claimed rooms so a selection can read what the window has left for a
-    /// newcomer with two atomic loads and no queue lock. Updated only under
-    /// the queue's lock, with the place that takes or gives it back.
+    window: AtomicU64,
+    /// Written under the queue lock so selection can count waiting rooms without it.
     pd_waiting_rooms: AtomicUsize,
-    /// The dispatches waiting at the PD admission gate for this worker's
-    /// rooms, oldest first, so a room that frees goes to the one that has
-    /// waited longest for it (see [`Self::pd_enqueue`]), each with the
-    /// notifier its wait sleeps on. Kept with the rooms rather than in a
-    /// registry of its own: the order lives and dies with the worker, and a
-    /// same-URL replacement inherits it with them.
+    /// Oldest waiter first, with a notifier per waiter. A same-URL replacement
+    /// inherits the queue with the claims (see [`Self::pd_enqueue`]).
     pd_queue: Mutex<PdQueue>,
     processed_counter: AtomicUsize,
     worker_routing_key_load: WorkerRoutingKeyLoad,
     revision: AtomicU64,
+    #[cfg(feature = "workflow")]
+    engine_window: Mutex<Option<window::Read>>,
     /// The revision the worker stood at when it last entered `Draining`. A
     /// removal pinned below it did not make that mark.
     drained_at: AtomicU64,
@@ -656,11 +653,7 @@ impl PrefillBook {
     }
 }
 
-/// The PD admission gate's queue on one worker (see [`Worker::pd_enqueue`]):
-/// the places outstanding, oldest first, each with the rooms it needs and
-/// the notifier its wait sleeps on, and the next place number to hand out. A
-/// place is handed out and queued under the one lock, so the queue is always
-/// in arrival order.
+/// The gate assigns places and enqueues them under one lock to preserve arrival order.
 #[derive(Debug, Default)]
 struct PdQueue {
     next: u64,
@@ -722,11 +715,14 @@ impl WorkerRuntime {
             total_pending_probes: AtomicUsize::new(0),
             load_counter: AtomicUsize::new(0),
             pd_admitted: AtomicUsize::new(0),
+            window: AtomicU64::new(0),
             pd_waiting_rooms: AtomicUsize::new(0),
             pd_queue: Mutex::new(PdQueue::default()),
             processed_counter: AtomicUsize::new(0),
             worker_routing_key_load: WorkerRoutingKeyLoad::new(url),
             revision: AtomicU64::new(0),
+            #[cfg(feature = "workflow")]
+            engine_window: Mutex::default(),
             drained_at: AtomicU64::new(0),
             overloaded: AtomicBool::new(false),
             stall: AtomicU8::new(0),
@@ -1089,11 +1085,8 @@ impl WorkerRuntime {
         self.revision.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    /// Raise the revision to at least `floor`; it never goes down. A claim
-    /// of a mesh import publishes the worker's key at this revision, which
-    /// restarts at zero with the process, and a peer follows a publication
-    /// only above the version it recorded, so the claim raises it past that
-    /// version first (see `WorkerRegistry::replace_inner`).
+    /// Raise the revision to at least `floor`. Claiming a mesh import
+    /// must publish above the last version its peers recorded.
     pub fn raise_revision_to(&self, floor: u64) {
         self.revision.fetch_max(floor, Ordering::AcqRel);
     }
@@ -1240,12 +1233,16 @@ impl WorkerRuntime {
         self.pd_waiting_rooms.load(Ordering::Relaxed)
     }
 
-    /// Claim `count` rooms, but only while the claimed total stays within
-    /// `window`. All-or-nothing: a refusal claims nothing.
+    /// Claim all `count` rooms only if the total fits both the caller's
+    /// `window` and any smaller window published by a replacement.
     pub fn try_admit_pd(&self, count: usize, window: usize) -> bool {
         self.pd_admitted
             .try_update(Ordering::AcqRel, Ordering::Acquire, |admitted| {
-                admitted.checked_add(count).filter(|total| *total <= window)
+                let limit = self
+                    .running_window()
+                    .slots()
+                    .map_or(window, |n| window.min(usize::from(n)));
+                admitted.checked_add(count).filter(|total| *total <= limit)
             })
             .is_ok()
     }

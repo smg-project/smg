@@ -5,8 +5,8 @@ use tokio::sync::mpsc;
 
 use super::{
     basic::{
-        running_window, BasicWorker, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime,
-        WorkerType, ZmqRankDiscovery,
+        running_window, BasicWorker, ConnectionMode, RunningWindow, RuntimeType, WorkerMetadata,
+        WorkerRuntime, WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
     metadata::DecodingLabels,
@@ -51,6 +51,7 @@ pub fn rank_url(base: &str, rank: usize) -> String {
 /// its own ([`ConnectorDefault`]).
 pub struct BasicWorkerBuilder<D = NoConnector> {
     spec: WorkerSpec,
+    reported_window: Option<u32>,
     /// Resolved health config (router defaults + per-worker overrides).
     /// If not set, falls back to `HealthCheckConfig::default()`.
     health_config: Option<HealthCheckConfig>,
@@ -118,6 +119,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     pub fn from_spec(spec: WorkerSpec) -> Self {
         Self {
             spec,
+            reported_window: None,
             health_config: None,
             health_endpoint: "/health".to_string(),
             zmq_startup_timeout: None,
@@ -234,6 +236,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// Set labels for worker identification
     pub fn labels(mut self, labels: HashMap<String, String>) -> Self {
         self.spec.labels = labels;
+        self
+    }
+
+    /// Use the controller's count when the registration supplies no limit.
+    pub fn reported_window(mut self, count: Option<u32>) -> Self {
+        self.reported_window = count;
         self
     }
 
@@ -563,7 +571,11 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
                 metadata.spec.kv_engine_id.clone().map(Arc::new),
             )),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(false)),
-            runtime: ArcSwap::from_pointee(WorkerRuntime::new(&metadata.spec.url, initial_status)),
+            runtime: ArcSwap::from_pointee(
+                WorkerRuntime::new(&metadata.spec.url, initial_status).with_running_window(
+                    RunningWindow::from_registration(metadata.running_window, self.reported_window),
+                ),
+            ),
             circuit_breaker: ArcSwap::from_pointee(CircuitBreaker::with_config_and_label(
                 self.circuit_breaker_config,
                 metadata.spec.url.clone(),

@@ -17,7 +17,7 @@ use smg_worker::{
     jobs::WorkerJobs,
     registry::{WorkerId as ObjectId, WorkerRegistry},
     settings::UnhealthyRemovalScope,
-    worker::{ConnectionMode, HealthCheckConfig, WorkerStatus as ObjectStatus, WorkerType},
+    worker::{HealthCheckConfig, WorkerStatus as ObjectStatus, WorkerType},
 };
 use tokio::sync::watch;
 
@@ -75,6 +75,10 @@ struct Counted {
 }
 
 impl HealthSink for Counted {
+    fn window_changed(&self, worker_id: &ObjectId, revision: u64) {
+        self.sink.window_changed(worker_id, revision);
+    }
+
     fn probe_outcome(
         &self,
         worker_id: &ObjectId,
@@ -209,6 +213,7 @@ impl Prober {
                 told = led.wait_for(|led| *led != Some(term)) => Some(told.is_ok()),
             };
             probes.shutdown().await;
+            self.workers.holder().follow_windows();
             ended = Some(clock());
             match told {
                 None => return,
@@ -219,16 +224,15 @@ impl Prober {
         stopped.await;
     }
 
-    /// Starts `term`'s health loop over the holder's registry, its sink the counted adapter, with
-    /// each KV worker owed an engine-id read ([`owe_engine_ids`]). An object with no verdict yet
-    /// is probed at once; one with a verdict by [`first_due`], its grid served until the later of
-    /// [`Lag::heard`] and `ended` (this replica's last loop's end). With neither instant, or for an
-    /// object with no row, it is armed one interval out.
+    /// A new term checks engine facts again. A worker without a verdict is due
+    /// immediately. The others keep their schedule through the later of the
+    /// last leader contact and the previous loop's end (see `first_due`).
+    /// Without either time or a row, they wait one interval.
     fn start(&self, lead: Arc<dyn Lead>, term: u64, ended: Option<Instant>) -> WorkerManager {
         let sink = self.counted(lead, term);
         let holder = self.workers.holder();
         let registry = Arc::clone(holder.registry());
-        owe_engine_ids(&registry);
+        holder.refresh_engine_facts();
         let (now, served) = (clock(), self.lag.heard().max(ended));
         let due = |object: &ObjectId| {
             let row = holder.remainder(object)?;
@@ -265,22 +269,6 @@ impl Prober {
 /// loop arms its probes on.
 fn clock() -> Instant {
     tokio::time::Instant::now().into_std()
-}
-
-/// Marks each KV worker (prefill or decode, on gRPC, naming a KV connector) as owed a read of
-/// its engine's KV transfer id; the three tests copy those the worker crate's health loop puts
-/// ahead of that read and must change with them. A standby reads no engine, and a leader's owed
-/// read is not replicated, so a restarted engine's new id could stay unread on every replica
-/// until the worker's next outage. Marked, a ready worker's next passing probe reads it once.
-fn owe_engine_ids(registry: &WorkerRegistry<Members>) {
-    for worker in registry.get_all() {
-        let spec = &worker.metadata().spec;
-        let pairs = matches!(spec.worker_type, WorkerType::Prefill | WorkerType::Decode);
-        let over_grpc = spec.connection_mode == ConnectionMode::Grpc;
-        if pairs && over_grpc && spec.kv_connector.is_some() {
-            worker.set_kv_engine_id_confirmed(false);
-        }
-    }
 }
 
 /// How long from `now` a row's first probe under a new loop waits, by its grid (whole intervals

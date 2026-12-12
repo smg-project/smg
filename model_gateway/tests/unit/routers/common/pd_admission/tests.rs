@@ -7,8 +7,8 @@ use axum::http::{header::RETRY_AFTER, StatusCode};
 use futures::future::join_all;
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
-    identity::basic::{ConnectionMode, WorkerType},
-    test_support::no_health_check,
+    identity::basic::{ConnectionMode, RuntimeType, WorkerType},
+    test_support::{no_health_check, ScriptedAnswers},
 };
 
 use super::*;
@@ -31,6 +31,477 @@ fn decode_worker(url: &str, window: Option<u16>) -> Arc<dyn Worker> {
             .health_config(no_health_check())
             .build(),
     )
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_old_decode_handle_sees_the_first_window_and_its_later_changes() {
+    let old = decode_worker("grpc://127.0.0.1:9931", None);
+    assert!(has_free_room(old.as_ref()));
+    assert!(matches!(try_admit_decode(&old, 1), Tried::NoWindow));
+    let one = decode_worker(old.url(), Some(1));
+    assert!(one.inherit_shared_state_from(old.as_ref()));
+    let held = admit_decode(&one, "m", 1)
+        .await
+        .expect("first")
+        .expect("one room");
+    assert!(!has_free_room(old.as_ref()));
+    assert!(matches!(try_admit_decode(&old, 1), Tried::Full));
+    let mut waiting = std::pin::pin!(admit_decode(&old, "m", 1));
+    assert!(futures::poll!(&mut waiting).is_pending());
+
+    let two = decode_worker(old.url(), Some(2));
+    assert!(two.inherit_shared_state_from(one.as_ref()));
+    let granted = waiting.await.expect("waiter").expect("second room");
+    assert_eq!(two.pd_admitted(), 2);
+    drop((held, granted));
+    let open = decode_worker(old.url(), None);
+    assert!(open.inherit_shared_state_from(two.as_ref()));
+    assert!(matches!(try_admit_decode(&one, 1), Tried::NoWindow));
+    assert!(admit_decode(&two, "m", 3).await.expect("open").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_claim_obeys_a_smaller_running_window_after_replacement() {
+    let old = decode_worker("grpc://127.0.0.1:9930", Some(8));
+    let claim = |rooms| admit_decode(&old, "m", rooms);
+    let first = claim(1).await.expect("first").expect("one room");
+    let batch = claim(6).await.expect("batch").expect("six rooms");
+    let held = claim(1).await.expect("last").expect("one room");
+    let mut waiting = std::pin::pin!(claim(1));
+    assert!(futures::poll!(&mut waiting).is_pending());
+
+    let new = decode_worker(old.url(), Some(2));
+    assert!(new.inherit_shared_state_from(old.as_ref()));
+    drop(first);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert_eq!(new.pd_admitted(), 7);
+    drop(batch);
+    let granted = waiting.await.expect("waiter").expect("one room");
+    assert_eq!(new.pd_admitted(), 2);
+    assert!(matches!(try_admit_decode(&old, 1), Tried::Full));
+    drop((held, granted));
+    assert_eq!(new.pd_admitted(), 0);
+}
+
+fn window_report(
+    runtime: RuntimeType,
+    mode: ConnectionMode,
+    first: Option<u16>,
+    ranks: i32,
+) -> ScriptedAnswers {
+    use prost_types::{value::Kind, Struct, Value};
+    use smg_grpc_client::{engine_labels::ServerInfo, sglang_proto, tokenspeed_proto, vllm_proto};
+
+    let count = i32::from(first.unwrap_or(0));
+    let field = |name: &str, value: i32| Struct {
+        fields: [(
+            name.to_owned(),
+            Value {
+                kind: Some(Kind::NumberValue(f64::from(value))),
+            },
+        )]
+        .into(),
+    };
+    let labels = match (mode, runtime) {
+        (ConnectionMode::Grpc, RuntimeType::Sglang | RuntimeType::Unspecified) => {
+            ServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
+                server_args: Some(field("dp_size", ranks)),
+                scheduler_info: Some(field("max_running_requests", count)),
+                ..Default::default()
+            }))
+            .to_labels()
+        }
+        (ConnectionMode::Grpc, RuntimeType::TokenSpeed) => {
+            ServerInfo::TokenSpeed(Box::new(tokenspeed_proto::GetServerInfoResponse {
+                server_args: Some(field("data_parallel_size", ranks)),
+                scheduler_info: Some(field("max_running_requests", count)),
+                ..Default::default()
+            }))
+            .to_labels()
+        }
+        (ConnectionMode::Grpc, RuntimeType::Vllm) => {
+            ServerInfo::Vllm(Box::new(vllm_proto::GetServerInfoResponse {
+                data_parallel_size: ranks,
+                max_num_seqs: count,
+                ..Default::default()
+            }))
+            .to_labels()
+        }
+        _ => [
+            ("max_running_requests".to_owned(), count.to_string()),
+            ("dp_size".to_owned(), ranks.to_string()),
+        ]
+        .into(),
+    };
+    let fields: Vec<_> = labels
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    ScriptedAnswers::reporting(Ok(&fields))
+}
+
+#[tokio::test]
+async fn the_running_window_follows_registration_and_loads_on_every_wire() {
+    use axum::{routing::get, Json, Router};
+    use smg_worker::{
+        common_proto::EngineLoad,
+        connection::engine::HealthAnswer,
+        health::manager::{WorkerManager, WorkerManagerConfig},
+        identity::basic::RunningWindow,
+        registry::event::WorkerEvent,
+        settings::UnhealthyRemovalScope,
+        test_support::{
+            BasicWorkerBuilder as TestWorker, LoadReaders, WorkerMonitor, WorkerRegistry,
+        },
+        worker::{HealthCheckConfig, WorkerStatus},
+    };
+    use tokio::{net::TcpListener, sync::watch, time::timeout};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+    let http = format!("http://{}", listener.local_addr().expect("address"));
+    let (reply, info) = watch::channel(serde_json::Value::Null);
+    let app = Router::new()
+        .route("/health", get(|| async { StatusCode::OK }))
+        .route(
+            "/server_info",
+            get(move || async move { Json(info.borrow().clone()) }),
+        );
+    let cases = async {
+        for runtime in [
+            RuntimeType::Unspecified,
+            RuntimeType::Sglang,
+            RuntimeType::Vllm,
+            RuntimeType::Trtllm,
+            RuntimeType::Mlx,
+            RuntimeType::TokenSpeed,
+            RuntimeType::Generic,
+            RuntimeType::External,
+        ] {
+            for (mode, url) in [
+                (ConnectionMode::Http, http.as_str()),
+                (ConnectionMode::Grpc, "grpc://a:9000"),
+                (ConnectionMode::Zmq, "tcp://a:9000"),
+            ] {
+                for (first, ranks, later, expected) in [
+                    (Some(8), 1, 3, Some(8)),
+                    (None, 1, 4, Some(4)),
+                    (Some(8), 2, 4, Some(4)),
+                    (None, 1, 0, None),
+                ] {
+                    let case = format!("{runtime} {mode} {first:?} then {later}");
+                    let key = if runtime == RuntimeType::Vllm {
+                        "max_num_seqs"
+                    } else {
+                        "max_running_requests"
+                    };
+                    reply.send_replace(serde_json::json!({(key): first, "dp_size": ranks}));
+                    let engine = window_report(runtime, mode, first, ranks);
+                    engine.set_health(Ok(HealthAnswer {
+                        healthy: true,
+                        message: String::new(),
+                    }));
+                    let worker: Arc<dyn Worker> = Arc::new(
+                        TestWorker::new(url)
+                            .connection_mode(mode)
+                            .runtime_type(runtime)
+                            .worker_type(WorkerType::Decode)
+                            .health_config(HealthCheckConfig {
+                                success_threshold: 1,
+                                ..Default::default()
+                            })
+                            .engine_connection(engine)
+                            .build(),
+                    );
+                    let state = worker.runtime_state().expect("runtime");
+                    state.request_engine_window();
+                    let registry = Arc::new(WorkerRegistry::new());
+                    registry.register(Arc::clone(&worker)).expect("worker");
+                    let mut events = registry.subscribe_events();
+                    let config = WorkerManagerConfig {
+                        default_check_interval_secs: 60,
+                        remove_unhealthy: UnhealthyRemovalScope::Disabled,
+                    };
+                    let mut manager = WorkerManager::start(Arc::clone(&registry), config, None);
+                    let revision = worker.revision();
+                    assert!(
+                        matches!(
+                            events.recv().await,
+                            Ok(WorkerEvent::StatusChanged {
+                                new_status: WorkerStatus::Ready,
+                                ..
+                            })
+                        ),
+                        "{case}"
+                    );
+                    manager.shutdown().await;
+                    assert_eq!(admission_window(worker.as_ref()), first, "{case}");
+                    assert_eq!(
+                        state.engine_window(revision),
+                        Some(worker.running_window()),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        matches!(worker.running_window(), RunningWindow::Provisional(_)),
+                        ranks > 1,
+                        "{case}"
+                    );
+                    let monitor = Arc::new(WorkerMonitor::new(
+                        registry,
+                        Arc::new(LoadReaders::Aware),
+                        1,
+                        false,
+                        false,
+                    ));
+                    let push = |rank, limit| {
+                        let load = EngineLoad {
+                            max_running_requests: limit,
+                            ..Default::default()
+                        };
+                        monitor.apply_pushed_load(&worker, rank, &load, Instant::now().into_std());
+                    };
+                    if ranks > 1 {
+                        let (a, b) = match (runtime, mode) {
+                            (RuntimeType::Trtllm, _) => (later / 2, later / 2),
+                            (RuntimeType::TokenSpeed, ConnectionMode::Grpc) => (4, later / 2),
+                            _ => (8, later),
+                        };
+                        push(0, a);
+                        assert_eq!(admission_window(worker.as_ref()), first, "{case}");
+                        assert!(
+                            matches!(worker.running_window(), RunningWindow::Provisional(_)),
+                            "{case}"
+                        );
+                        push(1, b);
+                    } else {
+                        push(0, later);
+                    }
+                    let window = RunningWindow::from(expected);
+                    assert_eq!(state.engine_window(revision), Some(window), "{case}");
+                    assert_eq!(worker.running_window(), window, "{case}");
+                    assert_eq!(admission_window(worker.as_ref()), expected, "{case}");
+                    if let Some(limit) = expected {
+                        push(0, 77);
+                        assert_eq!(worker.running_window(), window, "{case}");
+                        let Tried::Claimed(_held) = try_admit_decode(&worker, usize::from(limit))
+                        else {
+                            panic!("{case} did not admit the window");
+                        };
+                        assert!(
+                            matches!(try_admit_decode(&worker, 1), Tried::Full),
+                            "{case}"
+                        );
+                    } else {
+                        assert!(has_free_room(worker.as_ref()), "{case}");
+                        assert!(
+                            matches!(try_admit_decode(&worker, 1), Tried::NoWindow),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! {
+        result = axum::serve(listener, app) => panic!("server stopped {result:?}"),
+        result = timeout(Duration::from_secs(20), Box::pin(cases)) => result.expect("every engine answered"),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_registered_workers_running_window_bounds_a_burst_at_the_gateway() {
+    for (initial, ranks) in [(2, 1), (0, 1), (4, 2)] {
+        Box::pin(register_and_dispatch(initial, ranks)).await;
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn register_and_dispatch(initial: u16, ranks: u16) {
+    use axum::{routing::get, Json, Router};
+    use serde_json::json;
+    use smg_grand_central::service::{
+        controller::{Controller, Scope, State},
+        proto::{self, grand_central_client::GrandCentralClient},
+    };
+    use smg_worker::load::{
+        capacity::{CapacitySource, CapacityTrackerSettings, WorkerCapacity},
+        monitor::LEAST_POLL_INTERVAL,
+    };
+    use tokio::{
+        net::TcpListener,
+        sync::{oneshot, watch},
+        time::timeout,
+    };
+    use tonic::{metadata::AsciiMetadataValue, Request};
+
+    use crate::{
+        app_context::{
+            worker_follower_tests::{controller_config, loopback, MODEL},
+            AppContext,
+        },
+        config::{RouterConfig, RoutingMode},
+        workflow::worker_events::spawn_worker_event_reactions,
+    };
+
+    let listener = TcpListener::bind(loopback()).await.expect("a worker port");
+    let url = format!(
+        "http://{}",
+        listener.local_addr().expect("the worker address")
+    );
+    let (report, window) = watch::channel(initial);
+    let loads = window.clone();
+    let engine = Router::new()
+        .route("/health", get(|| async { StatusCode::OK }))
+        .route(
+            "/server_info",
+            get(move || async move {
+                let limit = if ranks == 1 {
+                    *window.borrow()
+                } else {
+                    initial
+                };
+                Json(json!({"max_running_requests": limit, "dp_size": ranks}))
+            }),
+        )
+        .route(
+            "/v1/loads",
+            get(move || async move {
+                if ranks == 1 {
+                    return Err(StatusCode::NOT_FOUND);
+                }
+                let limit = *loads.borrow();
+                let second = if limit == initial { 0 } else { limit };
+                Ok(Json(json!({"dp_rank_count": ranks, "loads": [
+                    {"dp_rank": 0, "max_running_requests": initial},
+                    {"dp_rank": 1, "max_running_requests": second}
+                ]})))
+            }),
+        );
+    let mut config = controller_config();
+    config.load_poll_interval = LEAST_POLL_INTERVAL;
+    let mut controller = Controller::bind(config).await.expect("the controller");
+    for name in ["gateway", "control"] {
+        controller.identity_as_told(name).expect("the listener");
+    }
+    let addresses = controller.addresses();
+    let address = addresses.of(Scope::Gateway).expect("gateway listener");
+    let control = addresses.of(Scope::Control).expect("control listener");
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let gateway = async {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let scrape = recorder.handle();
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let config = RouterConfig {
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            grand_central: true,
+            grand_central_address: Some(address.to_string()),
+            disable_tokenizer_autoload: true,
+            ..RouterConfig::default()
+        };
+        let app = Arc::new(
+            AppContext::from_config(config, 60, None, None)
+                .await
+                .expect("the gateway"),
+        );
+        assert!(app.follows_controller());
+        spawn_worker_event_reactions(&app);
+        let registry = &app.worker_registry;
+        let mut events = registry.subscribe_events();
+        let mut client = GrandCentralClient::connect(format!("http://{control}"))
+            .await
+            .expect("the control listener accepts");
+        let mut policy = proto::HealthPolicy::default();
+        policy.success_threshold = 1;
+        policy.check_interval_ms = 1000;
+        let mut spec = proto::WorkerSpec::default();
+        spec.url.clone_from(&url);
+        spec.wire = proto::WireMode::Http as i32;
+        spec.role = proto::Role::Decode as i32;
+        spec.models = vec![MODEL.to_owned()];
+        spec.health_policy = Some(policy);
+        let mut add = Request::new(proto::RegisterWorkerRequest::default());
+        add.get_mut().spec = Some(spec);
+        add.metadata_mut().insert(
+            "x-smg-principal",
+            AsciiMetadataValue::from_static("operator"),
+        );
+        client
+            .register_worker(add)
+            .await
+            .expect("the worker registers");
+
+        let decode = loop {
+            events.recv().await.expect("a worker event");
+            if let Some(worker) = registry.get_by_url(&url).filter(|w| w.is_healthy()) {
+                break worker;
+            }
+        };
+        assert_eq!(decode.worker_type(), &WorkerType::Decode);
+        let capacity =
+            WorkerCapacity::spawn(Arc::clone(registry), CapacityTrackerSettings::default());
+        let announced = async |limit| {
+            let label = format!("worker=\"{url}\"");
+            let value = format!(" {limit}");
+            while !scrape.render().lines().any(|line| {
+                line.starts_with("smg_pd_admission_window{")
+                    && line.contains(&label)
+                    && line.ends_with(&value)
+            }) {
+                tokio::task::yield_now().await;
+            }
+        };
+        if initial == 0 {
+            assert_eq!(capacity.source(), CapacitySource::Mixed);
+            assert!(has_free_room(decode.as_ref()));
+            assert!(matches!(try_admit_decode(&decode, 1), Tried::NoWindow));
+        } else {
+            assert_eq!(capacity.current(), initial);
+        }
+        announced(initial).await;
+        if initial != 2 {
+            let mut updates = capacity.watch();
+            report.send(2).expect("the engine still serves");
+            assert_eq!(
+                *updates.wait_for(|n| *n == 2).await.expect("a new capacity"),
+                2
+            );
+            announced(2).await;
+        }
+        assert_eq!(decode.max_running_requests(), Some(2));
+        assert_eq!(capacity.source(), CapacitySource::WorkerReported);
+        assert_eq!(capacity.current(), 2);
+
+        let claim = || admit_decode(&decode, MODEL, 1);
+        let first = claim().await.expect("first request").expect("one room");
+        let second = claim().await.expect("second request").expect("one room");
+        let mut third = std::pin::pin!(claim());
+        assert!(futures::poll!(&mut third).is_pending());
+        assert_eq!(decode.pd_admitted(), 2);
+        assert_eq!(decode.pd_waiting_rooms(), 1);
+        drop(first);
+        let last = third.await.expect("third request").expect("the freed room");
+        assert_eq!(decode.pd_admitted(), 2);
+        assert_eq!(decode.pd_waiting_rooms(), 0);
+        drop((second, last));
+        assert_eq!(decode.pd_admitted(), 0);
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, followed) = tokio::select! {
+        result = axum::serve(listener, engine) => panic!("engine stopped {result:?}"),
+        result = async { tokio::join!(served, timeout(Duration::from_secs(20), Box::pin(gateway))) } => result,
+    };
+    followed.expect("the gateway follows the worker");
+    served.expect("the controller stops");
 }
 
 /// One try with no wait claims a free room and holds nothing where the

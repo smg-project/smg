@@ -64,6 +64,7 @@ use crate::{
         asks_events_under, awaits_connect, dial_address, drain, keep_engine_id, lay, lay_one,
         lay_ready, stated, stating, take, Members, MembershipWriteOutcome, MembershipWriteRefused,
         MembershipWriter, Objects, Over, Precondition, Ready, Remover, RowRevision, Stated, Turn,
+        WindowSource,
     },
 };
 
@@ -160,9 +161,10 @@ impl MembershipCalls {
         facts: WorkerFacts,
         maker: Registrant,
         term: u64,
+        window: WindowSource,
     ) -> Option<MembershipChange> {
         self.objects
-            .upsert_under(&self.store, facts, maker, Some(term))
+            .upsert_under(&self.store, facts, maker, Some(term), window)
     }
 
     /// The door's write of a patch, as [`Self::lay_row`] writes a
@@ -485,7 +487,7 @@ impl MembershipCalls {
         // The row's bound holds with its maker: the facts' own was told
         // where they were read.
         worker_wire::room(&facts, &facts.labels, maker, "spec").map_err(invalid)?;
-        let wrote = self.lay_row(facts, maker.clone(), admitted);
+        let wrote = self.lay_row(facts, maker.clone(), admitted, WindowSource::Engine);
         let id = wrote.ok_or_else(|| self.unwritten(admitted))?.id();
         // The row, the epoch and the place as the registration's write left
         // them: the answer of a call that does not wait.
@@ -701,7 +703,8 @@ impl Turn for CallTurn<'_> {
     }
 
     fn upsert(&self, facts: WorkerFacts, maker: Registrant) -> Option<MembershipChange> {
-        self.door.lay_row(facts, maker, self.term)
+        self.door
+            .lay_row(facts, maker, self.term, WindowSource::Engine)
     }
 
     fn remove(&self, id: WorkerId, revision: u64) -> Option<MembershipChange> {
@@ -1012,7 +1015,9 @@ impl Turn for ReplicaTurn<'_> {
     }
 
     fn upsert(&self, facts: WorkerFacts, maker: Registrant) -> Option<MembershipChange> {
-        self.host.door.lay_row(facts, maker, self.term)
+        self.host
+            .door
+            .lay_row(facts, maker, self.term, WindowSource::Registration)
     }
 
     fn remove(&self, id: WorkerId, revision: u64) -> Option<MembershipChange> {
