@@ -350,6 +350,81 @@ fn made_of(event: &proto::WorkerEvent) -> Vec<proto::rank_row::Made> {
     }
 }
 
+#[test]
+fn membership_replies_keep_the_published_veto_after_one_clear_reading() {
+    use proto::rank_row::Made;
+
+    use crate::worker_host::Lead;
+
+    struct Leading;
+
+    impl Lead for Leading {
+        fn term(&self) -> Option<u64> {
+            Some(TERM)
+        }
+    }
+
+    let veto = proto::HealthFlag::Overloaded as u32;
+    for width in [1, 2] {
+        let (store, door) = door();
+        let spec = proto::WorkerSpec {
+            dp_size: width,
+            ..unchecked(URL)
+        };
+        let register = |mode| {
+            door.register(&operator(), under(TERM), &ask(spec.clone(), mode))
+                .expect("registered")
+        };
+        register(Mode::Add);
+        let holder = &door.objects;
+        let row = &holder.checkpoint(&store).rows[0];
+        let worker = holder.object_of(row.id).expect("registered worker");
+        for overloaded in [true, false] {
+            assert!(holder.judge_overload(&store, &Leading, &worker, overloaded));
+        }
+        assert!(!worker.is_overloaded());
+        assert!(holder.checkpoint(&store).rows[0].overloaded);
+
+        let again = register(Mode::Upsert);
+        if width == 1 {
+            assert_eq!(row_of(&again).health & veto, veto);
+        } else {
+            let ranks = made_of(&again);
+            let [Made::Relabelled(first), Made::Relabelled(second)] = ranks.as_slice() else {
+                panic!("both ranks stood");
+            };
+            assert_eq!((first.health & veto, second.health & veto), (veto, 0));
+        }
+
+        let patch = proto::PatchWorkerRequest {
+            worker_id: row.id.0,
+            revision: row.revision,
+            labels: [("tier".to_owned(), "gold".to_owned())].into(),
+            ..Default::default()
+        };
+        let before = door.place();
+        let patched = door.patch(&operator(), under(TERM), &patch).expect("patched");
+        let mut tail = Vec::new();
+        door.log.read(before, 2, &mut tail).expect("the patch");
+        assert_eq!(tail.len(), 1);
+        assert_eq!(Some(patched), super::worker_wire::member(&tail[0]));
+
+        let replaced = register(Mode::Replace);
+        let replacement = match replaced.event {
+            Some(Event::Replaced(pair)) => pair,
+            Some(Event::Ranks(ranks)) => {
+                let Some(Made::Replaced(pair)) = ranks.rows[0].made.clone() else {
+                    panic!("the first rank was replaced");
+                };
+                pair
+            }
+            other => panic!("expected a replacement, got {other:?}"),
+        };
+        assert_eq!(replacement.old.expect("old worker").health & veto, veto);
+        assert_eq!(replacement.new.expect("new worker").health & veto, 0);
+    }
+}
+
 /// The door's log as its store's journal, which leaves its term as a
 /// membership write lands: a lead lost inside one call.
 struct LosesTheLead {
