@@ -280,7 +280,7 @@ impl BackendClient {
         }
     }
 
-    /// `count` is made as [`Self::generate_with_cache_session`] makes it.
+    /// `count` is made as `generate_with_cache_session` makes it.
     pub async fn embed(
         &self,
         req: ProtoEmbedRequest,
