@@ -151,7 +151,6 @@ fn a_canary_decides_the_seeds_its_draw_takes() {
             assert!(!decision.trace().drew_first(), "seed {seed}");
             taken += 1;
         } else {
-            // The binding's own stages decided: the list's turn.
             assert!(decision.trace().drew_first(), "seed {seed}");
             turned[first(&decision) as usize] += 1;
         }
@@ -257,7 +256,6 @@ fn a_canary_binding_takes_the_whole_decision_for_every_request() {
             "seed {seed}"
         );
     }
-    // Under no canary the same profile's place is one pick of its picker.
     let mut plain = document(1, "");
     plain.bindings[0].canary = None;
     let plain = AppliedSpec::validate(&plain).expect("the document validates");
@@ -308,13 +306,11 @@ fn a_canarys_decision_is_issued_and_its_key_is_pinned() {
     let engine = engine(50, rule);
     let list = list();
     let members = PublishedList::new(Arc::clone(&list));
-    // One key on each side of the draw.
     let key_on = |canary: bool| {
         let keys = (0..).map(|at| format!("session-{at}"));
         let mut keys = keys.filter(|key| drawn(Identity::plain(key).hash, 50) == canary);
         keys.next().expect("a key on that side")
     };
-    // One request under `key`, sent and served.
     let sent = |key: &str, seed: u64| served(&engine, &members, stated(seed, Some(key)));
     let (canary, live) = (key_on(true), key_on(false));
     assert_eq!(sent(&canary, 1), (Some(NEXT), IDLE));
@@ -455,7 +451,6 @@ fn a_canarys_lookup_reads_its_lists_table_again_a_second_later() {
     let tokens: Vec<u32> = (0..1_024).collect();
     let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
     let began = Instant::now();
-    // The list's reads once the canary decided a request `later`.
     let reads_at = |later: Duration| {
         let mut asked = stated(7, None);
         hashes.write_to(&mut asked.facts);
@@ -484,7 +479,6 @@ fn a_kept_canary_decisions_record_names_the_canary_profile_and_its_stages() {
     let engine = InProcess::new(spec);
     let list = list();
     let members = PublishedList::new(Arc::clone(&list));
-    // The names of a kept decision on one side of the draw.
     let names = |canary: bool| {
         let mut seeds = (0..).filter(|&seed| drawn(seed, 50) == canary);
         let seed = seeds.next().expect("a seed on that side");
@@ -960,7 +954,6 @@ fn a_canary_beside_a_request_match_decides_its_own_bindings_requests() {
 #[test]
 fn a_canary_on_the_binding_behind_a_request_match_decides_that_bindings_requests() {
     let mut document = document_by_size(50);
-    // The canary moves from the binding that asks to the one behind it.
     let canary = document.bindings[0].canary.take();
     document.bindings[1].canary = canary;
     let spec = AppliedSpec::validate(&document).expect("the document validates");
@@ -1300,7 +1293,6 @@ fn a_pairs_canary_profile_that_shows_its_rows_is_taken_and_its_place_says_so() {
     for side in ["prefill", "decode"] {
         assert_eq!(said(side, None), [false; 2], "{side}");
     }
-    // The binding's own decode profile shows its rows.
     assert_eq!(said("prefill", Some("decode")), [false, true]);
 }
 
@@ -1547,11 +1539,8 @@ fn a_canary_that_shows_its_rows_rules_its_warming_rows_by_its_own_numbers() {
         (0..16).map(miss).collect()
     };
 
-    // As the binding's own, the profile sends every miss to the thin worker.
     assert_eq!(sent(&as_own), [(Some(LIVE), THIN); 16]);
-    // As the canary behind the binding's own profile, the same.
     assert_eq!(sent(&with_canary), [(Some(NEXT), THIN); 16]);
-    // So does the canary of two rulings that shows no row itself.
     assert_eq!(sent(&two_rulings), [(Some(NEXT), THIN); 16]);
     // Behind a profile that reads no affinity column the canary is handed
     // the column filled all the same: the needs of the binding's place
