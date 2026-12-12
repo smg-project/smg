@@ -29,7 +29,7 @@ use smg_worker::{
 
 use super::*;
 use crate::{
-    middleware::{RouteRequestMeta, TenantKey},
+    middleware::{logging::ReportedRefusal, RouteRequestMeta, TenantKey},
     routers::{
         error::extract_error_code_from_response,
         factory::router_ids,
@@ -237,8 +237,8 @@ async fn pool_generate_without_a_model_takes_the_one_model_of_its_pool() {
         (
             Some((None, Some("ml/pool-untagged"))),
             "pool-untagged",
-            StatusCode::BAD_REQUEST,
-            "missing_model",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inference_pool_unavailable",
         ),
         (
             None,
@@ -301,6 +301,36 @@ async fn pool_generate_without_a_model_takes_the_one_model_of_its_pool() {
             got_status.is_success() || !body.contains(MODEL),
             "{pool}: {body}"
         );
+    }
+}
+
+/// Outside a pool an empty index is a reported 503 and an untagged fleet a 400.
+#[tokio::test]
+async fn generate_without_a_model_outside_a_pool_tells_an_empty_index_from_an_untagged_fleet() {
+    let model_less: GenerateRequest = serde_json::from_value(json!({ "text": "hi" })).unwrap();
+    for (untagged, status, code) in [
+        (
+            false,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_available_workers",
+        ),
+        (true, StatusCode::BAD_REQUEST, "missing_model"),
+    ] {
+        let registry = Arc::new(WorkerRegistry::new());
+        if untagged {
+            let worker = BasicWorkerBuilder::new("http://10.0.0.3:8000")
+                .connection_mode(ConnectionMode::Http)
+                .status(WorkerStatus::Ready);
+            registry.register(Arc::new(worker.build())).unwrap();
+        }
+        let meta = RouteRequestMeta::new(TenantKey::from("tenant-a"));
+        let resp = igw_gateway(registry)
+            .route_generate(None, &meta, model_less.clone(), &model_less.model)
+            .await;
+        assert_eq!(resp.status(), status, "untagged: {untagged}");
+        assert_eq!(extract_error_code_from_response(&resp), code);
+        let reported = resp.extensions().get::<ReportedRefusal>().is_some();
+        assert_eq!(reported, !untagged, "untagged: {untagged}");
     }
 }
 

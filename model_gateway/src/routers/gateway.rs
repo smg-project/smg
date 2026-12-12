@@ -714,38 +714,39 @@ impl Gateway {
         self.enable_igw && (model_id.trim().is_empty() || model_id == UNKNOWN_MODEL_ID)
     }
 
-    /// The model a model-less `/generate` goes to: the one the workers in
-    /// reach serve, those of `scope` where the request has one, else every
-    /// worker. An untagged worker serves no model. No worker in reach is a
-    /// 503, as the router answers; workers serving none or several models
-    /// are `400 missing_model`.
+    /// The model a model-less `/generate` goes to: the one named model of
+    /// the workers in reach, those of `scope` where the request has one,
+    /// else every worker. An untagged worker serves no model. Several named
+    /// models, or untagged workers alone outside a pool, are
+    /// `400 missing_model`. A pool with no named model, or an empty model
+    /// index, is a 503: naming a model would not help.
     fn model_for_model_less_generate(
         &self,
         scope: Option<&InferencePoolScope>,
     ) -> Result<String, Response> {
+        let registry = &self.worker_registry;
         let mut sole: Option<String> = None;
         // False at a second distinct model.
         let mut take = |model: &str| {
             model == UNKNOWN_MODEL_ID || sole.get_or_insert_with(|| model.to_string()) == model
         };
-        let mut pool_reached = false;
+        // One read of the index decides, so a worker it does not list yet
+        // reads as none rather than as an untagged fleet.
+        let mut indexed_none = false;
         let at_most_one = match scope {
             // Of the index's keys only the wildcard is no model.
             None => {
-                self.worker_registry.model_count() <= 2
-                    && self
-                        .worker_registry
-                        .get_models()
-                        .iter()
-                        .all(|model| take(model))
+                registry.model_count() <= 2 && {
+                    let models = registry.get_models();
+                    indexed_none = models.is_empty();
+                    models.iter().all(|model| take(model))
+                }
             }
-            Some(scope) => self
-                .worker_registry
+            Some(scope) => registry
                 .get_routing_workers()
                 .iter()
                 .filter(|worker| scope.accepts(worker.as_ref()))
                 .all(|worker| {
-                    pool_reached = true;
                     let mut has_card = false;
                     let second = worker.any_model(&mut |card| {
                         has_card = true;
@@ -756,12 +757,23 @@ impl Gateway {
         };
         match (at_most_one, sole, scope) {
             (true, Some(model), _) => Ok(model),
-            (_, None, None) if self.worker_registry.is_empty() => {
-                Err(placement::no_available_workers("No workers are available"))
-            }
-            (_, None, Some(scope)) if !pool_reached => Err(pool_unavailable(format!(
-                "InferencePool {scope} has no worker"
+            (true, None, Some(scope)) => Err(pool_unavailable(format!(
+                "InferencePool {scope} has no worker that names a model"
             ))),
+            (true, None, None) if indexed_none => Err(placement::report_refusal(
+                registry,
+                placement::RefusalSite {
+                    function: "Gateway::route_generate",
+                    mode: "Regular",
+                    pools: &[
+                        ("http", RoutingPool::HttpRegular),
+                        ("grpc", RoutingPool::GrpcPipelineRegular),
+                    ],
+                },
+                None,
+                UNKNOWN_MODEL_ID,
+                placement::no_available_workers("No workers are available"),
+            )),
             _ => Err(route_error::bad_request(
                 "missing_model",
                 "/generate requests must include a model unless IGW serves exactly one",
