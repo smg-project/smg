@@ -119,10 +119,10 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
     serde_json::from_str(&text).expect("a policy spec")
 }
 
-/// `document` with its first binding under the admission `batch`, whose
-/// limits are `limits` as a spec writes them.
+/// `document` with `limits` on its first binding under `batch`. A share of 1
+/// gives the gateway the full budget even before the first host count.
 pub(crate) fn limited_spec(mut document: PolicySpec, limits: serde_json::Value) -> PolicySpec {
-    let limits = serde_json::json!({ "rate_limits": limits });
+    let limits = serde_json::json!({ "share": 1.0, "rate_limits": limits });
     let limits = serde_json::from_value(limits).expect("an admission");
     document.admissions.insert("batch".to_owned(), limits);
     document.bindings[0].admission = Some("batch".to_owned());
