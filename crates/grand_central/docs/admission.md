@@ -597,10 +597,9 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   A request adds to a load limit what its send adds to the load limit's `sent.` metrics: one request, and its prompt's tokens.
   [A request's size](#a-requests-size) proposes a metric on which both are the prompt left to prefill.
 
-- **An arrival and a turn test no size.**
-  A worker under its ceiling takes the next request, whatever its size.
-  So no request waits at its arrival because it is large, and none passes because it is small.
-  A held request keeps its size: the orders `first-fit` and `best-fit` set it against one worker's remaining capacity ([the order inside a band](#the-order-inside-a-band)).
+- **An arrival checks capacity without testing the request's size.**
+  A held request keeps its size.
+  Until the ticket starves, `first-fit` and `best-fit` check it against one worker's remaining capacity in each pool ([the order inside a band](#the-order-inside-a-band)).
 
 - **A turn, with numbers.**
   Ten requests wait on tickets, and three workers have capacity again: three tickets take their turns, and seven wait on.
@@ -614,9 +613,9 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
 - A turn puts nothing on a worker and names no worker.
 
 - **An arrival takes no turn.**
-  It passes while each pool on its road has more workers with capacity than turns out, and no ticket waits.
-  It writes nothing, so requests that arrive together can pick one worker.
-  That worker then stands over its ceiling by their count less one.
+  It needs more workers with capacity than turns out in each required pool and no ticket waiting ahead.
+  Concurrent arrivals can pick the same worker and exceed its ceiling.
+  Before the first gateway count, `share: auto` allows the gateway one pass.
 
 - **The pick.**
   The turn ends where the placing call picks its workers, and the request's part goes on each picked worker there.
@@ -688,7 +687,7 @@ No part of a load is under zero: every multiplier is above zero, and a signal's 
 So no two sizes cancel in a load.
 A gateway's part under `share` is such a bound too.
 A pool that counted no worker opens with its first counted worker that stands under its ceiling.
-No ticket gets a turn while a pool on its road has no worker with capacity, but for one that takes the room of a request put out.
+After an eviction, a ticket still needs a worker with capacity in each required pool to book a turn.
 
 A lower mark needs no clock.
 A window of seconds would read one sample under a ten-second poll and a hundred under a stream.
@@ -700,7 +699,7 @@ One spec would then act differently by host.
 The engine keeps one word for each worker and two counts for each pool, for an admission and a model.
 It restates a worker at four events: a load report lands, a send is counted, a worker joins or leaves, and a report grows stale.
 A report restates its own worker alone.
-A request is judged under no lock: a worker's word is written in one step, and its pool's counts follow each word.
+The engine writes a worker's word in one step, then updates its pool's counts.
 
 Time has no event, so the engine's upkeep finds the stale reports.
 It runs once a second, and a gate can close that much late.
@@ -712,10 +711,10 @@ A request's end is none of the four: it restates nothing.
 It adds the request's part to its worker's ended sends in the tally, behind one lookup of the worker's row.
 Each restate of that worker reads the tally less them, and the first read of its next report starts them anew.
 
-An arriving request of a held band reads its model's latched flag alone: whether a pool has no worker with capacity beyond the turns out, or a ticket waits.
-It takes no lock and writes nothing.
-A ticket's turn is a count on each pool of its road, and one read of that pool's workers with capacity: a turn that finds none is taken back.
-No request walks a pool, and a request outside the held bands reads nothing.
+An arrival checks a flag for its model and band.
+With the gateway count known, an open flag lets it pass without a lock or a write.
+Each pool counts the ticket turns out against the workers with capacity.
+For `first-fit` and `best-fit`, the size check locks the list of workers in each required pool whose limits count sends, one pool at a time.
 
 ### What a load limit is not
 
@@ -770,8 +769,8 @@ This section is a host's own process.
   A turn comes up to a second behind the end that freed a worker for it.
   Every turn of one pass is given at one instant: under a controller, to the tickets of every gateway.
 
-- **A send that went to another worker than its pick** takes its part off the picked one, and wakes no ticket.
-  That wake comes with the next ticket's pick, the next release or report, or the pass within about a second.
+- **A dispatch that shrinks a booking or moves it to another worker** can wake a waiting ticket in the same call.
+  So can a prefill's end when it releases a booking for an unsent decode.
 
 - **A report's own figures give a worker its capacity back in one piece.**
   A `load.` figure stands until its worker's next report, and counts work that ended since.
@@ -950,9 +949,8 @@ Decision 57 gave the block these three parts.
   Under `count-only` a request that finds no worker with capacity for its band is placed and counted `would-hold`.
 
 - **An idle worker has capacity for every band.**
-  At its arrival and at a turn, no request is held because its size is over its band's mark.
-  A worker under that mark takes the band's next request, whatever its size.
-  The orders `first-fit` and `best-fit` set a held request's part against its band's mark on one worker ([the order inside a band](#the-order-inside-a-band)).
+  A request can pass on arrival even if it exceeds its band's mark.
+  Under `first-fit` and `best-fit`, a ticket checks that mark on one worker until it starves ([the order inside a band](#the-order-inside-a-band)).
 
 - **A reserve is kept whole.**
   The priority scheduler holds back only a reserve's unused part: it counts each class's slots and can preempt.
@@ -961,7 +959,8 @@ Decision 57 gave the block these three parts.
 
 - **Ageing.**
   A queue's first ticket in the order is starved once it has waited the queue's threshold.
-  Where a worker has capacity again, starved tickets are tried first, the lowest band's before the others, each by the worker's whole ceiling.
+  The scheduler tries starved tickets first, starting with the lowest band.
+  It checks each worker's whole ceiling and skips the queue's size test.
 
 - **A starved ticket that finds a worker with capacity** goes ahead of every higher band, and ahead of an arriving request.
   Where none does, the order goes on without them.
@@ -1919,7 +1918,7 @@ Log lines come at an edge, and none at a request:
 | A queue states no `priority`. | It is the top queue, and one queue at most leaves it out. It takes every priority above the others; alone, every priority. A lone queue with `priority: -1` holds only the sheddable bands. |
 | Work that nobody marked floods the pool. | An unmarked request has priority 0. The hold takes it if the highest queue priority is at least 0 or the top queue states none. |
 | A load limit is set too low or too high. | Count-only comes first. `load_limit_use_ratio` shows where a pool's workers stand together: one worker can be overloaded while it reads low. |
-| One request is larger than a worker's whole ceiling, or than its band's mark under a reserve. | An arrival and a turn test no size: a worker with capacity takes it, and stands over its ceiling until the work ends. Under `first-fit` and `best-fit` its ticket waits until its part fits the worker that its size is set against. |
+| One request is larger than a worker's whole ceiling, or than its band's mark under a reserve. | It can pass on arrival. Under `first-fit` and `best-fit` a ticket must [fit](#the-order-inside-a-band) until it starves. |
 | A request waits twice: for its turn, then for a prefill slot. | Each wait has its own bound. A load limit that closes before the slots fill keeps the second wait short. |
 | A long request that was just placed still runs when pressure rises. | By design, once it has sent a byte of its answer. Before that a queue's `can_preempt` may put it out, where its host takes the wait. |
 | The controller is late, gone or replaced. | With no answer the gateway holds a held band's request, keeps an ask that is out, and asks again where none is. Other bands are placed as today. |

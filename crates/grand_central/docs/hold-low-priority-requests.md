@@ -75,7 +75,7 @@ bindings:
 | a queue's `timeout_ms` | 60000 | The longest a request waits in the queue, from 1 to 3599999 milliseconds. |
 
 A scheduler must state `retry_after_s` and `queues`, and each queue its `size` and `timeout_ms`.
-If the scheduler lists more than one queue, each must state `priority`.
+One queue may omit `priority` to take every priority above the other queues.
 A queue whose `order` is not `fifo` must state `starvation_threshold_ms` too.
 
 The binding switches the admission on by naming it.
@@ -287,7 +287,7 @@ A queue that states no threshold does not age.
 
 A queue's `order` says which of its waiting requests goes next: `fifo`, the default, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`, each of which needs the queue's `starvation_threshold_ms`.
 A held request keeps its size.
-Under `first-fit` and `best-fit`, one worker in each required role must have room for it under all that role's limits.
+Until it starves, `first-fit` and `best-fit` require one worker in each role to have room for it under all that role's limits.
 The queue checks the workers' current loads at each turn.
 
 Under `first-fit`, the earliest of the queue's first 32 requests that fits goes, then the next.
@@ -748,7 +748,7 @@ It writes one warning for each worker that states no running window under `limit
 | The hold fills. | A new request that would wait is refused: 429 `policy_hold_full`, counted as `full`. Alert on `full` rising, or on `smg_policy_admission_held` near its cap: the controller's series, where there is one. |
 | A queue reaches its `size`. | Its next request is refused the same way and counted as `band-full` under its band, while the other queues still take tickets. |
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep each queue's `timeout_ms` under that proxy's idle time. |
-| One request is larger than a worker's whole ceiling. | An arrival and a turn look at no size: a worker under its ceiling takes it, and stands over its ceiling until the work ends. |
+| One request is larger than a worker's whole ceiling. | It can pass on arrival. Under `first-fit` and `best-fit` its ticket needs a worker at or below the reopen mark until it starves. |
 | A large held request stands first in its queue, with smaller ones behind it. | Under `fifo` it goes first. Until it reaches the queue's threshold, `order: first-fit` tries the queue's first 32 against one worker's remaining capacity, and `order: smallest-first` its 32 smallest. |
 | Work that nobody marked floods the workers. | A highest queue priority below 0 never holds unmarked requests. Raise it to 0, or mark the batch work `bulk` with it at -100 or above. |
 | A controller gives no answer. | The gateway holds a request that may wait, to its longest wait at most: it waits for an answer still due, or asks again. [Under a controller](admission.md#under-a-controller) has the exceptions. |

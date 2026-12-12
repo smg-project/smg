@@ -94,11 +94,10 @@ const _: () = assert!(TenantFair::EVERY_TURN == BandTerms::every_turn(QueueOrder
 pub(crate) trait Room {
     /// Whether the admission queues `band`.
     fn holds(&self, band: i32) -> bool;
-    /// Takes a turn for `part` on `pools` where a worker of each pool has room beyond the turns
-    /// out; returns whether it stands. `band` picks the mark: each limit's less the reserves of
-    /// the entries above the band. Under `first-fit` and `best-fit` a worker's own room must
-    /// hold `part` too. A starved ticket takes its turn as `i32::MAX`, under no reserve or size.
-    fn book(&self, part: Part, pools: u8, band: i32) -> bool;
+    /// Takes a turn where each pool has room beyond the turns out. The band determines
+    /// reserves and whether `part` must fit a worker. A starved ticket takes neither
+    /// test (`None`), even when a queue covers `i32::MAX`.
+    fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
     /// Whether [`Self::book`] would succeed now. Writes nothing. No default: a default `false`
     /// would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
@@ -153,7 +152,7 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).holds(band)
     }
 
-    fn book(&self, part: Part, pools: u8, band: i32) -> bool {
+    fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
         (**self).book(part, pools, band)
     }
 
@@ -232,7 +231,7 @@ impl Room for Handed<'_> {
         self.room.holds(band)
     }
 
-    fn book(&self, part: Part, pools: u8, band: i32) -> bool {
+    fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
         let booked = self.left.get() && Room::book(self.room, part, pools, band);
         if booked {
             self.left.set(false);
@@ -959,7 +958,7 @@ impl File {
             let mut filed = tickets.get_mut(&id);
             if let Some(ticket) = filed.as_deref_mut() {
                 let free = unstaffed || unlisted;
-                let booked = !free && room.book(ticket.part, ticket.pools, ticket.band);
+                let booked = !free && room.book(ticket.part, ticket.pools, Some(ticket.band));
                 if !free && !booked {
                     break;
                 }
@@ -1002,7 +1001,7 @@ impl File {
             let mut turned = false;
             let mut filed = tickets.get_mut(&id);
             if let Some(ticket) = filed.as_deref_mut() {
-                let booked = !free && room.book(ticket.part, ticket.pools, ticket.band);
+                let booked = !free && room.book(ticket.part, ticket.pools, Some(ticket.band));
                 if !free && !booked {
                     break;
                 }
@@ -1076,9 +1075,7 @@ impl File {
                 // One compare of two instants, as the orders' passes do (`Starved`):
                 // subtracting two instants is a call.
                 let starved = Starved::of((band.0, now, threshold)).at(ticket.issued);
-                // Booked as the highest band: no reserve lies above it, so a starved ticket
-                // can take the capacity a reserve keeps from its own band.
-                if !starved || !room.book(ticket.part, ticket.pools, i32::MAX) {
+                if !starved || !room.book(ticket.part, ticket.pools, None) {
                     return false;
                 }
                 ticket.counts = Counts::Aged;
@@ -1207,7 +1204,7 @@ impl File {
             let Some(ticket) = tickets.get_mut(&id) else {
                 break;
             };
-            if !room.book(ticket.part, ticket.pools, ticket.band) {
+            if !room.book(ticket.part, ticket.pools, Some(ticket.band)) {
                 break;
             }
             ticket.turn(now, Some(room.number()));
@@ -1267,7 +1264,7 @@ impl File {
                 *waiting = waiting.saturating_sub(1);
                 continue;
             };
-            if !room.book(ticket.part, ticket.pools, ticket.band) {
+            if !room.book(ticket.part, ticket.pools, Some(ticket.band)) {
                 if every {
                     return;
                 }
@@ -1383,7 +1380,7 @@ impl File {
                 }
                 Look::End => break,
             };
-            let booked = room.book(ticket.part, ticket.pools, band);
+            let booked = room.book(ticket.part, ticket.pools, Some(band));
             if booked {
                 ticket.turn(now, Some(room.number()));
                 Self::tell(turned, ticket, at.1);

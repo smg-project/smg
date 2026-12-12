@@ -198,8 +198,8 @@ impl Pool {
     /// the room less the reserves of the entries over the band, and no
     /// larger than the largest part the room takes. A load limit that
     /// counts tokens holds the part's own beside what is booked.
-    fn fits(&self, part: Part, band: i32) -> bool {
-        let level = self.entries.level_of(band);
+    fn fits(&self, part: Part, band: Option<i32>) -> bool {
+        let level = band.map_or(0, |band| self.entries.level_of(band));
         let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
         let room = if self.by_tokens.get() {
             f64::from(self.booked.get() + part.tokens) <= ceiling
@@ -215,7 +215,7 @@ impl Room for Pool {
         (self.floor..=self.top).contains(&band)
     }
 
-    fn book(&self, part: Part, _: u8, band: i32) -> bool {
+    fn book(&self, part: Part, _: u8, band: Option<i32>) -> bool {
         if self.loses.get() != 0 {
             self.loses.set(self.loses.get() - 1);
             return false;
@@ -232,14 +232,14 @@ impl Room for Pool {
             return false;
         }
         self.looks.set(self.looks.get() + 1);
-        self.fits(part, band)
+        self.fits(part, Some(band))
     }
 
     /// An arrival that passes puts its part on its worker at its pick: the
     /// room's one load limit holds the part from here, as it holds a
     /// turn's.
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
-        self.book(part, pools, band)
+        self.book(part, pools, Some(band))
     }
 
     /// The room's one load limit: its ceiling for the band less what is

@@ -375,6 +375,61 @@ async fn a_starved_ticket_takes_the_room_a_reserve_keeps_from_its_band() {
 }
 
 #[test]
+fn a_queue_covering_every_priority_sizes_a_ticket_only_until_it_starves() {
+    use super::super::{step, Step};
+
+    let now = Instant::now();
+    for order in ["first-fit", "best-fit"] {
+        let limits =
+            json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }] });
+        let queues = json!([{
+            "size": 3, "timeout_ms": 1000, "starvation_threshold_ms": 100, "order": order
+        }]);
+        let engine = hosted(&queued(holding(stock("round_robin"), 1, limits, 3), queues));
+        let members = PublishedList::new(pool(1));
+        let lists = WorkerLists::Single(members.lent());
+        let placed = engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&[7; 60]),
+                ..Prompt::NONE
+            },
+            ..request(0, 0, None, lists)
+        });
+        let placed = placed.expect("60 of 100 tokens");
+        let document = engine.in_force();
+        let room = document.room("batch", MODEL, FIRST).expect("the admission");
+        let turn = Part {
+            tokens: 40,
+            uncached: 0,
+        };
+        assert!(Room::book(&room, turn, FIRST, Some(i32::MAX)));
+        let facts = RequestFacts {
+            model: MODEL,
+            prompt_tokens: 50,
+            ..RequestFacts::default()
+        };
+        let own = engine.under(&document);
+        let Step::Answer(Decision::Queue(queue)) =
+            step(own, &room, &facts, FIRST, None, None, now, true)
+        else {
+            panic!("the only worker has a turn out");
+        };
+        Room::unbook(&room, turn, FIRST);
+        let turned = |ms| {
+            engine
+                .tickets
+                .sweep(&*document, now + Duration::from_millis(ms));
+            engine.tickets.turned_for(queue.ticket, MODEL, FIRST)
+        };
+        assert_eq!([turned(99), turned(100)], [false, true], "{order}");
+        engine
+            .tickets
+            .give_up(queue.ticket, &*document, now + Duration::from_millis(100));
+        drop(placed);
+    }
+}
+
+#[test]
 fn a_rooms_look_says_what_its_booking_says_over_each_kind_of_load_limit() {
     let check = |term: &str, reserves: bool| {
         let load_limits = json!({ "single": [{ "limit": 1000, "metrics": [{ "name": term }] }] });
@@ -409,7 +464,7 @@ fn a_rooms_look_says_what_its_booking_says_over_each_kind_of_load_limit() {
         for (band, free) in [(-100, lower), (-5, 2)] {
             for out in 0..=free {
                 let looked = Room::candidate(&room, part, FIRST, band);
-                let booked = Room::book(&room, part, FIRST, band);
+                let booked = Room::book(&room, part, FIRST, Some(band));
                 let room_left = out < free;
                 assert_eq!(
                     (looked, booked),

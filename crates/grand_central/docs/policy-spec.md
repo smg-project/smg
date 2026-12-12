@@ -473,7 +473,7 @@ So requests that are picked and not yet sent stand on no worker's load, and `wou
 [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
 
 At a `share` under 1, and under `auto` in a host that states its count, a request that passes keeps its booking until its send, as under `enforce`.
-Requests that arrive together are then judged with each other's bookings.
+An arrival sees earlier picks, but requests that arrive before any pick can pass together.
 Such a spec pays what one that holds requests pays for each word of a lease and for a pair: [Cost](admission.md#cost) has the counts.
 The standalone service judges at the whole `share`, whatever the spec states: a controller judges each worker once for every gateway.
 
@@ -743,7 +743,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   Under `count-only` a request that finds no worker with capacity for its band is placed and counted `would-hold`.
 
 - An idle worker has capacity for every band.
-  No request is held at its arrival or at a turn because its size is over its band's mark.
+  A request may pass on arrival even when its size exceeds its band's mark.
 
 - Under a controller a band's mark is one number for the fleet.
   With no controller each gateway takes it inside its `share`.
@@ -760,8 +760,8 @@ A queue states what the scheduler keeps for the priorities it holds:
   Where none does, the order goes on without them.
   A starved turn that is taken up counts as `aged` among the tickets' ends.
 
-- A starved ticket is judged by each worker's whole ceiling: no `reserved_share` holds it back.
-  So a ticket that waits at its band's mark gets its turn once it is starved, where a worker stands under its whole ceiling.
+- A starved ticket uses each worker's whole ceiling.
+  It skips both the `reserved_share` of higher queues and the size check of `first-fit` or `best-fit`.
 
 - A queue that states no threshold does not age.
   A threshold stands under its queue's `timeout_ms`, since a ticket ends at that wait.

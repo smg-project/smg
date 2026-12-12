@@ -11,7 +11,10 @@ impl Room for LoadLimits {
         Self::holds(self, band)
     }
 
-    fn book(&self, part: Part, pools: u8, band: i32) -> bool {
+    fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+        let Some(band) = band else {
+            return Self::book(self, part, pools);
+        };
         let entries = self.entries();
         let part = Under {
             part,

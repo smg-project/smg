@@ -1,9 +1,5 @@
-//! The cases of a hold whose part follows the count of hosts that decide
-//! alone (`share: auto`): it keeps a booking from its start, takes one
-//! request a worker until a count is stated, and reads the count in force
-//! behind each turn, which it divides by on each worker. The share's rule
-//! holds under a count that moves: nothing placed is taken back, and a
-//! worker under its host's part takes the next request whatever its size.
+//! Under `share: auto` the gateway has one pass until the first host count.
+//! Later counts change its share of each worker without undoing any pick.
 
 use std::{
     sync::{atomic::Ordering::Relaxed, Arc},
