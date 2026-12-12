@@ -24,7 +24,7 @@ use crate::{
         counts::FetchFailure,
         monitor::{NativeLoads, WorkerMonitor, ENGINE_LOADS_ROUTE},
     },
-    worker::{WorkerSpec, WorkerType},
+    worker::{EngineDial, WorkerSpec, WorkerType},
     UNKNOWN_MODEL_ID,
 };
 
@@ -129,6 +129,7 @@ async fn vllm_fallback_width<H: WorkflowHost>(
     host: &H,
     url: &str,
     count: usize,
+    api_key: Option<&str>,
     policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<Option<usize>, String> {
     let check_guard = || {
@@ -138,10 +139,12 @@ async fn vllm_fallback_width<H: WorkflowHost>(
         Ok(())
     };
     check_guard()?;
+    // The worker's key rides the read, as on every call to the worker.
+    let dial = EngineDial::for_key(api_key);
     let read = async {
         let connection = host
             .engine_connector()
-            .connect_grpc(&grpc_base_url(url), RuntimeType::Vllm)
+            .connect_grpc_with(&grpc_base_url(url), RuntimeType::Vllm, &dial)
             .await?;
         check_guard()?;
         let loads = connection
@@ -272,6 +275,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                             host.as_ref(),
                             &config.url,
                             count,
+                            config.api_key.as_deref(),
                             policy_guard.as_ref(),
                         )
                         .await

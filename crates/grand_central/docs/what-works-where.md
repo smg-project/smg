@@ -99,8 +99,6 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 - Under the `epd` plan, a load limit of the encode pool that reads the tally of sends: a `sent.` name.
 - A plugin without code of your own: neither the gateway nor the controller loads one from a list.
 - A prefill-decode gateway with the `manual` policy on one side, where `--routing-key-override` places the other side.
-- Cache events from an engine that asks for an API key, without an engine connection of your own.
-  Neither the gateway nor the controller sends a key on a gRPC channel.
 - An `overload` block chosen by the request.
   This one is not planned.
 

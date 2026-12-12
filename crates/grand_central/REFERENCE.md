@@ -360,8 +360,8 @@ Each refusal that prints "is not in this build" has an item here.
   A controller does not hash a foreign host's text yet.
   It answers such a request `Busy`, as before.
 
-- Cache events from an engine that asks for a key.
-  A worker object's engine connection carries no key, so an engine that asks for a key gives the stock controller no stream.
+- Cache events from an engine that asks for a key, for a worker that a `RegisterWorker` call registered.
+  Such a worker's object connects with no key, so an engine that asks for one gives the stock controller no stream.
   Every replica of the stock controller opens a cache-event stream to each gRPC worker whose row asks for events and names a model.
   A row that a `RegisterWorker` call registered keeps its stream while the active document reads no index.
   A row the controller's discovery made states its word again behind each document applied later, and once more one check interval behind that.
@@ -376,10 +376,10 @@ Each refusal that prints "is not in this build" has an item here.
   Its row turns ready by its registration's connect signal, which a row whose policy turns probes off gets; with its probes on, nothing readies it yet.
   No field of a registration or of a worker object names a gateway yet, so the controller's doors refuse a worker of that wire.
 
-- A probe with a key, but for an HTTP worker the controller's discovery found: its probe carries the worker key of the controller's start.
+- A probe with a key, but for a worker the controller's discovery found: its probe carries the worker key of the controller's start, over HTTP and over gRPC.
   The probe of any other worker carries no API key.
   An HTTP worker's URL userinfo goes out as Basic authentication, as the HTTP client sends it for every call.
-  A gRPC worker's channel cuts the userinfo, so its probe carries no credential.
+  A gRPC worker's channel cuts the userinfo, so no credential of its URL goes out.
 
 - A worker's count of failed probes kept across a change of leader.
   A new leader counts from nothing, and no word on a standby's stream carries the count yet.

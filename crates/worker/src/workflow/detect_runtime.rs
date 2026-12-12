@@ -33,6 +33,7 @@ use crate::{
         basic::{ConnectionMode, RuntimeType},
         endpoint::{grpc_base_url, Endpoint},
     },
+    worker::EngineDial,
 };
 
 fn ensure_policy_current(policy_guard: Option<&PoolTlsPolicyGuard>) -> Result<(), String> {
@@ -44,6 +45,18 @@ fn ensure_policy_current(policy_guard: Option<&PoolTlsPolicyGuard>) -> Result<()
 
 // ─── gRPC runtime detection ────────────────────────────────────────────────
 
+/// [`detect_grpc_runtime_with`] with no key.
+#[cfg(test)]
+async fn detect_grpc_runtime(
+    connector: &dyn EngineConnector,
+    url: &str,
+    timeout_secs: u64,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
+) -> Result<RuntimeType, String> {
+    let dial = EngineDial::default();
+    detect_grpc_runtime_with(connector, url, timeout_secs, &dial, policy_guard).await
+}
+
 /// Detect a gRPC worker's runtime by asking each runtime's health service in
 /// turn, through `connector`, in the order of [`GRPC_DETECTION_ORDER`].
 ///
@@ -51,10 +64,14 @@ fn ensure_policy_current(policy_guard: Option<&PoolTlsPolicyGuard>) -> Result<()
 /// answer says about the engine: an engine still loading, or draining, is
 /// that runtime all the same. Whether the engine is healthy enough to admit
 /// is the connection-mode detection's question, asked before this step.
-async fn detect_grpc_runtime(
+///
+/// Each health call rides a connection made with `dial`, whose API key it
+/// carries.
+async fn detect_grpc_runtime_with(
     connector: &dyn EngineConnector,
     url: &str,
     timeout_secs: u64,
+    dial: &EngineDial,
     policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<RuntimeType, String> {
     let grpc_url = grpc_base_url(url);
@@ -62,9 +79,15 @@ async fn detect_grpc_runtime(
 
     for runtime in GRPC_DETECTION_ORDER {
         ensure_policy_current(policy_guard)?;
-        match grpc_health_answer_guarded(connector, &grpc_url, timeout_secs, runtime, policy_guard)
-            .await
-        {
+        let answer = grpc_health_answer_guarded(
+            connector,
+            &grpc_url,
+            timeout_secs,
+            runtime,
+            dial,
+            policy_guard,
+        );
+        match answer.await {
             Ok(_) => return Ok(runtime),
             Err(error) if error.contains(POOL_TLS_SUPERSEDED) => return Err(error),
             Err(error) => errors.push(format!("{runtime}: {error}")),
@@ -370,10 +393,12 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             ConnectionMode::Grpc => {
                 let policy_guard = context.data.check_pool_tls_guard(DETECT_RUNTIME_STEP)?;
                 let connector = host.engine_connector();
-                detect_grpc_runtime(
+                let dial = EngineDial::for_key(config.api_key.as_deref());
+                detect_grpc_runtime_with(
                     connector.as_ref(),
                     &config.url,
                     timeout,
+                    &dial,
                     policy_guard.as_ref(),
                 )
                 .await

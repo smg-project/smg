@@ -44,10 +44,11 @@ use std::{
 
 use h2::{client, Reason, RecvStream, SendStream};
 use http_body::Frame;
+use smg_worker::worker::EngineDial;
 use tonic::{
     codegen::{
         http::{
-            header::{HeaderName, HeaderValue, USER_AGENT},
+            header::{HeaderName, HeaderValue, AUTHORIZATION, USER_AGENT},
             uri::{Authority, Uri},
             Request, Response, Version,
         },
@@ -141,6 +142,9 @@ impl Service<Request<tonic::body::Body>> for Channel {
             .headers
             .entry(USER_AGENT)
             .or_insert(HeaderValue::from_static(USER_AGENT_VALUE));
+        if let Some(authorization) = &self.shared.authorization {
+            parts.headers.insert(AUTHORIZATION, authorization.clone());
+        }
         let request = Request::from_parts(parts, ());
         let ended = body.is_end_stream();
         let shared = Arc::clone(&self.shared);
@@ -180,7 +184,21 @@ pub async fn connect_channel_with_timeout(
     endpoint: &str,
     connect_timeout: Duration,
 ) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
-    let channel = Channel::unconnected(endpoint, connect_timeout)?;
+    connect_channel_with(endpoint, connect_timeout, &EngineDial::default()).await
+}
+
+/// Same as [`connect_channel_with_timeout`], with what the dial brings
+/// beside the address: a worker's API key in `dial` rides every call of the
+/// channel as `authorization: Bearer KEY`, the header made once here
+/// ([`EngineDial::with_api_key`] keeps no key that is empty or that a header
+/// cannot carry). A key that is no valid header value all the same is
+/// refused before the dial, in words that hold no part of it.
+pub async fn connect_channel_with(
+    endpoint: &str,
+    connect_timeout: Duration,
+    dial: &EngineDial,
+) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
+    let channel = Channel::unconnected_with(endpoint, connect_timeout, dial)?;
     channel.shared.dial().await?;
     Ok(channel)
 }
@@ -264,6 +282,12 @@ pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
 struct Shared {
     /// The `http://` origin: the scheme and authority of every call's URI.
     origin: Uri,
+    /// The worker's API key as every call's `authorization` header, made
+    /// once and marked sensitive (HPACK never indexes it, and its debug
+    /// form holds no part of it); `None` for a worker that states no key.
+    /// It replaces an `authorization` a call's own metadata carries: the
+    /// worker's key is the channel's.
+    authorization: Option<HeaderValue>,
     connect_timeout: Duration,
     /// The connection the clones share: the latest dial's, `None` before
     /// the first.
@@ -281,11 +305,24 @@ struct Shared {
 
 impl Channel {
     /// A channel to `endpoint` that dials on its first call.
+    #[cfg(test)]
     pub(crate) fn unconnected(endpoint: &str, connect_timeout: Duration) -> Result<Self, BoxError> {
+        Self::unconnected_with(endpoint, connect_timeout, &EngineDial::default())
+    }
+
+    /// A channel to `endpoint` that dials on its first call, every call
+    /// carrying the API key of `dial`.
+    pub(crate) fn unconnected_with(
+        endpoint: &str,
+        connect_timeout: Duration,
+        dial: &EngineDial,
+    ) -> Result<Self, BoxError> {
         let origin = origin_of(endpoint)?;
+        let authorization = dial.api_key().map(bearer).transpose()?;
         Ok(Self {
             shared: Arc::new(Shared {
                 origin,
+                authorization,
                 connect_timeout,
                 live: Mutex::new(None),
                 dial: tokio::sync::Mutex::new(None),
@@ -337,6 +374,20 @@ fn origin_of(endpoint: &str) -> Result<Uri, BoxError> {
     let mut parts = origin.into_parts();
     parts.authority = Some(host_port);
     Ok(Uri::from_parts(parts)?)
+}
+
+/// `key` as an `authorization` header value, `Bearer KEY`, as an HTTP
+/// worker's key goes on every request to it, marked sensitive. The error
+/// names no part of the key.
+fn bearer(key: &str) -> Result<HeaderValue, BoxError> {
+    const INVALID: &str = "the worker's API key is not a valid header value";
+    // A field value ends in no space or tab (RFC 9113 8.2.1).
+    if key.ends_with([' ', '\t']) {
+        return Err(INVALID.into());
+    }
+    let mut value = HeaderValue::try_from(format!("Bearer {key}")).map_err(|_| INVALID)?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 /// What the diagnostics call `origin`'s peer: host and port, never the

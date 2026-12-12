@@ -23,6 +23,7 @@ use crate::{
         basic::RuntimeType,
         endpoint::{strip_protocol, strip_scheme, Endpoint},
     },
+    worker::EngineDial,
 };
 
 /// The scheme `url` starts with, lowercased: a word of scheme characters
@@ -126,7 +127,7 @@ pub async fn try_http_reachable(
 /// states one. The key is sent as a bearer token, as on every later request
 /// to the worker, so an engine whose health route asks for the key answers
 /// the check. The error names the status and no part of the request.
-pub(super) async fn http_reachable_with(
+pub async fn http_reachable_with(
     url: &str,
     timeout_secs: u64,
     client: &Client,
@@ -169,20 +170,24 @@ pub async fn grpc_health_answer(
     timeout_secs: u64,
     runtime: RuntimeType,
 ) -> Result<HealthAnswer, String> {
-    grpc_health_answer_guarded(connector, grpc_url, timeout_secs, runtime, None).await
+    let dial = EngineDial::default();
+    grpc_health_answer_guarded(connector, grpc_url, timeout_secs, runtime, &dial, None).await
 }
 
+/// [`grpc_health_answer`] over a connection made with `dial`, whose API key
+/// rides the call, under the pool's TLS policy where `policy_guard` holds one.
 pub(super) async fn grpc_health_answer_guarded(
     connector: &dyn EngineConnector,
     grpc_url: &str,
     timeout_secs: u64,
     runtime: RuntimeType,
+    dial: &EngineDial,
     policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<HealthAnswer, String> {
     if policy_guard.is_some_and(|guard| !guard.is_current()) {
         return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
     }
-    let connect_future = connector.connect_grpc(grpc_url, runtime);
+    let connect_future = connector.connect_grpc_with(grpc_url, runtime, dial);
     let connection = tokio::time::timeout(Duration::from_secs(timeout_secs), connect_future)
         .await
         .map_err(|_| "gRPC connection timeout".to_string())?
@@ -212,11 +217,18 @@ async fn do_grpc_health_check(
     grpc_url: &str,
     timeout_secs: u64,
     runtime: RuntimeType,
+    dial: &EngineDial,
     policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<(), String> {
-    let response =
-        grpc_health_answer_guarded(connector, grpc_url, timeout_secs, runtime, policy_guard)
-            .await?;
+    let response = grpc_health_answer_guarded(
+        connector,
+        grpc_url,
+        timeout_secs,
+        runtime,
+        dial,
+        policy_guard,
+    )
+    .await?;
     if !response.healthy {
         return Err(not_healthy_error(&response.message));
     }
@@ -310,13 +322,27 @@ pub async fn try_grpc_reachable(
     url: &str,
     timeout_secs: u64,
 ) -> Result<(), String> {
-    try_grpc_reachable_guarded(connector, url, timeout_secs, None).await
+    try_grpc_reachable_with(connector, url, timeout_secs, &EngineDial::default()).await
+}
+
+/// [`try_grpc_reachable`] with what the dial brings beside the address: the
+/// worker's API key rides each health call, as on every later call to the
+/// worker, so an engine that asks for the key answers the check. The
+/// transport probe asks the server nothing and sends no key.
+pub async fn try_grpc_reachable_with(
+    connector: &dyn EngineConnector,
+    url: &str,
+    timeout_secs: u64,
+    dial: &EngineDial,
+) -> Result<(), String> {
+    try_grpc_reachable_guarded(connector, url, timeout_secs, dial, None).await
 }
 
 pub(super) async fn try_grpc_reachable_guarded(
     connector: &dyn EngineConnector,
     url: &str,
     timeout_secs: u64,
+    dial: &EngineDial,
     policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<(), String> {
     let grpc_url = grpc_reachable_url(url)?;
@@ -337,8 +363,15 @@ pub(super) async fn try_grpc_reachable_guarded(
             checks.push(async move {
                 (
                     index,
-                    do_grpc_health_check(connector, grpc_url, timeout_secs, runtime, policy_guard)
-                        .await,
+                    do_grpc_health_check(
+                        connector,
+                        grpc_url,
+                        timeout_secs,
+                        runtime,
+                        dial,
+                        policy_guard,
+                    )
+                    .await,
                 )
             });
         }

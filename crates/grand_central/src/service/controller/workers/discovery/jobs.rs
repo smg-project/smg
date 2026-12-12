@@ -58,7 +58,7 @@ use smg_worker::{
     settings::{
         RegistrationSettings, RetryConfig, UnhealthyRemovalScope, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
-    worker::{ConnectionMode, HealthCheckConfig, WorkerSpec},
+    worker::{ConnectionMode, EngineDial, HealthCheckConfig, WorkerSpec},
     workflow::{
         discover_engine_labels_guarded, find_workers_by_url, require_host, RegistrationGates,
         WorkerKind, WorkerRegistrationWorkflowData, WorkerRemovalRequest,
@@ -213,7 +213,7 @@ impl StepExecutor<Registration> for ConfirmEngineRead {
                     // as it was read, as before.
                     let absent = !behind
                         && mode == ConnectionMode::Grpc
-                        && implements_no_model_info(connector.as_ref(), url, &runtime).await;
+                        && implements_no_model_info(connector.as_ref(), url, &runtime, key).await;
                     if absent {
                         Ok(None)
                     } else {
@@ -256,16 +256,21 @@ impl StepExecutor<Registration> for ConfirmEngineRead {
 /// fails on that status for model info, where its own page calls the
 /// status tolerated, so the step asks the engine's connection itself.
 /// Any other answer reads as an engine that has the call, and so does an
-/// engine that is not reached.
+/// engine that is not reached. The worker's key, where it states one,
+/// rides the call, as on every call to the worker.
 async fn implements_no_model_info(
     connector: &dyn EngineConnector,
     url: &str,
     runtime: &str,
+    key: Option<&str>,
 ) -> bool {
     let Ok(runtime) = runtime.parse::<RuntimeType>() else {
         return false;
     };
-    let Ok(engine) = connector.connect_grpc(&grpc_base_url(url), runtime).await else {
+    let dial = EngineDial::for_key(key);
+    let grpc_url = grpc_base_url(url);
+    let connected = connector.connect_grpc_with(&grpc_url, runtime, &dial);
+    let Ok(engine) = connected.await else {
         return false;
     };
     let answer = engine.model_labels().await;

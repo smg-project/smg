@@ -25,6 +25,7 @@ use crate::{
         sampling_defaults::{SamplingDefaults, DEFAULT_SAMPLING_PARAMS_LABEL},
     },
     labels::flat_labels,
+    worker::EngineDial,
 };
 
 /// Per-request deadline for metadata fetches.
@@ -248,7 +249,8 @@ pub async fn discover_engine_labels_guarded(
             Ok((labels, None))
         }
         ConnectionMode::Grpc => {
-            fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, policy_guard)
+            let dial = EngineDial::for_key(api_key);
+            fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, &dial, policy_guard)
                 .await
                 .map(|(labels, runtime)| (labels, Some(runtime)))
         }
@@ -447,14 +449,18 @@ pub(super) async fn fetch_grpc_metadata(
     runtime_type: &str,
     strict: bool,
 ) -> Result<(HashMap<String, String>, String), String> {
-    fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, None).await
+    let dial = EngineDial::default();
+    fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, &dial, None).await
 }
 
+/// [`fetch_grpc_metadata`] over a connection made with `dial`, whose API key
+/// rides each read, under the pool's TLS policy where `policy_guard` holds one.
 pub(super) async fn fetch_grpc_metadata_guarded(
     connector: &dyn EngineConnector,
     url: &str,
     runtime_type: &str,
     strict: bool,
+    dial: &EngineDial,
     policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<(HashMap<String, String>, String), String> {
     check_metadata_policy(policy_guard)?;
@@ -464,7 +470,7 @@ pub(super) async fn fetch_grpc_metadata_guarded(
         .parse()
         .map_err(|_| format!("Failed to connect to gRPC: Unknown runtime type: {runtime_type}"))?;
     let connection = connector
-        .connect_grpc(&grpc_url, runtime)
+        .connect_grpc_with(&grpc_url, runtime, dial)
         .await
         .map_err(|e| format!("Failed to connect to gRPC: {e}"))?;
 

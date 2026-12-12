@@ -13,7 +13,10 @@ use super::{
     registration::DISCOVER_METADATA_STEP,
     runtimes::DEFAULT_RUNTIME,
 };
-use crate::identity::{basic::ConnectionMode, endpoint::Endpoint};
+use crate::{
+    identity::{basic::ConnectionMode, endpoint::Endpoint},
+    worker::EngineDial,
+};
 
 /// Reads what a local worker's engine reports about itself into
 /// `discovered_labels`, over HTTP or gRPC. A read that fails leaves the
@@ -86,11 +89,13 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                     .as_deref()
                     .unwrap_or(&config_runtime);
                 let connector = require_host(context.data.host.as_ref())?.engine_connector();
+                let dial = EngineDial::for_key(config.api_key.as_deref());
                 fetch_grpc_metadata_guarded(
                     connector.as_ref(),
                     &config.url,
                     runtime_type,
                     false,
+                    &dial,
                     policy_guard.as_ref(),
                 )
                 .await

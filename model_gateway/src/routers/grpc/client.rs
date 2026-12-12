@@ -15,7 +15,7 @@ use smg_grpc_client::{
     MlxEngineClient, OutputConstraint, SglangGenerateRequestOptions, SglangSchedulerClient,
     TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
 };
-use smg_worker::identity::basic::RuntimeType;
+use smg_worker::{identity::basic::RuntimeType, worker::EngineDial};
 
 use crate::{
     observability::otel_trace::OtelTraceInjector,
@@ -108,25 +108,35 @@ impl GrpcClient {
         url: &str,
         runtime_type: &str,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::connect_with(url, runtime_type, &EngineDial::default()).await
+    }
+
+    /// [`Self::connect`] over a channel that sends the worker's API key of
+    /// `dial` on every call.
+    pub async fn connect_with(
+        url: &str,
+        runtime_type: &str,
+        dial: &EngineDial,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         // Every RPC carries the current span's W3C trace context in its
         // metadata, so the engine side can continue the gateway's trace (a
         // no-op while tracing is off).
-        let trace_injector: BoxedTraceInjector = Arc::new(OtelTraceInjector);
+        let traces: BoxedTraceInjector = Arc::new(OtelTraceInjector);
         match runtime_type {
             "sglang" => Ok(Self::Sglang(
-                SglangSchedulerClient::connect_with_trace_injector(url, trace_injector).await?,
+                SglangSchedulerClient::connect_with(url, traces, dial).await?,
             )),
             "vllm" => Ok(Self::Vllm(
-                VllmEngineClient::connect_with_trace_injector(url, trace_injector).await?,
+                VllmEngineClient::connect_with(url, traces, dial).await?,
             )),
             "trtllm" | "tensorrt-llm" => Ok(Self::Trtllm(
-                TrtllmServiceClient::connect_with_trace_injector(url, trace_injector).await?,
+                TrtllmServiceClient::connect_with(url, traces, dial).await?,
             )),
             "mlx" => Ok(Self::Mlx(
-                MlxEngineClient::connect_with_trace_injector(url, trace_injector).await?,
+                MlxEngineClient::connect_with(url, traces, dial).await?,
             )),
             "tokenspeed" => Ok(Self::TokenSpeed(
-                TokenSpeedSchedulerClient::connect_with_trace_injector(url, trace_injector).await?,
+                TokenSpeedSchedulerClient::connect_with(url, traces, dial).await?,
             )),
             _ => Err(format!("Unknown runtime type: {runtime_type}").into()),
         }
