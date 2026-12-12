@@ -271,6 +271,11 @@ impl Pixels {
         })
     }
 
+    /// Padding is zero in the float reference, even if zero pixels are normalized.
+    fn emits_pixel_bytes(&self) -> bool {
+        self.lut.iter().all(|channel| channel[0].to_bits() == 0)
+    }
+
     /// Whether the three channels map a byte to one value (the released
     /// checkpoints: a rescale and no normalization), so a patch row's
     /// interleaved RGB bytes convert as one run of one channel.
@@ -408,11 +413,12 @@ impl Layout {
 /// then the zero padding to `max_patches * patch_pixels` values, onto
 /// `values`, and its `max_patches * 2` positions onto `positions`; the
 /// soft-token count.
-fn encode<F: RgbSource>(
+fn encode<F: RgbSource, T: Copy + Default>(
     frame: &F,
     params: Params,
     pixels: &Pixels,
-    values: &mut Vec<f32>,
+    append_row: &impl Fn(&mut Vec<T>, &[u8]),
+    values: &mut Vec<T>,
     positions: &mut Vec<i64>,
 ) -> Result<usize, TransformError> {
     let (source_w, source_h) = frame.dimensions();
@@ -421,7 +427,6 @@ fn encode<F: RgbSource>(
     let patch_pixels = params.patch_pixels();
     let end = values.len() + params.max_patches() * patch_pixels;
     let data = layout.pixels(frame.rgb()?, source_w, source_h, pixels.filter)?;
-    let lut = &pixels.lut;
     let row_bytes = layout.width * CHANNELS;
     for patch_y in 0..layout.grid_h {
         for patch_x in 0..layout.grid_w {
@@ -431,15 +436,11 @@ fn encode<F: RgbSource>(
                 let source =
                     (patch_y * params.patch + dy) * row_bytes + patch_x * params.patch * CHANNELS;
                 let row = &data[source..source + params.patch * CHANNELS];
-                values.extend(
-                    row.iter()
-                        .zip(lut.iter().cycle())
-                        .map(|(value, lut)| lut[*value as usize]),
-                );
+                append_row(values, row);
             }
         }
     }
-    values.resize(end, 0.0);
+    values.resize(end, T::default());
     let start = positions.len();
     positions.resize(start + params.max_patches() * 2, 0);
     layout.write_positions(&mut positions[start..]);
@@ -486,11 +487,13 @@ fn encode_wire<F: RgbSource>(
 }
 
 /// Encode a batch of images or frames along the first dimension.
-fn stack<'a, F: RgbSource + 'a>(
+fn stack<'a, F: RgbSource + 'a, T: Copy + Default>(
     frames: impl ExactSizeIterator<Item = &'a F>,
     params: Params,
     pixels: &Pixels,
-) -> Result<(Array3<f32>, ModelSpecificValue, Vec<usize>), TransformError> {
+    append_row: impl Fn(&mut Vec<T>, &[u8]),
+    reserve: impl FnOnce(usize) -> Result<Vec<T>, TransformError>,
+) -> Result<(Array3<T>, ModelSpecificValue, Vec<usize>), TransformError> {
     let count = frames.len();
     let (max_patches, patch_pixels) = (params.max_patches(), params.patch_pixels());
     // Every frame encodes straight into the batch, each element written once
@@ -504,12 +507,19 @@ fn stack<'a, F: RgbSource + 'a>(
         .ok_or_else(|| {
             TransformError::ReserveRefused("Gemma 4 patch batch size overflow".into())
         })?;
-    // From the thread's float pool, where the tensor a sent request wrote out
-    // went back.
-    let mut values = scratch::try_take_f32_cap(elements).map_err(refused)?;
+    let mut values = reserve(elements)?;
     let mut positions = Vec::with_capacity(count * max_patches * 2);
     let tokens = frames
-        .map(|frame| encode(frame, params, pixels, &mut values, &mut positions))
+        .map(|frame| {
+            encode(
+                frame,
+                params,
+                pixels,
+                &append_row,
+                &mut values,
+                &mut positions,
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let tensor = Array3::from_shape_vec((count, max_patches, patch_pixels), values)
         .map_err(|error| shape(format!("failed to build Gemma 4 patches: {error}")))?;
@@ -518,6 +528,42 @@ fn stack<'a, F: RgbSource + 'a>(
         shape: vec![count, max_patches, 2],
     };
     Ok((tensor, positions, tokens))
+}
+
+fn append_lut_row(lut: &[[f32; 256]; 3], values: &mut Vec<f32>, row: &[u8]) {
+    values.extend(
+        row.iter()
+            .zip(lut.iter().cycle())
+            .map(|(value, lut)| lut[*value as usize]),
+    );
+}
+
+fn encode_batch<'a, F: RgbSource + 'a>(
+    frames: impl ExactSizeIterator<Item = &'a F>,
+    params: Params,
+    pixels: &Pixels,
+) -> Result<(EncoderInput, ModelSpecificValue, Vec<usize>), TransformError> {
+    if pixels.emits_pixel_bytes() {
+        let (patches, positions, tokens) = stack(
+            frames,
+            params,
+            pixels,
+            |values: &mut Vec<u8>, row| values.extend_from_slice(row),
+            |elements| buffer_pool::take_empty(elements).map_err(refused),
+        )?;
+        Ok((EncoderInput::bytes(patches, pixels.norm), positions, tokens))
+    } else {
+        // From the thread's float pool, where the tensor a sent request wrote out
+        // went back.
+        let (patches, positions, tokens) = stack(
+            frames,
+            params,
+            pixels,
+            |values: &mut Vec<f32>, row| append_lut_row(&pixels.lut, values, row),
+            |elements| scratch::try_take_f32_cap(elements).map_err(refused),
+        )?;
+        Ok((patches.into(), positions, tokens))
+    }
 }
 
 fn preprocess_video_frames<F: RgbSource>(
@@ -533,7 +579,7 @@ fn preprocess_video_frames<F: RgbSource>(
     {
         return Err(shape("Gemma 4 video frames must have identical dimensions"));
     }
-    let (tensor, positions, tokens) = stack(frames.iter(), params, pixels)?;
+    let (tensor, positions, tokens) = encode_batch(frames.iter(), params, pixels)?;
     Ok(
         PreprocessedEncoderInputs::new(tensor, vec![tokens.iter().sum()], vec![(width, height)])
             .with_extra("pixel_position_ids_videos", positions)
@@ -711,6 +757,10 @@ impl VisionPreProcessor for Gemma4Processor {
         params.max_patches().checked_mul(params.patch_pixels())
     }
 
+    fn emits_pixel_bytes(&self) -> bool {
+        self.pixels.emits_pixel_bytes()
+    }
+
     fn default_mean(&self) -> [f64; 3] {
         [0.0, 0.0, 0.0]
     }
@@ -725,7 +775,8 @@ impl VisionPreProcessor for Gemma4Processor {
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(images)?;
         let params = self.params_for(Modality::Image)?;
-        let (tensor, positions, tokens) = stack(images.iter().copied(), params, &self.pixels)?;
+        let (tensor, positions, tokens) =
+            encode_batch(images.iter().copied(), params, &self.pixels)?;
         let sizes = images
             .iter()
             .copied()
@@ -736,7 +787,7 @@ impl VisionPreProcessor for Gemma4Processor {
     }
 
     /// The image batch written once in `dtype` through the crate's writer.
-    /// `None` for the `uint8` wire (the processor emits floats) and for a
+    /// `None` for the `uint8` wire (served by `preprocess`) and for a
     /// normalization whose channels differ (the interleaved rows cannot
     /// convert as one run; the two-pass path serves).
     fn preprocess_wire(
@@ -955,7 +1006,15 @@ mod tests {
             ..Pixels::from_config(&image_config()).unwrap()
         };
         let (mut values, mut positions) = (Vec::new(), Vec::new());
-        let tokens = encode(&frame, params, &pipeline, &mut values, &mut positions).unwrap();
+        let tokens = encode(
+            &frame,
+            params,
+            &pipeline,
+            &|values, row| append_lut_row(&pipeline.lut, values, row),
+            &mut values,
+            &mut positions,
+        )
+        .unwrap();
         let (patch, patch_pixels) = (params.patch, params.patch_pixels());
         let (grid_w, grid_h) = (width / patch, height / patch);
         let mut expected = vec![0.0_f32; params.max_patches() * patch_pixels];
@@ -995,6 +1054,79 @@ mod tests {
         // 1056x576 -> 66 x 36 = 2376 patches; the rest is padding.
         assert_eq!(values[[1, 2375, 0]], 4.0 * (1.0_f32 / 255.0));
         assert_eq!(values[[1, 2376, 0]], 0.0);
+    }
+
+    #[test]
+    fn image_and_video_can_send_unscaled_bytes_with_zero_padded_patches() {
+        let frame = solid(320, 240, [9, 37, 241]);
+        for (modality, defaults, position_key) in [
+            (Modality::Image, image_config(), "pixel_position_ids"),
+            (Modality::Video, video_config(), "pixel_position_ids_videos"),
+        ] {
+            let config = PreProcessorConfig {
+                do_rescale: Some(false),
+                do_normalize: Some(false),
+                ..defaults.clone()
+            };
+            let processor = Gemma4Processor::from_config_for(&config, modality).unwrap();
+            let baseline = Gemma4Processor::from_config_for(&defaults, modality).unwrap();
+            let run = |p: &Gemma4Processor| {
+                match modality {
+                    Modality::Image => p.preprocess(&[&frame]),
+                    _ => p.preprocess_video(
+                        std::slice::from_ref(&frame),
+                        &VideoClipOptions::sampled_at(2.0),
+                    ),
+                }
+                .unwrap()
+            };
+            let (raw, baseline) = (run(&processor), run(&baseline));
+            assert!(processor.emits_pixel_bytes());
+            assert_eq!(raw.feature_token_counts, baseline.feature_token_counts);
+            assert_eq!(raw.encoder_input.shape(), baseline.encoder_input.shape());
+            assert!(matches!(baseline.encoder_input, EncoderInput::U8 { .. }));
+            assert_eq!(raw.encoder_input.pixel_norm(), Some(PixelNorm::identity(1)));
+            let EncoderInput::U8 { patches, .. } = raw.encoder_input else {
+                panic!("expected raw Gemma pixels");
+            };
+            let ModelSpecificValue::IntTensor {
+                data: positions, ..
+            } = &raw.model_specific[position_key]
+            else {
+                panic!("expected patch positions");
+            };
+            let patches = patches.as_slice().unwrap();
+            let patches = patches.as_chunks::<768>().0;
+            for (patch, &position) in patches.iter().zip(positions.as_chunks::<2>().0) {
+                let expected = if position == [-1, -1] {
+                    [0; 3]
+                } else {
+                    [9, 37, 241]
+                };
+                assert!(patch
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == expected));
+            }
+        }
+    }
+
+    #[test]
+    fn float_padding_is_zero_even_when_normalized_black_is_nonzero() {
+        let config = PreProcessorConfig {
+            do_resize: Some(false),
+            do_normalize: Some(true),
+            image_mean: Some(vec![0.5; 3]),
+            ..image_config()
+        };
+        let processor = Gemma4Processor::from_config_for(&config, Modality::Image).unwrap();
+        let output = processor.preprocess(&[&solid(48, 48, [0; 3])]).unwrap();
+        assert!(!processor.emits_pixel_bytes());
+        assert!(matches!(output.encoder_input, EncoderInput::F32(_)));
+        let float = output.encoder_input.as_f32();
+        assert_eq!(float[[0, 0, 0]], -0.5);
+        assert_eq!(float[[0, 9, 0]].to_bits(), 0);
     }
 
     #[test]

@@ -716,13 +716,10 @@ const VIDEO_LARGE: usize = 4;
 
 /// A Gemma 4 clip writes every frame straight into the one patch tensor of the clip:
 /// four frames already at the size of the resize rule take no resize, and the one large
-/// buffer the clip allocates is that tensor, with no float buffer a frame beside it.
+/// buffer the clip allocates is that tensor, with no per-frame buffer beside it.
 #[test]
 fn a_gemma4_clip_writes_its_frames_into_one_tensor() {
     let _window = window();
-    let processor =
-        Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
-            .expect("video processor");
     let clip = VideoClipOptions::sampled_at(2.0);
     // 384 x 384 holds 576 patches of the 630 the video budget allows: the rule keeps it.
     let (side, frames) = (384_usize, 4);
@@ -738,13 +735,35 @@ fn a_gemma4_clip_writes_its_frames_into_one_tensor() {
             data,
         })
         .collect();
-    let (inputs, count) = counted(|| processor.preprocess_video_rgb(&views, &clip).expect("clip"));
-    let tensor = size_of_val(floats(&inputs));
-    assert_eq!(count.large, 1, "the clip tensor alone: {count:?}");
-    assert!(
-        count.bytes < tensor + tensor / 8,
-        "{count:?} for a tensor of {tensor} bytes"
-    );
+    let default_processor =
+        Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+            .expect("video processor");
+    let float_processor = Gemma4Processor::from_config_for(
+        &PreProcessorConfig {
+            do_normalize: Some(true),
+            image_mean: Some(vec![0.5; 3]),
+            ..PreProcessorConfig::default()
+        },
+        Modality::Video,
+    )
+    .expect("float video processor");
+    for (label, processor) in [("bytes", &default_processor), ("floats", &float_processor)] {
+        empty_the_float_shelf();
+        let (inputs, count) =
+            counted(|| processor.preprocess_video_rgb(&views, &clip).expect("clip"));
+        let tensor = match &inputs.encoder_input {
+            EncoderInput::U8 { patches, .. } => {
+                size_of_val(patches.as_slice().expect("contiguous byte patches"))
+            }
+            EncoderInput::F32(array) => size_of_val(array.as_slice().expect("contiguous floats")),
+            other => panic!("{label}: unexpected encoder input {other:?}"),
+        };
+        assert_eq!(count.large, 1, "{label}: the clip tensor alone: {count:?}");
+        assert!(
+            count.bytes < tensor + tensor / 8,
+            "{label}: {count:?} for a tensor of {tensor} bytes"
+        );
+    }
 }
 
 /// The Inkling processor's rescaled path walks the resized image where the resize left it:
@@ -926,7 +945,15 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
     })));
     let step3 = Step3VLProcessor::new();
     let deepseek = DeepseekV41Processor::new();
-    let gemma4 = Gemma4Processor::new();
+    let gemma4 = Gemma4Processor::from_config_for(
+        &PreProcessorConfig {
+            do_normalize: Some(true),
+            image_mean: Some(vec![0.5; 3]),
+            ..PreProcessorConfig::default()
+        },
+        Modality::Image,
+    )
+    .expect("float gemma4 processor");
     let inkling = InklingImageProcessor::new();
     let inkling2 = Inkling2ImageProcessor::new();
     let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
@@ -1410,7 +1437,6 @@ fn a_float_tensor_s_float32_wire_is_the_tensor_s_own_storage() {
 
 /// Empties the float pool's shelf by the call a host makes on a period: the second call
 /// in a row frees what the first set aside (the buffer pool's idle buffers with it).
-#[cfg(target_endian = "little")]
 fn empty_the_float_shelf() -> usize {
     buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet()
 }
@@ -1578,6 +1604,127 @@ fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
     assert!(
         failures.is_empty(),
         "a byte batch does not take the storage a sent tensor returned:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Default `Gemma4Processor` emits `EncoderInput::U8` for images and video and
+/// takes its byte tensor from `buffer_pool`: behind a sent request that
+/// recycled a different image/clip, a call allocates one buffer less (the
+/// tensor's pool class) and overwrites every byte including the zero padding.
+#[test]
+fn a_default_gemma4_call_takes_the_byte_tensor_storage_a_sent_request_returned() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let image_processor = Gemma4Processor::new();
+    let video_processor =
+        Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+            .expect("default video processor");
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    }));
+    let other_image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+        image::Rgb([
+            255 - (x % 256) as u8,
+            255 - (y % 256) as u8,
+            255 - ((x + y) % 256) as u8,
+        ])
+    }));
+    let (side, frame_count) = (384_usize, 4);
+    let frame_bytes = side * side * 3;
+    let video_data: Vec<u8> = (0..frame_bytes * frame_count)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let other_video_data: Vec<u8> = (0..frame_bytes * frame_count)
+        .map(|i| 255 - (i % 251) as u8)
+        .collect();
+    let views: Vec<RgbFrameRef<'_>> = video_data
+        .chunks_exact(frame_bytes)
+        .map(|data| RgbFrameRef {
+            width: side as u32,
+            height: side as u32,
+            data,
+        })
+        .collect();
+    let other_views: Vec<RgbFrameRef<'_>> = other_video_data
+        .chunks_exact(frame_bytes)
+        .map(|data| RgbFrameRef {
+            width: side as u32,
+            height: side as u32,
+            data,
+        })
+        .collect();
+    let clip = VideoClipOptions::sampled_at(2.0);
+
+    type Road<'a> = (
+        &'a str,
+        Box<dyn Fn() -> PreprocessedEncoderInputs + 'a>,
+        Box<dyn Fn() -> PreprocessedEncoderInputs + 'a>,
+    );
+    let roads: [Road<'_>; 2] = [
+        (
+            "gemma4 default image",
+            Box::new(|| image_processor.preprocess(&[&image]).expect("preprocess")),
+            Box::new(|| {
+                image_processor
+                    .preprocess(&[&other_image])
+                    .expect("preprocess")
+            }),
+        ),
+        (
+            "gemma4 default video",
+            Box::new(|| {
+                video_processor
+                    .preprocess_video_rgb(&views, &clip)
+                    .expect("preprocess video")
+            }),
+            Box::new(|| {
+                video_processor
+                    .preprocess_video_rgb(&other_views, &clip)
+                    .expect("preprocess video")
+            }),
+        ),
+    ];
+    let mut failures = Vec::new();
+    println!("road | tensor bytes | calls, bytes with the storage | calls, bytes without it");
+    for (road, run, run_other) in &roads {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let values = pixel_bytes(&run()).to_vec();
+        let tensor = values.len();
+        let kept = buffer_pool::allocation_capacity(tensor);
+        assert!(
+            tensor >= buffer_pool::SMALLEST,
+            "{road}: tensor of {tensor} bytes must sit in the buffer pool"
+        );
+        // Recycle storage that held different bytes, so any unwritten byte shows.
+        sent(run_other());
+        let (second, with) = counted(run);
+        let same = pixel_bytes(&second) == values.as_slice();
+        // `second` holds the storage until it drops: the third call finds none.
+        let (third, without) = counted(run);
+        drop((second, third));
+        println!(
+            "{road} | {tensor} | {}, {} | {}, {}",
+            with.calls, with.bytes, without.calls, without.bytes
+        );
+        if !same {
+            failures.push(format!("{road}: the bytes differ on the storage it took"));
+        }
+        if (without.calls, without.bytes) != (with.calls + 1, with.bytes + kept) {
+            failures.push(format!(
+                "{road}: {} calls and {} bytes with the returned storage, {} and {} without: \
+                 the difference is not the tensor's one buffer of {kept} bytes",
+                with.calls, with.bytes, without.calls, without.bytes
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "default Gemma 4 does not reuse the byte tensor storage a sent request returned:\n{}",
         failures.join("\n")
     );
 }

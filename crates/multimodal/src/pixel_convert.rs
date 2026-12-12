@@ -42,6 +42,25 @@ use self::avx2 as vector;
 use self::neon as vector;
 use crate::encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, PixelNorm};
 
+/// Minimum per-channel block length for per-block SIMD dispatch when the three
+/// channels differ. Shorter blocks pay per-block vector setup and tail work
+/// and run faster through the scalar table lookup.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const MIN_VECTOR_BLOCK: usize = 16;
+
+/// Whether all three channels share the exact same normalization parameters
+/// (by bit pattern, so `-0.0` vs `+0.0` and NaNs stay distinct).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn uniform_channels(norm: &PixelNorm) -> bool {
+    let PixelNorm {
+        offset, divisor, ..
+    } = norm;
+    offset[0].to_bits() == offset[1].to_bits()
+        && offset[1].to_bits() == offset[2].to_bits()
+        && divisor[0].to_bits() == divisor[1].to_bits()
+        && divisor[1].to_bits() == divisor[2].to_bits()
+}
+
 /// Writes `tables[channel][byte]` as a little-endian `u16` for every byte of
 /// `src` (`dst` holds two bytes per source byte). Consecutive runs of `block`
 /// source bytes belong to one channel, the channels cycling 0, 1, 2 from the
@@ -49,6 +68,13 @@ use crate::encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, Pix
 /// row, `block` being `PixelNorm::channel_block`).
 pub(crate) fn write_u16(dst: &mut [u8], src: &[u8], block: usize, tables: &[[u16; 256]; 3]) {
     debug_assert_eq!(dst.len(), src.len() * 2);
+    if tables[0] == tables[1] && tables[1] == tables[2] {
+        let table = &tables[0];
+        for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+            *d = table[v as usize].to_le_bytes();
+        }
+        return;
+    }
     for ((dst, src), table) in channel_blocks(dst, src, block, 2).zip(tables.iter().cycle()) {
         for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
             *d = table[v as usize].to_le_bytes();
@@ -59,6 +85,13 @@ pub(crate) fn write_u16(dst: &mut [u8], src: &[u8], block: usize, tables: &[[u16
 /// [`write_u16`] for four-byte words.
 pub(crate) fn write_u32(dst: &mut [u8], src: &[u8], block: usize, tables: &[[u32; 256]; 3]) {
     debug_assert_eq!(dst.len(), src.len() * 4);
+    if tables[0] == tables[1] && tables[1] == tables[2] {
+        let table = &tables[0];
+        for (d, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            *d = table[v as usize].to_le_bytes();
+        }
+        return;
+    }
     for ((dst, src), table) in channel_blocks(dst, src, block, 4).zip(tables.iter().cycle()) {
         for (d, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
             *d = table[v as usize].to_le_bytes();
@@ -76,12 +109,23 @@ pub(crate) fn write_bf16(
     tables: &[[u16; 256]; 3],
 ) {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    if let Some(formula) = Bf16Formula::reproducing(norm, tables) {
-        debug_assert_eq!(dst.len(), src.len() * 2);
-        for ((dst, src), channel) in channel_blocks(dst, src, block, 2).zip((0..3).cycle()) {
-            formula.write(dst, src, channel);
+    {
+        let uniform = uniform_channels(norm);
+        if uniform || block >= MIN_VECTOR_BLOCK {
+            if let Some(formula) = Bf16Formula::reproducing(norm, tables) {
+                debug_assert_eq!(dst.len(), src.len() * 2);
+                if uniform {
+                    formula.write(dst, src, 0);
+                } else {
+                    for ((dst, src), channel) in
+                        channel_blocks(dst, src, block, 2).zip((0..3).cycle())
+                    {
+                        formula.write(dst, src, channel);
+                    }
+                }
+                return;
+            }
         }
-        return;
     }
     let _ = norm;
     write_u16(dst, src, block, tables);
@@ -97,12 +141,23 @@ pub(crate) fn write_f32(
     tables: &[[u32; 256]; 3],
 ) {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    if let Some(formula) = F32Formula::reproducing(norm, tables) {
-        debug_assert_eq!(dst.len(), src.len() * 4);
-        for ((dst, src), channel) in channel_blocks(dst, src, block, 4).zip((0..3).cycle()) {
-            formula.write(dst, src, channel);
+    {
+        let uniform = uniform_channels(norm);
+        if uniform || block >= MIN_VECTOR_BLOCK {
+            if let Some(formula) = F32Formula::reproducing(norm, tables) {
+                debug_assert_eq!(dst.len(), src.len() * 4);
+                if uniform {
+                    formula.write(dst, src, 0);
+                } else {
+                    for ((dst, src), channel) in
+                        channel_blocks(dst, src, block, 4).zip((0..3).cycle())
+                    {
+                        formula.write(dst, src, channel);
+                    }
+                }
+                return;
+            }
         }
-        return;
     }
     let _ = norm;
     write_u32(dst, src, block, tables);
@@ -1905,5 +1960,67 @@ mod tests {
             }
         }
         assert!(StepsWriter::new(&half_steps(), EncoderDtype::Uint8).is_none());
+    }
+
+    /// Interleaved RGB bytes (`channel_block == 1`) take the tables' exact
+    /// bits across `f32`, `bf16`, `f16` (`u16`), and `u32`, both when all
+    /// three channels share one normalization (the contiguous SIMD / single-
+    /// table fast path) and when channels differ (the scalar LUT fallback for
+    /// tiny blocks).
+    #[test]
+    fn channel_block_one_matches_tables_for_uniform_and_non_uniform_channels() {
+        let gemma4_default = PixelNorm {
+            scale: (1.0_f64 / 255.0) as f32,
+            offset: [0.0; 3],
+            divisor: [1.0; 3],
+            channel_block: 1,
+        };
+        let identity = PixelNorm::identity(1);
+        let non_uniform = three_channel_norm();
+        for (label, norm) in [
+            ("gemma4 default", gemma4_default),
+            ("identity", identity),
+            ("non-uniform", non_uniform),
+        ] {
+            let f32_table = norm.table_f32().map(|channel| channel.map(f32::to_bits));
+            let bf16_table = norm
+                .table_f32()
+                .map(|channel| channel.map(f32_to_bf16_bits));
+            let f16_table = norm.table_f32().map(|channel| channel.map(f32_to_f16_bits));
+            for len in (0..=40).chain([256, 259]) {
+                let src: Vec<u8> = (0..len).map(|i| (i * 131 + 7) as u8).collect();
+
+                let expected_f32: Vec<u8> = src
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, &v)| f32_table[i % 3][usize::from(v)].to_le_bytes())
+                    .collect();
+                let mut dst = vec![0xAAu8; len * 4];
+                write_f32(&mut dst, &src, 1, &norm, &f32_table);
+                assert_eq!(dst, expected_f32, "{label} write_f32 len={len}");
+
+                let mut dst = vec![0xAAu8; len * 4];
+                write_u32(&mut dst, &src, 1, &f32_table);
+                assert_eq!(dst, expected_f32, "{label} write_u32 len={len}");
+
+                let expected_bf16: Vec<u8> = src
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, &v)| bf16_table[i % 3][usize::from(v)].to_le_bytes())
+                    .collect();
+                let mut dst = vec![0xAAu8; len * 2];
+                write_bf16(&mut dst, &src, 1, &norm, &bf16_table);
+                assert_eq!(dst, expected_bf16, "{label} write_bf16 len={len}");
+
+                let expected_f16: Vec<u8> = src
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, &v)| f16_table[i % 3][usize::from(v)].to_le_bytes())
+                    .collect();
+                let mut dst = vec![0xAAu8; len * 2];
+                write_u16(&mut dst, &src, 1, &f16_table);
+                assert_eq!(dst, expected_f16, "{label} write_u16(f16) len={len}");
+            }
+        }
     }
 }
