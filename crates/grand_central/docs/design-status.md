@@ -63,13 +63,14 @@ The record writer and its tests are 3,354 more.
 
 ### What is missing, part by part
 
+- When a policy matches on request facts, `pd-pair` profiles share one set of holder rows per model and side.
+  `epd` sides and shadows cannot read holders there.
+  Only `single` profiles can use separate tables with `StageRegistry::asking_by_placing_calls`.
+
 - Bindings can match a request's `match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority` or `match.header`.
   A second profile that reads a ring must be named by a binding or a request.
-  No shadow may name a profile that reads who holds a prompt.
   A target source beside `match.uncached_tokens` is refused where the estimate can choose a binding that reads the number and the whole prompt finds one that reads none, or no binding.
   Every host that states the estimate refuses the source at `view.routing_key.sources[M].target`.
-  Profiles that read who holds a prompt for one model's requests must read the same rows.
-  A host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`) can instead keep each profile's own table of holders.
   two bindings one model's requests can take may read a hash ring by two rules, a prompt's heads at two depths or its heads beside the routing key, and so may a binding's shadow and a profile a request names, under a host whose requests are stated the places of their own binding's profile: one that lends no ring, one that asks by the placing calls, as an SMG gateway does, and a controller, whose frame states one list by the profile that decides its request;
   what makes such a request asks its places on a lent ring of the request's own binding, a gateway keeps a frame's places by the profile that decides its request, a controller reads them by that profile too, and a shadow of another rule than its live profile is lent no ring;
   a frame states the one list that the deciding profile's word reads, the routing key's own place or the places of the prompt's heads: that profile is the request's own binding's, or the one the request names;
@@ -77,7 +78,9 @@ The record writer and its tests are 3,354 more.
   under a host that lends its ring and makes its own requests the profiles one model's requests can be decided or asked by read a hash ring by one rule, and in every host so do the two sides of one `pd-pair` or `epd` binding and a canary beside its binding's own profile;
   a match by the estimate (`match.uncached_tokens`) is built on a binding of any plan, in a host that asks by the placing calls, off the model's index of cache events alone, a pair's and an encode request's over the prefill list, whose decode decided again states the count of the request's first call, beside an admission that holds requests too, whose ticket keeps the depth a request's estimate read to its turn, and beside `override: allowed`, where the lookup of the binding that takes a named request takes its one estimate;
   through a served controller it is built on a `single` binding alone: no frame carries an estimate, so the controller takes one where it decides the frame, off its own index of cache events, holds the bindings that the estimate tells apart to one key and one reading of a hash ring, and lets no request name its profile there;
-  built under the `pd-pair` plan and the `epd` plan too, by any other of those fields in a host's own process and through a served controller, where the bindings one model's requests can take state one plan and one overload block, no side of the plan reads who holds a prompt, and a side reads a hash ring only where its binding names no canary;
+  Hosts and controllers accept matches on prompt size, tenant, priority and headers under `pd-pair` and `epd` when they supply those facts.
+  Bindings that can take the same requests must agree on the plan and, under either of these plans, the overload block.
+  Neither plan allows a ring on a binding with a canary.
   two bindings of either plan may name a decode profile each, beside a canary too, two `epd` bindings may name an encode profile each, and a binding of either plan may say `override: allowed`, beside a canary too;
   two bindings of either plan may list labels of their own: each of a pair's decisions holds its sides to the labels of its request's own binding, and an encode request's holds its three lists to them;
   a `pd-pair` binding's `canary` stands there, and so does an `epd` binding's, and the canaries of those bindings may name a decode profile each, and those of `epd` bindings an encode profile each too: a later decode of a canary's pair runs the canary's of the binding its own call's request finds, and an encode request is asked the canary of the binding it takes;

@@ -121,8 +121,6 @@ This list adds the limits that no table row holds.
   A standby that takes the lead starts with an empty record.
 - A spec store with more than one controller.
   A controller's start refuses `--spec-store` beside `--lease-file` or `--lease-name`: a standby gets its specs from a spec file only.
-- A leader's worker list that a standby copies under TLS.
-  A standby copies it only where the controllers start without `--tls-cert`.
 - An exclusive claim on the lease for the successor a `StepDown` call names.
   Other standbys that read the name check again after one renew period.
   They still wait two renew periods from their first sight of the release if unsynced.

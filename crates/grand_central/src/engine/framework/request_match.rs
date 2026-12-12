@@ -30,6 +30,8 @@ use std::{collections::BTreeMap, sync::Arc};
 // `BesideAPair` is named only by doc links of this module.
 #[cfg(doc)]
 use super::BesideAPair;
+#[cfg(feature = "in-process")]
+use super::PrefillHolders;
 use super::{
     profile_index, slot, ByModel, Engine, Entry, Marks, Plan, Profile, PAIR_SIDES, PHASES,
 };
@@ -1133,6 +1135,31 @@ impl Engine {
             }
         }
         None
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn asked_side(&self, model: &str, side: Phase) -> Option<u16> {
+        let (entry, index, _) = self.asked_holders(model, side)?;
+        super::paired(entry).map(|_| index)
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn asked_prefill_holders(&self, facts: &RequestFacts<'_>) -> PrefillHolders {
+        let Some(entry) = self.pair_entry_of(facts) else {
+            return PrefillHolders::Unnamed;
+        };
+        let reads = |at: usize| self.profile_needs[at].affinity;
+        if !reads(usize::from(entry.binding.profile)) {
+            return PrefillHolders::Unnamed;
+        }
+        match &entry.canary {
+            Some(canary) if !reads(canary.at()) && canary.takes(facts) => PrefillHolders::Unnamed,
+            _ => PrefillHolders::Stated,
+        }
     }
 
     /// The profiles a request of `phase` for `model` is placed by on a lent ring

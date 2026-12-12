@@ -89,9 +89,12 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, registry::Generation};
 
-use self::holds::{
-    among, columns_fit, encode_holds, holds, object_in, on_held_runtime, pair_holds, sends, taken,
-    Found,
+use self::{
+    holds::{
+        among, columns_fit, encode_holds, holds, object_in, on_held_runtime, pair_holds, sends,
+        taken, Found,
+    },
+    round_trip::{answer, remember, Frame, Wait},
 };
 use super::{picked, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced};
 use crate::{
@@ -113,7 +116,6 @@ use crate::{
     },
     service::{
         client::{reads_demands, reads_names, wire, DecisionUnavailable, Link},
-        proto,
         protocol::{
             frame_ranges::{MAX_NAMED_PROFILE, MAX_REQUEST_ID},
             TAKES_TICKETS,
@@ -128,6 +130,7 @@ use crate::{
 };
 
 mod holds;
+mod round_trip;
 
 /// The number the next ask of a request that states no id goes under.
 static MINTED: AtomicU64 = AtomicU64::new(0);
@@ -161,16 +164,10 @@ pub struct Asked<'k, G> {
     /// The host's link: a request the host's engine decides tells its
     /// end over it ([`decided_itself`]).
     link: &'k Link,
-    /// The controller's answer, held ([`Held`]). Else why there is none,
-    /// where the controller was asked or was to be
-    /// ([`Self::unavailable`]), and no cause for a request the call asks
-    /// no controller of. The cause stands in the answer's place, and
-    /// nothing is allocated for it. Beside it stands the end of a held
-    /// band's first ask, where no answer came inside the host's wait and
-    /// the ask is out still ([`KeptAsk`]): the second half hands it to the
-    /// request's ticket of the host's own ([`InProcess::asked_own`]).
-    /// Dropped unplaced, it lets the ask go. An answered request holds
-    /// none.
+    /// The controller's answer or why there is none ([`Self::unavailable`]).
+    /// A held band's first ask may outlast the wait. Placement hands the
+    /// pending ask to the host's ticket ([`InProcess::asked_own`]).
+    /// Dropping the answer before placement lets the ask go.
     answer: Answered,
     /// The profile the request names, as its host handed it
     /// ([`InProcess::place_asked_overriding`]): empty for a request that
@@ -182,6 +179,7 @@ pub struct Asked<'k, G> {
     /// zero nothing is asked, so a request that states a ticket has no
     /// ask to make again ([`asks_again`]).
     asks: bool,
+    heard: Option<bool>,
     /// The ticket of the answer's queue, until the second half takes it
     /// ([`Unfiled`]): none for any other answer.
     unfiled: Option<Unfiled>,
@@ -193,20 +191,13 @@ pub struct Asked<'k, G> {
     reason = "held by its call's future alone; a boxed frame would allocate at each ask"
 )]
 enum Ask<'k> {
-    /// By its frame, with the instant the frame was made: every ask but
-    /// a kept one's.
-    Frame((proto::DecideRequest, usize), Instant),
-    /// By a road of its own ([`Apart`]): a held band's first ask, which
-    /// its request's ticket may keep ([`keeping`]), and the ask that
-    /// waits on a kept one ([`waiting`]).
+    /// A new frame and the instant it was made.
+    Frame(Frame),
+    /// Only a held band boxes a future to keep or resume an ask.
     Apart(Apart<'k>),
 }
 
-/// The road of a kept ask, apart from its call's future: boxed in the
-/// first half, and polled by one call. The future of any other ask holds
-/// none of its code, and nothing beside the ask it held before a ticket
-/// kept one. Only a request of a held band allocates for it.
-type Apart<'k> = Pin<Box<dyn Future<Output = Answered> + Send + 'k>>;
+type Apart<'k> = Pin<Box<dyn Future<Output = (Answered, Option<bool>)> + Send + 'k>>;
 
 /// The ticket of a queue that an asker read and has not placed yet
 /// ([`Asked::place`]). A queue bears no lease, so its ticket would keep
@@ -254,20 +245,8 @@ impl Drop for Unfiled {
     }
 }
 
-/// A controller's answer as [`Asked`] holds it: the decision, and where
-/// the answer puts an encode request's items, as the frame said it beside
-/// the decision. That is read against the items of the request stated
-/// again ([`encoders_hold`]).
-///
-/// [`encoders_hold`]: holds::encoders_hold
-type Held = (
-    Box<DecisionGuard<&'static InProcess>>,
-    Option<proto::EncodePlaced>,
-);
-
-/// What an ask answers its call ([`Asked`]): the controller's answer,
-/// held, else why there is none, with the end of a kept ask beside it.
-type Answered = Result<Held, (Option<DecisionUnavailable>, Option<Box<KeptAsk>>)>;
+type Held = DecisionGuard<&'static InProcess>;
+type Answered = round_trip::Answer<Held>;
 
 impl<G> fmt::Debug for Asked<'_, G> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -443,8 +422,20 @@ impl InProcess {
         profile: &[u8],
         wait: Duration,
     ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
-        // The handle counts its lease's span from the instant the ask
-        // leaves: read here, for a request that is asked and for no other.
+        self.place_asked_with_cancel(link, objects, request, profile, wait, None)
+    }
+
+    /// Like [`Self::place_asked_overriding`]. If this wait is dropped after
+    /// queuing a new frame, the callback receives the supplied start time.
+    pub fn place_asked_with_cancel<'k, G: Generation>(
+        &'static self,
+        link: &'k Link,
+        objects: &'k Objects<G>,
+        request: &PlaceRequest<'_>,
+        profile: &[u8],
+        wait: Duration,
+        cancelled: Option<(Instant, fn(Instant))>,
+    ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
         let names = Names::Stated(profile);
         // An ask that states its controller's ticket waits as long as the
         // ticket has left: an answer behind a shorter wait is not taken.
@@ -466,44 +457,22 @@ impl InProcess {
             // request for longer. A host whose document holds no band so
             // reads one word.
             None if !wait.is_zero() && self.holds_own() => {
-                apart = keeping(self, link, objects, request, wait, names);
+                apart = keeping(self, link, objects, request, wait, names, cancelled);
                 wait
             }
             _ => wait,
         };
         let ask = match apart {
             Some(apart) => apart.map(Ask::Apart),
-            None => {
-                let ask = frame(self, link, objects, request, waits, None, names);
-                ask.map(|frame| Ask::Frame(frame, Instant::now()))
-            }
+            None => frame(self, link, objects, request, waits, None, names).map(Ask::Frame),
         };
         let named = Box::<[u8]>::from(profile);
-        // Whether the host's wait lets the call ask at all, read here: the
-        // future keeps the one wait it asks with, and this word.
         let asks = !wait.is_zero();
         async move {
-            let answer = match ask {
-                Ok(Ask::Frame(frame, now)) => {
-                    // Where an encode request's items go is kept as told:
-                    // it is read against the items stated again.
-                    let mut beside = None;
-                    let held = DecisionGuard::answered(link, frame, now, waits, |told, _| {
-                        beside = told.cloned();
-                        Ok(())
-                    });
-                    // Why there is no answer changes the placing of a
-                    // request that states a ticket, and of no other: the
-                    // host's engine decides any other. The cause is kept
-                    // as the link said it, for its holder too.
-                    match held.await {
-                        Ok(held) => Ok((Box::new(held), beside)),
-                        Err(cause) => Err((Some(cause), None)),
-                    }
-                }
-                // A kept ask's road stands apart: one call from here.
+            let (answer, heard) = match ask {
+                Ok(Ask::Frame(frame)) => Wait::new(cancelled).answered(link, frame, waits).await,
                 Ok(Ask::Apart(apart)) => apart.await,
-                Err(unasked) => Err((unasked, None)),
+                Err(unasked) => (Err((unasked, None)), None),
             };
             // A queue's ticket is read off the answer where it lies, in
             // its box and behind the wait: the answer moves once, as an
@@ -520,6 +489,7 @@ impl InProcess {
                 answer,
                 named,
                 asks,
+                heard,
                 unfiled,
             }
         }
@@ -534,17 +504,8 @@ impl InProcess {
     }
 }
 
-/// The road of a held band's first ask, apart from its call's future
-/// ([`Ask::Apart`]). `None` for a request this host's own document does
-/// not hold so, and where the band's admission holds a request of the
-/// band no longer than `wait`: such a request asks by its frame, as every
-/// other.
-///
-/// The frame is made as any first ask's, and states the band's longest
-/// wait under its admission. A frame that cannot leave is the call's own
-/// refusal, as on the other road. The road waits `wait` for the answer.
-/// With none by then it answers the cause, and beside it the ask's end,
-/// kept ([`KeptAsk`]).
+/// Only a band that holds longer than `wait` needs a separate future.
+/// The frame states the band's longest wait so its ticket can take a later answer.
 #[cold]
 #[inline(never)]
 fn keeping<'k, G: Generation>(
@@ -554,45 +515,24 @@ fn keeping<'k, G: Generation>(
     request: &PlaceRequest<'_>,
     wait: Duration,
     names: Names<'_>,
+    cancelled: Option<(Instant, fn(Instant))>,
 ) -> Option<Result<Apart<'k>, Option<DecisionUnavailable>>> {
     let keep = engine.asked_first_wait(request);
     let keep = keep.filter(|keep| *keep > wait)?;
     let asked = frame(engine, link, objects, request, keep, None, names);
     Some(asked.map(|frame| -> Apart<'k> {
-        let now = Instant::now();
-        Box::pin(async move {
-            let (mut beside, mut kept) = (None, None);
-            let read = |told: Option<&proto::EncodePlaced>, _: &Decision| {
-                beside = told.cloned();
-                Ok(())
-            };
-            let waits = (wait, keep);
-            let held = DecisionGuard::answered_keeping(link, frame, now, waits, read, &mut kept);
-            match held.await {
-                Ok(held) => Ok((Box::new(held), beside)),
-                Err(cause) => Err((Some(cause), kept)),
-            }
-        })
+        Box::pin(Wait::new(cancelled).keeping(link, frame, (wait, keep)))
     }))
 }
 
-/// The road of an ask that waits on `kept`, its request's first ask,
-/// apart from its call's future ([`Ask::Apart`]). It makes no frame: the
-/// answer of the first one is waited for to the end of the wait its
-/// ticket held it to at its mint, and read as that frame's.
+/// Resuming a kept ask sends no frame and starts no new round trip.
 #[cold]
 #[inline(never)]
 fn waiting(link: &Link, kept: Box<KeptAsk>) -> Apart<'_> {
     Box::pin(async move {
         let mut beside = None;
-        let read = |told: Option<&proto::EncodePlaced>, _: &Decision| {
-            beside = told.cloned();
-            Ok(())
-        };
-        match DecisionGuard::answered_kept(link, *kept, read).await {
-            Ok(held) => Ok((Box::new(held), beside)),
-            Err(cause) => Err((Some(cause), None)),
-        }
+        let held = Held::answered_kept(link, *kept, remember(&mut beside)).await;
+        (answer(held, beside, None), None)
     })
 }
 
@@ -829,7 +769,7 @@ fn frame<G: Generation>(
     wait: Duration,
     decode_of: Option<LeaseId>,
     profile: Names<'_>,
-) -> Result<(proto::DecideRequest, usize), Option<DecisionUnavailable>> {
+) -> Result<Frame, Option<DecisionUnavailable>> {
     let lists = match &request.lists {
         WorkerLists::Single(list) => [Some(*list), None, None],
         WorkerLists::Pair(pair) => [Some(pair.prefill), Some(pair.decode), None],
@@ -866,7 +806,7 @@ fn frame<G: Generation>(
     // demands, before anything is made.
     let refused = if link.stands() {
         let demands = request.demands;
-        DecisionGuard::<&'static InProcess>::sendable_stating(link, budget_micros, demands).err()
+        Held::sendable_stating(link, budget_micros, demands).err()
     } else {
         Some(DecisionUnavailable::Ended)
     };
@@ -1061,7 +1001,8 @@ fn frame<G: Generation>(
     }
     // Zero states none, and writes no byte.
     asked.body_tokens = request.body_tokens;
-    Ok((asked, left_out))
+    // The host measures the lease's dispatch deadline from frame creation.
+    Ok(((asked, left_out), Instant::now()))
 }
 
 /// Whether a frame over `link` states `name`, the profile its request
@@ -1341,6 +1282,13 @@ impl<G: Generation> Asked<'_, G> {
         cause.as_ref()
     }
 
+    /// Whether a new frame received a readable decision or [`DecisionUnavailable::Busy`]
+    /// within the wait. An unsent frame or a resumed wait gives `None`.
+    #[must_use]
+    pub fn heard(&self) -> Option<bool> {
+        self.heard
+    }
+
     /// Why the host may place the request, including a skipped ask. An answer gives `None`.
     #[must_use]
     pub fn by_host(&self) -> Option<ByHost> {
@@ -1584,6 +1532,7 @@ impl<G: Generation> Asked<'_, G> {
             named,
             asks,
             mut unfiled,
+            ..
         } = self;
         let (mut held, beside) = match answer {
             Ok(answered) => answered,
@@ -1807,7 +1756,8 @@ pub struct DecodeAsked<'k, G> {
     over: Option<(Link, LeaseId)>,
     /// The call's frame and the instant it was written at, until it is
     /// sent, and the wait its answer is given.
-    ask: Option<((proto::DecideRequest, usize), Instant)>,
+    ask: Option<Frame>,
+    heard: Option<bool>,
     wait: Duration,
     /// What the call was answered. A frame that was not written did not
     /// leave.
@@ -1841,6 +1791,7 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
             objects,
             over: None,
             ask: None,
+            heard: None,
             wait: Duration::ZERO,
             answer: None,
             refused,
@@ -1857,7 +1808,7 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
     /// request names by, where it kept one: the frame states that name
     /// again.
     pub(crate) fn of(
-        held: Option<&mut DecisionGuard<&'static InProcess>>,
+        held: Option<&mut Held>,
         objects: &'k Objects<G>,
         request: &PlaceRequest<'_>,
         wait: Duration,
@@ -1874,22 +1825,39 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
         // first decision's decode stands.
         let names = Names::Kept(named);
         let ask = frame(engine, &link, objects, request, wait, Some(lease), names).ok();
+        let answer = ask.is_none().then_some(DecodeAnswer::NotSent);
         Self {
             objects,
             over: Some((link, lease)),
-            answer: ask.is_none().then_some(DecodeAnswer::Kept(None)),
-            ask: ask.map(|frame| (frame, Instant::now())),
+            ask,
+            heard: None,
             wait,
+            answer,
             refused: None,
         }
     }
 
+    /// Whether the controller answered this call, as for [`Asked::heard`].
+    #[must_use]
+    pub fn heard(&self) -> Option<bool> {
+        self.heard
+    }
+
     /// The call's wait: its frame sent over its link, and its answer read.
     /// The future holds the frame and the link, and no lock of the pair.
-    pub(crate) async fn answered(mut self) -> Self {
-        if let (Some((link, lease)), Some((frame, now))) = (&self.over, self.ask.take()) {
-            let answer = DecodeAnswer::of(link, frame, *lease, now, self.wait);
-            self.answer = Some(answer.await);
+    pub(crate) async fn answered(self) -> Self {
+        self.answered_with_cancel(None).await
+    }
+
+    pub(crate) async fn answered_with_cancel(
+        mut self,
+        cancelled: Option<(Instant, fn(Instant))>,
+    ) -> Self {
+        if let (Some((link, lease)), Some(frame)) = (&self.over, self.ask.take()) {
+            let pending = Wait::new(cancelled);
+            let (answer, heard) = pending.decode(link, frame, *lease, self.wait).await;
+            self.answer = Some(answer);
+            self.heard = heard;
         }
         self
     }

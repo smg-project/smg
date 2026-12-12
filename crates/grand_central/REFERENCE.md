@@ -239,9 +239,9 @@ Each refusal that prints "is not in this build" has an item here.
   The sides are read in their names' order, `decode`, `encode`, `prefill`, so a pair's later side is its `prefill`.
   A second one that no binding names and no request can name is refused at its own path too, whatever its rule.
   A `pd-pair` or an `epd` binding that names no canary may name such a profile on a side.
-  Such a document holds one profile that reads who holds a prompt (`prefix-affinity`, `warmup-slice`) for a model's requests, or several that read the same rows.
-  A second one that reads rows of its own is taken by a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), an SMG gateway among them: that host keeps a table of holders for each.
-  The standalone service refuses it at the later of the two bindings.
+  Profiles with `prefix-affinity` or `warmup-slice` share one table of holders per model and side.
+  For `single` bindings, a host that uses `StageRegistry::asking_by_placing_calls`, including an SMG gateway, can keep separate tables.
+  The standalone service refuses different rows at the later binding.
   Each refusal names the path of what stands beside the field.
 
 - Two session keys for the bindings one request can be taken by, under a host that reads a key's sources by the model: not planned.
@@ -276,10 +276,12 @@ Each refusal that prints "is not in this build" has an item here.
   The validator refuses the source where the estimate can choose a binding that reads the number and the whole prompt finds one that reads none, or no binding.
   Every host that states the estimate refuses it at `view.routing_key.sources[M].target`.
 
-- A side of a `pd-pair` or an `epd` binding whose profile reads who holds a prompt, beside a match on a fact of the request.
-  The encode side is among them, and the match may stand on any binding of the document.
-  A side whose profile reads a hash ring is refused there too where its binding names a canary, the canary's sides among them.
-  Each refusal names its path.
+- An `epd` side that reads prompt holders when any binding matches on a request fact.
+  Under either `epd` or `pd-pair`, a binding that names a canary still rules out a hash ring on its own sides and the canary's.
+
+- Different holder rows for one model on the same `pd-pair` side.
+  Every host refuses the later binding at `profile.prefill` or `profile.decode`.
+  A matched prefill profile that reads no holders skips the column and tree and records no send.
 
 - A plan chosen by a fact of the request.
   The bindings that can take one model's requests state one plan.
@@ -349,9 +351,8 @@ Each refusal that prints "is not in this build" has an item here.
 - A canary profile that reads cached-block rows another way than its binding's profile.
   A copy of `cache_aware`'s stages with one plugin stage is such a profile behind `cache_aware`.
 
-- A canary profile with cached-block rows of its own, on a side of a `pd-pair` or an `epd` binding.
-  So is one in a document that matches on a fact of the request, and one beside a `shadow`.
-  The validator refuses each by the canary's path.
+- A canary that needs its own holder column on a `pd-pair` or `epd` side, beside a request match or beside a `shadow`.
+  On a pair side, a different `accounting_ttl_ms` under `source: merged` also fails at `canary.profile.<side>`.
 
 - A canary profile with a hash ring place of its own, on a side of a `pd-pair` or an `epd` binding or in a document that matches on a fact of the request.
   So is one under a host that lends its ring and makes its own requests: such a host states a request one list of places, by the word of its binding's own profile.
@@ -397,9 +398,6 @@ Each refusal that prints "is not in this build" has an item here.
 - A spec store with more than one controller.
   A standby gets its documents from a file only.
   A controller's start refuses a spec store beside a lease that another replica can take, and prints "a standby follows a file's generations alone in this build".
-
-- A leader's worker list copied by a standby under TLS.
-  A standby copies it only where the controllers start without `--tls-cert`.
 
 - A veto of the liveness kind that an SMG gateway says over its link.
   Under a controller the gateway runs no liveness sweep and polls no load, so it holds no such doubt.

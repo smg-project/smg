@@ -901,18 +901,8 @@ impl StageRegistry {
         self.estimates_uncached_tokens
     }
 
-    /// The catalog of a host that reads who holds a prompt by the rows of
-    /// the profile that decides the request. The engine over worker lists
-    /// keeps a table of holders for each set of such rows beside a list,
-    /// and the placing calls read a request's own. So their sum says the
-    /// word ([`Self::asking_by_placing_calls`]), and no host says it by
-    /// itself: a host with rows of its own names a model's rows by one
-    /// profile's words (`Engine::affinity_rows_cap`).
-    ///
-    /// The validator takes over this catalog two profiles that read who
-    /// holds a prompt by rows of their own for one model's requests, in a
-    /// document that matches by a fact of the request. Over any other it
-    /// refuses the later one as not in this build, by its path.
+    /// The placing calls can keep separate holder tables for `single` profiles.
+    /// A pair still shares one table per model and side.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn reading_holders_by_profile(mut self) -> Self {
         self.reads_holders_by_profile = true;
@@ -927,8 +917,6 @@ impl StageRegistry {
         self
     }
 
-    /// Whether the host reads who holds a prompt by each profile's own
-    /// rows.
     pub(crate) fn reads_holders_by_profile(&self) -> bool {
         self.reads_holders_by_profile
     }

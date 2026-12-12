@@ -156,8 +156,10 @@ fn the_controllers_address_reaches_the_router_configuration() {
         config.grand_central_address.as_deref(),
         Some("controller:30100")
     );
+    assert!(config.enable_igw);
     let config = router_config(&line(&under[..2])).expect("the binary takes the line");
     assert_eq!(config.grand_central_address, None);
+    assert!(!config.enable_igw);
 
     let off = router_config(&line(&under[2..])).expect_err("the switch is off");
     assert!(
@@ -651,11 +653,10 @@ const ROUTING_FLAGS: &[Row] = &[
         &["on"],
         "it chooses who runs the policy document and leaves the flags' meaning alone",
     ),
-    kept(
+    lands(
         "grand-central-address",
         &["--grand-central", "on"],
         &["controller:30100"],
-        "it names the controller that supplies the workers and moves none of the document",
     ),
     kept(
         "grand-central-ca-cert-path",

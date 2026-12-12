@@ -64,6 +64,7 @@ mod pair;
 )]
 #[path = "../common/replicas.rs"]
 mod replicas;
+mod tls;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -111,6 +112,7 @@ const KEYS: u64 = 64;
 /// one replication port, each at an address of its own.
 const LEADER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const STANDBY: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+const LEADER_ID: &str = "fleet-leader";
 
 /// How often each replica's load monitor polls an engine: the flag's one
 /// second.
@@ -453,7 +455,7 @@ const NUMBERS: usize = 16;
 /// takes the number. A start that a holder of the number refuses goes on to
 /// the next, and so does one whose number is held on the standby's address,
 /// by a standby that outlived its leader.
-fn first_of_the_pair(lease: &Path, flags: &[&OsStr; 6]) -> (Replica, u16) {
+fn first_of_the_pair(lease: &Path, flags: &[&OsStr]) -> (Replica, u16) {
     first_under(ElectionSettings::default(), lease, flags)
 }
 
@@ -478,11 +480,11 @@ fn slower() -> ElectionSettings {
 }
 
 /// [`first_of_the_pair`] under `timings`.
-fn first_under(timings: ElectionSettings, lease: &Path, flags: &[&OsStr; 6]) -> (Replica, u16) {
+fn first_under(timings: ElectionSettings, lease: &Path, flags: &[&OsStr]) -> (Replica, u16) {
     let mut started = Err("no number was tried".to_owned());
     for port in pair::ports(LEADER).take(NUMBERS) {
         started = Replica::start_on(
-            "fleet-leader",
+            LEADER_ID,
             (LEADER, port),
             Lease::File(lease),
             timings,

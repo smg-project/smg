@@ -3,6 +3,34 @@
 
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn a_kept_ask_has_one_round_trip_even_when_its_answer_is_taken_later() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(true), 2, &peer);
+    let request = host.request();
+    let mut ask = pin!(host.ask(&request));
+    assert!(poll(ask.as_mut()).is_pending());
+    peer.requests.next().await.expect("the first frame");
+    let asked = timeout(PATIENCE, ask).await.expect("the first wait ends");
+    let first = asked.heard();
+    let ticket = kept_by(asked.place(&request));
+
+    let term = host.link.term_floor() + 1;
+    peer.answer(1, term, pick_of(&[host.rows[1]]));
+    read_to(&host, term).await;
+    assert_eq!(host.engine.turn(ticket).await, Turn::Now);
+    let again = PlaceRequest {
+        ticket: Some(ticket),
+        ..host.request()
+    };
+    let resumed = host.ask(&again).await;
+    assert_eq!([first, resumed.heard()], [Some(false), None]);
+    assert!(poll(pin!(peer.requests.next())).is_pending());
+    let placement = resumed.place(&again).expect("the late pick is placed");
+    assert_eq!(placement.profile, "controller");
+}
+
 /// An ask that states a ticket and gets no answer keeps the ticket: its
 /// controller may hold it still, so the host says no word of it. The host
 /// reads the ticket again, with the wait it has left. Behind a refusal
@@ -25,6 +53,7 @@ async fn a_stated_ticket_with_no_answer_is_kept_and_asked_again() {
     });
     let (sent, asked) = host.asked_beside(&mut peer, &again, busy, None).await;
     assert_eq!(sent.ticket, Some(TICKET));
+    assert_eq!(asked.heard(), Some(true), "Busy answers a new frame");
     let kept = kept_by(asked.place(&again));
     assert_eq!(kept.id, TICKET);
     assert!(kept.max_wait_micros <= 30_000_000, "the wait it has left");
@@ -41,6 +70,7 @@ async fn a_stated_ticket_with_no_answer_is_kept_and_asked_again() {
     let told = pick_of(&[host.rows[1]]);
     let (sent, asked) = host.asked_beside(&mut peer, &again, told, None).await;
     assert_eq!(sent.ticket, Some(TICKET), "the ask is the ticket's");
+    assert_eq!(asked.heard(), Some(true), "a new frame gets its own sample");
     asked.place(&again).expect("the pick is placed");
     assert!(
         host.engine.asked_waiter(TICKET).is_none(),
