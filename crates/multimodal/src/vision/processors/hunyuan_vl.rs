@@ -276,8 +276,8 @@ impl HunyuanVlProcessor {
                 "cannot reserve {patches} hunyuan_vl patches: {reason}"
             ))
         };
-        // Every product is checked: a config may name a patch or a temporal
-        // patch whose features fit `usize` while their bytes do not, and a
+        // `from_config` refuses a patch whose bytes overflow `usize`, so only
+        // the patch count can overflow here. Every product stays checked: a
         // wrapped size would take a buffer shorter than the patches written.
         let overflows = || refused("their size overflows usize".to_string());
         let features = 3_usize
@@ -824,6 +824,18 @@ mod tests {
             processor.preprocess(&[&image]),
             Err(TransformError::ReserveRefused(_))
         ));
+        // Four patches of that size still count within `usize`, and the
+        // reserve refuses them. Eight do not: the float path's own check
+        // refuses their count before it reserves.
+        let wide = DynamicImage::ImageRgb8(seeded(64, 32, 12));
+        let refused = processor.preprocess(&[&wide]).err();
+        assert!(
+            matches!(
+                &refused,
+                Some(TransformError::ReserveRefused(reason)) if reason.contains("overflows usize")
+            ),
+            "the float path took eight patches whose count overflows"
+        );
         for dtype in [
             EncoderDtype::BFloat16,
             EncoderDtype::Float16,
