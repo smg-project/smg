@@ -500,12 +500,9 @@ fn a_members_word_at_its_pods_address_stands_whatever_its_pod_does() {
     assert!(moved.is_empty(), "{moved:?}");
 }
 
-/// A ready pod replaces a member's word under its name that is `Down`,
-/// `Leaving` or holds another address: that word is about a process that is
-/// gone, such as one a relist replaced with no delete, or one that left
-/// before its container restarted in the same pod.
+/// A relist can find a replacement without seeing the old pod's deletion.
 #[test]
-fn a_ready_pod_replaces_a_members_word_that_is_down_leaving_or_elsewhere() {
+fn a_ready_pod_replaces_a_down_or_moved_member_but_preserves_a_leave() {
     let (config, pod) = router_config_and_pod();
     let words = [
         (NodeStatus::Alive, "10.9.0.1:7100"),
@@ -522,20 +519,23 @@ fn a_ready_pod_replaces_a_members_word_that_is_down_leaving_or_elsewhere() {
             version: 1,
             ..NodeState::default()
         };
-        cluster_state.write().insert(word.name.clone(), word);
-        apply_router_event(
-            &Event::Apply(pod.clone()),
-            &config,
-            &members(&cluster_state),
-            7000,
-        );
-        let written = cluster_state.read()["r1"].clone();
-        assert_eq!(
-            (written.address.as_str(), status_of(&written)),
-            ("10.1.0.1:7100", NodeStatus::Alive),
-            "{status:?} at {address}"
-        );
-        assert!(smg_mesh::is_discovered(&written));
+        cluster_state
+            .write()
+            .insert(word.name.clone(), word.clone());
+        for event in [Event::InitApply(pod.clone()), Event::Apply(pod.clone())] {
+            apply_router_event(&event, &config, &members(&cluster_state), 7000);
+            let written = cluster_state.read()["r1"].clone();
+            if status == NodeStatus::Leaving {
+                assert_eq!(written, word);
+            } else {
+                assert_eq!(
+                    (written.address.as_str(), status_of(&written)),
+                    ("10.1.0.1:7100", NodeStatus::Alive),
+                    "{status:?} at {address}"
+                );
+                assert!(smg_mesh::is_discovered(&written));
+            }
+        }
     }
 }
 

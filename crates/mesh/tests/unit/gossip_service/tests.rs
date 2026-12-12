@@ -265,9 +265,7 @@ fn overlapping_streams_of_one_dialer_add_up() {
     );
 }
 
-/// A relayed probe goes only to a member this node holds, at the address it
-/// holds that member at: a PingReq that names a member it does not hold, or a
-/// held member at another address, is refused, and nothing is dialed there.
+/// A relay refuses an unknown name or a socket it does not know for that name.
 #[tokio::test]
 async fn a_ping_req_for_an_address_no_member_holds_dials_nothing() {
     use std::{
@@ -619,7 +617,7 @@ mod membership_rule {
     use super::super::{ClusterState, GossipService, NodeState, NodeStatus, NodeUpdate};
     use crate::{
         gossip_controller::GossipController,
-        service::{MemberTable, DISCOVERED},
+        service::{MemberTable, Probe, DISCOVERED},
         MeshServerBuilder,
     };
 
@@ -661,8 +659,7 @@ mod membership_rule {
         }
     }
 
-    /// `pod`, `r1` ready at `POD` at version 5, as a peer's table holds it
-    /// once `write` has run on it.
+    /// The peer's entry after `write` acts on a Ready pod at version 5.
     fn peers_entry(write: impl Fn(&ClusterState, &NodeState)) -> NodeState {
         let pod = entry("r1", POD, NodeStatus::Alive, Some(""));
         let peer = table(&[&pod]);
@@ -671,10 +668,164 @@ mod membership_rule {
         written
     }
 
-    /// Each writer against each entry held under `r1` at version 5, `w`
-    /// where the table's entry moved. Held, in order: a member's word
-    /// `Alive`, `Suspected`, `Leaving`, `Down`; a ready pod's entry, a
-    /// verdict on it, a deleted pod's; a retired alias; none.
+    #[derive(Clone, Copy, Debug)]
+    enum ProbeWriter {
+        Ready,
+        Before,
+        After,
+        Relayed,
+        Alias,
+    }
+
+    #[test]
+    fn only_a_probe_started_after_the_leave_can_restore_a_member() {
+        use NodeStatus::{Alive, Down, Leaving};
+        use ProbeWriter::{After, Alias, Before, Ready, Relayed};
+
+        let word = |status| entry("r1", POD, status, None);
+        let ready = |version| NodeState {
+            version,
+            ..entry("r1", POD, Alive, Some(""))
+        };
+        let live = |version| NodeState {
+            version,
+            ..entry("r1", ELSEWHERE, Alive, None)
+        };
+        let writers = [Ready, Before, After, Relayed, Alias];
+        let cases = [
+            (
+                Some(Alive),
+                [word(Alive), live(5), live(5), live(5), live(5)],
+            ),
+            (
+                Some(Leaving),
+                [word(Leaving), word(Leaving), live(6), live(6), live(6)],
+            ),
+            (Some(Down), [ready(6), live(5), live(6), live(6), live(5)]),
+            (None, [ready(1), live(1), live(1), live(1), live(1)]),
+        ];
+        let reply = answer("r1", ELSEWHERE, Alive);
+        let mut wrong = Vec::new();
+        for (held, expected) in cases {
+            for (writer, want) in writers.into_iter().zip(expected) {
+                let state = table(&[&entry("m", OWN, Alive, None)]);
+                let members = MemberTable::new(Arc::clone(&state), "m");
+                let earlier = if held.is_some() {
+                    let earlier = NodeState {
+                        version: 4,
+                        ..word(Alive)
+                    };
+                    gossip(&state, "m").merge_state(vec![earlier.clone()]);
+                    earlier
+                } else {
+                    entry("init_peer", POD, NodeStatus::Suspected, None)
+                };
+                let early = Probe::start(&earlier, &state.read());
+                if let Some(status) = held {
+                    gossip(&state, "m").merge_state(vec![word(status)]);
+                }
+                match writer {
+                    Ready => {
+                        members.pod_ready("r1", POD.to_string());
+                    }
+                    Before => {
+                        GossipController::record_in_table(&state, "m", &early, &reply);
+                    }
+                    After | Relayed | Alias => {
+                        // A Ready event supplies the socket for a probe after a leave.
+                        let (name, socket) = if matches!(writer, Alias) {
+                            ("pod", "10.1.0.3:7100")
+                        } else {
+                            ("r1", POD)
+                        };
+                        members.pod_ready(name, socket.to_string());
+                        let target = state.read()[name].clone();
+                        let probe = Probe::start(&target, &state.read());
+                        if matches!(writer, Relayed) {
+                            assert!(GossipController::record_relayed_answer(
+                                &state, "m", &probe, OWN, &reply,
+                            ));
+                        } else {
+                            GossipController::record_in_table(&state, "m", &probe, &reply);
+                        }
+                    }
+                }
+                let got = state.read().get("r1").cloned();
+                if got.as_ref() != Some(&want) {
+                    wrong.push(format!("{held:?} / {writer:?}: {got:?}, expected {want:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn an_alias_stays_probeable_while_its_member_answers_leaving() {
+        use NodeStatus::{Alive, Down, Leaving};
+
+        let pod = entry("r1", POD, Alive, Some(""));
+        let state = table(&[&entry("m", OWN, Alive, None), &pod]);
+        let probe = Probe::start(&pod, &state.read());
+        let draining = answer("Mesh_ab", ELSEWHERE, Leaving);
+        GossipController::record_in_table(&state, "m", &probe, &draining);
+        assert_eq!(state.read()["Mesh_ab"].status, Leaving as i32);
+        assert_eq!(state.read()["r1"], pod);
+
+        let retry = Probe::start(&pod, &state.read());
+        let restarted = answer("Mesh_ab", ELSEWHERE, Alive);
+        GossipController::record_in_table(&state, "m", &retry, &restarted);
+        assert_eq!(state.read()["Mesh_ab"].status, Alive as i32);
+        assert_eq!(state.read()["r1"].status, Down as i32);
+    }
+
+    #[test]
+    fn an_alias_survives_a_leave_during_the_probe_until_a_fresh_answer() {
+        use NodeStatus::{Alive, Down, Leaving};
+
+        let pod = entry("r1", POD, Alive, Some(""));
+        let leave = entry("Mesh_ab", ELSEWHERE, Leaving, None);
+        let reply = answer("Mesh_ab", ELSEWHERE, Alive);
+        for relayed in [false, true] {
+            let state = table(&[&entry("m", OWN, Alive, None), &pod]);
+            let record = |probe: &Probe<'_>| {
+                if relayed {
+                    assert!(GossipController::record_relayed_answer(
+                        &state, "m", probe, OWN, &reply,
+                    ));
+                } else {
+                    GossipController::record_in_table(&state, "m", probe, &reply);
+                }
+            };
+            let pending = Probe::start(&pod, &state.read());
+            gossip(&state, "m").merge_state(vec![leave.clone()]);
+            record(&pending);
+            assert_eq!(state.read()["Mesh_ab"], leave);
+            assert_eq!(state.read()["r1"], pod);
+
+            let fresh = Probe::start(&pod, &state.read());
+            record(&fresh);
+            let member = NodeState {
+                version: 6,
+                ..entry("Mesh_ab", ELSEWHERE, Alive, None)
+            };
+            let alias = NodeState {
+                version: 6,
+                ..entry("r1", POD, Down, Some("Mesh_ab"))
+            };
+            assert_eq!(state.read()["Mesh_ab"], member);
+            assert_eq!(state.read()["r1"], alias);
+
+            let next = NodeState {
+                version: 7,
+                ..leave.clone()
+            };
+            gossip(&state, "m").merge_state(vec![next.clone()]);
+            record(&fresh);
+            assert_eq!(state.read()["Mesh_ab"], next);
+        }
+    }
+
+    /// Each `w` marks a changed entry in the order of `held`.
     #[test]
     fn each_writer_moves_only_the_held_entries_its_row_names() {
         use NodeStatus::{Alive, Down, Leaving, Suspected};
@@ -711,14 +862,22 @@ mod membership_rule {
         };
         let peers_retirement = peers_entry(|peer, pod| {
             let answered = answer("Mesh_ab", POD, Alive);
-            GossipController::retire_alias(peer, "p", pod, &answered);
+            let probe = Probe::start(pod, &peer.read());
+            GossipController::record_in_table(peer, "p", &probe, &answered);
         });
+        let reply = |name: &'static str, status| {
+            move |state: &ClusterState, held: Option<&NodeState>| {
+                let seed = entry("init_peer", POD, Suspected, None);
+                let probe = Probe::start(held.unwrap_or(&seed), &state.read());
+                GossipController::record_in_table(state, "m", &probe, &answer(name, POD, status));
+            }
+        };
         type Writer<'a> = Box<dyn Fn(&ClusterState, Option<&NodeState>) + 'a>;
         let rows: Vec<(&str, Writer<'_>, &str)> = vec![
             (
                 "a peer's word, later",
                 Box::new(merged(versioned(Alive, 6, None))),
-                "wwwwwwwww",
+                "ww-wwwwww",
             ),
             (
                 "a peer's word, same version",
@@ -738,48 +897,48 @@ mod membership_rule {
             (
                 "a peer's verdict on a ready pod",
                 Box::new(merged(verdict(Alive, Some("")))),
-                "wwwwwwwww",
+                "ww-wwwwww",
             ),
             (
                 "a peer's Down verdict on a word",
                 Box::new(merged(verdict(Suspected, None))),
-                "wwwwwwwww",
+                "ww-wwwwww",
             ),
             (
                 "a peer's ready pod",
                 Box::new(merged(peers_ready(POD))),
-                "--wwwwwww",
+                "---wwwwww",
             ),
             (
                 "a peer's ready pod elsewhere",
                 Box::new(merged(peers_ready(ELSEWHERE))),
-                "wwwwwwwww",
+                "ww-wwwwww",
             ),
             (
                 "a peer's retirement",
                 Box::new(merged(peers_retirement)),
-                "wwwwwwwww",
+                "ww-wwwwww",
             ),
             (
                 "a ready pod",
                 Box::new(|state: &ClusterState, _: Option<&NodeState>| {
                     members(state).pod_ready("r1", POD.to_string());
                 }),
-                "--wwwwwww",
+                "---wwwwww",
             ),
             (
                 "a ready pod elsewhere",
                 Box::new(|state: &ClusterState, _: Option<&NodeState>| {
                     members(state).pod_ready("r1", ELSEWHERE.to_string());
                 }),
-                "wwwwwwwww",
+                "ww-wwwwww",
             ),
             (
                 "a deleted pod",
                 Box::new(|state: &ClusterState, _: Option<&NodeState>| {
                     members(state).pod_deleted("r1");
                 }),
-                "www-ww---",
+                "ww--ww---",
             ),
             (
                 "a pod not ready",
@@ -790,31 +949,17 @@ mod membership_rule {
             ),
             (
                 "a probe's answer",
-                Box::new(|state: &ClusterState, held: Option<&NodeState>| {
-                    GossipController::record_in_table(state, "m", held, &answer("r1", POD, Alive));
-                }),
-                "-w-wwwwww",
+                Box::new(reply("r1", Alive)),
+                "-wwwwwwww",
             ),
             (
                 "a probe's leave",
-                Box::new(|state: &ClusterState, held: Option<&NodeState>| {
-                    GossipController::record_in_table(
-                        state,
-                        "m",
-                        held,
-                        &answer("r1", POD, Leaving),
-                    );
-                }),
+                Box::new(reply("r1", Leaving)),
                 "ww-wwwwww",
             ),
             (
                 "a retirement",
-                Box::new(|state: &ClusterState, held: Option<&NodeState>| {
-                    if let Some(probed) = held {
-                        let answered = answer("Mesh_ab", POD, Alive);
-                        GossipController::retire_alias(state, "m", probed, &answered);
-                    }
-                }),
+                Box::new(reply("Mesh_ab", Alive)),
                 "----ww---",
             ),
         ];
@@ -871,23 +1016,21 @@ mod membership_rule {
         assert!(wrong.is_empty(), "{wrong:?}");
     }
 
-    /// A reply from the address a probe read does not move an entry that a
-    /// later write moved to another address while the probe ran.
+    /// A relist can move the pod while the old socket still answers.
     #[test]
     fn a_late_reply_leaves_an_entry_that_moved_while_the_probe_ran() {
         let probed = entry("r1", POD, NodeStatus::Alive, Some(""));
         let state = table(&[&entry("m", OWN, NodeStatus::Alive, None), &probed]);
+        let probe = Probe::start(&probed, &state.read());
         MemberTable::new(Arc::clone(&state), "m").pod_ready("r1", ELSEWHERE.to_string());
         let moved = state.read()["r1"].clone();
         assert_eq!(moved.address, ELSEWHERE, "the relist moved the entry");
         let reply = answer("r1", POD, NodeStatus::Alive);
-        GossipController::record_in_table(&state, "m", Some(&probed), &reply);
+        assert!(GossipController::record_in_table(&state, "m", &probe, &reply).is_none());
         assert_eq!(state.read()["r1"], moved);
     }
 
-    /// This node's own entry moves by its own writes alone: no other writer
-    /// writes under its name, nor a ready pod at its address, and a peer's
-    /// later version of it raises its own past that one.
+    /// This node protects its name and socket and raises its version past a peer's later one.
     #[tokio::test(start_paused = true)]
     async fn this_nodes_own_entry_moves_by_its_own_writes_alone() {
         use NodeStatus::{Alive, Down, Leaving, Suspected};
@@ -917,7 +1060,8 @@ mod membership_rule {
         assert_eq!(state.read()["m"], own, "its pod not ready");
         members.pod_deleted("m");
         assert_eq!(state.read()["m"], own, "its pod deleted");
-        GossipController::record_in_table(&state, "m", None, &answer("m", ELSEWHERE, Leaving));
+        let probe = Probe::start(&own, &state.read());
+        GossipController::record_in_table(&state, "m", &probe, &answer("m", ELSEWHERE, Leaving));
         assert_eq!(state.read()["m"], own, "an answer under its name");
         members.pod_ready("r9", OWN.to_string());
         let pod = entry("r9", OWN, Alive, Some(""));

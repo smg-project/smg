@@ -35,9 +35,8 @@ pub struct MeshServerConfig {
     pub self_name: String,
     pub bind_addr: SocketAddr,
     pub advertise_addr: SocketAddr,
-    /// The join peers (`--mesh-peer-urls`): while the membership table holds
-    /// nobody else, they are dialed in turn, one per round, each under its
-    /// own retry backoff, until one answers.
+    /// With no live peer, try the join peers (`--mesh-peer-urls`) in turn,
+    /// each under its own backoff, alternating with probes of possible restarts.
     pub init_peers: Vec<SocketAddr>,
     pub mtls_config: Option<MTLSConfig>,
 }
@@ -64,8 +63,8 @@ pub struct MeshServerHandler {
 
 impl MeshServerHandler {
     /// Whether the gossip loop has sought its peers: the first dial of every
-    /// join peer has ended, answered or failed, or the table holds a member
-    /// to probe. True from the start with no join peer.
+    /// join peer has ended, answered or failed, or the table holds another
+    /// live member. True from the start with no join peer.
     pub fn peers_sought(&self) -> bool {
         self.peers_sought.load(Ordering::Acquire)
     }
@@ -428,44 +427,188 @@ pub fn is_discovered(entry: &NodeState) -> bool {
     entry.metadata.contains_key(DISCOVERED)
 }
 
-fn is_alias(entry: &NodeState) -> bool {
-    entry
-        .metadata
-        .get(DISCOVERED)
-        .is_some_and(|name| !name.is_empty())
-}
-
 fn is_ready_pod(entry: &NodeState) -> bool {
     is_discovered(entry) && status_of(entry) == NodeStatus::Alive
 }
 
-/// A write into the membership table, by its writer. [`write_member`] holds
-/// the rule, one row per writer:
+// A Ready socket can arrive before or after the leave. Keep it local until
+// a probe confirms the member or the watch withdraws the socket.
+const POD_PROBE: &str = "probe-pod:";
+const PEER_PROBE: &str = "probe-peer:";
+
+fn probe_name(key: &str) -> Option<&str> {
+    key.strip_prefix(POD_PROBE)
+        .or_else(|| key.strip_prefix(PEER_PROBE))
+}
+
+fn forget_probe_address(own: &mut NodeState, name: &str) {
+    if !own.metadata.is_empty() {
+        own.metadata.remove(&format!("{POD_PROBE}{name}"));
+        own.metadata.remove(&format!("{PEER_PROBE}{name}"));
+    }
+}
+
+fn note_probe_address(
+    table: &mut BTreeMap<String, NodeState>,
+    self_name: &str,
+    held: Option<(NodeStatus, u64)>,
+    write: &Write<'_>,
+) {
+    let name = write.name(self_name);
+    if name == self_name {
+        return;
+    }
+    let Some(own) = table
+        .get_mut(self_name)
+        .filter(|own| status_of(own) == NodeStatus::Alive)
+    else {
+        return;
+    };
+    match write {
+        Write::Ready { address, .. } => {
+            forget_probe_address(own, name);
+            if *address != own.address {
+                own.metadata
+                    .insert(format!("{POD_PROBE}{name}"), address.as_bytes().to_vec());
+            }
+        }
+        Write::Peer(member)
+            if matches!(held, Some((NodeStatus::Leaving, _)))
+                && status_of(member) == NodeStatus::Alive
+                && member.address != own.address
+                && !own.metadata.contains_key(&format!("{POD_PROBE}{name}")) =>
+        {
+            own.metadata.insert(
+                format!("{PEER_PROBE}{name}"),
+                member.address.as_bytes().to_vec(),
+            );
+        }
+        Write::NotReady(_) | Write::Deleted(_) => {
+            forget_probe_address(own, name);
+        }
+        Write::Retire { probed, .. }
+            if matches!(status_of(probed), NodeStatus::Leaving | NodeStatus::Down)
+                && held == Some((status_of(probed), probed.version)) =>
+        {
+            for prefix in [POD_PROBE, PEER_PROBE] {
+                let key = format!("{prefix}{name}");
+                if own
+                    .metadata
+                    .get(&key)
+                    .is_some_and(|addr| addr.as_slice() == probed.address.as_bytes())
+                {
+                    own.metadata.remove(&key);
+                }
+            }
+        }
+        Write::Leave | Write::Peer(_) | Write::Retire { .. } | Write::Answer { .. } => {}
+    }
+}
+
+/// A retired alias names its member. A discovery alone has no member yet.
+fn member_behind<'a>(
+    table: &'a BTreeMap<String, NodeState>,
+    held: &'a NodeState,
+) -> Option<&'a NodeState> {
+    match held.metadata.get(DISCOVERED) {
+        None => Some(held),
+        Some(name) if name.is_empty() => None,
+        Some(name) => table.get(std::str::from_utf8(name).ok()?),
+    }
+}
+
+pub(crate) fn restart_targets<'a>(
+    table: &'a BTreeMap<String, NodeState>,
+    self_name: &str,
+) -> impl Iterator<Item = (&'a NodeState, &'a str)> {
+    table
+        .get(self_name)
+        .into_iter()
+        .flat_map(|own| &own.metadata)
+        .filter_map(move |(key, value)| {
+            let held = table.get(probe_name(key)?)?;
+            (status_of(member_behind(table, held)?) == NodeStatus::Leaving)
+                .then_some((held, std::str::from_utf8(value).ok()?))
+        })
+}
+
+fn advertised(mut entry: NodeState) -> NodeState {
+    entry.metadata.retain(|key, _| probe_name(key).is_none());
+    entry
+}
+
+/// The answer may name a different member, so capture all leaves before the dial.
+pub(crate) struct Probe<'a> {
+    target: &'a NodeState,
+    leaves: HashMap<String, u64>,
+}
+
+impl<'a> Probe<'a> {
+    pub(crate) fn start(target: &'a NodeState, table: &BTreeMap<String, NodeState>) -> Self {
+        let leaves = table
+            .values()
+            .filter(|member| status_of(member) == NodeStatus::Leaving)
+            .map(|member| (member.name.clone(), member.version))
+            .collect();
+        Self { target, leaves }
+    }
+
+    pub(crate) fn target(&self) -> &NodeState {
+        self.target
+    }
+
+    pub(crate) fn relay_request(&self) -> gossip_message::Payload {
+        gossip_message::Payload::PingReq(gossip::PingReq {
+            node: Some(self.target.clone()),
+        })
+    }
+
+    /// The relay must already know the socket under this name.
+    pub(crate) fn can_relay(
+        table: &BTreeMap<String, NodeState>,
+        self_name: &str,
+        target: &NodeState,
+    ) -> bool {
+        table
+            .get(&target.name)
+            .is_some_and(|held| held.address == target.address)
+            || restart_targets(table, self_name)
+                .any(|(held, address)| held.name == target.name && address == target.address)
+    }
+
+    pub(crate) fn state_sync(table: &BTreeMap<String, NodeState>, self_name: &str) -> StateSync {
+        let nodes = table
+            .values()
+            .cloned()
+            .map(|member| {
+                if member.name == self_name {
+                    advertised(member)
+                } else {
+                    member
+                }
+            })
+            .collect();
+        StateSync { nodes }
+    }
+}
+
+/// Only a member's `Alive` reply to a probe started after its recorded leave
+/// replaces `Leaving`. Direct and relayed probes check the answering name,
+/// even when a pod alias supplied the socket.
 ///
-/// | Writer | Replaces the entry held under the name | Writes |
-/// |---|---|---|
-/// | `Leave` | this node's own, unless leaving | `Leaving`, one version up |
-/// | `Peer`, under this node's name | none | its own one version past a later one |
-/// | `Peer`: a word, a verdict, a retirement | an earlier version; at the same one, a marked entry, or as a leave a suspicion | the peer's entry |
-/// | `Ready`, or a ready pod's `Peer` entry | an earlier marked entry; an earlier word or alias elsewhere; an earlier one no live member answers for | `Alive`, marked, one version up |
-/// | `NotReady` | the one at the pod's name, whatever its address, if `Init` or `Alive` | `Suspected`, one version up |
-/// | `Deleted` | the one at the pod's name, whatever its address, unless `Down` | `Down`, one version up |
-/// | `Answer` | any, but a leave unless it answers one, or one that moved off the address probed | its status and address, unmarked, at the version held |
-/// | `Retire` | the marked one the probe read, unchanged and not `Down` | `Down`, one version up, marked with the name answered |
-///
-/// No writer but this node writes under its name, and no ready pod at its
-/// address. A verdict keeps the mark of the entry it is about.
+/// Only this node writes under its name. A Ready pod cannot claim this
+/// node's address. A verdict keeps the discovery mark of the entry it saw.
 pub(crate) enum Write<'a> {
     Leave,
-    /// An entry of a peer's table.
+    /// At equal versions a member's word beats a discovery and a leave
+    /// beats a suspicion, since a failed probe can race a shutdown.
     Peer(NodeState),
-    /// A member's reply to a probe of `probed`, the entry the probe read,
-    /// if the table held one.
     Answer {
         answer: &'a NodeUpdate,
-        probed: Option<&'a NodeState>,
+        probe: &'a Probe<'a>,
     },
-    /// The member at the entry `probed` answered under `answered`.
+    /// Retire the unchanged pod alias only after accepting an `Alive` reply.
+    /// Until then it may be the only route to a restarted member.
     Retire {
         probed: &'a NodeState,
         answered: &'a str,
@@ -481,6 +624,18 @@ pub(crate) enum Write<'a> {
     Deleted(&'a str),
 }
 
+impl Write<'_> {
+    fn name<'a>(&'a self, self_name: &'a str) -> &'a str {
+        match self {
+            Self::Leave => self_name,
+            Self::Peer(entry) => &entry.name,
+            Self::Answer { answer, .. } => &answer.name,
+            Self::Retire { probed, .. } => &probed.name,
+            Self::Ready { name, .. } | Self::NotReady(name) | Self::Deleted(name) => name,
+        }
+    }
+}
+
 /// The entry a write held before, and the one it wrote.
 pub type Written = (Option<NodeState>, NodeState);
 
@@ -491,7 +646,34 @@ pub(crate) fn write_member(
     self_name: &str,
     write: Write<'_>,
 ) -> Option<Written> {
-    let entry = ruled(table, self_name, write)?;
+    let name = write.name(self_name);
+    let held = table
+        .get(name)
+        .map(|entry| (status_of(entry), entry.version));
+    note_probe_address(table, self_name, held, &write);
+    let confirmed = matches!(write, Write::Answer { .. } | Write::Retire { .. });
+    let entry = if let Some((NodeStatus::Leaving, version)) = held {
+        let Write::Answer { answer, probe } = &write else {
+            return None;
+        };
+        if name == self_name
+            || answer.status() != NodeStatus::Alive
+            || probe.leaves.get(name) != Some(&version)
+        {
+            return None;
+        }
+        let mut entry = member_word(table.get(name), answer);
+        // A later leave must be distinct from the one this probe saw.
+        entry.version = version.saturating_add(1);
+        entry
+    } else {
+        ruled(table, self_name, write)?
+    };
+    if confirmed && status_of(&entry) != NodeStatus::Leaving {
+        if let Some(own) = table.get_mut(self_name) {
+            forget_probe_address(own, &entry.name);
+        }
+    }
     let held = table.insert(entry.name.clone(), entry.clone());
     Some((held, entry))
 }
@@ -504,13 +686,11 @@ fn ruled(
     let own = table.get(self_name);
     let entry = match write {
         Write::Leave => {
-            let own = own.filter(|own| status_of(own) != NodeStatus::Leaving)?;
-            let status = NodeStatus::Leaving as i32;
-            let version = own.version.saturating_add(1);
+            let own = own?;
             return Some(NodeState {
-                status,
-                version,
-                ..own.clone()
+                status: NodeStatus::Leaving as i32,
+                version: own.version.saturating_add(1),
+                ..advertised(own.clone())
             });
         }
         Write::Peer(entry) if entry.name == self_name => {
@@ -522,27 +702,14 @@ fn ruled(
             });
         }
         Write::Peer(entry) => newer(table, entry)?,
-        Write::Answer { answer, probed } => {
+        Write::Answer { answer, probe } => {
             let held = table.get(&answer.name);
-            let probed = probed.filter(|probed| probed.name == answer.name);
-            let moved = probed
-                .zip(held)
-                .is_some_and(|(probed, held)| probed.address != held.address);
-            let leaving = NodeStatus::Leaving as i32;
-            let left = held.is_some_and(|held| held.status == leaving);
-            let alive = answer.status == NodeStatus::Alive as i32;
-            if moved || !(alive || answer.status == leaving) || (left && alive) {
+            let moved = probe.target.name == answer.name
+                && held.is_some_and(|held| probe.target.address != held.address);
+            if moved || !matches!(answer.status(), NodeStatus::Alive | NodeStatus::Leaving) {
                 return None;
             }
-            let mut metadata = held.map(|held| held.metadata.clone()).unwrap_or_default();
-            metadata.remove(DISCOVERED);
-            NodeState {
-                name: answer.name.clone(),
-                address: answer.address.clone(),
-                status: answer.status,
-                version: held.map_or(1, |held| held.version),
-                metadata,
-            }
+            member_word(held, answer)
         }
         Write::Retire { probed, answered } => {
             let held = table.get(&probed.name).filter(|held| {
@@ -596,34 +763,32 @@ fn ruled(
     (entry.name != self_name && !own_pod).then_some(entry)
 }
 
+fn member_word(held: Option<&NodeState>, answer: &NodeUpdate) -> NodeState {
+    let mut metadata = held.map(|entry| entry.metadata.clone()).unwrap_or_default();
+    metadata.remove(DISCOVERED);
+    NodeState {
+        name: answer.name.clone(),
+        address: answer.address.clone(),
+        status: answer.status,
+        version: held.map_or(1, |entry| entry.version),
+        metadata,
+    }
+}
+
 /// `entry`, where it replaces the entry held under its name or none is held.
 fn newer(table: &BTreeMap<String, NodeState>, entry: NodeState) -> Option<NodeState> {
     let held = table.get(&entry.name);
-    held.is_none_or(|held| replaces(held, &entry, no_live_member(table, held)))
+    held.is_none_or(|held| replaces(table, held, &entry))
         .then_some(entry)
 }
 
-/// Whether no live member answers for `held`: a word `Down` or `Leaving`,
-/// or an alias whose member is absent, `Down` or `Leaving`.
-fn no_live_member(table: &BTreeMap<String, NodeState>, held: &NodeState) -> bool {
-    let member = match held.metadata.get(DISCOVERED) {
-        Some(name) if !name.is_empty() => std::str::from_utf8(name)
-            .ok()
-            .and_then(|name| table.get(name)),
-        _ => Some(held),
-    };
-    member.is_none_or(|member| matches!(status_of(member), NodeStatus::Down | NodeStatus::Leaving))
-}
-
-/// Whether `incoming`, a peer's entry or a ready pod's, replaces `held`, as
-/// the rule of [`Write`] says, `left` where [`no_live_member`] holds for
-/// `held`. A ready pod's entry is no member's word.
-fn replaces(held: &NodeState, incoming: &NodeState, left: bool) -> bool {
+fn replaces(table: &BTreeMap<String, NodeState>, held: &NodeState, incoming: &NodeState) -> bool {
     let later = incoming.version > held.version;
     if is_ready_pod(incoming) {
-        let marked = is_discovered(held) && !is_alias(held);
-        let gone = held.address != incoming.address || left;
-        return later && (marked || gone);
+        let replaceable = member_behind(table, held).is_none_or(|member| {
+            matches!(status_of(member), NodeStatus::Down | NodeStatus::Leaving)
+        });
+        return later && (held.address != incoming.address || replaceable);
     }
     let same = incoming.version == held.version;
     let leave =

@@ -56,7 +56,7 @@ use super::{
             gossip_server::{Gossip, GossipServer},
             GossipMessage, NodeState, NodeStatus, NodeUpdate, Ping, PingReq, StreamMessage,
         },
-        member_transition_line, status_of, write_member, ClusterState, Write,
+        member_transition_line, status_of, write_member, ClusterState, Probe, Write,
     },
     transport::{
         limits::MAX_MESSAGE_SIZE,
@@ -251,11 +251,9 @@ impl GossipService {
         })
     }
 
-    /// Takes a peer's table into this node's, each entry as the rule of
-    /// [`Write`] lets it: a member that missed a leave and then probed the
-    /// stopped node holds a suspicion at the leave's version, and this node
-    /// raises its own version past a peer's later one, so its entry and its
-    /// next write (the leave) win over the peer's.
+    /// A live node raises its own version past a peer's later one so its
+    /// next leave wins. A peer that missed the leave and probed the stopped
+    /// node can have a suspicion at the same version as the leave.
     fn merge_state(&self, incoming_nodes: Vec<NodeState>) -> bool {
         let mut state = self.state.write();
         let mut updated = false;
@@ -322,14 +320,7 @@ impl Gossip for GossipService {
             }
             Some(gossip::gossip_message::Payload::PingReq(PingReq { node: Some(node) })) => {
                 log::debug!("PingReq to node {} addr:{}", node.name, node.address);
-                // A relayed probe goes to a member this node holds, at the
-                // address it holds that member at, and to no other address.
-                let held = self
-                    .state
-                    .read()
-                    .get(&node.name)
-                    .is_some_and(|member| member.address == node.address);
-                if !held {
+                if !Probe::can_relay(&self.state.read(), &self.self_name, &node) {
                     return Err(Status::not_found(
                         "PingReq names no member this node holds at that address",
                     ));
