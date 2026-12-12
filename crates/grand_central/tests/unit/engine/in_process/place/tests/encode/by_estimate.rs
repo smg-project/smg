@@ -343,7 +343,7 @@ fn an_encode_request_that_names_its_worker_takes_no_estimate() {
 /// prompt as held and decide under the stock binding, which takes no name.
 /// The next call of the same prompt is the stock binding's. A request that
 /// states no item goes by its one estimate the same way. So it does where
-/// the stock binding's admission reads the encoders' pool: such a request
+/// the stock binding's admission reads the `encode` role: such a request
 /// has the encoders' list asked its word ahead of its pair.
 ///
 /// The prefill whose events store the prompt carries no label and holds
@@ -357,12 +357,12 @@ fn a_named_encode_request_goes_by_one_estimate() {
         document.bindings[0].profile_override = Override::Allowed;
         if gated {
             document.view.max_report_age_ms = Some(15_000);
-            // The prefills' counts sends against a capacity the case does
+            // The prefills' counts sends against a limit the case does
             // not reach, and the encoders' reads the requests that wait.
-            let limits = json!([
-                { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-                { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
-            ]);
+            let limits = json!({
+                "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+                "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+            });
             let admission = serde_json::from_value(load_limited(limits));
             let admission = admission.expect("a well-formed admission");
             document.admissions.insert("batch".to_owned(), admission);

@@ -770,9 +770,9 @@ struct RoutingArgs {
     )]
     grand_central: String,
 
-    /// Put this gateway under a Grand Central controller: the address of
-    /// the controller's gateway listener. The controller supplies the
-    /// workers. The gateway follows its worker list, and registers,
+    /// List the Grand Central controller's gateway listeners in the order
+    /// to try them. Separate addresses with commas. The controller supplies
+    /// the workers. The gateway follows its worker list, and registers,
     /// discovers and health-checks no worker of its own and polls no load.
     /// The controller decides a request's worker on the routes that ask it
     /// (crates/grand_central/docs/service.md lists them). The gateway's own
@@ -783,7 +783,7 @@ struct RoutingArgs {
     /// comes, and the gateway asks again. Needs --grand-central on and
     /// Linux or macOS, and is refused beside worker URLs, a discovery
     /// provider or a mesh
-    #[arg(long, value_name = "HOST:PORT", help_heading = "Routing Policy")]
+    #[arg(long, value_name = "HOST:PORT[,...]", help_heading = "Routing Policy")]
     grand_central_address: Option<String>,
 
     /// Dial that controller under TLS: the PEM file of the root that proves

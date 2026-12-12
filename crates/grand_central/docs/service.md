@@ -97,18 +97,12 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 | Flag | Default | Effect |
 |---|---|---|
 | `--tls-cert`, `--tls-key` | none | The PEM server chain and its key, for the gRPC listeners. Give the two together. |
-| `--gateway-client-ca`, `--control-client-ca`, `--replication-client-ca` | none | A PEM client CA for one scope. |
+| `--gateway-client-ca`, `--control-client-ca`, `--replication-client-ca` | none | A PEM client CA for one scope. A standby also uses the replication CA to verify the leader. |
 
-- A client CA requires server TLS.
-  It conflicts with `--identity-as-told` on that listener.
-
-- A client CA requires a verified certificate at transport level.
-  This build has no certificate-to-principal mapping.
-
-- Calls requiring a principal use a listener configured with `--identity-as-told`.
-
+- A listener with a client CA requires mutual TLS and refuses `--identity-as-told`.
+- Only `Replicate` uses the certificate to identify the caller.
+- Other calls requiring a principal use a listener configured with `--identity-as-told`.
 - A stated subject is a visible ASCII token of at most 253 bytes without commas.
-
 - The service checks the scope before the principal.
 
 ### Leader election
@@ -584,11 +578,11 @@ The `client` feature turns on `follower` and `controller` together.
 
 - `--grand-central` takes `on` or `off`, and its default is `off`.
 
-- `--grand-central-address` takes `HOST:PORT`, and has no default.
+- `--grand-central-address` takes one `HOST:PORT` or a comma-separated list for [several replicas](run-as-a-service.md#6-run-more-than-one-controller) and has no default.
 
 - `--grand-central-ca-cert-path` takes a `PATH`, needs `--grand-central-address`, and has no default.
 
-- `--grand-central-address HOST:PORT` puts the SMG gateway under the service.
+- `--grand-central-address` puts the SMG gateway under the service.
   It needs `--grand-central on`.
   The start refuses the address together with `--worker-urls`, `--encode`, `--prefill`, `--decode`, `--service-discovery` or `--discovery-provider`.
 
@@ -1538,12 +1532,18 @@ The spec slice includes retained generations with a store.
   Reports return with the monitor's first poll: polls are its interval apart, 10 seconds by default.
 
 **`Replicate`.**
-Automatic following uses the advertised leader host and the same fixed replication port on each replica.
-A replica that follows refuses port 0 on its replication listener.
-It runs in cleartext with `--identity-as-told replication`.
+A standby dials the leader's advertised host at the same fixed, nonzero replication port on every replica.
+For cleartext, use `--identity-as-told replication` on a trusted network.
 
-A replica under a shared lease that cannot follow logs a warning and reads `smg_grand_central_replication_off` as 1.
-It starts a takeover with no worker list and no spec generations from its old leader.
+TLS replication requires `--tls-cert`, `--tls-key` and `--replication-client-ca` on every replica.
+Both replicas present their server certificates and verify each other's chains against the replication CA.
+The standby checks the leader's advertised host, and the leader ignores `x-smg-principal`.
+The standby's leaf certificate must list `ReplicaHello.replica_id` exactly, including case, as a DNS or IPv4 subject alternative name.
+Without its own ID, a replica can [accept standbys during an upgrade](run-as-a-service.md#6-run-more-than-one-controller) but makes no outbound replication calls.
+
+Under a shared lease, a replica without a replication credential warns and reports `smg_grand_central_replication_off` as 1.
+It takes over without the leader's workers or spec generations.
+If a dial fails, the gauge stays at 0 and the standby logs the cause.
 
 A standby leaves its stream at once when its lease names another leader or another term, unless the lease records the take the stream's first frame stated.
 A release under the same term leaves the stream open so the leader can name its successor.
@@ -2150,9 +2150,9 @@ Its lease stays on file.
 - Behind each event of the watch it tells the link the key of a worker that entered the list or left it.
   The link's next `Hello` states that key beside the worker of a lease and of a pin, for [a controller that lists the worker under another id](guarantees.md#when-a-gateway-meets-a-new-leader).
 
-- After a session's end, or a dial that fails, it waits and dials the link again in place.
-  The wait is 250 ms at first and doubles each time, up to five seconds.
-  For 30 seconds it is cut at one second, and then it doubles on from there.
+- After a session ends or a dial fails, the keeper retries the same link at the next address.
+  The wait starts at 250 ms and doubles up to five seconds.
+  For 30 seconds the wait is capped at one second, then doubles from there.
 
 - Those 30 seconds start with the keeper, and again at the end of a session that stood five seconds.
   A session that ended sooner behind its welcome starts none.
@@ -2161,8 +2161,8 @@ Its lease stays on file.
   One controller's gateways lose their sessions at one instant, and dial at instants of their own from that wait on.
   No wait is longer than the doubling makes it.
 
-- A replica that does not lead names the leader, and the keeper dials that leader at once.
-  It follows two such words in a row, then waits.
+- When a replica names the leader, the keeper tries that leader at once without advancing through the list.
+  After two redirects in a row, it waits before trying the next listed address.
 
 - The wait starts again at 250 ms once the watch tells an event at a place.
   A quiet fleet tells none, so a session opened again with no change keeps the last wait.
