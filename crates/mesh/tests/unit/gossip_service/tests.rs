@@ -960,7 +960,7 @@ mod membership_rule {
             (
                 "a retirement",
                 Box::new(reply("Mesh_ab", Alive)),
-                "----ww---",
+                "ww--ww---",
             ),
         ];
         let own = entry("m", OWN, Alive, None);
@@ -1028,6 +1028,38 @@ mod membership_rule {
         let reply = answer("r1", POD, NodeStatus::Alive);
         assert!(GossipController::record_in_table(&state, "m", &probe, &reply).is_none());
         assert_eq!(state.read()["r1"], moved);
+    }
+
+    #[test]
+    fn a_failed_pod_probe_keeps_the_confirmed_name_and_address() {
+        use NodeStatus::{Alive, Down, Suspected};
+
+        let pod = entry("r1", POD, Alive, Some(""));
+        let missed = GossipController::probe_verdict(&pod, &pod).expect("first miss");
+        let down = GossipController::probe_verdict(&missed, &missed).expect("second miss");
+        for (advertised, expected) in [
+            (POD, [(Suspected, 6), (Down, 7)]),
+            (ELSEWHERE, [(Alive, 5), (Alive, 5)]),
+        ] {
+            let state = table(&[&pod]);
+            let probe = Probe::start(&pod, &state.read());
+            let reply = answer("r1", advertised, Alive);
+            let word = GossipController::record_in_table(&state, "m", &probe, &reply)
+                .expect("confirmed member");
+            assert_eq!(
+                GossipController::probe_verdict(&word, &pod),
+                None,
+                "the member answered while another probe of the pod was pending"
+            );
+            for (verdict, (status, version)) in [&missed, &down].into_iter().zip(expected) {
+                gossip(&state, "m").merge_state(vec![verdict.clone()]);
+                let want = NodeState {
+                    version,
+                    ..entry("r1", advertised, status, None)
+                };
+                assert_eq!(state.read()["r1"], want, "{advertised} {verdict:?}");
+            }
+        }
     }
 
     /// This node protects its name and socket and raises its version past a peer's later one.

@@ -4,17 +4,13 @@
 //! names the send or the worker, what was expected and what was seen. A cell
 //! passes when its run gives no finding.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    cell::{Answers, Bound, Expectation, HeaderRule, Metric, Statuses},
+    cell::{Answers, Bound, Expectation, HeaderRule, Statuses},
     metrics,
     script::{Answer, Seen},
 };
-
-/// How far a metric's value may stand from the value a cell names and
-/// still be that value.
-const SAME: f64 = 1e-9;
 
 /// The findings of a run: empty where every expectation holds. `fill` fills
 /// the placeholders of a label's value.
@@ -29,11 +25,24 @@ pub fn check(expected: &[Expectation], seen: &Seen, fill: &dyn Fn(&str) -> Strin
     for expectation in expected {
         match expectation {
             Expectation::Answers(want) => match seen.answers.get(&want.of) {
-                Some(got) => answers(want, got, &mut findings),
+                Some(got) => {
+                    let of_status = |answer: &&Answer| want.only.is_none_or(|s| s == answer.status);
+                    let got: Vec<Answer> = got.iter().filter(of_status).cloned().collect();
+                    match want.only {
+                        // Each rule would hold of no answer.
+                        Some(only) if got.is_empty() => findings.push(format!(
+                            "`{}`: no answer carries status {only}, which the entry reads alone",
+                            want.of
+                        )),
+                        _ => answers(want, &got, &mut findings),
+                    }
+                }
                 None => findings.push(format!("`{}`: the send did not run", want.of)),
             },
             Expectation::Received(counts) => received(counts, seen, &mut findings),
-            Expectation::Metric(want) => findings.extend(metric(want, seen, fill)),
+            Expectation::Metric(want) => {
+                findings.extend(metrics::series(want, &seen.metrics, fill));
+            }
         }
     }
     findings
@@ -95,6 +104,11 @@ fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
             by_worker()
         ));
     }
+    if let Some(answer) = want.in_turn.then(|| out_of_turn(got)).flatten() {
+        findings.push(format!(
+            "`{of}`: the workers did not serve in turn from answer {answer}"
+        ));
+    }
     if let Some(bound) = &want.took_ms {
         findings.extend(broken(
             of,
@@ -103,6 +117,28 @@ fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
             |answer| answer.came() && !bound.holds(answer.took_ms),
         ));
     }
+}
+
+/// The first answer, counted from 1, that breaks the turns, in request
+/// order. With n the number of distinct workers the answers name: the first
+/// n answers each name a different worker; every later answer names the
+/// worker of the answer n before it; an answer that names no worker breaks
+/// the turns at its own place.
+fn out_of_turn(got: &[Answer]) -> Option<usize> {
+    let workers: Vec<Option<&str>> = got.iter().map(|answer| answer.worker.as_deref()).collect();
+    let round = tally(workers.iter().flatten()).len();
+    let mut served = BTreeSet::new();
+    for (at, worker) in workers.iter().enumerate() {
+        let breaks = match worker {
+            None => true,
+            Some(_) if at < round => !served.insert(*worker),
+            Some(_) => *worker != workers[at - round],
+        };
+        if breaks {
+            return Some(at + 1);
+        }
+    }
+    None
 }
 
 /// One finding for a rule that some answers of a send break: how many break
@@ -210,47 +246,6 @@ fn received(counts: &BTreeMap<String, Bound>, seen: &Seen, findings: &mut Vec<St
             None => findings.push(format!("`{worker}` gave no count of its requests")),
         }
     }
-}
-
-/// One series of the metrics page against the cell's value.
-fn metric(want: &Metric, seen: &Seen, fill: &dyn Fn(&str) -> String) -> Option<String> {
-    let labels: BTreeMap<String, String> = want
-        .labels
-        .iter()
-        .map(|(name, value)| (name.clone(), fill(value)))
-        .collect();
-    let series = {
-        let labels: Vec<String> = labels
-            .iter()
-            .map(|(name, value)| format!("{name}=\"{value}\""))
-            .collect();
-        format!("{}{{{}}}", want.name, labels.join(","))
-    };
-    let Some(value) = metrics::sum(&seen.metrics, &want.name, &labels) else {
-        return Some(format!("the metrics page has no sample of {series}"));
-    };
-    if value.is_nan() {
-        // No comparison below would name it: NaN is on neither side of a
-        // number.
-        return Some(format!("{series} reads NaN, which is no value"));
-    }
-    let mut expected = Vec::new();
-    if let Some(is) = want.is.filter(|is| (value - is).abs() > SAME) {
-        expected.push(format!("{is}"));
-    }
-    if let Some(min) = want.min.filter(|min| value < *min) {
-        expected.push(format!("at least {min}"));
-    }
-    if let Some(max) = want.max.filter(|max| value > *max) {
-        expected.push(format!("at most {max}"));
-    }
-    if expected.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "{series} reads {value}, where the cell expects {}",
-        expected.join(" and ")
-    ))
 }
 
 #[cfg(test)]

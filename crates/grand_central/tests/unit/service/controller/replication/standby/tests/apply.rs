@@ -289,6 +289,9 @@ fn a_load_row_an_older_leader_tells_takes_its_place_and_writes_nothing() {
         resync_required: false,
         snapshot: None,
         head_seq: term.at.seq + 3,
+        acquired_at_micros: 0,
+        acquired_by: String::new(),
+        acquired_term: 0,
     };
     assert_eq!(follower.apply(&older, at), Ok(()));
     // The standby went on with the next watched event: it holds both
@@ -587,6 +590,9 @@ fn the_standbys_numbers() {
                 resync_required: false,
                 snapshot: None,
                 head_seq: 0,
+                acquired_at_micros: 0,
+                acquired_by: String::new(),
+                acquired_term: 0,
             })
             .collect();
         let began = Instant::now();
@@ -888,7 +894,14 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
     // Under a shared lease, and it has not led: its door writes no row.
     let elector = election();
     let fence = Some(elector.fence());
-    let following = Generations::stating(Arc::clone(&store), catalog, Arc::clone(&objects), fence);
+    let lag = Lag::new(Duration::ZERO).1;
+    let following = Generations::stating(
+        Arc::clone(&store),
+        catalog,
+        Arc::clone(&objects),
+        fence,
+        lag,
+    );
     let follower = Follower::new(store, log, Arc::clone(&objects)).through(Arc::new(following));
     let object = |url: &str| objects.registry().get_by_url(url).expect("an object");
     let at = Instant::now();

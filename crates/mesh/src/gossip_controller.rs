@@ -52,7 +52,7 @@ use super::{
             gossip_client::GossipClient, gossip_message, NodeState, NodeStatus, NodeUpdate, Ping,
             StreamMessage,
         },
-        is_discovered, member_transition_line, restart_targets, status_of, write_member,
+        is_discovered, is_live, member_transition_line, restart_targets, status_of, write_member,
         ClusterState, Probe, Write,
     },
 };
@@ -441,9 +441,7 @@ impl GossipController {
     ) -> bool {
         let probed = probe.target();
         let peer_name = &probed.name;
-        let expect_same_name = !is_join_peer(peer_name)
-            && !is_discovered(probed)
-            && status_of(probed) != NodeStatus::Leaving;
+        let expect_same_name = !is_discovered(probed) && status_of(probed) != NodeStatus::Leaving;
         if expect_same_name && node_update.name != *peer_name {
             log::warn!(
                 "The relay through {} answered for {}, not {}: a stale address, next relay",
@@ -484,17 +482,10 @@ impl GossipController {
         }
     }
 
-    /// The entry a failed probe of `probed` broadcasts, made from `entry`,
-    /// the member's entry as the table holds it behind the probe:
-    /// `Suspected`, or `Down` where the probe read it `Suspected`, one
-    /// version past the entry the probe read. `None` where `entry` no
-    /// longer stands at the version and status the probe read (a word the
-    /// table took while the probe ran stands, and the next round probes the
-    /// member again while it is still one to probe) or where `entry` is
-    /// already `Down` or `Leaving`, so a failed probe never turns `Down` or
-    /// `Leaving` back into `Suspected`. The verdict keeps the entry's mark.
+    /// A failed probe advances only an unchanged live entry to `Suspected`, then
+    /// `Down`. A reply can change the address or discovery mark at the same version.
     pub(crate) fn probe_verdict(entry: &NodeState, probed: &NodeState) -> Option<NodeState> {
-        if entry.version != probed.version || entry.status != probed.status {
+        if entry != probed {
             return None;
         }
         let next_status = match status_of(entry) {
@@ -641,9 +632,7 @@ impl GossipController {
     }
 
     fn is_live_peer(&self, name: &str, node: &NodeState) -> bool {
-        name != self.self_name
-            && node.status != NodeStatus::Down as i32
-            && node.status != NodeStatus::Leaving as i32
+        name != self.self_name && is_live(node)
     }
 
     fn has_another_member(&self) -> bool {

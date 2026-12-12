@@ -54,7 +54,15 @@ from typing import Any
 
 from smg_grpc_servicer.config_view import positive_int
 from smg_grpc_servicer.constrained_decoding import structural_tag_vocabulary
-from smg_grpc_servicer.hostport import host_port
+from smg_grpc_servicer.hostport import (
+    host_flags as _host_flags,
+)
+from smg_grpc_servicer.hostport import (
+    host_port,
+)
+from smg_grpc_servicer.hostport import (
+    split_tcp_host_port as _split_tcp_host_port,
+)
 
 # The lifecycle's defaults and the switch's choices, re-exported: this
 # launcher's own documented values.
@@ -595,19 +603,6 @@ def _normalize_dp_address(raw: str) -> str:
     return address
 
 
-def _host_flags(host: str) -> tuple[bool, bool]:
-    """Return ``(is_loopback, is_unspecified)`` for a bare IP literal or hostname."""
-    if host == "*":
-        return False, True
-    if host.lower() == "localhost":
-        return True, False
-    try:
-        addr = ipaddress.ip_address(host)
-    except ValueError:
-        return False, False
-    return addr.is_loopback, addr.is_unspecified
-
-
 def _is_multinode_dp_args(args: Any) -> bool:
     """Whether ``args`` asks for DP ranks split across hosts
     (``data_parallel_size_local < data_parallel_size``, or ``nnodes > 1`` with
@@ -664,22 +659,6 @@ def _resolve_dp_local(args: Any, dp_size: int) -> int | None:
         f"--data-parallel-size ({dp_size}) must be evenly divisible by --nnodes ({nnodes}) "
         "(or pass --data-parallel-size-local explicitly)"
     )
-
-
-def _split_tcp_host_port(endpoint: str) -> tuple[str, str | None]:
-    """Return ``(host, port)`` for a ``tcp://`` endpoint (brackets stripped for IPv6)."""
-    authority = endpoint[len("tcp://") :]
-    if authority.startswith("["):
-        end = authority.find("]")
-        if end == -1:
-            return authority, None
-        rest = authority[end + 1 :]
-        port = rest[1:] if rest.startswith(":") else None
-        return authority[1:end], port
-    if ":" in authority:
-        host, port = authority.rsplit(":", 1)
-        return host, port
-    return authority, None
 
 
 def _hosts_may_overlap(first: str, second: str) -> bool:

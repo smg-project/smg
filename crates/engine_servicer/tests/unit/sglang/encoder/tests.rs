@@ -1359,3 +1359,321 @@ async fn preprocessing_media_fault_preserves_trailers_and_notifies_forget() {
     assert_eq!(cmd["rid"], "mm-fault-1");
     assert_eq!(h.runtime.loads(), (0, 0));
 }
+
+#[test]
+fn encoder_server_prepare_warmup_image_runs_before_ready_and_releases_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config();
+    cfg.control_listen = "127.0.0.1:0".into();
+    cfg.native_commands = format!("ipc://{}/commands.sock", dir.path().display());
+    cfg.native_events = format!("ipc://{}/events.sock", dir.path().display());
+    cfg.max_cpu_work_bytes = Some(1024);
+
+    let shm_file = dir.path().join("smg-epd-warmup.bin");
+    std::fs::write(&shm_file, [1u8; 8]).unwrap();
+    let shm_path = shm_file.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen_calls = calls.clone();
+    let processor: EncoderProcessor = Arc::new(move |modality, items, memory| {
+        seen_calls.fetch_add(1, Ordering::SeqCst);
+        let shm_path = shm_path.clone();
+        Box::pin(async move {
+            assert_eq!(modality, EncoderModality::Image);
+            assert_eq!(items.len(), 1);
+            memory.reserve(64)?;
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: vec![NativeBatchMeta {
+                        pixel_dtype: "bfloat16".into(),
+                        pixel_shape: vec![4, 1],
+                        pixel_offset: 0,
+                        pixel_nbytes: 8,
+                        grid_thw: vec![[1, 2, 2]],
+                        placeholder_lengths: vec![4],
+                        second_per_grid_ts: None,
+                        second_per_grid_shape: Vec::new(),
+                        item_hashes: vec!["aa".repeat(32)],
+                    }],
+                    shm_name: Some("smg-epd-warmup.bin".into()),
+                    shm_nbytes: 8,
+                    shm_guard: Some(ShmGuard::new(shm_path)),
+                    inline_pixels: None,
+                },
+                embedding_tokens: 4,
+            })
+        })
+    });
+
+    let server = EncoderServer::start(cfg, processor).unwrap();
+    assert!(
+        !server.runtime.ready(),
+        "server must remain not-ready before Python connects"
+    );
+
+    let (artifact, memory) = server
+        .prepare_warmup_image("data:image/png;base64,AA==".into(), Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(artifact.embedding_tokens, 4);
+    assert_eq!(server.active(), 0);
+    assert_eq!(
+        server
+            .runtime
+            .pre_decode_cache
+            .lock()
+            .unwrap()
+            .by_source
+            .len(),
+        0
+    );
+    assert_eq!(server.runtime.cpu_budget.used.load(Ordering::Acquire), 64);
+    assert!(
+        shm_file.exists(),
+        "SHM file stays live while ShmGuard is held"
+    );
+
+    match artifact.payload {
+        EncoderPayload::Compact {
+            batches,
+            shm_name,
+            shm_nbytes,
+            shm_guard,
+            inline_pixels,
+        } => {
+            let meta = compact_artifact_v2(shm_name.as_deref(), shm_nbytes, &batches);
+            assert_eq!(meta["kind"], "compact");
+            assert_eq!(meta["shm_name"], "smg-epd-warmup.bin");
+            assert_eq!(meta["batches"].as_array().unwrap().len(), 1);
+            assert!(inline_pixels.is_none());
+            drop(shm_guard);
+        }
+        EncoderPayload::LegacyProto(_) => panic!("expected compact warmup artifact"),
+    }
+    assert!(
+        !shm_file.exists(),
+        "dropping ShmGuard must unlink warmup SHM file"
+    );
+
+    drop(memory);
+    assert_eq!(server.runtime.cpu_budget.used.load(Ordering::Acquire), 0);
+
+    let empty_err = server
+        .prepare_warmup_image(String::new(), Duration::from_secs(1))
+        .err()
+        .unwrap();
+    assert_eq!(empty_err.code(), tonic::Code::InvalidArgument);
+
+    let zero_timeout_err = server
+        .prepare_warmup_image("data:image/png;base64,AA==".into(), Duration::ZERO)
+        .err()
+        .unwrap();
+    assert_eq!(zero_timeout_err.code(), tonic::Code::DeadlineExceeded);
+
+    server.drain();
+    let drained_err = server
+        .prepare_warmup_image("data:image/png;base64,AA==".into(), Duration::from_secs(1))
+        .err()
+        .unwrap();
+    assert_eq!(drained_err.code(), tonic::Code::Cancelled);
+
+    server.stop(Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn encoder_server_prepare_warmup_image_times_out_when_processor_stalls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config();
+    cfg.control_listen = "127.0.0.1:0".into();
+    cfg.native_commands = format!("ipc://{}/commands.sock", dir.path().display());
+    cfg.native_events = format!("ipc://{}/events.sock", dir.path().display());
+    cfg.max_cpu = 1;
+    cfg.max_cpu_work_bytes = Some(1024);
+
+    let shm_file = dir.path().join("smg-epd-warmup-late-timeout.bin");
+    std::fs::write(&shm_file, [1u8; 8]).unwrap();
+    let shm_path = shm_file.clone();
+    let (started_tx, started_rx) = sync_channel(1);
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let processor: EncoderProcessor = Arc::new(move |_, _, memory| {
+        let shm_path = shm_path.clone();
+        let started_tx = started_tx.clone();
+        let rx = release_rx.lock().unwrap().take().unwrap();
+        Box::pin(async move {
+            memory.reserve(256)?;
+            let _ = started_tx.send(());
+            let _ = rx.await;
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: Vec::new(),
+                    shm_name: Some("smg-epd-warmup-late-timeout.bin".into()),
+                    shm_nbytes: 8,
+                    shm_guard: Some(ShmGuard::new(shm_path)),
+                    inline_pixels: None,
+                },
+                embedding_tokens: 4,
+            })
+        })
+    });
+
+    let server = EncoderServer::start(cfg, processor).unwrap();
+    let err = server
+        .prepare_warmup_image(
+            "data:image/png;base64,AA==".into(),
+            Duration::from_millis(50),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+    started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    // CPU permit, byte reservation, and active count stay held while the stalled processor runs.
+    assert_eq!(
+        server.active(),
+        1,
+        "server.active() must report in-flight warmup preprocessing so shutdown stays bounded"
+    );
+    assert_eq!(
+        server.runtime.cpu.available_permits(),
+        0,
+        "CPU permit must stay held until in-flight warmup preprocessing finishes"
+    );
+    assert_eq!(
+        server.runtime.cpu_budget.used.load(Ordering::Acquire),
+        256,
+        "CPU byte reservation must stay held until in-flight warmup preprocessing finishes"
+    );
+
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while server.active() != 0
+        || server.runtime.cpu.available_permits() == 0
+        || server.runtime.cpu_budget.used.load(Ordering::Acquire) != 0
+        || shm_file.exists()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "late warmup completion must release CPU permit, byte budget, and SHM file"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server.stop(Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn encoder_server_prepare_warmup_image_cancels_promptly_on_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config();
+    cfg.control_listen = "127.0.0.1:0".into();
+    cfg.native_commands = format!("ipc://{}/commands.sock", dir.path().display());
+    cfg.native_events = format!("ipc://{}/events.sock", dir.path().display());
+    cfg.max_cpu = 1;
+    cfg.max_cpu_work_bytes = Some(1024);
+
+    let shm_file = dir.path().join("smg-epd-warmup-late-drain.bin");
+    std::fs::write(&shm_file, [1u8; 8]).unwrap();
+    let shm_path = shm_file.clone();
+    let (started_tx, started_rx) = sync_channel(1);
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let processor: EncoderProcessor = Arc::new(move |_, _, memory| {
+        let shm_path = shm_path.clone();
+        let started_tx = started_tx.clone();
+        let rx = release_rx.lock().unwrap().take().unwrap();
+        Box::pin(async move {
+            memory.reserve(128)?;
+            let _ = started_tx.send(());
+            let _ = rx.await;
+            Ok(EncoderArtifact {
+                payload: EncoderPayload::Compact {
+                    batches: Vec::new(),
+                    shm_name: Some("smg-epd-warmup-late-drain.bin".into()),
+                    shm_nbytes: 8,
+                    shm_guard: Some(ShmGuard::new(shm_path)),
+                    inline_pixels: None,
+                },
+                embedding_tokens: 4,
+            })
+        })
+    });
+
+    let server = Arc::new(EncoderServer::start(cfg, processor).unwrap());
+    let drainer = server.clone();
+    let drain_thread = std::thread::spawn(move || {
+        started_rx.recv().unwrap();
+        drainer.drain();
+    });
+
+    let before = std::time::Instant::now();
+    let err = server
+        .prepare_warmup_image("data:image/png;base64,AA==".into(), Duration::from_secs(5))
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), tonic::Code::Cancelled);
+    assert!(
+        before.elapsed() < Duration::from_secs(2),
+        "drain must cancel in-flight warmup preprocessing promptly"
+    );
+    drain_thread.join().unwrap();
+
+    // Even after drain returns Cancelled promptly, in-flight capacity stays held until work finishes.
+    assert_eq!(server.active(), 1);
+    assert_eq!(server.runtime.cpu.available_permits(), 0);
+    assert_eq!(server.runtime.cpu_budget.used.load(Ordering::Acquire), 128);
+
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while server.active() != 0
+        || server.runtime.cpu.available_permits() == 0
+        || server.runtime.cpu_budget.used.load(Ordering::Acquire) != 0
+        || shm_file.exists()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "drained warmup completion must release CPU permit, byte budget, and SHM file"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server.stop(Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn encoder_server_prepare_warmup_image_does_not_start_processor_after_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config();
+    cfg.control_listen = "127.0.0.1:0".into();
+    cfg.native_commands = format!("ipc://{}/commands.sock", dir.path().display());
+    cfg.native_events = format!("ipc://{}/events.sock", dir.path().display());
+    cfg.max_cpu = 1;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen_calls = calls.clone();
+    let processor: EncoderProcessor = Arc::new(move |_, _, _| {
+        seen_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Err(Status::internal("processor must not run past deadline")) })
+    });
+
+    let server = EncoderServer::start(cfg, processor).unwrap();
+    // Hold the sole CPU permit past the warmup deadline.
+    let held_permit = server.runtime.cpu.clone().try_acquire_owned().unwrap();
+    let err = server
+        .prepare_warmup_image(
+            "data:image/png;base64,AA==".into(),
+            Duration::from_millis(50),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+
+    // Release the permit after expiry and verify the expired owner never starts the processor.
+    drop(held_permit);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "expired warmup waiting for CPU permit must not start processor after deadline"
+    );
+    assert_eq!(server.active(), 0);
+    assert_eq!(server.runtime.cpu.available_permits(), 1);
+    server.stop(Duration::from_secs(2)).unwrap();
+}

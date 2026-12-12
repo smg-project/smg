@@ -1,133 +1,39 @@
-//! The membership door for control calls and provider
-//! writes. Control calls answer with a wire event at the log's place or
-//! with a refusal. A provider states all ranks in one turn and gets the
-//! outcome of each row in the store's terms.
+//! The membership door: the control calls that write worker rows, and the replica's own
+//! writer ([`ReplicaMembershipWriter`]), which shares their turn and answers in the store's
+//! terms. A control call answers a wire event at the log's place read after its write, or a
+//! refusal. That place is the write's own or a later one: a probe's verdict and a term's start
+//! move statuses too. A caller that watches the rows holds the call's write once its stream has
+//! passed that place. A control call that wrote nothing answers the place the log stands at.
 //!
-//! A registered row is pending. One whose checks are off is sent the store's
-//! connect signal at once, as a worker with its health checks off starts
-//! ready; the registrant says "do not check", never "healthy", and says it
-//! of its own registration alone: one that states no policy is checked,
-//! whatever stood under its URL. The replica's own writer sends the signal
-//! for a row its registration built too: that registration dialed the
-//! worker itself ([`ReplicaMembershipWriter::lay_rows`]).
+//! A registered row is pending. One whose checks are off is sent the store's connect signal at
+//! once: the registrant says "do not check", never "healthy", and says it of its own registration
+//! alone (one that states no policy is checked, whatever stood under its URL). A row the replica's
+//! writer built from a worker it dialed is sent it too ([`ReplicaMembershipWriter::lay_rows`]). A
+//! signal that was not written is sent again by a registration of equal facts: an upsert, or the
+//! same add of several rows tried again ([`awaits_connect`]). An add refused over a standing row
+//! or a whole standing engine, and a term's start, send none.
 //!
-//! An answer carries the log's place read after the call's write, with the
-//! term that place was written under: the write's own place or a later one.
-//! The door is not the only writer of the kinds a watcher follows: a
-//! probe's verdict moves a row's status beside it, and so does the start
-//! of a term. A caller that watches the rows holds the call's write once
-//! its stream has passed that place. A call that wrote nothing answers the
-//! place the log stands at.
+//! A registration that states several ranks is one write: every rule holds before its first
+//! write, so a refusal writes nothing, except that a lead lost between two ranks leaves the
+//! ranks written before it ([`Precondition::Absent`]). A registration of one rank for an
+//! engine that stands as ranks is refused: a plain row beside its ranks is the engine twice.
 //!
-//! **The door is the process's only membership writer.** A call's read, its
-//! write and its read back run under the door's one lock, so a mode's test
-//! and the answered row are exact. A second writer (discovery, a standby's
-//! apply on a replica that also serves) breaks a mode's test: it and the
-//! door then go through a compare-and-write of the store.
+//! A control call's upsert, replacement, patch or removal checks the row's maker
+//! ([`Registrant`]) whole before its revision. A second writer (discovery, a standby's apply on
+//! a replica that also serves) breaks a mode's test: it and the door then go through the
+//! store's compare-and-write.
 //!
-//! **A call reads the record that stands off the worker objects.** The row
-//! under a URL, the row under an id and an engine's rows are read back from
-//! the objects in their holder's turn
-//! ([`Objects::read_row`]). A worker object's status leads its row's, so
-//! a record read carries the status its object states.
-//!
-//! **A call writes under the term it reads once it holds the door's turn.**
-//! The fence is read under the lock, first: a call that waited its turn
-//! behind another writes under the term of its own minute, or is refused as
-//! a follower's is, and never under a term read before the wait.
-//!
-//! **A call that wrote leaves the replica's worker objects holding its
-//! write.** The door is made with the holder of those objects, which the
-//! service's decisions read. A call's write of a row (a registration, a
-//! patch, a removal) is decided over them and the store follows it
-//! ([`Objects::upsert`]): the object the write leaves stands when it
-//! returns, and a removed row's object has left the registry by then. A drain
-//! and a connect signal go through the holder too: the store is told the
-//! status first, and the object moves where the store took it
-//! ([`Objects::drain_row_under`], [`Objects::connect_row_under`]). So a
-//! decision made behind an acknowledged registration, drain or removal
-//! reads the fleet the call left, and the door follows nothing behind its
-//! write. A standby's applier writes its leader's rows through the holder
-//! too ([`Objects::follow_at`]).
-//!
-//! **A status is written under its call's term, or not at all.** A connect
-//! signal and a drain hand the holder the door's own word: the log leads
-//! the term the call was admitted under still ([`Log::leads`]). The holder
-//! asks it under the object's lock, and the store asks it again under its
-//! membership lock. A call that waited at either through the end of its
-//! term writes no status and tells the journal nothing. The term goes on
-//! with the word. The store tells its journal first, and the log compares
-//! the term in the take of its lock that gives the event its place. Where
-//! the log has left the term, it takes no event and the store moves
-//! nothing: no term ends between that ask and the stamp.
-//! A drain that wrote nothing asks the term once more. Where it ended, the
-//! call answers that its store does not lead the term, as a registration
-//! that can mint no life does ([`MembershipCalls::next_life`]), and
-//! otherwise the row moved. A registration that waits answers the row as it
-//! reads behind its connect signal, written or not.
-//!
-//! **A row is written under its call's term, or not at all.** A
-//! registration's write, a patch and a removal go to the holder with the
-//! term the call was admitted under ([`Objects::upsert_under`]). The store
-//! tells its journal first, with that term, and moves its tables behind
-//! the journal's yes. Where the log has left the term, it takes no event
-//! and the store moves nothing. The door then asks the term once more and
-//! answers that its store does not lead it, as a drain does
-//! ([`MembershipCalls::unwritten`]). The status the holder tells behind a
-//! change in place goes under that term too. A removal's object leaves
-//! the registry behind the store's yes: a removal that is refused leaves
-//! the object as it stood.
-//!
-//! **A signal that was not written is sent again by an upsert of the same
-//! registration.** Its row waits for it: its checks are off, and it is
-//! neither ready nor draining ([`awaits_connect`]). No prober moves such a
-//! row. An upsert of equal facts writes no row, moves no revision and makes
-//! no life: it sends the signal with the word of its own term, and where it
-//! waits it answers the row behind it. A rank that stands unmoved in a
-//! wider registration is sent it the same way, by the host door's routine:
-//! under an upsert, and under an add that lays the ranks it left. An add
-//! over a row that stands, or over an engine that stands whole, is refused
-//! ahead of every write and sends none. A term's start sends none.
-//!
-//! **The lock order of that word.** It takes the log's lock alone, inside
-//! the object's lock and the store's membership lock: the order a
-//! journaled write takes the three, which tells the log under the
-//! membership lock. The log holds neither a store nor an object, and what
-//! it wakes it wakes under no lock, so no holder of the log's lock takes
-//! one of the other two.
-//!
-//! **A registration that states several ranks is one write.** Each rank's
-//! facts are read by the call's own rules, a rank at a time. The host
-//! door's routine then checks the group, takes the engine's rows the
-//! registration does not state, and writes. Every rule holds before the
-//! first write, so a refusal of a rank or of the group writes nothing. A
-//! lead lost between two ranks refuses there and leaves the ranks written
-//! before it: an upsert lays the rest, and so does the same add called
-//! again, where each rank that stands is its maker's with equal facts. The
-//! answer tells what the call made of each rank, then each row that left,
-//! at the place of the call's last write. A registration of one rank for
-//! an engine that stands as ranks is refused: a plain row beside its ranks
-//! would be the engine twice.
-//!
-//! A row has one maker ([`Registrant`]), the control call or provider that
-//! registered it. A registration keeps the maker while the URL stands.
-//! Wire upserts, replacements, patches and removals check the whole maker
-//! before checking the revision. An add is refused whenever the row stands.
-//! A refusal names the maker without exposing the URL or provider key.
-//!
-//! A host's drain or removal names the URL, row id and revision. The door
-//! checks the guard first, then the asker. A caller acting as a maker must
-//! match it whole. The host's discovery source can act for any key of its
-//! provider. Health checks can act for any maker in their removal scope.
-//!
-//! **Every life of a URL has a number of its own:** the leader's term above the
-//! store's epoch when the door numbered it, counted from a base the door
-//! draws once a run. The store's id is a function of the URL and that
-//! number, so the guard of a patch and of a removal (the id and the revision
-//! their caller read) names one registration and never a later one of the
-//! URL, at this leader or at another. At a later run under the same term
-//! that holds by the draw, not by construction: two runs' counts meet with
-//! odds near a run's writes over 2^38.
+//! # Invariants
+//! - The door is the process's only membership writer: a call's read, its write and its read
+//!   back run under the door's one lock, so a mode's test and the answered row are exact.
+//! - A call reads its term under the lock, first: one that waited its turn writes under the
+//!   term of its own minute or is refused, never under a term read before the wait.
+//! - A call reads rows off the worker objects and writes through them ([`Objects`]), which
+//!   decisions read: one behind an acknowledged registration, drain or removal sees its write.
+//! - A row or a status is written under its call's admitted term or not at all ([`Log::leads`]
+//!   has the lock order); a row write or drain not taken answers [`MembershipCalls::unwritten`].
+//! - Each life of a URL has its own number ([`membership::life`]): a patch's or removal's guard
+//!   names one registration, never a later one (at a later run under one term, by the draw only).
 
 use std::{cell::RefCell, sync::Arc};
 
@@ -169,15 +75,15 @@ const LEADS_NO_TERM: &str =
 /// The control calls that write worker membership, over one store.
 pub(crate) struct MembershipCalls {
     store: Arc<MemoryStore>,
-    /// Where this run's count of lives starts: below 2^39, drawn once.
+    /// Where this run's count of lives starts: below 2^39, drawn once. Two runs' counts under one
+    /// term meet with odds near a run's writes over 2^38.
     base: u64,
     /// The log the store journals to: where an answer reads its place.
     log: Arc<Log>,
     /// One call at a time, from its read to its read back.
     turn: Mutex<()>,
-    /// The replica's worker objects: a call's write of a row is decided
-    /// over them, and its write of a status goes through them
-    /// ([`Self::connect_row`], [`Self::drain_row`]).
+    /// The replica's worker objects: a call's write of a row is decided over them, and its
+    /// write of a status goes through them ([`Self::connect_row`], [`Self::drain_row`]).
     objects: Arc<Objects<Members>>,
 }
 
@@ -244,13 +150,10 @@ impl MembershipCalls {
         }
     }
 
-    /// The door's write of a registration's facts, in its turn: decided
-    /// over the worker objects, which the store follows
-    /// ([`Objects::upsert_under`]). It goes with `term`, the term the call
-    /// was admitted under: the store's journal takes the row's event only
-    /// while the log leads it, asked where the event takes its place.
-    /// `None` where another writer moved the row under the turn, and where
-    /// the log has left `term`: nothing is written then
+    /// The door's write of a registration's facts, in its turn, decided over the worker objects
+    /// ([`Objects::upsert_under`]) under `term`, the term the call was admitted under: the
+    /// store's journal takes the row's event only while the log leads it. `None`, with nothing
+    /// written, where another writer moved the row under the turn or the log has left `term`
     /// ([`Self::unwritten`]).
     fn lay_row(
         &self,
@@ -282,13 +185,11 @@ impl MembershipCalls {
             .remove_under(&self.store, id, revision, Some(term))
     }
 
-    /// The door's connect signal for a row whose checks are off, in its
-    /// turn: written on the row's worker object, and the store is told
-    /// ([`Objects::connect_row_under`]). It goes with the word of `term`,
-    /// the term the call was admitted under, and with the term itself. A
-    /// call whose term ended while the write waited for a lock writes
-    /// nothing. The store's journal takes the status only while the log
-    /// leads `term`, asked where the event takes its place.
+    /// The door's connect signal for a row whose checks are off, in its turn: written on the
+    /// row's worker object, and the store is told ([`Objects::connect_row_under`]), with the word
+    /// of `term`, the term the call was admitted under, and the term itself. A call whose term
+    /// ended while the write waited for a lock writes nothing, and the store's journal takes the
+    /// status only while the log leads `term`.
     fn connect_row(&self, id: WorkerId, revision: u64, term: u64) {
         let leads = || self.log.leads(term).is_ok();
         let word = Self::word(&leads, term);
@@ -366,16 +267,11 @@ impl MembershipCalls {
         audit_write(call, by, worker.0, made, epoch, at, asker);
     }
 
-    /// The number of the life a registration makes now, under `admitted`,
-    /// the term its call was admitted under. **A life is minted only under
-    /// a term its log leads:** the log's term is the highest it has seen, so
-    /// where the store follows another history, or the term moved after the
-    /// call's admission, a number under it could be one another leader gave
-    /// another worker. The call is refused then, and no life is made.
-    ///
-    /// The call was admitted by the same read of the log
-    /// ([`Log::leads`]), made again here in the door's turn: the log may
-    /// have moved since.
+    /// The number of the life a registration makes now, under `admitted`, the term its call was
+    /// admitted under. A life is minted only under a term its log leads: where the store follows
+    /// another history, or the term moved after the call's admission, a number under it could be
+    /// one another leader gave another worker, so the call is refused and no life is made. The
+    /// read of the log that admitted the call ([`Log::leads`]) is made again here, in the turn.
     fn next_life(&self, admitted: u64) -> Result<u64, Status> {
         self.check_term(admitted)?;
         Ok(self.life(admitted))
@@ -388,12 +284,10 @@ impl MembershipCalls {
         Ok(())
     }
 
-    /// The refusal of a call whose write the store did not take, asked
-    /// behind that write. Where the term the call was admitted under has
-    /// ended by this ask, the store does not lead it, and the call says
-    /// so whatever refused the write: the row need not have moved.
-    /// Otherwise the call is refused as one whose row another writer
-    /// moved: the table did not hold what the holder read.
+    /// The refusal of a call whose write the store did not take, asked behind that write. Where
+    /// the term the call was admitted under has ended by this ask, the call says the store does
+    /// not lead it, whatever refused the write: the row need not have moved. Otherwise it is
+    /// refused as one whose row another writer moved: the table did not hold what the holder read.
     fn unwritten(&self, admitted: u64) -> Status {
         self.check_term(admitted).err().unwrap_or_else(moved)
     }
@@ -409,18 +303,11 @@ impl MembershipCalls {
         call()
     }
 
-    /// One call of the door, admitted from `by`: its turn, the term
-    /// `leading` (the service's read of the fence) tells once the turn is
-    /// held, its write under that term, and the audit line of a refusal.
-    /// Every call leaves a line with its caller: a write's is
-    /// [`told`]'s, a refusal's says its code and its words, which hold no
-    /// URL.
-    ///
-    /// The replica's worker objects hold the write when the call answers.
-    /// A row's write was decided over them in the turn, and a status is
-    /// written on the object first. A decision reads those objects, so
-    /// none made behind an acknowledged registration, drain or removal
-    /// reads the fleet as it stood before the call.
+    /// One call of the door, admitted from `by`: its turn, the term `leading` (the service's read
+    /// of the fence) tells once the turn is held, its write under that term, and the audit line
+    /// of a refusal. Every call leaves a line with its caller: a write's is [`told`]'s, a
+    /// refusal's says its code and its words, which hold no URL. The replica's worker objects
+    /// hold the write when the call answers.
     fn call(
         &self,
         call: &'static str,
@@ -472,18 +359,16 @@ impl MembershipCalls {
 
     /// `RegisterWorker`, admitted from `by` under the term `leading` reads.
     ///
-    /// `ADD` (and no mode) wants the URL absent; `REPLACE` wants it standing
-    /// and makes its next incarnation; `UPSERT` registers an absent URL and
-    /// lays the registration over a standing row: equal facts write no row
-    /// and answer the row unmoved, a change of role, wire or models is a new
-    /// incarnation, any other change is made in place. Over a draining row
-    /// an `UPSERT` is the URL's next incarnation, whatever its facts.
+    /// `ADD` (and no mode) wants the URL absent; `REPLACE` wants it standing and makes its next
+    /// incarnation; `UPSERT` registers an absent URL and lays the registration over a standing
+    /// row: equal facts write no row and answer the row unmoved, a change of role, wire or models
+    /// is a new incarnation, any other change is made in place. Over a draining row an `UPSERT`
+    /// is the URL's next incarnation, whatever its facts.
     ///
-    /// A registration whose checks are off ends with its row's connect
-    /// signal, and so does an `UPSERT` of equal facts where the row waits
-    /// for that signal still ([`awaits_connect`]). `wait_ready` is honoured
-    /// where the checks are off (the answer is the row after its connect
-    /// signal) and refused otherwise: no handshake runs here.
+    /// A registration whose checks are off ends with its row's connect signal, and so does an
+    /// `UPSERT` of equal facts where the row waits for that signal still ([`awaits_connect`]).
+    /// `wait_ready` is honoured where the checks are off (the answer is the row read after its
+    /// connect signal, written or not) and refused otherwise: no handshake runs here.
     pub(crate) fn register(
         &self,
         by: &Principal,
@@ -522,12 +407,9 @@ impl MembershipCalls {
         if spec.dp_size > 1 {
             return self.upsert_ranks(by, maker, admitted, request, spec, mode);
         }
-        // The conversion reads the standing row once the URL holds its own
-        // rules: a URL past its bound is never looked up. What a new row
-        // names is no rule of a call that makes none: a REPLACE of a URL
-        // that does not stand is not found, whatever it leaves unsaid. The
-        // conversion tells a new row's names after every field's own rule,
-        // so a field past its bound is refused as itself here too.
+        // The standing row is read once the URL holds its own rules, and a new row's names are
+        // checked after every field's own rule. A REPLACE of a URL that does not stand is not
+        // found, whatever it leaves unsaid.
         let read = worker_wire::registration(spec, |url| self.row_under(url));
         let (mut facts, standing) = match read {
             Err(unnamed) if mode == Mode::Replace && worker_wire::of_a_new_row(&unnamed) => {
@@ -535,13 +417,9 @@ impl MembershipCalls {
             }
             read => read.map_err(invalid)?,
         };
-        // An engine that stands as ranks takes a registration that states
-        // its width: a plain row beside its ranks is the engine twice, and
-        // one rank laid alone would offer what the others do not. The URL
-        // may be the engine's or a rank's own: the ranks are asked under
-        // the address the standing row dials, its key where it names no
-        // engine. A caller that did not make the ranks is told so first,
-        // as the wide call tells it: an add asks no maker.
+        // An engine that stands as ranks refuses a registration of one row. The ranks are asked
+        // under the address the standing row dials, its key where it names no engine. A caller
+        // that did not make the ranks is told so first, unless it adds: an add asks no maker.
         {
             let engine = standing
                 .as_ref()
@@ -584,11 +462,9 @@ impl MembershipCalls {
                 };
                 match laid {
                     WorkerFactsChange::Unmoved => {
-                        // Equal facts write no row. A row that waits for
-                        // its connect signal still is sent it again, with
-                        // the word of this call's term: a call that waits
-                        // answers the row behind it, as a registration that
-                        // wrote does.
+                        // Equal facts write no row. A row that waits for its connect signal
+                        // still is sent it again under this call's term; a call that waits
+                        // answers the row read behind it, as a registration that wrote does.
                         let (mut row, mut epoch, mut at) = (row, self.store.epoch(), self.place());
                         if awaits_connect(&row) {
                             self.connect_row(row.id, row.revision, admitted);
@@ -867,15 +743,11 @@ impl Turn for CallTurn<'_> {
 }
 
 impl MembershipCalls {
-    /// The write of a registration that states more than one rank, in the
-    /// door's turn, from `maker`. Each rank's row is stated by the call's
-    /// own rules, a rank at a time. The group's rule, the rows that leave
-    /// and the writes are the host door's one routine ([`lay_ready`]).
-    ///
-    /// The answer tells what the call made of each rank, in rank order, then
-    /// each row of the engine that left: the event a watcher is told of that
-    /// row, under the one place read after the call's last write. A call
-    /// that waits answers each row after its connect signal.
+    /// The write of a registration that states more than one rank, in the door's turn, from
+    /// `maker`: each rank's row is stated by the call's own rules, then the host door's routine
+    /// ([`lay_ready`]) runs the group's rule, the rows that leave and the writes. The answer tells
+    /// each rank in rank order, then each of the engine's rows that left, under the one place read
+    /// after the call's last write. A call that waits answers each row after its connect signal.
     fn upsert_ranks(
         &self,
         by: &Principal,
@@ -1055,21 +927,11 @@ impl ReplicaMembershipWriter {
             .writer_call(call, &self.by, asker, || (self.leading)(), write)
     }
 
-    /// The registration's write over rows of stated facts, in the door's
-    /// turn and under the term it reads there. `built` holds the workers a
-    /// registration built its rows from, one a row in the rows' order, and
-    /// none where its caller states facts alone.
-    ///
-    /// A registration that built a worker dialed it and read its models.
-    /// So a row its write registered, or made the next life of its URL, is
-    /// sent the turn's connect signal behind the write, checked or not: it
-    /// is ready at the registration's end, as a gateway's own registration
-    /// leaves its worker, and the health loop judges it from there. A row
-    /// the write left unmoved or changed in place keeps its status: the
-    /// loop judged that worker. A worker of the host-local wire is sent
-    /// none: its row waits for the signal of its handshake. The signal goes
-    /// with the turn's term, so a lead lost behind the write leaves the row
-    /// pending.
+    /// The registration's write of `rows`, in the door's turn, under the term read there. `built`
+    /// holds the dialed workers of the rows, one per row in order, or none where the caller states
+    /// facts alone. A row the write registered or gave its URL's next life is sent the connect
+    /// signal under that term, checked or not, as a gateway's registration leaves its worker; a
+    /// host-local (ZMQ) one waits for its handshake. An unmoved or in-place row keeps its status.
     fn lay_rows(
         &self,
         maker: &Registrant,

@@ -97,6 +97,11 @@ impl Journal for Told {
         None
     }
 
+    fn led(&self) -> Option<u64> {
+        // It keeps no log, so it tracks no take.
+        None
+    }
+
     fn restart(&self, _: Position) -> bool {
         true
     }

@@ -121,8 +121,9 @@ This list adds the limits that no table row holds.
   A controller's start refuses `--spec-store` beside `--lease-file` or `--lease-name`: a standby gets its specs from a spec file only.
 - A leader's worker list that a standby copies under TLS.
   A standby copies it only where the controllers start without `--tls-cert`.
-- A claim on the lease past one renew period, for the standby that a `StepDown` call names as its successor.
-  Every other standby that read the name waits one renew period for it, and then takes the lease itself.
+- An exclusive claim on the lease for the successor a `StepDown` call names.
+  Other standbys that read the name check again after one renew period.
+  They still wait two renew periods from their first sight of the release if unsynced.
 - A gateway's liveness veto of a worker, sent to the controller.
   Under a controller the gateway runs no liveness check, and sends its circuit breaker's veto alone.
 - A dry run of an audit.

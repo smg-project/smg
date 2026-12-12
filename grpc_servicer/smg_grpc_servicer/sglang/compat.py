@@ -196,3 +196,51 @@ def redact_engine_secrets(server_args: dict[str, Any]) -> dict[str, Any]:
     except ImportError:
         return {k: v for k, v in server_args.items() if k not in _DECLARED_SECRETS}
     return redact_server_args_secrets(server_args)
+
+
+def kv_events_supports_bind() -> bool:
+    """Whether the installed SGLang ``KVEventsConfig`` honors an explicit ``bind`` flag.
+
+    SGLang v0.5.21 has no ``bind`` field (Pydantic silently drops unknown keys
+    and ``ZmqEventPublisher`` connects instead of binding concrete endpoints);
+    v0.5.23+ added ``bind: Optional[bool]``. Returns ``False`` when SGLang is
+    absent or predates the field so concrete PUB endpoints are never assumed to
+    bind.
+    """
+    try:
+        from sglang.srt.disaggregation.kv_events import KVEventsConfig
+    except ImportError:
+        return False
+    fields = getattr(KVEventsConfig, "model_fields", None)
+    if fields is not None:
+        return "bind" in fields
+    legacy_fields = getattr(KVEventsConfig, "__fields__", None)
+    return legacy_fields is not None and "bind" in legacy_fields
+
+
+def parse_kv_bind(raw: Any) -> bool | None:
+    """Parse ``KVEventsConfig.bind`` matching Pydantic bool coercion."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int | float) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        norm = raw.lower()
+        if norm in ("true", "t", "1", "yes", "y", "on"):
+            return True
+        if norm in ("false", "f", "0", "no", "n", "off"):
+            return False
+    return None
+
+
+def resolved_server_args(server_args: Any) -> Any:
+    """Return SGLang's resolved view of ``server_args`` when installed.
+
+    Only falls back to ``server_args`` when the resolver module is absent
+    (older SGLang releases); errors raised by an installed resolver propagate.
+    """
+    try:
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+    except ImportError:
+        return server_args
+    return resolved_view(server_args)

@@ -243,12 +243,14 @@ A queue that states its `size` and `timeout_ms` alone reserves nothing, does not
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `by` | string | `tenant` or `admission` | `tenant` | Whose budget the limit is. |
+| `shared` | boolean | `false` or `true` | `false` | Each tenant has its own budget. Set `true` for one budget across the admission. |
+| `by` | string | `tenant` or `admission` | Unset | Deprecated for one release. Use `shared: false` for `tenant` and `shared: true` for `admission`. A limit cannot set both keys. |
 | `requests_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in requests a minute. |
 | `tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in tokens of every kind together a minute. |
 | `uncached_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in uncached input tokens a minute: the part of a prompt that the worker computes. |
 | `cached_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in cached input tokens a minute: the part of a prompt that the worker takes from its cache. |
 | `output_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in output tokens a minute: the tokens of the answer. |
+| `input_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in input tokens a minute: the whole prompt, cached or not. |
 | `burst_s` | integer | 1 to 60 | `60` | The seconds of each amount that a limit's counter holds: what bounds a burst. |
 | `mode` | string | `count-only` or `enforce` | `count-only` | Whether the limit refuses, or only judges and counts. |
 | `refusal` | map | See [below](#refusal); the limits in `enforce` of one admission that state one amount answer alike | Status 429 and no header | How a request over the limit's budget is answered. |
@@ -348,6 +350,8 @@ A binding's `match.tenant` and each of its `canary.tenants` must be listed by th
 | `waiting_requests` | null | A number is refused | Unset | Kept only so that a number written here is refused, with the field's path. |
 | `token_usage` | null | A number is refused | Unset | Kept only so that a number written here is refused, with the field's path. |
 | `shed_when_all_vetoed` | boolean | | `false` | Whether to refuse with 503 when every usable worker is over its thresholds, instead of falling back. |
+
+A block with `enabled` or `shed_when_all_vetoed` true is refused where a profile that can decide the binding's requests does not list `not-overloaded`.
 
 ### `bindings[].canary`
 

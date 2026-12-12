@@ -146,22 +146,27 @@ sessions:                          # a map of name to rule; a binding names one
 admissions:                        # at most 16
   batch:                           # example name
     share: auto                    # auto | a number above 0, at most 1: the part of the limits and budgets that one gateway uses,
-                                   # where several decide by themselves; auto = one part in as many as there are gateways;
-                                   # a gateway counts the Ready pods its --router-selector finds, else its mesh's live members;
-                                   # a gateway that states no count is one gateway alone;
-                                   # under a controller, the controller tells each gateway the count
+                                   # where several decide by themselves. With auto, the share is 1 divided by the gateway count.
+                                   # The controller supplies the count for the specs it pushes.
+                                   # For a local spec, the gateway counts Ready, non-terminating pods under --router-selector.
+                                   # Without a selector, it counts live mesh members once per address.
+                                   # The count is at least one. With neither source, the gateway takes the whole.
 
     # ----- rate limits: each a tenant's own budget for a minute, or one budget for all tenants -----
-    rate_limits:                   # at most 4; default []; a limit that is written is enforced;
+    rate_limits:                   # at most 4, default []
                                    # the requests of no tenant share one budget, of the limit's own amounts
       - requests_per_minute:       # unset = no budget; a limit states one amount at least
         tokens_per_minute:         # tokens of every kind together: the prompt is charged at the decision, the answer at its end
+        input_tokens_per_minute:   # all prompt tokens
         output_tokens_per_minute:  # tokens of the answer
-        burst_s: 60                # 1 to 60; how many seconds of each amount a tenant may spend at once
+        cached_tokens_per_minute:  # prompt tokens the worker reuses
+        uncached_tokens_per_minute: # prompt tokens the worker computes
+        mode: count-only           # set enforce to refuse requests over budget
+        burst_s: 60                # each budget holds 1 to 60 seconds of each amount
         shared: false              # true = one budget for all tenants; such a limit writes no tenants
         tenants:                   # amounts of their own for named tenants; default {}
           team-a:                  # example; a tenant's id, listed under the top-level tenants; "*" is no entry here
-            requests_per_minute: 300   # example; any of the three amounts; an amount left out is the limit's own
+            requests_per_minute: 300   # override any of the six amounts and inherit the rest
         refusal:                   # how a request over a budget is answered; two limits of one admission that can
                                    # refuse with the same amount write the same block
           status: 429              # the answer's status
@@ -468,11 +473,10 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | The filter `not-overloaded` | Removed | `has-capacity` asks the question, and its two numbers stay built in: `load.queued` at 8, and KV usage at 800 thousandths. |
 | The filter `has-room`, with `used`, `capacity_per_worker` and `headroom` | Removed | `has-capacity` writes `limits` of its own. |
 | The filter `has-capacity`, with no setting | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |
-| `admissions.<name>.share`, `auto` by default: one part by the controller's count under a pushed spec, or by its mesh or the Ready pods under `--router-selector`; the whole in any other gateway | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
-| `rate_limits[].by` | `rate_limits[].shared` | Every limit is each tenant's own budget, unless it writes `shared: true`: one budget for all tenants. |
-| `rate_limits[].uncached_tokens_per_minute` and `rate_limits[].cached_tokens_per_minute` | Removed | The amounts of requests, of tokens and of output tokens stay. |
+| `admissions.<name>.share` defaults to `auto`. Pushed specs use the controller's count. Local specs count Ready, non-terminating pods under `--router-selector`, otherwise live mesh members by address. With neither, each takes the whole. | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
+| `rate_limits[].shared` or the deprecated `rate_limits[].by` | `rate_limits[].shared` | For one release, a limit can still use `by: tenant` for `shared: false` or `by: admission` for `shared: true`. |
 | No key | `rate_limits[].tenants` | New: amounts of their own for named tenants. |
-| `rate_limits[].mode` and `scheduler.mode` | Removed | What is written is enforced. |
+| `scheduler.mode` | Removed | A scheduler that is written holds requests. |
 | No key: the status of a refusal is fixed | `refusal`, with `status` and `headers`, in a rate limit, in the scheduler and in `has-capacity` | New. |
 | `load_limits`, a list | `load_limits`, a map by role | A role's limits stand under the role's name. |
 | `load_limits[].pool` | The map's key: `single`, `prefill`, `decode` or `encode` | The word `pool` goes. |

@@ -121,6 +121,11 @@ impl Journal for AtTheRelease {
         None
     }
 
+    fn led(&self) -> Option<u64> {
+        // It keeps no log, so it tracks no take.
+        None
+    }
+
     fn released(&self) {
         let hook = AT_RELEASE.with(|held| held.borrow_mut().take());
         if let Some(hook) = hook {

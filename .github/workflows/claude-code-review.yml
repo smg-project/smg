@@ -33,7 +33,12 @@ env:
   PROXY_PLACEHOLDER_KEY: sk-ant-placeholder-the-sidecar-holds-the-key
   AI_KEY_PROXY: http://127.0.0.1:8787
   BEFORE_SHA: ${{ github.event.before }}
+  # Plain text: the action's comment tool strips HTML comments from what Claude writes.
+  VERDICT_LINE: 'Review complete: verdict given.'
 
+# Every job runs the runner image's own python3 (3.12 on Ubuntu 24.04): the scripts need only
+# the standard library, and actions/setup-python downloaded Python on every job, which GitHub
+# rate limits under load.
 jobs:
   # Auto-review on PR open/push
   review:
@@ -73,15 +78,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
-
       - name: Gate the run
         id: gate
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python scripts/codex_review_post.py gate
+        run: python3 scripts/codex_review_post.py gate
 
       - name: Check out the pull request head
         if: steps.gate.outputs.allowed == 'true'
@@ -219,6 +220,9 @@ jobs:
             Finish this check (post/update/delete) before moving on, so a
             turn-limit cutoff during code review doesn't lose the template check.
 
+            This run is headless: the job ends as soon as you stop calling tools. Wait
+            for the result of every agent you start, and do not stop before step 6.
+
             Steps (do steps 1-3 in parallel):
             1. Run the appropriate git diff (see incremental review rules above).
             2. Read REVIEW.md for severity format, focus areas, and domain knowledge.
@@ -244,6 +248,10 @@ jobs:
                   then for each id:
                   gh api -X PUT repos/${{ github.repository }}/pulls/${{ env.PR_NUMBER }}/reviews/<id>/dismissals \
                     -f message="Addressed in <head sha>" -f event=DISMISS
+               d. On every path above, a, b or c, once the verdict step is done, add this line to
+                  your tracking comment as its very last line, after everything else (the job
+                  fails without it):
+                  ${{ env.VERDICT_LINE }}
           # 100 turns: a review takes a median of 28 turns and about 46 at the 90th percentile,
           # one per `gh` or `git` call. At 50, one review in twelve failed its job: most had
           # finished at 51 to 63 turns, which the action fails after the fact, and the rest
@@ -253,6 +261,10 @@ jobs:
             --effort xhigh
             --max-turns 100
             --allowedTools "Read,Glob,Grep,Bash,Agent,Skill,ToolSearch,TaskCreate,TaskUpdate,TaskGet,mcp__github_inline_comment__create_inline_comment"
+          # The action stops at the end of Claude's turn, so an agent left in the background
+          # never reports. With background tasks off, Claude waits for each agent it starts.
+          settings: |
+            {"env": {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}}
           show_full_output: true
           plugins: |
             pr-review-toolkit@claude-plugins-official
@@ -260,6 +272,55 @@ jobs:
           plugin_marketplaces: |
             https://github.com/anthropics/claude-plugins-official.git
             https://github.com/smg-project/smg-dev-guide.git
+
+      # The action succeeds whenever Claude stops, also when it stopped before the verdict.
+      # Its `conclusion` output is set only once Claude ran; a skipped action leaves it empty.
+      - name: Check the review gave its verdict
+        if: >-
+          steps.gate.outputs.allowed == 'true'
+          && steps.claude-review.outcome == 'success'
+          && steps.claude-review.outputs.conclusion == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_START: ${{ steps.run-start.outputs.timestamp }}
+          HEAD_SHA: ${{ steps.gate.outputs.head_sha }}
+          # Step 6d: the last non-blank line of this run's tracking comment is the verdict line.
+          # A reviewer that writes that line last without having given its verdict still passes.
+          VERDICT_GIVEN: >-
+            any(.[]; .user.login == "claude[bot]" and .created_at >= $start
+            and (.body | contains($run))
+            and ([.body | split("\n")[] | rtrimstr("\r") | select(test("\\S"))] | last) == $line)
+        run: |
+          fail() { echo "::error::$1 Re-run this job."; exit 1; }
+          # One JSON object per line; three tries, five seconds apart.
+          fetch() {
+            local out
+            for _ in 1 2 3; do
+              if out=$(gh api "$1" --paginate --jq '.[]'); then
+                printf '%s\n' "$out"
+                return 0
+              fi
+              sleep 5
+            done
+            return 1
+          }
+          COMMENTS=$(fetch "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments") \
+            || fail "Could not read the tracking comment, so the verdict was not checked."
+          MARKED=$(jq -s --arg run "/actions/runs/${GITHUB_RUN_ID})" --arg start "$RUN_START" \
+            --arg line "$VERDICT_LINE" "$VERDICT_GIVEN" <<< "$COMMENTS")
+          [ "$MARKED" = true ] || fail "Claude's review ended before its verdict."
+          # Steps 6a and 6b: a full review ends in an approval or a change request (DISMISSED
+          # once a later run lifts it).
+          if [ "$REVIEW_EVENT" != synchronize ]; then
+            REVIEWS=$(fetch "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews") \
+              || fail "Could not read the reviews, so the verdict was not checked."
+            RECORDED=$(jq -s --arg head "$HEAD_SHA" --arg start "$RUN_START" '
+              any(.[]; .user.login == "claude[bot]" and .commit_id == $head
+                and .submitted_at >= $start
+                and (.state | IN("APPROVED", "CHANGES_REQUESTED", "DISMISSED")))' <<< "$REVIEWS")
+            [ "$RECORDED" = true ] \
+              || fail "Claude's full review recorded no approval or change request on the head."
+          fi
 
       - name: Annotate on failure
         if: failure() && steps.gate.outputs.allowed == 'true' && steps.claude-review.outcome == 'failure'
@@ -374,15 +435,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
-
       - name: Gate the run
         id: gate
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python scripts/codex_review_post.py gate
+        run: python3 scripts/codex_review_post.py gate
 
       - name: Check out the pull request head
         if: steps.gate.outputs.allowed == 'true'
@@ -404,6 +461,9 @@ jobs:
             --model claude-opus-5-5
             --max-turns 30
             --allowedTools "Read,Glob,Grep,Bash,Agent,Skill,ToolSearch,TaskCreate,TaskUpdate,TaskGet,mcp__github_inline_comment__create_inline_comment"
+          # As in the review job: Claude waits for each agent it starts.
+          settings: |
+            {"env": {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}}
           plugins: |
             pr-review-toolkit@claude-plugins-official
             smg@smg-dev-guide

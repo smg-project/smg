@@ -483,22 +483,10 @@ impl RouterConfig {
     /// Validates the document over `stages`, with the gateway's own
     /// headers denied to the view: the form an engine is built from.
     ///
-    /// `stages` is the table of stages a document may name: the stock one
-    /// ([`StageRegistry::builtin`]), or the table a build of the host's own
-    /// hands in, which holds the stages that build added. A document that
-    /// names a stage the table does not hold is refused by the stage's name.
-    ///
-    /// Over a table of [`Self::stage_table`] the crate's validator asks the
-    /// table's word ahead of the document's own check. It refuses a
-    /// binding that matches by a caller no request of this gateway has, or
-    /// whose canary lists such a tenant, by the field's path, its value and
-    /// the reason.
-    ///
-    /// A profile under the prefix an audit keeps is refused first, by its
-    /// name ([`PolicySpec::writes_no_audit_profile`]): a start's document
-    /// is an operator's own, and a controller's door refuses the same
-    /// document in the same words. A spec a controller pushes does not
-    /// pass here.
+    /// The gateway and controller first reject `audit/` profiles by name
+    /// ([`PolicySpec::writes_no_audit_profile`]). Controller pushes bypass this method.
+    /// The validator names missing stock or host stages. With [`Self::stage_table`], a caller or
+    /// canary tenant mismatch names the field path, value and reason before the spec's own checks.
     pub fn hosted_policy(
         &self,
         document: &PolicySpec,
@@ -506,6 +494,14 @@ impl RouterConfig {
     ) -> Result<AppliedSpec, SpecError> {
         document.writes_no_audit_profile()?;
         AppliedSpec::validate_in(document, stages, &self.denied_view_headers())
+    }
+
+    /// A controller polls its workers on its own schedule.
+    pub(crate) fn report_age_warnings(&self, document: &PolicySpec) -> Vec<String> {
+        if self.grand_central_address.is_some() {
+            return Vec::new();
+        }
+        document.load_limit_age_warnings(self.load_monitor_interval())
     }
 
     /// Refuses a sessions rule whose issued id would come back under
@@ -867,6 +863,10 @@ mod holds;
 #[cfg(test)]
 #[path = "../../tests/unit/config/policy_document/audit_names.rs"]
 mod audit_names;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/policy_document/report_age.rs"]
+mod report_age;
 
 #[cfg(test)]
 mod tests {

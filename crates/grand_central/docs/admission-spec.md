@@ -16,8 +16,8 @@ The design still turns these words of [The spec](#the-spec), which stand below a
 | `load_limits[].headroom` and `load_limits[].reopen` | `headroom_percent` and `reopen_at_percent`. |
 | A scheduler that a load limit requires | Load limits may stand with no scheduler: the filter `has-capacity` then reads them alone. |
 | `scheduler.mode` | Removed: a scheduler that is written holds requests. |
-| `share: auto` in a gateway's own spec: one part in as many as the gateways that its mesh or `--router-selector` counts, and the whole in any other gateway | A gateway takes one part in as many as there are gateways. A number still states the part. |
-| `rate_limits`, whose words stand on [The rate limit](rate-limit.md#the-spec) | `by`, `mode` and the two kinds of input tokens go. A limit is each tenant's own budget. |
+| Under `share: auto`, a gateway running its own spec counts Ready, non-terminating pods under `--router-selector`, otherwise live mesh members once per address. With neither, it takes the whole. | A gateway takes one part in as many as there are gateways. A number still states the part. |
+| [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. | Named tenants may override any of the six amounts. Requests with no tenant share one budget. |
 | The two example specs | Their filter `not-overloaded`, their `used` maps and their `mode` are main's. |
 
 The target design also adds words that this page does not have: a block `refusal`, a queue's `limit_percent` and `preemptible`, and a table `view.priority`.
@@ -43,7 +43,7 @@ An admission's fields:
 | `scheduler.size` | The most tickets the scheduler holds in one host, over all its queues. | 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
 | `scheduler.queues` | A request's priority picks a queue with its own size and longest wait. [A scheduler by band](admission.md#a-scheduler-by-band) lists a queue's words. | 1 to 8. | Required |
 | `share` | The part of a load limit's room one host may use, where several hosts decide alone. Below 1, or where `auto` follows a count, a `count-only` pass stays booked. | Above 0, at most 1, or `auto`: one part of as many as the host counts, and the whole in a host that states no count. | `auto` |
-| `rate_limits` | The limits, each a budget for a minute. [The rate limit](rate-limit.md#the-spec) lists a limit's words. | At most 4. | None |
+| `rate_limits` | Each [limit](rate-limit.md#the-spec) gives each tenant a budget per minute. Set `shared: true` for one budget across the admission. | At most 4. | None |
 
 **An admission states `load_limits`, `rate_limits` or both.**
 With no load limit it holds no request, and it writes no `scheduler`.
@@ -69,7 +69,7 @@ It also refuses these:
 | `admissions.NAME` | An admission that is on with no load limit and no rate limit. |
 | `admissions.NAME.rate_limits` | A fifth limit, and a limit of an admission that is on in a build that counts none: one without the `in-process` feature. |
 | `admissions.NAME.rate_limits[N]` | A limit that states no amount. |
-| `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. |
+| `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount times a `share` written as a number is under 1. |
 | `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a load limit reads a `load.` name, or that signal. |

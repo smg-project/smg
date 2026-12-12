@@ -29,7 +29,7 @@ use crate::{
                 mooncake_prefill_params, KvConnectorMode, NIXL_PREFILL_KV_PARAMS,
             },
             pd_failure::{PdSide, SidePhase},
-            placement::{self, Placed},
+            placement::{self, CountAtSend, Placed},
             prefill_admission::PrefillLoadGuard,
             retry::mark_non_retryable,
         },
@@ -854,7 +854,8 @@ pub(crate) struct DecodeBehindPrefill<'a> {
 ///
 /// `plan` is the pair's plan as the dispatch decided it
 /// ([`SequentialPlan::decide`]), and `prefill_guard` the prefill's load with
-/// its send said: the dispatch says it behind the plan's refusals.
+/// its send said: the dispatch says it behind the plan's refusals. `count`
+/// is made at the prefill's call.
 ///
 /// `behind` is what one request's dispatch holds for its decode
 /// ([`DecodeBehindPrefill`]): once the prefill has answered the decode is
@@ -869,7 +870,7 @@ pub(crate) async fn execute_sequential_pd(
     clients: &mut ClientSelection,
     workers: &WorkerSelection,
     model: &str,
-    prefill_guard: PrefillLoadGuard,
+    (prefill_guard, count): (PrefillLoadGuard, CountAtSend),
     ledger: &AttemptLedger,
     behind: Option<DecodeBehindPrefill<'_>>,
 ) -> Result<ExecutionResult, Response> {
@@ -890,7 +891,10 @@ pub(crate) async fn execute_sequential_pd(
         &sides,
         Box::pin({
             let mut client = prefill_client.clone();
-            async move { client.generate(prefill_request).await }
+            async move {
+                let sent = client.generate_with_cache_session(prefill_request, None, count);
+                sent.await
+            }
         }),
         prefill_guard,
     )

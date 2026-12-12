@@ -56,7 +56,9 @@ A cell that failed before then leaves the spec's copy and the logs its programs 
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
 The harness runs on Unix only.
 Every folder and file a run makes is open to its owner alone.
-Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and keeps it after the run.
+Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and removes it once every cell passed.
+Where a cell failed, the run folder stays and the run's last line names it.
+A run folder named with `--out` is never removed: name one to keep the logs of a passing run.
 The first line names the run folder as the run writes to it, with every link on its path followed.
 A link on that path that leads to nothing refuses the run: the folder such a path will name is not known yet.
 The run folder stands apart from the cells folder: one that is the cells folder, lies inside it or holds it is refused.
@@ -138,6 +140,8 @@ So is a cell file over 128 KiB; a spec over 128 KiB, the gateway's own bound, is
 The harness starts the gateway with the cell's spec and the workers' addresses.
 It also asks the gateway to name the worker of each answer in a header, and to read the workers' load reports every 100 ms.
 For a cell that leaves requests to the gateway open, it also holds the gateway to one attempt a request, with `--retry-max-retries 1`: such a cell cannot read what a gateway does at a second try.
+With no retry, the gateway streams each request's body to the worker unread, where it reads the body whole otherwise.
+A cell holds which path it takes with the metric `smg_router_request_body_path_total` and its label `path`.
 That cell names no `--retry-max-retries` of its own, or it is refused when it is read: the gateway takes no command line that holds the word twice.
 Every other cell's gateway retries as the gateway's defaults and the cell's own words say, and a worker then counts each try.
 A cell cannot turn the gateway's own key on yet.
@@ -145,7 +149,7 @@ The harness reads the gateway's worker list with no credential, so such a gatewa
 
 ### The steps of `script`
 
-Each step is a map of one key: `send`, `wait` or `until`.
+Each step is a map of one key: `send`, `wait`, `until` or `state_load`.
 
 **`send`** sends requests.
 
@@ -156,6 +160,7 @@ Each step is a map of one key: `send`, `wait` or `until`.
 | `count` | How many requests. | `1` |
 | `at_once` | `true`: the requests leave together. The requests of an open send always leave together. | Each leaves when the one before it was answered. |
 | `open` | `true`: the requests stay open, and no answer is read. The script goes on when the workers have counted them. | The script waits for every answer. |
+| `held` | `true`, on an open send to the gateway: the gateway holds the requests. The next step is an `until` of a metric that waits for them, or the cell is refused. | The step waits for the workers' count. |
 | `path` | The route. It begins with `/`. | `/v1/chat/completions` |
 | `headers` | Headers of each request. | None |
 | `prompt_tokens` | The prompt's size in tokens, for the chat the harness writes. | A prompt of one word |
@@ -163,8 +168,25 @@ Each step is a map of one key: `send`, `wait` or `until`.
 
 A send states `body` or `prompt_tokens`, not both.
 
-The step of an open send ends when the workers have counted its requests: the worker it names, or, for a send to the gateway, the workers together.
-So no request of the script is on its way when a later step, or the script's end, reads a worker's count or the metrics page.
+A held request reaches a worker when the gateway lets it, at any later step.
+So the `until` behind a held send first waits for the count of requests held, `smg_policy_admission_requests_total{result="held"}` over every admission, to rise by the send's requests since before the send.
+It then waits for the value it names, read on pages scraped after that rise: the gateway writes the held gauge before the counts, so the page that shows the rise may show no queue yet.
+That count only rises, so a request that leaves the hold as another comes does not hide the new one.
+And nothing behind a held send reads a worker's count: an open send that is not held, a send to a worker itself, and a `received` entry are refused there.
+A request is decided and placed before its answer and before a worker counts it, so the script's end orders what `expect` reads, except for a held request.
+A held request can be placed after the script's end, and its placement moves the body path, the pick, the send to a worker, a ticket's end and the held gauge.
+So behind a held send, `expect` reads only the counters a decision moves and nothing later does, `COUNTED_AT_DECISION` in `src/metrics.rs`, and an `until` reads every other series.
+A gauge is never on that list: a budget refills and a report ages with no request.
+The harness refuses a cell that reads another series there, so a series new to the cells is sorted before it is read.
+
+A cell whose admission has a load limit starts with one request, in a band that no count of the cell reads.
+The engine enters a worker in a load limit's pool at a request's first ask, from the load report it has kept by then, which can be none (#11676).
+The load report the gateway shows can reach the engine later, so a wait on `gateway_reads` does not tell that the limit counts the worker.
+After that request the cell waits for `smg_policy_admission_load_limit_workers` at 1, the workers the engine counts, and `smg_policy_admission_load_limit_use_ratio` at 0, its use.
+Once #11676 is fixed, the cells drop that first request.
+
+The step of an open send that is not held ends when the workers have counted its requests: the worker it names, or, for a send to the gateway, the workers together.
+So, but for held requests, no request of the script is on its way when a later step, or the script's end, reads a worker's count or the metrics page.
 A worker counts a generation request when it arrives, and no other request: an open send on another route fails its step.
 So does one whose requests the gateway holds back, since such a request reaches no worker: the step fails after ten seconds.
 For a send to the gateway, the wait counts on each request reaching one worker, once.
@@ -183,16 +205,23 @@ A cell reads the refusals it expects with a send that is not open.
 
 **`wait`** pauses the script: `wait: { ms: 200 }`.
 
-**`until`** pauses the script until the gateway has read a load report, and fails the cell when that does not come in time.
+**`until`** pauses the script until a condition holds, and fails the cell when it does not hold in time.
+The condition is one of `gateway_reads`, a load report the gateway has read, and `metric`, a series of the gateway's metrics page.
 
 | Word | What it is | Unwritten |
 |---|---|---|
-| `gateway_reads.worker` | The worker whose load report it is. | Required |
+| `gateway_reads.worker` | The worker whose load report it is. | Required in a `gateway_reads` |
 | `gateway_reads.running` | The requests the report counts as running. | Not asked |
 | `gateway_reads.waiting` | The requests the report counts as waiting in the worker's own queue. | Not asked |
+| `metric` | A series, written as an entry `metric` of `expect` is: `{ name: smg_policy_admission_held, labels: { admission: gate }, is: 8 }`. | Not asked |
 | `within_ms` | How long the script waits. | `10000` |
 
-A step names `running`, `waiting` or both.
+A `gateway_reads` names `running`, `waiting` or both.
+An open request that fails while an `until` waits fails the step.
+
+**`state_load`** makes a worker state a load in its reports from the step on, in the place of its own counts: `state_load: { worker: a, load: { num_waiting_reqs: 8 } }`.
+The `load` is the body of the mock worker's `POST /admin/load/{name}`, which its README lists: a field it does not take refuses the cell.
+The harness fills `{name}` with the name the worker's process goes by, which is not the cell's name of the worker.
 
 ### The entries of `expect`
 
@@ -208,7 +237,9 @@ Each entry is a map of one key: `answers`, `received` or `metric`.
 | `headers` | A header of every answer: its value in quotes, or a map of `present`, `min` and `max`. |
 | `worker` | How many of the answers each worker served, by the worker's name. |
 | `one_worker` | `true`: one worker served every answer. |
+| `in_turn` | `true`: the workers served the answers in the order sent, each once a round, the round repeated. Refused for a send `at_once`. |
 | `took_ms` | How long each answer took, in milliseconds. |
+| `only` | A status: the entry reads the answers of that status alone, and its `status` names that one. So one send's refusals can carry a code and headers its other answers do not. Such an entry fails where no answer carries the status, and it does not count as the send's entry. |
 
 Every send whose answers are read has an entry, and every entry states `status`.
 So no other rule passes answers whose status the cell did not name.

@@ -36,12 +36,15 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
 use http_body_util::BodyExt;
+use openai_protocol::model_card::ModelCard;
 use serde_json::{json, Value};
 use smg_grand_central::{
     document::PolicySpec,
     engine::{AdmissionResult, TEXT_BYTES_PER_TOKEN},
 };
+use smg_worker::test_support::no_health_check;
 use tokio::sync::Notify;
 
 use super::{
@@ -51,7 +54,10 @@ use super::{
 };
 use crate::{
     config::types::PolicyConfig,
-    routers::common::placement::hold::{engine_under, lending_engine_under, until},
+    routers::{
+        common::placement::hold::{engine_under, lending_engine_under, limited_spec, until},
+        grpc::backend_client::BasicWorkerBuilder,
+    },
     tenant::TenantKey,
 };
 
@@ -72,7 +78,7 @@ const DONE: &str = "data: [DONE]\n\n";
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
 )]
-async fn holding_worker() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
+pub(super) async fn holding_worker() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
     let (taken, let_go) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
     let (seen, gate) = (Arc::clone(&taken), Arc::clone(&let_go));
     let answer = move |body: Bytes| {
@@ -108,7 +114,7 @@ async fn holding_worker() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
 
 /// A chat of one user message, `content`, which asks for a stream where
 /// `streamed` says so.
-fn asking(content: &str, streamed: bool) -> ChatCompletionRequest {
+pub(super) fn asking(content: &str, streamed: bool) -> ChatCompletionRequest {
     let written = json!({
         "model": "m",
         "stream": streamed,
@@ -126,7 +132,7 @@ async fn sent(router: &Router, request: ChatCompletionRequest) -> Response {
 
 /// One chat through `router`, which asks for a stream where `streamed`
 /// says so: the route's answer, with its body unread.
-async fn chat(router: &Router, streamed: bool) -> Response {
+pub(super) async fn chat(router: &Router, streamed: bool) -> Response {
     sent(router, asking("hello", streamed)).await
 }
 
@@ -241,6 +247,358 @@ async fn a_held_chat_passes_where_the_whole_answer_ahead_of_it_ends() {
 #[tokio::test]
 async fn a_held_chat_passes_where_the_stream_ahead_of_it_ends() {
     a_held_chat_passes_at_the_end_of_the_chat_ahead(true).await;
+}
+
+/// A chat whose body streams unread, as a router with no retries takes it.
+pub(super) fn streamed_chat() -> Request {
+    streamed(&asking("hello", false))
+}
+
+/// `chat` as a request whose body streams unread.
+fn streamed(chat: &ChatCompletionRequest) -> Request {
+    let body = serde_json::to_vec(chat).expect("a chat's bytes");
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, body.len());
+    request.body(Body::from(body)).expect("a request")
+}
+
+/// The sum of the rows of `router`'s engine page that begin with `row`.
+fn engine_rows(router: &Router, row: &str) -> u64 {
+    let engine = router.policy_registry.engine().expect("an engine");
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let counts = page.lines().filter(|line| line.starts_with(row));
+    let count = |line: &str| line.rsplit_once(' ').map(|(_, count)| count.parse::<u64>());
+    counts
+        .map(|line| count(line).expect("a row's count").expect("a count"))
+        .sum()
+}
+
+/// What `router`'s engine counted of the admission's refusals at its cap,
+/// and of its sheds under the admission's name.
+fn refusals(router: &Router) -> (u64, u64) {
+    let engine = router.policy_registry.engine().expect("an engine");
+    let mut full = 0;
+    engine.admission_counts(|count| {
+        if count.result == AdmissionResult::Full {
+            full += count.count;
+        }
+    });
+    let shed = r#"smg_policy_sheds_total{reason="flow-limit",name="admission"} "#;
+    (full, engine_rows(router, shed))
+}
+
+/// What `router`'s engine counted of the requests its limit refused, and
+/// of its sheds.
+fn limited(router: &Router) -> (u64, u64) {
+    let refused = concat!(
+        r#"smg_policy_admission_rate_limit_requests_total"#,
+        r#"{admission="batch",rate_limit="0",result="refused""#,
+    );
+    (
+        engine_rows(router, refused),
+        engine_rows(router, "smg_policy_sheds_total{"),
+    )
+}
+
+/// `work`, polled under a recorder of its own: its output, and the rows it
+/// counted that begin with `series`.
+pub(super) async fn with_rows<T>(series: &str, work: impl Future<Output = T>) -> (T, Vec<String>) {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let mut work = std::pin::pin!(work);
+    let polled = std::future::poll_fn(|context| {
+        let poll = || Future::poll(work.as_mut(), context);
+        ::metrics::with_local_recorder(&recorder, poll)
+    });
+    let output = polled.await;
+    let page = recorder.handle().render();
+    let rows = page.lines().filter(|line| line.starts_with(series));
+    (output, rows.map(str::to_owned).collect())
+}
+
+/// An answer's status, code and body, and its `Retry-After` in seconds.
+async fn told(answer: Response) -> ((StatusCode, String, Bytes), u64) {
+    let code = extract_error_code_from_response(&answer).to_owned();
+    let retry_after = answer.headers().get(RETRY_AFTER).expect("a retry hint");
+    let retry_after = retry_after.to_str().expect("a hint's text").parse();
+    let status = answer.status();
+    let body = answer.into_body().collect().await;
+    let body = body.expect("the answer's body").to_bytes();
+    (
+        (status, code, body),
+        retry_after.expect("a hint in seconds"),
+    )
+}
+
+/// The rows of `rows` that begin with `family`.
+pub(super) fn rows_of(rows: &[String], family: &str) -> Vec<String> {
+    let counted = rows.iter().filter(|row| row.starts_with(family));
+    counted.cloned().collect()
+}
+
+/// Holds that a chat refused on the streamed path counted in the router's
+/// series as the same chat refused on the buffered path, handed the model
+/// `buffered_model`: one request and one error each, under the model each
+/// path knows, and on the streamed path its body's path and no upstream
+/// response.
+pub(super) fn counted_alike(on_streamed: &[String], on_buffered: &[String], buffered_model: &str) {
+    let (unread, named) = (r#"model="unknown""#, format!(r#"model="{buffered_model}""#));
+    for family in [
+        "smg_router_requests_total{",
+        "smg_router_request_errors_total{",
+    ] {
+        let (streamed, buffered) = (rows_of(on_streamed, family), rows_of(on_buffered, family));
+        assert!(
+            streamed.len() == 1 && streamed[0].ends_with(" 1") && streamed[0].contains(unread),
+            "{streamed:?}"
+        );
+        assert!(
+            buffered.len() == 1 && buffered[0].contains(&named),
+            "{buffered:?}"
+        );
+        assert_eq!(streamed[0].replace(unread, &named), buffered[0], "{family}");
+    }
+    let body_path =
+        r#"smg_router_request_body_path_total{path="streamed",reason="pure_forward"} 1"#;
+    assert_eq!(
+        rows_of(on_streamed, "smg_router_request_body_path_total{"),
+        [body_path]
+    );
+    let router_rows = rows_of(on_streamed, "smg_router_");
+    assert_eq!(router_rows.len(), 3, "no other router row: {router_rows:?}");
+}
+
+/// One chat refused on the streamed path, then the same chat refused on
+/// the buffered path. `decided` reads the engine's two counts of a
+/// refusal, which each chat must add one to. Both are counted alike
+/// ([`counted_alike`]) and answered alike. Returns the streamed refusal's
+/// router rows.
+async fn refused_alike_on_both_paths(
+    router: &Router,
+    decided: fn(&Router) -> (u64, u64),
+    code: &str,
+) -> Vec<String> {
+    let before = decided(router);
+    let streamed = async {
+        let streamed =
+            router.route_streaming_request(streamed_chat(), "/v1/chat/completions", false);
+        // A request the streamed path hands back is read and asked again,
+        // as the server does with it.
+        match streamed.await {
+            Ok(answer) => (answer, false),
+            Err(_) => (chat(router, false).await, true),
+        }
+    };
+    let ((streamed, handed_back), on_streamed) = with_rows("smg_router_", streamed).await;
+    let once = (before.0 + 1, before.1 + 1);
+    assert_eq!(decided(router), once, "one refused chat");
+    assert!(!handed_back, "the engine is asked once");
+    let (buffered, on_buffered) = with_rows("smg_router_", chat(router, false)).await;
+    let twice = (before.0 + 2, before.1 + 2);
+    assert_eq!(decided(router), twice, "a buffered chat is decided once");
+
+    let (streamed, first_hint) = told(streamed).await;
+    assert_eq!(
+        (streamed.0, streamed.1.as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, code)
+    );
+    let (buffered, second_hint) = told(buffered).await;
+    assert_eq!(streamed, buffered, "one refusal's answer on both paths");
+    // A limit's hint shrinks as its budget refills between the two chats.
+    assert!(
+        0 < second_hint && second_hint <= first_hint,
+        "{first_hint}, {second_hint}"
+    );
+    counted_alike(&on_streamed, &on_buffered, UNKNOWN_MODEL_ID);
+    on_streamed
+}
+
+/// With retries off a chat streams unread. One that finds the admission's
+/// one ticket taken is refused on that path: the engine decides it once,
+/// and counts it once as `full` and once as a shed.
+#[tokio::test]
+async fn a_streamed_chat_a_full_hold_refuses_is_decided_and_counted_once() {
+    let (url, taken, let_go) = holding_worker().await;
+    let workers = vec![plain_worker(&url)];
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    router.retry_config.max_retries = 1;
+    holding_on(&router, 60_000).await;
+    let at_worker = || taken.load(Ordering::SeqCst) == 1;
+    let ahead = async {
+        let answer = chat(&router, false).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+    };
+    let held = async {
+        until("the first chat at its worker", at_worker).await;
+        let answer = chat(&router, false).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+    };
+    let refused = async {
+        until("the second chat's ticket", || counted(&router) == (1, 1)).await;
+        refused_alike_on_both_paths(&router, refusals, placement::HOLD_FULL_CODE).await;
+        let_go.notify_one();
+        until("the held chat at its worker", || {
+            taken.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        let_go.notify_one();
+    };
+    tokio::join!(ahead, held, refused);
+}
+
+/// A streamed chat over its limit's budget is refused on that path: the
+/// engine decides it once, and counts it once as refused and once as a shed.
+#[tokio::test]
+async fn a_streamed_chat_a_limit_refuses_is_decided_and_counted_once() {
+    let (url, _taken, let_go) = holding_worker().await;
+    let workers = vec![worker_of(&url, "m")];
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    router.retry_config.max_retries = 1;
+    let document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
+    let document = limited_spec(document, limits);
+    let engine = engine_under(&router.worker_registry, &document);
+    router.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+    // The worker answers the one chat the budget takes at once.
+    let_go.notify_one();
+    let served = router.route_streaming_request(streamed_chat(), "/v1/chat/completions", false);
+    let (served, on_served) = with_rows("smg_router_", served).await;
+    assert_eq!(served.expect("a streamed answer").status(), StatusCode::OK);
+    let refused =
+        refused_alike_on_both_paths(&router, limited, placement::POLICY_RATE_LIMIT_CODE).await;
+    // A served and a refused streamed chat count under one model label.
+    let requests = "smg_router_requests_total{";
+    assert_eq!(rows_of(&refused, requests), rows_of(&on_served, requests));
+}
+
+/// How long a ticket waits at the longest in the cases of a second model.
+const WAIT_MS: u32 = 2_000;
+
+/// A streamed chat whose body names `model`, refused under the model `m` on
+/// `router` where its ticket's wait runs out after a worker of the model
+/// `other`, at `other_url`, has registered. `router` serves `m` alone, and
+/// its admission holds one send of `m`'s worker, taken by a request that is
+/// never sent. The clock is the case's paused one, so the registration comes
+/// first. Returns the chat the streamed path hands back, read as its handler
+/// reads it (its caller and its body), and the request ahead.
+async fn handed_back_by_a_second_model(
+    router: &Router,
+    other_url: &str,
+    model: &str,
+) -> (TenantRequestMeta, ChatCompletionRequest, placement::Placed) {
+    holding_on(router, WAIT_MS).await;
+    let (workers, policies) = (&router.worker_registry, &router.policy_registry);
+    let ahead = placement::OwnPlacer(policies.engine()).select_single(
+        workers,
+        policies,
+        "m",
+        RoutingPool::HttpRegular,
+        None,
+        PlacementInputs::default(),
+        placement::Stated::nothing,
+    );
+    let ahead = ahead.expect("the load limit has room");
+    let mut chat = asking("hello", false);
+    chat.model = model.to_owned();
+    let mut chat = streamed(&chat);
+    let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    chat.extensions_mut().insert(caller);
+    let waiting = router.route_streaming_request(chat, "/v1/chat/completions", false);
+    let registered = async {
+        until("the streamed chat's ticket", || counted(router) == (1, 1)).await;
+        let other = worker_of(other_url, "other");
+        router.worker_registry.register_or_replace(Arc::new(other));
+    };
+    let ((handed_back, rows), ()) = tokio::join!(with_rows("smg_router_", waiting), registered);
+    let handed_back = handed_back.expect_err("the chat goes back to be read");
+    let body_path =
+        r#"smg_router_request_body_path_total{path="buffered",reason="model_ambiguous"} 1"#;
+    assert_eq!(rows, [body_path]);
+    let caller = handed_back.extensions().get::<TenantRequestMeta>().cloned();
+    let body = handed_back
+        .into_body()
+        .collect()
+        .await
+        .expect("the unread body");
+    let chat = serde_json::from_slice(&body.to_bytes()).expect("the chat's whole body");
+    (caller.expect("the chat's caller"), chat, ahead)
+}
+
+/// A chat refused on the streamed path once a second model registered goes
+/// back to be read. Its body names the model it was refused under, so the
+/// typed route answers that refusal: it takes no second ticket and waits no
+/// second time.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_handed_back_is_answered_where_the_body_names_its_model() {
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+    router.retry_config.max_retries = 1;
+    let worker = worker_of("http://127.0.0.1:9", "m");
+    router.worker_registry.register_or_replace(Arc::new(worker));
+    let refused = handed_back_by_a_second_model(&router, "http://127.0.0.1:10", "m");
+    let (caller, chat, _ahead) = refused.await;
+    let started = tokio::time::Instant::now();
+    let model = chat.model.clone();
+    let typed = router.route_chat(None, &caller, Arc::new(chat), &model);
+    let (answer, rows) = with_rows("smg_router_", typed).await;
+    assert_eq!(counted(&router), (1, 1), "the chat takes one ticket");
+    assert!(
+        started.elapsed() < Duration::from_millis(WAIT_MS.into()),
+        "one wait"
+    );
+    let ((status, code, _), retry_after) = told(answer).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, placement::HOLD_TIMEOUT_CODE)
+    );
+    assert_eq!(retry_after, 3, "the admission's hint");
+    for family in [
+        "smg_router_requests_total{",
+        "smg_router_request_errors_total{",
+    ] {
+        let counted: Vec<&String> = rows.iter().filter(|row| row.starts_with(family)).collect();
+        assert!(
+            counted.len() == 1 && counted[0].contains(r#"model="m""#),
+            "{counted:?}"
+        );
+        assert!(counted[0].ends_with(" 1"), "{counted:?}");
+    }
+}
+
+/// A chat handed back as in
+/// [`a_refusal_handed_back_is_answered_where_the_body_names_its_model`],
+/// whose body names the model that registered: its refusal is dropped and
+/// the chat is placed on that model's worker.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_handed_back_is_dropped_where_the_body_names_another_model() {
+    let (url, taken, let_go) = holding_worker().await;
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![]);
+    router.retry_config.max_retries = 1;
+    let worker = worker_of("http://127.0.0.1:9", "m");
+    router.worker_registry.register_or_replace(Arc::new(worker));
+    let (caller, chat, _ahead) = handed_back_by_a_second_model(&router, &url, "other").await;
+    assert_eq!(chat.model, "other", "the body as it was sent");
+    let_go.notify_one();
+    let model = chat.model.clone();
+    let answer = router
+        .route_chat(None, &caller, Arc::new(chat), &model)
+        .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(
+        taken.load(Ordering::SeqCst),
+        1,
+        "the chat reaches the other model's worker"
+    );
+}
+
+/// A worker of `model` at `url`.
+pub(super) fn worker_of(url: &str, model: &str) -> BasicWorker {
+    let worker = BasicWorkerBuilder::new(url).worker_type(WorkerType::Regular);
+    let worker = worker.health_config(no_health_check());
+    worker.models(vec![ModelCard::new(model)]).build()
 }
 
 /// The tokens this router's engine sizes `request` at where no worker

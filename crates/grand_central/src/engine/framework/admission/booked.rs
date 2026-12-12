@@ -305,6 +305,12 @@ impl BandEntries {
         over.last().copied().unwrap_or(band)
     }
 
+    /// The queue that takes `band` and each queue above it, counted.
+    pub(crate) fn queues_from(&self, band: i32) -> usize {
+        let tops = self.tops.iter().take(usize::from(self.queues));
+        tops.filter(|&&top| top >= band).count()
+    }
+
     /// Whether the table is one plain queue's: the whole list is one queue
     /// that gives no entry, so a ticket is filed under [`Self::only`].
     pub(crate) const fn plain(&self) -> bool {

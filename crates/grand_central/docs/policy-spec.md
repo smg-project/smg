@@ -556,12 +556,13 @@ admissions:                          # at most 16
   batch:                             # an example name
     share: auto                      # a host's part of the room and of the budgets: above 0 to 1, or auto
     rate_limits:                     # at most 4; each a budget for a minute
-      - by: tenant                   # tenant | admission
+      - shared: false                # true gives the admission one budget across all tenants
         requests_per_minute:         # unset = no budget
         tokens_per_minute:
         uncached_tokens_per_minute:
         cached_tokens_per_minute:
         output_tokens_per_minute:
+        input_tokens_per_minute:
         burst_s: 60                  # 1 to 60; the seconds of each amount that a counter holds
         mode: count-only             # count-only | enforce
         refusal:                     # how the limit's refusal is answered
@@ -616,12 +617,13 @@ A limit is a budget for a minute:
 
 | Field | What it holds | Default |
 |---|---|---|
-| `by` | Whose budget it is: each `tenant`'s own, or the `admission`'s as a whole. | `tenant` |
+| `shared` | By default each tenant has its own budget. Set `true` for one budget across the admission. See [migration from `by`](rate-limit.md#the-spec). | `false` |
 | `requests_per_minute` | The budget in requests, from 1 to 4294967295. | No budget |
 | `tokens_per_minute` | The budget in tokens of every kind together, from 1 to 4294967295. | No budget |
 | `uncached_tokens_per_minute` | The budget in uncached input tokens, from 1 to 4294967295. | No budget of its own |
 | `cached_tokens_per_minute` | The budget in cached input tokens, from 1 to 4294967295. | No budget of its own |
 | `output_tokens_per_minute` | The budget in output tokens, from 1 to 4294967295. | No budget of its own |
+| `input_tokens_per_minute` | The budget in input tokens, cached or not, from 1 to 4294967295. | No budget of its own |
 | `burst_s` | The seconds of each amount that a limit's counter holds, from 1 to 60. | `60` |
 | `mode` | `count-only` judges and counts. `enforce` also refuses. | `count-only` |
 | `refusal` | The answer to a request that the limit refuses: a `status`, and `headers` added as written. | Status 429, no header |
@@ -836,10 +838,10 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - Under `sent.uncached_tokens` an end frees the request's real remainder, which can be less than its booked estimate: the room is then owed.
 
-- A limit states one amount at least, of the five.
+- A limit states one amount at least, of the six.
   A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.
 
-- A budget of one kind of token runs in a host's own process and under a controller: [the rate limit](rate-limit.md#three-kinds-of-tokens) says what each kind is.
+- A budget of one kind of token runs in a host's own process and under a controller: [the rate limit](rate-limit.md#kinds-of-tokens) says what each kind is.
 
 - A binding names an admission of the section: `admission: NAME`.
 
@@ -984,14 +986,14 @@ admissions:
     rate_limits:
       - requests_per_minute: 600
         tokens_per_minute: 2000000
-      - by: admission
+      - shared: true
         tokens_per_minute: 30000000
 bindings:
   - match: { model: "*" }
     profile: default
 ```
 
-Each limit leaves `mode` out and reads its default, `count-only`, and the first leaves `by` out and reads `tenant`.
+Both limits default to `mode: count-only`, and the first gives each tenant its own budget because it omits `shared`.
 
 [The admission step](admission.md) is the hold's design.
 This section is five of its pieces: its shape, the load limits under `count-only`, a gateway's reads, the hold under `enforce`, and the gateway's hold.
@@ -1039,9 +1041,9 @@ tenants:
 - The gateway's own bound stays.
   The band it states is the request's class under its tenant's `max_class`, so the lower of the two bounds holds.
 
-- The section alone does not stop a start where the priority scheduler's settings are at fault.
-  Such a gateway says one warning and states band 0 for every request, so the section cuts from 0.
-  [The tenant and the priority band](#the-tenant-and-the-priority-band) names the settings.
+- This section alone does not require valid [priority settings](#the-tenant-and-the-priority-band) at startup.
+  When the gateway warns about unreachable `tenant_policies` keys, valid caps and the configured default still apply.
+  If the settings fail to load, the gateway warns and states band 0 before applying this section.
 
 The engine counts each request whose stated band stood above its tenant's highest.
 [A tenant's highest band](metrics.md#a-tenants-highest-band) has the counter.
@@ -1346,13 +1348,18 @@ Each refusal names the field's path, its value and the reason.
 
 Each id of a canary's `tenants` is held to the first two rules, under the path `canary.tenants`.
 
-The gateway reads a band's class by the priority scheduler's settings: `--priority-scheduler-default-max-class`, and the file that `--priority-scheduler-config` names.
-Where one of the two is at fault, as a file that cannot be read, its start refuses a spec that judges or matches by a band.
-Such a spec has an admission that is on and states a load limit, under `count-only` too, or a binding with a `match.priority`.
-The refusal names that field, the setting, its file and the reason.
+The gateway matches `tenant_policies` in the `--priority-scheduler-config` file by exact tenant key and accepts `header:` keys only with `--trust-tenant-header`.
+The key `"*"` matches no caller, so use `--priority-scheduler-default-max-class` for unlisted tenants.
+With `--priority-scheduler-enabled`, the gateway requires valid settings at startup.
 
-Under any other spec the gateway starts and says one warning.
-A spec its controller pushes later is not held to the refusal: every request is in band 0 under it.
+Startup and [edits to a watched `--policy-spec` file](run-in-the-gateway.md#edit-the-file-while-the-gateway-runs) require valid settings if a binding uses `match.priority` or names an admission with load limits.
+This includes admissions under `count-only`.
+A refusal names the field, the setting, the file if any and the reason.
+A rejected edit leaves the previous spec in force.
+
+When building admission and placement, the gateway warns and skips unreachable keys.
+Valid caps and the default still apply, including under later specs pushed by a controller.
+If placement cannot load the settings, the gateway warns that every request stays in band 0 until restart.
 
 Four limits stand.
 
@@ -1715,6 +1722,20 @@ It also says what a decision does when the overload veto refuses every usable wo
 
 A binding with no block takes the defaults; a block reads as in `overload: { shed_when_all_vetoed: true }`.
 
+**The block needs the filter.**
+The decision's overload veto runs only in the `not-overloaded` filter.
+A block with `enabled` or `shed_when_all_vetoed` true asks for that veto.
+Such a spec is refused where a profile that can decide the binding's requests does not list the filter.
+
+Those profiles are the binding's own and its canary's.
+Under `override: allowed` they also include every profile the binding would load under as its own, since a request may name it.
+A shadow is not one, nor a profile the binding's plan or sessions rule refuses.
+So `overload: {}` needs the filter, while a binding with no block does not, though the engine treats the two alike.
+
+Fix such specs before upgrading: a gateway refuses to start from one, and a controller refuses a store whose newest generation holds one.
+A standby on the new build stops following a leader's generation that holds one.
+An older gateway under such a spec with `shed_when_all_vetoed: true` still shed a request at dispatch when its picked worker was overloaded.
+
 **No threshold in a spec.**
 The block names no threshold.
 A spec that names a number under `waiting_requests` or `token_usage` is refused when it is applied, by the field's path.
@@ -1915,7 +1936,7 @@ These rules hold where a store tells the session table of its workers, as a stan
 - The table records keys again once keys leave it: at the sweep after their `ttl_s` ends, or with a worker the table forgets.
 
 - Under a rule with no expiry, a key that holds no pin can also leave when its request pins none.
-  Such a request is shed, placed by a fallback with no pin, or refused at its commit by every target.
+  Such a request is shed, placed by a fallback with no pin, refused at its commit by every target, or released as a late decision.
 
 - The key stays where another request read it, or where a walk took its row out under its own request's decision.
   It then holds its room with no pin until a request of the key pins a worker.
@@ -3094,7 +3115,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME` | A load limit in an admission that a binding names, under a host that states no band. | See [Admissions](#admissions). |
 | `admissions.NAME.scheduler.mode` | `enforce`, under a host that does not hold requests. | `count-only`. |
 | `admissions.NAME.rate_limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
-| `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
+| `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. | `true` for one budget across the admission. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount times a `share` written as a number is under 1. | A larger amount, or `count-only`. |
 | `admissions.NAME.rate_limits[N].refusal` and `admissions.NAME.scheduler.refusal` | A block in an admission that is on, under a host that does not answer by it. | A `status`, `headers`, or both. |
@@ -3114,8 +3135,12 @@ Each role is one *side* of the plan, with a profile of its own.
 
 A single request passes over a binding of `pd-pair` or `epd`.
 A spec writes its `pd-pair` and `epd` bindings first.
-Behind one that asks a fact of the request, it writes one for the same models that asks none, ahead of the `single` binding.
+Behind one that asks a fact of the request, it writes one of the same plan, `overload` block and models that asks none, ahead of the `single` binding.
 A pair's request passes over no binding: it is declined where the first binding that matches it is of the `single` plan.
+
+A start warns where a `pd-pair` or `epd` binding stands behind a `single` binding that shares a model with it.
+It does not warn where a binding ahead of the `single` one takes those pairs first.
+Such a binding asks nothing of the request, and names every model of the `single` binding or of the pair's.
 
 A pair needs `pd-pair` or `epd`, and a request with encode items needs `epd`.
 

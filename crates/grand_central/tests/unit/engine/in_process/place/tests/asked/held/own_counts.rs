@@ -421,7 +421,7 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     let again = stating(own_ticket(&host, &mut peer, &request).await);
     let told = pick_of(&[WorkerId(999)]);
     let (_, asked) = host.asked(&mut peer, &again, told).await;
-    let first = asked.place(&again).expect("the host's engine decides");
+    let first = sent(asked.place(&again).expect("the host's engine decides"));
     assert!(host.decided_itself(&first));
     assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
     let turned = Counted {
@@ -618,6 +618,14 @@ async fn a_controllers_ticket_in_the_own_tickets_place_keeps_the_request_counted
         waits: ended,
         ..Counted::default()
     };
+    // The count of the requests the host placed without its controller.
+    let without = |reason: &str| {
+        let mut page = String::new();
+        host.engine.render_series(&mut page);
+        let row = format!("smg_policy_placed_without_controller_total{{reason=\"{reason}\"}} ");
+        let count = page.lines().find_map(|line| line.strip_prefix(&row));
+        count.map_or(0, |count| count.parse::<u64>().expect("a count"))
+    };
 
     // The mint counts the request, and the gauge reads its ticket.
     let own = own_ticket(&host, &mut peer, &request).await;
@@ -633,14 +641,25 @@ async fn a_controllers_ticket_in_the_own_tickets_place_keeps_the_request_counted
     let queue = kept_by(asked.place(&again));
     assert_eq!(queue.id, TICKET, "its controller's ticket");
     assert_eq!(counted(&host), turned(1), "the own ticket's one end");
+    let unwritten = |host: &Host| {
+        let mut page = String::new();
+        host.engine.render_series(&mut page);
+        !page.contains("smg_policy_placed_without_controller_total")
+    };
+    assert!(
+        unwritten(&host),
+        "a held request and a kept ticket count nothing"
+    );
     // Under a wait of zero nothing is asked, and no later ask mends it.
     let again = stating(queue);
     let unasked = host
         .engine
         .place_asked(&host.link, &host.objects, &again, Duration::ZERO);
     let asked = unasked.await;
-    let first = asked.place(&again).expect("the host's engine decides");
+    let why = asked.by_host().expect("no answer").label();
+    let first = sent(asked.place(&again).expect("the host's engine decides"));
     assert!(host.decided_itself(&first));
+    assert_eq!(without(why), 1, "a ticket given up, placed by the host");
     assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
     assert_eq!(counted(&host), turned(1), "no second answer of it");
 
@@ -668,12 +687,13 @@ async fn a_controllers_ticket_in_the_own_tickets_place_keeps_the_request_counted
     let again = stating(kept_by(asked.place(&again)));
     let told = pick_of(&[WorkerId(999)]);
     let (_, asked) = host.asked(&mut peer, &again, told).await;
-    let third = asked.place(&again).expect("the host's engine decides");
+    let third = sent(asked.place(&again).expect("the host's engine decides"));
     assert!(host.decided_itself(&third));
     let word = given_up(TICKET + 3, Reason::Abandoned);
     assert_eq!(report(&mut peer).await, word);
     assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
     assert_eq!(counted(&host), turned(3), "behind a pick given up");
+    assert_eq!(without("no-target-held"), 1, "a ticket's pick given up");
 
     // No mint counted a request its controller queued at its first ask.
     let queue = held(&host, &mut peer, &request, queued(TICKET + 4)).await;

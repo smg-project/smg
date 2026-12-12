@@ -89,7 +89,7 @@ The leader holds the election's *lease* and renews it.
 | `--lease-name` | None | Elects the leader through a Kubernetes `Lease` of this name, in a build with the `kubernetes` feature. |
 | `--lease-namespace` | The Kubernetes client's namespace | The namespace of that `Lease`, in a build with the same feature. |
 | `--advertise-address` | The gateway listener's address, unless that is a wildcard | The address at which gateways and standbys reach this replica. |
-| `--lease-duration-ms` | 3000 | The milliseconds a lease may stay unrenewed before a standby takes it. |
+| `--lease-duration-ms` | 3000 | The milliseconds a lease may stay unrenewed before a standby takes it. One out of sync with its leader waits two renew periods more. |
 | `--lease-renew-deadline-ms` | 2000 | The milliseconds a leader keeps leading after the start of its last renewal. |
 | `--lease-renew-period-ms` | 1000 | The milliseconds between two renewals by the leader, and between two checks by a standby. |
 | `--load-monitor-interval` | 10 | The whole seconds between two polls of a worker's load, 1 at the least. |
@@ -131,7 +131,7 @@ Time on a ticket between two asks does not count.
 The overload refusal's 503 carries `worker_overload_protection_shed`.
 
 To keep a pair's request from the 501, a spec writes its `pd-pair` and `epd` bindings first.
-Behind one that asks a fact of the request, it writes one for the same models that asks none, ahead of the `single` binding.
+Behind one that asks a fact of the request, it writes one of the same plan, `overload` block and models that asks none, ahead of the `single` binding.
 
 [How a decision works](how-a-decision-works.md#the-three-outcomes) has the gateway's answers to the other refusals.
 

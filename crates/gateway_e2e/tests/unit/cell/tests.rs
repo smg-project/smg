@@ -61,6 +61,7 @@ fn a_cell_file_reads_into_its_words() {
             count: 6,
             at_once: false,
             open: true,
+            held: false,
             path: None,
             headers: BTreeMap::new(),
             prompt_tokens: Some(16000),
@@ -70,18 +71,28 @@ fn a_cell_file_reads_into_its_words() {
     assert_eq!(
         cell.script[1],
         Step::Until(Until {
-            gateway_reads: LoadRead {
+            condition: Condition::GatewayReads(LoadRead {
                 worker: "busy".to_string(),
                 running: Some(Bound::exactly(1)),
                 waiting: Some(Bound {
                     min: Some(5),
                     max: None
                 }),
-            },
+            }),
             within_ms: 2000,
         })
     );
     assert_eq!(cell.script[2], Step::Wait(Wait { ms: 5 }));
+    let stated = edited(
+        "- wait: { ms: 5 }",
+        "- state_load: { worker: busy, load: { num_waiting_reqs: 8 } }",
+    );
+    let stated = parse(&stated).unwrap();
+    let Step::StateLoad(state) = &stated.script[2] else {
+        panic!("the third step states a load");
+    };
+    assert_eq!(state.worker, "busy");
+    assert_eq!(state.load["num_waiting_reqs"], 8);
     let Step::Send(burst) = &cell.script[3] else {
         panic!("the fourth step is a send");
     };
@@ -200,7 +211,7 @@ fn a_step_or_an_expectation_of_two_kinds_or_of_none_is_refused() {
         (
             "- wait: { ms: 5 }",
             "- { wait: { ms: 5 }, send: { as: two } }",
-            "a step is one of `send`, `wait` and `until`",
+            "a step is one of `send`, `wait`, `until` and `state_load`",
         ),
         ("- wait: { ms: 5 }", "- {}", "a step is one of"),
         (
@@ -226,6 +237,11 @@ fn a_name_that_nothing_defines_is_refused_where_it_stands() {
             "gateway_reads: { worker: busy,",
             "gateway_reads: { worker: gone,",
             "step 2 of the script: no worker is named `gone`",
+        ),
+        (
+            "- wait: { ms: 5 }",
+            "- state_load: { worker: gone, load: { num_waiting_reqs: 8 } }",
+            "step 3 of the script: no worker is named `gone`",
         ),
         (
             "of: burst",
@@ -311,6 +327,41 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "it names no worker",
         ),
         (", is: 20 }", " }", "has none of `is`, `min` and `max`"),
+        (
+            "prompt_tokens: 16000, open: true",
+            "prompt_tokens: 16000, open: true, held: true",
+            "a send `held` is open and goes to the gateway",
+        ),
+        (
+            "      at_once: true",
+            "      at_once: true\n      held: true",
+            "a send `held` is open and goes to the gateway",
+        ),
+        (
+            "- wait: { ms: 5 }",
+            "- state_load: { worker: busy, load: { num_waiting_req: 8 } }",
+            "`state_load` states `num_waiting_req`, which a mock worker's load does not have",
+        ),
+        (
+            "- wait: { ms: 5 }",
+            "- state_load: { worker: busy, load: {} }",
+            "`state_load` states no field",
+        ),
+        (
+            "of: burst\n",
+            "of: burst\n      only: 200\n",
+            "the entry reads the answers of status 200 alone, and its `status` names another",
+        ),
+        (
+            "gateway_reads: { worker: busy, running: 1, waiting: { min: 5 } }",
+            "metric: { name: smg_held }",
+            "step 2 of the script: the metric `smg_held` has none of `is`, `min` and `max`",
+        ),
+        (
+            "gateway_reads: { worker: busy, running: 1, waiting: { min: 5 } }",
+            "gateway_reads: { worker: busy, running: 1 }\n      metric: { name: smg_held, is: 1 }",
+            "`until` waits for one of `gateway_reads` and `metric`",
+        ),
         (
             ", is: 20 }",
             ", is: .nan }",
@@ -839,4 +890,222 @@ fn a_spec_that_is_a_pipe_is_refused_without_a_wait() {
         refused.expect("the load waited on the pipe").unwrap_err()
     );
     assert!(refused.contains("is no file"), "{refused}");
+}
+
+/// `in_turn` reads the order of answers sent one after another: answers of
+/// a send at once come in no order, and the rule is refused there.
+#[test]
+fn in_turn_of_a_send_at_once_is_refused() {
+    let text = edited("      one_worker: true\n", "      in_turn: true\n");
+    assert_eq!(
+        refusal(&text),
+        "entry 1 of the expected answers: the send `burst` goes at once, so its answers are in \
+         no order for `in_turn`"
+    );
+    let one_by_one = text.replace("      at_once: true\n", "");
+    parse(&one_by_one).unwrap();
+}
+
+#[test]
+fn a_held_send_is_followed_by_a_wait_for_a_metric() {
+    let text = |next: &str| {
+        format!(
+            "
+shows: A cell.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: queued, count: 2, open: true, held: true }}
+{next}
+expect:
+  - metric: {{ name: smg_policy_admission_requests_total, is: 2 }}
+"
+        )
+    };
+    let waited = "  - until: { metric: { name: smg_policy_admission_held, is: 2 } }";
+    parse(&text(waited)).unwrap();
+    let said = "step 1 of the script: the send `queued` is held, and the next step is no \
+                `until` of a metric that waits for its requests";
+    for next in [
+        "",
+        "  - wait: { ms: 5 }",
+        "  - until: { gateway_reads: { worker: only, running: 0 } }",
+    ] {
+        let refused = refusal(&text(next));
+        assert!(refused.contains(said), "{next}: {refused}");
+    }
+}
+
+#[test]
+fn an_entry_of_one_status_reads_no_send_alone() {
+    let text = |entries: &str| {
+        format!(
+            "
+shows: A cell.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: burst, count: 2 }}
+expect:
+{entries}"
+        )
+    };
+    let refused = refusal(&text(
+        "  - answers: { of: burst, status: 429, only: 429 }\n",
+    ));
+    assert!(
+        refused.contains("no entry of the expected answers reads the send `burst`"),
+        "{refused}"
+    );
+    parse(&text(
+        "  - answers: { of: burst, status: { 200: 1, 429: 1 } }\n  - answers: { of: burst, \
+         status: 429, only: 429 }\n",
+    ))
+    .unwrap();
+}
+
+#[test]
+fn no_step_counts_arrivals_behind_a_held_send() {
+    // A held request may reach a worker at any later step, so a count read
+    // behind it could hold that request and not the step's own.
+    let text = |later: &str| {
+        format!(
+            "
+shows: A cell.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: queued, open: true, held: true }}
+  - until: {{ metric: {{ name: smg_policy_admission_held, is: 1 }} }}
+{later}
+expect:
+  - metric: {{ name: smg_policy_admission_requests_total, is: 1 }}
+"
+        )
+    };
+    parse(&text(
+        "  - send: { as: more, open: true, held: true }\n  - until: { metric: { name: \
+                 smg_policy_admission_held, is: 2 } }",
+    ))
+    .unwrap();
+    for (later, name) in [
+        ("  - send: { as: later, open: true }", "later"),
+        ("  - send: { as: direct, to: only }", "direct"),
+    ] {
+        let refused = refusal(&text(later));
+        let said = format!(
+            "step 3 of the script: the send `{name}` counts arrivals at a worker, and the held \
+             requests of step 1 may arrive at any time"
+        );
+        assert!(refused.contains(&said), "{later}: {refused}");
+    }
+    let counted = text("").replace("expect:\n", "expect:\n  - received: { only: 1 }\n");
+    let refused = refusal(&counted);
+    assert!(
+        refused.contains(
+            "entry 1 of the expected answers: a worker's count is read at the script's end, and \
+             the held requests of step 1 may arrive at any time"
+        ),
+        "{refused}"
+    );
+}
+
+#[test]
+fn behind_a_held_send_expect_reads_only_what_a_decision_counts() {
+    // Three shapes in which a wait does not order the read at the end.
+    let text = |steps: &str, read: &str| {
+        format!(
+            "
+shows: A cell.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: queued, open: true, held: true }}
+  - until: {{ metric: {{ name: smg_policy_admission_held, is: 8 }} }}
+{steps}
+expect:
+  - metric: {read}
+"
+        )
+    };
+    let streamed =
+        "  - until: { metric: { name: smg_router_request_body_path_total, labels: { path: \
+                    streamed }, is: 1 } }";
+    let tenth = "  - until: { metric: { name: smg_router_request_body_path_total, is: 1 } }\n  - \
+                 send: { as: tenth, open: true, held: true }\n  - until: { metric: { name: \
+                 smg_policy_admission_held, is: 9 } }";
+    for (steps, read, name) in [
+        (
+            "",
+            "{ name: smg_policy_admission_held, is: 0 }",
+            "smg_policy_admission_held",
+        ),
+        (
+            streamed,
+            "{ name: smg_router_request_body_path_total, labels: { path: buffered }, is: 1 }",
+            "smg_router_request_body_path_total",
+        ),
+        (
+            tenth,
+            "{ name: smg_router_request_body_path_total, is: 1 }",
+            "smg_router_request_body_path_total",
+        ),
+    ] {
+        let refused = refusal(&text(steps, read));
+        let said = format!(
+            "entry 1 of the expected answers: `{name}` can move when a held request of step 1 is \
+             placed, after the script's end: read it in an `until`"
+        );
+        assert!(refused.contains(&said), "{read}: {refused}");
+    }
+    parse(&text(
+        "",
+        "{ name: smg_policy_admission_requests_total, labels: { result: held }, is: 1 }",
+    ))
+    .unwrap();
+}
+
+#[test]
+fn a_cell_with_no_held_send_reads_a_placed_total_at_the_end() {
+    parse(
+        "
+shows: A cell.
+workers: [{ name: only }]
+script:
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+  - metric: { name: smg_router_request_body_path_total, is: 1 }
+",
+    )
+    .unwrap();
+}
+
+#[test]
+fn behind_a_held_send_expect_reads_no_gauge_that_moves_with_time() {
+    // A gauge can fall with no request: a budget refills, a report ages.
+    for name in [
+        "smg_policy_admission_rate_limit_counters",
+        "smg_policy_admission_load_limit_workers",
+    ] {
+        let refused = refusal(&format!(
+            "
+shows: A cell.
+workers: [{{ name: only }}]
+script:
+  - send: {{ as: queued, open: true, held: true }}
+  - until: {{ metric: {{ name: smg_policy_admission_held, is: 1 }} }}
+expect:
+  - metric: {{ name: {name}, is: 1 }}
+"
+        ));
+        assert!(
+            refused.contains(&format!("`{name}` can move")),
+            "{name}: {refused}"
+        );
+    }
+    let gauges = COUNTED_AT_DECISION
+        .iter()
+        .filter(|name| !name.ends_with("_total"));
+    assert_eq!(
+        gauges.collect::<Vec<_>>(),
+        Vec::<&&str>::new(),
+        "only counters"
+    );
 }

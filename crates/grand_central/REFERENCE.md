@@ -159,6 +159,7 @@ A limit may state a budget for each kind of token: a host's own process runs it,
 A limit's `burst_s` bounds its burst: a counter holds that many seconds of each amount, and 60 where the word is left out.
 
 A document lists an admission's limits under `rate_limits`, and each is checked for its shape.
+Each tenant has its own budget unless the limit sets `shared: true` for one budget across the admission.
 A binding names an entry of `admissions` or leaves `admission` out.
 The policy spec has [the section's fields](docs/policy-spec.md#admissions).
 [The admission step](docs/admission.md) and [the rate limit](docs/rate-limit.md) are the designs.
@@ -284,7 +285,7 @@ Each refusal that prints "is not in this build" has an item here.
   Under `pd-pair` or `epd` they state one `overload` block.
   One that differs is refused by that field's path, with the binding it differs from.
   A `single` binding behind a `pd-pair` or `epd` binding that asks a fact is refused so, since it matches a pair's request too.
-  Its cure is a binding of that plan and those models that asks none, written between the two.
+  Its cure is a binding of the same plan, `overload` block and models that asks none, written between the two.
   The canaries of such bindings may name a decode profile each: a later decode of a canary's pair runs the canary's of the binding its own call's request finds.
   Where that binding names no canary, the pair runs the binding's own decode profile.
   Such bindings can differ in the rest of `match`, in the prefill profile, in the encode profile and in `sessions`.
@@ -463,7 +464,8 @@ Each refusal that prints "is not in this build" has an item here.
   A sessions rule's `issue_session_id` prints "issuing a session id": it needs `StageRegistry::issuing_session_ids`.
   An admission with a load limit prints "an admission that a binding names, under a host that states no priority band": it needs `StageRegistry::stating_priorities`.
   That admission's `mode: enforce` prints "an admission in `enforce`, under a host that holds no request": it needs `StageRegistry::holding_requests`.
-  A rate limit `by: tenant` prints "a rate limit by tenant, under a host that states no tenant": it needs `StageRegistry::stating_tenants`.
+  A per-tenant rate limit needs `StageRegistry::stating_tenants`.
+  Otherwise the validator reports "a rate limit by tenant, under a host that states no tenant" at `shared`.
   A queue's `order: tenant-fair` prints "an order by tenant, under a host that states no tenant": it needs `StageRegistry::stating_tenants`.
 
 - A plugin at two places of one profile: a profile names a plugin once, as a filter, as a scorer or as its picker.

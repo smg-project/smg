@@ -37,6 +37,7 @@ impl Generations {
         Self::over(
             DocumentManager::validating(store, catalog, Vec::new(), one_switch),
             None,
+            Lag::new(Duration::ZERO).1,
         )
     }
 
@@ -52,7 +53,7 @@ impl Generations {
         fence: Option<Arc<Fence>>,
     ) -> Self {
         let door = DocumentManager::validating(store, catalog, Vec::new(), validate);
-        Self::over(door, fence)
+        Self::over(door, fence, Lag::new(Duration::ZERO).1)
     }
 
     /// Whether the source writes now: always for a replica alone over its
@@ -285,7 +286,9 @@ fn switched_by(pick: &str, first: Option<bool>, second: Option<bool>) -> String 
             format!("    overload:\n      enabled: {enabled}\n")
         })
     };
-    let head = format!("apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: {pick}\nbindings:\n");
+    let head = format!(
+        "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    filter: [not-overloaded]\n    pick: {pick}\nbindings:\n"
+    );
     let (first, second) = (block(first), block(second));
     format!(
         "{head}  - match:\n      model: chat/*\n    profile: p\n{first}  - profile: p\n{second}"

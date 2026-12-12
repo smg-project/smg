@@ -417,6 +417,10 @@ pub fn status_of(entry: &NodeState) -> NodeStatus {
     NodeStatus::try_from(entry.status).unwrap_or(NodeStatus::Init)
 }
 
+pub(crate) fn is_live(entry: &NodeState) -> bool {
+    !matches!(status_of(entry), NodeStatus::Down | NodeStatus::Leaving)
+}
+
 /// The metadata key that marks an entry no member's word stands behind: a
 /// watch's entry for a pod, a verdict on one, or, valued with the other name
 /// its member answered under, a retired alias.
@@ -563,7 +567,7 @@ impl<'a> Probe<'a> {
         })
     }
 
-    /// The relay must already know the socket under this name.
+    /// The relay needs a live entry or a current restart socket under this name.
     pub(crate) fn can_relay(
         table: &BTreeMap<String, NodeState>,
         self_name: &str,
@@ -571,7 +575,7 @@ impl<'a> Probe<'a> {
     ) -> bool {
         table
             .get(&target.name)
-            .is_some_and(|held| held.address == target.address)
+            .is_some_and(|held| is_live(held) && held.address == target.address)
             || restart_targets(table, self_name)
                 .any(|(held, address)| held.name == target.name && address == target.address)
     }
@@ -597,7 +601,7 @@ impl<'a> Probe<'a> {
 /// even when a pod alias supplied the socket.
 ///
 /// Only this node writes under its name. A Ready pod cannot claim this
-/// node's address. A verdict keeps the discovery mark of the entry it saw.
+/// node's address. A failure applies only to the socket the probe tried.
 pub(crate) enum Write<'a> {
     Leave,
     /// At equal versions a member's word beats a discovery and a leave
@@ -607,8 +611,7 @@ pub(crate) enum Write<'a> {
         answer: &'a NodeUpdate,
         probe: &'a Probe<'a>,
     },
-    /// Retire the unchanged pod alias only after accepting an `Alive` reply.
-    /// Until then it may be the only route to a restarted member.
+    /// Retire the unchanged occupant only after an `Alive` reply under another name.
     Retire {
         probed: &'a NodeState,
         answered: &'a str,
@@ -712,17 +715,19 @@ fn ruled(
             member_word(held, answer)
         }
         Write::Retire { probed, answered } => {
-            let held = table.get(&probed.name).filter(|held| {
-                *held == probed && is_discovered(held) && status_of(held) != NodeStatus::Down
-            });
-            let held = held.filter(|_| answered != probed.name)?;
+            let held = table.get(&probed.name)?;
+            if held != probed || !is_live(held) || answered == probed.name {
+                return None;
+            }
             let mut entry = NodeState {
                 status: NodeStatus::Down as i32,
                 version: held.version.saturating_add(1),
                 ..held.clone()
             };
-            let alias = answered.as_bytes().to_vec();
-            entry.metadata.insert(DISCOVERED.to_owned(), alias);
+            if is_discovered(held) {
+                let alias = answered.as_bytes().to_vec();
+                entry.metadata.insert(DISCOVERED.to_owned(), alias);
+            }
             entry
         }
         Write::Ready { name, address } => {
@@ -776,18 +781,29 @@ fn member_word(held: Option<&NodeState>, answer: &NodeUpdate) -> NodeState {
 }
 
 /// `entry`, where it replaces the entry held under its name or none is held.
-fn newer(table: &BTreeMap<String, NodeState>, entry: NodeState) -> Option<NodeState> {
-    let held = table.get(&entry.name);
-    held.is_none_or(|held| replaces(table, held, &entry))
-        .then_some(entry)
+fn newer(table: &BTreeMap<String, NodeState>, mut entry: NodeState) -> Option<NodeState> {
+    let Some(held) = table.get(&entry.name) else {
+        return Some(entry);
+    };
+    if !replaces(table, held, &entry) {
+        return None;
+    }
+    if matches!(status_of(&entry), NodeStatus::Suspected | NodeStatus::Down) {
+        if entry.address != held.address {
+            return None;
+        }
+        // A missed pod probe cannot turn a confirmed member back into a discovery.
+        if !is_discovered(held) && entry.metadata.get(DISCOVERED).is_some_and(Vec::is_empty) {
+            entry.metadata.clone_from(&held.metadata);
+        }
+    }
+    Some(entry)
 }
 
 fn replaces(table: &BTreeMap<String, NodeState>, held: &NodeState, incoming: &NodeState) -> bool {
     let later = incoming.version > held.version;
     if is_ready_pod(incoming) {
-        let replaceable = member_behind(table, held).is_none_or(|member| {
-            matches!(status_of(member), NodeStatus::Down | NodeStatus::Leaving)
-        });
+        let replaceable = member_behind(table, held).is_none_or(|member| !is_live(member));
         return later && (held.address != incoming.address || replaceable);
     }
     let same = incoming.version == held.version;

@@ -24,25 +24,21 @@ use crate::{
 pub struct LeaseId(pub u64);
 
 impl LeaseId {
-    /// The bit of a gateway's own ids: an engine in a gateway's own process
-    /// starts its counter of ids at it, and a controller's id never carries
-    /// it. The plugin contract reads who minted an id off it
-    /// (`LeaseOrigin`).
+    /// An engine in a gateway's own process starts its id counter at this bit; a controller's id
+    /// never carries it, so `LeaseOrigin` tells who minted an id by it.
     #[cfg(feature = "in-process")]
     pub(crate) const OWN: u64 = 1 << 63;
 
-    /// Where a controller's id holds the term that minted it: the bits
-    /// from this one up, under the bit of a gateway's own ids and over the
-    /// term's counter.
+    /// A controller's id holds the term that minted it in the bits from this one up, under the
+    /// `OWN` bit and over the term's counter.
     pub(crate) const MINTED_UNDER: u32 = 32;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LeaseKind {
-    /// Soft load accounting. The built-in least-load scorer releases it at the
-    /// next report sampled after the dispatch; release at completion and at
-    /// the dispatch deadline arrive with the lifecycle step.
+    /// Soft load accounting. The built-in least-load scorer releases it at the next report
+    /// sampled after the dispatch.
     #[default]
     Credit,
     /// A prefill slot or a decode room, released by its side's completion.
@@ -74,67 +70,27 @@ pub struct Lease {
     /// Which target of the pick this lease books (a reservation on a pair
     /// side names its own).
     pub target_index: u8,
-    /// The worker the lease books. The decider's mint names the worker its
-    /// issue books, and the lease as issued, and as given up where its
-    /// answer does not leave, carries that word. Where the served store
-    /// tells of a lease on its file, at a dispatch and at an end, it names
-    /// its record's target. That is the same worker until a dispatch moves
-    /// the lease, and the worker it moved to behind one. A stage that books
-    /// at the issue reads it at the dispatch
-    /// ([`Lifecycle::on_dispatched`]), where `target_index` names the
-    /// target the dispatch took. `WorkerId(0)` where a host names none. A
-    /// controller answer gives the worker by `target_index` into its pick.
-    ///
-    /// [`Lifecycle::on_dispatched`]: crate::stages::Lifecycle::on_dispatched
+    /// The worker the issue booked; where a store tells of a filed lease a dispatch moved, the
+    /// worker it moved to. `WorkerId(0)` where a host names none.
     pub booked: WorkerId,
     pub generation: u64,
-    /// The request's session ([`crate::engine::RequestFacts::session`]: its key
-    /// within its model and phase). The host fills it for every keyed
-    /// request, whatever rule governed it. So the commit moves that
-    /// session's pins, and a sticky in-flight cap counts per session per
-    /// worker from leases. [`Session::NONE`] when the request carried no
-    /// key. The wire carries [`Session::get`] in its `session_key` field.
+    /// The request's session ([`crate::engine::RequestFacts::session`]), filled for every keyed
+    /// request whatever rule governed it; [`Session::NONE`] when the request carried no key.
     pub session: Session,
     /// What the decision did with the session key, copied from its pick, so
     /// the commit moves the key's pins by its own decision alone.
     pub session_verdict: SessionVerdict,
-    /// The instant the lease's decision was made at, in microseconds since
-    /// its host's origin ([`crate::engine::RequestFacts::now_micros`]). A
-    /// stage dates the lease's dispatch from it. Under a sessions rule the
-    /// decision's claim keeps its low 32 bits, and a word of the lease
-    /// takes the claim back where it carries the same ones. In-process
-    /// only; the wire carries the dispatch deadline as a duration.
-    ///
-    /// A lease that states `0` states no instant. It reaches a claim by its
-    /// worker alone, and a stage reads its dispatch from 0.
-    ///
-    /// A decode call claims at its own instant. A host that asks
-    /// [`Engine::decide_decode`](crate::engine::Engine::decide_decode)
-    /// itself tells that call's side under a lease that states the call's
-    /// `now_micros`, not the pair's first decision's, or states none.
+    /// The decision's instant, micros since the host's origin, 0 for none; in-process only. A host
+    /// calling [`crate::engine::Engine::decide_decode`] dates that side by its `now_micros`, or 0.
     pub issued_micros: u64,
-    /// The prompt size the request stated, in tokens: 0 where it stated
-    /// none, as a request of text alone does. The `least-load` and
-    /// `resident-work` stages credit a dispatch of no stated size at their
-    /// own mean prefill. A profile's count of sends keeps such a dispatch
-    /// by the estimate of its text ([`Self::prompt_size`]), which a
-    /// document's `sent.tokens` term adds. An admission's load limit that
-    /// reads the tokens left to prefill counts it by that estimate, less
-    /// what its worker holds of it. Every other reader takes the 0 as
-    /// stated.
+    /// The prompt size the request stated, in tokens; 0 for none, as for text alone. `least-load`
+    /// and `resident-work` price a 0 at their mean prefill; others read 0 or [`Self::prompt_size`].
     pub tokens: u32,
-    /// The length of the request's text in characters
-    /// ([`crate::engine::RequestFacts::prompt_chars`]): 0 where the request
-    /// stated token ids, or no text, or no stage of its document reads a
-    /// request's size. The `bucket` stage books a request of no stated
-    /// tokens by it, as it places one, and it has no other reader.
-    /// In-process only: the wire carries [`Self::tokens`].
+    /// Characters of the text ([`crate::engine::RequestFacts::prompt_chars`]), read by `bucket`
+    /// only, where no tokens are stated; 0 for token ids, no text, or a spec reading no size.
     pub chars: u32,
-    /// The length of the request's text in bytes
-    /// ([`crate::engine::RequestFacts::prompt_bytes`]): 0 where the request
-    /// stated token ids, or no text. [`Self::prompt_size`] makes a count
-    /// of it, under any document. In-process only: the wire carries
-    /// [`Self::tokens`].
+    /// The text's length in bytes ([`crate::engine::RequestFacts::prompt_bytes`]): 0 for token
+    /// ids or no text. Stated under any spec, for [`Self::prompt_size`]. In-process only.
     pub bytes: u32,
 }
 
@@ -167,9 +123,8 @@ pub enum TransportClass {
     Cancelled,
 }
 
-/// What a completed dispatch reported. The record gains fields: code
-/// outside this crate makes it by [`Outcome::reported`], sets what it
-/// measured a field each, and matches it with `..`.
+/// What a completed dispatch reported. It gains fields: code outside this crate makes it by
+/// [`Outcome::reported`], sets what it measured a field each, and matches it with `..`.
 ///
 /// ```
 /// use smg_grand_central::{
@@ -195,44 +150,28 @@ pub struct Outcome {
     pub status: u16,
     pub class: TransportClass,
     pub ttft_micros: u32,
-    /// The tokens the answer took of its request, as the reader of that
-    /// answer stated them. A host states them through its handle on the
-    /// request's end (`RequestEnd::add_tokens`, with the feature
-    /// `in-process`), or by writing the field. Zero where none was stated:
-    /// a reader of the outcome corrects nothing by a zero. On a failed end
-    /// the count is a lower bound: what the request's readers stated ahead
-    /// of the failure. So is it on a good end one of whose several readers
-    /// stated no part.
+    /// Input tokens as stated (`RequestEnd::add_tokens`, or the field); 0 states none and corrects
+    /// nothing. A lower bound on a failed end, and on one where one of several readers stated none.
     pub tokens_in: u32,
     /// The tokens the answer gave, stated and read as [`Self::tokens_in`].
     pub tokens_out: u32,
     /// Microseconds the dispatch took, saturating at `u32::MAX`, never wrapping.
     pub duration_micros: u32,
-    /// The part of [`Self::tokens_in`] that the worker took from a cache,
-    /// stated as that count is (`RequestEnd::add_cached_tokens`, with the
-    /// feature `in-process`, or the field written). It is a part of the
-    /// input, never a number beside it. Zero where none was stated: the
-    /// input then counts as uncached, whole. Nothing holds it to the input:
-    /// a reader takes the smaller of the two.
+    /// The part of [`Self::tokens_in`] the worker took from a cache, not a count beside it; 0: all
+    /// uncached. Nothing holds it under the input: a reader takes the smaller of the two.
     pub tokens_cached: u32,
 }
 
 impl Outcome {
-    /// An outcome that states how its request ended and nothing it
-    /// measured: the status and the class, with every measure zero, under
-    /// no side and no served worker. Its caller sets what it measured, a
-    /// field each.
+    /// An outcome with `status` and `class`, every measure zero, no side and no served worker.
     ///
-    /// A placement that is told an end (`Placement::ended`, with the feature
-    /// `in-process`) writes the side and the served worker over: its caller
-    /// leaves both as made here. A guard's caller states both
-    /// ([`Outcome::with_served`]). Through a handle on a side's end
-    /// (`SideEnd::reported`) the span is written over too: the side counts
-    /// it from its own dispatch.
+    /// A placement told an end (`Placement::ended`, with the feature `in-process`) writes the
+    /// side and the served worker over, so its caller leaves both as made here; a guard's caller
+    /// states both ([`Outcome::with_served`]). A side's end handle (`SideEnd::reported`) also
+    /// writes the span over: the side counts it from its own dispatch.
     ///
-    /// The class has no default: a plugin is shown it and a session's
-    /// frame carries it, and an end whose caller forgot it must not read
-    /// as [`TransportClass::Ok`].
+    /// The class has no default: an end whose caller forgot it must not read as
+    /// [`TransportClass::Ok`].
     #[must_use]
     pub const fn reported(status: u16, class: TransportClass) -> Self {
         Self {
@@ -264,9 +203,8 @@ impl Outcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReleaseReason {
-    /// The lease ended before a dispatch: its host gave up, no dispatch
-    /// was named by its deadline, or its answer was stopped for the fence.
-    /// Its controller then no longer led the term that minted it.
+    /// Ended before a dispatch: its host gave up, no dispatch was named by its deadline, or its
+    /// answer was stopped for the fence (its controller no longer led the term that minted it).
     Abandoned,
     /// A late decision: it arrived after a fallback dispatch, or was cut
     /// before it left, for its request's budget or its dispatch span.
@@ -279,30 +217,21 @@ pub enum ReleaseReason {
     Expired,
     /// An immediate deregistration released the worker's leases.
     WorkerRemoved,
-    /// The placed request was put out: an arrival whose queue may preempt
-    /// took its room ahead of the first byte of its answer. The contracts
-    /// name the reason, and no release states it yet.
+    /// The placed request was evicted: an arrival whose queue may preempt took its room ahead
+    /// of the first byte of its answer. No release states it yet.
     Preempted,
 }
 
-/// The time a gateway has to name a lease's dispatch: the design's default.
-/// A lease still issued past it is released as abandoned. A pair's decode
-/// side that was issued with its prefill has at least that time from the
-/// prefill's end.
+/// The time a gateway has to name a lease's dispatch; a lease still issued past it is released
+/// as abandoned. A decode side issued with its prefill has at least this from the prefill's end.
 pub(crate) const DISPATCH_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How many leases a store's file remembers behind the end their dispatch
-/// deadline gave them: the last 4,096 ends, so a dispatch said late is
-/// counted. It is the bound the crate states for a file's other lists: the
-/// sides a snapshot reads of one file, and the watched events replication
-/// keeps. Past it the oldest end leaves first. Private: no flag sets it.
+/// How many leases a store's file remembers after their dispatch deadline ended them, so a
+/// dispatch said late is counted; past it the oldest end leaves first.
 pub(crate) const REMEMBERED: usize = 4_096;
 
-/// How long a file remembers such a lease, counted from that end. It is the
-/// longest wait ahead of a send that a gateway bounds by a budget of its
-/// own: the handoff of a prepared input. Counted from the end, a send that
-/// took that whole budget still finds its lease: [`DISPATCH_TTL`] stands as
-/// slack. Private: no flag sets it.
+/// How long a file remembers such a lease after that end: the longest pre-send wait a gateway
+/// bounds itself (a prepared input's handoff), with [`DISPATCH_TTL`] as slack.
 pub(crate) const REMEMBERED_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// What a gateway's `Dispatched` report says beside its lease.
@@ -330,20 +259,14 @@ pub enum Said {
     Released(Option<Side>, ReleaseReason),
 }
 
-/// A membership change the host reports. A host tells a join when it takes
-/// it, and a view that lists the row may follow. So a stage that lists by
-/// the feed treats a member its candidates do not hold as one a filter
-/// took.
+/// A membership change the host reports, each a statement of what stands. A join may precede
+/// the view that lists the worker (so a stage that lists by these changes treats a member its
+/// candidates lack as filtered out) or repeat for a standing worker; a leave may name a worker
+/// the stage never heard join. A new spec's stages are told the standing workers too.
 ///
-/// A join may be told again of a worker that stands, and a leave may name
-/// a worker the stage did not hear join. A new document's stages are told
-/// the workers that stand, beside the words of the host's registry. A
-/// stage takes each word as a statement of what stands.
-///
-/// Further changes add their cases, and a case with named fields may gain
-/// one. A `match` outside this crate keeps an arm for the rest and ends
-/// such a case's pattern with `..`. It makes those two cases by their
-/// calls ([`Membership::replaced`], [`Membership::left`]).
+/// Cases may be added and a case with named fields may gain one: a `match` outside this crate
+/// keeps an arm for the rest, ends such patterns with `..`, and makes those cases by
+/// [`Membership::replaced`] and [`Membership::left`].
 ///
 /// ```
 /// use smg_grand_central::{engine::WorkerId, tracking::Membership};
@@ -380,15 +303,8 @@ pub enum Membership<'a> {
     /// Every worker of every pool the engine decides over, after a resync;
     /// a host with a prefill and a decode pool sends one snapshot of both.
     Snapshot(&'a [WorkerId]),
-    /// The worker left its pool of each of `models`: its role moved, or it
-    /// serves them no longer. `id` stands when the word is said. A
-    /// registration that keeps its id says it ahead of its own word, the
-    /// [`Membership::Relabelled`] or [`Membership::Resized`]. A new
-    /// incarnation says its [`Membership::Replaced`] first and this word
-    /// behind it, for the new id. A stage that lists workers by model
-    /// unlists the worker under these alone. Both plugin contracts carry
-    /// the word: the guest's world as the case `left`, the remote one as a
-    /// kind a stream of protocol 2 is sent.
+    /// `id` left its pool of each of `models` and stands; a stage listing by model unlists it under
+    /// these alone. Said before its own `Relabelled`/`Resized`, or for a new id after `Replaced`.
     #[non_exhaustive]
     Left {
         id: WorkerId,
@@ -412,15 +328,11 @@ impl<'a> Membership<'a> {
     }
 }
 
-/// A signal about one worker. The named values a document declares under
-/// `signals` are the other thing of that name: numbers read beside the
-/// rows ([`SignalCells`](crate::load::SignalCells)). A load row states its
-/// report's named values too, and borrows them: the word lives as long as
-/// they are lent.
+/// A signal about one worker; not the named values a spec declares under `signals`
+/// ([`SignalCells`](crate::load::SignalCells)), which a load row carries borrowed.
 ///
-/// Further signals add their cases, and each case may gain a field: a
-/// `match` outside this crate keeps an arm for the rest and ends a case's
-/// pattern with `..`. It makes a case by its call ([`Signal::load`],
+/// Cases may be added and each may gain a field: a `match` outside this crate keeps an arm for
+/// the rest, ends a case's pattern with `..`, and makes a case by its call ([`Signal::load`],
 /// [`Signal::health`], [`Signal::gateway_veto`]).
 ///
 /// ```
@@ -449,46 +361,27 @@ impl<'a> Membership<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Signal<'a> {
-    /// A load row for one rank of a worker, as the host shows it to its
-    /// decisions. The in-process engine tells one row a worker object: the
-    /// sum of the ranks its report holds, under the rank the object states.
-    ///
-    /// A host makes the word by [`Signal::load`] and puts its report's
-    /// named values on it by [`Signal::with_signals`]. The variant may
-    /// gain a field: code outside this crate matches it with `..` and
-    /// writes it by those two calls.
+    /// One rank's load row, made by [`Signal::load`] and [`Signal::with_signals`]; the in-process
+    /// engine sends one per worker object, the sum of its report's ranks under the object's rank.
     #[non_exhaustive]
     Load {
         worker: WorkerId,
         dp_rank: u16,
+        /// An in-process sum dates from its oldest rank. That is the
+        /// report sample a stage that [keeps loads](crate::stages::Lifecycle::keeps_loads)
+        /// receives in `sampled_at_micros`. An unstamped rank or an empty
+        /// report uses the report time. The wire carries the row's age.
+        /// The monitor dates a push at receipt less its stated age and
+        /// a one-way margin. It dates a poll when it reads the answers,
+        /// keeping any earlier push time for a report that carries one.
+        /// The policy store uses the answer's stamp if present, otherwise
+        /// the poll's send time less [`LoadRow::report_age_ms`].
         row: LoadRow,
-        /// The sample instant of `row` on the host's clock, in microseconds
-        /// since the host's origin, as the rank's row names it to a
-        /// decision. In-process only; the wire carries the row's age. Each
-        /// host dates a polled report by its own rule. The policy store
-        /// states the instant it sent the poll less the age the row states
-        /// ([`LoadRow::report_age_ms`]), or the stamp the answer carries
-        /// where it carries one. The worker crate's load monitor, which the
-        /// in-process engine reads, states the instant it read the answers
-        /// of the poll's round, behind the last of them, and takes off
-        /// nothing. It dates a pushed record at its receipt less the age
-        /// the record states and a one-way margin, and a report that holds
-        /// both at the earlier.
+        /// When `row` was sampled, in microseconds since the host's origin; each host dates a
+        /// polled report by its own rule. In-process only.
         sampled_at_micros: u64,
-        /// The named values the report states, for a stage that keeps a
-        /// signal's column
-        /// ([`SignalColumn::told`](crate::load::SignalColumn::told)). There
-        /// is one cell a signal the document declares, each value under its
-        /// own sample instant on the clock of `sampled_at_micros`. They are
-        /// lent for the call that tells the word
-        /// ([`Lifecycle::on_signal`](crate::stages::Lifecycle::on_signal)).
-        /// In-process only: no plugin's wire carries them, and a plugin is
-        /// told the row alone. None ([`ReportSignals::NONE`]) from a host
-        /// that states none, as the policy store does. The in-process
-        /// engine states them under a document in which a stage that keeps
-        /// reports keeps a signal's column, as its lists' cells state them.
-        /// It states none of a report that is not the whole of its worker
-        /// object.
+        /// The report's named values, one cell per declared signal, each at its own instant on the
+        /// host's clock; [`ReportSignals::NONE`] where a host states none. In-process only.
         signals: ReportSignals<'a>,
     },
     #[non_exhaustive]

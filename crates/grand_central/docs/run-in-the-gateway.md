@@ -55,6 +55,12 @@ The command line refuses it together with `--policy-spec`.
 `--check-policy-spec` needs `--policy-spec`, and the command line refuses it together with `--print-policy-spec`.
 [Check the file before a start](#check-the-file-before-a-start) shows it.
 
+The Python launcher takes both switches too: `smg launch` after `pip install smg`, and the image's start command.
+It gives the binary's own answers and exit codes, with one difference.
+A refusal keeps the launcher's frame: a usage error in its parser's words, and a start's refusal behind a Python traceback that ends in the start's sentence.
+Its print reads the routing part of the line alone: no secret, no store setting and no `--schema-config` file.
+As with the binary, `--worker-urls` beside a discovery provider register first, and the discovered workers join them.
+
 A gateway that only forwards to an outside provider (`--backend openai`, `anthropic` or `gemini`, without `--enable-igw`) starts no Grand Central even with `on`, and says so in one log line.
 Add `--policy-spec`, and such a gateway refuses to start: no routing policy places its requests, so the spec would go unused.
 `--enable-igw` turns on IGW (Inference Gateway) mode, the gateway's mode for several models.
@@ -145,13 +151,18 @@ It holds no time, no level and no source file, and a warning is one row: a line 
 
 The check prints such a row for each line that a start logs at the warning level or above while it checks the spec.
 A line at the error level is a `WARNING:` row too.
-A start's warning outside that check is not printed, but for the two below.
+A start's warning outside that check is not printed, but for the three below.
 A warning about the command line itself, such as a flag that the line ignores, still goes to stderr, as at a start.
 
-A start says two warnings more where it takes a spec, and the check prints each as one row once the spec passes.
+A start says three warnings more where it takes a spec, and the check prints each as one row once the spec passes.
 One is for [a hash ring that no request can key](policy-spec.md#the-requests-key): its row names the spec's generation and each such binding by its place.
-The other is for [a spec that reads the estimate](policy-spec.md#the-estimated-uncached-tokens) at a depth of 256 blocks or fewer.
+One is for [a spec that reads the estimate](policy-spec.md#the-estimated-uncached-tokens) at a depth of 256 blocks or fewer.
 A spec that a start would refuse prints its `Error:` line alone.
+
+The third is for a `pd-pair` or `epd` binding that stands behind a `single` binding which shares a model with it.
+A pair's request that the `single` binding matches is declined, and the pair's binding is not reached.
+No row is written where a binding ahead of the `single` one takes those pairs first.
+The row names both bindings by their places, and says to write the pair's bindings first.
 
 ## Edit the file while the gateway runs
 
@@ -304,6 +315,7 @@ Some families are new with Grand Central:
 | `smg_policy_faults_total` | Panics that Grand Central held and counted. |
 | `smg_policy_admission_*` | What a spec's admissions count. |
 | `smg_policy_sheds_total` | Refusals that Grand Central answered, by reason and name. |
+| `smg_policy_placed_without_controller_total` | Requests a gateway under a controller placed by itself, by why. |
 | `smg_policy_spec_generation`, `smg_policy_spec_apply_total` | The number of the spec the gateway's own engine runs, and the specs it took or refused. |
 | `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by: the gateways its `--router-selector` or, without one, its mesh counts, or its controller's count. It reads 0 with neither. |
 
