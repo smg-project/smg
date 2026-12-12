@@ -644,8 +644,9 @@ impl LlavaNextProcessor {
     }
 
     /// Refuse a size of zero the token count, the anyres grid or the sample
-    /// crops divide by, and a sample whose float tensor has more bytes than
-    /// `usize` holds.
+    /// crops divide by, a resize target of zero (every sample would be the
+    /// crop's fill alone), and a sample whose float tensor has more bytes
+    /// than `usize` holds.
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
         self.base.validate()?;
         let crop = self.sample_crop();
@@ -653,6 +654,8 @@ impl LlavaNextProcessor {
             "image_size"
         } else if crop.0 == 0 || crop.1 == 0 {
             "crop_size (or size, when it is absent)"
+        } else if self.base.target_side() == 0 {
+            "size"
         } else {
             // Every patch of a batch has the sample's size (a patch of another
             // shape is refused), so a batch's size can then overflow only
@@ -2046,6 +2049,34 @@ mod tests {
         assert!(processor
             .preprocess_wire(&[&image], EncoderDtype::Uint8)
             .is_none());
+    }
+
+    /// A `size` of zero is refused when the processor is made, beside a
+    /// `crop_size` that is positive as well as without one; the reference
+    /// config is taken.
+    #[test]
+    fn a_llava_next_resize_target_of_zero_is_refused() {
+        let refusal = |json: &str| {
+            let config = PreProcessorConfig::from_json(json).unwrap();
+            LlavaNextProcessor::new()
+                .with_preprocessor_config(&config)
+                .validate()
+                .map_err(|error| error.to_string())
+        };
+        let beside_a_crop = refusal(
+            r#"{"size": {"shortest_edge": 0}, "crop_size": {"height": 336, "width": 336}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            beside_a_crop.contains("LLaVA-NeXT size must be positive"),
+            "{beside_a_crop}"
+        );
+        let no_crop = refusal(r#"{"size": {"shortest_edge": 0}}"#).unwrap_err();
+        assert!(no_crop.contains("must be positive"), "{no_crop}");
+        assert!(LlavaNextProcessor::new()
+            .with_preprocessor_config(&reference_config())
+            .validate()
+            .is_ok());
     }
 
     /// A sample whose float tensor has more bytes than `usize` holds is
