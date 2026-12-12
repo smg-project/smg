@@ -550,7 +550,7 @@ admissions:                          # at most 16
   batch:                             # an example name
     share: auto                      # a host's part of the room and of the budgets: above 0 to 1, or auto
     rate_limits:                     # at most 4; each a budget for a minute
-      - by: tenant                   # tenant | admission
+      - shared: false                # true gives the admission one budget across all tenants
         requests_per_minute:         # unset = no budget
         tokens_per_minute:
         uncached_tokens_per_minute:
@@ -611,7 +611,7 @@ A limit is a budget for a minute:
 
 | Field | What it holds | Default |
 |---|---|---|
-| `by` | Whose budget it is: each `tenant`'s own, or the `admission`'s as a whole. | `tenant` |
+| `shared` | By default each tenant has its own budget. Set `true` for one budget across the admission. See [migration from `by`](rate-limit.md#the-spec). | `false` |
 | `requests_per_minute` | The budget in requests, from 1 to 4294967295. | No budget |
 | `tokens_per_minute` | The budget in tokens of every kind together, from 1 to 4294967295. | No budget |
 | `uncached_tokens_per_minute` | The budget in uncached input tokens, from 1 to 4294967295. | No budget of its own |
@@ -980,14 +980,14 @@ admissions:
     rate_limits:
       - requests_per_minute: 600
         tokens_per_minute: 2000000
-      - by: admission
+      - shared: true
         tokens_per_minute: 30000000
 bindings:
   - match: { model: "*" }
     profile: default
 ```
 
-Each limit leaves `mode` out and reads its default, `count-only`, and the first leaves `by` out and reads `tenant`.
+Both limits default to `mode: count-only`, and the first gives each tenant its own budget because it omits `shared`.
 
 [The admission step](admission.md) is the hold's design.
 This section is five of its pieces: its shape, the load limits under `count-only`, a gateway's reads, the hold under `enforce`, and the gateway's hold.
@@ -3109,7 +3109,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME` | A load limit in an admission that a binding names, under a host that states no band. | See [Admissions](#admissions). |
 | `admissions.NAME.scheduler.mode` | `enforce`, under a host that does not hold requests. | `count-only`. |
 | `admissions.NAME.rate_limits` | A limit of an admission that is on, in a build without the `in-process` feature. | See [Admissions](#admissions). |
-| `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
+| `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. | `true` for one budget across the admission. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount times a `share` written as a number is under 1. | A larger amount, or `count-only`. |
 | `admissions.NAME.rate_limits[N].refusal` and `admissions.NAME.scheduler.refusal` | A block in an admission that is on, under a host that does not answer by it. | A `status`, `headers`, or both. |

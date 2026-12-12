@@ -304,7 +304,7 @@ pub(super) fn check_admissions(
         let unstated =
             |limit: &AdmissionRateLimit| !host.states_tenants && limit.by == RateLimitBy::Tenant;
         if let Some(index) = admission.rate_limits.iter().position(unstated) {
-            let path = format!("{}.rate_limits[{index}].by", at.0);
+            let path = format!("{}.rate_limits[{index}].shared", at.0);
             deferred.note(path, BY_TENANT_WITH_NO_TENANT);
         }
         // The same rule for a queue's order by tenant: the first queue of
