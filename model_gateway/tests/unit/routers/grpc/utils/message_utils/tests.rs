@@ -2000,3 +2000,271 @@ fn a_replayed_mcp_exchange_is_refused_naming_the_block() {
         "{err}"
     );
 }
+
+/// A local vocabulary with the actual V4.1 renderer, including the ASCII
+/// pieces in its effort prefix and thinking markers. No model is downloaded.
+fn v41_messages_stub() -> (
+    tempfile::TempDir,
+    llm_tokenizer::huggingface::HuggingFaceTokenizer,
+) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vocabulary: serde_json::Map<String, Value> = (b' '..=b'~')
+        .enumerate()
+        .map(|(id, byte)| (char::from(byte).to_string(), json!(id)))
+        .collect();
+    let definition = json!({
+        "version":"1.0", "added_tokens":[], "normalizer":null,
+        "pre_tokenizer":{"type":"Whitespace"}, "post_processor":null, "decoder":null,
+        "model":{"type":"BPE", "vocab":vocabulary, "merges":[]}
+    });
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(&path, definition.to_string()).unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures":["DeepseekV41ForCausalLM"],"model_type":"deepseek_v41"}"#,
+    )
+    .unwrap();
+    let tokenizer =
+        llm_tokenizer::huggingface::HuggingFaceTokenizer::from_file(path.to_str().unwrap())
+            .unwrap();
+    (dir, tokenizer)
+}
+
+fn thinking_messages_request(controls: Value) -> CreateMessageRequest {
+    use validator::Validate;
+    let mut body = json!({
+        "model":"sample-deployment", "max_tokens":2048,
+        "messages":[{"role":"user","content":"hello"}]
+    });
+    body.as_object_mut()
+        .unwrap()
+        .extend(controls.as_object().unwrap().clone());
+    let request: CreateMessageRequest = serde_json::from_value(body).unwrap();
+    request.validate().unwrap();
+    messages::validate_with_betas(&request, messages::MessagesBetas::default()).unwrap();
+    request
+}
+
+/// Exercise the public create renderer and the count request's own prompt
+/// view, comparing encoded token IDs as well as the reported count.
+async fn render_and_count_thinking_messages(
+    request: &CreateMessageRequest,
+    tokenizer: Arc<dyn Tokenizer>,
+) -> ProcessedMessages {
+    let (mut created, create_encoding) = process_messages(
+        request,
+        tokenizer.as_ref(),
+        None,
+        None,
+        MediaPartOrder::MediaFirst,
+        ProviderProfile::Generic,
+    )
+    .unwrap();
+    let count: CountMessageTokensRequest =
+        serde_json::from_value(serde_json::to_value(request).unwrap()).unwrap();
+    let calls = || reading::call_turns_of_model(&request.model);
+    let descriptions = || reading::needs_tool_descriptions_of_model(&request.model);
+    let (mut counted, count_encoding, _) = process_messages_prompt(
+        MessagesPrompt::from(&count),
+        tokenizer.as_ref(),
+        None,
+        None,
+        MediaPartOrder::MediaFirst,
+        &calls,
+        &descriptions,
+    )
+    .unwrap();
+    assert_eq!(created.text, counted.text);
+    let created_ids = chat_utils::encode_prompt_blocking(
+        Arc::clone(&tokenizer),
+        &mut created.text,
+        create_encoding,
+    )
+    .await
+    .unwrap();
+    let counted_ids = chat_utils::encode_prompt_blocking(
+        Arc::clone(&tokenizer),
+        &mut counted.text,
+        count_encoding,
+    )
+    .await
+    .unwrap();
+    assert!(!created_ids.token_ids().is_empty());
+    assert_eq!(created_ids.token_ids(), counted_ids.token_ids());
+    let total = count_input_tokens(
+        MessagesPrompt::from(&count),
+        tokenizer,
+        &[],
+        None,
+        MediaPartOrder::MediaFirst,
+        &calls,
+        &descriptions,
+    )
+    .await
+    .unwrap();
+    assert_eq!(total as usize, created_ids.token_ids().len());
+    created
+}
+
+async fn assert_messages_v41_explicit_thinking(
+    thinking: Value,
+    effort: &str,
+    enabled: bool,
+    cached: bool,
+) {
+    use crate::routers::grpc::utils::messages_reasoning_starts_in_prefill;
+    let (_dir, tokenizer) = v41_messages_stub();
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(tokenizer);
+    let tokenizer: Arc<dyn Tokenizer> = if cached {
+        Arc::new(llm_tokenizer::CachedTokenizer::new(
+            tokenizer,
+            llm_tokenizer::CacheConfig::default(),
+        ))
+    } else {
+        tokenizer
+    };
+    let request = thinking_messages_request(json!({
+        "thinking":thinking, "output_config":{"effort":effort}
+    }));
+    let rendered = render_and_count_thinking_messages(&request, Arc::clone(&tokenizer)).await;
+    assert!(
+        rendered.text.ends_with(if enabled {
+            "<｜Assistant｜><think>"
+        } else {
+            "<｜Assistant｜></think>"
+        }),
+        "{thinking} + {effort}: {:?}",
+        rendered.text
+    );
+    assert_eq!(
+        messages_reasoning_starts_in_prefill(
+            &request,
+            rendered.continued_final_message,
+            tokenizer.as_ref(),
+        ),
+        enabled,
+        "{thinking} + {effort}"
+    );
+}
+
+#[tokio::test]
+async fn messages_disabled_overrides_v41_high_effort() {
+    assert_messages_v41_explicit_thinking(json!({"type":"disabled"}), "high", false, false).await;
+}
+
+#[tokio::test]
+async fn messages_enabled_overrides_v41_none_effort() {
+    assert_messages_v41_explicit_thinking(
+        json!({"type":"enabled","budget_tokens":1024}),
+        "none",
+        true,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn messages_cached_v41_preserves_explicit_thinking_priority() {
+    assert_messages_v41_explicit_thinking(json!({"type":"disabled"}), "high", false, true).await;
+    assert_messages_v41_explicit_thinking(
+        json!({"type":"enabled","budget_tokens":1024}),
+        "none",
+        true,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn messages_v41_defaults_effort_only_and_continuation_keep_their_modes() {
+    use crate::routers::grpc::utils::messages_reasoning_starts_in_prefill;
+    let (_dir, tokenizer) = v41_messages_stub();
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(tokenizer);
+    for (controls, enabled) in [
+        (json!({}), true),
+        (json!({"output_config":{"effort":"high"}}), true),
+        (json!({"output_config":{"effort":"none"}}), false),
+        (json!({"thinking":{"type":"disabled"}}), false),
+        (
+            json!({"thinking":{"type":"enabled","budget_tokens":1024}}),
+            true,
+        ),
+    ] {
+        let mut request = thinking_messages_request(controls);
+        let rendered = render_and_count_thinking_messages(&request, Arc::clone(&tokenizer)).await;
+        assert_eq!(rendered.text.ends_with("<｜Assistant｜><think>"), enabled);
+        assert_eq!(
+            messages_reasoning_starts_in_prefill(
+                &request,
+                rendered.continued_final_message,
+                tokenizer.as_ref(),
+            ),
+            enabled
+        );
+        request.messages.push(
+            serde_json::from_value(json!({
+                "role":"assistant", "content":"partial answer"
+            }))
+            .unwrap(),
+        );
+        let continued = render_and_count_thinking_messages(&request, Arc::clone(&tokenizer)).await;
+        assert!(continued.continued_final_message);
+        assert!(continued.text.ends_with("partial answer"));
+        assert!(!messages_reasoning_starts_in_prefill(
+            &request,
+            continued.continued_final_message,
+            tokenizer.as_ref(),
+        ));
+    }
+}
+
+/// Chat retains its renderer-native effort precedence; this repair belongs
+/// to the Messages adapter, not to the native V4.1 encoder or Chat policy.
+#[test]
+fn messages_thinking_repair_keeps_chat_v41_native_effort_precedence() {
+    let (_dir, tokenizer) = v41_messages_stub();
+    for (thinking, effort, enabled) in [("disabled", "high", true), ("enabled", "none", false)] {
+        let request = serde_json::from_value(json!({
+            "model":"sample-deployment", "messages":[{"role":"user","content":"hello"}],
+            "thinking":{"type":thinking}, "reasoning_effort":effort
+        }))
+        .unwrap();
+        let rendered = chat_utils::process_chat_messages(&request, &tokenizer, None).unwrap();
+        assert_eq!(rendered.text.ends_with("<｜Assistant｜><think>"), enabled);
+    }
+}
+
+#[test]
+fn messages_thinking_repair_keeps_other_native_renderers_unchanged() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    let dir = tempfile::TempDir::new().unwrap();
+    let vocabulary: String = (0..=255u8)
+        .map(|byte| format!("{} {byte}\n", BASE64.encode([byte])))
+        .collect();
+    std::fs::write(dir.path().join("tiktoken.model"), vocabulary).unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures":["KimiK3ForConditionalGeneration"]}"#,
+    )
+    .unwrap();
+    let tokenizer = llm_tokenizer::TiktokenTokenizer::from_dir(dir.path()).unwrap();
+    let request = thinking_messages_request(json!({
+        "thinking":{"type":"enabled","budget_tokens":1024},
+        "output_config":{"effort":"none"}
+    }));
+    let rendered = process_messages(
+        &request,
+        &tokenizer,
+        None,
+        None,
+        MediaPartOrder::MediaFirst,
+        ProviderProfile::Generic,
+    )
+    .unwrap()
+    .0;
+    assert!(
+        rendered.text.ends_with("<|open|>response<|sep|>"),
+        "{:?}",
+        rendered.text
+    );
+}
