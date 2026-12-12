@@ -223,8 +223,8 @@ pub(crate) struct PlacementInputs<'a> {
     /// then states it, and no ticket (`with_pair_request`). A single
     /// request is asked once.
     pub asked_again: bool,
-    /// Why the controller's answer did not place this request, kept across
-    /// the runs that place it: a run with no answer is counted under it.
+    /// The first reason the controller did not place this request.
+    /// A later local selection carries it to the first send.
     pub missed: Option<&'a OnceLock<ByHost>>,
 }
 
@@ -856,10 +856,10 @@ fn count_key_source(read: KeyRead) {
 /// where the route asked it ([`Asking::ask`]) and holds the answer. The
 /// request is then placed by that answer, over the request as it is
 /// stated here: the crate's one placing call takes the answer
-/// ([`InProcess::place_by`]). Its word on an answer that was given up is
-/// dropped: no line and no series tell it. A request that holds no answer
-/// is placed by the gateway's own engine, under the profile it names
-/// ([`place_named`]). No other place knows who answers. The answer is one
+/// ([`InProcess::place_by`]). When the engine gives up a pick, a local
+/// placement carries the reason's counter to the send. With no answer
+/// the engine uses the profile the request names ([`place_named`]).
+/// No other place knows who answers. The answer is one
 /// pointer wide ([`AskedSingle`]): a selection that may hold one is handed
 /// one word, and pays one test of it where its two roads part
 /// ([`OwnPlacer::select_single_of`]).
@@ -892,7 +892,7 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     let places = {
         #[inline(always)]
         |request: &mut PlaceRequest<'_>| {
-            // A placement counted nowhere is a realtime session's set-up. No
+            // A realtime session's set-up writes no selection metric. No
             // response of the gateway bears its answer, so its request gives
             // the lent value back and is issued no session id.
             if !COUNTED {
@@ -2087,14 +2087,37 @@ pub(crate) fn no_media_ref_capable_worker(message: impl Into<String>) -> Respons
     response
 }
 
+/// What a pair's 501 of [`no_plan_bound`] says behind its cause: the one
+/// order of bindings that leaves a pair's binding with no request, and its
+/// cure. The engine finds a pair by its prefill, and a binding of the
+/// `single` plan that matches the model first takes that lookup: the pair
+/// is declined, and no binding behind that one is asked. The sentence is
+/// conditional: the gateway cannot tell that order from a spec that holds
+/// no pair's binding for the model, which answers the same 501.
+const PAIR_BINDING_NOT_REACHED: &str = ". Where a pair's binding of the model stands behind a single binding that matches it, write the pair's binding first";
+
+/// What an encode request's 501 of [`no_plan_bound`] says behind its
+/// cause, as [`PAIR_BINDING_NOT_REACHED`] does for a pair: a binding of the
+/// `single` plan that matches the model first takes that request's lookup
+/// too, and the `epd` binding behind it is not asked.
+const EPD_BINDING_NOT_REACHED: &str = ". Where an epd binding of the model stands behind a single binding that matches it, write the epd binding first";
+
 /// The 501 for a request of a kind that the policy spec in force binds no
 /// plan for, for its model: `plan` names the kind, as "pair". A verdict on
 /// the spec, not a pool state: a 501 is terminal for the retry layer by
 /// status, and it carries no `Retry-After` (a client's pacing fixes nothing
 /// here; the spec does). The client's message names the cause, and the
-/// line's reason is the same words.
+/// line's reason is the same words. A pair's message says one sentence
+/// more ([`PAIR_BINDING_NOT_REACHED`]), and so does an encode request's
+/// ([`EPD_BINDING_NOT_REACHED`]).
 pub(crate) fn no_plan_bound(model_id: &str, plan: &'static str) -> Response {
-    let message = format!("the policy spec in force binds no {plan} plan for model '{model_id}'");
+    let mut message =
+        format!("the policy spec in force binds no {plan} plan for model '{model_id}'");
+    match plan {
+        "pair" => message.push_str(PAIR_BINDING_NOT_REACHED),
+        "encode" => message.push_str(EPD_BINDING_NOT_REACHED),
+        _ => {}
+    }
     let mut response = error::not_implemented(NO_PLAN_BOUND_CODE, message.clone());
     response.extensions_mut().insert(RefusalReason(message));
     response
@@ -3905,8 +3928,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     // request pays nothing for the word; under an answer it is one read of
     // the answer's state.
     let own = encode.is_none() && answer.as_ref().is_none_or(AskedPair::unanswered);
-    // A run with an answer keeps its miss for the runs after it, which
-    // place with none and are counted under it.
+    // Later runs keep the first miss. Only a send counts it.
     let local = OnceLock::new();
     let missed = inputs.missed.unwrap_or(&local);
     let inputs = PlacementInputs {
@@ -3934,13 +3956,9 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         // issued id is then the ask as it stands with no such value.
         #[inline(always)]
         |request| {
-            // Who answers: the crate's one placing call, by the controller's
-            // answer where the route holds one, on the gateway's own objects
-            // of its workers. Why an answer was given up is kept for the runs
-            // after this one, which are counted under it. A request that
-            // holds none is placed by the gateway's own engine, under the
-            // profile it names ([`place_named`]). A ticket of the admission
-            // step is left for the route's hold. Under its handler's watch
+            // The gateway applies the controller's answer to its own workers.
+            // With no answer it uses the profile the request names ([`place_named`]).
+            // The route keeps any admission ticket. Under its handler's watch
             // the request may be put out whole ([`consenting`]), by a call
             // that takes its words by value.
             request.without_controller = carried;

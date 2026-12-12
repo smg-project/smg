@@ -1,48 +1,26 @@
-//! The all-vetoed rule: what a decision does when the overload veto leaves
-//! it no worker. Every usable worker of the pool is over its thresholds, so
-//! the veto that steers requests away from a busy worker has nowhere to
-//! steer them. A binding answers in one of two ways ([`AllVetoed`]): the
-//! request goes to the least-vetoed worker, or it is shed. One function
-//! holds the rule ([`emptied`]). The filter half of a pass asks it where a
-//! hard filter leaves nobody, by the word the pass's set carries, so a pass
-//! that keeps a worker holds nothing for the rule and runs none of it.
+//! The all-vetoed rule: what a decision does when every usable worker of a
+//! pool is over its thresholds, so the overload veto leaves it nobody. The
+//! binding says ([`AllVetoed`]): the request goes to the least-vetoed worker,
+//! or it is shed. [`emptied`] holds the rule; the filter half asks it where a
+//! hard filter leaves a pass nobody, so a pass that keeps a worker runs none of it.
 //!
-//! The liveness veto is the second soft veto, and it is lifted last. A pool
-//! whose every usable worker is doubted, or over its thresholds too, goes
-//! to the fewest requests in flight as well, the workers over their
-//! thresholds alone first. A doubt is not an outage. The pick's trace says
-//! which veto it lifted ([`LiftedVeto`]).
+//! The liveness veto is the second soft veto, lifted last: a pool whose every
+//! usable worker is doubted, or over its thresholds too, also goes to the fewest
+//! requests in flight; a doubt is not an outage. The trace says which veto was lifted.
 //!
-//! A pair's decode side is put to the rule: its set carries the pair
-//! binding's word ([`Set::ruled`]), so partners whose every usable worker
-//! is vetoed are steered or shed as a single request's pool is, over their
-//! own rows. A pair's first decision asks the rule for the overload veto
-//! alone, and its prefill side is put to no rule. A pair whose pool still
-//! fails, vetoed on every usable worker, is paired by load ([`paired`]).
+//! - A pair's decode side is put to the rule over its own rows ([`Set::ruled`]),
+//!   its prefill side to none; a pair's first decision asks the rule for the overload
+//!   veto alone. A pool still vetoed on every usable worker is paired by load ([`paired`]).
+//! - Where the binding steers, a keyed request under a profile that places by session key is
+//!   decided with the veto lifted ([`Engine::keep`]; when: [`keeps_its_key`]), so the key keeps
+//!   its worker over its thresholds; under a sessions rule its pin is asked first, unlifted.
+//! - Where the binding steers, a pair's prefill profile one of whose scorers
+//!   weighs load against affinity ([`Scorer::balances_load_against_affinity`])
+//!   runs with the veto lifted ([`Engine::weighing_lift`]).
 //!
-//! A profile that places a request by its session key reads the same word
-//! ahead of its pass ([`keeps_its_key`]): where the binding steers, a keyed
-//! request is decided with the veto lifted ([`Engine::keep`]), so the key
-//! keeps its worker while that worker is over its thresholds. A sessions
-//! rule with an in-flight cap keeps the key only where the host holds the
-//! cap's count ([`RequestFacts::session_counted`]). Under a sessions rule
-//! the key's pin is asked first, with the veto as it stands, and the lifted
-//! pass places a key no pin takes.
-//!
-//! A pair's prefill profile that weighs load against affinity reads the
-//! word the same way ([`Engine::weighing_lift`]): where the binding steers,
-//! its run has the veto lifted, so a session keeps the prefill that holds
-//! its prefix while that prefill is over its thresholds. A profile weighs
-//! where one of its scorers says so of itself
-//! ([`Scorer::balances_load_against_affinity`]): a stage that reads the
-//! affinity column and has no gate of its own lifts nothing.
-//!
-//! The mark of such a lifted run has one meaning. Where the veto as it
-//! stands leaves the pool nobody ([`all_vetoed`]), the pick exists by the
-//! lift, and it says the lifted veto in its trace as the rule's own pick
-//! does ([`LiftedVeto::Overload`]): a kept key's pick, and a pair placed by
-//! its weighing prefill profile. A host counts them all from the one mark.
-//! A pick beside a worker under its thresholds carries no mark.
+//! Such a lifted pick carries [`LiftedVeto::Overload`], as the rule's own pick
+//! does, only where the veto as it stands leaves the pool nobody
+//! ([`all_vetoed`]); a host counts them all from that one mark.
 //!
 //! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
@@ -68,20 +46,15 @@ use crate::{
 /// veto refuses: the document's `overload.shed_when_all_vetoed`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum AllVetoed {
-    /// The request goes to the least-vetoed worker. The default: a fleet
-    /// over its thresholds on every worker is still a fleet, and a refusal
-    /// would turn a load signal into an outage.
+    /// The request goes to the least-vetoed worker. The default: refusing a
+    /// fleet over on every worker would turn a load signal into an outage.
     #[default]
     Steer,
-    /// The request is shed as saturated. The word is the overload veto's
-    /// alone: a doubted worker under its thresholds still takes a request
-    /// no other worker can.
+    /// The request is shed as saturated. It covers the overload veto alone: a doubted
+    /// worker under its thresholds still takes a request no other worker can.
     Shed,
-    /// No rule is asked: a pool a veto empties is shed at the stage that
-    /// emptied it. A set's word, never a binding's. The rule's own passes
-    /// carry it ([`Set::shedding`]), and so does a pass of a pair that says
-    /// no binding's word ([`Set::side`]): a prefill side's and its shadow's,
-    /// one that only names a shed's stage, an encode item's.
+    /// No rule is asked: a pool a veto empties is shed at that stage. A set's
+    /// word, never a binding's ([`Set::shedding`], [`Set::side`] say which).
     Unasked,
 }
 
@@ -120,31 +93,18 @@ impl Engine {
         }
     }
 
-    /// The decision of a keyed request that keeps its key's worker
-    /// ([`keeps_its_key`]). Under no sessions rule the profile runs with the
-    /// overload veto lifted, so the key's worker takes the request over its
-    /// thresholds. Under a rule the key's pin is asked first, with the veto
-    /// as it stands: a pin over its thresholds yields, and the profile then
-    /// places the key with the veto lifted. The run is never a draw: the
-    /// ring's scorer is shown the whole view, so a profile that holds it
-    /// does not draw first. It is the scorer's walk over a pool whose host
-    /// lists its engines ([`run_owned`]), the veto lifted in it, and the
-    /// profile's whole pass over any other and where the walk gives no
-    /// answer: the rows handed are the pass's either way. The lifted run
-    /// stands in for the all-vetoed rule's overload tier: a pass that reads
-    /// the veto as it stands is put to no rule ([`Set::shedding`]), and a
-    /// pool the lifted run leaves nobody is put to the liveness tier alone.
+    /// Decides a keyed request that keeps its key's worker ([`keeps_its_key`]).
+    /// Under a sessions rule the key's pin is asked first with the veto as it
+    /// stands; a pin over its thresholds yields, and the profile places the key
+    /// with the overload veto lifted. Under none, with the veto lifted, the
+    /// ring's walk places it over a pool whose host lists its engines
+    /// ([`run_owned`]), and the profile's pass over any other or where the walk
+    /// gives no answer. The lifted run stands in for the rule's overload tier:
+    /// a pool it leaves nobody is put to the liveness tier alone. Where the veto
+    /// as it stands leaves the pool nobody ([`all_vetoed`]), under a rule or
+    /// none, the pick carries [`LiftedVeto::Overload`].
     ///
-    /// A pick the lift alone made possible says so: where the veto as it
-    /// stands leaves the pool nobody ([`all_vetoed`]), the trace carries the
-    /// mark the rule's own pick carries ([`LiftedVeto::Overload`]), under a
-    /// rule and under none.
-    ///
-    /// `KEEPS` is the keeping entry's form ([`Engine::decide_keeping`]):
-    /// under a rule the decision also keeps what it read of the key.
-    ///
-    /// Out of line: a kept key is the rare decision, and the engine's
-    /// decision path keeps its code for every other.
+    /// `KEEPS` ([`Engine::decide_keeping`]): under a rule, also keep what was read of the key.
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
@@ -195,10 +155,8 @@ impl Engine {
             None => run_single(profile, index, facts, pool, set, &lifted, buf),
         };
         if let Decision::Pick(pick) = &mut decision {
-            // A pick of the rule's own carries its mark already. The rule
-            // left that mark in `buf`, and it is read there: read through
-            // the pick, it had the decision built aside and copied whole
-            // to the caller's place.
+            // A pick of the rule's own carries its mark already, read from
+            // `buf`: read through the pick, it would have the decision built aside and copied.
             if buf.lifted == LiftedVeto::None && all_vetoed(profile, facts, set, cx, buf) {
                 pick.trace.lifted = LiftedVeto::Overload;
             }
@@ -207,19 +165,15 @@ impl Engine {
     }
 }
 
-/// Whether a keyed request keeps its key's worker over the overload veto:
-/// a request of the single plan that carries a session key, under a binding
-/// that steers ([`AllVetoed::Steer`]). A decision asks it for a profile the
-/// plain ring alone places ([`Engine::places_by_key`]) over a pool of
-/// regular workers ([`regular`]) and then
-/// decides the request with the veto lifted ([`Engine::keep`]). The key's
-/// worker takes the request while it is over its thresholds, beside free
-/// workers too, as a session keeps its owner. A binding that sheds keeps
-/// the veto: an owner over its thresholds passes the key on, and a pool
-/// over on every worker is shed. So does a sessions rule whose own
-/// assignment places a key no pin takes: no stage is asked where that key
-/// goes, and nothing is lifted. So does a rule with an in-flight cap under
-/// a host that holds no count of the key's requests
+/// Whether a keyed request keeps its key's worker over the overload veto,
+/// even beside free workers: a single-plan request with a session key under
+/// a binding that steers ([`AllVetoed::Steer`]). A decision asks it for a
+/// profile the plain ring alone places ([`Engine::places_by_key`]) over
+/// regular workers ([`regular`]), then decides with the veto lifted
+/// ([`Engine::keep`]). A binding that sheds keeps the veto: an owner over
+/// its thresholds passes the key on. So does a sessions rule whose own
+/// assignment places a key no pin takes (no stage is asked), and a rule with
+/// an in-flight cap under a host that holds no count of the key's requests
 /// ([`RequestFacts::session_counted`]): a kept key leaves its worker at the
 /// cap alone, and a cap that reads no count hands no key on.
 pub(super) fn keeps_its_key(
@@ -315,69 +269,29 @@ fn veto_ran(profile: &Profile, veto: &str, emptied_by: &str) -> bool {
     false
 }
 
-/// The rule, asked by the filter half where a hard filter leaves a pass
-/// nobody: the stage whose shed stands, with `buf.kept` empty, or the stage
-/// `emptied_by` with the rows the rule kept in `buf.kept`, for the plan's
-/// pick among them ([`steered`]), and the veto lifted for them in
-/// `buf.lifted`.
+/// The rule, asked where a hard filter left a pass nobody: `emptied_by` with
+/// the rows the rule kept in `buf.kept` for the plan's pick ([`steered`]) and the
+/// lifted veto in `buf.lifted`, or the stage whose shed stands, `buf.kept` empty.
+/// A set put to no rule ([`AllVetoed::Unasked`]), as the rule's passes are, sheds where it emptied.
 ///
-/// Two vetoes are soft, and they are lifted in one order: the overload
-/// veto, then the liveness veto. A worker over its thresholds is alive and
-/// busy; a doubted one may be gone. Each lift runs the profile's filters
-/// once more, and the rows such a pass keeps are the usable ones. So a hard
-/// filter listed behind a veto does not hide such a pool. The retry's tried
-/// list is set aside for those passes, as the gateway's fallback sets it
-/// aside: a worker an earlier attempt tried is taken again when it holds
-/// the fewest requests. On a retry one pass reads the list first: the one
-/// that lifts the overload veto over a chosen prefill's partners. The
-/// profile's soft filter then keeps to the partners the request has not
-/// tried while one is left, as the gateway's pair selection does. That pass
-/// stands where it keeps a partner, unless that filter stood aside in it.
-/// The partners it keeps then fail the filter's own test, each tried or
-/// one the host just failed to reach, and the pass with the list set aside
-/// decides, as it does where the pass keeps nobody. Under a profile that
-/// lists no such filter the pass stands as its hard filters leave it. A
-/// request that names no tried worker takes the pass with the list set
-/// aside alone. The pair presets list the soft filter behind the room
-/// filter, the order the gateway narrows in. The host's list of workers it
-/// just failed to reach stays in every pass: the soft filter passes over
-/// such a worker while another usable one stands, and takes it as the last
-/// resort.
+/// Two soft vetoes are lifted in order, each by one more pass of the profile's
+/// filters, each tier's test reading the rows the request may take ([`places::rows`]): the
+/// overload veto under [`AllVetoed::Steer`] where it stood in the emptied pass and
+/// a row reads over its thresholds (none does under a veto its host lifted); then
+/// the liveness veto under either word where the doubt alone refuses a row
+/// ([`doubted_alone`], [`mask_doubts`]) and the health stage stood in the ended pass.
 ///
-/// The overload veto is lifted under [`AllVetoed::Steer`], where it stood
-/// in the emptied pass and a row reads as over its thresholds. Under a veto
-/// its host lifted none does, and that tier ends there. The liveness veto
-/// is lifted next, under either word of the binding, where the doubt alone
-/// refuses a row ([`doubted_alone`], [`mask_doubts`]) and the health stage
-/// stood in the pass that ended empty. Each tier's test reads the rows the
-/// request may take ([`places::rows`]): a row at no place of a request
-/// held to places opens no pass, and each pass over such a request opens
-/// as its first did ([`super::open_held`]). The pass that lifts the
-/// liveness veto reads the rows with no doubt ([`undoubted`]) and is
-/// otherwise as the pass before it: a steering
-/// binding has the overload veto lifted there too, a binding that sheds
-/// keeps it. So under a binding that sheds a doubted worker under its
-/// thresholds takes the request. A pool that pass leaves nobody is shed at
-/// the stage that ended it, as a pool with no doubt in it is: as saturated
-/// where that stage is the overload veto's. A document that lists the
-/// health stage ahead of that veto, as every preset does, sheds a pool
-/// over on every ready worker so. Nothing harder is lifted: a worker that
-/// is not ready, behind an open breaker or draining stays refused, and a
-/// doubt on such a worker opens no pass. So does a row a hold of the host
-/// stands on, whichever way the host says it: by the breaker bit beside
-/// the stalled one on a row it wrote, or among its held rows beside lent
-/// ones ([`Constraints::held`]). The lifted pass leaves such a row both
-/// bits and keeps the held rows masked, so a stage reads it as vetoed in
-/// every pass.
-///
-/// A set put to no rule is shed where it emptied ([`AllVetoed::Unasked`]):
-/// the rule's own passes, so no pass of the rule asks it again, and a
-/// pair's passes that say no binding's word. A single request asks the
-/// rule once. A pair asks it of its decode side: over the decode pool where
-/// no decode is open, then over the chosen prefill's partners. A pool nobody
-/// is usable in with its vetoes lifted is shed at the stage that says why.
-///
-/// Cold and out of line: a pass whose filters keep a row never comes here.
+/// # Invariants
+/// - Those passes set the retry's tried list aside, as the gateway's fallback
+///   does, so a tried worker is taken again; the host's failed-to-reach list stays.
+/// - On a retry over a chosen prefill's partners the overload pass reads the tried
+///   list first, and stands where it keeps partners the tried filter, if listed, passes.
+/// - The liveness pass reads the rows with no doubt ([`undoubted`]); it lifts the
+///   overload veto too under a steering binding; one that sheds keeps it as it stands.
+/// - Nothing harder is lifted: a worker not ready, behind an open breaker, draining,
+///   or under a hold of the host ([`Constraints::held`]) stays refused in every pass.
+/// - A pool the last pass leaves nobody is shed at the stage that ended it (as
+///   saturated where that is the overload veto).
 #[cold]
 #[inline(never)]
 pub(super) fn emptied(
@@ -396,24 +310,16 @@ pub(super) fn emptied(
     // The stage that ended the last pass. Each pass is put to no rule:
     // where it leaves nobody, its own stage stands.
     let mut ended = emptied_by;
-    // A pool with no row over its thresholds gains nobody when the overload
-    // veto is lifted: that tier is one look at the rows the request may
-    // take ([`places::rows`]). Each pass of the rule opens its set with the
-    // places a request is held to, so a row at no place gains it nobody.
+    // The overload tier opens only where a row the request may take reads
+    // over its thresholds: lifting the veto gains a pool with none nobody.
     if steers
         && veto_ran(profile, NotOverloaded.name(), emptied_by)
         && places::rows(candidates, cx).any(|row| !NotOverloaded.keep(facts, row, cx))
     {
         let pass = lifted_cx(cx, true, false);
-        // On a retry a chosen prefill's partners keep to the ones the
-        // request has not tried while one is left: their pass reads the
-        // tried list first. It stands where it keeps a partner, unless the
-        // profile's soft filter stood aside in it: the partners it keeps
-        // then fail that filter's own test. Under a profile that lists the
-        // filter they pass it all or none, so `all` and `any` are one
-        // answer here. A profile that lists no such filter has none that
-        // stood aside. With no tried list the pass is the one below, and
-        // is not run.
+        // A retry's pass over a chosen prefill's partners with the tried list.
+        // The tried filter (soft) stood aside where its kept partners fail its test;
+        // under a profile that lists it they pass it all or none, so `all` is `any`.
         let untried = |at: u32| NotTried.keep(facts, &candidates[at as usize], &pass);
         let listed = || profile.filters.iter().any(|f| f.name() == NotTried.name());
         if set.class.is_some()
@@ -436,13 +342,9 @@ pub(super) fn emptied(
             Some(stage) => ended = stage,
         }
     }
-    // A doubt is a row's own bit or the host's mask beside the rows, and
-    // the tier opens for a row the doubt alone refuses. A doubt on a row a
-    // harder veto refuses too gains nobody when it is lifted. Nor does a
-    // row a hold of the host stands on, whichever doubt it carries: it
-    // stays masked, and both tests pass it by. Nor does a row at no place
-    // of a request held to places: both tests read the rows the request
-    // may take.
+    // A doubt is a row's own bit or the host's mask. The liveness tier opens
+    // only for a row the request may take that the doubt alone refuses and
+    // no hold of the host stands on: lifting the doubt gains no other row.
     let own = places::rows(candidates, cx)
         .any(|row| doubted_alone(row.health) && cx.held.binary_search(&row.position).is_err());
     // The two lengths answer for the rows only where every held row is a
@@ -459,18 +361,11 @@ pub(super) fn emptied(
     ended
 }
 
-/// The pass that lifts the overload veto, over `set` under `cx`, the lift
-/// in it: `None` where a row stands, the rows in `buf.kept`, or the stage
-/// that left nobody.
-///
-/// Where a whole pass handed its fold with the set ([`Set::fold`]) and the
-/// set is the plan's whole pool, the pass is one pass of the test
-/// ([`Buffers::keep_folded`]) where the fold's lead asks it ([`leads`]).
-/// The stages run where the lead does not, and where that pass keeps no
-/// row. The fold is the one the engine made at its build: no decision
-/// makes one. The pass that lifts the liveness veto is staged. The set
-/// of a request held to places opens by the fold in either pass, as in
-/// its first ([`super::open_held`]).
+/// The pass that lifts the overload veto, over `set` under `cx`: `None` where
+/// a row stands, the rows in `buf.kept`, or the stage that left nobody. Over the
+/// plan's whole pool with a fold handed ([`Set::fold`]), it is first one pass of
+/// the fold's test ([`Buffers::keep_folded`]) where the fold's lead asks it
+/// ([`leads`]); the stages run otherwise and where that pass keeps no row.
 #[inline(always)]
 fn overload_pass(
     profile: &Profile,
@@ -495,17 +390,11 @@ fn overload_pass(
     filter(profile, whole, cx, buf, set)
 }
 
-/// The pass of [`emptied`] that lifts the liveness veto: the profile's
-/// filters once more, over the rows with no doubt ([`undoubted`]) where a
-/// row's own bit is set (`own`), with the host's mask cut to the rows a
-/// hold stands on. `emptied_by` with the rows the pass kept in `buf.kept`
-/// and the lift said in `buf.lifted`, or the stage that left it nobody.
-///
-/// The overload veto is lifted in this pass under a steering binding,
-/// whether its own tier ran or not: that tier runs under no other.
-///
-/// Out of line: the overload tier's pass, the one a pool over its
-/// thresholds on every worker takes, keeps nothing of this one in hand.
+/// The pass of [`emptied`] that lifts the liveness veto, and the overload veto
+/// under a steering binding whether its tier ran or not: the profile's filters
+/// over the rows with no doubt ([`undoubted`]) where a row's own bit is set
+/// (`own`), the host's mask cut to the rows a hold stands on. `emptied_by` with
+/// the rows in `buf.kept` and the lift in `buf.lifted`, or the stage that left nobody.
 #[cold]
 #[inline(never)]
 fn doubted(
@@ -553,27 +442,21 @@ fn lifted_cx<'a>(cx: &Constraints<'a>, steers: bool, doubt: bool) -> Constraints
     }
 }
 
-/// The rows as they read with no doubt, into `rows`: each row of
-/// `candidates` with no doubt on it ([`with_no_doubt`]), in the same
-/// order, so a stage handed a row reads the lift whatever it reads of the
-/// row. The pass that lifts the liveness veto is shown these where a row's
-/// own bit is set. Rows the host's mask alone doubts are read as they are,
-/// with the mask cut to the rows a hold stands on. A stage that answers
-/// from its own scope answers as it did: the scope was opened over the
-/// decision's rows. One pool of rows a scratch, sized at the first pass
-/// that needs it.
+/// Writes into `rows` each row of `candidates` with no doubt on it
+/// ([`with_no_doubt`]), in the same order, so a stage handed a row reads the
+/// lift whatever it reads of the row. Rows the host's mask alone doubts are
+/// left as they are. A stage that answers from its own scope answers as it
+/// did: the scope was opened over the decision's rows.
 fn undoubted(candidates: &[Candidate], rows: &mut Vec<Candidate>) {
     rows.clear();
     rows.extend(candidates.iter().map(with_no_doubt));
 }
 
 impl Buffers {
-    /// `pass`, lent these buffers and the rows of `candidates` as they read
-    /// with no doubt ([`undoubted`]): what it answers comes back. The rows
-    /// are written into the buffer these buffers keep for them, which is
-    /// taken out for the pass and put back behind it. So the pass writes
-    /// every other buffer freely, and the next such pass finds the room
-    /// this one sized.
+    /// Runs `pass` on these buffers and the rows of `candidates` with no doubt
+    /// ([`undoubted`]), and returns its answer. The rows' buffer is taken out for
+    /// the pass and put back behind it, so the pass writes every other buffer
+    /// freely and the next such pass finds the room this one sized.
     fn with_undoubted<R>(
         &mut self,
         candidates: &[Candidate],
@@ -605,9 +488,8 @@ fn with_no_doubt(row: &Candidate) -> Candidate {
 /// for its overload shed ([`Half::count`]), with the row the count names.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Count<'a> {
-    /// One row is ready and over its thresholds, and none that is ready is
-    /// under them: the list is wholly over its thresholds. The row is the
-    /// first that is ready and over them.
+    /// A ready row is over its thresholds and no ready row is under them: the
+    /// list is wholly over. The row is the first that is ready and over them.
     WhollyOver(&'a Candidate),
     /// A row is ready and under its thresholds: it has room. The row is the
     /// first such row in the list's order, where the count ends.
@@ -641,12 +523,10 @@ const fn doubted_alone(health: Health) -> bool {
         .routable_ignoring_overload()
 }
 
-/// Whether the host's mask alone refuses a row the request may take: a row
-/// of the mask no hold stands on whose own bits refuse nothing, at one of
-/// the places where the request is held to any. The lists are in order,
-/// so a held row and a place are each found by a search. Asked only of a
-/// pool the rule was put to, and only where the mask is longer than the
-/// held list.
+/// Whether the host's mask alone refuses a row the request may take: a row of
+/// the mask no hold stands on whose own bits refuse nothing, at one of the
+/// places where the request is held to any. The lists are sorted. Asked only of
+/// a pool the rule was put to, and only where the mask is longer than the held list.
 fn mask_doubts(candidates: &[Candidate], cx: &Constraints<'_>) -> bool {
     cx.stalled.iter().any(|&at| {
         cx.held.binary_search(&at).is_err()
@@ -707,9 +587,8 @@ pub(super) struct Half<'a> {
     facts: &'a RequestFacts<'a>,
     rows: &'a [Candidate],
     cx: &'a Constraints<'a>,
-    /// Whether the admission limit is set aside where a row is judged: a
-    /// pair's prefill side's, whose limit is asked behind the pick, and
-    /// either side's for the name of a shed ([`Half::refused_room`]).
+    /// Whether the admission limit is set aside where a row is judged: on a pair's prefill
+    /// side, asked behind the pick, and on either side to name a shed ([`Half::refused_room`]).
     limit_aside: bool,
 }
 
@@ -731,13 +610,11 @@ impl<'a> Half<'a> {
         }
     }
 
-    /// Whether the side's hard filters keep `row` under `cx`, on the
-    /// request's own facts. On the prefill side the admission limit is set
-    /// aside: it is asked of the one prefill the default takes, behind its
-    /// pick. No soft filter is asked: a room or the built-in filter of tried
-    /// workers steers no default. The row's class is not asked: a row
-    /// outside any pairing stands in its pool, and pairs with nobody
-    /// ([`paired`]).
+    /// Whether the side's hard filters keep `row` under `cx`, on the request's
+    /// own facts. On the prefill side the admission limit is set aside: it is asked
+    /// of the one prefill the default takes, behind its pick. No soft filter is
+    /// asked (a room or the tried filter steers no default), nor the row's class:
+    /// a row outside any pairing stands in its pool and pairs with nobody ([`paired`]).
     fn stands(&self, row: &Candidate, cx: &Constraints<'_>) -> bool {
         self.hard().all(|f| f.keep(self.facts, row, cx))
     }
@@ -789,30 +666,18 @@ impl<'a> Half<'a> {
         self.limit_aside().stands(row, self.cx)
     }
 
-    /// How the gateway's own pair selection would read `rows`, rows of
-    /// this side, for its overload shed: wholly over their thresholds
-    /// where one of them is ready and over them, and none that is ready is
-    /// under them (`all_overloaded` in
-    /// `model_gateway/src/routers/common/overload.rs`). A pair's decision
-    /// sheds as saturated by this count,
-    /// and says the list it shed over by it ([`Engine::decide_pair`]).
+    /// How the gateway's own pair selection would read `rows`, this side's, for
+    /// its overload shed (`all_overloaded` in `model_gateway/src/routers/common/overload.rs`):
+    /// wholly over where a ready row is over its thresholds and no ready row is
+    /// under them. A pair's decision sheds as saturated by this count, and says
+    /// the list it shed over by it ([`Engine::decide_pair`]).
     ///
-    /// That selection counts a worker under a liveness doubt as ready. So a
-    /// row is ready here as the pass that lifts the liveness veto reads it
-    /// ([`doubted`]): by the health stage's own test of the row with no
-    /// doubt on it ([`with_no_doubt`]), under that pass's constraints
-    /// ([`lifted_cx`]), in which a hold of the host stays. A row is over
-    /// its thresholds by the overload veto's own test, under the side's
-    /// constraints. Each test is its stage's, so the count and the stages
-    /// cannot part.
-    ///
-    /// A row under a doubt and under its thresholds keeps its list from
-    /// being wholly over them, though the passes of the decision that shed
-    /// kept no such row: the count ends at the first row with room. Under
-    /// a veto its host lifted no row is over its thresholds, and no list
-    /// is wholly over them.
-    ///
-    /// Cold and out of line: asked behind a pair's shed alone.
+    /// That selection counts a doubted worker as ready, so ready is the health
+    /// stage's test of the row with no doubt ([`with_no_doubt`]) under the liveness
+    /// pass's constraints ([`lifted_cx`]), a hold of the host staying; over is the
+    /// overload veto's test under the side's. The count ends at the first row with
+    /// room, a doubted one too, though the decision's passes kept no such row.
+    /// Under a veto its host lifted no row is over, and no list is wholly over.
     #[cold]
     #[inline(never)]
     pub(super) fn count(&self, rows: impl Iterator<Item = &'a Candidate>) -> Count<'a> {
@@ -831,37 +696,18 @@ impl<'a> Half<'a> {
         over.map_or(Count::NobodyReady(first), Count::WhollyOver)
     }
 
-    /// The stage that names a pair's shed with no endpoint where the pass
-    /// that was left nobody ended at the overload veto. `read` is the
-    /// count of this side's list, the one the gateway's own selection
-    /// judges ([`Self::count`]), and the request is not shed over it. The
-    /// veto's name is the engine's word for saturation ([`reason_of`]), so
-    /// such a shed takes the name of the stage that refused a worker with
-    /// room. This is the one rule for that name: no site of the decision
-    /// spells one.
+    /// The stage that names a pair's shed with no endpoint where the pass left
+    /// nobody at the overload veto but the request is not shed over `read`, this
+    /// side's count ([`Self::count`]): the veto's name says saturation ([`reason_of`]).
+    /// The one rule for that name: no site of the decision spells one.
     ///
-    /// A worker with room is ready and under its thresholds, by the count.
-    /// The stage that refused it is the first of the side's hard filters
-    /// that refuses it as it stands ([`Self::hard`]), the overload veto
-    /// and the admission limit set aside. The veto keeps a worker with
-    /// room. The limit's name says that a prefill waits for room, and a
-    /// host waits on it (`prefills_full`): no shed of this rule says so,
-    /// on either side. The health stage refuses a worker under a liveness
-    /// doubt. A worker no such filter refuses is named `partnered`: it
-    /// stands and pairs with nobody that stands, or its own admission
-    /// limit alone refuses it beside a partner over its thresholds.
-    /// Where two stages each refused a worker with room, the first such
-    /// worker in the list's order names the shed, the one the count ends
-    /// at.
-    ///
-    /// Where no worker of the list has room, the worker the count names is
-    /// asked the same way: the list's first where none is ready, and the
-    /// first that is ready where each ready one is over its thresholds, a
-    /// list no request is shed over under a binding that steers. A list
-    /// that holds no worker names `partnered`: no prefill at the request's
-    /// places pairs with a decode, or no decode is at them.
-    ///
-    /// Cold and out of line, as the count is.
+    /// It is the first of the side's hard filters ([`Self::hard`]) that refuses the
+    /// row the count names ([`Count`]), the overload veto and the admission limit
+    /// set aside: the limit's name says a host waits for room (`prefills_full`),
+    /// which no shed of this rule says, on either side. A row no such filter refuses
+    /// names `partnered`: it pairs with nobody that stands, or its own limit alone
+    /// refuses it beside a partner over its thresholds. So does a list with no row:
+    /// no prefill at the request's places pairs with a decode, or no decode is at them.
     #[cold]
     #[inline(never)]
     pub(super) fn refused_room(&self, read: Count<'_>) -> &'static str {
@@ -876,26 +722,17 @@ impl<'a> Half<'a> {
             .map_or(PARTNERED, |stage| stage.name())
     }
 
-    /// The stage that leaves the side's rows at the request's places nobody
-    /// with the admission limit set aside: the side's hard filters in the
-    /// profile's order ([`Self::hard`]), each over the rows the ones before
-    /// it kept, from the rows at those places ([`places::open`]). `None`
-    /// where no row is at them, and where a row passes every such filter.
+    /// The stage that leaves the side's rows at the request's places nobody, the
+    /// admission limit set aside: the side's hard filters in order ([`Self::hard`]),
+    /// each over the rows the ones before it kept, from the rows at those places
+    /// ([`places::open`]). `None` where no row is at them or a row passes every such
+    /// filter. `buf.kept` is left as the last filter asked left it.
     ///
-    /// A pair's decision asks it behind its default and its question of
-    /// saturation, where no prefill at the request's places stands but
-    /// for its limit ([`Engine::decide_pair`]). The limit's name says
-    /// that a prefill waits for room, and a host waits on it
-    /// (`prefills_full`). No prefill there stands but for its limit, so
-    /// the prefill side's stage is read with the limit set aside. Where
-    /// this names a stage, a pass of all the side's hard filters over
-    /// those rows ends at that stage too under a profile that lists the
-    /// limit behind its other hard filters, or lists none. That holds for
-    /// filters whose word on a row does not turn on how often they are
-    /// asked.
-    ///
-    /// The rows are left in `buf.kept` as the last filter asked left them.
-    /// Cold and out of line: asked behind a pair's shed alone.
+    /// Asked where no prefill at the request's places stands but for its limit
+    /// ([`Engine::decide_pair`]), so the limit's name (`prefills_full`: a host waits
+    /// for room) would be wrong. Under a profile that lists the limit behind its
+    /// other hard filters, or not at all, a pass of all of them ends at the same
+    /// stage, for filters whose word on a row does not turn on how often they are asked.
     #[cold]
     #[inline(never)]
     pub(super) fn emptied_limit_aside(&self, buf: &mut Buffers) -> Option<&'static str> {
@@ -1010,57 +847,29 @@ impl<'a> Half<'a> {
     }
 }
 
-/// The pair's default: the pair a refused pool goes to, where every usable
-/// worker of the pool that failed is vetoed. It is the steering default of
-/// the gateway's own pair selection
-/// (`model_gateway/src/routers/common/placement.rs:1084-1172`, at main
-/// `b8c15d40a` as every line of that file cited here). Each
-/// usable prefill stands with the usable partner that holds the fewest
-/// requests, and the pair of the least load is taken: the prefill's load
-/// first, then its partner's. Equal pairs are drawn by the prefill side's
-/// seed, and equal partners by the decode side's. Pairs the overload veto
-/// alone refuses come first, under a binding that steers. The liveness veto
-/// is lifted only where nothing else pairs, and never onto a worker over
-/// its thresholds under a binding that sheds. A hold stays in the
-/// constraints of every pass ([`lifted_cx`]). A side's workers are those
-/// at the places its host states, in each pass and where its pool is judged
-/// (`:774-786`, `:1097-1104`). Every pass reads the request's own facts. No
-/// built-in hard filter reads the retry's tried list, so the default takes
-/// a tried worker again, as the gateway's does. The pair's trace is the
-/// prefill's: it says the veto lifted and counts the prefills its pass kept.
+/// The pair's default, where every usable worker of the pool that failed is vetoed:
+/// the steering default of the gateway's own pair selection
+/// (`model_gateway/src/routers/common/placement.rs:1084-1172`, at main `b8c15d40a`,
+/// as every line cited here). Each usable prefill stands with its usable partner of
+/// fewest requests, and the least pair is taken: the prefill's load first, then its
+/// partner's; equal pairs drawn by the prefill side's seed, equal partners by the
+/// decode side's. Asked where the prefill side's own run shed ([`Engine::decide_pair`]),
+/// with the prefill classes that have an open partner in `scratch.classes`. Two steps,
+/// and a side's shadow asks its own alone ([`Engine::shadow_side`]): the prefill
+/// ([`paired_prefill`], which says when `None` leaves the caller's refusal standing),
+/// then its decode ([`paired_decode`]).
 ///
-/// Asked where the prefill side's own run shed ([`Engine::decide_pair`]),
-/// with the prefill classes that have an open partner in `scratch.classes`.
-/// It answers for a prefill pool no worker of which stands (`:1395-1413`
-/// there) and for a decode pool no worker of which stands (`:1438-1465`).
-/// It answers `None`, and the caller's refusal stands, where:
-/// - a prefill with an open partner stands with its limit aside, under the
-///   constraints its profile's own run read. Under a prefill profile that
-///   weighs load against affinity (`weighs`, [`Engine::weighs`]) and a
-///   binding that steers, that run had the
-///   overload veto lifted ([`Engine::weighing_lift`]), so a prefill over
-///   its thresholds alone stands there (`:1327-1346`): the run's own
-///   refusal is the answer, its admission limit's among them;
-/// - a prefill and a decode both stand as they are, with no lift: the
-///   prefills fail for want of a partner, and the decode pool is not vetoed
-///   on every worker. A weighing profile's pool is judged so too, as it was
-///   before the lift (`:1439-1447`).
-///   The prefills judged are those with a decode to pair with anywhere in
-///   the decode pool, in or outside the request's places: the gateway's
-///   list of them is the pool's own and no request's
-///   (`model_gateway/src/routers/common/pair_index.rs:99-103`, `:143-146`).
-///   The decodes are those at the places, a decode outside any pairing
-///   among them;
-/// - nothing pairs.
-///
-/// The admission limit has the last word on the prefill taken, where the
-/// prefill profile lists it as a hard filter (`:1148-1153`). At its limit
-/// the request is shed under the limit's stage, and that refusal's trace
-/// names no lifted veto: no request was steered.
-///
-/// Two steps make it, and a side's shadow asks its own step alone
-/// ([`Engine::shadow_side`]): the prefill ([`paired_prefill`]), then that
-/// prefill's decode ([`paired_decode`]).
+/// # Invariants
+/// - Pairs the overload veto alone refuses come first under a steering binding; liveness is lifted
+///   only where nothing else pairs, under either binding; one that sheds keeps the overload veto.
+/// - Every pass keeps the host's holds ([`lifted_cx`]), reads the request's own facts,
+///   and takes a side's workers at the places its host states (`:774-786`, `:1097-1104`).
+/// - No built-in hard filter reads the retry's tried list, so the default takes a
+///   tried worker again, as the gateway's does.
+/// - The admission limit, where the prefill profile lists it, has the last word on the prefill
+///   taken (`:1148-1153`): at it, a shed under its stage, its trace naming no lifted veto.
+/// - The trace is the prefill's: it says the veto lifted and counts the prefills its
+///   pass kept.
 pub(super) fn paired(
     sides: [Half<'_>; 2],
     table: &PairTable<'_>,
@@ -1085,20 +894,18 @@ pub(super) fn paired(
     Some(pair)
 }
 
-/// The first step of the pair's default ([`paired`]): the prefill it takes,
-/// which is the prefill of the least pair, or the admission limit's shed of
-/// that prefill. `None` where the default answers nothing. The pass that
-/// paired leaves its mark in both buffers ([`Half::usable`]) and the
-/// decodes it kept in `scratch.decode.kept`, where the second step reads
-/// them ([`paired_decode`]).
-///
-/// A prefill side's shadow whose own run shed asks this step alone
-/// ([`shadow_prefill`]).
-///
-/// No line reads `SHADOW`. It gives the default and a shadow a copy of
-/// this step each, so the default's copy is compiled into its one caller.
-/// One copy for both costs the default's decision about 190 instructions:
-/// the bench cell `pair_default` counts them.
+/// The first step of the pair's default ([`paired`]): the prefill of the least
+/// pair, or the admission limit's shed of it, with the pass's mark in both buffers
+/// ([`Half::usable`]) and its decodes in `scratch.decode.kept` for [`paired_decode`].
+/// `SHADOW` is read by no line: a copy each for the default and a shadow
+/// ([`shadow_prefill`]) saves the default about 190 instructions (bench `pair_default`).
+/// `None`, the caller's refusal standing, where nothing pairs, or where either:
+/// - a prefill at the places with an open partner stands, limit aside, under its profile's run's
+///   constraints (overload veto lifted for a weighing profile, [`Engine::weighs`], under a steering
+///   binding, [`Engine::weighing_lift`], `placement.rs:1327-1346`): that run's refusal answers;
+/// - a prefill at the places pairing with a decode anywhere in the pool (`pair_index.rs:99-103`)
+///   and a decode at the places both stand unlifted (the prefill's limit aside): the prefills fail
+///   for want of a partner, the decode pool not vetoed on every worker (`placement.rs:1439-1447`).
 pub(super) fn paired_prefill<const SHADOW: bool>(
     [prefill, decode]: [Half<'_>; 2],
     table: &PairTable<'_>,
@@ -1185,19 +992,13 @@ impl Drop for PutBack<'_> {
     }
 }
 
-/// The default's first step ([`paired_prefill`]) for a prefill side's
-/// shadow whose own run shed ([`Engine::shadow_side`]), with its profile in
-/// the prefill's place.
-///
-/// The step reads every open class. Among first partners the pair's
-/// decision left those in `scratch.firsts`, so the two lists are swapped
-/// for the call. The step also writes the prefill buffer's mark, which
-/// held `mark` until then.
-///
-/// The scratch is left as the pair's decision left it ([`PutBack`]), where
-/// the step panics too. A host catches each side's shadow by itself, so
-/// the decode's shadow runs on this scratch behind a prefill's that
-/// panicked.
+/// The default's first step ([`paired_prefill`]) for a prefill side's shadow
+/// whose own run shed ([`Engine::shadow_side`]), its profile in the prefill's
+/// place. The step reads every open class; among first partners the pair's
+/// decision left those in `scratch.firsts`, so the two lists are swapped for the
+/// call. [`PutBack`] restores them and the prefill buffer's mark (`mark`) on a
+/// return and on a panic: a host catches each side's shadow by itself, so the
+/// decode's shadow may run on this scratch behind a prefill's that panicked.
 pub(super) fn shadow_prefill(
     sides: [Half<'_>; 2],
     table: &PairTable<'_>,

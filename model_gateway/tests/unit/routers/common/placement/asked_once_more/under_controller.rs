@@ -308,24 +308,30 @@ async fn a_pair_that_loses_its_prefill_slot_and_is_placed_at_the_head_counts_onc
             );
             runs += 1;
             if runs == 1 {
+                assert!(placed
+                    .as_ref()
+                    .is_ok_and(|pair| pair.prefill.url() == FIRST));
                 // Another request takes the slot ahead of the reservation.
                 taker.increment_load();
             }
             placed
         },
-        |pair| (pair, None, CountAtSend::default()),
+        |pair| pair.prefill.unsent(),
     );
     tokio::pin!(waiting);
     assert!(
         futures::poll!(waiting.as_mut()).is_pending(),
         "it lost the slot"
     );
+    assert_eq!(placed_with_no_session(&policies), 0, "lost the slot");
     first.decrement_load();
     admission.notify_capacity_changed();
-    let (pair, _ahead) = waiting
+    let (_prefill, ahead) = waiting
         .await
         .unwrap_or_else(|_| panic!("placed at the head"));
-    pair.prefill.take_count().count();
+    let (_load, count) = ahead.sent();
+    assert_eq!(placed_with_no_session(&policies), 0, "admitted but unsent");
+    count.count();
     assert_eq!(placed_with_no_session(&policies), 1, "a pair counts once");
     keeper.stop().await;
 }
@@ -395,24 +401,30 @@ async fn a_controllers_pick_that_loses_its_prefill_slot_counts_at_the_head_under
             );
             runs += 1;
             if runs == 1 {
+                assert!(placed
+                    .as_ref()
+                    .is_ok_and(|pair| pair.prefill.url() == FIRST));
                 // Another request takes the slot ahead of the reservation.
                 taker.increment_load();
             }
             placed
         },
-        |pair| (pair, None, CountAtSend::default()),
+        |pair| pair.prefill.unsent(),
     );
     tokio::pin!(waiting);
     assert!(
         futures::poll!(waiting.as_mut()).is_pending(),
         "the pick lost the slot"
     );
+    assert_eq!(placed_by_itself(&policies, "no-target-held"), 0);
     first.decrement_load();
     admission.notify_capacity_changed();
-    let (pair, _ahead) = waiting
+    let (_prefill, ahead) = waiting
         .await
         .unwrap_or_else(|_| panic!("placed at the head"));
-    pair.prefill.take_count().count();
+    let (_load, count) = ahead.sent();
+    assert_eq!(placed_by_itself(&policies, "no-target-held"), 0);
+    count.count();
     assert_eq!(placed_by_itself(&policies, "no-target-held"), 1);
     keeper.stop().await;
     served.stopped().await;

@@ -952,11 +952,11 @@ impl WorkerSelectionStage {
                 let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
                 let (pair, guard) = loop {
-                    // Made of the request's inputs for each ask, with who
-                    // lends the hold: the stage's future keeps no copy of
-                    // them across a wait.
-                    let placement = PlacementInputs {
-                        hold: self.lends_a_pair_hold().then_some(&hold),
+                    // Borrow the selection's inputs across the wait. Each
+                    // pass builds its own view with the same hold.
+                    let lent = self.lends_a_pair_hold().then_some(&hold);
+                    let placement = || PlacementInputs {
+                        hold: lent,
                         ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
                     };
                     let admitted = self
@@ -1030,15 +1030,13 @@ impl WorkerSelectionStage {
                 // for its turn here as the pair mode's does, and is asked
                 // again with its ticket. An admission of an `epd` binding
                 // holds a request the same way, with an item or with none.
-                // Each ask reads the request, its key and who lends
-                // the hold anew: the stage's future keeps none of them
-                // across a wait.
                 let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
                 let ((encode_assignments, prefill, decode, runtime_type), guard) = loop {
                     let request: &RequestContext = ctx;
-                    let placement = PlacementInputs {
-                        hold: self.lends_a_pair_hold().then_some(&hold),
+                    let lent = self.lends_a_pair_hold().then_some(&hold);
+                    let placement = || PlacementInputs {
+                        hold: lent,
                         ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
                     };
                     let admitting = self.admit_selection_within_budget(
@@ -1397,7 +1395,7 @@ impl WorkerSelectionStage {
                 let (pair, guard) = self
                     .admit_pd_pair(
                         model_id,
-                        inputs,
+                        || inputs,
                         ctx.sticky_key.as_deref(),
                         wire,
                         media,
@@ -1736,10 +1734,10 @@ impl WorkerSelectionStage {
         clippy::too_many_arguments,
         reason = "the pair selection's own arguments, and a retry's call"
     )]
-    async fn admit_pd_pair(
+    async fn admit_pd_pair<'a>(
         &self,
         model_id: &str,
-        inputs: PlacementInputs<'_>,
+        inputs: impl Fn() -> PlacementInputs<'a> + Send + Sync,
         sticky_key: Option<&str>,
         wire: Option<WireConstraint>,
         media: MediaDemands,
@@ -1753,28 +1751,24 @@ impl WorkerSelectionStage {
         let mut ran = placement::Runs::default();
         let asked = if let Some(placement::Decider::Controller(asking)) = &decider {
             let stated = demand.stated(restated);
-            match self.ask_pd_pair(asking, model_id, inputs.at_ask(&ran), wire, stated) {
+            match self.ask_pd_pair(asking, model_id, inputs().at_ask(&ran), wire, stated) {
                 Some(ask) => Some((ask.await, stated)),
                 None => None,
             }
         } else {
             None
         };
-        // The selection borrows what this admission holds, as it did before
-        // it took a call, and takes the call itself by value: a first
-        // selection's is one reference.
+        // Keep one copy of the inputs across the wait for a slot.
         let (stage, model, inputs, wire, demand) = (self, &model_id, &inputs, &wire, &demand);
-        // The admission's first pass places the answer, where a controller
-        // gave one. A pair that waits for a slot is the gateway's own: every
-        // later pass runs the selection as it stood, and says that it asks
-        // the engine again.
+        // Only the first pass can use the controller's answer. At the
+        // queue head the gateway selects again under the first miss.
         let mut held = asked;
         let admitted = acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
             |(prefill, _, _): &PlacedPdPair| prefill,
             move |capacity| {
-                let inputs = inputs.at_run(&mut ran);
+                let inputs = inputs().at_run(&mut ran);
                 match held.take() {
                     Some((answer, stated)) => stage.placed_pd_pair_asked(
                         model, inputs, *wire, capacity, *demand, stated, answer,
@@ -1784,9 +1778,7 @@ impl WorkerSelectionStage {
                     }),
                 }
             },
-            // The prefill's worker goes on behind its load, and what its
-            // answer owes its send goes with that load. The dispatch makes
-            // the decode's guard from its answer.
+            // The count follows the prefill's load until dispatch.
             |(prefill, decode, runtime)| {
                 let (prefill, unsent, count) = prefill.unsent();
                 ((prefill, decode, runtime), unsent, count)
@@ -1796,7 +1788,7 @@ impl WorkerSelectionStage {
         admitted.map_err(|error| {
             // A pair an admission holds is judged by nobody here: its
             // route reads the hold, and sends no word of this answer.
-            if inputs.hold.is_some_and(placement::RequestHold::waits) {
+            if inputs().hold.is_some_and(placement::RequestHold::waits) {
                 return placement::decision_failed(model_id);
             }
             Self::acquire_failure(model_id, error, |failure| {
@@ -1896,10 +1888,10 @@ impl WorkerSelectionStage {
     /// a classic pair does at the pair stage ([`Self::pair_decider`]). A
     /// classic request pinned to a wire reads the cell and nothing more of
     /// who decides.
-    async fn admit_encode_prefill_decode_workers(
+    async fn admit_encode_prefill_decode_workers<'a>(
         &self,
         model_id: &str,
-        inputs: PlacementInputs<'_>,
+        inputs: impl Fn() -> PlacementInputs<'a> + Send + Sync,
         sticky_key: Option<&str>,
         encode_item_hashes: &[Vec<u8>],
         demand: EpdDemands,
@@ -1909,13 +1901,13 @@ impl WorkerSelectionStage {
         // the ask borrows it.
         let decider;
         let mut answer = None;
-        // A selection made again behind a wait for a slot says so.
+        // The ask and each pass through admission share the first miss.
         let mut ran = placement::Runs::default();
         let own = placement::OwnPlacer(self.policy_registry.engine());
         if demand.wire.is_none() || own.0.is_some() {
             decider = own.decider(&self.policy_registry);
             if let placement::Decider::Controller(asking) = &decider {
-                let asked = inputs.at_ask(&ran);
+                let asked = inputs().at_ask(&ran);
                 let ask = if encode_item_hashes.is_empty() {
                     let stated = stated().stated;
                     self.ask_pd_pair(asking, model_id, asked, demand.wire, stated)
@@ -1935,7 +1927,7 @@ impl WorkerSelectionStage {
             |capacity| {
                 self.placed_encode_prefill_decode_workers(
                     model_id,
-                    inputs.at_run(&mut ran),
+                    inputs().at_run(&mut ran),
                     encode_item_hashes,
                     demand,
                     capacity,
@@ -1943,9 +1935,6 @@ impl WorkerSelectionStage {
                     answer.take(),
                 )
             },
-            // As for a PD pair: what the prefill's answer owes its send goes
-            // with its load, and the dispatch makes the decode's guard from
-            // its answer.
             |(assignments, prefill, decode, runtime)| {
                 let (prefill, unsent, count) = prefill.unsent();
                 ((assignments, prefill, decode, runtime), unsent, count)
@@ -2758,7 +2747,7 @@ impl WorkerSelectionStage {
     /// the retry path: a drained pinned pool must not answer 404 just because
     /// other runtimes still serve the model.
     /// `media` are the request's media demands: a role with candidates but
-    /// none meeting them is a capability verdict ([`Self::media_failure`]).
+    /// none meeting them is a capability verdict ([`Self::media_failure_scoped`]).
     fn selection_failure(
         &self,
         model_id: &str,
@@ -3486,7 +3475,7 @@ impl WorkerSelectionStage {
 
     /// The placement's verdict for a failed pair, unless the failing role's
     /// pool explains it by the request's media, narrowed as
-    /// [`Self::media_failure`] narrows a pool: no worker of the role
+    /// [`Self::media_failure_scoped`] narrows a pool: no worker of the role
     /// processes references, none of those that do is on the side of the
     /// plan's pipeline pin, or none of those applies the per-item hints the
     /// references carry. Each is the request's own 400, as the regular path
@@ -4061,8 +4050,8 @@ impl WorkerSelectionStage {
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
-        // Every ask below shares the first one's miss: the ask that places
-        // is counted under it.
+        // A retry carries the first miss to the send. A pair selected
+        // only to diagnose an encoder failure never reaches that send.
         let local = OnceLock::new();
         let inputs = PlacementInputs {
             missed: Some(inputs.missed.unwrap_or(&local)),
@@ -5248,7 +5237,7 @@ impl SelectionBench {
         };
         let admitted = self.stage.admit_encode_prefill_decode_workers(
             &self.model,
-            PlacementInputs::default(),
+            PlacementInputs::default,
             None,
             items,
             demand,
@@ -5474,7 +5463,7 @@ mod tests {
         let ((prefill, selected_decode, _), guard) = stage
             .admit_pd_pair(
                 model_id,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 None,
                 MediaDemands::NONE,
@@ -5536,7 +5525,7 @@ mod tests {
                 stage
                     .admit_pd_pair(
                         model_id,
-                        inputs,
+                        || inputs,
                         None,
                         None,
                         MediaDemands::NONE,
@@ -5603,7 +5592,7 @@ mod tests {
         let response = stage
             .admit_pd_pair(
                 model_id,
-                inputs,
+                || inputs,
                 None,
                 None,
                 MediaDemands::NONE,
@@ -10672,7 +10661,7 @@ mod tests {
         let ((encoders, prefill, decode, _), _ahead) = stage
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &item,
                 demand(true),
@@ -10798,7 +10787,7 @@ mod tests {
         let refusal = stage
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &[vec![1]],
                 demand,
@@ -10817,7 +10806,7 @@ mod tests {
         assert_eq!(retry_after(&refusal), None);
         assert_eq!(
             placement::refusal_reason(&refusal),
-            Some("the policy spec in force binds no encode plan for model 'epd-unbound'")
+            Some("the policy spec in force binds no encode plan for model 'epd-unbound'. Where an epd binding of the model stands behind a single binding that matches it, write the epd binding first")
         );
         // The stage's entry point reports it: under the case's own
         // allowance here.
@@ -10962,7 +10951,7 @@ mod tests {
         let refusal = stage
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &[vec![1]],
                 demand(true),
@@ -11089,7 +11078,7 @@ mod tests {
         let refusal = stage
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &[vec![1]],
                 demand(true),
@@ -11197,7 +11186,7 @@ mod tests {
             let refusal = alone
                 .admit_encode_prefill_decode_workers(
                     model,
-                    PlacementInputs::default(),
+                    PlacementInputs::default,
                     None,
                     &[vec![1]],
                     demand,
@@ -11527,7 +11516,7 @@ mod tests {
             let refusal = stage
                 .admit_encode_prefill_decode_workers(
                     model,
-                    inputs,
+                    || inputs,
                     None,
                     &[vec![1]],
                     one_image(false),
@@ -11728,7 +11717,7 @@ mod tests {
                 let refusal = stage
                     .admit_encode_prefill_decode_workers(
                         model,
-                        inputs,
+                        || inputs,
                         None,
                         &[vec![1]],
                         asks(),
@@ -11937,7 +11926,7 @@ mod tests {
         let refusal = stage(false)
             .admit_encode_prefill_decode_workers(
                 model,
-                inputs,
+                || inputs,
                 None,
                 &[vec![1]],
                 one_image(false),
@@ -12052,7 +12041,7 @@ mod tests {
             let refusal = stage
                 .admit_encode_prefill_decode_workers(
                     model,
-                    PlacementInputs::default(),
+                    PlacementInputs::default,
                     None,
                     items,
                     demand(true),
@@ -12606,7 +12595,7 @@ mod tests {
         let refusal = stage(true, false)
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &[vec![1]],
                 one_image(false),
@@ -12859,7 +12848,7 @@ mod tests {
             let refusal = doubted_pair_stage(model, engine, false)
                 .admit_encode_prefill_decode_workers(
                     model,
-                    PlacementInputs::default(),
+                    PlacementInputs::default,
                     None,
                     &[vec![1]],
                     image_for_a_seeing_decode(),
@@ -12915,7 +12904,7 @@ mod tests {
         let refusal = stage
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &[vec![1]],
                 image_for_a_seeing_decode(),
@@ -13073,7 +13062,7 @@ mod tests {
                 let refusal = stage(engine)
                     .admit_encode_prefill_decode_workers(
                         model,
-                        inputs,
+                        || inputs,
                         None,
                         &[vec![1]],
                         image_reference(true),
@@ -13247,7 +13236,7 @@ mod tests {
                     let admitted = stage
                         .admit_encode_prefill_decode_workers(
                             model,
-                            PlacementInputs::default(),
+                            PlacementInputs::default,
                             None,
                             &[vec![1]],
                             demand,
@@ -14787,7 +14776,7 @@ mod tests {
                 let admitted = stage
                     .admit_encode_prefill_decode_workers(
                         model,
-                        PlacementInputs::default(),
+                        PlacementInputs::default,
                         None,
                         &[vec![item]],
                         demand,
@@ -14888,7 +14877,7 @@ mod tests {
                 let refusal = stage
                     .admit_encode_prefill_decode_workers(
                         model,
-                        PlacementInputs::default(),
+                        PlacementInputs::default,
                         None,
                         &[vec![1]],
                         demand,
@@ -21006,7 +20995,7 @@ mod tests {
         assert!(!is_retryable_response(&refused));
         assert_eq!(
             placement::refusal_reason(&refused),
-            Some("the policy spec in force binds no pair plan for model 'test-model'")
+            Some("the policy spec in force binds no pair plan for model 'test-model'. Where a pair's binding of the model stands behind a single binding that matches it, write the pair's binding first")
         );
         assert!(
             refused.extensions().get::<ReportedRefusal>().is_some(),
@@ -21477,9 +21466,8 @@ mod tests {
     }
 
     /// The stage's `execute` future lives unboxed inside the pipeline's
-    /// ingress future and is held to 2,112 bytes on 64-bit targets (1,744
-    /// when the bound was set; 2,096 once a pair's admission kept its first
-    /// run's miss, `placement::Runs`). It read 4,112 when the admission budget's
+    /// ingress future and is held to 2,048 bytes on 64-bit targets (1,744
+    /// when the bound was set). It read 4,112 when the admission budget's
     /// two async wrappers each kept the admission they had moved on (three
     /// copies of a 1.1 KB future); returned as futures they hold it once. A
     /// field that grows the future past the bound needs its own read. A
@@ -21496,7 +21484,7 @@ mod tests {
         let mut ctx = prepared_ctx(registry, None);
         let future = size_of_val(&stage.execute(&mut ctx));
         assert!(
-            (17..=2112).contains(&future),
+            (17..=2048).contains(&future),
             "the stage's execute future is {future} bytes"
         );
     }

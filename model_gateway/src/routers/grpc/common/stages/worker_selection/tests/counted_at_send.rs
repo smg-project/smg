@@ -673,6 +673,7 @@ async fn an_encode_request_its_second_ask_places_counts_once_under_no_session() 
     let (keeper, _unserved) = under_no_session(&stage);
     let placed = asked_and_placed(&stage, model).await;
     let (_, prefill, _, _) = placed.unwrap_or_else(|_| panic!("the second ask places it"));
+    assert_eq!(counted(&stage), 0, "the second ask has sent nothing");
     prefill.take_count().count();
     assert_eq!(counted(&stage), 1);
     keeper.stop().await;
@@ -697,7 +698,7 @@ async fn a_refused_encode_request_counts_nothing_under_no_session() {
     );
     let (keeper, _unserved) = under_no_session(&stage);
     let refused = asked_and_placed(&stage, model).await;
-    assert!(refused.is_err(), "no encoder takes the item");
+    assert!(matches!(refused, Err(EpdSelectionFailure::Unavailable)));
     assert!(!page_of(&stage).contains(FAMILY), "{}", page_of(&stage));
     keeper.stop().await;
 }

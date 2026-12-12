@@ -5,6 +5,8 @@ mod by_estimate;
 mod by_request;
 pub(super) mod canary;
 mod decode_again;
+#[path = "pair/rule/figures.rs"]
+mod figures;
 mod issued;
 mod named;
 #[path = "pair/lent/no_block.rs"]
@@ -19,6 +21,8 @@ pub(super) mod rows;
 mod rule_cell;
 #[path = "pair/rule/ruled.rs"]
 mod ruled;
+#[path = "pair/rule/ruled_ring.rs"]
+mod ruled_ring;
 pub(super) mod trace_rows;
 #[path = "pair/lent/trees.rs"]
 mod trees;

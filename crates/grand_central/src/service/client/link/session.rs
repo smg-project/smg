@@ -70,10 +70,9 @@ pub(super) struct Shared {
     dialing: AsyncMutex<()>,
     // The document the controller pushed last, for the link's holder.
     spec: watch::Sender<Option<Arc<SpecPush>>>,
-    // The count of gateways that a frame of the controller stated last
-    // (`ControllerFrame.gateways`), for the reader of its pushes: 0 until
-    // one states a count, and 1 where no controller is to state one.
-    // Written under the state's lock (`Self::count`).
+    // The count of gateways a frame of the controller stated last (`ControllerFrame.gateways`):
+    // 0 until one states a count, and 1 where no controller is to state one. Written under
+    // the state's lock (`Self::count`).
     gateways: watch::Sender<u32>,
     // Whether the host turned the saying of its breaker vetoes on
     // (`Link::say_breaker_vetoes`). It is never turned off.
@@ -210,19 +209,11 @@ impl Shared {
         self.gateways.subscribe()
     }
 
-    /// Keeps the count of gateways that a frame states
-    /// (`ControllerFrame.gateways`), and says whether that moved the count
-    /// the link holds. One that states 0, or no count at all, leaves the
-    /// count before standing, and one that states the same count wakes no
-    /// reader. The caller holds the state's lock, and read the frame's
-    /// term at or above the floor: the counts are kept in their frames'
-    /// order, and none of a session that the link let go, nor of a frame
-    /// under a term below the floor.
-    ///
-    /// A count of one is kept here too where no controller is to state a
-    /// count ([`Self::welcomed`], [`Self::alone`]): the reader of the
-    /// pushes then has its engine take the whole of each limit, as one
-    /// host alone. A count that a later frame states takes its place.
+    /// Keeps the count of gateways a frame states (`ControllerFrame.gateways`), and says whether
+    /// that moved the count the link holds. A 0, or no count at all, leaves the count before
+    /// standing, and the same count wakes no reader. The caller holds the state's lock and read
+    /// the frame's term at or above the floor: counts are kept in frame order, none of a session
+    /// let go. [`Self::welcomed`] and [`Self::alone`] keep 1 where no controller is to state one.
     fn count(&self, gateways: Option<u32>) -> bool {
         gateways
             .filter(|&gateways| gateways != 0)
@@ -232,14 +223,11 @@ impl Shared {
             })
     }
 
-    /// One grace period passed behind the end of the session that
-    /// `welcome` opened, which left the link with no count. Where no
-    /// session started since and the link holds none still, no controller
-    /// in reach stated one: the link holds one host and says so in one
-    /// line. Nothing where a later session started: its controller's
-    /// count is awaited, or its own word made the link one host already.
-    /// Nothing either where a welcome stated a count since, though its
-    /// session never started ([`Self::welcomed`]): that count stands.
+    /// One grace period passed behind the end of the session that `welcome` opened, which left
+    /// the link with no count. Where no session started since and the link holds none still, no
+    /// controller in reach stated one: the link keeps a count of 1 and says so in one line.
+    /// Nothing where a later session started (its count is awaited, or 1 already), or where a
+    /// welcome stated a count since though its session never started ([`Self::welcomed`]).
     fn alone(&self, welcome: &Arc<Welcome>) {
         let state = self.state.lock();
         // Read in a statement of its own: the count's writer takes the
@@ -288,12 +276,10 @@ impl Shared {
     /// floor never falls. The session stands once its welcome comes
     /// ([`Self::start`]).
     ///
-    /// On a link that says its breaker's vetoes itself
-    /// ([`Link::say_breaker_vetoes`]), the vetoes of the breaker's kind
-    /// leave the table here. Each was counted by the welcome of a session
-    /// that is let go, and the next welcome can name another gateway. So
-    /// the next hello lists none of them, and the controller lifts each
-    /// for the gateway it welcomes that session as.
+    /// On a link that says its breaker's vetoes itself ([`Link::say_breaker_vetoes`]), the
+    /// vetoes of the breaker's kind leave the table here: each was counted by the welcome of a
+    /// session that is let go, and the next welcome can name another gateway. So the next hello
+    /// lists none of them.
     ///
     /// [`Link::say_breaker_vetoes`]: super::Link::say_breaker_vetoes
     pub(super) fn seat(
@@ -376,24 +362,18 @@ impl Shared {
         })
     }
 
-    /// The welcome of the session `session` came under `term`, and its
-    /// envelope states `gateways` (`ControllerFrame.gateways`). What that
-    /// says of its controller's count is kept here, ahead of the decide
-    /// stream's open: a controller that welcomes a gateway and then
-    /// refuses that stream stated its count all the same, and the session
-    /// never starts ([`Self::start`]). Nothing is kept of a session that
-    /// a later one took the seat of, nor of a welcome under a term below
-    /// the floor. The welcome's term raises the floor, as the term of a
-    /// later frame does: the counts are kept in their terms' order.
+    /// The welcome of the session `session` came under `term`, and its envelope states
+    /// `gateways` (`ControllerFrame.gateways`). The count is kept here, ahead of the decide
+    /// stream's open: a controller that welcomes a gateway and then refuses that stream stated
+    /// its count all the same, and the session never starts ([`Self::start`]). Nothing is kept
+    /// of a session that a later one took the seat of, nor of a welcome under a term below the
+    /// floor. The welcome's term raises the floor, so counts are kept in their terms' order.
     ///
-    /// The envelope also says which controller the session's is. One that
-    /// states its count writes the field on every frame, 0 where it holds
-    /// none yet: the link awaits its count while the session stands,
-    /// however long. A welcome that states no count at all is of a build
-    /// before the field, whose controller states none ever: the link
-    /// holds one host from there, whatever count it held, and says so in
-    /// one line where that moved its count. A count that the controller
-    /// before it stated would stand for good under one that states none.
+    /// A controller that states its count writes the field on every frame, 0 where it holds
+    /// none yet: the link awaits its count while the session stands. A welcome with no count at
+    /// all is of a build before the field, which never states one: the link keeps a count of 1
+    /// from there, whatever count it held, and says so in one line where that moved its count.
+    /// Else a count the controller before it stated would stand for good.
     pub(super) fn welcomed(&self, session: u64, term: u64, gateways: Option<u32>) {
         let mut state = self.state.lock();
         if state.session != session || term < state.floor {
@@ -442,10 +422,8 @@ impl Shared {
             while let Some((made, frame)) = line.pop_front() {
                 let late = made.elapsed() >= grace;
                 let lease = ended(&frame);
-                // The line is no longer than half the session's queue, so
-                // only a queue whose stream is gone refuses. What it
-                // refuses waits for the next session with the rest, as a
-                // report made on this one does.
+                // The line is no longer than half the session's queue, so only a queue whose
+                // stream is gone refuses. What it refuses waits for the next session with the rest.
                 if let Err(refused) = open.reports.try_send(waited(frame, late)) {
                     line.push_front((made, refused.into_inner()));
                     state.line = mem::take(&mut line);
@@ -506,42 +484,18 @@ impl Shared {
         drop(open);
     }
 
-    /// The hello of the link's next session, and the pages behind it. The
-    /// hello states the generation the holder took last, and lists the
-    /// vetoes that stand with the time each has left. A veto whose end
-    /// passed leaves the table here.
-    ///
-    /// Where the session's controller reads pages ([`State::listed`]) the
-    /// hello counts the sides the link holds, a pair's lease as two, and
-    /// the pages list them:
-    /// [`PAGE_LEASES`] a page at most and a frame's bound as encoded. The
-    /// table is copied under the lock, and the frames are made outside it.
-    /// A side is listed dispatched where its `Dispatched` was reported, on
-    /// the worker that report named, and waiting on the first target of
-    /// its pick otherwise. A pair's decode that no call issued is listed
-    /// chosen, on the decode its first decision named.
-    ///
-    /// The hello counts the link's pins too ([`Pins`]), and pages of their
-    /// own list them behind the leases, [`PAGE_PINS`] a page at most. The
-    /// last page of all says so.
-    ///
-    /// The hello says whether it and its pages state all the link holds
-    /// (`Hello.resume`, the last word of [`State::listed`]): it says so
-    /// only where no request of the host has a ticket either. None waits
-    /// on one, and none was handed a queue that it has not placed. Behind
-    /// one that says so and counts nothing, its controller releases each
-    /// dispatched side it still holds of the gateway and drops each of
-    /// the gateway's tickets, those of an earlier process under the
-    /// gateway's name among them.
-    ///
-    /// The hello says that the link reads its counts
-    /// (`Hello.reads_counts`), always: its reader reads every frame of the
-    /// session. So its controller tells the session each count of gateways
-    /// that moves, whether or not it ever pushes a document.
-    ///
-    /// Each side and each pin states the key of its worker, where the
-    /// link's keys hold it ([`Keys`]): read under the keys' own lock,
-    /// behind the state's.
+    /// The hello of the link's next session, and the pages behind it. The hello states the
+    /// generation the holder took last and the vetoes that stand, each with its time left; a
+    /// veto whose end passed leaves the table here. Where the controller reads pages
+    /// ([`State::listed`]), the hello counts the sides (a pair's lease as two) and the pins
+    /// ([`Pins`]), and pages list them: sides first, [`PAGE_LEASES`] a page at most and within a
+    /// frame's bound as encoded, then pins, [`PAGE_PINS`] a page at most; the last says so. A side
+    /// states what [`Held::asserted`] says; a side or pin states its worker's key where [`Keys`]
+    /// holds it. `Hello.resume` is the last value of [`State::listed`]: behind one that sets it
+    /// and counts nothing, the controller releases each dispatched side it holds of the gateway
+    /// and drops the gateway's tickets. `Hello.reads_counts` is always set: the reader reads
+    /// every frame. The table is copied under the state's lock; the frames are made, and the
+    /// keys read under their own lock, after it is released.
     pub(super) fn hello(&self, gateway_id: &str, floor: u64, offered: u32) -> Vec<GatewayFrame> {
         let now = Instant::now();
         let (generation, vetoes, (held, mut pins, states_all)) = {
@@ -673,11 +627,9 @@ impl Shared {
             for_micros,
             clear: for_micros == 0,
         });
-        // The seated session's queue leaves behind its hello, so a veto
-        // said ahead of the welcome is lost by neither. That queue keeps
-        // the line's room free: the session's start sends the reports that
-        // waited first, and counts on that room. A veto waits for no
-        // session: the next hello lists what stands.
+        // The seated session's queue leaves behind its hello, so a veto said ahead of the welcome
+        // is lost by neither. That queue keeps the line's room free for the reports its start
+        // sends first. A veto waits for no session: the next hello lists what stands.
         let (queue, spare) = match (state.open.as_ref(), state.seated.as_ref()) {
             (Some(open), _) => (&open.reports, 0),
             (None, Some(seated)) => (&seated.reports, LINE),
@@ -839,15 +791,10 @@ impl Shared {
         })
     }
 
-    /// Registers the ask of `request` under `deadline` and queues its
-    /// frame. It answers the session the ask went out on, its id and the
-    /// end its answer comes to. An asker's record keeps the three under
-    /// its own hold of this state ([`Pending`]): a borrow for an ask that
-    /// waits inside its call, and a count of the state for one that
-    /// outlives the call ([`Kept`]). So one body registers an ask under
-    /// either hold.
-    ///
-    /// [`Kept`]: super::Kept
+    /// Registers the ask of `request` under `deadline` and queues its frame. It answers the
+    /// session the ask went out on, its id and the end its answer comes to, which
+    /// [`Self::begin`] and [`Self::begin_kept`] keep in a [`Pending`] under either hold of this
+    /// state.
     fn queued(
         &self,
         mut request: DecideRequest,
@@ -858,11 +805,9 @@ impl Shared {
         let state = &mut *state;
         let protocol = state.welcome.protocol;
         let open = state.open.as_mut().ok_or(DecisionUnavailable::Ended)?;
-        // A controller on a protocol that reads no demand would decide the
-        // request among the workers its demand rules out: it is sent none.
-        // Neither is one whose welcome chose a version the hello did not
-        // offer. Read under the lock the ask is queued under, so the welcome
-        // is the one of the session that takes the frame.
+        // A controller whose protocol reads no demand would decide among the workers the demand
+        // rules out: it is sent none, nor is one whose welcome chose a version the hello did not
+        // offer. Read under the lock the ask is queued under: the welcome is the frame's session's.
         if !reads_demands(protocol) && states_demand(&request) {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange("demands")));
         }
@@ -871,10 +816,9 @@ impl Shared {
         if !reads_demands(protocol) && request.decode_of.is_some() {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange("decode_of")));
         }
-        // A controller on a protocol that reads no named profile holds no
-        // document that lets a request name one: it decides the request by
-        // its binding's profile, as it would with the field unread. The
-        // name leaves the frame, which only shrinks under its fitted size.
+        // A controller on a protocol that reads no named profile holds no spec that lets a
+        // request name one: it decides by the binding's profile, as it would with the field
+        // unread. The name leaves the frame, which only shrinks under its fitted size.
         if !reads_names(protocol) {
             request.named_profile.clear();
         }
@@ -968,11 +912,9 @@ impl Shared {
                     break;
                 }
             }
-            // The session is over. The reader that was handed its welcome
-            // stays one grace period more where that end left the link
-            // with no count and no later session: a controller in reach
-            // welcomes the link by then ([`Self::alone`]). It holds no
-            // link meanwhile.
+            // The session is over. The reader handed its welcome stays one grace period more
+            // where that end left the link with no count and no later session: a controller in
+            // reach welcomes the link by then ([`Self::alone`]). It holds no link meanwhile.
             let Some(welcome) = welcome else {
                 return;
             };
@@ -1001,10 +943,9 @@ impl Shared {
             Self::end(state, session, Error::BelowFloor { term, floor });
             return;
         }
-        // The count of gateways that the frame's envelope states, whatever
-        // member it states, and where it states none: a controller tells a
-        // count that moved in such a frame. A build that knows no count
-        // states none at all, and a replica that does not lead states 0.
+        // The count the envelope states, whatever member the frame states, and where it states
+        // none: a controller tells a count that moved in such a frame. A build that knows no
+        // count states none at all, and a replica that does not lead states 0.
         self.count(frame.gateways);
         match frame.frame {
             Some(controller_frame::Frame::NotLeader(told)) => {
@@ -1017,10 +958,9 @@ impl Shared {
                 drop(state);
                 drop(before);
             }
-            // The turns of tickets this host holds. A turn the link has no
-            // room to keep ends the session, as a full report queue does.
-            // The next session is told every turn that stands again, so
-            // the turns kept here go with this one.
+            // A turn of a ticket the link has no room to keep ends the session, as a full report
+            // queue does. The next session is told every turn that stands again, so the turns
+            // kept here go with this one.
             Some(controller_frame::Frame::Turns(turns)) => {
                 let now = Instant::now();
                 if !turns.tickets.into_iter().all(|id| state.turn(id, now)) {
@@ -1028,17 +968,9 @@ impl Shared {
                     Self::end(state, session, Error::FrameQueueFull);
                 }
             }
-            // The lease of a request that its controller puts out. The
-            // frame goes on a session of any version: a build that reads
-            // none of it drops it with every frame it does not know. The
-            // mark of the wait that its host took is taken outside the
-            // lock: taking it wakes that wait. A lease the link holds no
-            // more is named in vain, and so is one whose host took no
-            // wait: nothing is told, and no frame answers. A pair's lease
-            // is found by whichever of its two sides still stands. The end
-            // of the lease may leave the link between the read of the mark
-            // and the swap: that end ended the mark, and the swap takes
-            // nothing.
+            // The put-out lease's wait is woken outside the lock. A lease not held, or with no
+            // wait taken, is named in vain: no frame answers. A pair's lease is found by either
+            // side that stands. An end racing the wake ended the mark, and the wake takes nothing.
             Some(controller_frame::Frame::Preempt(named)) => {
                 let wait = state.wait_of(named.lease_id);
                 drop(state);
@@ -1097,10 +1029,9 @@ impl Shared {
             }
         };
         let id = frame.request_id.as_slice();
-        // A lease its asker takes is held from here, for the next hello's
-        // pages: read ahead of the hand-over, entered behind it. An asker
-        // that leaves with no handle gives the lease back by a report,
-        // which takes the entry out.
+        // A lease its asker takes is held from here, for the next hello's pages: read ahead of
+        // the hand-over, entered behind it. An asker that leaves with no handle gives the lease
+        // back by a report, which takes the entry out.
         let held = match &answer {
             Answer::Decision(decision, _) => {
                 let asked = open.pending.get_key_value(id);
@@ -1108,10 +1039,9 @@ impl Shared {
             }
             Answer::Busy(_) => None,
         };
-        // A queue bears no lease, and its ticket is its asker's from here
-        // all the same: read ahead of the hand-over, entered behind it. A
-        // hello made ahead of the asker's own word of the ticket counts it
-        // so, and does not say that the link holds nothing.
+        // A queue's ticket is its asker's from here all the same: read ahead of the hand-over,
+        // entered behind it. A hello made ahead of the asker's own word of the ticket does not
+        // say that the link holds nothing.
         let queued = match &answer {
             Answer::Decision(decision, _) => queued_under(decision),
             Answer::Busy(_) => None,
@@ -1159,11 +1089,9 @@ impl Shared {
             });
             self.report(frame);
         }
-        // A queue bears no lease: its ticket is given up by name where no
-        // request of this host waits on it ([`Link::waited_on`]). A ticket
-        // on file here is its request's still, which asks again with it.
-        // The link lets the ticket go, as where its host gives one up: a
-        // turn that crosses the word takes no place among the turns kept.
+        // A queue's ticket is given up by name where no request of this host waits on it; a
+        // ticket on file here is still its request's, which asks again with it. Letting it go
+        // first keeps a turn that crosses the release out of the turns kept.
         if let Some(decision::Outcome::Queue(queue)) = &decision.outcome {
             let ticket = queue.ticket;
             if ticket != 0 && !self.waited_on(ticket) {

@@ -615,7 +615,7 @@ async fn select_held_of(
         stated
     };
     let admitted =
-        stage.admit_encode_prefill_decode_workers(MODEL, inputs, None, items, demand, pictured);
+        stage.admit_encode_prefill_decode_workers(MODEL, || inputs, None, items, demand, pictured);
     let mut admitted = std::pin::pin!(admitted);
     // The stage counts where it selects, behind its wait: each poll runs
     // under the case's own recorder.
@@ -2228,10 +2228,7 @@ async fn one_turn(stage: &WorkerSelectionStage, app: &AppContext) -> (RequestCon
     (ctx, placed)
 }
 
-/// Says the sends of the request a stage placed in `ctx`, as the dispatch
-/// behind the stage says them: a pair's prefill where it goes out, then the
-/// request's guards, a single request's or the decode's. What it answers
-/// holds those sends.
+/// Holds the prefill and then the single worker's or decode's load as dispatch would.
 fn say_sent(ctx: &mut RequestContext) -> (Option<PrefillLoadGuard>, LoadGuards) {
     let ahead = ctx.state.pd_prefill_guard.take();
     let prefill = ahead.map(|ahead| ahead.sent().0);

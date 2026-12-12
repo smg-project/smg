@@ -52,6 +52,7 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("turn-tenant-fair", Some("plain")),
             ("eviction", None),
             ("sessions", None),
+            ("sessions-no-key", None),
             ("sessions-first", None),
         ]
     );

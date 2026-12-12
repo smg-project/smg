@@ -1,76 +1,28 @@
-//! A document's named signals, read beside the load snapshot.
+//! A spec's named signals, made into cells for the decisions whose profiles read them.
 //!
-//! A document can declare named values of a worker's load report
-//! ([`SignalSpec`](crate::document::spec::SignalSpec)), and a stage can read
-//! one for each worker it is asked about
-//! ([`SignalColumn::read`](crate::load::SignalColumn::read)). The stage reads
-//! them in the request's facts
-//! ([`RequestFacts::signal_cells`](crate::engine::RequestFacts::signal_cells)).
+//! A spec declares named values of a worker's load report
+//! ([`SignalSpec`](crate::document::spec::SignalSpec)); a stage reads one for each worker
+//! ([`SignalColumn::read`](crate::load::SignalColumn::read)) from the request's facts
+//! ([`RequestFacts::signal_cells`](crate::engine::RequestFacts::signal_cells)). The engine
+//! makes them from the decision's load snapshot where a list's reports are converted
+//! ([`PoolRecords::cells`](crate::engine::records::PoolRecords::cells)); cells a caller put on a request are not read.
 //!
-//! The engine makes those cells itself. A worker's report stands in the load
-//! snapshot a decision holds, the one its request gives or the one the
-//! engine's own task keeps, and the named values are part of that report.
-//! So a list's cells are made where its load reports are converted: once a
-//! snapshot a list ([`PoolRecords::cells`]). A host hands its load channel
-//! and nothing more, and cells a caller put on a request are not read.
+//! Who is lent them: a single request whose profile reads a signal ([`decide`]); each side
+//! of a pair whose profile reads one, from that side's own list ([`sides`]); an encode
+//! request decided as its pair, as a pair; one decided over its three lists, as a pair plus
+//! its encoders' list's ([`three`]), whose encode side runs under its pair's binding, whatever
+//! binding covers the encode phase first, and the encoders' list answers by that binding's
+//! encode profile ([`Engine::needs_for`](crate::engine::framework::Engine::needs_for)).
 //!
-//! **Who is lent them.** A single request whose profile reads a signal
-//! ([`decide`]), and each side of a pair whose profile reads one: the
-//! prefill side its prefill list's cells, the decode side its decode
-//! list's ([`sides`]). An encode request decided over its three lists is
-//! lent the same for the two sides of its pair, and its encode side its
-//! encoder list's cells ([`three`]). That side runs under its pair's
-//! binding, whatever binding covers the encode phase first, and the
-//! encoders' list answers by that binding's encode profile
-//! ([`Engine::needs_for`](crate::engine::framework::Engine::needs_for)).
-//! Decided as its pair, over the pair's two lists, it is lent what a pair
-//! is.
-//!
-//! **What a value is.** The cells hold what the snapshot's reports state,
-//! and nothing of an earlier snapshot. A worker with no report, a name its
-//! report leaves out, a value under another unit than the document's and a
-//! value out of range all read as no value. A value ends by its signal's
-//! maximum age, counted from its own sample: the report's sample instant
-//! as the snapshot states it, less the age the report states for the
-//! value. That instant is the one the worker's load row is dated by. For a
-//! polled answer it is the instant the load monitor read the answer.
-//!
-//! **A worker that pushes its load.** Such a worker's report holds the named
-//! values of its last record alone, and a snapshot takes the report once a
-//! publication. So its value is read in the snapshots behind a record that
-//! stated it, and reads as no value behind a record that left it out. A
-//! polled worker's every answer states its values whole, and is read so.
-//!
-//! The two fixed token counts are the report's to keep. Behind a record
-//! that leaves one out, a report of one rank offers the count as it was
+//! What a value is: unit and range at [`SignalColumn::write`](crate::load::SignalColumn::write),
+//! ranks and age at [`signal_values`](crate::load::signal_values), a missing or partial report
+//! at [`PoolRecords::write_cells`](crate::engine::records::PoolRecords::write_cells), maximum age
+//! at [`SignalColumn::read`](crate::load::SignalColumn::read); the cells hold nothing of an
+//! earlier snapshot.
+//! A pushing worker's report holds its last record's named values alone, so a value reads as
+//! none behind a record that left it out; but a one-rank report offers a fixed token count as
 //! last stated, as old as that statement
-//! ([`SchedulerLoadSnapshot::named_values`]): it is read until its signal's
-//! maximum age, as any value is. A signal that declares none reads it
-//! until a record states the count again.
-//!
-//! [`SchedulerLoadSnapshot::named_values`]: smg_worker::worker::SchedulerLoadSnapshot::named_values
-//!
-//! **A worker object that stands for several ranks.** Its report lists
-//! each rank at that rank's latest record, and each rank's entry states its
-//! own sample instant
-//! ([`SchedulerLoadSnapshot::sampled_at`](smg_worker::worker::SchedulerLoadSnapshot::sampled_at)).
-//! The engine reads one value a name of such a report: its ranks' values
-//! made one as the signal declares across ranks, under the oldest sample
-//! among them. A rank that stopped reporting keeps its last values under
-//! its own last sample, so the signal's maximum age ends the worker's
-//! value there, whatever its other ranks report. The report is read where
-//! it lists as many ranks as the object's registration states it stands
-//! for: its width, with no rank of its own. A worker's pushed report counts
-//! the rows it holds, so the object's word is what says a rank is still to
-//! report. A report of several ranks is read of no other object, and a
-//! report that lists fewer ranks than it counts gives no value: the ranks
-//! it leaves out state nothing. A report of one rank is read as the
-//! worker's whole, so the first record of an object of several ranks
-//! stands for it until a second rank's record. Where each rank is a row of
-//! the list, a worker object of its own, the row's report holds its rank
-//! alone: each rank's row reads its own values, however they arrive.
-//!
-//! [`PoolRecords::cells`]: crate::engine::records::PoolRecords::cells
+//! ([`SchedulerLoadSnapshot::named_values`](smg_worker::worker::SchedulerLoadSnapshot::named_values)).
 
 use std::{sync::Arc, time::Instant};
 
@@ -112,17 +64,14 @@ impl PoolMembers {
         self.ahead_of(spec, model, phase).0
     }
 
-    /// Whether a made single request of `phase` for `model` is asked a
-    /// word ahead of its decision ([`decide`]): its profile reads a named
-    /// signal ([`Self::reads_signal`]), a binding the model's requests
-    /// can take holds its workers to labels
-    /// ([`Engine::holds_labels_for`]), or one names an admission that is
-    /// on ([`Engine::admits_for`]). Where a fact of the request chooses
-    /// among the model's bindings, every request of the model is asked:
-    /// which binding is the request's own is the labels' road's to find
-    /// ([`binding_labels::decide`]). A model no labelled binding can take
-    /// is asked nothing, under a labelled document too. Found once a list
-    /// beside the signal's word, and read as that word is.
+    /// Whether a made single request of `phase` for `model` is asked a word ahead
+    /// of its decision ([`decide`]): its profile reads a named signal
+    /// ([`Self::reads_signal`]), a binding the model's requests can take holds its
+    /// workers to labels ([`Engine::holds_labels_for`]), or one names an admission
+    /// that is on ([`Engine::admits_for`]). Where a fact of the request chooses among
+    /// the model's bindings, every request of the model is asked, and the labels'
+    /// road finds its binding ([`binding_labels::decide`]). A model no labelled
+    /// binding can take is not asked for labels, under a labelled spec too.
     ///
     /// [`Engine::holds_labels_for`]: crate::engine::Engine::holds_labels_for
     /// [`Engine::admits_for`]: crate::engine::Engine::admits_for
@@ -145,12 +94,8 @@ impl PoolMembers {
     /// The list's three words for a decision of `phase` for `model`:
     /// [`Self::reads_signal`], [`Self::asks_ahead`], then
     /// [`Self::admits_ahead`]. The list's cell keeps them for the model and
-    /// the phase it was first asked for.
-    ///
-    /// The cell is read first, with nothing made for a first asking
-    /// ([`Self::ahead_first`]). Made ahead of the read, the closures of
-    /// that asking were written to the stack at every call: 7 to 14
-    /// instructions a single request asked ahead, counted with Callgrind.
+    /// phase it was first asked for. The cell is read before anything is made
+    /// for a first asking ([`Self::ahead_first`]), which would cost every call.
     #[inline]
     fn ahead_of(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool, bool) {
         match self.ahead.get() {
@@ -176,15 +121,11 @@ impl PoolMembers {
     }
 }
 
-/// The three words of a list ([`PoolMembers::ahead_of`]) as the document
-/// says them for `model` at `phase`: whether a decision reads a named
-/// signal, whether a made single request is asked a word ahead, and whether
-/// a binding the model's requests can take names an admission that is on.
-///
-/// Out of line and cold: a list asks it once, and a request of another
-/// model or phase than the list's first asks it by itself. In line, the
-/// word of an admission kept one register more on the road that reads the
-/// list's cell: three instructions a decision, counted with Callgrind.
+/// The three words of a list ([`PoolMembers::ahead_of`]) as the spec says
+/// them for `model` at `phase`. Out of line and cold: a list asks it once,
+/// and a request of another model or phase than the list's first asks it by
+/// itself; in line, the admission's word held one register more on the road
+/// that reads the list's cell.
 #[cold]
 #[inline(never)]
 fn ahead_found(spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool, bool) {
@@ -207,39 +148,17 @@ pub(super) trait Maker: RequestMaker {}
 impl<M: RequestMaker> Maker for M {}
 
 /// One made single request's decision where it is asked a word ahead
-/// ([`PoolMembers::asks_ahead`]). Under a document a binding of which
-/// holds its workers to labels it is the labels' road's
-/// ([`binding_labels::decide`]). Under any other the request's profile
-/// reads a named signal, and it is decided with its list's signal cells in
-/// its facts ([`lend`]).
+/// ([`PoolMembers::asks_ahead`]). Under a spec that holds a binding's workers
+/// to labels or turns an admission on, the labels' road decides it
+/// ([`binding_labels::decide`]), with its cells where its profile reads a
+/// signal. Under any other its profile reads a signal, and [`lend`] decides it.
 ///
-/// Under a document that turns an admission on, the request is judged
-/// here first ([`admitted::judge`]), and then decided by the labels' road,
-/// which decides a request whose binding lists no label as it stands, with
-/// its cells where its profile reads a signal. A request that a limit of
-/// its admission refuses is shed ahead of both, and decided no further
-/// ([`admitted::charge`]). A request held by an
-/// admission that keeps a booking is answered or decided by the hold
-/// ([`hold::single`]), behind the judge's answer. So the decision every
-/// other request takes holds no instruction of an admission. A document of
-/// signals alone pays the one test it paid, of the word that says either
-/// ([`InForce::labels_road`](super::document::InForce)), and a document
-/// of labels one more behind it.
-///
-/// Out of line: a document that reads no signal and holds no binding to
-/// labels pays one test for the two, in the function that decides a made
-/// single request. Under a document that holds no binding to labels, a
-/// request whose profile reads no signal is not decided here
-/// ([`PoolMembers::reads_signal`]): it is decided as its maker made it,
-/// and no stage of it holds a signal's column. One whose profile reads a
-/// signal pays the labels' test, this function's first.
-///
-/// `maker` is the request's own, taken as a trait object, so this function
-/// is compiled once for each kind of asker ([`Maker`]). `late` is handed
-/// on with it ([`Loaded::decide_into`]). `asker` is for the limits' step
-/// and the hold alone: a controller's word of the ask ([`hold::Asker`]),
-/// or a host's own value of no size ([`hold::NoAsker`]), for which its
-/// call passes no word.
+/// Under an admission, at a call's first ask, the request is charged where a
+/// limit is stated (one a limit refuses is shed, [`admitted::charge`]), then
+/// judged ([`admitted::judge`]); one held by an admission that keeps a booking
+/// goes to the hold ([`hold::single`]). Under a limit of tokens a first ask, and
+/// a host's later ask, take [`settling`] instead. `asker` (a controller's
+/// [`hold::Asker`], or a host's [`hold::NoAsker`]) is for the limits and the hold.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -261,18 +180,13 @@ pub(super) fn decide<'a, 'k>(
             // A call that decides again decides the same request: it is
             // judged at the call's first ask, as a pair is.
             if super::made::first_ask(late) {
-                // The limits come ahead of the hold: the request is
-                // charged first where an admission states a limit, and one
-                // that a limit in `enforce` refuses leaves here with its
-                // shed.
+                // The limits come ahead of the hold: a request that a limit in
+                // `enforce` refuses leaves here with its shed.
                 let asker: Option<&hold::Asker> = asker.into();
                 if own.document.charges {
-                    // A limit of tokens keeps the word of its charge: the
-                    // request takes a road of its own, tested here, behind
-                    // the word that a limit stands at all. An ask that a
-                    // controller decides takes it too, with its asker's
-                    // word: the controller keeps the word of the charge
-                    // under the lease that it files.
+                    // A limit of tokens keeps the word of its charge, so the
+                    // request takes a road of its own; a controller's ask too,
+                    // and its controller keeps that word under the lease it files.
                     if own.document.settles {
                         return settling(
                             own, request, members, maker, late, asker, loads, now, said,
@@ -307,10 +221,9 @@ pub(super) fn decide<'a, 'k>(
                     );
                 }
             } else if own.document.settles {
-                // A later ask of a host's own call charges nothing and
-                // takes the word of the charge made again. A controller's
-                // entry hands no call's request: each of its asks is a
-                // first ask.
+                // A later ask of a host's own call charges nothing and takes
+                // the word of the charge made again. A controller's entry hands
+                // no call's request, so each of its asks is a first ask.
                 let asker: Option<&hold::Asker> = asker.into();
                 if asker.is_none() {
                     return settling(own, request, members, maker, late, None, loads, now, said);
@@ -326,17 +239,11 @@ pub(super) fn decide<'a, 'k>(
     )
 }
 
-/// The road of a request under a document that states a limit of tokens:
-/// [`decide_estimating`] for a host's own request where one of the
-/// document's limits states the budget of an input kind
+/// The road of a request under a spec that states a limit of tokens:
+/// [`decide_estimating`] for a host's own request where a limit states the
+/// budget of an input kind
 /// ([`InForce::limits_estimate`](super::document::InForce::limits_estimate)),
-/// and [`decide_settling`] otherwise. `asker` is what a controller says of
-/// an ask that it decides: such an ask takes [`decide_settling`] under any
-/// document, charged as there.
-///
-/// In line at [`decide`]'s two asks. A document whose limits state no
-/// input kind pays that one test, and a host's own request under one that
-/// states a kind runs no frame of the other road.
+/// else [`decide_settling`], which a controller's ask (`asker`) always takes.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -361,46 +268,19 @@ fn settling<'a>(
     decide_settling(own, request, members, maker, late, asker, loads, now, said)
 }
 
-/// [`decide`] under a document that states a limit of tokens, for each ask
-/// of a made single request. Such a document turns
-/// an admission on, so each of its requests that is asked a word ahead
-/// takes the labels' road, and [`decide`] sends it here from its
-/// admission's arm: at a call's first ask behind the word that a limit
-/// stands, at a later ask behind the word that an admission is on. So a
-/// document that turns no admission on tests the word nowhere.
+/// [`decide`] under a spec that states a limit of tokens: the limits' step
+/// that keeps the word of the charge ([`admitted::charge_keeping`]), of the size
+/// the asker states or else the call's own, then [`behind_charge`]. `asker` is a controller's
+/// word of an ask it decides ([`hold::Asker`]), none for a host's own request.
 ///
-/// Ahead of the labels' road stand the limits' step that keeps the word
-/// of the charge ([`admitted::charge_keeping`]) and, at the call's first
-/// ask, the judge and the hold, as under any admission. A request whose
-/// word names a limit of tokens says so in `said` ([`Beside::Kept`]). The
-/// word of a host's own request is kept behind its pick, under its seed,
-/// with its booking where the hold booked its part
-/// ([`hold::single_charged`]) or alone
-/// ([`hold::charged`]), as behind a booking of load limits that read the tokens
-/// left to prefill. The pass that issues the decision issues that pick
-/// a lease whatever else the document hears of one, and the lease's end
-/// trues the limits up by the word. Every other request keeps nothing and
-/// takes the lease its document gives it: one whose admission states no
-/// limit of tokens, one whose binding names no admission, and one that no
-/// limit of tokens took.
-///
-/// `asker` is what a controller says of an ask that it decides
-/// ([`hold::Asker`]), and none for a request of a host's own process. The
-/// limits' step charges the size that the asker states and reads its
-/// ticket, and the hold takes its word. The word of such a request's
-/// charge is kept under no seed: it waits with the thread that decides
-/// the request ([`hold::charged_unfiled`], [`left`]). That thread's filing
-/// keeps it under the lease that it files, and that lease's end trues the
-/// limits up there. So two of a controller's requests that state one seed
-/// never share a word, whichever of them is filed first.
-///
-/// A later ask of a call and a retry charge nothing and take the word
-/// made again, so the request is trued up at the end of whichever of its
-/// decisions is sent. The charge's step says what each such word gives
-/// back: a retry's gives nothing ([`admitted::charge_keeping`]).
-///
-/// A function of its own, out of line: a document that states no limit of
-/// tokens runs none of it.
+/// # Invariants
+/// - A host's own request keeps its word under its pick's seed; the issuing pass
+///   leases that pick whatever else the spec says; the lease's end trues the limits up.
+/// - A controller's request keeps its word under no seed ([`left`]), so two of
+///   its requests that state one seed never share a word.
+/// - A later ask of a call and a retry charge nothing and take the word made
+///   again; a retry's gives nothing back ([`admitted::charge_keeping`]).
+/// - A request no limit of tokens took keeps nothing, and takes its spec's lease.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -431,13 +311,11 @@ fn decide_settling<'a>(
     )
 }
 
-/// [`decide_settling`] behind the limits' step: the judge and the hold at
-/// the call's first ask, the labels' road, and the word of the charge kept
-/// behind the request's pick, where it names a limit of tokens. `asker` is
-/// what a controller says of the ask, as [`decide_settling`] takes it: the
-/// word of such a request's charge waits with the deciding thread
-/// ([`left`]). In line at its two callers, each of which charged the
-/// request by a step of its own.
+/// [`decide_settling`] behind the limits' step: at a call's first ask the
+/// judge, and the hold for a request it holds ([`hold::single_charged`]);
+/// otherwise the labels' road. A word that names a limit of tokens is kept
+/// under a host's request's seed (in the hold's booking or by [`hold::charged`]),
+/// and [`left`] records it. Each caller charged the request by its own step.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -493,12 +371,10 @@ fn behind_charge<'a>(
     decision
 }
 
-/// Behind the decision of a request that a limit of tokens charged, as the
-/// road's last step. `said` says that the word of the charge is kept,
-/// beside what its shadow said there ([`Beside::Kept`]). A controller's
-/// request, which states its `asker`, leaves that word with the deciding
-/// thread ([`hold::charged_unfiled`]): the engine kept it under no seed,
-/// and the thread's filing keeps it under the lease that it files.
+/// The last step for a request a limit of tokens charged: `said` says the
+/// word of the charge is kept, beside what its shadow said ([`Beside::Kept`]).
+/// A controller's request (`asker` set) leaves that word with the deciding
+/// thread ([`hold::charged_unfiled`]), whose filing keeps it under its lease.
 fn left(
     said: &mut Option<Beside>,
     asker: Option<&hold::Asker>,
@@ -511,18 +387,11 @@ fn left(
     }
 }
 
-/// [`decide_settling`] under a document one of whose limits states the
-/// budget of an input kind
-/// ([`InForce::limits_estimate`](super::document::InForce::limits_estimate)).
-/// The limits' step first looks ([`admitted::charge_looking`]). A request
-/// that owes its charge inside its decision takes the road that charges it
-/// there, by the estimate of its cached part, with the hold's step behind
-/// the charge ([`hold::single_estimated`]). Every other request was
-/// charged by that step as under any document that states a limit of
-/// tokens, and is decided as there.
-///
-/// A function of its own, out of line: a document whose limits state no
-/// input kind pays one test for it, and runs none of it.
+/// [`decide_settling`] for a host's own request where a limit states the budget
+/// of an input kind. The limits' step first looks ([`admitted::charge_looking`]).
+/// A request that owes its charge inside its decision is charged there, by the
+/// estimate of its cached part, with the hold behind it ([`hold::single_estimated`]);
+/// every other was charged by that step and is decided as [`decide_settling`] does.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
@@ -554,27 +423,17 @@ fn decide_estimating<'a>(
 }
 
 /// One made single request's decision where its profile reads a named
-/// signal: the decision every made single request takes over its snapshot
-/// ([`Loaded::decide_with_loads`]), made over a copy of the request
-/// with its list's signal cells in its facts. The cells a caller put on the
-/// request are not read: under no snapshot the copy carries none.
+/// signal: [`Loaded::decide_with_loads`] over a copy of the request with its
+/// list's cells of `loads` in its facts. Cells a caller put on the request
+/// are not read: under no snapshot the copy carries none. The cells are held
+/// to the decision's end and are in the facts from its first read, so the
+/// keyed read and a shadow profile read them; a request the decision declines
+/// was lent them all the same. What the decision wrote goes back ([`hand_back`]).
 ///
-/// The cells are made of `loads`, the one snapshot the decision reads its
-/// records from, and held here to the decision's end: the copy borrows
-/// them, so it ends here too, and the request's entry issues by the
-/// request it made. The cells are in the copy's facts from the decision's
-/// first read. So the keyed read, which asks the profile's filters of a
-/// pin's worker, reads them, and so does a shadow profile behind the live
-/// one. A request the decision declines was lent them all the same.
-///
-/// `maker` is the request's own, handed on with the copy: where the
-/// request's host lends a tree or a placement map, the copy's decision asks
-/// it for the request's entry there. It is a trait object at both callers,
-/// so the copy's decision is no second caller of the decision a request
-/// with no cells takes: as one, it put that decision out of line for every
-/// request. In line at its two callers, each under its own name for the
-/// maker ([`Maker`]). `stepped` is the road's word of a step, handed on
-/// with the copy ([`Stepped`]).
+/// `maker` is the request's own, handed on with the copy: the copy's decision
+/// asks it for the request's entry in a tree or placement map its host lends.
+/// It is a trait object at both callers ([`Maker`]), so the copy's decision is
+/// no second caller of the one a request with no cells takes.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -612,44 +471,18 @@ pub(super) fn lend<M: RequestMaker + ?Sized, S: Stepped>(
     decision
 }
 
-/// The signal cells one decision of a pair lends its two sides, the
-/// prefills' first: for each side whose profile reads a named signal, its
-/// own list's cells of the decision's snapshot ([`PoolRecords::cells`]).
-/// The prefill list is asked for the prefill phase and the decode list for
-/// the decode phase ([`PoolMembers::reads_signal`]). `None` for a side that
-/// reads no signal, and for both under no snapshot, where every worker
-/// reads no value.
+/// The signal cells one decision of a pair lends its two sides, prefill first:
+/// each side's own list's cells of the decision's snapshot where its profile
+/// reads a named signal at its phase ([`side`]); `None` for a side that reads
+/// none, and for both under no snapshot. The pair's pools carry them
+/// ([`PairPools`](crate::engine::framework::PairPools)), held by the caller to
+/// the decision's end; cells a caller put on the request are read by neither side.
 ///
-/// `first` says the decision is the pair's first. The decode decided again
-/// asks no prefill stage, so its prefill side is lent nothing. Its decode
-/// side is lent the cells of `live`, the snapshot of its own call, and
-/// never those the pair's first decision read.
-///
-/// The cells are held by the caller to the decision's end, and the pair's
-/// pools carry them
-/// ([`PairPools`](crate::engine::framework::PairPools)): the engine writes
-/// each side's facts itself, so no copy of the request is made, and cells
-/// a caller put on the request are read by neither side.
-///
-/// Called behind the two lists' records' writes. A write converts its
-/// list's reports where the list holds none of the decision's snapshot,
-/// and the cells are made by that conversion: so a side's cells are mostly
-/// its list's own, by one read. A decision that was not the one to convert
-/// writes the cells of its own snapshot. The calling thread keeps one
-/// buffer for that, the one the last side to write its own gave back.
-/// Where both sides write their own, the second allocates, and the first
-/// grows that buffer where its list needs more room than the buffer has.
-///
-/// Out of line: a document that reads no signal pays one test for it, in
-/// the pair's decision ([`PairLists::decide`]), which hands the engine's
-/// values of its two lists as `members`, the prefills' first. That test is
-/// of the document's own word ([`InForce::signals`]): a document that asks
-/// ahead for its labels or an admission alone makes no call here, and
-/// neither list is asked a word.
-///
-/// [`InForce::signals`]: super::document::InForce::signals
-/// [`PairLists::decide`]: super::pair::PairLists::decide
-/// [`PoolRecords::cells`]: crate::engine::records::PoolRecords::cells
+/// `first` says the decision is the pair's first. A decode decided again asks
+/// no prefill stage, so its prefill side is lent nothing, and its decode side
+/// the cells of its own call's `live`, never the first decision's. Call it
+/// behind the two lists' records' writes, so a side's cells are mostly its
+/// list's own ([`PairLists::decide`](super::pair::PairLists::decide)).
 #[inline(never)]
 pub(super) fn sides(
     [prefill, decode]: [&PoolMembers; 2],
@@ -668,15 +501,11 @@ pub(super) fn sides(
     [prefills, lent(decode, Phase::Decode)]
 }
 
-/// The signal cells one decision lends one side: its list's own cells of
-/// the decision's snapshot ([`PoolRecords::cells`]), where the side's
-/// profile reads a named signal. The list is asked for `phase`
-/// ([`PoolMembers::reads_signal`]). `None` for a side that reads no signal,
-/// and under no snapshot. The one function that makes a side's cells: a
-/// pair's decision takes each of its two by it ([`sides`]), and an encode
-/// request's decision its encoders' too ([`three`]).
-///
-/// [`PoolRecords::cells`]: crate::engine::records::PoolRecords::cells
+/// The signal cells one decision lends one side: its list's own cells of the
+/// decision's snapshot ([`PoolRecords::cells`](crate::engine::records::PoolRecords::cells))
+/// where the side's profile reads a named signal at `phase`
+/// ([`PoolMembers::reads_signal`]); `None` otherwise and under no snapshot.
+/// The one function that makes a side's cells ([`sides`], [`three`]).
 #[inline]
 fn side(
     members: &PoolMembers,
@@ -694,35 +523,17 @@ fn side(
 }
 
 /// The signal cells one decision of an encode request over its three lists
-/// lends its three sides: the prefills', the decodes', the encoders'. The
-/// pair's two are a pair's first decision's ([`sides`]). The encoders' are
-/// their own list's cells where the encode profile reads a named signal:
-/// the encoder list is asked for the encode phase ([`side`]). `None` for a
-/// side that reads no signal, and for all three under no snapshot.
+/// lends its sides: the prefills' and decodes' as a pair's first decision's
+/// ([`sides`]), and the encoders' list's own where the encode profile reads a
+/// named signal ([`side`]). `None` for a side that reads no signal, and for all
+/// three under no snapshot or a spec that reads none.
 ///
-/// The cells are held by the caller to the decision's end. The pair's
-/// pools carry the pair's two and the encode pool the encoders'
-/// ([`EncodePool::signal_cells`]): the engine writes each side's facts
-/// itself, and numbers a side's cells again with the rows it admits for
-/// the request's items and with the encoders it offers a key.
-///
-/// Called behind the three lists' records' writes, as [`sides`] is behind
-/// two. The calling thread keeps one buffer for a decision that writes its
-/// own cells, the last such side's. Where all three sides write their own,
-/// the second and the third allocate, and the first grows that buffer
-/// where its list needs more room than the encoders' left.
-///
-/// Out of line: a document that reads no signal pays one test for it, in
-/// the three lists' decision ([`EncodeLists::decide`]), which hands the
-/// engine's values of its three lists as `members`. A document that asks
-/// ahead for its admission alone, with no label and no named signal,
-/// makes this call all the same: one test stands here for it, no list is
-/// asked a word, and no side is lent a cell. That test stands here and
-/// not at the call, where it costs the pass's two loops over the workers
-/// one stack read a worker each.
-///
-/// [`EncodeLists::decide`]: super::encode::EncodeLists::decide
-/// [`EncodePool::signal_cells`]: crate::engine::framework::EncodePool::signal_cells
+/// The pair's pools carry two and the encode pool the encoders', held by the
+/// caller to the decision's end ([`EncodePool::signal_cells`](crate::engine::framework::EncodePool::signal_cells)).
+/// Call it behind the three lists' records' writes. A spec that asks ahead for an
+/// admission alone calls it too ([`EncodeLists::decide`](super::encode::EncodeLists::decide)):
+/// the spec's test stands here, not at the call, where it cost the pass's two
+/// loops over the workers a stack read a worker each.
 #[inline(never)]
 pub(super) fn three(
     [prefill, decode, encoders]: [&PoolMembers; 3],

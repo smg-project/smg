@@ -56,7 +56,9 @@ A cell that failed before then leaves the spec's copy and the logs its programs 
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
 The harness runs on Unix only.
 Every folder and file a run makes is open to its owner alone.
-Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and keeps it after the run.
+Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and removes it once every cell passed.
+Where a cell failed, the run folder stays and the run's last line names it.
+A run folder named with `--out` is never removed: name one to keep the logs of a passing run.
 The first line names the run folder as the run writes to it, with every link on its path followed.
 A link on that path that leads to nothing refuses the run: the folder such a path will name is not known yet.
 The run folder stands apart from the cells folder: one that is the cells folder, lies inside it or holds it is refused.
@@ -171,9 +173,11 @@ So the `until` behind a held send first waits for the count of requests held, `s
 It then waits for the value it names, read on pages scraped after that rise: the gateway writes the held gauge before the counts, so the page that shows the rise may show no queue yet.
 That count only rises, so a request that leaves the hold as another comes does not hide the new one.
 And nothing behind a held send reads a worker's count: an open send that is not held, a send to a worker itself, and a `received` entry are refused there.
-A `metric` behind a held send, in an `until` or in `expect`, may read what a request does at its hold: the held gauge, the count of held requests, a refusal.
-A total of what a request does once placed, as `smg_router_request_body_path_total`, is counted after the request's turn: wait on the total itself with an `until`, as a turn does not order it.
-The harness does not check this.
+A request is decided and placed before its answer and before a worker counts it, so the script's end orders what `expect` reads, except for a held request.
+A held request can be placed after the script's end, and its placement moves the body path, the pick, the send to a worker, a ticket's end and the held gauge.
+So behind a held send, `expect` reads only the counters a decision moves and nothing later does, `COUNTED_AT_DECISION` in `src/metrics.rs`, and an `until` reads every other series.
+A gauge is never on that list: a budget refills and a report ages with no request.
+The harness refuses a cell that reads another series there, so a series new to the cells is sorted before it is read.
 
 A cell whose admission has a load limit starts with one request, in a band that no count of the cell reads.
 The engine enters a worker in a load limit's pool at a request's first ask, from the load report it has kept by then, which can be none (#11676).

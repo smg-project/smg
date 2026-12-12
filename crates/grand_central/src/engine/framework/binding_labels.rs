@@ -15,7 +15,7 @@
 //! entry, and the rule of a request held to places decides among them
 //! (`places`). A pair's request is held so a side at a time, each side to
 //! the rows of its own list. The host says on its stage catalog that it
-//! does so ([`StageRegistry::holding_labels`]), and the validator takes
+//! does so (`StageRegistry::holding_labels`), and the validator takes
 //! the field over no other catalog. The engine over worker lists holds
 //! every such request itself, so a host that decides through it owes
 //! nothing more.
@@ -26,7 +26,6 @@
 //!
 //! [`Candidate::labels`]: crate::engine::view::Candidate::labels
 //! [`Constraints::places`]: crate::engine::view::Constraints::places
-//! [`StageRegistry::holding_labels`]: crate::stages::StageRegistry::holding_labels
 //! [`InTheWay::Labels`]: super::InTheWay::Labels
 
 #[cfg(feature = "in-process")]
@@ -49,7 +48,7 @@ impl Engine {
     ///
     /// A draw asks about any worker of its list. So the pair of a binding
     /// that lists a label is asked by no draw, by the binding's own word
-    /// ([`Engine::pair_drawn_for`]), and the engine's two bytes are read
+    /// (`Engine::pair_drawn_for`), and the engine's two bytes are read
     /// again off the bindings that still draw. Another binding's pair
     /// draws as it did.
     ///

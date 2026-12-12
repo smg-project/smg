@@ -1,82 +1,28 @@
-//! A placement's sides: one placed request as the values its host keeps
-//! with each send, from that send to that side's end.
+//! A placement's sides: each side of a placed request as one owned value
+//! its host keeps from that side's send to its end ([`Placement::sides`]).
+//! A side says its dispatch by [`PlacementSide::sent`] and its end at its
+//! drop: with no outcome reported, in the words a dropped [`Placement`]
+//! says. Whoever reads the answer, often another task than the side's
+//! holder, reports the outcome through a handle on the side's end
+//! ([`PlacementSide::side_end`], [`SideEnd::reported`]); the end is said
+//! once the side and every handle on it are gone.
 //!
-//! A host that sends a request keeps something with the send until the
-//! response ends: a gateway keeps the worker's load guard. A kept
-//! placement gives such a host one owned value a side
-//! ([`Placement::sides`]): a single request's one, a pair's prefill and
-//! decode. A side says its dispatch by one call ([`PlacementSide::sent`])
-//! and its end at its drop. With no outcome reported, that end is said in
-//! the words a dropped [`Placement`] says: a release where the side never
-//! went out, an end of class cancelled where it did. Its host writes no
-//! drop of its own and shares nothing itself. A side also answers the
-//! label of the profile that picked it ([`PlacementSide::profile`]), so a
-//! host counts each side by the value it keeps.
-//!
-//! **A side's outcome.** The value a host keeps with a send is often not
-//! where the answer is read: a streamed response's guard rides in the
-//! response's body, and another task reads the worker's answer. So a side
-//! hands out handles on its end ([`PlacementSide::side_end`], a
-//! [`SideEnd`]), and whoever reads the answer reports its outcome through
-//! one ([`SideEnd::reported`]). The side's end is then said once the side
-//! and every handle on it are gone: with the outcome last reported, or in
-//! the words above where none was. A host that asks no handle changes
-//! nothing: the end is said at the side's drop.
-//!
-//! A handle is heard only under a document that takes an end
-//! ([`EventKind::Completed`](super::lease::EventKind::Completed)): one of
-//! its stages does, or one of its admissions states a rate limit of tokens,
-//! which a request's end trues up, or a load limit beside a count of sends,
-//! which a send leaves at that end. Under any other document a side keeps
-//! its placement by itself, as it does with no handle: the handle it hands
-//! out is empty, allocates nothing and takes no lock, and a report through
-//! it says nothing. Under a document
-//! that takes an end, a side shares its placement with its handles: one
-//! allocation a side, and a lock of the side's own at its send, at each
-//! report and at its drop. The document asked is the one the placement
-//! was decided under, whichever is in force when its host splits it.
-//! A placement that still tells its controller a side's end
-//! (`Asked::place`) shares itself with its handles the same way, under
-//! any document and under no lease: the outcome a handle reports is the
-//! one told.
-//!
-//! **A pair's two sides** share the pair's one placement behind a lock,
-//! where the pair holds a lease. A pair with no lease shares nothing: each
-//! side keeps a placement of its own worker alone, of which nothing is
-//! owed, and neither takes a lock. A pair with no lease that tells its
-//! controller shares its placement as a leased pair does.
-//! The lock is one request's own: its two sides alone take it, each for
-//! the time of one call or of its end, and no other request ever waits
-//! on it. The decode side holds it through its second decision
-//! ([`PlacementSide::decode_again`]), so whatever the request lends that
-//! decision is asked under it: its route's rule
-//! ([`PlaceRequest::admits`]), its headers ([`PlaceRequest::headers`]),
-//! its ring ([`PlaceRequest::ring`]), its lists' admission
+//! **The lock.** Where a pair's two sides share its placement
+//! ([`Placement::sides`] says when), they share it behind a lock that only
+//! they and their handles take, each for one call or one end; no other
+//! request waits on it. The decode side holds it through
+//! [`PlacementSide::decode_again`], so nothing that call asks of the
+//! request (its rule, headers, ring, lists' admission
 //! ([`PairLists::admission`](crate::engine::PairLists::admission)) and its
-//! lists' workers, by their own calls ([`Worker::routing_state`] among
-//! them). None of them may send or drop a side of the pair, or report
-//! through or drop a handle on a side's end: it would wait on a lock it is
-//! asked under and never return. A single request's side owns its
-//! placement and takes no lock, but the one it shares the placement with
-//! its handles behind.
+//! lists' workers' own calls, [`Worker::routing_state`] among them) may
+//! send or drop a side of the pair, or report through or drop a handle on
+//! a side's end: it would wait on the lock it is asked under.
 //!
-//! **The order of a pair's words** is kept here, in whatever order its
-//! host lets the two sides go. A decode that still stands chosen leaves
-//! with its prefill's last word: the prefill's end
-//! ([`DecisionGuard::completed`](super::DecisionGuard::completed)), or its
-//! release where it never went out. The decode's send would then say
-//! nothing. So a prefill side let go while the decode still stands chosen
-//! holds its word back until the decode side speaks: at its dispatch, at
-//! the call that takes its decode again, or at its own end. The word is
-//! said then as it stood when it was held. An end is said with the outcome
-//! a handle reported, or with the instant the prefill side was dropped at,
-//! so the span a stage reads is the prefill's own. A prefill that never
-//! went out is released then: a host that sends a pair's decode and no
-//! prefill lets the prefill side go when it will.
-//!
-//! **A decode decided again** is asked of the pair's decode side
-//! ([`PlacementSide::decode_again`]), behind its prefill's answer. Its host
-//! may let the prefill side go before that call or behind it.
+//! **The order.** In whatever order its host lets a pair's sides go, a
+//! prefill's end, or its release where it never went out, that would take
+//! the still-chosen decode with it is held back until the decode side's
+//! send, the call that takes its decode again, or its own end. It is then
+//! said as it stood when held, so the span a stage reads is the prefill's.
 
 use std::{fmt, sync::Arc, time::Instant};
 #[cfg(feature = "follower")]
@@ -101,21 +47,14 @@ use crate::{
     worker_host::Objects,
 };
 
-/// One side of a placed request, kept by its host from that side's send to
-/// its end ([`Placement::sides`]).
-///
-/// Dropped, it says the side's end, once, where no handle on that end is
-/// left ([`Self::side_end`]): the last of them says it otherwise. With no
-/// outcome reported, a side that never went out is released as abandoned,
-/// and a side that went out ends as class cancelled, with the span from
-/// its dispatch to its drop. A side of a placement that owes no event says
-/// nothing and reads no clock.
-///
-/// A pair's sides say two of those words otherwise (the module's words on
-/// the order). A prefill side let go while the decode still stands chosen
-/// says its word later, behind the decode side's: its end where it went
-/// out, its release where it never did. A decode side that stands chosen
-/// and never went out says nothing at its drop: nothing was booked for it.
+/// One side of a placed request, kept by its host from its send to its end
+/// ([`Placement::sides`]). Its end is said once the side and every handle
+/// on it ([`Self::side_end`]) are gone. With no outcome reported, a side
+/// that never went out is released as abandoned, and one that went out ends
+/// as class cancelled, spanning its dispatch to its drop. Where its
+/// placement owes no event it says nothing and reads no clock. A pair's
+/// chosen decode side that never went out says nothing (nothing was booked
+/// for it); a pair's prefill side may say its word later (the module's order).
 pub struct PlacementSide {
     side: Side,
     /// The label of the profile that picked this side.
@@ -146,18 +85,11 @@ struct Pair {
     /// The prefill side's last word, where it is held back for the decode
     /// side's: its end, or the release of a prefill that never went out.
     held_end: Option<End>,
-    /// The routing key the decode call's decision read, where the pair's
-    /// first decision read another key or none
-    /// ([`Placement::decode_again_keyed`]): kept from that call until the
-    /// holder of the decode's load guard takes it
-    /// ([`PlacementSide::decode_key`]). The call's request is gone by
-    /// then, so the key is copied here, for such a call alone.
+    /// The key the decode call read where the first decision read another
+    /// or none, kept until the load guard's holder takes it ([`PlacementSide::decode_key`]).
     decode_key: Option<Box<str>>,
-    /// The fingerprint of the routing key the decode's load guard counts
-    /// the request under, as the holder of that guard says it ahead of the
-    /// decode call ([`PlacementSide::counted_under`]): `0` for a guard
-    /// that counts under no key. `None` where nobody says it: a host that
-    /// drives the placement itself.
+    /// The fingerprint of the key the decode's load guard counts the request
+    /// under, `0` for none ([`PlacementSide::counted_under`]); `None` where unsaid.
     counted: Option<u64>,
 }
 
@@ -220,17 +152,11 @@ impl Pair {
         }
     }
 
-    /// `side`'s end. A prefill's is held back where saying it now would
-    /// take the chosen decode with it, and one that waited is said behind
-    /// the decode's. The release of a prefill that never went out takes a
-    /// chosen decode as an end does, and is held back the same.
-    ///
-    /// An outcome says that its side went out. A prefill's send never said
-    /// is said here first, at the report's instant, as a placement's own
-    /// end says it ([`Placement::ended`]). So a prefill reported with no
-    /// send is held back like any other while its decode stands chosen. A
-    /// decode needs no such word: its end says its own send, at the same
-    /// instant.
+    /// `side`'s end. A prefill's end or release that would take the chosen
+    /// decode with it is held back, and said behind the decode's word. An
+    /// outcome says its side went out: a prefill's unsaid send is said first,
+    /// at the report's instant ([`Placement::ended`]), so it is held back
+    /// like any sent prefill. A decode's end says its own send.
     fn ended(&mut self, side: Side, end: End) {
         if side != Side::Decode {
             if let (Some(_), Some(held)) = (end.outcome, self.placement.held.guard_mut()) {
@@ -351,35 +277,18 @@ impl Drop for Told {
 }
 
 impl Placement<'static> {
-    /// The placement as the sides its host sends, each an owned value to
-    /// keep with that side's send: the side of [`Placement::worker`], which
-    /// is a single request's one side or a pair's prefill, and a pair's
-    /// decode side. A placement is a pair's where it names a decode worker,
-    /// under a lease or under none. A pair with no lease answers two sides
-    /// that owe the engine nothing.
-    ///
-    /// Its host reads the placement's workers before this call and leaves
-    /// them as placed: a side names none. A debug build stops on a leased
-    /// pair's placement whose decode worker was taken out, and on any other
-    /// leased placement that a decode worker was written into.
-    ///
-    /// Where the document the placement was decided under takes an end, for
-    /// a stage, a rate limit of tokens or a load limit's count of sends,
-    /// each side shares the placement with the handles on its end
-    /// ([`PlacementSide::side_end`]): one allocation a side. Under any
-    /// other document a side keeps it by itself. A document put in force
-    /// since the decision changes neither: a word of the placement's lease
-    /// goes to the stages that stood at its issue.
-    ///
-    /// A placement that still tells its controller a side's end
-    /// (`Asked::place`) answers sides that share it with their handles too,
-    /// under any document and under no lease: the outcome a handle reports
-    /// is what the controller is told. A pair of it with no lease shares
-    /// its one placement, as a leased pair does.
-    ///
-    /// In line at its host's call: no call stands between a single
-    /// request's placement and the side its host keeps. A pair's two sides
-    /// are made behind one call.
+    /// The placement as the sides its host sends, each kept with that side's
+    /// send: the side of [`Placement::worker`] (a single request's, or a
+    /// pair's prefill) and, where it names a decode worker, a pair's decode
+    /// side. A side names no worker: read the placement's workers first and
+    /// leave them as placed (a debug build stops where a leased placement
+    /// names a decode worker and its lease is not a pair's, or the reverse).
+    /// A pair's sides share its one placement under a lease, or where it
+    /// still tells its controller a side's end (`Asked::place`); with
+    /// neither, they owe the engine nothing. Each side also shares it with
+    /// its handles ([`PlacementSide::side_end`]), one allocation a side, where it tells, or
+    /// under a lease where the document it was decided under takes an end (a stage, a rate
+    /// limit of tokens, a load limit's count of sends).
     #[must_use]
     #[inline(always)]
     pub fn sides(self) -> (PlacementSide, Option<PlacementSide>) {
@@ -433,10 +342,9 @@ impl Placement<'static> {
         let (leased, told) = self.shared();
         let decode_profile = self.decode_profile.unwrap_or(profile);
         if !leased {
-            // A pair of which nothing is owed shares nothing: no value is
-            // allocated and no lock is taken. Each side keeps a placement
-            // of its own worker alone, as a single request's side does:
-            // the decode worker goes from the pair's placement to its own.
+            // A pair of which nothing is owed shares nothing (no allocation,
+            // no lock): each side keeps a placement of its own worker alone,
+            // the decode worker moved from the pair's placement to its own.
             let decode = self.decode.take().map(|worker| PlacementSide {
                 side: Side::Decode,
                 profile: decode_profile,
@@ -457,10 +365,8 @@ impl Placement<'static> {
         }));
         let shared = Arc::clone(&pair);
         if !told {
-            // As a single request's side in `Self::sides`: each side is
-            // written where the pair is returned. Handed through a call, a
-            // side is copied whole on the way: one shared pointer in a
-            // placement's room.
+            // Built where returned, as in `Self::sides`: a side holding one
+            // shared pointer is still a placement's size, copied whole by a call.
             return (
                 PlacementSide {
                     side: Side::Prefill,
@@ -519,9 +425,9 @@ impl PlacementSide {
     /// every handle: it is said when the side and the last of them are
     /// gone.
     ///
-    /// The handle is empty under a document that takes no end, and for a
-    /// side of a placement that holds no lease: it allocates nothing and
-    /// takes no lock.
+    /// The handle is empty where the side keeps its placement by itself
+    /// ([`Placement::sides`] says when): it allocates nothing and takes no
+    /// lock.
     #[must_use]
     pub fn side_end(&self) -> SideEnd {
         match &self.kept {
@@ -539,18 +445,15 @@ impl PlacementSide {
         }
     }
 
-    /// Whether the pair's decode stands chosen
-    /// ([`Placement::decode_chosen`]): the answer of the pair's one
-    /// placement, the same on either of its sides, and `false` on a single
-    /// request's one side. The host of a pair's decode side asks it ahead
-    /// of [`Self::decode_again`]: where it answers `false` that call is
-    /// refused by name with no decision made, so the host states no request
-    /// again and sends the decode it holds. A leased pair's is read under
-    /// the pair's lock, as that call is. A pair with no lease holds no
-    /// lock, and answers `false`. On a side of a placement a controller's
-    /// answer made, the call is the side's two halves (`decode_asked`, then
-    /// `decode_placed`): [`Self::decode_again`] refuses it by name where
-    /// this answers `true`.
+    /// Whether the pair's decode stands chosen ([`Placement::decode_chosen`]),
+    /// the same on either side of a pair; `false` on a single request's side
+    /// and on a pair with no lease. Where it answers `false`,
+    /// [`Self::decode_again`] is refused by name with no decision made, so
+    /// the host sends the decode it holds without stating the request again.
+    /// On a placement a controller's answer made, the call is the two halves
+    /// (`decode_asked`, then `decode_placed`), and [`Self::decode_again`]
+    /// refuses it by name where this answers `true`. A pair that shares its
+    /// placement is read under the pair's lock, as that call is.
     #[must_use]
     pub fn decode_chosen(&self) -> bool {
         match &self.kept {
@@ -559,24 +462,17 @@ impl PlacementSide {
         }
     }
 
-    /// Decides the pair's decode again behind its prefill's answer
-    /// ([`Placement::decode_again`]), for a pair whose first decision
-    /// booked its prefill alone: the call of the pair's decode side. It
-    /// answers the decode the request now goes to. Its host sends the
-    /// decode there, and says this side's [`Self::sent`] at that send.
+    /// The pair's decode side decides its decode again behind the prefill's
+    /// answer ([`Placement::decode_again`]), for a pair whose first decision
+    /// booked its prefill alone, and answers the decode the request now goes
+    /// to; its host sends it there and calls [`Self::sent`] at that send.
+    /// What `request` lends the decision is asked under the pair's lock and
+    /// must leave the pair's sides and their handles alone (the module's lock).
     ///
-    /// `request` states the request again, as [`Placement::decode_again`]
-    /// reads it. What it lends the decision (its rule, its headers, its
-    /// ring, its lists' admission and their workers' own calls) is asked
-    /// under the pair's lock and must leave the pair's sides and the
-    /// handles on their ends alone (the module's words on the lock).
-    ///
-    /// **The order.** The call is made once the prefill side's send was
-    /// said. Its host may let the prefill side go before the call or
-    /// behind it: a prefill's end that waits for this side's word is said
-    /// behind the decode the call took, as it stood when it was held.
-    /// Behind a call that took no decode nothing more is said, and that
-    /// end still waits for this side's word.
+    /// Call it once the prefill side's send was said; the prefill side may
+    /// be let go before or after. A prefill's end held for this side's word
+    /// is said behind the decode the call took; behind a call that took no
+    /// decode, it still waits.
     ///
     /// # Errors
     ///
@@ -678,27 +574,8 @@ impl PlacementSide {
     }
 
     /// [`Self::decode_placed`], and beside its answer why the call gave a
-    /// pick up ([`Placement::decode_placed_saying`]): for a host that
-    /// keeps a placement's sides and counts or logs it where it places.
-    ///
-    /// The word is [`GivenUp::PastDeadline`] where the answer was past
-    /// its side's dispatch deadline at this half, and
-    /// [`GivenUp::NoTargetHeld`] where none of its decodes held. In
-    /// both the side the call issued is given up, and the first
-    /// decision's decode is sent. `None` for every other answer:
-    ///
-    /// - a decode taken;
-    /// - a frame that did not leave;
-    /// - the controller's own refusal of the call;
-    /// - a decision that placed nobody, which is its shed or its queue;
-    /// - an answer that was lost, as where its session ended under the
-    ///   call;
-    /// - a call refused by name: one out of turn at either half, an
-    ///   answer of another placement's call, or a side that is not a
-    ///   pair's decode side. What such an answer issued is given back
-    ///   all the same, and the refusal names why;
-    /// - a placement the host's own engine made, whose second half is
-    ///   the engine's own call.
+    /// pick up, as [`Placement::decode_placed_saying`] says it. `None` also
+    /// for a side that is not a pair's decode side.
     pub fn decode_placed_saying<G: Generation>(
         &mut self,
         asked: DecodeAsked<'_, G>,
@@ -782,16 +659,11 @@ impl fmt::Debug for PlacementSide {
 /// A handle on one side's end ([`PlacementSide::side_end`]): whoever reads
 /// the side's answer reports through it how the side ended.
 ///
-/// A handle is cheap to clone and travels with its holder: to the task
-/// that reads a streamed answer, and past the side itself. The side's end
-/// is said once the side and every handle on it are gone. A handle dropped
-/// with no report changes nothing: with none reported the end is said in
-/// the words of a side with no handle, with the instant that side was
-/// dropped at.
-///
-/// The default handle is empty, as is the one a side hands out where its
-/// document takes no end: a report through it says nothing, and it holds
-/// nothing.
+/// Cheap to clone; it may go to another task and outlive the side. The
+/// end is said once the side and every handle are gone. A handle dropped
+/// with no report changes nothing. The default handle is empty, as is one
+/// a side keeping its placement by itself hands out: a report through it
+/// says nothing.
 #[derive(Clone, Default)]
 pub struct SideEnd(Option<Arc<Mutex<Told>>>);
 
@@ -803,21 +675,14 @@ impl SideEnd {
         self.0.is_none()
     }
 
-    /// The side ended with `outcome`, as this handle's holder read it:
-    /// the status, the class and what it measured
-    /// ([`Outcome::reported`]). The clock is read here.
-    ///
-    /// The outcome is said when the side and every handle on it are gone,
-    /// the way [`Placement::ended`] says one. The side writes three things
-    /// into it, whatever its holder wrote there: the side, the worker that
-    /// served, and the span from the side's dispatch to this report. An
-    /// outcome reported of a side whose send was never said says the send
-    /// first, as [`Placement::ended`] does. A pair's prefill reported so is
-    /// held back for its decode's word as one that was sent: the decode
-    /// that stands chosen stays, and may still be sent or asked again.
-    ///
-    /// The last report of a side's handles stands: a later one writes the
-    /// earlier over, with its own instant.
+    /// The side ended with `outcome`, as this handle's holder read it
+    /// ([`Outcome::reported`]); the clock is read here. The outcome is said
+    /// once the side and every handle are gone, as [`Placement::ended`] says
+    /// one, with the side, the serving worker and the span from the side's
+    /// dispatch to this report written over the holder's. A send never said
+    /// is said first; a pair's prefill reported so is held back as a sent
+    /// one, so its chosen decode may still be sent or asked again. A later
+    /// report writes an earlier one over, with its own instant.
     pub fn reported(&self, outcome: Outcome) {
         let Some(told) = &self.0 else {
             return;

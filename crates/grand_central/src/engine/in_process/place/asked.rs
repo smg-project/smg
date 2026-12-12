@@ -128,7 +128,6 @@ use crate::{
 };
 
 mod holds;
-mod reason;
 
 /// The number the next ask of a request that states no id goes under.
 static MINTED: AtomicU64 = AtomicU64::new(0);
@@ -784,20 +783,20 @@ fn decided_behind<'a, G: Generation>(
     (picks, why): (bool, ByHost),
 ) -> Result<Placement<'a>, Unplaced> {
     let engines = |stated: Ticket| tickets::engines(stated.id);
-    if picks && !request.ticket.is_some_and(engines) {
+    let answer = if picks && !request.ticket.is_some_and(engines) {
         let judged = PlaceRequest {
             ticket: None,
             asked_again: true,
             passed: true,
             ..*request
         };
-        return engine.marked(why, decided_itself(engine, link, objects, &judged, named));
-    }
-    let answer = match counted {
-        Some(minted) => decided_counted(engine, link, objects, request, named, minted, true),
-        None => decided_itself(engine, link, objects, request, named),
+        decided_itself(engine, link, objects, &judged, named)
+    } else if let Some(minted) = counted {
+        decided_counted(engine, link, objects, request, named, minted, true)
+    } else {
+        decided_itself(engine, link, objects, request, named)
     };
-    engine.marked(why, answer)
+    engine.marked(Some(why), answer)
 }
 
 /// The frame `request` is asked by over `link`, with the block hashes left
@@ -1303,18 +1302,12 @@ fn opens(lists: &PairLists<'_>, prefill: usize, decode: usize, behind: bool) -> 
 }
 
 impl<G: Generation> Asked<'_, G> {
-    /// Why the controller gave no answer to place the request by. `None`
-    /// where an answer is held: a pick, or the controller's shed or its
-    /// queue, which [`Self::refused`] reads. `None` too for a request the
-    /// call asks no controller of by its own rule
-    /// ([`InProcess::place_asked`]), whatever the link's state. It is read
-    /// ahead of [`Self::place`], which takes the value whole: the host's
-    /// engine decides such a request itself, whatever the cause, and a
-    /// host that counts or logs the cause reads it here. Two requests
-    /// are not decided so where a later ask can mend the cause, and
-    /// [`Self::place`] keeps each on a ticket: one that states a ticket
-    /// its controller issued, and a first ask of a band the host's own
-    /// document holds.
+    /// Why the controller gave no answer. A pick, a refusal ([`Self::refused`])
+    /// and an ask skipped by [`InProcess::place_asked`] all give `None`.
+    /// Read the cause before [`Self::place`] consumes the answer. With no
+    /// answer the host decides, unless a later ask can help a request with
+    /// a controller ticket or a first ask of a band the host's document
+    /// holds. Those requests wait on a ticket.
     ///
     /// The record is the link's own, and it may grow
     /// ([`DecisionUnavailable`]). This call answers:
@@ -1345,6 +1338,13 @@ impl<G: Generation> Asked<'_, G> {
     pub fn unavailable(&self) -> Option<&DecisionUnavailable> {
         let (cause, _) = self.answer.as_ref().err()?;
         cause.as_ref()
+    }
+
+    /// Why the host may place the request, including a skipped ask. An answer gives `None`.
+    #[must_use]
+    pub fn by_host(&self) -> Option<ByHost> {
+        let (cause, _) = self.answer.as_ref().err()?;
+        Some(ByHost::of(cause.as_ref()))
     }
 
     /// Whether the controller's answer is its own refusal of the request:
@@ -1556,9 +1556,8 @@ impl<G: Generation> Asked<'_, G> {
     /// [`GivenUp::NoTargetHeld`] there. A shed and a queue say no word:
     /// the engine's own decline is that request's answer.
     ///
-    /// The word is written where an answer is given up and nowhere else.
-    /// Nothing is kept in a placement, and a request placed by its answer
-    /// reads nothing more for it.
+    /// Only a pick given up sets this word. A local placement carries
+    /// the corresponding counter until the request is sent or dropped.
     pub fn place_saying<'a>(
         self,
         request: &PlaceRequest<'a>,
@@ -1621,7 +1620,7 @@ impl<G: Generation> Asked<'_, G> {
                         let tells = !matches!(cause, Some(DecisionUnavailable::Ended));
                         let answer =
                             decided_counted(engine, link, objects, request, &named, minted, tells);
-                        return engine.marked(ByHost::of(cause.as_ref()), answer);
+                        return engine.marked(Some(ByHost::of(cause.as_ref())), answer);
                     }
                 } else if let Some(again) = again.filter(|_| engine.holds_own()) {
                     // Only a controller places a request of a band this
@@ -1642,7 +1641,7 @@ impl<G: Generation> Asked<'_, G> {
                     Some(DecisionUnavailable::Ended) => own(engine, request, &named),
                     _ => decided_itself(engine, link, objects, request, &named),
                 };
-                return engine.marked(ByHost::of(cause.as_ref()), answer);
+                return engine.marked(Some(ByHost::of(cause.as_ref())), answer);
             }
         };
         // A rate limit under `count-only` that had no room for the request

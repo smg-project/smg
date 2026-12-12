@@ -1,51 +1,28 @@
-//! The `consistent_hashing` policy: how it is composed, and its scorer with
-//! the ring the scorer owns.
+//! The `consistent_hashing` policy: its composition, and its scorer with the ring it owns.
 //!
-//! The consistent-hash scorer and the ring it owns: the ring
-//! owner of a decision's key scores first and the ring's next members after
-//! it, so a commit that misses the owner falls to the member the key would
-//! walk to. The ring is the engine's, unless the request's caller lends
-//! its own ([`LentRing`]). Its members are the worker ids the
-//! membership feed names (added, replaced, a snapshot) and, until every host
-//! path feeds additions, the ids a decision's candidates carry: a candidate
-//! the ring does not know joins at its first decision. Each member stands at
-//! [`VIRTUAL_NODES`] positions hashed from the worker's stable key (the
-//! view's [`Candidate::key`], the registration key's fingerprint, equal
-//! across the handles of one worker and across gateway replicas) and is
-//! indexed by the handle's id: a member that leaves takes its positions with
-//! it and nothing else moves, a replaced handle rejoins from the view at its
-//! predecessor's positions, and every replica places a key alike. The
-//! lifecycle prunes (removed, replaced, a snapshot); positions come from the
-//! view, which carries the key. A pruned id is fenced for a while, so a
-//! decision over a stale view does not relearn it.
+//! The ring owner of a decision's key (its session key: an encode item's content hash under
+//! the `epd` plan, the request's routing key elsewhere) scores first and the ring's next
+//! members after it, so a commit that misses the owner falls to the member the key walks
+//! to. The request's caller may lend its own ring instead ([`LentRing`]).
 //!
-//! The key is the decision's session key: an encode item's content hash under
-//! the `epd` plan, the request's routing key elsewhere. One ring serves every
-//! pool: a lookup walks past the members that are not candidates of the
-//! decision, so the owner is the first candidate clockwise whatever else the
-//! ring holds, which is what a ring per model answers.
+//! - Members are the ids the membership feed names; a candidate joins at its first
+//!   decision. A pruned id is fenced for a while so a stale view does not relearn it.
+//! - A member stands at [`VIRTUAL_NODES`] positions hashed from its stable key ([`Candidate::key`],
+//!   equal across a worker's handles and gateway replicas): a leaver takes only its own positions,
+//!   a replaced handle rejoins at its predecessor's, and every replica places a key alike.
+//! - One ring serves every pool: a walk passes the members that are no
+//!   candidate of the decision, so the owner is the first candidate clockwise.
 //!
-//! Under the prefix form ([`ConsistentHash::keyed_by_prefix`]) a request
-//! with no routing key is keyed by its prefix: the fold of its block
-//! hashes, from the first through its last whole block at or under the
-//! form's depth in tokens, started at its cache namespace
-//! (`fold_block`). A block hash is of its own block's content, so the fold
-//! is what names the prefix: requests that share that much of a prompt
-//! share an owner, and two that differ anywhere in it do not. It is the key
-//! the sent-prefix predictor keeps that prefix under. The depth counts in
-//! the blocks the request was hashed by, text windows at four bytes a
-//! token under the text kind. A request that carries no whole block has no
-//! key, and the tokens past a request's last whole block are not in its key.
-//! On a ring the request's caller lends no block is folded: the prompt's
-//! heads are cut at the token ([`HeadRule::heads`]) and the lender says
-//! where each stands ([`LentRing::head_position`]).
-//!
-//! Under the view's boundaries the prefix is keyed at the deepest boundary
-//! the request reaches, and the form's depth serves a request that reaches
-//! none. A request reaches a boundary by carrying its last whole block. With
-//! a bounded-load rule an owner passed over at one boundary hands the
-//! request to the owner at the next boundary down, so a prompt that grew
-//! past a loaded worker still lands where its head is held.
+//! Under the prefix form ([`ConsistentHash::keyed_by_prefix`]) a request with no
+//! routing key is keyed by its block hashes folded from its cache namespace
+//! (`fold_block`) through the last whole block under the deepest view boundary
+//! whose last whole block it carries, else at or under the form's depth (four bytes a token
+//! for text windows), the sent-prefix predictor's key for it; with no whole block
+//! it has none. Under a bounded-load rule an owner passed over at one boundary
+//! hands the request to the next boundary's, so a prompt grown past a loaded worker
+//! lands where its head is held. A lent ring folds no block: heads are cut at the
+//! token ([`HeadRule::heads`]) and the lender says where each stands
+//! ([`LentRing::head_position`]).
 
 use std::{cell::RefCell, cmp::Ordering, iter, mem, time::Instant};
 
@@ -78,10 +55,9 @@ pub use crate::policies::prefix_hash::Head;
 /// How the `consistent_hashing` policy is composed: its filters, its scorers
 /// and its picker.
 pub(crate) fn profile() -> ProfileSpec {
-    // The ring owner of the decision's key (an encode item's content
-    // hash, a request's routing key), the ring's next members as the
-    // alternates; a request with no session key is placed by its
-    // client's key, and one with neither is the picker's draw.
+    // The ring owner of the decision's key, its next members as the
+    // alternates; a request with no session key is placed by its client's
+    // key, and one with neither is the picker's draw.
     ProfileSpec {
         filter: standard_filters(),
         score: vec!["consistent-hash".into()],
@@ -148,30 +124,21 @@ pub enum WalkStep<T> {
 /// [`RETIRED_WORKER_TTL`]: crate::stages::RETIRED_WORKER_TTL
 #[derive(Debug, Default)]
 pub struct Ring {
-    /// The members in the order of their ids, by the index the entries
-    /// name them by. A pool's rows stand in that order too, so a ring of
-    /// one pool names each member by its row's position, through joins
-    /// and removals.
+    /// The members in id order, by the index the entries name them by; a pool's
+    /// rows stand in that order too, so a one-pool ring names a member by its row's position.
     members: Vec<WorkerId>,
     index: FxHashMap<WorkerId, u32>,
     /// `(position, member index)`, sorted by position.
     entries: Vec<(u64, u32)>,
-    /// The ids pruned within [`RETIRED_WORKER_TTL`].
-    ///
-    /// [`RETIRED_WORKER_TTL`]: crate::stages::RETIRED_WORKER_TTL
+    /// The ids pruned within [`RETIRED_WORKER_TTL`](crate::stages::RETIRED_WORKER_TTL).
     fence: RetiredWorkers,
     /// The pools shown whole ([`Ring::show`]) under `shown_epoch`, by their
-    /// host's number in rising order, each with whether it may be walked:
-    /// its rows stood in the order of their ids, and each was a member
-    /// behind the showing.
+    /// host's number in rising order, each with whether it may be walked.
     shown: Vec<(u32, bool)>,
     /// The newest membership epoch a pool was shown under.
     shown_epoch: u64,
-    /// For a member, by its index: the pool that showed it as a row a walk
-    /// may take, by the pool's number, [`MANY_POOLS`] where several did
-    /// and [`NO_POOL`] where none did. A member whose mark is another
-    /// pool's is no row of the pool a walk is taken for. Dropped with the
-    /// notes, and never longer than the members.
+    /// By member index, the pool that showed it as a walkable row: its number, [`MANY_POOLS`]
+    /// where several did, [`NO_POOL`] where none. Dropped with the notes; never past the members.
     shown_by: Vec<u32>,
     /// Whether a member carries the mark of several pools.
     shown_many: bool,
@@ -201,14 +168,28 @@ impl Ring {
         self.index.contains_key(&id)
     }
 
-    /// The members, by the index a walk names them by.
-    pub fn members(&self) -> &[WorkerId] {
-        &self.members
+    /// Whether `ids` are the members, one for one in member order.
+    fn members_are(&self, ids: impl ExactSizeIterator<Item = WorkerId>) -> bool {
+        ids.len() == self.members.len() && ids.zip(&self.members).all(|(id, &member)| id == member)
     }
 
     /// The index a walk names a member by.
     pub fn member_index(&self, id: WorkerId) -> Option<u32> {
         self.index.get(&id).copied()
+    }
+
+    /// The id of the member a walk names by `index`.
+    ///
+    /// ```
+    /// use smg_grand_central::{engine::WorkerId, policies::consistent_hashing::{Ring, WalkStep}};
+    ///
+    /// let mut ring = Ring::new();
+    /// ring.add(WorkerId(7), 7);
+    /// let owner = ring.walk(1, |member| WalkStep::Take(ring.member_id(member)));
+    /// assert_eq!(owner, Some(Some(WorkerId(7))));
+    /// ```
+    pub fn member_id(&self, index: u32) -> Option<WorkerId> {
+        self.members.get(index as usize).copied()
     }
 
     /// Add one member at its key's positions; `false` when it is a member.
@@ -322,12 +303,10 @@ impl Ring {
     /// fence left out is the whole pass's to place, so its pool is not
     /// walked until it is shown again: at the next epoch, or after the
     /// feed names an id ([`Ring::admit`], [`Ring::remove`],
-    /// [`Ring::retain_only`]), which drops every note. The pools of an
-    /// earlier epoch are dropped at the first of a later one, and a pool
-    /// of an epoch behind the one held is not noted. Each row of a pool a
-    /// walk may take is marked with the pool's number, or with the mark of
-    /// several pools where another showed it too: the marks stand and
-    /// fall with the notes.
+    /// [`Ring::retain_only`]), which drops every note. A later epoch drops
+    /// an earlier one's notes; an epoch behind the one held is not noted.
+    /// Each row of a walkable pool is marked with the pool's number, or the mark of
+    /// several pools where another showed it too; marks go with the notes.
     pub fn show(
         &mut self,
         epoch: u64,
@@ -566,9 +545,8 @@ fn walk<T>(
 }
 
 thread_local! {
-    /// The slots of the decision in progress on this thread: per ring
-    /// member, the kept index of the candidate it is, with the marks of the
-    /// walk; reused so a decision allocates nothing after the first.
+    /// Per ring member, the kept index of the candidate it is, with the walk's
+    /// marks; one per thread, reused so a decision allocates nothing after the first.
     static SLOTS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -619,32 +597,14 @@ impl Iterator for Keys<'_> {
     }
 }
 
-/// The consistent-hash scorer: the ring owner of the decision's key first,
-/// the ring's next members after it, every other survivor at zero; a keyless
-/// decision scores every survivor equal, so the profile's next stage places
-/// it, or the picker's draw. With a bounded-load rule an owner whose
-/// in-flight count is past both `factor` times the survivors' mean and
-/// `abs_margin` over it, the mean counting the request being placed, is
-/// passed over. A prefix keyed at a boundary is then tried at the next
-/// boundary down, and once no owner keeps the key the decision is scored as
-/// a keyless one. The ring's next members follow an owner that keeps its
-/// key, and they take the key of an owner that is no survivor, a worker that
-/// is down or was tried.
-///
-/// The owner must be among the rows scored, so the scorer answers for the
-/// pool whole and never row by row ([`Scorer::row_wise`]): a profile that
-/// names it has no rows drawn first and no sample. Its whole pass runs but
-/// for a keyed request the plain ring places by itself, which is decided
-/// by the workers its key reaches ([`Scorer::own`],
-/// [`Scorer::own_by_place`]).
-///
-/// The ring is the scorer's own, behind a lock its decisions share, unless
-/// the request's caller lent the ring it keeps and says where the request
-/// stands on it ([`RequestFacts::ring`], [`LentRing`]). The scorer then
-/// asks that ring alone: it takes no lock, and its own ring holds no member
-/// for the decision and learns none. Under the bounded-load rule the
-/// request's places on the lent ring are tried in the order stated, as the
-/// keys of a prefix are on the scorer's own.
+/// The consistent-hash scorer: the ring owner of the decision's key first, the
+/// ring's next survivors after it, every other survivor at zero; a keyless
+/// decision scores every survivor equal. A bounded-load rule passes over an owner
+/// past its bound: a prefix is then tried at the next boundary down, and with no
+/// owner left within the bound the decision scores as keyless. Never row-wise
+/// ([`Scorer::row_wise`]): the owner must be among the rows scored, so no rows
+/// are drawn first. A lent ring ([`RequestFacts::ring`]) is asked alone, with no
+/// lock taken and nothing learned on the scorer's own ring.
 #[derive(Debug)]
 pub struct ConsistentHash {
     /// `(factor, abs_margin)` of the bounded-load rule, when the spec writes
@@ -665,13 +625,10 @@ impl ConsistentHash {
         }
     }
 
-    /// Shows the ring every row of the pool its host numbers `pool` under
-    /// `epoch` ([`Ring::show`]), as a whole pass shows it the survivors the
-    /// feed never named, with whether the rows stand in the order of their
-    /// ids: a walk finds a member's row by that order, and the pool of a
-    /// host that hands another is left to the whole pass. Once a pool and
-    /// membership epoch: out of line, a decision that finds its pool shown
-    /// walks the ring under the one shared lock.
+    /// [`Ring::show`] for every row of the pool `pool` under `epoch`, with
+    /// whether the rows stand in id order: a walk finds a member's row by that
+    /// order, so a pool in another order is left to the whole pass. Once per
+    /// pool and epoch; a decision that finds its pool shown walks under the shared read lock.
     #[cold]
     #[inline(never)]
     fn learn(&self, epoch: u64, pool: u32, candidates: &[Candidate]) {
@@ -719,10 +676,8 @@ impl ConsistentHash {
 
     /// The keys the decision is tried at under the prefix form, in order;
     /// none for a keyless one. A routing key that leads the prompt stands
-    /// alone ([`Self::leading_key`]), and a request that carries none is
-    /// tried at its prefix keys, as is one whose key its own id handed.
-    /// The prefix form alone asks: the plain ring's one key is read where
-    /// it scores.
+    /// alone ([`Self::leading_key`]); otherwise, including a key the request's
+    /// own id handed, the prefix keys. The plain ring reads its one key in `score`.
     fn keys<'a>(&'a self, facts: &'a RequestFacts<'_>) -> Keys<'a> {
         let routing = Self::leading_key(facts);
         let prefix = self.prefix.as_ref().filter(|_| routing == 0);
@@ -744,15 +699,9 @@ impl ConsistentHash {
     /// `true` when every kept candidate is one.
     fn fill(ring: &Ring, candidates: &[Candidate], kept: &[u32], slots: &mut Vec<u32>) -> bool {
         slots.clear();
-        let members = ring.members();
         // When the survivors stand in member order, each member's slot is
         // its own position.
-        if kept.len() == members.len()
-            && kept
-                .iter()
-                .zip(members)
-                .all(|(&row, &id)| candidates[row as usize].id == id)
-        {
+        if ring.members_are(kept.iter().map(|&row| candidates[row as usize].id)) {
             slots.extend((0..kept.len()).map(|slot| slot as u32));
             return true;
         }
@@ -836,10 +785,9 @@ impl ConsistentHash {
         kept: &[u32],
     ) -> Option<f64> {
         self.bounded.map(|(factor, margin)| {
-            // Both margins over the mean, the request being placed
-            // counted in it: the larger of the two is the bound. The
-            // product is taken as written, in 64-bit floats: an owner
-            // at the bound's edge stands or falls by its last bit.
+            // The mean counts the request being placed. The product is
+            // taken as written, in 64-bit floats: an owner at the bound's
+            // edge stands or falls by its last bit.
             let total: u64 = kept
                 .iter()
                 .map(|&k| u64::from(facts.in_flight(&candidates[k as usize])))
@@ -859,27 +807,11 @@ impl ConsistentHash {
         Some((facts.ring?, first, behind))
     }
 
-    /// The scores of a request placed on the ring its caller lent, by the
-    /// first of its places whose owner keeps it: the first place with no
-    /// bounded-load rule, and under one the first whose owner holds no more
-    /// requests than the bound ([`Self::bound`]). Where every owner is past
-    /// the bound nothing is ranked, as on the scorer's own ring.
-    ///
-    /// A place is walked once. The survivors its walk reaches are ranked in
-    /// the ring's order, the first at `1.0` and each next one a step below,
-    /// at most [`MAX_TARGETS`] of them, and the first of them is the
-    /// place's owner: the worker the bound tests is the one that leads the
-    /// ranking. A worker the ring names is the survivor that carries the
-    /// id its walk answers ([`survivor_at`]).
-    ///
-    /// A ring that reaches no survivor holds no worker yet, or is of
-    /// another membership than the rows. Under the plain ring a place's
-    /// owner is then the survivor at the position modulo the survivors, in
-    /// their list's order, and no other is ranked, so a key keeps one
-    /// worker there too: the bound holds that owner as any other. Under
-    /// the prefix form such a place has no owner, and where no place has
-    /// one nothing is ranked: the stages behind the ring place the
-    /// request.
+    /// Ranks as [`Self::rank`] does the survivors ([`survivor_at`]) the lent ring
+    /// reaches from the first place whose owner, the first survivor reached, is
+    /// within [`Self::bound`] (with no rule, the first place); nothing if none is.
+    /// A place that reaches no survivor has no owner under the prefix form, and on
+    /// the plain ring the survivor at the position modulo the survivors, ranked alone.
     fn rank_lent(
         &self,
         facts: &RequestFacts<'_>,
@@ -945,15 +877,11 @@ impl ConsistentHash {
         }
     }
 
-    /// The routing key that leads a request's prompt under the prefix
-    /// form, `0` for none: its session key, where a header or its caller
-    /// handed it. A key the request's own id handed
-    /// ([`RequestFacts::session_key_from_rid`]) names the session alone,
-    /// and the ring places that request by its prompt: the gateway's own
-    /// policy of this form hashes a header's key and never the id's
-    /// (`model_gateway/src/policies/prefix_hash.rs`, `select_worker_impl`).
-    /// The plain ring reads no such word: it places by the id's key as by
-    /// any other.
+    /// The routing key leading the prompt under the prefix form, `0` for none:
+    /// the session key, unless the request's own id handed it
+    /// ([`RequestFacts::session_key_from_rid`]): that request is placed by its
+    /// prompt, as `model_gateway/src/policies/prefix_hash.rs` hashes a header's
+    /// key and never the id's. The plain ring places by the id's key as by any other.
     fn leading_key(facts: &RequestFacts<'_>) -> u64 {
         if facts.session_key_from_rid {
             0
@@ -984,11 +912,10 @@ const APART: u8 = 1;
 /// A member may be a row of several pools, under their one mark.
 const SHARED: u8 = 2;
 
-/// The walk of [`ConsistentHash::own`] over a ring whose members `marks`
-/// tells apart as `BY` says: the rows met for the pool `number` are asked
-/// about and the first of them kept are handed out in the ring's order.
-/// One body, built once for each form, so a walk past another pool's
-/// members costs each the compares its ring needs. `false` where the walk
+/// The walk of [`ConsistentHash::own`] over a ring whose members `marks` tells
+/// apart as `BY` says: the rows met for pool `number` are asked about and the
+/// first kept handed out in ring order. Built once per form, so passing another
+/// pool's member costs only the compares its ring needs. `false` where the walk
 /// stopped at its bound or came round short of the rows handed.
 fn walk_pool<const BY: u8>(
     ring: &Ring,
@@ -1018,13 +945,13 @@ fn walk_pool<const BY: u8>(
         if met[..asked].contains(&member) {
             continue;
         }
-        let id = ring.members().get(member as usize);
+        let id = ring.member_id(member);
         // A ring of one pool names a member by its row's position: the
         // members and the rows both stand in the order of their ids. The
         // row there is read first, its id compared.
         let row = id.and_then(|id| match candidates.get(member as usize) {
-            Some(row) if row.id == *id => Some(member as usize),
-            _ => candidates.binary_search_by_key(id, |row| row.id).ok(),
+            Some(row) if row.id == id => Some(member as usize),
+            _ => candidates.binary_search_by_key(&id, |row| row.id).ok(),
         });
         let (Some(row), Some(slot)) = (row, met.get_mut(asked)) else {
             continue;
@@ -1129,31 +1056,11 @@ impl Scorer for ConsistentHash {
         self.bounded.is_some()
     }
 
-    /// The walk a whole pass ranks, with no pool read: from the request's
-    /// routing key over the ring's members, each member's row found by its
-    /// id among the rows, the filters asked about the rows met and no
-    /// others, and the first [`MAX_TARGETS`] of them kept handed out in the
-    /// ring's order. The walk ends there, or once every row handed was
-    /// asked. The targets are the whole pass's, row for row.
-    ///
-    /// The pool's list of engines is the host's word for what the walk
-    /// takes on trust: the rows are a pool's own under a membership epoch,
-    /// in the order of their ids, and the pool is numbered. `false`, with
-    /// what `kept` holds to be dropped, where the host does not say so,
-    /// where the request has no key the ring places by, where the pool was shown
-    /// with a row the ring does not hold, once [`DRAW_BOUND`] rows were
-    /// refused, which says nothing of the rows behind them, where the walk
-    /// came round the ring short of the rows handed, one of which the ring
-    /// does not hold: the whole pass decides.
-    ///
-    /// One ring serves every pool of its profile. The walk passes a member
-    /// that another pool showed by one read of its mark, as the whole pass
-    /// passes it by one slot, so a pool is walked whatever its share of
-    /// the ring.
-    ///
-    /// `false` too where the stage places by the ring the request's caller
-    /// lent ([`RequestFacts::ring`]): the whole pass places by that ring,
-    /// and this stage's ring is not read.
+    /// Walks the ring from the request's key (`own_key`), finding each member's
+    /// row by id and asking `keep` about the rows met alone, until [`MAX_TARGETS`]
+    /// are kept or every row handed was asked: the whole pass's targets, row for
+    /// row. Past the guards below, `false` (the whole pass decides) once [`DRAW_BOUND`]
+    /// rows were refused, or where the walk came round short of the rows handed.
     fn own(
         &self,
         facts: &RequestFacts<'_>,
@@ -1166,9 +1073,12 @@ impl Scorer for ConsistentHash {
         if key == 0 || !self.owns() {
             return false;
         }
+        // The whole pass places by a lent ring; this stage's ring is not read.
         if Self::lent(facts).is_some() {
             return false;
         }
+        // The host's engine list vouches that the rows are the pool's own under
+        // the membership epoch, in id order, and numbers the pool.
         if pool.membership_epoch == 0 || pool.engines.is_empty() {
             return false;
         }
@@ -1179,6 +1089,8 @@ impl Scorer for ConsistentHash {
             RwLockReadGuard::unlocked(&mut ring, || self.learn(epoch, number, candidates));
             ring.shown(epoch, number)
         });
+        // A pool shown out of id order, or with a row the ring does not hold,
+        // is the whole pass's.
         if ordered != Some(true) {
             return false;
         }
@@ -1207,31 +1119,11 @@ impl Scorer for ConsistentHash {
         self.own_by_place_most(facts, rows, MAX_TARGETS, place_of, keep)
     }
 
-    /// The walk of the ring the request's caller lent
-    /// ([`RequestFacts::ring`]), for a host that reads a row when the walk
-    /// asks about it. Each worker the ring names is found by its address's
-    /// id, asked of `keep` once, and the first `most` kept are handed out
-    /// in the ring's order: the first rows the pass over the whole pool
-    /// ranks on that ring, in its order. `most` is one to [`MAX_TARGETS`],
-    /// and is read as the nearer of the two where it is neither. The walk
-    /// ends at the row that makes its kept rows `most`: a caller that reads
-    /// one row has the ring asked for one worker where that worker is kept.
-    ///
-    /// The walk is the plain ring's, from the first place the request
-    /// states. The bounded-load rule reads every survivor's count, and the
-    /// prefix form states a place for each of its heads: the pass over the
-    /// whole pool places under both.
-    ///
-    /// `0` where the walk decides nothing and the pass over the whole pool
-    /// must: under those two forms, where no ring is lent or no place is
-    /// stated, and where a row of the pool is left not asked once
-    /// [`DRAW_BOUND`] rows were refused, which says nothing of the rows
-    /// behind them, or once the ring ended short of `most` kept. The walk
-    /// named no place for that row, and the pass over the whole pool says
-    /// what stands behind the ring's workers. A walk that asked about
-    /// every row of the pool decides by the rows it kept, whatever it
-    /// refused. Eleven rows are asked about at most: three kept and seven
-    /// refused ahead of the one that ends the walk.
+    /// Walks the lent ring ([`RequestFacts::ring`]) from the request's first place, asking
+    /// `keep` once per row met, until `most` are kept or every row was asked (whatever was
+    /// refused). `0` (the whole pass decides) under a bounded-load rule or the prefix form,
+    /// with no ring lent or place stated, after [`DRAW_BOUND`] refusals with rows unasked,
+    /// or where the ring ends with fewer than `most` kept and rows unasked.
     fn own_by_place_most(
         &self,
         facts: &RequestFacts<'_>,

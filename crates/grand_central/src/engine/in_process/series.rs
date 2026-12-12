@@ -5,16 +5,14 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "follower")]
-use super::request::PlaceRequest;
-#[cfg(feature = "follower")]
-use super::unplaced::{GivenUp, Unplaced};
+use super::unplaced::GivenUp;
 use super::InProcess;
 use crate::engine::{
     framework::{render_hosts, render_spec},
     Engine,
 };
 #[cfg(feature = "follower")]
-use crate::{service::client::DecisionUnavailable, tracking::Placement};
+use crate::service::client::DecisionUnavailable;
 
 /// The documents an engine was handed, by what became of each: the two
 /// counts of `smg_policy_spec_apply_total`. The engine's own, for its
@@ -168,40 +166,12 @@ impl PlacedByHost {
         }
     }
 
+    pub(super) fn for_send(&'static self, why: ByHost) -> WithoutController {
+        WithoutController(self.of(why))
+    }
+
     fn rows(&self) -> [(&'static str, u64); ByHost::ALL.len()] {
         ByHost::ALL.map(|why| (why.label(), self.of(why).load(Ordering::Relaxed)))
-    }
-}
-
-#[cfg(feature = "follower")]
-impl InProcess {
-    /// Marks `placed` under [`PlaceRequest::without_controller`].
-    #[inline(always)]
-    pub(super) fn mark_without_controller<'a>(
-        &'static self,
-        request: &PlaceRequest<'_>,
-        placed: Result<Placement<'a>, Unplaced>,
-    ) -> Result<Placement<'a>, Unplaced> {
-        match request.without_controller {
-            Some(why) => self.marked(why, placed),
-            None => placed,
-        }
-    }
-
-    /// `answer`, where it places the request, marked to count under `why`
-    /// once its request is sent ([`WithoutController`]): a selection by
-    /// itself counts nothing.
-    #[inline(always)]
-    pub(super) fn marked<'a>(
-        &'static self,
-        why: ByHost,
-        mut answer: Result<Placement<'a>, Unplaced>,
-    ) -> Result<Placement<'a>, Unplaced> {
-        if let Ok(placement) = &mut answer {
-            let count = self.placed_by_host.of(why);
-            placement.owes_count(WithoutController(count));
-        }
-        answer
     }
 }
 

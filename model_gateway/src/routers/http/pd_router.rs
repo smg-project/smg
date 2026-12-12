@@ -13548,7 +13548,7 @@ mod tests {
         // The client's words name the model the request was routed under.
         assert_eq!(
             error_message(response).await,
-            format!("the policy spec in force binds no pair plan for model '{UNKNOWN_MODEL_ID}'")
+            format!("the policy spec in force binds no pair plan for model '{UNKNOWN_MODEL_ID}'. Where a pair's binding of the model stands behind a single binding that matches it, write the pair's binding first")
         );
     }
 

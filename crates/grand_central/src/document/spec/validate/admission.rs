@@ -8,7 +8,7 @@
 //! that no binding names is off, and is checked for its shape as any other
 //! is. The engine over worker lists runs one that is on, and says what of
 //! it this build lacks where it builds the load limits
-//! ([`admitted_of`](super::load_limits::admitted_of)). A build without that
+//! (`admitted_of`). A build without that
 //! engine runs none: one that is on is refused there by name, behind every
 //! check of shape. That engine counts a limit of one that is on, in every
 //! host that runs it. Without it the limit is refused at its `rate_limits`.
@@ -239,7 +239,7 @@ pub(super) struct Host {
     pub(super) asks_by_frames: bool,
     /// Whether the host answers a refused request by the `refusal` block
     /// of the place that refused it
-    /// ([`StageRegistry::answering_refusal_blocks`](crate::stages::StageRegistry::answering_refusal_blocks)).
+    /// (`StageRegistry::answering_refusal_blocks`).
     pub(super) answers_refusal_blocks: bool,
 }
 

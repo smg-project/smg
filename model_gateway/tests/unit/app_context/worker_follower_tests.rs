@@ -6195,7 +6195,9 @@ async fn a_refusal_of_a_limit_its_controller_counts_says_the_amount_with_no_room
 #[tokio::test]
 async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alone() {
     const BUDGET: u32 = 3;
-    let spec = limited_by("tenant", "requests_per_minute", BUDGET);
+    let mut spec = limited_by("tenant", "requests_per_minute", BUDGET);
+    // Until the first host count, `auto` gives the gateway no budget for a late reply.
+    spec.admissions.get_mut("batch").expect("batch").share = 1.0;
     let (controller, [address, admin], _file) = controller_limiting(&spec).await;
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
@@ -6209,14 +6211,13 @@ async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alon
         let (url, sent) = counting_worker().await;
         tell(&store, &holder, &url, Role::Single, MODEL);
         let (app, router) = gateway_under_the_limit(address, &url).await;
+        let engine = app.policy_registry.engine().expect("the engine runs");
+        assert!(!engine.awaits_hosts(), "the only gateway has its share");
         let acme = RouteRequestMeta::new(TenantKey::new("auth:acme"));
         let other = RouteRequestMeta::new(TenantKey::new("auth:other"));
 
-        // One tenant's requests, until its controller refuses one. The
-        // controller decides a stream's asks in order, so it has counted
-        // every ask of that tenant by then: it passed the tenant's budget
-        // and no ask more. The worker was sent the requests that were
-        // answered and no other.
+        // The controller decides in order. By its first refusal it has
+        // counted even the asks whose answers came late.
         let ((refusal, _), answered) = generated_until_refused(&router, &app, Some(&acme)).await;
         limits_refusal(refusal);
         let budget = u64::from(BUDGET);
@@ -6237,9 +6238,8 @@ async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alon
             "the controller refused"
         );
 
-        // Another tenant's budget is its own, and a request of no tenant
-        // passes uncounted: each is answered behind the first tenant's
-        // refusal, whoever decided it.
+        // Either engine gives the other tenant its own budget and passes
+        // a request without a tenant uncharged.
         assert_eq!(generate_as(&router, Some(&other)).await, StatusCode::OK);
         assert_eq!(limit_counted(admin, "no-tenant").await, 0, "a tenant each");
         assert_eq!(generate_as(&router, None).await, StatusCode::OK);

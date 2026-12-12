@@ -171,7 +171,7 @@ impl PlacedPair {
     /// A pair of which the engine is owed nothing keeps no side: its two
     /// workers are taken in place, as a single request's worker is.
     pub fn by_engine(placement: Placement<'_>, stated: Stated) -> Option<Self> {
-        // A pair counts once, on its prefill's send.
+        // The prefill carries the count for whichever leg goes out first.
         #[cfg(feature = "follower")]
         let owed = placement.without_controller();
         if !placement.owes_events() {

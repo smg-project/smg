@@ -22,9 +22,7 @@
 //! fallback is asked with no scope of its own: the engine opens the scopes
 //! of a profile's own stages, not a fallback's. Each adapter declares the
 //! plugin's needs and its fallback's, so the profile's needs hold them
-//! whichever stage the plugin is bound as. The adapters are generic over
-//! the plugin's kind: what a kind bound is their [`BoundPlugin`], declared
-//! here beside its only readers.
+//! whichever stage the plugin is bound as.
 
 use std::sync::Arc;
 
@@ -60,17 +58,14 @@ pub enum Stage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fallback;
 
-/// A plugin bound to one profile, as its three stage adapters read it: the
-/// decision the engine opens through [`DecisionScope`] answers the filter,
-/// the scorer and the picker, and one scorer or picker of those made
-/// through one binder forwards the lifecycle, one `observe_` call per event
-/// of a kind the plugin's row lists and no call for an event of another. It
-/// makes no call for a load report told to a stage whose fallback said it
-/// keeps reports where the stage was made.
-/// This crate's plugin kinds implement it and these adapters alone call
-/// it. It is public for the adapters' bounds and no public path names it:
-/// a host builds the adapters from what a kind bound and never writes this
-/// name.
+/// A plugin bound to one profile, as its stage adapters read it: the decision
+/// opened through [`DecisionScope`] answers all three stages. Of the scorers and
+/// pickers made through one binder, one forwards the lifecycle: one `observe_`
+/// call per event of a kind the plugin's row lists, none for another kind, none
+/// for an issue whose pick names no prefill worker, and none for a load report
+/// told to a stage whose fallback said, where the stage was made, that it keeps
+/// reports. This crate's plugin kinds implement it and only these adapters call
+/// it; it is public for their bounds and no public path names it.
 pub trait BoundPlugin: DecisionScope + 'static {
     /// The plugin's name: the trace and a shed carry it as the stage.
     fn name(&self) -> &'static str;

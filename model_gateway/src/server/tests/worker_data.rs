@@ -7,8 +7,8 @@
 
 use std::{
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -19,8 +19,8 @@ use openai_protocol::{
 };
 use smg_grand_central::{
     document::{OverloadSpec, PolicySpec},
-    engine::{Candidate, RequestFacts, Scorer, TieBand, WorkerId},
-    stages::{Lifecycle, StageRegistry},
+    engine::{Candidate, Picker, RequestFacts, Scorer, Targets, TieBand, WorkerId},
+    stages::{Best, Lifecycle, StageRegistry},
     tracking::{EventKind, EventSet, Membership},
 };
 use smg_grpc_client::common_proto::{
@@ -39,7 +39,7 @@ use crate::{
     routers::{
         common::{
             placement::{select_single, PlacementInputs, Stated},
-            snapshot::RoutingPool,
+            snapshot::{RoutingPool, WorkerRegistry},
         },
         error,
         grpc::backend_client::BasicWorkerBuilder,
@@ -292,28 +292,39 @@ async fn the_started_gateway_reads_its_documents_overload_switch_and_shed_word()
 /// refusal's own words, and so does one whose bindings differ on the shed
 /// word. So does a document whose block is on over a gateway whose two
 /// thresholds are both none: the switch would switch nothing on, and the
-/// refusal names the two settings and the two ways out.
+/// refusal names the two settings and the two ways out. So does a block
+/// that is on over a profile with no `not-overloaded`, ahead of the
+/// thresholds.
 #[tokio::test]
 async fn a_document_whose_overload_words_this_gateway_refuses_ends_the_start() {
     let stated = (Some(32), Some(0.9));
-    for (blocks, (waiting, usage), refusal) in [
+    let mut unfiltered = bound(&[said(true, false)]);
+    for profile in unfiltered.profiles.values_mut() {
+        profile
+            .filter
+            .retain(|stage| stage.name() != "not-overloaded");
+    }
+    let lacking = "Grand Central: bindings[0].overload asks for the decision's overload veto, which only the `not-overloaded` filter applies, and profiles.round_robin.filter does not list it: add `not-overloaded` there, or set the block's `enabled` and `shed_when_all_vetoed` to false";
+    for (document, (waiting, usage), refusal) in [
         (
-            vec![said(true, false), said(false, false)],
+            bound(&[said(true, false), said(false, false)]),
             stated,
             "Grand Central: bindings[1].overload.enabled = false is not the true bindings[0] says, by its block or the block's default: a gateway builds its workers with one default set of overload thresholds, so the bindings of its document say one word",
         ),
         (
-            vec![said(true, false), said(true, true)],
+            bound(&[said(true, false), said(true, true)]),
             stated,
             "Grand Central: bindings[1].overload.shed_when_all_vetoed = true is not the false bindings[0] says, by its block or the block's default: a gateway's routes read one shed word for the process, so the bindings of its document say one word",
         ),
         (
-            vec![said(true, false)],
+            bound(&[said(true, false)]),
             (None, None),
             "Grand Central: worker_overload_waiting_requests and worker_overload_token_usage are both none beside a policy document whose overload block is on: the block has no default threshold to switch on, and a worker's own thresholds veto either way; state a threshold, or switch the block off in the document",
         ),
+        (unfiltered.clone(), stated, lacking),
+        (unfiltered, (None, None), lacking),
     ] {
-        let refused = build_app_context(&under(bound(&blocks), waiting, usage), Extensions::new())
+        let refused = build_app_context(&under(document, waiting, usage), Extensions::new())
             .await
             .err();
         assert_eq!(refused.as_deref(), Some(refusal));
@@ -445,29 +456,86 @@ async fn counting_worker() -> (String, Arc<AtomicUsize>) {
     (format!("http://{address}"), count)
 }
 
+/// The worker [`GoesOver`] picks first, and the registry it marks that
+/// worker overloaded in.
+type GoingOver = Arc<OnceLock<(Arc<WorkerRegistry>, Arc<dyn Worker>)>>;
+
+/// A host's own picker: it picks the first registered worker where the
+/// filters kept it, and the next one otherwise. Its first pick marks that
+/// worker overloaded, as a load report that lands between the engine's pick
+/// and the send does.
+#[derive(Debug)]
+struct GoesOver {
+    first: GoingOver,
+    marked: AtomicBool,
+}
+
+impl Lifecycle for GoesOver {}
+
+impl Picker for GoesOver {
+    fn name(&self) -> &'static str {
+        "goes-over"
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        let Some((registry, first)) = self.first.get() else {
+            return;
+        };
+        let id = WorkerId::from_address(first.url());
+        let is_first = |&row: &u32| candidates.get(row as usize).is_some_and(|c| c.id == id);
+        let found = kept.iter().position(is_first);
+        let at = found.unwrap_or(0);
+        let (Some(row), Some(score)) = (kept.get(at..=at), scores.get(at..=at)) else {
+            return;
+        };
+        Best.pick(facts, candidates, row, score, band, out);
+        if found.is_some() && !self.marked.swap(true, Ordering::SeqCst) {
+            registry.set_worker_overloaded(first, true);
+        }
+    }
+}
+
 /// Under a supplied document whose shed word is on, the route's own check at
-/// dispatch sheds a request whose chosen worker is overloaded: it answers
-/// 503 by the overload shed's code, sends the request to no worker and
-/// picks no second one, though one stands clear. A profile with no
-/// `not-overloaded` stage lets the engine choose such a worker. Under the
-/// same document with the shed word off both requests are sent.
+/// dispatch sheds a request whose chosen worker went over its thresholds
+/// after the engine's pick: it answers 503 by the overload shed's code,
+/// sends the request to no worker and picks no second one. The profile
+/// lists `not-overloaded`, so the next request goes to the other worker.
+/// Under the same document with the shed word off both requests are sent.
 #[tokio::test]
 async fn a_pick_overloaded_at_dispatch_is_shed_under_a_documents_shed_word() {
     for shed in [true, false] {
+        let first = GoingOver::default();
+        let handed = Arc::clone(&first);
+        let mut stages = StageRegistry::builtin();
+        stages
+            .picker("goes-over", move || {
+                Box::new(GoesOver {
+                    first: Arc::clone(&handed),
+                    marked: AtomicBool::new(false),
+                })
+            })
+            .expect("a free name");
         let mut document = bound(&[said(true, shed)]);
         for profile in document.profiles.values_mut() {
-            profile
-                .filter
-                .retain(|stage| stage.name() != "not-overloaded");
+            profile.pick = "goes-over".into();
         }
-        let app = build_app_context(&under(document, Some(32), Some(0.9)), Extensions::new())
+        let host = Extensions::new().policy_stages(stages);
+        let app = build_app_context(&under(document, Some(32), Some(0.9)), host)
             .await
             .expect("the gateway starts");
         assert_eq!(app.worker_registry.overload_shed_enabled(), shed);
 
-        // Two HTTP workers of the model, the first over its thresholds.
+        // Two HTTP workers of the model, both under their thresholds.
         let mut sent = Vec::new();
-        for overloaded in [true, false] {
+        for _ in 0..2 {
             let (url, count) = counting_worker().await;
             let worker: Arc<dyn Worker> = Arc::new(
                 BasicWorkerBuilder::new(&url)
@@ -482,15 +550,13 @@ async fn a_pick_overloaded_at_dispatch_is_shed_under_a_documents_shed_word() {
             app.worker_registry
                 .register(Arc::clone(&worker))
                 .expect("the worker registers");
-            assert_eq!(
-                app.worker_registry
-                    .set_worker_overloaded(&worker, overloaded),
-                overloaded
-            );
+            if sent.is_empty() {
+                let registry = Arc::clone(&app.worker_registry);
+                assert!(first.set((registry, worker)).is_ok(), "one first worker");
+            }
             sent.push(count);
         }
 
-        // Round robin gives each of the two workers one of two requests.
         let router = Router::new(&app).await.expect("the HTTP router");
         let mut answers = Vec::new();
         for _ in 0..2 {
