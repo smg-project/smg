@@ -2194,7 +2194,7 @@ impl Cli {
         match self.command {
             Some(Commands::Launch(args)) => Ok(*args),
             None => Ok(self.router_args),
-            Some(Commands::Spec(_)) => Err(clap::Error::raw(
+            Some(Commands::Spec(_)) => Err(spec::usage_error(
                 ErrorKind::ArgumentConflict,
                 "spec must precede all options",
             )),

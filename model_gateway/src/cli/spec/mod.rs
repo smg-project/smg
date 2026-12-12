@@ -3,6 +3,7 @@
 mod controller;
 
 use std::{
+    ffi::OsStr,
     fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -11,13 +12,18 @@ use std::{
 };
 
 use anyhow::{anyhow, ensure, Context, Result};
-use clap::{builder::NonEmptyStringValueParser, error::ErrorKind, Parser, Subcommand};
+use clap::{
+    builder::{NonEmptyStringValueParser, TypedValueParser},
+    error::ErrorKind,
+    CommandFactory, Parser, Subcommand,
+};
 use rustls::{
     pki_types::{pem::PemObject, CertificateDer},
     RootCertStore,
 };
 use smg_grand_central::document::operator::{Format, MAX_DOCUMENT_BYTES};
 use tokio::{runtime::Builder, time::timeout};
+use tonic::metadata::AsciiMetadataValue;
 use url::Url;
 
 /// Read, apply or roll back a Grand Central controller's policy spec
@@ -28,8 +34,8 @@ pub(super) struct Spec {
     #[arg(long, value_name = "URL")]
     controller: String,
     /// Operator name the controller accepts without verification
-    #[arg(long, value_name = "NAME")]
-    principal: String,
+    #[arg(long, value_name = "NAME", value_parser = PrincipalParser)]
+    principal: AsciiMetadataValue,
     /// PEM root certificate for HTTPS (required, at most 1 MiB)
     #[arg(long, value_name = "FILE")]
     ca_cert: Option<PathBuf>,
@@ -64,6 +70,36 @@ enum Operation {
     },
 }
 
+pub(super) fn usage_error(kind: ErrorKind, message: &str) -> clap::Error {
+    Spec::command().error(kind, message)
+}
+
+// A function parser would echo the rejected name, including control characters.
+#[derive(Clone)]
+struct PrincipalParser;
+
+impl TypedValueParser for PrincipalParser {
+    type Value = AsciiMetadataValue;
+
+    fn parse_ref(
+        &self,
+        _: &clap::Command,
+        _: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        value
+            .to_str()
+            .filter(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_graphic()))
+            .and_then(|name| name.parse().ok())
+            .ok_or_else(|| {
+                usage_error(
+                    ErrorKind::InvalidValue,
+                    "--principal requires a nonempty name in visible ASCII",
+                )
+            })
+    }
+}
+
 // Check the spelling before URL parsing can discard a path or extra slash.
 fn origin(input: &str) -> Option<Url> {
     let (scheme, rest) = input.split_once("://")?;
@@ -82,14 +118,14 @@ fn origin(input: &str) -> Option<Url> {
 impl Spec {
     pub(super) fn run(self) -> ExitCode {
         let Some(url) = origin(&self.controller) else {
-            clap::Error::raw(
+            usage_error(
                 ErrorKind::InvalidValue,
                 "--controller requires an HTTP or HTTPS origin without credentials, path, query or fragment",
             )
             .exit();
         };
         if (url.scheme() == "https") != self.ca_cert.is_some() {
-            clap::Error::raw(
+            usage_error(
                 ErrorKind::InvalidValue,
                 "HTTPS requires --ca-cert and HTTP does not accept it",
             )
@@ -108,7 +144,7 @@ impl Spec {
         let ca = self.ca_cert.as_deref().map(read_ca).transpose()?;
         let runtime = Builder::new_current_thread().enable_all().build()?;
         runtime.block_on(async {
-            let client = controller::Client::new(&url, &self.principal, ca)?;
+            let client = controller::Client::new(&url, self.principal, ca)?;
             timeout(Duration::from_secs(30), self.operation.send(client))
                 .await
                 .context("controller request timed out, check the running spec before retrying")?

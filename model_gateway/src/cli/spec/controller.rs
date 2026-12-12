@@ -32,7 +32,11 @@ pub(super) struct Client {
 }
 
 impl Client {
-    pub(super) fn new(url: &Url, principal: &str, ca: Option<RootCertStore>) -> Result<Self> {
+    pub(super) fn new(
+        url: &Url,
+        principal: AsciiMetadataValue,
+        ca: Option<RootCertStore>,
+    ) -> Result<Self> {
         let mut endpoint =
             Endpoint::from_shared(url.to_string())?.connect_timeout(Duration::from_secs(5));
         if let Some(roots) = ca {
@@ -50,7 +54,7 @@ impl Client {
         }
         Ok(Self {
             rpc: GrandCentralClient::new(endpoint.connect_lazy()),
-            principal: principal.parse().context("invalid --principal")?,
+            principal,
         })
     }
 

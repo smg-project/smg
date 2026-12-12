@@ -402,6 +402,51 @@ async fn spec_trusts_the_controllers_private_ca() -> Result<()> {
     .await
 }
 
+fn assert_spec_usage(error: &str, reason: &str) {
+    let first = error.lines().next().unwrap_or_default();
+    assert!(first.contains(reason), "{error:?}");
+    assert!(error.contains("\nUsage: smg spec "), "{error:?}");
+    assert!(error.ends_with("try '--help'.\n"), "{error:?}");
+}
+
+#[tokio::test]
+async fn spec_rejects_invalid_principals_before_reading_files() -> Result<()> {
+    let http = "http://127.0.0.1:1";
+    let https = "https://127.0.0.1:1";
+    for (name, url, args) in [
+        ("op\nerator", http, &["get"][..]),
+        ("", http, &["rollback", "1"]),
+        ("op\terator", http, &["apply", "policy.yaml", "--dry-run"]),
+        ("ops team", http, &["get"]),
+        ("op\rerator", http, &["get"]),
+        ("op\x7ferator", http, &["get"]),
+        ("op\x1b[31m", http, &["get"]),
+        ("opérator", https, &["--ca-cert", "missing.pem", "get"]),
+    ] {
+        let (_, error) = command(url, name, args, 2).await?;
+        assert_spec_usage(&error, "--principal");
+        assert!(name.is_empty() || !error.contains(name), "{error:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn spec_after_gateway_options_shows_the_required_order() -> Result<()> {
+    let url = "http://127.0.0.1:1";
+    for flag in ["--prefill", "--encode"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_smg"))
+            .args([flag, url, "spec"])
+            .args(["--controller", url, "--principal", "operator", "get"])
+            .output()
+            .await?;
+        let error = String::from_utf8(output.stderr)?;
+        assert_eq!(output.status.code(), Some(2), "{flag} {error}");
+        assert!(output.stdout.is_empty());
+        assert_spec_usage(&error, "spec must precede all options");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn spec_rejects_ambiguous_writes_and_gateway_arguments_before_dialing() -> Result<()> {
     let url = "http://127.0.0.1:1";
@@ -434,9 +479,15 @@ async fn spec_rejects_ambiguous_writes_and_gateway_arguments_before_dialing() ->
         &["apply", "policy.yaml", "--dry-run", "--unguarded"],
         &["rollback", "0"],
         &["--prefill", "http://example.com", "get"],
-        &["--ca-cert", "root.pem", "get"],
     ] {
         command(url, "operator", args, 2).await?;
+    }
+    for (controller, args) in [
+        (url, &["--ca-cert", "root.pem", "get"][..]),
+        ("https://localhost", &["get"]),
+    ] {
+        let (_, error) = command(controller, "operator", args, 2).await?;
+        assert_spec_usage(&error, "--ca-cert");
     }
     for bad in [
         "http://user:secret@localhost",
@@ -445,9 +496,9 @@ async fn spec_rejects_ambiguous_writes_and_gateway_arguments_before_dialing() ->
         "http://127.0.0.1:1/secret/..",
         "http:///127.0.0.1:1",
         "http:localhost",
-        "https://localhost",
     ] {
         let (_, error) = command(bad, "operator", &["get"], 2).await?;
+        assert_spec_usage(&error, "--controller");
         assert!(!error.contains("secret"), "{error}");
     }
     Ok(())
