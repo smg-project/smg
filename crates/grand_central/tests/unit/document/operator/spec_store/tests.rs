@@ -1171,6 +1171,35 @@ fn a_pipe_under_a_generations_name_is_refused_unread() {
     assert_eq!(refused.to_string(), "the path leads to no regular file");
 }
 
+/// A generation's name that holds no regular file of the directory, a
+/// link to a file outside it, a pipe or a directory, is refused by its
+/// kind at every read of its content and of its time: no link is followed.
+#[cfg(unix)]
+#[test]
+fn only_a_regular_file_under_a_generations_name_is_read() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let outside = tempfile::NamedTempFile::new().expect("a file outside the store");
+    fs::write(outside.path(), "outside the store").expect("the file");
+    symlink(outside.path(), dir.path().join(name_of(1, "yaml"))).expect("a link");
+    pipe_at(&dir.path().join(name_of(2, "yaml")));
+    fs::create_dir(dir.path().join(name_of(3, "yaml"))).expect("a directory");
+    let store = SpecStore::open(dir.path().to_owned()).expect("the directory opens");
+    assert_eq!(store.kept(), [at(1, YAML), at(2, YAML), at(3, YAML)]);
+
+    for (generation, kind) in [(1, LINK_NOT_FOLLOWED), (2, NOT_A_FILE), (3, NOT_A_FILE)] {
+        let read = store
+            .read(at(generation, YAML))
+            .expect_err("no regular file");
+        let written = store
+            .written(at(generation, YAML))
+            .expect_err("no regular file");
+        assert_eq!(
+            (read.to_string(), written.to_string()),
+            (kind.to_owned(), kind.to_owned())
+        );
+    }
+}
+
 #[test]
 fn a_refused_generation_goes_off_file_again() {
     let dir = tempfile::tempdir().expect("a temp dir");

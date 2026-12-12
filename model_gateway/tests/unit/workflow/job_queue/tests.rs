@@ -3515,6 +3515,125 @@ fn an_update_job_waits_for_the_bound_of_every_step() {
     assert_eq!(update_wait(), Duration::from_secs(50));
 }
 
+/// Three attempts of each of the six steps, 165 seconds a round.
+#[test]
+fn a_wasm_module_job_waits_for_the_bound_of_every_step() {
+    assert_eq!(wasm_registration_wait(), Duration::from_secs(3 * 165));
+}
+
+/// The connection's 100 attempts of two hours and the validation's three of one second.
+#[test]
+fn an_mcp_server_job_waits_for_the_bound_of_every_step() {
+    assert_eq!(mcp_registration_wait(), Duration::from_secs(100 * 7200 + 3));
+}
+
+/// A compile of 600 seconds outlasts the 495-second slice, and the job reports the run's end.
+#[tokio::test(start_paused = true)]
+async fn a_wasm_module_job_reports_a_run_that_ends_past_its_bound() {
+    use wfaas::{FunctionStep, StepDefinition, StepResult, WorkflowContext};
+
+    use crate::workflow::WasmRegistrationWorkflowData;
+
+    let context = create_test_app_context();
+    let engines = WorkflowEngines::new(&context.router_config);
+    let compile = FunctionStep::new(|_: &mut WorkflowContext<WasmRegistrationWorkflowData>| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            Ok(StepResult::Success)
+        })
+    });
+    engines
+        .wasm_registration
+        .register_workflow(
+            WorkflowDefinition::new("wasm_module_registration", "A long compile").add_step(
+                StepDefinition::new("validate_wasm_component", "Compile", Arc::new(compile))
+                    .with_timeout(Duration::from_secs(3600)),
+            ),
+        )
+        .unwrap();
+    context.workflow_engines.set(engines).unwrap();
+    let descriptor = WasmModuleDescriptor {
+        name: "late".to_string(),
+        file_path: "/modules/late.wasm".to_string(),
+        module_type: WasmModuleType::Middleware,
+        attach_points: Vec::new(),
+        add_result: None,
+    };
+    let job = Job::AddWasmModule {
+        config: Box::new(WasmModuleConfigRequest::new(
+            descriptor,
+            uuid::Uuid::now_v7(),
+        )),
+    };
+
+    let started = tokio::time::Instant::now();
+    let end = execute_job(&job, &context, &DashSet::new(), None).await;
+    assert_eq!(
+        end,
+        Ok("late completed successfully via workflow".to_string())
+    );
+    assert!(started.elapsed() >= Duration::from_secs(600));
+}
+
+/// After 485 seconds of backoff, the last attempt connects 282 seconds past the slice.
+#[tokio::test(start_paused = true)]
+async fn an_mcp_server_job_reports_a_connection_made_past_its_bound() {
+    use std::sync::atomic::AtomicU32;
+
+    use wfaas::{FunctionStep, StepId, StepResult, WorkflowContext};
+
+    use crate::workflow::McpWorkflowData;
+
+    let context = create_test_app_context();
+    let engines = WorkflowEngines::new(&context.router_config);
+    let attempts = Arc::new(AtomicU32::new(0));
+    let connect = {
+        let attempts = Arc::clone(&attempts);
+        FunctionStep::new(move |run: &mut WorkflowContext<McpWorkflowData>| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                if attempt < 100 {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_secs(7000)).await;
+                run.data.connected = true;
+                Ok(StepResult::Success)
+            })
+        })
+    };
+    let mut workflow = create_mcp_registration_workflow();
+    workflow
+        .steps
+        .iter_mut()
+        .find(|step| step.id == StepId::new("connect_mcp_server"))
+        .expect("the connection step")
+        .executor = Arc::new(connect);
+    engines.mcp.register_workflow(workflow).unwrap();
+    context.workflow_engines.set(engines).unwrap();
+    // A required server: a run whose connection never succeeds fails.
+    let job = Job::RegisterMcpServer {
+        config: Box::new(McpServerConfigRequest {
+            name: "late".to_string(),
+            config: serde_json::from_value(serde_json::json!({
+                "name": "late",
+                "protocol": "streamable",
+                "url": "http://127.0.0.1:9/mcp",
+                "required": true,
+            }))
+            .unwrap(),
+        }),
+    };
+
+    let started = tokio::time::Instant::now();
+    let end = execute_job(&job, &context, &DashSet::new(), None).await;
+    assert_eq!(
+        end,
+        Ok("late completed successfully via workflow".to_string())
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 100);
+    assert!(started.elapsed() > mcp_registration_wait());
+}
+
 /// A step that may run twice counts twice, so the wait holds through a
 /// retry of the policy cleanup.
 #[test]

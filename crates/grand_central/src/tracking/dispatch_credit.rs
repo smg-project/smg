@@ -158,7 +158,7 @@ pub struct DispatchCredit {
     /// and writes, unless it follows another count ([`Self::credits`]).
     credits: Credits,
     /// The standing count this one follows, from the keep that built it
-    /// beside that count's readers on ([`Self::follow`]): every word of
+    /// beside that count's readers on (`Self::follow`): every word of
     /// this count reads and writes that count's entries. Unset for a count
     /// an engine holds as its own.
     follows: OnceLock<Arc<DispatchCredit>>,
@@ -398,7 +398,7 @@ impl DispatchCredit {
     /// one of its counts credits a remainder, and never under a document
     /// that writes no such profile.
     ///
-    /// In line at its two callers, as [`Self::sent_holding`] is: the road
+    /// In line at its two callers, as `Self::sent_holding` is: the road
     /// of a document with no admission keeps it in line as it had it with
     /// one caller.
     #[inline(always)]
@@ -856,7 +856,7 @@ type Tally = RankTable;
 /// time cutoff `cutoff`: the sample less the delay, or the cutoff where
 /// that is later. The one place the delay is applied, so every reader of
 /// the count follows it, and so does the instant a row's ended sends
-/// count behind ([`DispatchCreditPass::flying`]). A sample sooner than
+/// count behind (`DispatchCreditPass::flying`). A sample sooner than
 /// the delay behind the clock's start releases through instant zero, as
 /// a row without a report does.
 #[inline(always)]

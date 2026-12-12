@@ -1165,8 +1165,8 @@ async fn own_pair(
         |(prefill, _): &(Placed, Placed)| prefill,
         |capacity| router.select_pd_pair(MODEL, inputs, capacity, stated, None),
         |(prefill, decode)| {
-            let (prefill, unsent) = prefill.unsent();
-            ((prefill, decode), unsent)
+            let (prefill, unsent, count) = prefill.unsent();
+            ((prefill, decode), unsent, count)
         },
     )
     .await

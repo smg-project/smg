@@ -703,3 +703,104 @@ fn a_record_under_this_identity_that_came_back_lower_is_taken_above_the_highest_
         TickOutcome::Acquired { term: 4 }
     );
 }
+
+/// Past a lost record a take's acquire stamp is above every stamp the run
+/// saw, whatever the wall clock reads: a record stamped an hour ahead of
+/// this host's clock, then lost, is not followed by a take under its stamp.
+#[test]
+fn a_take_past_a_lost_record_stamps_above_every_stamp_the_run_saw() {
+    let mut lease = MemoryLease::new();
+    let ahead = u64::try_from(
+        (SystemTime::now() + Duration::from_secs(3_600))
+            .duration_since(UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_micros(),
+    )
+    .expect("a stamp");
+    let held = LeaseRecord {
+        acquired_at_micros: ahead,
+        renewed_at_micros: ahead,
+        ..held_by("x@host:8", 1, 3_000)
+    };
+    assert_eq!(
+        lease.write(None, &held).expect("a write"),
+        ConditionalWriteOutcome::Done
+    );
+    let mut b = candidate(&lease, "b@host:2");
+    let t0 = Instant::now() + AHEAD;
+    assert!(matches!(
+        b.tick(t0).expect("follow"),
+        TickOutcome::Following { term: 1, .. }
+    ));
+    lease.lose();
+    assert_eq!(b.tick(t0 + S).expect("look"), TickOutcome::Gone { term: 1 });
+    assert_eq!(
+        b.tick(t0 + 4 * S).expect("take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    let took = b.observed().expect("the take").acquired_at_micros;
+    assert!(took > ahead, "{took} not above {ahead}");
+}
+
+/// A run that saw the last stamp a record counts takes no lease: no renewal would move its record.
+#[test]
+fn a_take_past_the_last_stamp_is_an_error() {
+    let mut lease = MemoryLease::new();
+    let last = LeaseRecord {
+        acquired_at_micros: u64::MAX,
+        renewed_at_micros: u64::MAX,
+        ..held_by("x@host:8", 1, 3_000)
+    };
+    assert_eq!(
+        lease.write(None, &last).expect("a write"),
+        ConditionalWriteOutcome::Done
+    );
+    let mut b = candidate(&lease, "b@host:2");
+    let t0 = Instant::now() + AHEAD;
+    assert!(matches!(
+        b.tick(t0).expect("follow"),
+        TickOutcome::Following { term: 1, .. }
+    ));
+    // The record is removed by hand: the run still counts the stamp it saw.
+    lease.lose();
+    let took = (1..10u32)
+        .map(|k| b.tick(t0 + k * S))
+        .find(|step| !matches!(step, Ok(TickOutcome::Gone { .. })));
+    assert!(
+        matches!(took, Some(Err(ElectError::Stamp(u64::MAX)))),
+        "{took:?}"
+    );
+}
+
+/// Every stamp a run writes counts toward the floor its next take's stamp
+/// stands above, before any read of it: a take, a renewal, a release, and
+/// a release written again under a higher term.
+#[test]
+fn every_stamp_a_run_writes_counts_toward_its_next_takes_floor() {
+    let lease = MemoryLease::new();
+    let stored = || {
+        let record = lease.clone().read().expect("a read");
+        record.expect("a record")
+    };
+    let mut a = candidate(&lease, "a@host:1");
+    let t0 = Instant::now() + AHEAD;
+    let mut below = Vec::new();
+    let mut wrote = |what: &'static str, a: &Elector| {
+        let record = stored();
+        if a.highest_stamp < record.acquired_at_micros.max(record.renewed_at_micros) {
+            below.push(what);
+        }
+    };
+    let took = a.tick(t0).expect("the take");
+    assert_eq!(took, TickOutcome::Acquired { term: 1 });
+    wrote("a take", &a);
+    let renewed = a.tick(t0 + S).expect("a renewal");
+    assert_eq!(renewed, TickOutcome::Renewed { term: 1 });
+    wrote("a renewal", &a);
+    assert!(a.release().expect("the release"));
+    wrote("a release", &a);
+    assert!(!a.step_down(Some(4), t0 + 2 * S).expect("the word"));
+    assert_eq!(stored().term, 4, "the release written again under term 4");
+    wrote("a release under a higher term", &a);
+    assert!(below.is_empty(), "writes above the floor: {below:?}");
+}

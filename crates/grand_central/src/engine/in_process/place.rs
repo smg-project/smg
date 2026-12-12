@@ -132,6 +132,8 @@ use self::{
     rule_places::{hold_ahead, hold_to_rule, taken_ahead},
     single::{drawn_ahead, key_ahead, owing_ahead, place_ahead, single},
 };
+#[cfg(feature = "follower")]
+use super::ByHost;
 use super::{
     call::{Call, Named, ASKED_AGAIN},
     document::SingleFirst,
@@ -1411,7 +1413,8 @@ impl InProcess {
     /// the route's rule is asked of the pair's two workers and of its two
     /// lists. With no item the three lists are placed as their pair.
     ///
-    /// Where a picker that may decide a side of its pair takes turns, a
+    /// Where a profile that may decide a side of its pair holds it (its
+    /// picker takes turns, or a scorer orders the side by its rows), a
     /// pair or an encode request that states a rule and names no worker
     /// is held ahead of its first decision ([`PlaceRequest::admits`]).
     /// Where the rule refuses a worker of a list and takes another,
@@ -1605,6 +1608,8 @@ impl InProcess {
     /// [`Prompt::entry`]: super::request::Prompt::entry
     pub fn place<'a>(&'static self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
         let placed = self.placed(request);
+        #[cfg(feature = "follower")]
+        let placed = self.marked(request.without_controller, placed);
         // The call's answer is final here. A shed's two words are copied
         // out of the answer where it stands, and its count is owed until
         // the answer is handed on. No address of the answer is taken and
@@ -1623,6 +1628,20 @@ impl InProcess {
             None
         };
         placed
+    }
+
+    /// A local placement owes a count only if its request reaches a send.
+    #[cfg(feature = "follower")]
+    #[inline(always)]
+    fn marked<'a>(
+        &'static self,
+        why: Option<ByHost>,
+        mut answer: Result<Placement<'a>, Unplaced>,
+    ) -> Result<Placement<'a>, Unplaced> {
+        if let (Some(why), Ok(placement)) = (why, &mut answer) {
+            placement.owes_count(self.placed_by_host.for_send(why));
+        }
+        answer
     }
 
     /// What [`Self::place`] answers, with nothing counted: the request's

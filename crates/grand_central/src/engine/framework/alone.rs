@@ -896,8 +896,10 @@ impl Engine {
             if by_assignment && self.assigned_at_random(place) {
                 return OnePick::NoKey(stage);
             }
-            let by_ring =
-                matches!(stage, InTheWay::Scorer(_)) && marks.is_some_and(|marks| marks.keyed());
+            // A zero-temperature picker also takes the best score, but cannot draw alone.
+            let by_ring = marks.is_some_and(|marks| marks.owns() && marks.key_place())
+                && matches!(stage, InTheWay::Scorer("consistent-hash"))
+                && self.own_picker(place.index) == Some(super::OwnPicker::Draws);
             if by_ring && self.keyed_by_its_ring_alone(place) {
                 return OnePick::NoRingKey(stage);
             }
@@ -1016,11 +1018,9 @@ impl Engine {
         binding.plan == Plan::Single && random && !self.asks_more_of_a_keyless_request(place)
     }
 
-    /// Whether the binding of `place`, of the single plan with no sessions rule, leaves a keyless
-    /// request to the profile's stages and asks nothing more of it
-    /// ([`Self::asks_more_of_a_keyless_request`]), and the profile, which the validator marked as
-    /// the ring's alone ([`Self::places_by_key`]), opens no scope: a scope is opened by a whole
-    /// decision.
+    /// A lone plain ring ranks no row without a session or client key, regardless of
+    /// `session_key_keeps_overloaded_owner`. Only a `single` binding without a sessions
+    /// rule can leave that draw to the picker. Opening a scope needs a whole decision.
     fn keyed_by_its_ring_alone(&self, place: Named<'_>) -> bool {
         let binding = place.binding;
         let scoped = self

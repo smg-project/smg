@@ -36,6 +36,9 @@ env:
   # Plain text: the action's comment tool strips HTML comments from what Claude writes.
   VERDICT_LINE: 'Review complete: verdict given.'
 
+# Every job runs the runner image's own python3 (3.12 on Ubuntu 24.04): the scripts need only
+# the standard library, and actions/setup-python downloaded Python on every job, which GitHub
+# rate limits under load.
 jobs:
   # Auto-review on PR open/push
   review:
@@ -75,15 +78,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
-
       - name: Gate the run
         id: gate
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python scripts/codex_review_post.py gate
+        run: python3 scripts/codex_review_post.py gate
 
       - name: Check out the pull request head
         if: steps.gate.outputs.allowed == 'true'
@@ -436,15 +435,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
-
       - name: Gate the run
         id: gate
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python scripts/codex_review_post.py gate
+        run: python3 scripts/codex_review_post.py gate
 
       - name: Check out the pull request head
         if: steps.gate.outputs.allowed == 'true'

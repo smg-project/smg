@@ -30,6 +30,9 @@ pub trait ExternalWorker: Send + Sync + Debug {
     /// Hold the worker's load for a long-lived session.
     #[must_use = "dropping the hold releases the worker's load at once"]
     fn hold_load(&self, headers: Option<&HeaderMap>) -> LoadHold;
+    /// A realtime session's request is handed to the upstream's client
+    /// now, past every check the router makes of its own.
+    fn on_send(&self) {}
 }
 
 /// What a worker selection asks for.

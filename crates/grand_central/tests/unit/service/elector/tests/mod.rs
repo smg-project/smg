@@ -13,6 +13,7 @@ mod backends;
 mod fence;
 mod lost_records;
 mod named_leave;
+mod synced_first;
 mod transitions;
 mod uncertain_writes;
 
@@ -28,6 +29,12 @@ const AHEAD: Duration = S.saturating_mul(3_600);
 
 fn settings() -> ElectionSettings {
     ElectionSettings::default()
+}
+
+/// The word of a leave of the take `elector` saw held last, under `term`.
+fn named_held(elector: &mut Elector, term: u64) {
+    let held = elector.held_take.as_ref().map(|(take, ..)| take.clone());
+    elector.named_under(term, &held.unwrap_or_default());
 }
 
 fn candidate(lease: &MemoryLease, identity: &str) -> Elector {
@@ -75,6 +82,15 @@ impl Elector {
             );
         }
         assert!(self.fence.leader_term(at).is_some());
+    }
+}
+
+impl Elector {
+    /// What the sync read handed to this candidate says at `at`, or `None`
+    /// where none was handed.
+    #[cfg(feature = "controller")]
+    pub(crate) fn reads_unsynced(&self, at: Instant) -> Option<bool> {
+        self.unsynced.as_ref().map(|unsynced| unsynced(at))
     }
 }
 

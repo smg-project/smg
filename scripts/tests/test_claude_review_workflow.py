@@ -1,6 +1,7 @@
 """The Claude review workflow admits writers only, never holds the key, and fails loudly."""
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -135,3 +136,11 @@ def test_the_verdict_line_counts_only_as_the_comments_last_line(workflow, ending
 def test_the_verdict_line_is_plain_text(workflow):
     # The action's comment tool strips HTML comments from the body Claude writes.
     assert "<!--" not in workflow["env"]["VERDICT_LINE"]
+
+
+@pytest.mark.parametrize("job_name", JOBS)
+def test_the_job_runs_the_runner_images_python3_and_downloads_none(workflow, job_name):
+    # setup-python downloads its archive on every job here, and GitHub answers 429 under load.
+    for s in workflow["jobs"][job_name]["steps"]:
+        assert not str(s.get("uses", "")).startswith("actions/setup-python@")
+        assert not re.search(r"(^|\s)python\s", str(s.get("run", ""))), s.get("name")
