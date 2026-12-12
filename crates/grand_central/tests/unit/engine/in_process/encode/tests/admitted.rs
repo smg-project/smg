@@ -5,8 +5,8 @@
 //! alone, with its encoders' list asked its word at this entry. A request
 //! under a pair's binding is asked ahead of its decline. One with no item
 //! is judged over its pair's two lists, its encoders' list asked its word.
-//! One whose own load limits read no pool of the encoders asks no list of
-//! theirs. Under a document that reads no named signal, a request asks no
+//! One with no load limit of the `encode` role asks no encoders' list.
+//! Under a document that reads no named signal, a request asks no
 //! side for its signal cells.
 
 use serde_json::{json, Value};
@@ -37,9 +37,14 @@ fn admitting_at(requests: u32, capacity: u32, share: f64) -> Host {
 /// [`admitting_at`] under `document`, whose first binding names the
 /// admission.
 fn admitting_under(document: PolicySpec, requests: u32, capacity: u32, share: f64) -> Host {
-    let sends = json!({ "sent.requests": 1 });
-    let prefills = json!({ "pool": "prefill", "used": sends, "capacity_per_worker": capacity });
-    admitting_over(document, json!([prefills]), (requests, share), 2)
+    let sends = json!([{ "name": "sent.requests" }]);
+    let prefills = json!({ "limit": capacity, "metrics": sends });
+    admitting_over(
+        document,
+        json!({ "prefill": [prefills] }),
+        (requests, share),
+        2,
+    )
 }
 
 /// A host of `encoders` encoders whose admission has two load limits: one
@@ -48,10 +53,10 @@ fn admitting_under(document: PolicySpec, requests: u32, capacity: u32, share: f6
 fn admitting_by_its_encoders(encoders: usize) -> Host {
     let mut document = stock();
     document.view.max_report_age_ms = Some(15_000);
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+    });
     admitting_over(document, load_limits, (100, 1.0), encoders)
 }
 
@@ -75,10 +80,10 @@ fn admitting_another_model_by_its_encoders() -> Host {
         *live = copy;
     }
     document.bindings.insert(0, other);
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+    });
     admitting_over(document, load_limits, (100, 1.0), 2)
 }
 
@@ -522,7 +527,7 @@ fn an_encode_request_of_a_singles_binding_counts_at_its_whole_prompt() {
         ..EncodeItems::default()
     };
     let load_limits =
-        json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 6144 }]);
+        json!({ "single": [{ "limit": 6144, "metrics": [{ "name": "sent.uncached_tokens" }] }] });
     for share in [1.0, 0.5] {
         let single = PolicySpec::preset("round_robin").expect("a built-in preset");
         let host = admitting_over(single, load_limits.clone(), (100, share), 2);
@@ -679,8 +684,8 @@ fn a_request_with_no_item_has_its_encoders_list_asked() {
     );
 }
 
-/// A request whose own load limits read no pool of the encoders asks no list of
-/// theirs, whatever another admission of its document writes. Its model's
+/// A request with no load limit of the `encode` role asks no encoders' list,
+/// whatever another admission of its document writes. Its model's
 /// bindings name no admission, so its entry asks it nothing, from its
 /// lists' first request on. A new list of the encoders is asked nothing
 /// either: by a request with an item, by one with none, and by one that
@@ -710,7 +715,7 @@ fn a_request_that_reads_no_load_limit_of_the_encoders_asks_no_list_of_theirs() {
     assert!(!encoders_asked(&host), "a request left to its pair");
 }
 
-/// A request whose own load limits read the encoders' pool has each new list of
+/// A request with a load limit of the `encode` role has each new list of
 /// the encoders asked. Its prefills' list keeps that word at its first
 /// request, and each later request reads it there: one with an item, one
 /// with none, and one that the lists leave to its pair.
@@ -827,9 +832,9 @@ fn a_pushed_document_that_names_an_admission_asks_the_next_request() {
     assert_eq!(asked(), ((0, 0), (0, 0)), "its binding names none");
 
     // The stock document, whose first binding is the cases' model's own.
-    let sends = json!({ "sent.requests": 1 });
-    let prefills = json!({ "pool": "prefill", "used": sends, "capacity_per_worker": 100 });
-    let next = applied(stock(), json!([prefills]), (100, 1.0), 2);
+    let sends = json!([{ "name": "sent.requests" }]);
+    let prefills = json!({ "limit": 100, "metrics": sends });
+    let next = applied(stock(), json!({ "prefill": [prefills] }), (100, 1.0), 2);
     let pushed = host.engine.apply(next);
     assert!(pushed.is_ok(), "the push is taken: {pushed:?}");
     let second = decided_for(&host, "model-a", &keys);

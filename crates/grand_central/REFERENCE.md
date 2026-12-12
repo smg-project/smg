@@ -398,9 +398,6 @@ Each refusal that prints "is not in this build" has an item here.
   A standby gets its documents from a file only.
   A controller's start refuses a spec store beside a lease that another replica can take, and prints "a standby follows a file's generations alone in this build".
 
-- A leader's worker list copied by a standby under TLS.
-  A standby copies it only where the controllers start without `--tls-cert`.
-
 - A veto of the liveness kind that an SMG gateway says over its link.
   Under a controller the gateway runs no liveness sweep and polls no load, so it holds no such doubt.
   It says its circuit breaker's veto where another worker stands, and lifts it once a told status puts that breaker on trial.

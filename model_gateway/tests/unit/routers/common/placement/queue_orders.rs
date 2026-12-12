@@ -7,7 +7,7 @@
 //! takes three tickets, and each request states its tenant.
 //!
 //! Four more cases file pairs, on a `pd-pair` binding whose load limit
-//! reads the prefill pool: one each of `first-fit`, `best-fit` and
+//! reads the prefill workers: one each of `first-fit`, `best-fit` and
 //! `tenant-fair`, and one of a queue's threshold, where a band's starved
 //! pair goes ahead of a higher band's.
 
@@ -161,12 +161,13 @@ async fn under_tenant_fair_another_tenants_request_goes_ahead_of_a_tenants_secon
 }
 
 /// `document` on a `pd-pair` binding: its bindings are the pair's of
-/// [`holding_spec`], and its load limit reads the prefill pool.
+/// [`holding_spec`], and its load limit reads the prefill workers.
 fn on_a_pair(mut document: PolicySpec) -> PolicySpec {
     document.bindings = holding_spec(60_000, true).bindings;
     let batch = document.admissions.get_mut("batch");
     let batch = batch.expect("the spec's admission");
-    batch.load_limits[0].pool = Some("prefill".to_owned());
+    let listed = batch.load_limits.remove("single").expect("the single role");
+    batch.load_limits.insert("prefill".to_owned(), listed);
     document
 }
 
