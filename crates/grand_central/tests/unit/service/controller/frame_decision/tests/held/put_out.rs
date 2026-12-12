@@ -14,22 +14,26 @@ type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 /// [`full_at_two`] under a load limit that reopens at a quarter of its
 /// ceiling: it stands crossed while one of the two requests is out.
 fn crossed_at_two(right: bool) -> AppliedSpec {
-    full_at_two(right, serde_json::json!(0.25))
+    full_at_two(right, serde_json::json!(25))
 }
 
 /// The `round_robin` preset as generation 1 with an admission that holds
-/// every band under zero, under one load limit of one send a worker with
-/// the reopen mark `reopen`. With `right`, a queue of its scheduler gives
+/// every band under zero. Its load limit of one send a worker reopens at
+/// `reopen` percent of its ceiling. With `right`, a scheduler queue gives
 /// the bands from -10 to -1 the right to put a placed request of a lower
 /// band out. Over two workers two requests fill the load limit.
 fn full_at_two(right: bool, reopen: serde_json::Value) -> AppliedSpec {
     let document = PolicySpec::preset("round_robin").expect("a preset of this build");
     let load_limit = serde_json::json!({
-        "used": { "sent.requests": 1 },
-        "capacity_per_worker": 1,
-        "reopen": reopen,
+        "limit": 1,
+        "metrics": [{ "name": "sent.requests" }],
+        "reopen_at_percent": reopen,
     });
-    granting(document, serde_json::json!([load_limit]), right)
+    granting(
+        document,
+        serde_json::json!({ "single": [load_limit] }),
+        right,
+    )
 }
 
 /// `document` as generation 1, whose first binding names an admission that
@@ -100,6 +104,24 @@ fn leased_naming(bed: &Bed, id: u8, number: u32) -> Lease {
     let (store, objects) = bed;
     let mut frame = frame_of(id, None);
     frame.named_worker = Some(number);
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let now = Instant::now();
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let filed = store.deciding(|world| {
+        let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
+        let (decision, booked) = decided.expect("the engine decides");
+        issue(store, world, &taken, 1, &decision, booked)
+    });
+    filed.expect("the store files the lease").expect("a pick")
+}
+
+/// The lease of request `id` of the band `band`, filed as a deciding thread files it.
+fn leased_in(bed: &Bed, id: u8, band: i32) -> Lease {
+    let (store, objects) = bed;
+    let mut frame = frame_of(id, None);
+    frame.facts.as_mut().expect("the frame's facts").priority = band;
     let request = Checked::new(frame).expect("a frame the record holds");
     let now = Instant::now();
     let taken = taken_at(&request, GATEWAY, (now, now), None);
@@ -268,7 +290,7 @@ fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
 #[test]
 fn a_lease_that_nobody_named_leaves_the_list_at_its_end() {
     // The load limit reopens under its ceiling, as by default.
-    let bed = bed_of(full_at_two(true, serde_json::json!(0.9)));
+    let bed = bed_of(full_at_two(true, serde_json::json!(90)));
     let store = &bed.0;
     let hand = open(store, GATEWAY);
     let session = session_of(store, GATEWAY);
@@ -302,6 +324,46 @@ fn an_arrival_names_no_lease_whose_send_was_not_heard() {
 
     let _ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
     assert_eq!(session.take_named(), [first.id.0], "the one that was sent");
+}
+
+/// A dispatch whose index names no target of its pick is counted nowhere, and its booking ends:
+/// its lease holds nothing of the sums, and an arrival that needs room puts it out for none.
+/// The request of the band -100 is dispatched so, under each side a frame may name, and two of
+/// the band -50 fill the load limit. The arrival names the newest of those, whose end frees one
+/// send.
+#[test]
+fn an_arrival_names_no_lease_whose_dispatch_named_no_target_under_any_side() {
+    let sides = [
+        proto::Side::Single,
+        proto::Side::Prefill,
+        proto::Side::Decode,
+        proto::Side::Encode,
+    ];
+    for side in sides {
+        let bed = bed_of(crossed_at_two(true));
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+        let untaken = leased(&bed, 1);
+        let frame = proto::Dispatched {
+            target_index: 5,
+            side: side.into(),
+            ..a_dispatched(untaken.id.0)
+        };
+        lifecycle::dispatched(store, &hand, &frame, Instant::now()).expect("the frame reads");
+        let fillers = [2, 3].map(|id| {
+            let lease = leased_in(&bed, id, -50);
+            send(&bed, &hand, &lease);
+            lease
+        });
+
+        let _ticket = ticket_of(&answered(&bed, arrival(4, None), OTHER, false));
+        assert_eq!(
+            session.take_named(),
+            [fillers[1].id.0],
+            "{side:?}: the send heard last that the counts hold"
+        );
+    }
 }
 
 /// A frame that names its worker is decided on a road of its own. Under a

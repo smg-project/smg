@@ -44,21 +44,20 @@ mod counts;
 mod kept;
 mod pushes;
 
-/// One load limit over the plan's one pool that counts this host's sends alone,
+/// One load limit of the `single` role that counts this host's sends alone,
 /// `capacity` a worker: a worker with no report is counted too.
 fn sends_alone(capacity: u32) -> Value {
-    json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": capacity }])
+    json!({ "single": [{ "limit": capacity, "metrics": [{ "name": "sent.requests" }] }] })
 }
 
 /// The engine of the cases that read reports, its list of two workers,
 /// and the list as its host publishes it. The admission `batch` states
-/// one load limit over the plan's one pool: the requests each worker's report
+/// one load limit of the `single` role: the requests each worker's report
 /// says wait on it and this host's sends since, two a worker. The list
 /// was asked, and a report of each worker was read: one request waits on
 /// each, of a limit of four.
 fn run() -> (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList) {
-    let load_limits =
-        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits = json!({ "single": [{ "limit": 2, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     document.view.max_report_age_ms = Some(15_000);
     let engine = hosted(&document);
@@ -249,10 +248,10 @@ fn a_send_in_flight_counts_until_its_end_is_told() {
     drop(held);
 }
 
-/// One load limit over the plan's one pool that reads the tokens of this host's
+/// One load limit of the `single` role that reads the tokens of this host's
 /// sends that are left to prefill, 4,096 a worker.
 fn tokens_left() -> Value {
-    json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 4096 }])
+    json!({ "single": [{ "limit": 4096, "metrics": [{ "name": "sent.uncached_tokens" }] }] })
 }
 
 /// One request of the prompt `ids` over `members`, of a band that no
@@ -277,8 +276,8 @@ fn sent_of<'a>(
     placement
 }
 
-/// A load limit's own term leaves out an ended send as each `sent.` term does:
-/// it reads the sends in flight of its side's count under the floor. No
+/// A load limit's own metric leaves out an ended send as each `sent.` metric
+/// does. It reads the sends in flight of its side's count under the floor. No
 /// worker holds a block of these prompts, so a send counts its whole
 /// prompt there, and its end gives back as much.
 #[test]
@@ -387,10 +386,10 @@ fn a_profiles_stage_reads_an_ended_send_until_a_report_states_it() {
 /// never sent leaves at the release that ends it.
 #[test]
 fn a_pairs_side_leaves_its_own_load_limit_at_its_own_end() {
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&admitting(presets, 1, load_limits));
     // One worker a side: every send of a side is one member's.
@@ -485,7 +484,7 @@ fn a_document_with_a_load_limit_takes_a_single_requests_end_in_either_mode() {
 /// nothing there, and the load limit reads each send to its limit.
 #[test]
 fn an_end_follows_the_counts_report_delay_and_takes_nothing_under_a_time_limit() {
-    let load_limits = || json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits = || json!({ "single": [{ "limit": 100, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let hosted_with = |ttl_ms: Option<u32>, delay_ms: Option<u32>| {
         let mut document = stock("least_load");
         let profile = document.profiles.get_mut("least_load");
