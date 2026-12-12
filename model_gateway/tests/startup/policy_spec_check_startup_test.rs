@@ -15,10 +15,14 @@ use std::{
 use smg_grand_central::document::PolicySpec;
 
 /// A spec with a hold: an admission under `enforce`. A gateway takes it,
-/// but for one whose priority scheduler is on.
+/// but for one whose priority scheduler is on. It caps every tenant at
+/// 200, the highest value of the priority table: a spec that states a load
+/// limit and no cap earns a start's warning of the values nobody can claim.
 const HOLDING: &str = r#"apiVersion: smg.policy/v1
 view:
   max_report_age_ms: 15000
+tenants:
+  "*": { max_priority: 200 }
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]

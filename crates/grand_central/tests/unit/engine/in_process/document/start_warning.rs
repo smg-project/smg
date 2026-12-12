@@ -1,10 +1,12 @@
-//! These cases cover three warnings at the start of a document, for a
+//! These cases cover four warnings at the start of a document, for a
 //! hash ring that no request of its binding can key
 //! ([`InForce::warn_of_keyless_rings`]), for an estimate of a request's
 //! uncached tokens that its view reads at 256 block hashes or fewer
-//! ([`InForce::warn_of_estimate_depth`]), and for a pair's binding that
+//! ([`InForce::warn_of_estimate_depth`]), for a pair's binding that
 //! stands behind a binding of the `single` plan
-//! ([`InForce::warn_of_pairs_behind_singles`]). The engine says each where
+//! ([`InForce::warn_of_pairs_behind_singles`]), and for the values of its
+//! priority table that no request can claim
+//! ([`InForce::warn_of_unclaimed_priorities`]). The engine says each where
 //! it takes the document, and a document that is checked and not taken
 //! says none. The rule of the second has its rows beside the load limit
 //! that reads the estimate. The warning for a queue's `preemptible` that
@@ -445,4 +447,56 @@ fn a_single_binding_that_no_pair_reaches_first_is_not_warned_of() {
         refused.to_string().contains("bindings[1].plan"),
         "{refused}"
     );
+}
+
+/// A document is warned of once at its start where values of its priority
+/// table stand above every cap that it holds: no request can claim them.
+/// The warning names each such value with its number, and no other. A
+/// document whose caps reach every value gets none. Neither does one that
+/// neither states a priority nor reads one: its engine holds no table.
+#[test]
+fn the_values_above_every_cap_are_warned_of_at_the_start() {
+    let warned = |said: &str| {
+        let of_values = |line: &&str| line.contains("no request can claim these values");
+        said.lines().filter(of_values).count()
+    };
+    let started = |more: &str| {
+        let written = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{"p":{{"pick":"random"}}}}{more}}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&written).expect("a well-formed document");
+        let host = StageRegistry::builtin().stating_tenants();
+        let checked = AppliedSpec::validate_in(&document, &host, &[]);
+        let checked = checked.expect("the document validates");
+        logged(|| _ = InProcess::new(checked))
+    };
+    let table =
+        r#","view":{"priority":{"default":4,"values":{"base":4,"team":5,"rush":6,"top":7}}}"#;
+    let capped = r#","tenants":{"*":{"max_priority":5},"acme":{"max_priority":-1}}"#;
+    let said = started(&format!("{table}{capped}"));
+    assert_eq!(warned(&said), 1, "once: {said}");
+    for stated in ["WARN", "generation=1", "rush (6), top (7)"] {
+        assert!(said.contains(stated), "{stated}: {said}");
+    }
+    assert!(
+        !said.contains("team (5)") && !said.contains("base (4)"),
+        "{said}"
+    );
+    // One cap that reaches the highest value: each value can be claimed.
+    let reached = r#","tenants":{"acme":{"max_priority":7}}"#;
+    assert_eq!(warned(&started(&format!("{table}{reached}"))), 0);
+    // The unwritten table: a cap of 100 leaves `system` to nobody, and a
+    // section that states a priority and no cap leaves `interactive` too.
+    let said = started(r#","tenants":{"acme":{"max_priority":100}}"#);
+    assert!(said.contains("values=system (200)"), "{said}");
+    let said = started(r#","tenants":{"acme":{"priority":-5}}"#);
+    assert!(
+        said.contains("values=interactive (100), system (200)"),
+        "{said}"
+    );
+    // A document that neither states a priority nor reads one: its
+    // section only lists a tenant, or it writes none.
+    assert_eq!(warned(&started(r#","tenants":{"acme":{}}"#)), 0);
+    assert_eq!(warned(&started("")), 0);
 }

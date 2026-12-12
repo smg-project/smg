@@ -109,19 +109,19 @@ async fn a_request_the_hosts_document_does_not_hold_is_decided_by_the_host() {
 /// host's own ticket reads the band cut to it. A request that states a
 /// band above the admission's is held as one of the band it is cut to: it
 /// waits on the host's own ticket, and the host counts it once. Its frame
-/// states the band as the host stated it: the controller cuts it by its
-/// own document.
+/// states the band that the request asks, uncut: the controller cuts it by
+/// its own document.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_ticket_reads_a_band_cut_to_its_tenants_highest() {
     let mut document = admitting("enforce");
     let highest = TenantSpec {
         max_priority: Some(TOP),
+        ..TenantSpec::default()
     };
     document.tenants.insert("*".to_owned(), highest);
     document.generation = 1;
     let catalog = StageRegistry::builtin()
         .stating_tenants()
-        .stating_priorities()
         .holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = InProcess::new(applied.expect("the document validates"));
@@ -135,7 +135,7 @@ async fn the_hosts_own_ticket_reads_a_band_cut_to_its_tenants_highest() {
     let busy = Answer::Busy(proto::Busy::default());
     let (sent, asked) = host.asked_beside(&mut peer, &above, busy, None).await;
     let stated = sent.facts.expect("the request's facts").priority;
-    assert_eq!(stated, TOP + 1, "the band as the host stated it");
+    assert_eq!(stated, TOP + 1, "the band that the request asks");
     let answered = asked.place(&above).map(|_| ());
     let Err(Unplaced::Held(ticket)) = answered else {
         panic!("the host's own document holds the cut band: {answered:?}");
@@ -196,15 +196,13 @@ fn the_word_on_the_hosts_own_ticket_follows_the_document_in_force() {
     // the validator refuses one. Its document reads the word unset.
     let mut stock = admitting("count-only");
     stock.generation = 1;
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin();
     let stock = AppliedSpec::validate_in(&stock, &catalog, &[]);
     let stock = InProcess::new(stock.expect("the document validates"));
     assert!(!stock.holds_own(), "a host that holds no request");
     let mut next = admitting("count-only");
     next.generation = 2;
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
     let applied = engine.apply(next.expect("the document validates"));
     applied.expect("a number above the standing one");

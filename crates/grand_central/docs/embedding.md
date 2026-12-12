@@ -220,7 +220,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 - The stages of a profile whose name and text did not change stand too, with what they hold.
 
-- That holds where `signals` and every view field except `headers` and `routing_key` agree.
+- That holds where `signals` and every view field except `headers`, `priority` and `routing_key` agree.
 
 - A profile that names a plugin is built anew where the plugin's entry under `plugins` changed.
 
@@ -663,7 +663,8 @@ See [the Rust view types](../src/engine/view.rs) and [the wire records](../contr
 
 | Signal | Where it comes from |
 |---|---|
-| Model, phase, tenant, namespace seed, priority, streaming, output limit, prompt size, media counts, retry attempt and seed | The caller's `RequestFacts`. |
+| Model, phase, tenant, namespace seed, streaming, output limit, prompt size, media counts, retry attempt and seed | The caller's `RequestFacts`. |
+| Priority | The engine applies the [tenant's cap](policy-spec.md#tenants) under a spec that states or reads priority and otherwise keeps the host's number. |
 | Request hashes and headers | The caller: hashes of token blocks or of text windows, and headers as positions in `view.headers`. |
 | Ready, draining, stall, breaker and reachability | Membership and health probes, plus the asking gateway's vetoes and wire constraints. |
 | Running, queued and waiting uncached work, KV usage and active KV usage, drain rate, resident tokens, admission window, sample age and source | Host load reports. |

@@ -84,15 +84,23 @@ fn a_pair_is_placed_by_the_binding_its_prompt_size_names() {
 }
 
 /// The stock pair document stated by three bindings, in the engine of a
-/// host that states a request's tenant and its priority band. The first
-/// takes the pairs of the tenant `acme` under the prefill profile `tenants`,
-/// the second the pairs of band 100 and above under `banded`, and the third
-/// every other pair under `prefill`. The three name the one decode profile,
-/// and every decision is kept as a sample.
+/// host that states each request's tenant. The first takes `acme`'s pairs
+/// under the prefill profile `tenants`, the second takes pairs of band 100
+/// and above under `banded`, and the third takes every other pair under
+/// `prefill`. The three name the one decode profile, and every decision is
+/// kept as a sample. Every tenant's cap is 200, so a pair keeps the band
+/// that its request states.
 fn pairs_by_caller() -> &'static InProcess {
     let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
     document.generation = 1;
     document.explain.sample = 1;
+    document.tenants.insert(
+        "*".to_owned(),
+        TenantSpec {
+            max_priority: Some(200),
+            ..TenantSpec::default()
+        },
+    );
     let prefill = document.profiles["prefill"].clone();
     let mut by_tenant = document.bindings[0].clone();
     document
@@ -113,9 +121,7 @@ fn pairs_by_caller() -> &'static InProcess {
     }
     document.bindings.insert(0, by_band);
     document.bindings.insert(0, by_tenant);
-    let catalog = StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities();
+    let catalog = StageRegistry::builtin().stating_tenants();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(spec.expect("the document validates")))
 }

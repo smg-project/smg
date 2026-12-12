@@ -304,15 +304,21 @@ fn a_first_attempt_is_held_and_picked_among_the_workers_that_meet_its_demand() {
     }
     let budgeted = PlaceRequest {
         budget_micros: u32::MAX,
+        made: Default::default(),
         ..held
     };
     assert_eq!(ask(&budgeted), picked, "a budget");
     let other = PlaceRequest {
         model: "another-model",
+        made: Default::default(),
         ..held
     };
     assert_eq!(ask(&other), picked, "another model than the list's");
-    let retry = PlaceRequest { attempt: 1, ..held };
+    let retry = PlaceRequest {
+        attempt: 1,
+        made: Default::default(),
+        ..held
+    };
     assert_eq!(ask(&retry), (true, None), "a retry");
     for nth in 0..6 {
         let before = shown.every.get();
@@ -532,6 +538,7 @@ fn a_lists_kept_word_says_whether_a_hold_follows() {
         let turned = shown_over(&members, true, &shown);
         let drawn = PlaceRequest {
             model: "drawn",
+            made: Default::default(),
             ..turned
         };
         // The list's first request, a plain one, has the list keep the

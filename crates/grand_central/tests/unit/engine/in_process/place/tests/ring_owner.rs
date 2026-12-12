@@ -96,6 +96,7 @@ fn a_keyed_requests_first_ask_is_named_its_rings_first_worker_alone() {
         assert_eq!(named(engine, &request, 1), four, "{key}: behind a miss");
         let ruled = PlaceRequest {
             admits: Some(&every),
+            made: Default::default(),
             ..request
         };
         assert_eq!(named(engine, &ruled, 0), four, "{key}: under a rule");
@@ -134,6 +135,7 @@ fn a_keyed_request_ends_where_the_rings_walk_ends_behind_a_first_worker_it_canno
         let refuses = |worker: &dyn Worker| worker_id(worker) != owner;
         let ruled = PlaceRequest {
             admits: Some(&refuses),
+            made: Default::default(),
             ..request
         };
         assert!(Arc::ptr_eq(&placed(&ruled), at(1)), "{key}: the rule");

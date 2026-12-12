@@ -1,9 +1,5 @@
 shows: Of two held requests in one admission's queues, the one of the higher priority is placed first, though it was sent second.
 
-gateway:
-  # A caller may state a class up to interactive; the default is `default`.
-  args: [--priority-scheduler-default-max-class, interactive]
-
 workers:
   # One decode pass every 250 ms: a request of 24 output tokens runs 6 seconds.
   - name: a

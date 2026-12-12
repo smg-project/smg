@@ -285,8 +285,8 @@ pub struct InProcess {
     /// of the registry's follow, or a telling of load reports
     /// ([`Self::upkeep_faults`]). The engine's own, for its life.
     held: HeldFaults,
-    /// The requests whose stated priority band stood over their tenant's
-    /// highest (`tenants`), each counted once, at its first decision
+    /// The requests whose asked priority band stood over their tenant's
+    /// cap (`tenants`), each counted once, at its first decision
     /// (`tenant_cut`). The engine's own, for its life: the count goes on
     /// across the documents put in force.
     band_cuts: AtomicU64,
@@ -2514,8 +2514,8 @@ impl<'d> Loaded<'_, 'd> {
     /// states no budget is made with the widest one: a stage reads the
     /// number as the time left ([`budget::shown`]).
     ///
-    /// Under a document that states a tenant's highest band the request's
-    /// band is cut to it here (`tenant_cut`). `cut` says that the request
+    /// Under a document that states a priority or reads one the request's
+    /// band is cut to its tenant's cap here (`tenant_cut`). `cut` says that the request
     /// is cut elsewhere. The engine's own placing call makes it of a cut
     /// copy, whose tenant is looked up no second time. A controller's
     /// entries and an encode request's cut it themselves, behind its
@@ -2598,9 +2598,9 @@ impl InProcess {
     /// beside it. A place that is kept as a sample ([`Self::explained`])
     /// reads the clock for its record.
     ///
-    /// Under a document that states a tenant's highest band (`tenants`)
-    /// the maker's word that its request is plain is not taken: every
-    /// request is made, so its band is cut to its tenant's and the cut is
+    /// Under a document that states a priority or reads one the maker's
+    /// word that its request is plain is not taken: every request is
+    /// made, so its band is cut to its tenant's cap and the cut is
     /// counted. A plain request states neither its tenant nor its band.
     ///
     /// A whole decision that sheds its request is counted by its reason
@@ -3681,9 +3681,10 @@ impl Loaded<'_, '_> {
         };
         // The place one pick decides, with the list's value it was picked
         // over and what its request states. Under a document that states
-        // a tenant's highest band a host's own maker is not taken at its
+        // a priority or reads one a host's own maker is not taken at its
         // word that its request is plain: the request is made, and its
-        // band cut. The engine's own call says what its cut copy states.
+        // band cut. The engine's own call states the band that it made,
+        // cut already.
         let cuts = late.is_none() && self.document.cuts_bands;
         let found = match (plain().filter(|_| !cuts), single()) {
             (Some(plain), Some(lent)) if plain.phase == Phase::Single => {
@@ -3848,7 +3849,8 @@ impl Loaded<'_, '_> {
                 place::unnoted(self, made, members);
             }
         }
-        // The engine's own call makes its request of a cut copy.
+        // The engine's own call makes its request in the band that it
+        // made, cut already.
         let mut request = self.made(maker, late.is_some(), true);
         let later = request.constraints.decode_later;
         // A single, and a request of a phase its plan pairs no side of: one

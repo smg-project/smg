@@ -412,9 +412,6 @@ pub struct StageRegistry {
     /// Whether the host states each request's tenant
     /// ([`Self::stating_tenants`]).
     states_tenants: bool,
-    /// Whether the host states each request's priority band
-    /// ([`Self::stating_priorities`]).
-    states_priorities: bool,
     /// Whether the host states the count of hosts that decide alone under
     /// one spec ([`Self::stating_hosts`]).
     states_hosts: bool,
@@ -472,26 +469,19 @@ pub struct StageRegistry {
 type Judge = Box<dyn Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync>;
 
 /// What a host says of its requests' callers
-/// ([`StageRegistry::resolving_callers`]). Each question answers the reason
-/// no request of the host has what is asked, printed after "is not" in the
-/// refusal, or `None` where one can. Both are asked of a binding of any
-/// plan, a pair's too: a host states a caller's facts of every request it
-/// places. A question the host does not write answers `None`, so one added
-/// later asks nothing of a host written before it.
+/// ([`StageRegistry::resolving_callers`]): which tenant a request can be
+/// of. The question answers the reason no request of the host has what is
+/// asked, printed after "is not" in the refusal, or `None` where one can.
+/// It is asked of a binding of any plan, a pair's too: a host states a
+/// caller's facts of every request it places. A question the host does not
+/// write answers `None`, so one added later asks nothing of a host written
+/// before it.
 pub trait Callers: Send + Sync {
     /// Why no request of this host is of the tenant `id`. The validator
     /// asks it of a binding's `match.tenant`, of each entry of a canary's
     /// `tenants`, and of each id of the document's own `tenants`. The key
     /// `"*"` of that section names no tenant, and is not asked.
     fn tenant(&self, _id: &str) -> Option<&'static str> {
-        None
-    }
-
-    /// Why no request of this host is in a priority band from `min` to
-    /// `max`, both counted. Asked of a binding's `match.priority`, a bound
-    /// left out read as `i32`'s end. A range with `min` above `max` is asked
-    /// too; `None` leaves it to the spec's own check, which refuses it.
-    fn band(&self, _min: i32, _max: i32) -> Option<&'static str> {
         None
     }
 }
@@ -538,7 +528,6 @@ impl StageRegistry {
             #[cfg(feature = "controller")]
             loaded: Vec::new(),
             states_tenants: false,
-            states_priorities: false,
             states_hosts: false,
             lends_rings: false,
             keys_by_binding: false,
@@ -568,8 +557,9 @@ impl StageRegistry {
     /// Elsewhere no request has a tenant, so the validator refuses as not in
     /// this build a binding's `match.tenant`, a canary's `tenants`, and, in
     /// an admission that is on, a tenant limit (`by`) and a `tenant-fair`
-    /// queue `order`; the spec's `tenants` needs this and
-    /// [`Self::stating_priorities`]. The standalone controller says this of
+    /// queue `order`; so too a `tenants` entry that states a priority or a
+    /// cap under a tenant's id. The entry `"*"`, and one that states
+    /// neither, are taken everywhere. The standalone controller says this of
     /// itself over any registry: a decision takes its frame's tenant, or none.
     #[must_use]
     pub fn stating_tenants(mut self) -> Self {
@@ -580,28 +570,6 @@ impl StageRegistry {
     /// Whether the host states each request's tenant.
     pub(crate) fn states_tenants(&self) -> bool {
         self.states_tenants
-    }
-
-    /// The registry of a host that states each request's priority band, for
-    /// every plan: the band is in the request it hands the engine
-    /// (`PlaceRequest::priority`), or in
-    /// [`RequestFacts::priority`](crate::engine::RequestFacts::priority)
-    /// where it makes the facts itself. A request of no class is in band 0.
-    ///
-    /// Elsewhere every request is in band 0, so the validator refuses a
-    /// binding's `match.priority` as not in this build; the spec's `tenants`
-    /// needs this and [`Self::stating_tenants`]. The standalone controller
-    /// says this of itself over any registry: a decision takes its frame's
-    /// band, or band 0.
-    #[must_use]
-    pub fn stating_priorities(mut self) -> Self {
-        self.states_priorities = true;
-        self
-    }
-
-    /// Whether the host states each request's priority band.
-    pub(crate) fn states_priorities(&self) -> bool {
-        self.states_priorities
     }
 
     /// The registry of a host that states how many hosts decide alone under
@@ -719,10 +687,9 @@ impl StageRegistry {
     /// spec by the field's path, its value and that reason
     /// ([`SpecError::BadField`]).
     ///
-    /// This opens no field: [`Self::stating_tenants`] and
-    /// [`Self::stating_priorities`] do. Under those, a binding that names a
-    /// caller no request of the host has would take no request, and this
-    /// refuses it. A later call replaces the answers.
+    /// This opens no field: [`Self::stating_tenants`] does. Under it, a
+    /// binding that names a caller no request of the host has would take no
+    /// request, and this refuses it. A later call replaces the answers.
     #[must_use]
     pub fn resolving_callers(mut self, callers: impl Callers + 'static) -> Self {
         self.callers = Some(Box::new(callers));
@@ -897,10 +864,9 @@ impl StageRegistry {
     /// `Self::reading_holders_by_profile`, `Self::stating_deciding_places` and
     /// `Self::estimating_uncached_tokens`. A flag joins only once the calls keep it by
     /// themselves, shown by a case through `InProcess::place`. The host's own flags
-    /// ([`Self::stating_tenants`], [`Self::stating_priorities`], [`Self::lending_rings`],
-    /// [`Self::naming_profiles`], [`Self::holding_labels`]) are its to say, as is every flag
-    /// of a host with a maker or rows of its own. It says nothing of a request placed by no
-    /// engine.
+    /// ([`Self::stating_tenants`], [`Self::lending_rings`], [`Self::naming_profiles`],
+    /// [`Self::holding_labels`]) are its to say, as is every flag of a host with a maker or rows
+    /// of its own. It says nothing of a request placed by no engine.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn asking_by_placing_calls(self) -> Self {
@@ -1359,7 +1325,6 @@ impl fmt::Debug for StageRegistry {
             .field("pickers", &self.pickers().collect::<Vec<_>>())
             .field("plugins", &self.plugins().collect::<Vec<_>>())
             .field("states_tenants", &self.states_tenants)
-            .field("states_priorities", &self.states_priorities)
             .field("states_hosts", &self.states_hosts)
             .field("lends_rings", &self.lends_rings)
             .field("keys_by_binding", &self.keys_by_binding)

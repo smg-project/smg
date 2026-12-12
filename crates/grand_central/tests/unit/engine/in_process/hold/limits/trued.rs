@@ -559,7 +559,6 @@ async fn a_tickets_turn_behind_an_uncounted_pass_gives_back_nothing_of_another_r
     // A host that holds requests and states each one's tenant and band.
     let catalog = StageRegistry::builtin()
         .stating_tenants()
-        .stating_priorities()
         .holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let applied = applied.expect("the document validates");

@@ -330,6 +330,7 @@ fn references_beside_an_image_keep_one_decision_on_a_decode_that_takes_images() 
 
     let with_none = PlaceRequest {
         media: MediaCounts::NONE,
+        made: Default::default(),
         ..with_an_image
     };
     let mut placement = engine.place(&with_none).expect("a placement");
@@ -369,6 +370,7 @@ fn references_beside_an_image_keep_one_decision_on_a_decode_that_takes_images() 
             video: 1,
             ..MediaCounts::NONE
         },
+        made: Default::default(),
         ..with_an_image
     };
     let mut placement = engine.place(&with_a_video).expect("a placement");
@@ -955,6 +957,7 @@ fn an_encode_requests_shed_is_answered_by_its_name() {
             vision: true,
             ..Demands::default()
         },
+        made: Default::default(),
         ..request
     };
     assert_eq!(gap(engine.place(&demanding)), Some("encode-vision"));
@@ -964,6 +967,7 @@ fn an_encode_requests_shed_is_answered_by_its_name() {
     three.workers[1][0].set_status(WorkerStatus::NotReady);
     let as_a_pair = PlaceRequest {
         encode: None,
+        made: Default::default(),
         ..request
     };
     assert_eq!(gap(engine.place(&as_a_pair)), Some("healthy"));

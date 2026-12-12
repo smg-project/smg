@@ -127,6 +127,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
 An admission states load limits, rate limits or both.
 An SMG gateway, the standalone service and a host that links the library run one that is on.
+Its queues and counts read the same [priority after the tenant's cap](docs/policy-spec.md#tenants) as the binding.
 
 Under `mode: count-only` the engine judges and counts, and holds no request.
 Under `count-only` at the whole `share` a judged request books no part of a load limit ahead of its send.
@@ -295,10 +296,9 @@ Each refusal that prints "is not in this build" has an item here.
   A host builds its workers with one default set of thresholds, so a document's bindings say the block's switch once.
   An SMG gateway's routes read one shed word for the process, and its start refuses a document whose bindings differ on either word.
 
-- A binding that matches on a tenant or a priority band (`match.tenant`, `match.priority`) under a host that states no such fact.
-  The engine takes each field from a host whose stage catalog says it states that fact: `StageRegistry::stating_tenants` and `StageRegistry::stating_priorities`.
-  The stock controller says both: its clients' frames state the two facts.
-  An SMG gateway says both, with its priority scheduler on or off.
+- A binding's `match.tenant` under a host whose catalog lacks `StageRegistry::stating_tenants`.
+  The stock controller takes the tenant from its client's frame, and an SMG gateway states its request's tenant.
+  Every catalog accepts `match.priority`.
 
 - A `sent.` term on a load limit of the encoders' pool.
   Every build refuses a load limit of the encoders' pool that names a `sent.` term.
@@ -462,14 +462,13 @@ Each refusal that prints "is not in this build" has an item here.
 - A field that needs an ability which the host program has not declared on its stage catalog.
   A Rust program that links the crate declares each ability by a call on its catalog, and the validator refuses a field whose call is missing, by the field's path.
   [What works where](docs/what-works-where.md) says what an SMG gateway and the standalone service take.
-  Three matchers have items of their own above, and print "the tenant matcher", "the priority matcher" and "the uncached-tokens matcher".
-  A tenant's `max_priority` needs `StageRegistry::stating_tenants`, `StageRegistry::stating_priorities` and a build with the `in-process` Cargo feature.
-  Its refusal at `tenants` prints "a tenant's highest band".
+  Two matchers have items of their own above, and print "the tenant matcher" and "the uncached-tokens matcher".
+  A tenant's `priority` or `max_priority` needs a build with the `in-process` Cargo feature and, under any id beside `"*"`, `StageRegistry::stating_tenants`.
+  Its refusal at `tenants` prints "a tenant's priority".
   Without `StageRegistry::holding_labels`, a binding's `labels` prints "holding a binding's workers to labels".
   A binding's `override: allowed` prints "the profile override header": it needs `StageRegistry::naming_profiles`.
   A sessions rule's `issue_session_id` prints "issuing a session id": it needs `StageRegistry::issuing_session_ids`.
-  An admission with a load limit prints "an admission that a binding names, under a host that states no priority band": it needs `StageRegistry::stating_priorities`.
-  That admission's `mode: enforce` prints "an admission in `enforce`, under a host that holds no request": it needs `StageRegistry::holding_requests`.
+  A scheduler's `mode: enforce` needs `StageRegistry::holding_requests` and prints "an admission in `enforce`, under a host that holds no request".
   A per-tenant rate limit needs `StageRegistry::stating_tenants`.
   Otherwise the validator reports "a rate limit by tenant, under a host that states no tenant" at `shared`.
   A queue's `order: tenant-fair` prints "an order by tenant, under a host that states no tenant": it needs `StageRegistry::stating_tenants`.

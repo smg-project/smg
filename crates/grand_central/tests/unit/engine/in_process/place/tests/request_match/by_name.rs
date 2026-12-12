@@ -166,10 +166,9 @@ struct StoresAtItsSecondNumber<'a>(StoresAtItsSecondRead<'a>);
 impl HeaderRead for StoresAtItsSecondNumber<'_> {
     fn header(&self, name: &str) -> Option<&[u8]> {
         if name == TARGET {
-            self.0.header(name)
-        } else {
-            None
+            self.0.read();
         }
+        None
     }
 }
 
@@ -277,7 +276,6 @@ fn a_named_request_its_estimate_placed_is_cut_to_its_tenants_band() {
         .asking_by_placing_calls()
         .naming_profiles()
         .stating_tenants()
-        .stating_priorities()
         .holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = InProcess::new(applied.expect("the document validates"));

@@ -549,6 +549,7 @@ fn a_demanding_pair_that_reads_a_standing_cell_reads_no_clock_at_its_hold() {
 
     let unlent = PlaceRequest {
         admits_kept: None,
+        made: Default::default(),
         ..demanding
     };
     let mut call = Call::default();
@@ -559,6 +560,7 @@ fn a_demanding_pair_that_reads_a_standing_cell_reads_no_clock_at_its_hold() {
     let fresh = RuleCell::new();
     let first = PlaceRequest {
         admits_kept: Some(&fresh),
+        made: Default::default(),
         ..demanding
     };
     let mut call = Call::default();
@@ -574,6 +576,7 @@ fn a_demanding_pair_that_reads_a_standing_cell_reads_no_clock_at_its_hold() {
     let alone = PlaceRequest {
         admits: Some(&nobody),
         admits_kept: Some(&half),
+        made: Default::default(),
         ..demanding
     };
     for _ in 0..2 {
@@ -656,6 +659,7 @@ fn a_demand_every_worker_meets_is_held_as_a_request_that_states_none() {
 
     let unlent = PlaceRequest {
         admits_kept: None,
+        made: Default::default(),
         ..demanding
     };
     asked.set(0);
@@ -668,6 +672,7 @@ fn a_demand_every_worker_meets_is_held_as_a_request_that_states_none() {
     let fresh = RuleCell::new();
     let first = PlaceRequest {
         admits_kept: Some(&fresh),
+        made: Default::default(),
         ..demanding
     };
     let mut call = Call::default();
@@ -680,6 +685,7 @@ fn a_demand_every_worker_meets_is_held_as_a_request_that_states_none() {
     let alone = PlaceRequest {
         admits: Some(&nobody),
         admits_kept: Some(&half),
+        made: Default::default(),
         ..demanding
     };
     for _ in 0..2 {
@@ -693,6 +699,7 @@ fn a_demand_every_worker_meets_is_held_as_a_request_that_states_none() {
 
     let failing = PlaceRequest {
         demands: Demands { decoding: 3, ..met },
+        made: Default::default(),
         ..demanding
     };
     let mut call = Call::default();

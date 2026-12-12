@@ -25,7 +25,7 @@ use smg_worker::{identity::basic::Worker, runtime::RoutingState};
 
 use super::{
     call::{Call, ASKED_AGAIN},
-    request::{matched_of, plain_of, shown, ByKeptName, PlaceRequest, Ticket},
+    request::{matched_of, plain_of, shown, stated_band, ByKeptName, PlaceRequest, Ticket},
     InProcess, LendsLists, Loaded, WorkerLists,
 };
 use crate::{
@@ -503,9 +503,10 @@ impl<'r, 'a> Made<'r, 'a> {
 
     /// What a binding's match reads of the request, in facts that hold nothing else: model, phase,
     /// tenant, priority band, the view's headers and the prompt's size, each as the making states
-    /// it ([`RequestMaker::make`], [`matched_of`]). So these facts find the binding the decision
-    /// finds, with no request made. A match reads no key and nothing a key changes, so the facts
-    /// can be stated ahead of the keys ([`Self::sources_by_request`]).
+    /// it ([`RequestMaker::make`], [`matched_of`]; the band as the document makes it,
+    /// [`stated_band`]). So these facts find the binding the decision finds, with no request made.
+    /// A match reads no key and nothing a key changes, so the facts can be stated ahead of the
+    /// keys ([`Self::sources_by_request`]).
     ///
     /// Under a document a binding of which matches by estimated uncached tokens, the facts also
     /// state that estimate's inputs, the call's one ([`Self::estimated`]), as the making does.
@@ -522,6 +523,7 @@ impl<'r, 'a> Made<'r, 'a> {
     fn matched_whole(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
         RequestFacts {
             headers: self.shown_unkeyed(spec),
+            priority: stated_band(spec, self.request),
             ..matched_of(self.request)
         }
     }
@@ -630,6 +632,7 @@ impl<'r, 'a> Made<'r, 'a> {
         let held = members.map_or(0, |members| {
             let clock = self.engine.clock();
             let mut facts = matched_of(self.request);
+            facts.priority = stated_band(spec, self.request);
             hashes.write_to(&mut facts);
             facts.now_micros = clock.micros(Instant::now());
             super::overlap::deepest_held(

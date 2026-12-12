@@ -1225,6 +1225,12 @@ pub struct RequestFacts<'a> {
     pub tenant: Identity<'a>,
     /// Priority as a signed band; `0` where the request's host states
     /// none; negative is sheddable.
+    ///
+    /// Under a document that states a priority or reads one, a request
+    /// that its host makes states its band whole here: the engine reads no
+    /// header and no tenant's own priority for it, and cuts the band to its
+    /// tenant's cap. A request that the engine makes of a placing call
+    /// bears the band that the request asks, cut the same way.
     pub priority: i32,
     pub streaming: bool,
     pub max_output_tokens: u32,

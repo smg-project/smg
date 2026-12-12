@@ -78,7 +78,8 @@ fn said_since(said: &Said) -> Vec<&'static str> {
 /// A first selection states the request's caller off its input: the
 /// tenant's own profile takes the requests of its tenant and no other's,
 /// and the bands' profile another tenant's request in a band over
-/// `default`. A request whose input holds no meta states no caller.
+/// `default`. A request with no tenant meta still matches by its priority
+/// header.
 #[tokio::test]
 async fn a_first_selection_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry, said) = stage(false);
@@ -87,7 +88,8 @@ async fn a_first_selection_is_decided_by_the_binding_its_caller_names() {
         (Some(OWN_TENANT), Some("interactive"), "own"),
         (Some("auth:other"), None, "rest"),
         (Some("auth:other"), Some("interactive"), "high"),
-        (None, Some("interactive"), "rest"),
+        (None, Some("interactive"), "high"),
+        (None, None, "rest"),
     ] {
         let mut ctx = prepared_ctx(Arc::clone(&registry), None);
         ctx.input.tenant_request_meta = tenant.map(caller);
@@ -99,8 +101,8 @@ async fn a_first_selection_is_decided_by_the_binding_its_caller_names() {
 
 /// One request of each binding, selected and then retried twice, under a
 /// spec whose stages take a lease's words where `leased`. A retry holds
-/// the request no more. It states the caller again off the meta and the
-/// headers the build kept, so the binding its caller names decides each
+/// the request no more. It hands the engine the tenant and the headers
+/// the build kept, so the binding its caller names decides each
 /// retry as it decided the first attempt. The first answer keeps the
 /// engine's side where `leased`, and none where not.
 async fn each_retry_is_decided_by_the_binding_its_caller_names(leased: bool) {

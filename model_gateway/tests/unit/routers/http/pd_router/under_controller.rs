@@ -256,13 +256,7 @@ async fn pair_gateway_of(config: RouterConfig) -> (Arc<AppContext>, PDRouter) {
 /// with its pair router: it follows the controller's two workers as a pair
 /// its index can pair, and its session stands.
 async fn gateway_following(address: SocketAddr) -> (Arc<AppContext>, PDRouter) {
-    gateway_following_of(pair_config(Some(address))).await
-}
-
-/// [`gateway_following`] for a gateway of `config`, which names its
-/// controller's address.
-async fn gateway_following_of(config: RouterConfig) -> (Arc<AppContext>, PDRouter) {
-    let (app, router) = pair_gateway_of(config).await;
+    let (app, router) = pair_gateway(Some(address)).await;
     let pairs = || router.pd_pairs(MODEL).can_pair();
     until("the pair the controller told", pairs).await;
     until("the session with the controller", || stands(&app)).await;
@@ -789,6 +783,7 @@ fn told_apart_by_band_and_size() -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"labels":["tier=high","tier=long","tier=rest"]}},
+            "tenants":{{"*":{{"max_priority":100}}}},
             "profiles":{{"turns":{{"pick":"round-robin"}}}},
             "bindings":[
                 {{"match":{{"model":"*","priority":{{"min":1}}}},"labels":["tier=high"],{sides}}},
@@ -821,15 +816,13 @@ async fn chat_saying_of(
 /// priority band and by a prompt's size, a pair of the HTTP pair route is
 /// placed by its request's own binding
 /// ([`a_pair_beside_a_request_match_is_placed_by_its_requests_binding_under_a_controller`]
-/// holds a tenant and a header). Every tenant's highest class is `system`
-/// at this gateway, so a chat under the priority header `interactive` is in
-/// a band over `default`. The route's ask states that band and the size of
-/// the chat's text, at four bytes a token, and the controller's answer
-/// names the two workers that carry that binding's label. A chat in such a
-/// band goes to the band's binding whatever its size: the first binding
-/// that matches decides. A long chat under no header or under `bulk` goes
-/// to the size's binding, and a short one to the last binding. Each counted
-/// request is placed by the controller's answer.
+/// holds a tenant and a header). The spec allows every tenant to ask for
+/// the `interactive` band through the priority header. The engine's ask
+/// states that band and the size of the chat's text at four bytes a token.
+/// The controller names two workers with the binding's label. The band
+/// takes precedence over size. A long chat under no header or under
+/// `bulk` goes to the size's binding, and a short one to the last binding.
+/// Each counted request is placed by the controller's answer.
 #[tokio::test]
 async fn a_pair_is_placed_by_its_band_and_its_prompts_size_under_a_controller() {
     let document = told_apart_by_band_and_size();
@@ -845,11 +838,7 @@ async fn a_pair_is_placed_by_its_band_and_its_prompts_size_under_a_controller() 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let stubs = a_pair_a_label(&holder, &store, ["high", "long", "rest"]).await;
-        let config = RouterConfig {
-            priority_scheduler_default_max_class: "system".to_owned(),
-            ..pair_config(Some(address))
-        };
-        let (app, router) = gateway_following_of(config).await;
+        let (app, router) = gateway_following(address).await;
         let follows = || {
             let held = app.worker_registry.get_all();
             held.len() == stubs.len() && held.iter().all(|worker| worker.is_healthy())

@@ -90,13 +90,6 @@ fn listing(admission: Value) -> PolicySpec {
     document(json!({ "held": admission }), json!([{ "profile": "p" }]))
 }
 
-/// The stock stages under a host that states each request's priority
-/// band: what an admission with a load limit that a binding names asks of
-/// its host.
-fn banded_host() -> StageRegistry {
-    StageRegistry::builtin().stating_priorities()
-}
-
 /// Whether `document` is taken under `host` in a build with the engine
 /// over worker lists. A build without that engine runs no admission that a
 /// binding names, and refuses such a document.
@@ -172,14 +165,13 @@ fn an_admission_that_is_off_validates_and_is_written_back_as_written() {
     assert!(listing(on).admissions["held"].holds());
 }
 
-/// An admission that a binding names is on, and asks two words of its
-/// host, behind every check of its shape. A host that states no priority
-/// band is told so at the admission, and a host that holds no request is
-/// told so at an `enforce`. Under a host that states bands the engine over
-/// worker lists runs `count-only`. A build without that engine runs no
-/// admission: one that is on is refused there as not in this build. A host
-/// that says `keying_by_binding`, as a gateway and the standalone
-/// controller do, is answered as any other.
+/// An admission that a binding names is on, and asks one word of its
+/// host, behind every check of its shape: a host that holds no request is
+/// told so at an `enforce`. The engine over worker lists reads a request's
+/// priority band itself, so it runs `count-only` under every host. A build
+/// without that engine runs no admission: one that is on is refused there
+/// as not in this build. A host that says `keying_by_binding`, as a gateway
+/// and the standalone controller do, is answered as any other.
 #[test]
 fn an_admission_that_is_on_is_refused_by_what_its_host_lacks() {
     let on = |mode: &str| holding(scheduled(json!({ "mode": mode })));
@@ -191,27 +183,22 @@ fn an_admission_that_is_on_is_refused_by_what_its_host_lacks() {
         path: path.to_owned(),
         what,
     };
-    // The stock catalog states no band.
-    for mode in ["count-only", "enforce"] {
-        let told = lacks("admissions.held", ON_WITH_NO_BANDS);
-        assert_eq!(refusal(&on(mode)), told, "{mode}");
-    }
-    let bands = StageRegistry::builtin().stating_priorities();
+    // The stock catalog holds no request.
+    let stock = StageRegistry::builtin();
     let told = lacks("admissions.held.scheduler.mode", ENFORCE_WITH_NO_HOLD);
-    assert_eq!(refused(&on("enforce"), &bands), told);
+    assert_eq!(refusal(&on("enforce")), told);
+    assert_eq!(refused(&on("enforce"), &stock), told);
     #[cfg(feature = "in-process")]
-    assert!(on("count-only").validate_in(&bands, &[]).is_ok());
+    assert!(on("count-only").validate().is_ok());
     #[cfg(not(feature = "in-process"))]
     {
         let told = lacks("admissions.held", ADMISSION_ON);
-        assert_eq!(refused(&on("count-only"), &bands), told);
+        assert_eq!(refusal(&on("count-only")), told);
     }
     // A host that says `keying_by_binding`, as a gateway and the
     // standalone controller do, runs `count-only` like any other, and is
     // told at an `enforce` that it holds no request.
-    let keyed = StageRegistry::builtin()
-        .stating_priorities()
-        .keying_by_binding();
+    let keyed = StageRegistry::builtin().keying_by_binding();
     let told = lacks("admissions.held.scheduler.mode", ENFORCE_WITH_NO_HOLD);
     assert_eq!(refused(&on("enforce"), &keyed), told);
     #[cfg(feature = "in-process")]
@@ -224,18 +211,15 @@ fn an_admission_that_is_on_is_refused_by_what_its_host_lacks() {
     );
 }
 
-/// Under a host that states bands and holds requests, an admission in
-/// `enforce` is taken: the engine over worker lists holds its requests.
+/// Under a host that holds requests, an admission in `enforce` is taken:
+/// the engine over worker lists holds its requests.
 #[cfg(feature = "in-process")]
 #[test]
 fn an_admission_in_enforce_under_a_host_that_holds_is_taken() {
-    let holds = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let holds = StageRegistry::builtin().holding_requests();
     let on = holding(scheduled(json!({ "mode": "enforce" })));
-    let taken = on
-        .validate_in(&holds, &[])
-        .expect("the host holds requests");
+    let taken = on.validate_in(&holds, &[]);
+    let taken = taken.expect("the host holds requests");
     let admitted = taken.admitted();
     assert!(admitted.is_some_and(|admitted| admitted.holds()));
 }
@@ -1159,7 +1143,7 @@ fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
         { "by": "admission", "requests_per_minute": 600 },
         { "tokens_per_minute": 2_000_000 }
     ]));
-    // The stock catalog states no band and no tenant.
+    // The stock catalog states no tenant.
     let stock = StageRegistry::builtin();
     #[cfg(not(feature = "in-process"))]
     let uncounted = || lacks("admissions.held.rate_limits", LIMIT_ON);
@@ -1225,25 +1209,24 @@ fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     // An admission that is off states a limit by tenant under either host.
     let off = listing(json!({ "rate_limits": [{ "tokens_per_minute": 2_000_000 }] }));
     assert!(off.validate().is_ok());
-    // With a load limit the hold's own words come first, then the rate limit's.
-    let held = |catalog: &StageRegistry| {
-        let limits = json!([{ "by": "admission", "requests_per_minute": 1 }]);
-        let both = admission(json!({ "rate_limits": limits }));
-        refused(&holding(both), catalog)
-    };
-    let banded = lacks("admissions.held", ON_WITH_NO_BANDS);
-    assert_eq!(held(&stock), banded);
-    let bands = || StageRegistry::builtin().stating_priorities();
+    // Beside a hold in `enforce` the hold's own word comes first, then the
+    // rate limit's.
+    let mut enforcing = admission(json!({ "rate_limits": [{ "tokens_per_minute": 2_000_000 }] }));
+    enforcing["scheduler"]["mode"] = json!("enforce");
+    let unheld = lacks("admissions.held.scheduler.mode", ENFORCE_WITH_NO_HOLD);
+    assert_eq!(refused(&holding(enforcing), &stock), unheld);
+    // A rate limit stands beside a load limit.
+    let limits = json!([{ "by": "admission", "requests_per_minute": 1 }]);
+    let both = holding(admission(json!({ "rate_limits": limits })));
     #[cfg(not(feature = "in-process"))]
-    assert_eq!(held(&bands()), uncounted());
+    assert_eq!(refused(&both, &stock), uncounted());
     #[cfg(feature = "in-process")]
     {
-        let limits = json!([{ "by": "admission", "requests_per_minute": 1 }]);
-        let both = holding(admission(json!({ "rate_limits": limits })));
-        assert!(both.validate_in(&bands(), &[]).is_ok());
+        assert!(both.validate_in(&stock, &[]).is_ok());
         // A host that reads no `share` takes the rate limit beside the load
         // limit too.
-        assert!(both.validate_in(&bands().reading_no_share(), &[]).is_ok());
+        let serves = StageRegistry::builtin().reading_no_share();
+        assert!(both.validate_in(&serves, &[]).is_ok());
     }
     // A fault of shape outranks what the build lacks.
     let misshapen = on(json!([{ "by": "admission" }]));
@@ -1266,9 +1249,8 @@ fn an_admission_with_no_load_limit_keeps_no_order() {
         bound(matcher, admission)
     };
     let rest = |admission: &str| bound(json!({ "model": "m" }), admission);
-    // Each admission is on, since a binding names it: a hold asks its host
-    // for a request's band.
-    let host = banded_host();
+    // Each admission is on, since a binding names it.
+    let host = StageRegistry::builtin();
     for (earlier, later) in [("first", "second"), ("held", "second"), ("first", "both")] {
         let two = document(listed.clone(), json!([small(earlier), rest(later)]));
         assert!(taken_where_built(&two, &host), "{earlier} and {later}");
@@ -1351,7 +1333,7 @@ fn the_section_lists_sixteen_admissions_each_named_as_a_signal() {
     }
     let named = holding(least());
     assert_eq!(named.bindings[0].admission.as_deref(), Some("held"));
-    assert!(taken_where_built(&named, &banded_host()));
+    assert!(taken_where_built(&named, &StageRegistry::builtin()));
     for name in ["other", ""] {
         let mut unlisted = named.clone();
         unlisted.bindings[0].admission = Some(name.to_owned());
@@ -1379,7 +1361,7 @@ fn a_load_limit_reads_a_side_of_each_plan_that_names_its_admission() {
         { "pool": "decode", "used": { "load.active_kv_permille": 1.0 }, "capacity_per_worker": 750.0 }
     ]}));
     let of_a_pair = document(json!({ "held": two_sides.clone() }), json!([pair.clone()]));
-    assert!(taken_where_built(&of_a_pair, &banded_host()));
+    assert!(taken_where_built(&of_a_pair, &StageRegistry::builtin()));
     let lacks = document(json!({ "held": two_sides }), json!([single]));
     let told = "\"held\", whose load_limits[0] reads the prefill pool";
     assert_eq!(refused_field(&lacks), bad("bindings[0].admission", told));
@@ -1405,22 +1387,24 @@ fn the_bindings_of_one_plan_name_one_admission_among_them() {
         what: SECOND_ADMISSION,
         other: 0,
     };
-    // Each admission is on, since a binding names it: a hold asks its host
-    // for a request's band, and what a host lacks is told ahead of what
-    // two bindings state apart.
-    let host = banded_host();
+    // Each admission is on, since a binding names it, and the stock
+    // catalog takes each: what two bindings state apart is told.
+    let host = StageRegistry::builtin();
     let both = document(two.clone(), json!([small.clone(), rest(json!("second"))]));
     refused_where_built(&both, &host, &apart);
     let one = document(two.clone(), json!([small.clone(), rest(json!("first"))]));
-    assert!(taken_where_built(&one, &banded_host()));
+    assert!(taken_where_built(&one, &StageRegistry::builtin()));
     let none = document(two.clone(), json!([small, rest(Value::Null)]));
-    assert!(taken_where_built(&none, &banded_host()));
+    assert!(taken_where_built(&none, &StageRegistry::builtin()));
     // The binding of `m` asks nothing: the one of every model takes no
     // request of `m`.
     let own = bound(json!({ "model": "m" }), json!("first"));
     let any = bound(json!({ "model": "*" }), json!("second"));
     let apart_by_model = document(two, json!([own, any]));
-    assert!(taken_where_built(&apart_by_model, &banded_host()));
+    assert!(taken_where_built(
+        &apart_by_model,
+        &StageRegistry::builtin()
+    ));
 }
 
 /// One model with a pair binding and a single binding: each names its own
@@ -1443,7 +1427,10 @@ fn a_pair_binding_and_a_single_binding_of_one_model_each_name_their_own() {
     for own in [json!("singles"), Value::Null] {
         let single = json!({ "match": { "model": "m" }, "profile": "p", "admission": own });
         let document = document(admissions.clone(), json!([pair.clone(), single]));
-        assert!(taken_where_built(&document, &banded_host()), "{own}");
+        assert!(
+            taken_where_built(&document, &StageRegistry::builtin()),
+            "{own}"
+        );
     }
 }
 
@@ -1471,7 +1458,7 @@ fn the_profiles_of_one_admission_keep_one_tally_a_side() {
         });
         serde_json::from_value(written).expect("a well-formed document")
     };
-    let host = banded_host();
+    let host = StageRegistry::builtin();
     assert!(taken_where_built(&under(json!(2000)), &host));
     // The admission is on, since a binding names it, and the engine over
     // worker lists keeps one count of sends a side for it: a second one is
@@ -1497,7 +1484,7 @@ fn the_profiles_of_one_admission_keep_one_tally_a_side() {
 #[cfg(feature = "in-process")]
 #[test]
 fn the_pair_bindings_of_one_admission_state_the_same_labels() {
-    let catalog = banded_host().holding_labels();
+    let catalog = StageRegistry::builtin().holding_labels();
     let under = |plan: &str, admission: Option<&str>, later: &str| -> PolicySpec {
         let pair = |matcher: Value, label: &str| {
             let mut binding = json!({
@@ -1545,7 +1532,7 @@ fn the_pair_bindings_of_one_admission_state_the_same_labels() {
 #[cfg(feature = "in-process")]
 #[test]
 fn the_bindings_of_one_admission_state_the_same_labels() {
-    let catalog = banded_host().holding_labels();
+    let catalog = StageRegistry::builtin().holding_labels();
     let under = |first: &[&str], later: &[&str]| -> PolicySpec {
         let written = json!({
             "apiVersion": "smg.policy/v1",
@@ -1665,9 +1652,8 @@ fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefil
     }
     #[cfg(feature = "in-process")]
     {
-        // The admission is on, since a binding names it: its host states
-        // a request's band.
-        let host = banded_host();
+        // The admission is on, since a binding names it.
+        let host = StageRegistry::builtin();
         for side in [None, Some("single")] {
             let taken = single(side, 1.0).validate_in(&host, &[]);
             assert!(taken.is_ok(), "{side:?}: {:?}", taken.err());
@@ -1701,7 +1687,7 @@ fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefil
         }
         // A host that reads no `share` takes the name on the same side,
         // and refuses it on the others.
-        let serves = banded_host().reading_no_share();
+        let serves = StageRegistry::builtin().reading_no_share();
         for side in [None, Some("single")] {
             let taken = single(side, 1.0).validate_in(&serves, &[]);
             assert!(taken.is_ok(), "{side:?} under a host that reads no share");
@@ -1828,15 +1814,18 @@ fn no_host_refuses_auto_and_a_host_that_states_no_count_is_alone() {
         (admitted.awaits_hosts(), admitted.alone())
     };
     for document in [&written, &left_out, &held] {
-        assert_eq!(kept(document, banded_host()), (false, true));
-        let stating = banded_host().stating_hosts();
+        assert_eq!(kept(document, StageRegistry::builtin()), (false, true));
+        let stating = StageRegistry::builtin().stating_hosts();
         assert_eq!(kept(document, stating), (true, false));
-        let unread = banded_host().reading_no_share();
+        let unread = StageRegistry::builtin().reading_no_share();
         assert_eq!(kept(document, unread), (false, false));
-        let unread = banded_host().reading_no_share().stating_hosts();
+        let unread = StageRegistry::builtin().reading_no_share().stating_hosts();
         assert_eq!(kept(document, unread), (false, false));
     }
-    for host in [banded_host(), banded_host().stating_hosts()] {
+    for host in [
+        StageRegistry::builtin(),
+        StageRegistry::builtin().stating_hosts(),
+    ] {
         assert_eq!(kept(&numbered, host), (false, false), "a number");
     }
     let off = listing(admission(json!({ "share": "auto" })));

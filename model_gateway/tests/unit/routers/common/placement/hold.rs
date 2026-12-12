@@ -26,11 +26,12 @@
 //! into the reserve. Past the band's threshold its starved ticket takes
 //! the next room ahead of a higher band's ticket.
 //!
-//! Three more are of a tenant's highest band, the spec's `tenants`. The
-//! engine cuts a request's band to it ahead of the admission, so a request
-//! that states a higher band is held as one of its tenant's highest is.
-//! The key `"*"` bounds a request of no tenant too, and a pair's band is
-//! cut as a single request's is.
+//! A spec built from the routing settings cuts a `system` request to the
+//! scheduler's `interactive` cap. Three more cases follow a tenant's cap
+//! through admission. The engine cuts the band the header asks for before
+//! the admission decides whether the request waits. The key `"*"` bounds
+//! a request of no tenant too, and a pair's band is cut as a single
+//! request's is.
 //!
 //! Three cases are of a band's queue order, under a load limit that sizes
 //! a request by its tokens. Room opens for a small request alone, behind a
@@ -65,7 +66,7 @@ use crate::{
     config::types::{PolicyConfig, RouterConfig},
     middleware::{shutdown_notice::SERVER_SHUTTING_DOWN_CODE, test_support::json_of},
     policies::EngineCaches,
-    routers::common::retry::is_retryable_response,
+    routers::common::{place_request::callers::asking, retry::is_retryable_response},
 };
 
 mod queue_orders;
@@ -76,7 +77,8 @@ const POOL: RoutingPool = RoutingPool::GrpcPipelineRegular;
 /// A spec that holds. The admission `batch` holds every band up to zero
 /// behind one load limit of one send a worker: a pair's load limit reads
 /// its prefill pool. So it holds a request that states no band too, as a
-/// route's case sends one. It keeps one ticket, waits `wait_ms` at the
+/// route's case sends one. Every tenant may ask for `interactive` (100)
+/// and pass the hold. It keeps one ticket, waits `wait_ms` at the
 /// longest and hints three seconds. A case under a controller's address
 /// runs this spec too.
 pub(crate) fn holding_spec(wait_ms: u32, pair: bool) -> PolicySpec {
@@ -106,6 +108,7 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
     };
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,{view}
+            "tenants":{{"*":{{"max_priority":100}}}},
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "admissions":{{"batch":{{
                 "load_limits":[{{{pool}"used":{{{used}}},"capacity_per_worker":1}}],
@@ -116,10 +119,10 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
     serde_json::from_str(&text).expect("a policy spec")
 }
 
-/// `document` with its first binding under the admission `batch`, whose
-/// limits are `limits` as a spec writes them.
+/// `document` with `limits` on its first binding under `batch`. A share of 1
+/// gives the gateway the full budget even before the first host count.
 pub(crate) fn limited_spec(mut document: PolicySpec, limits: serde_json::Value) -> PolicySpec {
-    let limits = serde_json::json!({ "rate_limits": limits });
+    let limits = serde_json::json!({ "share": 1.0, "rate_limits": limits });
     let limits = serde_json::from_value(limits).expect("an admission");
     document.admissions.insert("batch".to_owned(), limits);
     document.bindings[0].admission = Some("batch".to_owned());
@@ -643,12 +646,10 @@ pub(crate) fn tenant_bound_spec(wait_ms: u32, tenant: &str, others: bool) -> Pol
 fn tenant_bound(document: &PolicySpec, tenant: &str, others: bool) -> PolicySpec {
     let mut text = serde_json::to_value(document).expect("the spec's text");
     let highest = serde_json::json!({ "max_priority": 0 });
-    let mut tenants = serde_json::Map::new();
-    tenants.insert(tenant.to_owned(), highest.clone());
+    text["tenants"][tenant] = highest.clone();
     if others {
-        tenants.insert("*".to_owned(), highest);
+        text["tenants"]["*"] = highest;
     }
-    text["tenants"] = tenants.into();
     serde_json::from_value(text).expect("a spec with the section `tenants`")
 }
 
@@ -659,31 +660,80 @@ fn cuts(policies: &PolicyRegistry) -> u64 {
     counted(policies, row).expect("the family of the cuts")
 }
 
+/// A placement with `class` in the priority header. The gateway states
+/// only the tenant's fingerprint, or zero for a request with no tenant.
+fn ask_in_class(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    tenant: &str,
+    class: &'static str,
+    hold: Option<&RequestHold>,
+) -> Result<Placed, SingleMiss> {
+    let headers = asking(class);
+    let inputs = PlacementInputs {
+        headers: Some(&headers),
+        hold,
+        ..PlacementInputs::default()
+    };
+    select_single(registry, policies, MODEL, POOL, None, inputs, || {
+        caller(tenant, 0)
+    })
+}
+
+/// With the scheduler on or off, the spec built from its settings caps a
+/// `system` request at `interactive`. The engine counts that cut and lets
+/// the header at the cap and the one below it through at their own bands.
+#[tokio::test]
+async fn the_built_spec_cuts_a_system_request_to_the_schedulers_interactive_cap() {
+    for scheduler in [false, true] {
+        let config = RouterConfig {
+            grand_central: true,
+            policy: PolicyConfig::RoundRobin,
+            priority_scheduler_enabled: scheduler,
+            priority_scheduler_default_max_class: "interactive".to_owned(),
+            ..RouterConfig::default()
+        };
+        let spec = config
+            .policy_document_in_force()
+            .expect("the settings' spec");
+        assert_eq!(spec.tenants["*"].max_priority, Some(100));
+        let (registry, policies) = single_under(&spec);
+        for (class, cut) in [("bulk", 0), ("interactive", 0), ("system", 1)] {
+            let placed = ask_in_class(&registry, &policies, "", class, None);
+            assert!(placed.is_ok(), "{class}, scheduler {scheduler}");
+            assert_eq!(cuts(&policies), cut, "{class}, scheduler {scheduler}");
+        }
+    }
+}
+
 /// The gateway's own engine cuts a request's band to its tenant's highest,
 /// ahead of its admission. The spec holds every band up to zero behind the
 /// worker's one send, and its `tenants` holds one tenant to the band zero.
 /// That tenant's request of the band -100 keeps its band and takes the
-/// send: nothing is cut. Its next request states the band 100. The engine
+/// send: nothing is cut. Its next request asks for `interactive`. The engine
 /// cuts it to zero, so it takes a ticket and waits. Another tenant's
 /// request of the band 100 is held by nothing, and is placed though the
 /// load limit is full. The engine's page counts the one cut.
 #[tokio::test(start_paused = true)]
-async fn a_tenants_highest_band_holds_its_request_that_states_a_higher_one() {
+async fn a_tenants_highest_band_holds_its_request_that_asks_for_a_higher_one() {
     let spec = tenant_bound_spec(60_000, BOUND_TENANT, false);
     let (registry, policies) = single_under(&spec);
     let hold = RequestHold::default();
-    let first = ask_as(&registry, &policies, (BOUND_TENANT, -100), &hold);
+    let ask = |tenant: &str, class, hold: &RequestHold| {
+        ask_in_class(&registry, &policies, tenant, class, Some(hold))
+    };
+    let first = ask(BOUND_TENANT, "bulk", &hold);
     let _first = first.expect("the load limit has room");
     assert_eq!(cuts(&policies), 0, "a lower band is its request's own");
 
     let hold = RequestHold::default();
-    let cut = ask_as(&registry, &policies, (BOUND_TENANT, 100), &hold);
+    let cut = ask(BOUND_TENANT, "interactive", &hold);
     assert!(cut.is_err(), "the cut band is one that the admission holds");
     assert!(hold.waits(), "the request takes a ticket");
     assert_eq!(cuts(&policies), 1, "the cut is counted");
 
     let other = RequestHold::default();
-    let free = ask_as(&registry, &policies, ("auth:other", 100), &other);
+    let free = ask("auth:other", "interactive", &other);
     assert!(free.is_ok(), "another tenant's band is its own");
     assert!(!other.waits(), "no ticket is taken for it");
     assert_eq!(cuts(&policies), 1, "nothing of it is cut");
@@ -691,16 +741,17 @@ async fn a_tenants_highest_band_holds_its_request_that_states_a_higher_one() {
 
 /// The key `"*"` of `tenants` bounds every tenant that the section does
 /// not name, and a request of no tenant with them: here to the band zero.
-/// A request that states no tenant and the band 100 is cut to zero behind
-/// the worker's one send. It takes a ticket and waits, and the engine's
-/// page counts the cut.
+/// The spec's default would allow 100. A request with no tenant that
+/// asks for `interactive` is cut to zero behind the worker's one send.
+/// It takes a ticket and waits, and the engine's page counts the cut.
 #[tokio::test(start_paused = true)]
 async fn the_key_of_every_other_tenant_bounds_a_request_of_no_tenant() {
-    let spec = tenant_bound_spec(60_000, BOUND_TENANT, true);
+    let mut spec = tenant_bound_spec(60_000, BOUND_TENANT, true);
+    spec.view.priority.default = 100;
     let (registry, policies) = single_under(&spec);
     let _first = ask(&registry, &policies, None).expect("the load limit has room");
     let hold = RequestHold::default();
-    let cut = ask_as(&registry, &policies, ("", 100), &hold);
+    let cut = ask_in_class(&registry, &policies, "", "interactive", Some(&hold));
     assert!(cut.is_err(), "the cut band is one that the admission holds");
     assert!(hold.waits(), "the request takes a ticket");
     assert_eq!(cuts(&policies), 1, "the cut is counted");
@@ -728,33 +779,42 @@ fn ask_pair_as(
 /// The spec holds every band up to zero behind the one send of the pair's
 /// prefill worker, and its `tenants` holds one tenant to the band zero.
 /// That tenant's pair of the band -100 keeps its band and takes the send:
-/// nothing is cut. Its next pair states the band 100. The engine cuts it
+/// nothing is cut. Its next pair asks for `interactive`. The engine cuts it
 /// to zero, so the pair takes a ticket and waits. Another tenant's pair of
 /// the band 100 is held by nothing, and is placed though the load limit is
 /// full. The engine's page counts the one cut.
 #[tokio::test(start_paused = true)]
-async fn a_tenants_highest_band_holds_its_pair_that_states_a_higher_one() {
+async fn a_tenants_highest_band_holds_its_pair_that_asks_for_a_higher_one() {
     let registry = Arc::new(one_pair());
     let spec = tenant_bound(&holding_spec(60_000, true), BOUND_TENANT, false);
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     policies.set_engine(engine_under(&registry, &spec));
     let pairs = pairs_of(&registry, &policies);
-    let ask = |stated: (&str, i32), hold: &RequestHold| {
-        ask_pair_as(&registry, &policies, &pairs, stated, hold)
+    let ask = |tenant: &str, class, hold: &RequestHold| {
+        let headers = asking(class);
+        let inputs = PlacementInputs {
+            headers: Some(&headers),
+            hold: Some(hold),
+            ..PlacementInputs::default()
+        };
+        let stated = || caller(tenant, 0);
+        select_pair(
+            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
+        )
     };
     let hold = RequestHold::default();
-    let first = ask((BOUND_TENANT, -100), &hold);
+    let first = ask(BOUND_TENANT, "bulk", &hold);
     let _first = first.expect("the load limit has room");
     assert_eq!(cuts(&policies), 0, "a lower band is its pair's own");
 
     let hold = RequestHold::default();
-    let cut = ask((BOUND_TENANT, 100), &hold);
+    let cut = ask(BOUND_TENANT, "interactive", &hold);
     assert!(cut.is_err(), "the cut band is one that the admission holds");
     assert!(hold.waits(), "the pair takes a ticket");
     assert_eq!(cuts(&policies), 1, "the cut is counted");
 
     let other = RequestHold::default();
-    let free = ask(("auth:other", 100), &other);
+    let free = ask("auth:other", "interactive", &other);
     assert!(free.is_ok(), "another tenant's band is its own");
     assert!(!other.waits(), "no ticket is taken for it");
     assert_eq!(cuts(&policies), 1, "nothing of it is cut");

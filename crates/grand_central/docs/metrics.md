@@ -620,7 +620,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   A limit that states a kind of token has the three rows, and any other limit has none.
 
 - `admission` is the admission's name.
-  `band` is `200`, `100`, `0`, `-100` or `other`.
+  `band` labels the priority after the [tenant's cap](policy-spec.md#tenants) as `200`, `100`, `0`, `-100` or `other`.
   `load_limit` is the load limit's place in the admission's list, from 0, and `rate_limit` is the rate limit's place in its list.
   No label names a tenant.
 
@@ -668,18 +668,17 @@ No series counts a lost try.
 
 ### A tenant's highest band
 
-One counter shows how many requests a spec's [`tenants`](policy-spec.md#tenants) cut.
-The engine writes it with the admissions' families, under a spec that writes the section, with an admission or with none.
+A spec states a [priority](policy-spec.md#tenants) when an entry of `tenants` writes `priority` or `max_priority`, or when `view.priority` differs from its defaults.
+A binding reads priority when it uses `match.priority` or names an admission that states a load limit.
 
-- `smg_policy_tenant_priority_cut_total` counts the requests whose stated band stood above the highest band of their tenant.
-  It bears no label, so no row names a tenant.
+- Every spec that states or reads priority shows `smg_policy_tenant_priority_cut_total`, an unlabelled count of requests the engine lowered to their tenant's cap at their first decision.
 
 - In a host's own process a request is counted once, at its first decision.
   A retry counts nothing, and neither does a request that states a ticket, an ask made again or a pair's decode decided again.
 
-- The count shows from the first scrape, at zero.
+- The count shows from the first scrape, even at zero.
   It is the engine's own for the life of its process, so it goes on across the specs put in force.
-  A spec that writes no `tenants` shows no such family.
+  The family is absent only while the spec neither states nor reads priority.
 
 - A controller counts a frame that states no retry, hands back no ticket and asks no later decode.
   So a request that its gateway asks again can count twice on its controller.

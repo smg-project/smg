@@ -45,7 +45,7 @@ fn warnings(config: &RouterConfig, refusal: Option<&str>) -> Vec<String> {
         let reason = checked.expect_err("the gateway refuses the supplied settings");
         assert!(reason.contains(field), "{reason}");
     } else {
-        let (spec, _) = checked.expect("the gateway accepts it");
+        let (spec, _, _) = checked.expect("the gateway accepts it");
         assert!(spec.is_some(), "the gateway loads the supplied spec");
     }
     logs.lines()

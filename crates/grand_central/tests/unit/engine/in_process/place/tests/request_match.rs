@@ -96,10 +96,9 @@ impl CacheIndexes for Hands {
     }
 }
 
-/// A request's headers that carry none, and that have a worker's cache
-/// events store a prompt at their second read: the index learns the prompt
-/// inside a call, between the lookup of a name's binding and the placing
-/// behind it.
+/// A request's headers that carry none and store a prompt at the second
+/// read of `x-tier`. The index learns the prompt between the lookup of a
+/// name's binding and the placing behind it.
 pub(super) struct StoresAtItsSecondRead<'a> {
     pub(super) engine: &'static InProcess,
     pub(super) index: &'a ChainIndex,
@@ -108,12 +107,21 @@ pub(super) struct StoresAtItsSecondRead<'a> {
     pub(super) reads: Cell<u32>,
 }
 
-impl HeaderRead for StoresAtItsSecondRead<'_> {
-    fn header(&self, _: &str) -> Option<&[u8]> {
+impl StoresAtItsSecondRead<'_> {
+    /// Counts a read of the header the case watches.
+    fn read(&self) {
         let read = self.reads.get();
         self.reads.set(read + 1);
         if read == 1 {
             prompt_entry::stores(self.engine, self.index, self.holder, self.tokens);
+        }
+    }
+}
+
+impl HeaderRead for StoresAtItsSecondRead<'_> {
+    fn header(&self, name: &str) -> Option<&[u8]> {
+        if name == "x-tier" {
+            self.read();
         }
         None
     }
@@ -288,19 +296,18 @@ fn a_match_by_the_estimate_makes_every_request() {
 }
 
 /// A request is placed by the binding its tenant, its priority band or a
-/// header of it names, as its host states each one: the tenant by its
-/// text, or by its fingerprint where the host holds that alone, the band
-/// by its number, and the header among the request's own. A request that
-/// states none of the three falls to the last binding. The host is one
-/// that states a tenant and a band.
+/// header of it names. The tenant is matched by its text or its fingerprint,
+/// the band by its number, and the header among the request's own.
+/// A request that states none of the three falls to the last binding.
+/// Every tenant's cap is 10 so a request can reach the band's binding.
 #[test]
 fn a_request_is_placed_by_the_binding_its_tenant_band_or_header_names() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "view":{"headers":["x-tier"]},
+        "tenants":{"acme":{},"*":{"max_priority":10}},
         "profiles":{
           "reserved":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
           "shared":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
-        "tenants":{"acme":{}},
         "bindings":[
           {"match":{"model":"*","tenant":"acme"},"profile":"reserved"},
           {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},
@@ -308,11 +315,8 @@ fn a_request_is_placed_by_the_binding_its_tenant_band_or_header_names() {
           {"match":{"model":"*","priority":{"min":10}},"profile":"reserved"},
           {"match":{"model":"*"},"profile":"shared"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
-    // The host states each request's tenant and its band, and its catalog
-    // says so: the two fields validate over no other.
-    let catalog = StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities();
+    // The tenant matcher needs a host that states each request's tenant.
+    let catalog = StageRegistry::builtin().stating_tenants();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = hosted(InProcess::new(applied.expect("the document validates")));
     let list = pool(4);
@@ -930,6 +934,7 @@ fn a_ruled_request_bound_by_a_request_fact_takes_no_turn_of_the_whole_list() {
     let plain = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
     let ruled = PlaceRequest {
         admits: Some(&admits),
+        made: Default::default(),
         ..plain
     };
     let placed = |request: &PlaceRequest<'_>| {

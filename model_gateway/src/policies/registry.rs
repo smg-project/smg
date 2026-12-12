@@ -581,8 +581,6 @@ impl PolicyRegistry {
         let under_controller = config.grand_central_address.is_some();
         let supplied = config.policy_spec.is_some() || under_controller;
         registry.supplied_document = decides && supplied;
-        // The engine needs the class caps even with scheduling off. When
-        // startup already checked the file, it may have changed since.
         if decides {
             registry.callers = Arc::new(Callers::from_config(config));
         }
@@ -1061,8 +1059,8 @@ impl PolicyRegistry {
     }
 
     /// What a route states of a request's caller where Grand Central
-    /// decides: the caller's tenant and its priority band, each where the
-    /// spec in force reads it ([`Callers::states`]).
+    /// decides: the caller's tenant, where the spec in force reads it
+    /// ([`Callers::states`]).
     #[inline]
     pub(crate) fn callers(&self) -> &Callers {
         &self.callers
@@ -1161,8 +1159,16 @@ impl PolicyRegistry {
         let shed = RouterConfig::shed_word_of(&document);
         let trees = &self.lent_trees;
         let followed = super::labels::trees_under(trees, workers, document, &spec);
+        // What the next spec reads of a caller joins the word ahead of the
+        // put. A request whose facts are built from here to the word's
+        // refresh states each fact that either spec reads: it does not
+        // meet the new spec without its tenant, which would take the cap
+        // of `"*"`. One whose facts were built ahead of this row states
+        // what the old spec read.
+        self.callers.read_spec_too(&spec);
         if let Err(stale) = engine.apply(spec) {
             super::labels::trees_back(trees, followed);
+            self.callers.set_flags(&engine.spec());
             return Err(stale);
         }
         workers.publish_again();

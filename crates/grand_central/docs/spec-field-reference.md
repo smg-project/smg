@@ -1,7 +1,7 @@
 # Spec field reference
 
 This page lists every field of a policy spec, in the order of the file.
-Each row gives a field's type, its bounds and its default, as the crate's [JSON schema](../policyspec.schema.json) states them.
+Each row gives the type from the crate's [JSON schema](../policyspec.schema.json) and the bounds and defaults the crate uses.
 Where the schema states no default, the row gives what the crate reads when the field is absent.
 It is a page to look a field up on: [Write a policy spec](write-a-spec.md) explains the file, and [the policy spec](policy-spec.md) has each field's rules.
 
@@ -24,7 +24,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `profiles` | map of name to profile | 1 to 65535; a name of one character or more | Required | The profiles. |
 | `sessions` | map of name to rule | A name is written as a signal's: `by_talk` is taken, and `by-talk` is refused | Empty | The sticky rules that bindings can name. |
 | `admissions` | map of name to admission | At most 16; a name is written as a signal's | Empty | The holds and rate limits that bindings refer to. |
-| `tenants` | map of tenant id to tenant | At most 1,024 ids, each of one character or more; the key `"*"` stands beside them | Empty | What the spec states of each tenant. |
+| `tenants` | map of tenant id to tenant | Up to 65,536 nonempty ids plus the key `"*"` | Empty | What the spec states of each tenant. |
 | `plans` | map | See below | See below | The plans' rules. |
 | `bindings` | list of bindings | Not empty where the spec has several profiles | `[]` | The bindings in order; the first match wins. With none, the spec's one profile serves every request that takes one worker. |
 | `explain` | map | See below | See below | Which decisions are kept for explain. |
@@ -34,6 +34,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `headers` | list of strings | At most 256, unique, lower case; credential headers refused | `[]` | The request headers that a stage may read. |
+| `priority` | map | See below | See below | How a request states its priority: a header, and the table of the header's values. |
 | `block_size` | integer | 1 or above | Unset: the host's own | The token block size used to hash prefixes until a worker publishes its own. |
 | `boundaries` | list of integers | Each 1 or above, ascending | `[]` | The token positions the hash index and the prefix-hash ring key on. |
 | `max_block_hashes` | integer | 1 to 8190 | `256` | How many prefix block hashes a request carries into the view. |
@@ -58,6 +59,17 @@ The validator checks the block once and reports an entry's errors under `view.ro
 | `sources[].client` | boolean | | `false` | The header tells one client from another, not one session. |
 | `sources[].target` | boolean | | `false` | The header picks one worker by number, among those that can serve the request, and gives no key. Only a profile that scores by `consistent-hash` with no `prefix_tokens` reads it. |
 | `strip_lineage` | boolean | | `false` | Whether to cut the turn and retry suffixes off a key, so that `conv_t2_r1` is keyed as `conv`. |
+
+### `view.priority`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `header` | string | A header name by the rules of `view.headers`; credential headers refused | `x-smg-priority` | The request header that states a priority. |
+| `values` | map of string to integer | At most 64, none empty, each once; a value is read trimmed and with no regard to ASCII case | `system: 200`, `interactive: 100`, `default: 0`, `bulk: -100` | The header's values, each with the priority it states. A value that the table lacks states nothing. |
+| `default` | integer | A signed 32-bit integer | `0` | The priority when the header, host and tenant supply none, and the cap when no `max_priority` applies. |
+
+Under a spec that states or reads priority, the engine takes the first priority supplied by the header table, a nonzero `PlaceRequest::priority`, the tenant's `priority` or `view.priority.default`.
+It then applies the [tenant's cap](policy-spec.md#tenants).
 
 ## `index.<pattern>`
 
@@ -309,10 +321,16 @@ The reader refuses `enabled` on an admission as an unknown field.
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `max_priority` | integer | A signed 32-bit integer | Unset: no bound | The tenant's highest priority band: the engine cuts the band a request of the tenant states to it. |
+| `max_priority` | integer | A signed 32-bit integer | Unset: that of the `"*"` entry, and with none there `view.priority.default` | The tenant's cap: the engine cuts a request's priority to it. A request may state less. |
+| `priority` | integer | At most the tenant's cap | The `priority` of `"*"`, else `view.priority.default` | The priority a request asks for when its header and host supply none. |
 
 The key `"*"` is every request that no id names, and a request of no tenant too.
 A binding's `match.tenant` and each of its `canary.tenants` must be listed by their own ids.
+An entry that writes neither field only lists its tenant.
+
+A tenant's cap is the first written of its own `max_priority`, the `"*"` entry's `max_priority` and `view.priority.default`.
+With no written cap, `view.priority.default` bounds every request under the priority table.
+A request may always ask for less.
 
 ## `plans.pd-pair`
 

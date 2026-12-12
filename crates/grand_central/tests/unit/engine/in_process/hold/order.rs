@@ -10,8 +10,8 @@ use super::*;
 /// The engine of a document whose admission holds the band -100 in a
 /// queue of its own, which ages and states `order`, or no order. Its one
 /// load limit reads the tokens sent: two workers of a hundred tokens each.
-/// Its host states each request's band and its tenant, and holds requests:
-/// an order by tenant is taken under a host that states tenants alone.
+/// Its host states each request's tenant and holds requests: an order by
+/// tenant is taken under a host that states tenants alone.
 fn ordered(order: Option<&str>) -> &'static InProcess {
     let load_limits = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 100 }]);
     // The queue's own longest wait leaves its threshold far off: no
@@ -32,7 +32,6 @@ fn ordered(order: Option<&str>) -> &'static InProcess {
     ]);
     let document = queued(holding(stock("round_robin"), 1, load_limits, 3), queues);
     let catalog = StageRegistry::builtin()
-        .stating_priorities()
         .holding_requests()
         .stating_tenants();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);

@@ -55,7 +55,7 @@ type Hosted = (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList);
 /// The engine of `document`, whose admission is on under `mode`, as its
 /// host holds it: the load limit reads 0 of 16.
 fn hosting(document: &PolicySpec, mode: AdmissionMode) -> Hosted {
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin();
     let catalog = match mode {
         AdmissionMode::Enforce => catalog.holding_requests(),
         AdmissionMode::CountOnly => catalog,

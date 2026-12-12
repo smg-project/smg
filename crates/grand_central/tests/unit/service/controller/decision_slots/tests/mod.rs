@@ -298,8 +298,8 @@ pub(crate) fn holding_with(
 /// `document` with an admission that holds every band under zero, which its
 /// first binding names, over the stages of `catalog`. The admission has the
 /// load limits `load_limits`, the share `share` of their room, a wait of a
-/// second and eight tickets at most. It is validated for a host that states
-/// bands and holds requests.
+/// second and eight tickets at most. It is validated for a host that holds
+/// requests.
 pub(crate) fn holding_at(
     share: f64,
     mut document: PolicySpec,
@@ -318,7 +318,7 @@ pub(crate) fn holding_at(
     let admission = serde_json::from_value(written).expect("a well-formed admission");
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let catalog = catalog.stating_priorities().holding_requests();
+    let catalog = catalog.holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     applied.expect("the document validates for a host that holds requests")
 }

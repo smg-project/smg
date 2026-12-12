@@ -909,9 +909,10 @@ impl<'a> PairLists<'a> {
     /// states none: a decision in process is unbounded
     /// ([`Request::facts`]), and a stage reads the number as the time left.
     ///
-    /// Under a document that states a tenant's highest band (`tenants`)
-    /// the call cuts the band in the request's facts to it, ahead of the
-    /// admission's judge. A first decision whose band it lowers is counted.
+    /// Under a document that states a priority or reads one the call cuts
+    /// the band in the request's facts to its tenant's cap, ahead of the
+    /// admission's judge. The facts state that band whole: no header is
+    /// read for it. A first decision whose band it lowers is counted.
     pub fn decide(
         &self,
         engine: &InProcess,

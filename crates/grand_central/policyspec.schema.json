@@ -82,12 +82,12 @@
       }
     },
     "tenants": {
-      "description": "What the document states of a tenant, by the tenant's id as\n`match.tenant` writes one: at least one character. At most 1,024\nids. The key `\"*\"` stands beside them, for every request that no id\nnames: one of no tenant too.",
+      "description": "What the document states of a tenant, by the tenant's id as\n`match.tenant` writes one: at least one character. At most 65,536\nids. The key `\"*\"` stands beside them, for every request that no id\nnames: one of no tenant too.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/TenantSpec"
       },
-      "maxProperties": 1025,
+      "maxProperties": 65537,
       "propertyNames": {
         "minLength": 1
       }
@@ -129,6 +129,10 @@
           "maxItems": 256,
           "default": [],
           "uniqueItems": true
+        },
+        "priority": {
+          "description": "How a request states its priority: a header, and the table of the\nheader's values.",
+          "$ref": "#/$defs/PrioritySpec"
         },
         "block_size": {
           "description": "The token block size the host hashes prefixes by when no engine has\npublished one; absent, the host's own default. The block size of\nrecord learned from an engine's events wins at run time.",
@@ -227,6 +231,43 @@
           "engines"
         ]
       }
+    },
+    "PrioritySpec": {
+      "description": "How a request states its priority: `view.priority`. A request's\npriority is the first that is stated of three: its header's value\nthrough the table, its tenant's `priority`, the table's `default`. A\nhost of the engine that states a number of its own for a request, as\nthe gateway does not, is read behind the header and ahead of the\ntenant.",
+      "type": "object",
+      "properties": {
+        "header": {
+          "description": "The request header that states a priority, by the rules of a name\nin `view.headers`. Unwritten: `x-smg-priority`.",
+          "type": "string",
+          "default": "x-smg-priority",
+          "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$"
+        },
+        "values": {
+          "description": "The header's values, each with the priority it states. A value is\nread trimmed and with no regard to ASCII case, and a value the\ntable lacks states nothing. At most 64, none empty, each once as it\nis read. Unwritten: `system` 200, `interactive` 100, `default` 0\nand `bulk` -100.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "default": {
+            "bulk": -100,
+            "default": 0,
+            "interactive": 100,
+            "system": 200
+          },
+          "maxProperties": 64,
+          "propertyNames": {
+            "minLength": 1
+          }
+        },
+        "default": {
+          "description": "The priority of a request that states none: no listed value in its\nheader, no number other than 0 from its host, and none under its\ntenant. Also the cap of a tenant for which neither its entry nor\nthat of `\"*\"` writes a `max_priority`. Unwritten: 0.",
+          "type": "integer",
+          "format": "int32",
+          "default": 0
+        }
+      },
+      "additionalProperties": false
     },
     "RoutingKeySpec": {
       "description": "Where a spec's requests take their routing key from, written once under\n`view.routing_key`: the sources a host reads in order, and the first\nthat holds a value is the key. A ring places by the key and a sessions\nrule pins it. In a gateway's own process a ring's prefix form places by\na header's key alone. No value enters a view, so the list is not held\nto `view.headers`.",
@@ -2009,7 +2050,15 @@
       "type": "object",
       "properties": {
         "max_priority": {
-          "description": "The tenant's highest priority band. The engine cuts the band that a\nrequest of the tenant states to it, ahead of every match. Absent: no\nbound.",
+          "description": "The tenant's cap: the engine cuts the priority that a request of\nthe tenant asks to it, ahead of every match. A request may lower\nits priority freely, and is raised no higher than the cap. Absent:\nthat of the `\"*\"` entry, and with none there\n`view.priority.default`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "priority": {
+          "description": "The priority of a request of the tenant that states none: no listed\nvalue in its header, and no number other than 0 from its host.\nOne written above the tenant's cap is refused. The cap is the first\nthat is written of three: the entry's `max_priority`, that of the\n`\"*\"` entry, `view.priority.default`. An entry that writes none\nreads that of the `\"*\"` entry, which is cut to the entry's own cap\nand never refused by it.",
           "type": [
             "integer",
             "null"

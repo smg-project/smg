@@ -93,7 +93,10 @@ The record writer and its tests are 3,354 more.
   A client that reads by model states no key if the first binding asks a request fact and the bindings read different sources.
   The controller then pins no request of that model.
   A shadow stands there on a binding of one profile under every catalog and runs behind the binding the request finds.
-  `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact: the stock controller says both, over what each client's frame states, and the gateway says the tenant and the band, with its priority scheduler on or off, of a single request, of a pair and of an encode request
+  `match.tenant` needs a host that states tenants, as the gateway and the stock controller do for all three plans.
+  Every catalog takes `match.priority` in a build with the `in-process` feature, and the match reads the band after the tenant's cap.
+  A build without that feature holds no priority table, so it refuses the match and a written `view.priority` as not in the build.
+
 
 - A binding that holds its workers to its `labels`: built for a binding of every plan, in a host that decides through the engine over worker lists and whose catalog says so (`StageRegistry::holding_labels`): the stock controller says it;
   the labels choose no request, a worker carries every one, and a request none of whose workers does is shed with no endpoint under `binding-labels`;

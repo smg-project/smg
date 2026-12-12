@@ -738,6 +738,7 @@ fn decided_counted<'a, G: Generation>(
 ) -> Result<Placement<'a>, Unplaced> {
     let request = PlaceRequest {
         ticket: Some(minted),
+        made: request.made.clone(),
         ..*request
     };
     if tells {
@@ -788,6 +789,7 @@ fn decided_behind<'a, G: Generation>(
             ticket: None,
             asked_again: true,
             passed: true,
+            made: request.made.clone(),
             ..*request
         };
         decided_itself(engine, link, objects, &judged, named)
@@ -1600,6 +1602,7 @@ impl<G: Generation> Asked<'_, G> {
                 engine.asks_a_controller();
                 let request = &PlaceRequest {
                     unjudged: !request.ticket.is_some_and(engines),
+                    made: request.made.clone(),
                     ..*request
                 };
                 let again = asks_again(cause.as_ref(), asks);

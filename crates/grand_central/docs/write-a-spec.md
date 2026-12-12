@@ -66,7 +66,7 @@ These are its fields:
 | `signals` | Extra named values of a worker's load report, for stages to read. | Empty |
 | `plugins` | The plugins the profiles name: stages that run as a WebAssembly component or a gRPC service, each loaded by the program that runs the spec. | Empty |
 | `admissions` | Named blocks that a binding can point to: each queues low-priority requests while workers are busy, limits request rates, or both. | Empty |
-| `tenants` | The ids that bindings and canaries can name, with an optional highest priority band for each. | Empty |
+| `tenants` | The ids that bindings and canaries can name, each with its own priority and the highest priority its requests may reach, both optional. | Empty |
 
 [The policy spec's page](policy-spec.md) has each field's rules.
 
@@ -121,7 +121,7 @@ A request must meet every field in the block.
 | `match.uncached_tokens` | An estimate of the request's uncached tokens from `min` to `max`; write one bound or both. A controller takes it on a `single` binding whose `override` is `locked`: [its rules](policy-spec.md#the-estimated-uncached-tokens). | Every request |
 | `match.header` | A header's `name`, and the `values` that match. | Every request |
 | `match.tenant` | One tenant id: the gateway's name for a caller, as [By tenant and priority](#by-tenant-and-priority) lists. | Every request |
-| `match.priority` | A priority band from `min` to `max`: the request's class as a number, as [By tenant and priority](#by-tenant-and-priority) says. | Every band |
+| `match.priority` | The request's [band after its tenant's cap](#by-tenant-and-priority), from `min` to `max`. | Every band |
 
 A single request passes over a binding of `pd-pair` or `epd`.
 A spec with one profile and no bindings sends every request that one worker answers alone to that profile, whatever its model.
@@ -178,24 +178,15 @@ The gateway names each caller's tenant in one of four forms:
 Write `match.tenant` in one of these forms and list the id under `tenants`.
 A gateway refuses any other, and a `header:` form while it does not trust the tenant header.
 
-A request's priority band comes from the class that its `x-smg-priority` header names.
-The gateway first caps that class at the tenant's highest allowed class.
-That cap is a setting of the priority scheduler, the gateway's own queue by class.
+Write `view.priority` to choose the header and the values that state a request's band.
+A tenant can have its own `priority` for requests whose header and host state none.
+A request can lower its band freely and raise it only to its [tenant's cap](policy-spec.md#tenants).
 
-A tenant listed under `tenant_policies` in the file that `--priority-scheduler-config` names has the `max_class` written there.
-Every other tenant has the class of `--priority-scheduler-default-max-class`, which is `default` unless you set it.
-The gateway reads both with the scheduler on or off.
-So by default no request is above the class `default`, which is band 0, and a match above band 0 matches no request until you raise a cap.
+With the default table and no `max_priority`, a caller can mark work down to `bulk`, but the highest band is 0.
+For a binding with `priority: { min: 100 }`, write `tenants: { "*": { max_priority: 200 } }` to let both `interactive` and `system` reach their bands.
+To grant that priority only to named tenants, write the cap on their entries.
 
-| Class | Band |
-|---|---|
-| `bulk` | -100 |
-| `default` | 0 |
-| `interactive` | 100 |
-| `system` | 200 |
-
-With the cap raised to `system`, `priority: { min: 100 }` matches the interactive and the system class.
-A request with no tenant matches no `match.tenant`, and a request with no band is in band 0.
+A request with no tenant matches no `match.tenant`.
 
 ### By worker labels
 

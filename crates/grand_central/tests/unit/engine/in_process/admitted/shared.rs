@@ -47,9 +47,7 @@ fn sharing(document: PolicySpec, share: f64, load_limits: Value) -> &'static InP
         let scheduler = admission.scheduler.as_mut().expect("a scheduler");
         scheduler.mode = AdmissionMode::Enforce;
     }
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     Box::leak(Box::new(InProcess::new(
         applied.expect("the document validates"),
@@ -440,10 +438,7 @@ async fn a_request_over_a_hosts_share_is_placed_on_an_idle_pool() {
 /// The catalog of a host of these cases that states the count of hosts
 /// that decide alone.
 fn stating_hosts() -> StageRegistry {
-    StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests()
-        .stating_hosts()
+    StageRegistry::builtin().holding_requests().stating_hosts()
 }
 
 /// `document` under the generation `number`, with the load limit of
@@ -631,9 +626,7 @@ fn a_count_only_hold_under_auto_counts_what_it_would_hold_until_a_count() {
     let mut document = stock("round_robin");
     document.view.max_report_age_ms = Some(15_000);
     let document = admitting(document, 1, queued_and_sent());
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .stating_hosts();
+    let catalog = StageRegistry::builtin().stating_hosts();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let applied = applied.expect("the document validates");
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
@@ -678,11 +671,7 @@ fn a_host_that_states_no_count_is_one_host_alone() {
         }
         document
     };
-    let alone = || {
-        StageRegistry::builtin()
-            .stating_priorities()
-            .holding_requests()
-    };
+    let alone = || StageRegistry::builtin().holding_requests();
     let left_out = enforced(admitting(aged(), 1, queued_and_sent()));
     let mut written = left_out.clone();
     for admission in written.admissions.values_mut() {

@@ -650,10 +650,10 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
         bad_field(&matching(r#"{"priority":{"min":5,"max":1}}"#)),
         "bindings[0].match.priority.min"
     );
-    assert_eq!(
-        not_in_build(&matching(r#"{"priority":{"max":-1}}"#)).1,
-        "the priority matcher"
-    );
+    // Every catalog takes a match by a priority band in a build with the
+    // engine over worker lists, which makes a request's band itself.
+    let band = matching(r#"{"priority":{"max":-1}}"#).validate();
+    assert_eq!(band.is_ok(), cfg!(feature = "in-process"));
     // A header is honoured: its name is checked in shape and each of its
     // values is named once, and a binding that states it validates, with
     // values and with none.
@@ -714,54 +714,36 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
     );
 }
 
-/// A binding matches by a tenant, or by a priority band, under a host that
-/// states that fact of each request, which its catalog says. Over any
-/// other catalog the field is refused by its own name, as it was before
-/// the engine could ask it: the stock catalog, the one the stock
-/// controller validates in, and one that says the other word alone. A
-/// field's shape is checked over each.
+/// A binding matches by a tenant under a host that states each request's
+/// tenant, which its catalog says. Over any other catalog the field is
+/// refused by its own name: the stock catalog is one. A binding matches by
+/// a priority band over every catalog in a build with `in-process`: the
+/// band is the engine's own to make. A field's shape is checked over each.
 #[test]
-fn a_tenant_and_a_priority_band_are_matched_under_a_host_that_states_them() {
-    type Says = fn(StageRegistry) -> StageRegistry;
-    let tenants: Says = StageRegistry::stating_tenants;
-    let priorities: Says = StageRegistry::stating_priorities;
-    for (matcher, path, what, says, other) in [
-        (
-            r#"{"tenant":"acme"}"#,
-            "bindings[0].match.tenant",
-            "the tenant matcher",
-            tenants,
-            priorities,
-        ),
-        (
-            r#"{"priority":{"min":3,"max":3}}"#,
-            "bindings[0].match.priority",
-            "the priority matcher",
-            priorities,
-            tenants,
-        ),
-    ] {
-        let document = spec_with_binding(&format!(r#"{{"match":{matcher},"profile":"p"}}"#));
-        let refused = Some(SpecError::NotInBuild {
-            path: path.to_owned(),
-            what,
-        });
-        for unsaid in [StageRegistry::builtin(), other(StageRegistry::builtin())] {
-            assert_eq!(document.validate_in(&unsaid, &[]).err(), refused, "{path}");
-        }
-        let said = says(StageRegistry::builtin());
-        assert!(document.validate_in(&said, &[]).is_ok(), "{path}");
+fn a_tenant_is_matched_under_a_host_that_states_it_and_a_priority_band_under_every_host() {
+    let by_tenant = spec_with_binding(r#"{"match":{"tenant":"acme"},"profile":"p"}"#);
+    let refused = Some(SpecError::NotInBuild {
+        path: "bindings[0].match.tenant".to_owned(),
+        what: "the tenant matcher",
+    });
+    let unsaid = by_tenant.validate_in(&StageRegistry::builtin(), &[]);
+    assert_eq!(unsaid.err(), refused);
+    let said = StageRegistry::builtin().stating_tenants();
+    assert!(by_tenant.validate_in(&said, &[]).is_ok());
+    let by_band = spec_with_binding(r#"{"match":{"priority":{"min":3,"max":3}},"profile":"p"}"#);
+    for catalog in [StageRegistry::builtin(), said] {
+        let validated = by_band.validate_in(&catalog, &[]);
+        assert_eq!(validated.is_ok(), cfg!(feature = "in-process"));
     }
-    // A host that states both takes a binding that states both, and a
-    // shape error stands over it as over any catalog.
-    let both = StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities();
+    // A host that states the tenant takes a binding that states both
+    // fields, and a shape error stands over it as over any catalog.
+    let both = StageRegistry::builtin().stating_tenants();
     let stating = |m: &str| {
         let binding = format!(r#"{{"match":{m},"profile":"p"}}"#);
         spec_with_binding(&binding).validate_in(&both, &[])
     };
-    assert!(stating(r#"{"tenant":"acme","priority":{"max":-1}}"#).is_ok());
+    let both = stating(r#"{"tenant":"acme","priority":{"max":-1}}"#);
+    assert_eq!(both.is_ok(), cfg!(feature = "in-process"));
     for (matcher, path) in [
         (r#"{"tenant":""}"#, "bindings[0].match.tenant"),
         (r#"{"priority":{}}"#, "bindings[0].match.priority"),

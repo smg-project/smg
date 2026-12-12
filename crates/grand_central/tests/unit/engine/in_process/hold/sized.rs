@@ -693,9 +693,7 @@ fn a_ring_walked_request_named_no_holder_leaves_no_entry_of_its_prompt() {
         .sources
         .retain(|source| !source.target);
     document.bindings.extend(reader.bindings);
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .keying_by_binding();
+    let catalog = StageRegistry::builtin().keying_by_binding();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let (engine, tree) = lending(applied.expect("the document validates"));
     let engine = kept(engine);
@@ -1183,9 +1181,7 @@ fn a_match_by_the_estimate_stands_beside_a_load_limit_of_the_term() {
            "admission":"batch"},
           {"match":{"model":"*"},"profile":"warm","admission":"batch"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .asking_by_placing_calls();
+    let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = kept(InProcess::new(applied.expect("the document validates")));
     let members = PublishedList::new(pool(2));
@@ -1383,7 +1379,7 @@ fn count_only_counts_by_the_part_that_enforce_books() {
         (passed, held_back, held(engine).0)
     };
     let (enforcing, _tree) = lending(sized(stock("cache_aware")));
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin();
     let logged = logging(stock("cache_aware"), 1, load_limits(), 1.0);
     let logged = AppliedSpec::validate_in(&logged, &catalog, &[]);
     let (logging, _tree) = lending(logged.expect("the document validates"));
@@ -1404,7 +1400,7 @@ fn count_only_counts_by_the_part_that_enforce_books() {
 /// counted `would-hold`. Sized whole, a second would not pass.
 #[test]
 fn a_share_under_one_books_a_pass_at_its_estimate() {
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin();
     let logged = logging(stock("cache_aware"), 1, load_limits(), 0.5);
     let logged = AppliedSpec::validate_in(&logged, &catalog, &[]);
     let (engine, _tree) = lending(logged.expect("the document validates"));
@@ -1544,7 +1540,7 @@ async fn a_charged_request_books_its_estimate_and_keeps_its_word() {
 /// pick: its end takes it.
 #[test]
 fn a_charged_request_under_count_only_is_judged_by_its_estimate() {
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin();
     let logged = charging(logging(stock("cache_aware"), 1, load_limits(), 1.0));
     let logged = AppliedSpec::validate_in(&logged, &catalog, &[]);
     let (engine, _tree) = lending(logged.expect("the document validates"));

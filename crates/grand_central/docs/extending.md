@@ -73,8 +73,7 @@ Over any other it refuses the field as not in this build.
 |---|---|---|
 | `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, or asks its controller with `InProcess::place_asked_overriding`, and hands that call the name. | `override: allowed` on a binding. |
 | `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
-| `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, and a canary by `tenants`. With `stating_priorities`, a tenant's `max_priority`. |
-| `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. With `stating_tenants`, a tenant's `max_priority`. |
+| `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, a canary by `tenants`, and a named tenant's `priority` or `max_priority`. |
 | `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | No field. `share: auto` follows the count there, and hands out nothing until a first count. Without `stating_hosts` a host is one host alone and takes the whole. |
 | `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
 | `holding_labels` | It decides every request through the engine over worker lists (`InProcess`). That engine holds a binding's requests to the workers that carry its labels. | `labels` on a binding. |
@@ -84,19 +83,20 @@ Over any other it refuses the field as not in this build.
 | `holding_requests` | It keeps a request that an admission holds, with its connection, until the request's turn. Then it asks the engine again with the ticket. | `mode: enforce` on an admission. The engine over worker lists then holds a request of a held band and answers its ticket (`Unplaced::Held`). |
 | `answering_refusal_blocks` | It lends each placing call an empty cell, `PlaceRequest::refusal_block_kept`, and answers a refused request by the block that `PlaceRequest::refusal_block` reads: its status, and its headers added. | `refusal` on a rate limit or a scheduler of an admission that a binding names. |
 
-Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`.
+Each call takes the catalog by value, and a catalog can say more than one, as in `StageRegistry::builtin().stating_tenants().lending_rings()`.
 `naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests`, `answering_refusal_blocks` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
 
-The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids`, `stating_tenants` and `stating_priorities`, and `holding_requests` where its priority scheduler is off.
+The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids` and `stating_tenants`, and `holding_requests` where its priority scheduler is off.
 It does not say `answering_refusal_blocks`, so its start refuses a spec whose admission that is on writes a `refusal` block.
 
-The standalone service says `stating_tenants`, `stating_priorities`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids` and `holding_requests` of itself, over every catalog it is bound over.
-Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
+The standalone service says `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids` and `holding_requests` of itself, over every catalog it is bound over.
+Its clients' frames state the tenant, requested priority and key, and it decides every frame through that engine.
 It answers no request itself and does not say `answering_refusal_blocks`: it refuses a spec that writes such a block too.
 A call that asks it hands no block of its answer.
 
-`stating_tenants` and `stating_priorities` are said of every request the host places, under any plan.
-A pair's request and an encode request state their tenant and their band too, and a `pd-pair` or an `epd` binding matches by them.
+`stating_tenants` is said of every request the host places, under any plan.
+A pair's request and an encode request state their tenant too, and a `pd-pair` or an `epd` binding matches by it.
+Every catalog accepts a binding's `match.priority`, which reads the [band after the tenant's cap](policy-spec.md#tenants).
 Neither the SMG gateway's own table nor the standalone service says `stating_hosts` in this build.
 The reader of a controller's pushes says it for its host: [A pushed policy spec](service.md#a-pushed-policy-spec) has the rule.
 
@@ -213,10 +213,10 @@ This applies at every door that validates over the catalog.
 
 | Call | What the host says | What the validator refuses |
 |---|---|---|
-| `resolving_callers` | What a caller of its requests can be. `Callers` answers why no request is of a tenant or in a priority band. | A `match.tenant`, a canary's `tenants` entry or a `match.priority` the host has no request of, by the field's path, its value and the host's reason. |
+| `resolving_callers` | `Callers::tenant` answers why no request can belong to a given tenant. | An unreachable tenant in `tenants`, `match.tenant` or `canary.tenants`, by the field's path, its value and the host's reason. |
 
-- The validator asks about the ids in `tenants` first.
-  For each binding it asks about the tenant in its `match`, then its canary's tenants, then its priority band.
+- The validator asks about each binding's `match.tenant`, then its canary's tenants, binding by binding.
+  It asks about the named ids under `tenants` last.
   A pair's binding is asked as a single's is.
 
 - A question of `Callers` that its host does not write answers nothing.
@@ -225,7 +225,7 @@ This applies at every door that validates over the catalog.
 - A later `resolving_callers` replaces the answers before it.
 
 - The SMG gateway calls `resolving_callers`.
-  Its answers hold a tenant to its four key forms and a band to its scheduler's classes.
+  It checks tenant keys against four forms and takes priority ranges over the spec's own numbers.
 
 - The gateway's answers replace any on a table its host hands it.
   That host refuses more by its own judge, which stays.
@@ -1095,6 +1095,9 @@ Catalog registration requires a distinct stage name for each entry, and each ada
 **What a plugin is shown.**
 
 - Exposure defaults to hashed tenant and session identities and no headers.
+
+- A plugin reads the same [priority after the tenant's cap](policy-spec.md#tenants) as a binding or an admission.
+  Under a spec that neither states nor reads priority, the plugin sees the number the host supplied.
 
 - A host can withhold identities, expose the clear form it holds, and expose selected allow-listed header positions.
 

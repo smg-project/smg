@@ -37,6 +37,23 @@ Print each to read its spec.
 A gateway that Grand Central chooses workers for always runs a spec.
 Either you supply the file, or the gateway builds the spec from its routing flags.
 
+A preset writes no `tenants` entries.
+Without `--policy-spec`, the gateway sets `max_priority` under `"*"` to the class number of `--priority-scheduler-default-max-class` when that class differs from `default`.
+With the scheduler on or off, each tenant the gateway can resolve from `--priority-scheduler-config` gets its `max_class` number as `max_priority` under `tenants`.
+A supplied spec sets its own caps independently of the scheduler's settings.
+
+The gateway reads the scheduler's file once at startup for the spec it builds from flags.
+A spec rebuilt for a worker's `policy` label keeps the caps read then.
+An edit of the file takes a restart, as it does for the priority scheduler.
+
+A start under the priority scheduler refuses scheduler settings that it cannot read.
+A gateway building a spec from flags with the scheduler off warns once and leaves out the caps if it cannot read the settings.
+If only some tenant keys are invalid, it warns and keeps the valid keys and the default.
+
+`--print-policy-spec` rejects invalid settings, including unreachable tenant keys, and names the setting at fault.
+It also refuses a spec larger than the 131,072 bytes that `--policy-spec` reads, and says the size.
+A scheduler file of several thousand tenants prints more than that, so such a gateway runs its built spec and cannot move it into a file.
+
 ## The four flags
 
 | Flag | What it does | Default |
@@ -161,10 +178,10 @@ It holds no time, no level and no source file, and a warning is one row: a line 
 
 The check prints such a row for each line that a start logs at the warning level or above while it checks the spec.
 A line at the error level is a `WARNING:` row too.
-A start's warning outside that check is not printed, but for the three below.
+A start's warning outside that check is not printed, but for the five below.
 A warning about the command line itself, such as a flag that the line ignores, still goes to stderr, as at a start.
 
-A start says three warnings more where it takes a spec, and the check prints each as one row once the spec passes.
+A start can give five more warnings when it takes a spec, and the check prints each as one row once the spec passes.
 One is for [a hash ring that no request can key](policy-spec.md#the-requests-key): its row names the spec's generation and each such binding by its place.
 One is for [a spec that reads the estimate](policy-spec.md#the-estimated-uncached-tokens) at a depth of 256 blocks or fewer.
 A spec that a start would refuse prints its `Error:` line alone.
@@ -173,6 +190,10 @@ The third is for a `pd-pair` or `epd` binding that stands behind a `single` bind
 A pair's request that the `single` binding matches is declined, and the pair's binding is not reached.
 No row is written where a binding ahead of the `single` one takes those pairs first.
 The row names both bindings by their places, and says to write the pair's bindings first.
+
+The fourth is for [values of the priority table that stand above every cap](policy-spec.md#tenants): no request can claim them.
+
+The fifth names each queue that allows eviction through [`preemptible`](policy-spec.md#admissions) when no higher queue sets `can_preempt: true`.
 
 ## Edit the file while the gateway runs
 
@@ -257,8 +278,6 @@ It refuses to start on any of these, and names the field:
 | Bindings that differ on `overload.enabled` or `overload.shed_when_all_vetoed` | One gateway builds its workers with one set of overload thresholds, and its routes read one value of `overload.shed_when_all_vetoed`. |
 | A `match.tenant` that is not of the form `auth:`, `header:`, `ip:` or `anonymous` | No request can have another form. |
 | A `header:` tenant while the trusted tenant header is off (`--trust-tenant-header`) | No request has that form then. |
-| A `match.priority` range that holds none of the [priority bands](glossary.md#writing-a-spec) 200, 100, 0 and -100 | No request states a band in such a range. The check reads the four bands alone, so it also refuses a range that only a tenant's `max_priority` reaches. |
-| A spec that reads a priority band, where the gateway cannot read its priority scheduler's settings | The gateway cannot tell a request's band. |
 | An [admission](glossary.md#holding-requests) in `enforce` together with the gateway's priority scheduler | Only one of the two may hold requests. |
 | A profile whose name begins with `audit/` | A controller keeps that prefix for the profiles of an [audit](guarantees.md#an-audit). |
 

@@ -84,5 +84,5 @@ pub(super) fn held(document: &mut PolicySpec, at: usize) {
 pub(super) fn applied(document: &PolicySpec) -> AppliedSpec {
     let catalog = StageRegistry::builtin().holding_labels();
     let catalog = catalog.following_first_decisions();
-    AppliedSpec::validate_in(document, &catalog, &[]).expect("a valid document")
+    super::priority::applied(document, catalog)
 }
