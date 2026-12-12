@@ -1201,6 +1201,100 @@ async fn tokenspeed_client_submits_and_streams() {
     assert!(stream.next().await.is_none());
 }
 
+/// TokenSpeed reports registered requests, including its waiting queue, in
+/// `num_running`. Rank selection must count that queue once, while still
+/// honoring the connector's own reservations when reports lag dispatches.
+#[tokio::test]
+async fn tokenspeed_waiting_requests_are_not_counted_twice_when_selecting_a_rank() {
+    use crate::protocol::tokenspeed::{
+        output::BatchTokenIDOutSlim, request::TokenizedGenerateReqInput,
+    };
+
+    let ns = IpcNamespace::new().unwrap();
+    let (handshake, input, output) = (
+        ns.handshake_endpoint(),
+        ns.input_endpoint(),
+        ns.output_endpoint(),
+    );
+    let engines = (0..2).map(|rank| {
+        connect_to_frontend(
+            &handshake,
+            EngineId::from_engine_index(rank),
+            EngineCoreReadyResponse {
+                data_parallel_rank: rank,
+                ..default_ready_response()
+            },
+        )
+    });
+    let (transport, engines) = tokio::join!(
+        connect_handshake(&handshake, 2, &input, &output, TIMEOUT),
+        futures::future::join_all(engines),
+    );
+    let client = TokenSpeedClient::new(transport.unwrap());
+    let mut engines: Vec<_> = engines.into_iter().map(Result::unwrap).collect();
+    for (rank, registered, waiting) in [(0, 7, 5), (1, 9, 0)] {
+        engines[rank]
+            .send_output(vec![Bytes::from(
+                encode_msgpack(&BatchTokenIDOutSlim {
+                    engine_index: rank as u32,
+                    num_running: registered,
+                    num_waiting: waiting,
+                    kv_total_pages: 400,
+                    kv_active_pages: 100,
+                    ..Default::default()
+                })
+                .unwrap(),
+            )])
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(TIMEOUT, async {
+        while (0..2).any(|rank| client.engine_load(rank).is_none()) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both snapshots arrive");
+
+    let request = |rid: &str, rank| TokenizedGenerateReqInput {
+        rid: rid.to_string(),
+        input_ids: vec![1],
+        data_parallel_rank: rank,
+        ..Default::default()
+    };
+    let first = client.submit(request("least-loaded", None)).await.unwrap();
+    assert_eq!(first.engine_index(), Some(0), "7 total is less than 9");
+    let frames = engines[0].recv_request().await.unwrap();
+    let received: TokenizedGenerateReqInput = decode_msgpack(&frames[1]).unwrap();
+    assert_eq!(received.rid, "least-loaded");
+
+    // The native snapshot still says seven. Ten local reservations must
+    // nevertheless make this rank busier than rank 1's reported nine.
+    let mut held = vec![first];
+    for index in 1..10 {
+        held.push(
+            client
+                .submit(request(&format!("held-{index}"), Some(0)))
+                .await
+                .unwrap(),
+        );
+        engines[0].recv_request().await.unwrap();
+    }
+    let next = client
+        .submit(request("reserved-floor", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        next.engine_index(),
+        Some(1),
+        "local reservations remain a floor"
+    );
+    let frames = engines[1].recv_request().await.unwrap();
+    let received: TokenizedGenerateReqInput = decode_msgpack(&frames[1]).unwrap();
+    assert_eq!(received.rid, "reserved-floor");
+    drop((held, next));
+}
+
 /// A launcher that knows the engine's scheduler statistics are on tells
 /// the client so: the wire counts as step-reporting from the start, before
 /// any batch, and the first request's silence counts from its dispatch;

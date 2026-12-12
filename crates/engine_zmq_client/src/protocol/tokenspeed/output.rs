@@ -204,6 +204,7 @@ pub struct BatchTokenIDOutSlim {
     /// tail field: an older (pre-DP) sender emits 9 elements and this defaults
     /// to `0`, which is also the sole rank of a single-engine worker.
     pub engine_index: u32,
+    /// All registered, unfinished requests, including the waiting queue.
     /// Piggybacked scheduler-load snapshot, sampled by the producing rank at
     /// send time (the msgpack wire drops control replies, so the output batch
     /// is the only in-band load channel). Appended tail fields: all default
