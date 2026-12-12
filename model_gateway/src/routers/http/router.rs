@@ -11,7 +11,10 @@ use std::{
 use axum::{
     body::{to_bytes, Body},
     extract::Request,
-    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{
+        header::{CONTENT_ENCODING, CONTENT_TYPE},
+        HeaderMap, HeaderValue, Method, StatusCode,
+    },
     response::{IntoResponse, Response},
     Json,
 };
@@ -1539,7 +1542,7 @@ impl Router {
     /// asks its worker for the usage frame ([`usage::asks_frame`]): its end
     /// states the stream's tokens by it. `keeps_frame` is set where the
     /// route wrote the ask, for a request that did not ask itself.
-    fn serialize_attempt_body<T: serde::Serialize>(
+    fn serialize_attempt_body<T: GenerationRequest + serde::Serialize>(
         attempt: &TypedAttempt<'_, T>,
         decision_adapter: Option<&SglangDecisionAdapter>,
         worker: &dyn Worker,
@@ -1562,7 +1565,17 @@ impl Router {
                         raw_body_len,
                     )
                 } else {
-                    serialize_request_body(view.request, canonical_model, worker, raw_body_len)
+                    let bytes = serialize_request_body(
+                        view.request,
+                        canonical_model,
+                        worker,
+                        raw_body_len,
+                    )?;
+                    super::thinking_budget::prepare_regular(
+                        bytes,
+                        view.request.thinking_token_budget(),
+                        worker,
+                    )
                 }?;
                 if attempt.is_stream && usage::asks_frame(route, callers) {
                     *keeps_frame =
@@ -1575,6 +1588,9 @@ impl Router {
                     "serialization_failed",
                     format!("Failed to serialize request body: {e}"),
                 ),
+                RequestBodyError::ThinkingBudget(e) => {
+                    error::bad_request("invalid_thinking_token_budget", e)
+                }
                 RequestBodyError::Prepare(e) => error::bad_request(
                     "request_preparation_failed",
                     format!("Failed to prepare request: {e}"),
@@ -2713,6 +2729,10 @@ impl Router {
             .post(outbound.url())
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(reqwest::Body::wrap_stream(capped));
+        // The worker receives the original bytes, including any content coding.
+        for coding in headers.get_all(CONTENT_ENCODING) {
+            request_builder = request_builder.header(CONTENT_ENCODING, coding);
+        }
         request_builder = header_utils::apply_forwarded_request_headers(
             request_builder,
             Some(headers),
@@ -4089,9 +4109,8 @@ impl StreamBodyState {
     }
 }
 
-/// The typed routes whose bodies may be streamed, by path; `None` for any
-/// other route.
-fn streamable_route(path: &str) -> Option<&'static str> {
+/// Routes for which this layer decides whether to upload the request body verbatim.
+fn body_policy_route(path: &str) -> Option<&'static str> {
     Some(match path {
         "/generate" => "/generate",
         "/v1/chat/completions" => "/v1/chat/completions",
@@ -4148,7 +4167,7 @@ where
     }
 
     fn call(&mut self, req: Request<Body>) -> Self::Future {
-        let Some(route) = streamable_route(req.uri().path()) else {
+        let Some(route) = body_policy_route(req.uri().path()) else {
             return Either::Left(self.inner.call(req));
         };
         let resolved = match self.state.forward_capable_router() {
@@ -4158,6 +4177,14 @@ where
                 return Either::Left(self.inner.call(req));
             }
         };
+        // A plain chat can carry a budget in its last frame. The streaming path
+        // already hands gzip to the extractor and forwards other codings unchanged.
+        if route == "/v1/chat/completions"
+            && openai_protocol::validated::undecodable_content_encoding(&req).is_none()
+        {
+            Metrics::record_request_body_path(BODY_PATH_BUFFERED, "chat_validation");
+            return Either::Left(self.inner.call(req));
+        }
         let wasm_request_hooks = self.state.wasm_request_hooks();
         let cancel = PreemptionGuard::from_extensions(req.extensions());
         // The route service a declined request is handed to is the one that
