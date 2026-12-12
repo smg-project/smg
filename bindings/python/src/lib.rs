@@ -1898,7 +1898,7 @@ impl Router {
         worker_overload_protection = true,
         worker_overload_shed = false,
         worker_overload_token_usage = Some(0.8),
-        worker_overload_waiting_requests = Some(8),
+        worker_overload_waiting_requests = None,
         worker_ports_annotation = String::from("smg.ai/worker-ports"),
         worker_stale_secs = 15,
         worker_stall_secs = 2,

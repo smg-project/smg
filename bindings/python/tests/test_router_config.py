@@ -797,6 +797,7 @@ class TestKeywordOnlyParametersOfTheCliFlags:
         assert params["runtime_worker_threads"].default is None
         assert params["webrtc_bind_addr"].default is None
         assert params["webrtc_stun_server"].default is None
+        assert params["worker_overload_waiting_requests"].default is None
 
     def test_an_unknown_pairing_mode_is_refused(self):
         with pytest.raises(ValueError, match="pd_pairing_mode"):
