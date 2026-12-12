@@ -9,13 +9,20 @@
 //! bilinear with antialias on its bytes, normalized, cut into patches laid
 //! channel-last, and padded with zeros to one patch count; `spatial_shapes`
 //! holds each tile's patch grid and `num_patches` each image's tile count.
+//! A destination whose wire dtype is known before preprocessing takes the
+//! tiles written once in that dtype from the resized bytes, through the
+//! crate's writer of the same normalization, with no float tensor between,
+//! where the three channels share one mean and std.
 
 use image::{DynamicImage, GenericImageView};
 use ndarray::Array3;
 
 use crate::{
     buffer_pool,
-    encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
+    encoder_inputs::{
+        EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
+    },
+    pixel_convert::WireWriter,
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
@@ -126,6 +133,13 @@ impl Lfm2VlProcessor {
                 "min_tiles {} must be at least 1 and at most max_tiles {}",
                 processor.min_tiles, processor.max_tiles
             ));
+        }
+        if processor.checked_tile_bytes().is_none() {
+            return Err(
+                "the patch, downsample factor, tile size, token bounds and tile count size a \
+                 buffer past usize"
+                    .into(),
+            );
         }
         Ok(processor)
     }
@@ -292,6 +306,49 @@ impl Lfm2VlProcessor {
         thumbnail.max(tile)
     }
 
+    /// The bytes of one padded tile in `float32`, the widest element, as
+    /// checked products, with the token geometry's pixel bounds and the tiles
+    /// of one image (`max_tiles` and a thumbnail): `None` where one passes
+    /// `usize`. Held when the processor is made, it bounds every size a
+    /// request reaches before the batch's tile count: [`Self::max_patches`],
+    /// the patch features, the resized grid (its tiles' pixels, three bytes
+    /// each, are under a quarter of these bytes a tile) and a whole image
+    /// within [`Self::tile_patches`].
+    fn checked_tile_bytes(&self) -> Option<usize> {
+        let factor = self.patch.checked_mul(self.downsample)?;
+        let token_pixels = factor.checked_mul(factor)?;
+        self.min_image_tokens.checked_mul(token_pixels)?;
+        self.max_image_tokens.checked_mul(token_pixels)?;
+        let thumbnail = self
+            .max_image_tokens
+            .checked_mul(self.downsample)?
+            .checked_mul(self.downsample)?;
+        let tile = if self.splitting {
+            (self.tile_size / self.patch).checked_pow(2)?
+        } else {
+            0
+        };
+        let features = self.patch.checked_mul(self.patch)?.checked_mul(3)?;
+        let bytes = thumbnail
+            .max(tile)
+            .checked_mul(features)?
+            .checked_mul(size_of::<f32>())?;
+        self.max_tiles.checked_add(1)?.checked_mul(bytes)?;
+        Some(bytes)
+    }
+
+    /// The elements of `tiles` padded tiles, refused where their count passes
+    /// `usize`; one tile's are bounded when the processor is made.
+    fn reserved_elements(&self, tiles: usize) -> Result<usize, TransformError> {
+        tiles
+            .checked_mul(self.max_patches() * self.patch * self.patch * 3)
+            .ok_or_else(|| {
+                TransformError::ReserveRefused(format!(
+                    "cannot reserve {tiles} lfm2_vl tiles: their size overflows usize"
+                ))
+            })
+    }
+
     /// The patch rows and columns of a tile of `tile_h` by `tile_w` pixels,
     /// refused where they pass [`Self::max_patches`].
     fn tile_patches(
@@ -308,24 +365,115 @@ impl Lfm2VlProcessor {
         Ok((rows, columns))
     }
 
-    /// Appends the patches of the `tile_h` by `tile_w` region at `(top,
-    /// left)` of `rgb` (`stride` bytes a row), padded to `max_patches`, and
-    /// records its patch grid.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the region, its source and the outputs are independent inputs"
-    )]
+    /// The normalization of [`transforms::to_tensor_and_normalize_table`] as
+    /// a [`PixelNorm`], whose table is that table bit for bit (a scale of one
+    /// leaves each byte's `f32` as it is); a patch row interleaves the three
+    /// channels, one element each.
+    fn norm(&self) -> PixelNorm {
+        PixelNorm {
+            scale: 1.0,
+            offset: self.mean.map(|mean| mean as f32 * 255.0),
+            divisor: self.std.map(|std| std as f32 * 255.0),
+            channel_block: 1,
+        }
+    }
+
+    /// Every image's layout and the batch's tile count, each whole image or
+    /// thumbnail checked against the patches of a tile: what both forms of
+    /// the encoder input refuse ahead of the reservation and every resize.
+    fn plan(&self, images: &[&DynamicImage]) -> Result<(Vec<ImageLayout>, usize), TransformError> {
+        if images.is_empty() {
+            return Err(TransformError::EmptyBatch);
+        }
+        let layouts = images
+            .iter()
+            .map(|image| {
+                let (width, height) = image.dimensions();
+                self.checked_layout(width, height)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for layout in &layouts {
+            if layout.grid.is_none() || layout.thumbnail {
+                self.tile_patches(layout.resized)?;
+            }
+        }
+        let tiles = layouts
+            .iter()
+            .try_fold(0usize, |sum, layout| {
+                sum.checked_add(Self::tile_count(layout))
+            })
+            .ok_or_else(|| {
+                TransformError::ReserveRefused(format!(
+                    "the lfm2_vl tiles of {} images overflow usize",
+                    images.len()
+                ))
+            })?;
+        Ok((layouts, tiles))
+    }
+
+    /// Resizes every image to its tiles and hands each tile to `tile` in the
+    /// order the encoder input lays them, as `(rgb, stride, at, patches)`:
+    /// the resized bytes, `stride` bytes a row, the tile's top left pixel and
+    /// its patch rows and columns. Each tile's patch grid goes into `shapes`.
+    fn for_each_tile<F>(
+        &self,
+        images: &[&DynamicImage],
+        layouts: &[ImageLayout],
+        shapes: &mut Vec<i64>,
+        mut tile: F,
+    ) -> Result<(), TransformError>
+    where
+        F: FnMut(&[u8], usize, (usize, usize), (usize, usize)) -> Result<(), TransformError>,
+    {
+        let side = self.tile_size;
+        for (image, layout) in images.iter().zip(layouts) {
+            let (width, height, rgb) = transforms::rgb_bytes(image);
+            let resize = |out_w: usize, out_h: usize| {
+                transforms::resize_bilinear_torch_aa_rgb_bytes(
+                    &rgb,
+                    width as u32,
+                    height as u32,
+                    out_w as u32,
+                    out_h as u32,
+                )
+            };
+            let mut visit = |resized: &[u8], stride: usize, at, size| {
+                let (rows, columns) = self.tile_patches(size)?;
+                tile(resized, stride, at, (rows, columns))?;
+                shapes.extend([rows as i64, columns as i64]);
+                Ok(())
+            };
+            if let Some((columns, rows)) = layout.grid {
+                let grid = resize(columns * side, rows * side);
+                for row in 0..rows {
+                    for column in 0..columns {
+                        let at = (row * side, column * side);
+                        visit(&grid, columns * side * 3, at, (side, side))?;
+                    }
+                }
+                buffer_pool::recycle(grid);
+            }
+            if layout.grid.is_none() || layout.thumbnail {
+                let (out_h, out_w) = layout.resized;
+                let whole = resize(out_w, out_h);
+                visit(&whole, out_w * 3, (0, 0), (out_h, out_w))?;
+                buffer_pool::recycle(whole);
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends the `rows` by `columns` patches at `(top, left)` of `rgb`
+    /// (`stride` bytes a row), padded to `max_patches`.
     fn push_tile(
         &self,
         rgb: &[u8],
         stride: usize,
         (top, left): (usize, usize),
-        (tile_h, tile_w): (usize, usize),
+        (rows, columns): (usize, usize),
         table: &[[f32; 256]; 3],
         values: &mut Vec<f32>,
-        shapes: &mut Vec<i64>,
-    ) -> Result<(), TransformError> {
-        let (rows, columns) = self.tile_patches((tile_h, tile_w))?;
+    ) {
         let max_patches = self.max_patches();
         for patch_row in 0..rows {
             for patch_column in 0..columns {
@@ -340,9 +488,129 @@ impl Lfm2VlProcessor {
         }
         let padding = (max_patches - rows * columns) * self.patch * self.patch * 3;
         values.extend(std::iter::repeat_n(0.0, padding));
-        shapes.extend([rows as i64, columns as i64]);
-        Ok(())
     }
+
+    /// [`Self::push_tile`] written once through `writer` as `band`, the
+    /// tile's slot of the wire: each patch row's interleaved bytes as one run
+    /// of channel 0's words (the caller holds the channels to one table),
+    /// then the padding patches as zero bytes, the word of `0.0` in every
+    /// float dtype.
+    fn write_tile(
+        &self,
+        rgb: &[u8],
+        stride: usize,
+        (top, left): (usize, usize),
+        (rows, columns): (usize, usize),
+        writer: &WireWriter,
+        band: &mut [u8],
+    ) {
+        let run = self.patch * 3;
+        let run_bytes = run * writer.element_size();
+        let mut written = 0;
+        for patch_row in 0..rows {
+            for patch_column in 0..columns {
+                for y in 0..self.patch {
+                    let start = (top + patch_row * self.patch + y) * stride
+                        + (left + patch_column * self.patch) * 3;
+                    writer.write_run(
+                        &mut band[written..written + run_bytes],
+                        &rgb[start..start + run],
+                        0,
+                    );
+                    written += run_bytes;
+                }
+            }
+        }
+        band[written..].fill(0);
+    }
+
+    /// The batch's outputs around its encoder input, the same for both of
+    /// its forms: the tile grids, the tile counts, the token counts and the
+    /// sizes.
+    fn with_layouts(
+        &self,
+        images: &[&DynamicImage],
+        layouts: &[ImageLayout],
+        shapes: Vec<i64>,
+        encoder_input: EncoderInput,
+    ) -> PreprocessedEncoderInputs {
+        let tiles = shapes.len() / 2;
+        let num_patches = layouts
+            .iter()
+            .map(|layout| Self::tile_count(layout) as i64)
+            .collect();
+        let feature_token_counts = layouts
+            .iter()
+            .map(|layout| self.image_tokens(layout))
+            .collect();
+        let item_sizes = images.iter().map(|image| image.dimensions()).collect();
+        PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, item_sizes)
+            .with_extra(
+                SPATIAL_SHAPES,
+                ModelSpecificValue::IntTensor {
+                    data: shapes,
+                    shape: vec![tiles, 2],
+                },
+            )
+            .with_extra(
+                NUM_PATCHES,
+                ModelSpecificValue::IntTensor {
+                    data: num_patches,
+                    shape: vec![images.len()],
+                },
+            )
+    }
+
+    /// [`VisionPreProcessor::preprocess`] written once in `dtype` through
+    /// `writer` into a pooled wire, one band of `max_patches` patches a tile.
+    fn preprocess_into_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+        writer: &WireWriter,
+        norm: PixelNorm,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        let (layouts, tiles) = self.plan(images)?;
+        let features = self.patch * self.patch * 3;
+        let refused = |reason: String| {
+            TransformError::ReserveRefused(format!(
+                "cannot reserve {tiles} lfm2_vl tiles: {reason}"
+            ))
+        };
+        // One tile's bytes are bounded when the processor is made.
+        let band_bytes = self.max_patches() * features * writer.element_size();
+        let len = self
+            .reserved_elements(tiles)?
+            .checked_mul(writer.element_size())
+            .ok_or_else(|| refused("their size overflows usize".to_string()))?;
+        // A pooled buffer: its bytes are a previous request's until the tiles
+        // and their padding are written, and the two cover it.
+        let mut wire = buffer_pool::try_take(len).map_err(|error| refused(error.to_string()))?;
+        let mut bands = wire.chunks_exact_mut(band_bytes);
+        let mut shapes = Vec::with_capacity(tiles * 2);
+        self.for_each_tile(images, &layouts, &mut shapes, |rgb, stride, at, patches| {
+            let band = bands.next().ok_or_else(|| {
+                TransformError::ShapeError(format!("more lfm2_vl tiles than the {tiles} planned"))
+            })?;
+            self.write_tile(rgb, stride, at, patches, writer, band);
+            Ok(())
+        })?;
+        let shape = vec![tiles, self.max_patches(), features];
+        let encoder_input =
+            EncoderInput::wire(wire, dtype, shape, norm).map_err(TransformError::ShapeError)?;
+        Ok(self.with_layouts(images, &layouts, shapes, encoder_input))
+    }
+}
+
+/// Whether the three channels of `norm` map a byte to one value, so a patch
+/// row's interleaved bytes convert as one run of one channel.
+fn one_table(norm: &PixelNorm) -> bool {
+    let same = |values: &[f32; 3]| {
+        values[1..]
+            .iter()
+            .all(|v| v.to_bits() == values[0].to_bits())
+    };
+    same(&norm.offset) && same(&norm.divisor)
 }
 
 impl VisionPreProcessor for Lfm2VlProcessor {
@@ -358,28 +626,11 @@ impl VisionPreProcessor for Lfm2VlProcessor {
         &self,
         images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        if images.is_empty() {
-            return Err(TransformError::EmptyBatch);
-        }
-        let layouts = images
-            .iter()
-            .map(|image| {
-                let (width, height) = image.dimensions();
-                self.checked_layout(width, height)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        // A whole image or thumbnail planned past the patches of a tile is
-        // refused here, ahead of the reservation and every resize.
-        for layout in &layouts {
-            if layout.grid.is_none() || layout.thumbnail {
-                self.tile_patches(layout.resized)?;
-            }
-        }
-        let tiles: usize = layouts.iter().map(Self::tile_count).sum();
+        let (layouts, tiles) = self.plan(images)?;
         let features = self.patch * self.patch * 3;
         let mut values = Vec::new();
         values
-            .try_reserve_exact(tiles * self.max_patches() * features)
+            .try_reserve_exact(self.reserved_elements(tiles)?)
             .map_err(|error| {
                 TransformError::ReserveRefused(format!(
                     "cannot reserve {tiles} lfm2_vl tiles: {error}"
@@ -387,80 +638,32 @@ impl VisionPreProcessor for Lfm2VlProcessor {
             })?;
         let mut shapes = Vec::with_capacity(tiles * 2);
         let table = transforms::to_tensor_and_normalize_table(&self.mean, &self.std);
-        let tile = self.tile_size;
-        for (image, layout) in images.iter().zip(&layouts) {
-            let (width, height, rgb) = transforms::rgb_bytes(image);
-            let resize = |out_w: usize, out_h: usize| {
-                transforms::resize_bilinear_torch_aa_rgb_bytes(
-                    &rgb,
-                    width as u32,
-                    height as u32,
-                    out_w as u32,
-                    out_h as u32,
-                )
-            };
-            if let Some((columns, rows)) = layout.grid {
-                let grid = resize(columns * tile, rows * tile);
-                for row in 0..rows {
-                    for column in 0..columns {
-                        let at = (row * tile, column * tile);
-                        let stride = columns * tile * 3;
-                        self.push_tile(
-                            &grid,
-                            stride,
-                            at,
-                            (tile, tile),
-                            &table,
-                            &mut values,
-                            &mut shapes,
-                        )?;
-                    }
-                }
-                buffer_pool::recycle(grid);
-            }
-            if layout.grid.is_none() || layout.thumbnail {
-                let (out_h, out_w) = layout.resized;
-                let whole = resize(out_w, out_h);
-                self.push_tile(
-                    &whole,
-                    out_w * 3,
-                    (0, 0),
-                    (out_h, out_w),
-                    &table,
-                    &mut values,
-                    &mut shapes,
-                )?;
-                buffer_pool::recycle(whole);
-            }
-        }
+        self.for_each_tile(images, &layouts, &mut shapes, |rgb, stride, at, patches| {
+            self.push_tile(rgb, stride, at, patches, &table, &mut values);
+            Ok(())
+        })?;
         let pixel_values = Array3::from_shape_vec((tiles, self.max_patches(), features), values)
             .map_err(|error| TransformError::ShapeError(error.to_string()))?;
-        let num_patches = layouts
-            .iter()
-            .map(|layout| Self::tile_count(layout) as i64)
-            .collect();
-        let feature_token_counts = layouts
-            .iter()
-            .map(|layout| self.image_tokens(layout))
-            .collect();
-        let item_sizes = images.iter().map(|image| image.dimensions()).collect();
-        Ok(
-            PreprocessedEncoderInputs::new(pixel_values, feature_token_counts, item_sizes)
-                .with_extra(
-                    SPATIAL_SHAPES,
-                    ModelSpecificValue::IntTensor {
-                        data: shapes,
-                        shape: vec![tiles, 2],
-                    },
-                )
-                .with_extra(
-                    NUM_PATCHES,
-                    ModelSpecificValue::IntTensor {
-                        data: num_patches,
-                        shape: vec![images.len()],
-                    },
-                ),
-        )
+        Ok(self.with_layouts(images, &layouts, shapes, pixel_values.into()))
+    }
+
+    /// The batch written once in `dtype` through the crate's writer of the
+    /// processor's normalization: every word is the float path's value
+    /// narrowed, or its four bytes in `float32`, and no float tensor is
+    /// made. `None` for `uint8` (the processor emits floats) and where the
+    /// channels' means or stds differ (a patch row's interleaved bytes then
+    /// convert as no one run; the float path serves).
+    fn preprocess_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        let norm = self.norm();
+        if !one_table(&norm) {
+            return None;
+        }
+        let writer = WireWriter::new(&norm, dtype)?;
+        Some(self.preprocess_into_wire(images, dtype, &writer, norm))
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
@@ -474,9 +677,10 @@ impl VisionPreProcessor for Lfm2VlProcessor {
 
 #[cfg(test)]
 mod tests {
-    use image::{Rgb, RgbImage};
+    use image::{GrayImage, Rgb, RgbImage, RgbaImage};
 
     use super::*;
+    use crate::test_support::{lcg_bytes, lcg_rgb_image};
 
     fn processor() -> Lfm2VlProcessor {
         Lfm2VlProcessor::from_config(&PreProcessorConfig::default()).unwrap()
@@ -697,5 +901,206 @@ mod tests {
         }
         let empty = DynamicImage::ImageRgb8(RgbImage::new(0, 10));
         assert!(processor.preprocess(&[&empty]).is_err());
+    }
+
+    /// Writes `batch` once through `preprocess_wire` and twice through
+    /// `preprocess` and the write, in every float dtype, and holds the two to
+    /// the same bytes and the same outputs around them.
+    fn assert_the_one_pass_wire_is_the_written_tensor(
+        processor: &Lfm2VlProcessor,
+        batch: &[&DynamicImage],
+        case: &str,
+    ) {
+        let two_pass = processor.preprocess(batch).unwrap();
+        assert!(
+            matches!(two_pass.encoder_input, EncoderInput::F32(_)),
+            "{case}"
+        );
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let one_pass = processor
+                .preprocess_wire(batch, dtype)
+                .expect("a float dtype is written in one pass")
+                .unwrap();
+            assert!(
+                matches!(&one_pass.encoder_input, EncoderInput::Wire { dtype: own, .. } if *own == dtype),
+                "{case} {dtype}: no wire of its dtype"
+            );
+            assert_eq!(
+                one_pass.encoder_input.shape(),
+                two_pass.encoder_input.shape(),
+                "{case} {dtype}"
+            );
+            assert_eq!(
+                one_pass.feature_token_counts, two_pass.feature_token_counts,
+                "{case} {dtype}"
+            );
+            assert_eq!(one_pass.item_sizes, two_pass.item_sizes, "{case} {dtype}");
+            assert_eq!(
+                one_pass.model_specific.len(),
+                two_pass.model_specific.len(),
+                "{case} {dtype}"
+            );
+            for (key, value) in &two_pass.model_specific {
+                assert_eq!(
+                    format!("{:?}", one_pass.model_specific[key]),
+                    format!("{value:?}"),
+                    "{case} {dtype} {key}"
+                );
+            }
+            let expected = two_pass.encoder_input.write_as(dtype);
+            assert!(!expected.is_empty(), "{case} {dtype}");
+            let wire = one_pass.encoder_input.into_bytes_as(dtype).unwrap();
+            assert!(
+                wire == expected,
+                "{case} {dtype}: the one-pass wire differs from the written tensor"
+            );
+        }
+    }
+
+    /// The one-pass wire against the float path written out, byte for byte,
+    /// in `bfloat16`, `float16` and `float32`: unsplit images of odd sizes, a
+    /// thin and a tall image, a split image with and without a thumbnail, a
+    /// grid of nine tiles, a gray and a translucent image, a batch of a split
+    /// and an unsplit image, splitting off, a grid of one tile, a patch of
+    /// 14, and a mean and std of the config's own.
+    #[test]
+    fn the_one_pass_wire_is_the_float_tensor_written_in_every_dtype() {
+        let gray =
+            DynamicImage::ImageLuma8(GrayImage::from_raw(99, 101, lcg_bytes(99 * 101, 7)).unwrap());
+        let translucent = DynamicImage::ImageRgba8(
+            RgbaImage::from_raw(121, 90, lcg_bytes(121 * 90 * 4, 8)).unwrap(),
+        );
+        let odd = lcg_rgb_image(333, 197, 1);
+        let inside = lcg_rgb_image(641, 479, 2);
+        let thin = lcg_rgb_image(1001, 77, 3);
+        let tall = lcg_rgb_image(77, 1001, 4);
+        let split = lcg_rgb_image(1601, 999, 5);
+        let square = lcg_rgb_image(1100, 1100, 6);
+        let default = processor();
+        assert_eq!(default.layout(197, 333).grid, None);
+        assert_eq!(default.layout(999, 1601).grid, Some((3, 2)));
+        assert_eq!(default.layout(1100, 1100).grid, Some((3, 3)));
+        for (case, batch) in [
+            ("333x197", vec![&odd]),
+            ("641x479", vec![&inside]),
+            ("1001x77", vec![&thin]),
+            ("77x1001", vec![&tall]),
+            ("1601x999", vec![&split]),
+            ("1100x1100", vec![&square]),
+            ("gray 99x101", vec![&gray]),
+            ("rgba 121x90", vec![&translucent]),
+            (
+                "a batch of a split and an unsplit image",
+                vec![&split, &odd],
+            ),
+        ] {
+            assert_the_one_pass_wire_is_the_written_tensor(&default, &batch, case);
+        }
+
+        let no_thumbnail = configured(serde_json::json!({"use_thumbnail": false}));
+        assert_the_one_pass_wire_is_the_written_tensor(&no_thumbnail, &[&split], "no thumbnail");
+        let whole = configured(serde_json::json!({"do_image_splitting": false}));
+        assert_the_one_pass_wire_is_the_written_tensor(&whole, &[&split], "splitting off");
+        let one_tile = configured(serde_json::json!({"min_tiles": 1, "max_tiles": 2}));
+        let near_one = lcg_rgb_image(961, 801, 9);
+        assert_eq!(one_tile.layout(801, 961).grid, Some((1, 1)));
+        assert_the_one_pass_wire_is_the_written_tensor(&one_tile, &[&near_one], "one tile");
+        let patch_14 = configured(serde_json::json!({"encoder_patch_size": 14, "tile_size": 448}));
+        assert_the_one_pass_wire_is_the_written_tensor(&patch_14, &[&odd, &split], "patch 14");
+        let own_norm = configured(serde_json::json!({
+            "image_mean": [0.25, 0.25, 0.25],
+            "image_std": [0.125, 0.125, 0.125]
+        }));
+        assert_the_one_pass_wire_is_the_written_tensor(&own_norm, &[&odd], "own mean and std");
+    }
+
+    #[test]
+    fn the_one_pass_wire_refuses_what_the_float_path_refuses_and_leaves_the_rest_alone() {
+        let processor = processor();
+        let empty = DynamicImage::ImageRgb8(RgbImage::new(0, 10));
+        // A thumbnail past the patches of a tile, as the allocation pin's.
+        let narrow = DynamicImage::ImageRgb8(RgbImage::new(1, 10_000));
+        for image in [&empty, &narrow] {
+            assert!(processor.preprocess(&[image]).is_err());
+            assert!(processor
+                .preprocess_wire(&[image], EncoderDtype::BFloat16)
+                .expect("bfloat16 is written in one pass")
+                .is_err());
+        }
+        assert!(matches!(
+            processor.preprocess_wire(&[], EncoderDtype::Float32),
+            Some(Err(TransformError::EmptyBatch))
+        ));
+        let image = lcg_rgb_image(64, 48, 10);
+        assert!(processor
+            .preprocess_wire(&[&image], EncoderDtype::Uint8)
+            .is_none());
+        // Channels of their own mean and std leave the float path to serve.
+        let per_channel = configured(serde_json::json!({
+            "image_mean": [0.0, 0.5, 1.0],
+            "image_std": [1.0, 0.5, 0.25]
+        }));
+        assert!(per_channel.preprocess(&[&image]).is_ok());
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            assert!(
+                per_channel.preprocess_wire(&[&image], dtype).is_none(),
+                "{dtype}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_whose_sizes_pass_usize_is_refused_when_the_processor_is_made() {
+        for config in [
+            // The patch features and the token pixels.
+            serde_json::json!({"encoder_patch_size": 1u64 << 33, "tile_size": 1u64 << 33}),
+            // The token pixels of the bound, and the thumbnail's patches.
+            serde_json::json!({"max_image_tokens": u64::MAX / 2}),
+            serde_json::json!({"downsample_factor": 1u64 << 40}),
+            // One tile fits; the tiles of one image do not.
+            serde_json::json!({"max_image_tokens": 450_000_000_000_000u64, "max_tiles": 100}),
+        ] {
+            let read: PreProcessorConfig = serde_json::from_value(config.clone()).unwrap();
+            assert!(Lfm2VlProcessor::from_config(&read).is_err(), "{config}");
+        }
+        // The largest of these that one image's tiles still fit is made.
+        configured(serde_json::json!({"max_image_tokens": 450_000_000_000_000u64, "max_tiles": 2}));
+    }
+
+    #[test]
+    fn a_batch_whose_tiles_pass_usize_is_refused_by_both_paths() {
+        // One tile of 1.8e15 padded patches of 768 elements: a processor
+        // whose image tiles fit, sixteen of whose tiles' elements do not.
+        let processor = configured(serde_json::json!({
+            "max_image_tokens": 450_000_000_000_000u64,
+            "max_tiles": 2
+        }));
+        let image = lcg_rgb_image(40, 30, 11);
+        let batch = vec![&image; 16];
+        assert!(matches!(
+            processor.preprocess(&batch),
+            Err(TransformError::ReserveRefused(_))
+        ));
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            assert!(
+                matches!(
+                    processor.preprocess_wire(&batch, dtype),
+                    Some(Err(TransformError::ReserveRefused(_)))
+                ),
+                "{dtype}"
+            );
+        }
     }
 }
