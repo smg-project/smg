@@ -1412,6 +1412,7 @@ mod avx2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::lcg_bytes;
 
     /// Every byte of every channel through tables with 256 distinct entries,
     /// with blocks shorter and longer than a vector and an odd number of
@@ -1650,8 +1651,7 @@ mod tests {
     /// Grids several patches across and down, over images that end inside a
     /// patch on both axes, for patch sides below, at and above one vector
     /// step and across several: a patch row's pixels run on into the rest of
-    /// its image row and the next, so a cell that took a neighbor's pixel, a
-    /// pixel of another row or another channel's word would differ.
+    /// its image row and the next.
     fn tall_layouts() -> Vec<PatchGrid> {
         [3usize, 14, 16, 18, 33, 48]
             .into_iter()
@@ -1675,7 +1675,11 @@ mod tests {
     /// Every cell of the three channel blocks of every patch of a tall grid
     /// takes its own channel's word of its own pixel, and a cell beyond the
     /// image its channel's word of a zero byte: on the vector path where the
-    /// core has it, and on the clone without it.
+    /// core has it, and on the clone without it. The image's bytes come from
+    /// a generator, not a pattern, so they repeat with no period inside an
+    /// image: a patch row or a block that took a neighbor's pixels, another
+    /// row's or another channel's words writes other words in some of its
+    /// cells (one cell alone can match by chance).
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn each_channel_block_of_a_tall_grid_takes_the_words_of_its_own_pixels() {
@@ -1689,8 +1693,8 @@ mod tests {
         let pad = [0, 1, 2].map(|channel: usize| f32_to_bf16_bits(table[channel][0]).to_le_bytes());
         let formula = WireWriter::for_patches(&norm, EncoderDtype::BFloat16);
         assert_eq!(formula.is_some(), vector::detected());
-        for layout in tall_layouts() {
-            let rgb = image_bytes(&layout);
+        for (seed, layout) in (1..).zip(tall_layouts()) {
+            let rgb = lcg_bytes(layout.image_bytes().unwrap(), seed);
             let expected = patches_by_cell(&rgb, &layout, word);
             if let Some(formula) = &formula {
                 let mut written = vec![0xAAu8; expected.len()];
