@@ -1,9 +1,10 @@
 //! OpenAI's own contract: the public Chat Completions API's structured-output
-//! and tool-message rules, and its refusal of `max_tokens` together with
-//! `max_completion_tokens`, applied to OpenAI-named models only. The default
-//! profile ([`super::ProviderProfile::Generic`]) passes these shapes through
-//! to the engine: its grammar compiler validates what it needs, and the pair
-//! of token limits resolves to `max_completion_tokens`
+//! and tool-message rules, its `top_logprobs <= 20` cap, and its refusal of
+//! `max_tokens` together with `max_completion_tokens`, applied to OpenAI-named
+//! models only. The default profile ([`super::ProviderProfile::Generic`])
+//! passes these shapes through to the engine: its grammar compiler validates
+//! what it needs, serving engines validate `top_logprobs` against `vocab_size`,
+//! and the pair of token limits resolves to `max_completion_tokens`
 //! ([`ChatCompletionRequest::output_token_cap`]), the precedence the serving
 //! engines apply themselves.
 
@@ -13,14 +14,36 @@ use serde_json::Value;
 
 use crate::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent},
-    common::{invalid, ContentPart, ResponseFormat},
+    common::{invalid, invalid_at, ContentPart, ResponseFormat},
 };
 
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     validate_single_token_limit(req)?;
+    validate_top_logprobs_cap(req)?;
     validate_tool_message_pairing(&req.messages)?;
     validate_json_object_prompt(req)?;
     validate_strict_schemas(req)
+}
+
+/// OpenAI's hosted Chat Completions API caps `top_logprobs` at 20. Self-hosted
+/// serving engines (e.g. SGLang, vLLM) validate against `vocab_size` and
+/// support larger values (such as reranking, reward modeling, and RL).
+fn validate_top_logprobs_cap(
+    req: &ChatCompletionRequest,
+) -> Result<(), validator::ValidationError> {
+    if let Some(top_logprobs) = req.top_logprobs {
+        if top_logprobs > 20 {
+            return Err(invalid_at(
+                "top_logprobs",
+                "integer_above_max_value",
+                format!(
+                    "Invalid 'top_logprobs': integer above maximum value. Expected an integer <= 20, \
+                     but got {top_logprobs} instead."
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `max_tokens` and `max_completion_tokens` are one setting to the public
@@ -349,11 +372,89 @@ mod tests {
         let both_limits = generic(json!({"max_tokens": 32, "max_completion_tokens": 64}));
         assert_eq!(code(&both_limits), None);
         assert_eq!(both_limits.output_token_cap(), Some(64));
-        // Structural rules are not profile-scoped.
+        let large_top_logprobs = generic(json!({"logprobs": true, "top_logprobs": 63}));
+        assert_eq!(code(&large_top_logprobs), None);
+        // Structural and cross-field rules are not profile-scoped.
+        let overflow_top_logprobs = generic(json!({"logprobs": true, "top_logprobs": 2_147_483_648_u32}));
+        assert!(
+            code(&overflow_top_logprobs)
+                .is_some_and(|e| e.contains("integer_above_max_value") && e.contains("2147483647"))
+        );
+        let top_logprobs_without_flag = generic(json!({"top_logprobs": 63}));
+        assert!(
+            code(&top_logprobs_without_flag)
+                .is_some_and(|e| e.contains("top_logprobs_requires_logprobs"))
+        );
         let bad_parameters = generic(
             json!({"tools": [{"type": "function", "function": {"name": "f", "parameters": "oops"}}]}),
         );
         assert!(code(&bad_parameters).is_some_and(|e| e.contains("invalid_type")));
+    }
+
+    /// OpenAI's hosted Chat Completions API caps `top_logprobs` at 20.
+    #[test]
+    fn top_logprobs_above_20_is_refused_for_openai_models() {
+        for k in [0, 5, 20] {
+            let ok = request(json!({"logprobs": true, "top_logprobs": k}));
+            assert_eq!(code(&ok), None, "top_logprobs {k}");
+        }
+        for k in [21, 63, 2_147_483_648_u32] {
+            let bad = request(json!({"logprobs": true, "top_logprobs": k}));
+            let err = code(&bad).expect("top_logprobs > 20 must be refused for OpenAI models");
+            assert!(
+                err.contains("integer_above_max_value") && err.contains("<= 20"),
+                "top_logprobs {k}: {err}"
+            );
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    #[tokio::test]
+    async fn top_logprobs_above_20_envelope_for_openai_and_generic_models() {
+        use axum::{
+            body::Body,
+            extract::{FromRequest, Request},
+            http::StatusCode,
+        };
+
+        use crate::validated::ValidatedJson;
+
+        let make_req = |model: &str, top_logprobs: u32| {
+            let payload = json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "logprobs": true,
+                "top_logprobs": top_logprobs,
+            });
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .expect("request")
+        };
+
+        // Self-hosted model (Generic profile) accepts top_logprobs > 20.
+        let ValidatedJson(generic_req) =
+            ValidatedJson::<ChatCompletionRequest>::from_request(make_req("qwen3-8b", 63), &())
+                .await
+                .expect("Generic profile must accept top_logprobs > 20");
+        assert_eq!(generic_req.top_logprobs, Some(63));
+
+        // OpenAI-named model refuses top_logprobs > 20 with the public API error envelope.
+        let Err(response) =
+            ValidatedJson::<ChatCompletionRequest>::from_request(make_req("gpt-4o", 21), &()).await
+        else {
+            panic!("OpenAI profile must refuse top_logprobs > 20");
+        };
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: Value = serde_json::from_slice(&bytes).expect("JSON body");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["code"], "integer_above_max_value");
+        assert_eq!(body["error"]["param"], "top_logprobs");
     }
 
     /// The public API refuses the pair of token limits whatever the values

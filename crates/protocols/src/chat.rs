@@ -505,8 +505,9 @@ pub struct ChatCompletionRequest {
     // the list once and hands it over (`Self::shared_tool_list`).
     pub tools: Option<Arc<[Tool]>>,
 
-    /// An integer between 0 and 20 specifying the number of most likely tokens to return
-    #[validate(range(min = 0, max = 20))]
+    /// Number of most likely tokens to return at each position (`0..=i32::MAX`).
+    /// OpenAI's hosted API caps this at 20 (enforced by [`ProviderProfile::OpenAi`]);
+    /// self-hosted engines (e.g. SGLang, vLLM) validate against `vocab_size`.
     pub top_logprobs: Option<u32>,
 
     /// An alternative to sampling with temperature
@@ -1011,6 +1012,24 @@ fn validate_chat_cross_parameters(
     //     first, the precedence the serving engines apply themselves; only
     //     OpenAI's own contract refuses the pair.
     provider.validate_chat(req)?;
+
+    // 12. Wire-bound check for `top_logprobs` after profile validation, so
+    //     OpenAI's 20-token cap reports `<= 20` for oversized values while
+    //     self-hosted profiles still refuse counts exceeding signed 32-bit
+    //     wire limits.
+    if let Some(top_logprobs) = req.top_logprobs {
+        if i32::try_from(top_logprobs).is_err() {
+            return Err(invalid_at(
+                "top_logprobs",
+                "integer_above_max_value",
+                format!(
+                    "Invalid 'top_logprobs': integer above maximum value. Expected an integer <= {}, \
+                     but got {top_logprobs} instead.",
+                    i32::MAX
+                ),
+            ));
+        }
+    }
 
     Ok(())
 }

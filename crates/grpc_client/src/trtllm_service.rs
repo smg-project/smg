@@ -10,8 +10,8 @@ use tracing::{debug, warn};
 use crate::{
     channel::Channel,
     request_fields::{
-        body_format, completion_constraint, plain_constraint, seed_bits, stop_strings,
-        ConstraintKind, OutputConstraint, PlainSampling,
+        body_format, checked_top_logprobs_i32, completion_constraint, plain_constraint, seed_bits,
+        stop_strings, ConstraintKind, OutputConstraint, PlainSampling,
     },
     AbortOnDropClient, BoxedTraceInjector,
 };
@@ -146,7 +146,7 @@ impl TrtllmServiceClient {
         let sampling_config = Self::build_sampling_config_from_chat(body);
 
         // Build output config
-        let output_config = Self::build_output_config_from_chat(body);
+        let output_config = Self::build_output_config_from_chat(body)?;
 
         // Build guided decoding params if needed
         let guided_decoding = Self::build_guided_decoding_from_chat(body, constraint)?;
@@ -284,10 +284,12 @@ impl TrtllmServiceClient {
     }
 
     /// Build OutputConfig from ChatCompletionRequest
-    fn build_output_config_from_chat(request: &ChatCompletionRequest) -> proto::OutputConfig {
-        proto::OutputConfig {
+    fn build_output_config_from_chat(
+        request: &ChatCompletionRequest,
+    ) -> Result<proto::OutputConfig, String> {
+        Ok(proto::OutputConfig {
             logprobs: if request.logprobs {
-                Some(request.top_logprobs.unwrap_or(0) as i32)
+                Some(checked_top_logprobs_i32(request.top_logprobs.unwrap_or(0))?)
             } else {
                 None
             },
@@ -297,7 +299,7 @@ impl TrtllmServiceClient {
             exclude_input_from_output: true,
             return_encoder_output: false,
             return_perf_metrics: false,
-        }
+        })
     }
 
     /// Build GuidedDecodingParams from ChatCompletionRequest
@@ -1134,5 +1136,21 @@ mod tests {
         assert!(!status_healthy("checking"));
         assert!(!status_healthy("degraded"));
         assert!(!status_healthy(""));
+    }
+
+    #[test]
+    fn chat_output_config_preserves_top_logprobs_above_20_and_rejects_overflow() {
+        let req = |top_logprobs: u32| ChatCompletionRequest {
+            logprobs: true,
+            top_logprobs: Some(top_logprobs),
+            ..Default::default()
+        };
+        let cfg = TrtllmServiceClient::build_output_config_from_chat(&req(63))
+            .expect("top_logprobs=63 should be preserved");
+        assert_eq!(cfg.logprobs, Some(63));
+
+        let err = TrtllmServiceClient::build_output_config_from_chat(&req(u32::MAX))
+            .expect_err("top_logprobs > i32::MAX must be rejected");
+        assert!(err.contains("top_logprobs"), "{err}");
     }
 }
