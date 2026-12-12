@@ -2,9 +2,12 @@ use super::*;
 
 mod claims;
 mod expiry;
+#[cfg(debug_assertions)]
+mod invariants;
 mod membership;
 mod room_back;
 mod shards;
+mod vocabulary;
 
 impl SessionTable {
     /// How many workers the table holds as absent, for the cases.

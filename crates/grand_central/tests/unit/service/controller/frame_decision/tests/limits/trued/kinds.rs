@@ -15,7 +15,7 @@ use super::{
     *,
 };
 
-/// One limit by admission in `enforce` that states the three kinds: a
+/// One limit by admission in `enforce` that states three kinds: a
 /// hundred uncached tokens a minute, a thousand cached, thirty of output.
 fn by_kind() -> Value {
     json!([{
@@ -99,6 +99,30 @@ fn a_limit_by_kind_charges_corrects_and_names_its_kinds_at_a_controller() {
         page.contains(&format!("# TYPE {TOKENS} counter\n")),
         "{page}"
     );
+}
+
+#[test]
+fn a_controller_corrects_the_input_charge_by_the_completed_prompt_alone() {
+    let limits = json!([{
+        "by": "admission", "input_tokens_per_minute": 100, "mode": "enforce"
+    }]);
+    for (prompt, cached, output, seconds) in [(40, 30, 500, 12), (80, 70, 5, 36), (0, 0, 50, 24)] {
+        let bed = bed(&limits);
+        let store = &bed.0;
+        store.with_snapshot(|world| {
+            let admission = world.spec().engine().admitted().expect("batch");
+            admission.limits_of(0)[0].freeze_refill();
+        });
+        let hand = open(store, GATEWAY);
+        let first = leased(&bed, asking(1, 60), GATEWAY);
+        say_sent(store, &hand, &first);
+        say_ended(store, &hand, &good_of(&first, prompt, cached, output));
+        let (next, lease) = filed(&bed, asking(2, 80), GATEWAY);
+        assert!(lease.is_none());
+        assert_eq!(lacking(&next), Some(LimitAmount::InputTokens));
+        assert_eq!(limited(&next), Some(seconds), "prompt {prompt}");
+        assert_eq!(kept(store), 0);
+    }
 }
 
 /// Says a good end of the decode of the pair's `lease` through `hand`,

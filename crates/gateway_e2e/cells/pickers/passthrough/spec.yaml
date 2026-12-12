@@ -1,0 +1,6 @@
+# One profile and no bindings: its picker takes the first worker of the
+# gateway's list.
+apiVersion: smg.policy/v1
+profiles:
+  first:
+    pick: passthrough

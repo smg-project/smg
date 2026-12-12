@@ -2497,29 +2497,28 @@ impl<'a> Singly<'a> {
 /// in the order of each engine's first row, which is the listing order: on
 /// every pool, also one that lists none, where each row has its own place.
 fn engines_of(workers: &[Arc<dyn Worker>], fixed: &mut [Candidate]) -> (Box<[u32]>, Box<[u32]>) {
-    let mut engine_of: FxHashMap<&str, usize> = FxHashMap::default();
-    let mut engines: Vec<Vec<u32>> = Vec::new();
-    for ((worker, row), position) in workers.iter().zip(fixed.iter_mut()).zip(0u32..) {
+    let mut engine_of: FxHashMap<&str, u32> =
+        FxHashMap::with_capacity_and_hasher(workers.len(), Default::default());
+    for (worker, row) in workers.iter().zip(fixed.iter_mut()) {
         let spec = &worker.metadata().spec;
         let address = spec.dp_base_url.as_deref().unwrap_or(&spec.url);
-        let engine = *engine_of.entry(address).or_insert(engines.len());
-        row.engine = engine as u32;
-        match engines.get_mut(engine) {
-            Some(rows) => rows.push(position),
-            None => engines.push(vec![position]),
-        }
+        let engines = engine_of.len() as u32;
+        row.engine = *engine_of.entry(address).or_insert(engines);
     }
-    if engines.iter().all(|rows| rows.len() < 2) {
+    if engine_of.len() == fixed.len() {
         return (Box::default(), Box::default());
     }
-    let mut rows = Vec::with_capacity(workers.len());
-    let mut ends = Vec::with_capacity(engines.len());
-    for mut engine in engines {
-        engine.sort_by_key(|&position| fixed.get(position as usize).map(|row| row.dp_rank));
-        rows.extend(engine);
-        ends.push(rows.len() as u32);
-    }
-    (rows.into(), ends.into())
+    let mut rows: Vec<u32> = (0..fixed.len() as u32).collect();
+    let engine = |position: &u32| fixed.get(*position as usize).map(|row| row.engine);
+    rows.sort_by_key(|&at| fixed.get(at as usize).map(|row| (row.engine, row.dp_rank)));
+    let ends = rows
+        .chunk_by(|a, b| engine(a) == engine(b))
+        .scan(0, |end, rows| {
+            *end += rows.len() as u32;
+            Some(*end)
+        });
+    let ends = ends.collect();
+    (rows.into(), ends)
 }
 
 /// A number no other rows of the process are known by: a list's fixed rows

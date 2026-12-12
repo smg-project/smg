@@ -1,39 +1,28 @@
-//! The words an engine hears, and how it tells them to its stages.
+//! The words an engine hears, and how it tells them to its session table and stages.
 //!
-//! The engine implements the lifecycle itself ([`Lifecycle`]): it hears a
-//! lease's issue, its dispatch, its end and its release, a change of
-//! membership and a signal. Its own entries tell a word whole. An issue
-//! and an end are told to the stages that take them ([`Takers`]), in the
-//! engine's order. A dispatch ([`Lifecycle::on_dispatched`]) is counted
-//! in the tallies of sends, then has the session table's part, then is
-//! told to the stages that take it. A release
-//! ([`Lifecycle::on_released`]) has the table's part, then the stages'.
-//! Each part is a function of its own, and a host may tell a word part
-//! by part. A change of membership ([`Lifecycle::on_membership`]) has
-//! the session table's part first as well, then the stages' part
-//! ([`Engine::membership_stages_at`]): the tallies of sends and each
-//! profile's scorers and its picker hear it, and a host may tell that
-//! part alone. A signal is told to each profile's scorers and its picker.
+//! The engine implements [`Lifecycle`] itself, and its own entries tell a word whole:
+//! - an issue and an end: the stages that take them ([`Takers`]), in the engine's order;
+//! - a dispatch ([`Lifecycle::on_dispatched`]): the tallies of sends, the session table, then
+//!   the stages that take it;
+//! - a release ([`Lifecycle::on_released`]): the session table, then the stages;
+//! - a change of membership ([`Lifecycle::on_membership`]): the session table, then the
+//!   stages' part ([`Engine::membership_stages_at`]: the tallies of sends and each profile's
+//!   scorers and picker);
+//! - a signal: each profile's scorers and picker.
 //!
-//! Under `in-process`, the trait `Issuing` names what hears a lease's
-//! words at the engine that issued it: an engine whole, or what a later
-//! engine kept of the stages that stood by the lease's generation. An
-//! engine whole is named as the engine itself, or as a `Stood` under no
-//! generation's bound; what a later engine kept is a `Stood` too. The
-//! engine itself hears where a booking that a request keeps on an
-//! admission's load limits ends, and a `Stood` hears nothing of one. A
-//! road out of line names the engine itself by a type of its own
-//! (`Apart`), which hears as the engine does. A
-//! host's load reports are told under that feature too, to the stages
-//! that keep a number of them (`Engine::tell_loads`).
+//! Each part is a function of its own: a host may tell a word part by part, and a change of
+//! membership's stages' part alone.
 //!
-//! This module is a child of the framework's because it reads private
-//! items of that module as they stand: the engine's fields `sessions`,
-//! `takers`, `profiles`, `keepers`, `hears` and `one_whole_count`, its
-//! method `with_sends`,
-//! [`StagePlace`] and its method `stage`, the method `of` of [`Takers`],
-//! and under `in-process` the engine's field `born`, its method
-//! `heard_on` and the method `profile` of [`StagePlace`].
+//! Under `in-process`, the trait `Issuing` names what hears a lease's words at the engine that
+//! issued it: the engine whole (the engine itself, `Apart` for it on a road out of line, or a
+//! `Stood` under no generation's bound), or a `Stood` of what a later engine kept of the
+//! stages of the lease's generation. Only the engine itself and `Apart` hear where a booking
+//! on an admission's load limits ends. A host's load reports are told under that feature too,
+//! to the stages that keep a number of them (`Engine::tell_loads`).
+//!
+//! A child of the framework module because it reads that module's private items: the engine's
+//! fields, `with_sends` and `heard_on`, [`StagePlace`] and its methods, and the method `of` of
+//! [`Takers`].
 
 #[cfg(feature = "in-process")]
 use super::admission::booked::pool_of;
@@ -91,30 +80,18 @@ impl Engine {
         }
     }
 
-    /// The session table's part of a release ([`Lifecycle::on_released`]).
-    /// Two reasons take the decision's claim back, where no dispatch
-    /// confirmed it. A commit that refused every target leaves the claim
-    /// no worker to move to. A release that says a late decision says no
-    /// request went by the decision: its answer was cut before it left, or
-    /// its host could not use the answer it got. Under any other reason
-    /// this part writes nothing. A release is told in parts, as a dispatch
-    /// is: this table, then the stages ([`Self::released_stages`]). An
-    /// engine in its host's process tells the table each side a pair's
-    /// release ends ahead of any stage, a decode stated for later among
-    /// them: no stage hears that side's end, and the pair's first decision
-    /// made its claim. A controller's file lends a release that names no
-    /// side and ends its two live sides as one word, so the table hears
-    /// those two ahead of any stage too. A release frame that ends a side
-    /// a decode call issued ends the chosen side it replaced too: the file
-    /// tells that one by a second word, behind the first word's stages.
+    /// The session table's part of a release ([`Lifecycle::on_released`]), told ahead of the
+    /// stages' part ([`Self::released_stages`]). A pair's release word tells the table each side
+    /// it ends ahead of that word's stages (`lease_events`).
     ///
-    /// The table is handed the instant the lease was issued under
-    /// ([`Lease::issued_micros`]). The claim that goes is the one that
-    /// lease's decision made: a release told late leaves a later decision's
-    /// claim on the same worker, which bears a later date. The table keeps
-    /// the low 32 bits of a date, and two that read alike are one claim to
-    /// it. A lease issued at instant zero states no date: its release
-    /// reaches a claim by its worker alone.
+    /// Two reasons take the decision's claim back, where no dispatch confirmed it: a commit that
+    /// refused every target, and a late decision (no request went by the decision). Under any
+    /// other reason this part writes nothing.
+    ///
+    /// The claim that goes is the one that lease's decision made, found by the lease's issue
+    /// instant ([`Lease::issued_micros`]): a release told late leaves a later decision's claim on
+    /// the same worker, which bears a later instant. The table keeps the instant's low 32 bits
+    /// (two alike are one claim); a lease issued at zero reaches a claim by its worker alone.
     pub(crate) fn released_table(&self, lease: &Lease, reason: ReleaseReason) {
         if matches!(
             reason,
@@ -196,7 +173,7 @@ impl Engine {
     /// and only by an engine that holds such a tally: under any other
     /// document no instruction of it runs. So is the word of a part the
     /// send's request booked on an admission's load limits
-    /// ([`Stated::booked`]): a document that turns an admission on asks
+    /// (`Stated::booked`): a document that turns an admission on asks
     /// it, and no other.
     #[inline]
     pub(crate) fn dispatched_held(
@@ -212,11 +189,9 @@ impl Engine {
             return;
         };
         if self.one_whole_count {
-            // One count that counts every send whole is the common
-            // document: its record runs in line behind the caller's
-            // telling. The word may be stale to no and never to yes: a
-            // yes over another list would tell one count and skip the
-            // rest.
+            // The common document, one count that counts every send whole, runs in line. The
+            // flag may be stale to no and never to yes: a yes over another list would tell one
+            // count and skip the rest.
             debug_assert!(
                 self.sent_credits.len() == 1 && !first.credits_remainder(),
                 "one count, and it counts every send whole"
@@ -227,24 +202,17 @@ impl Engine {
         }
     }
 
-    /// The counts' part of a pair's decode, taken where the side's issue is
-    /// told: with its prefill at the pair's first decision, or at its decode
-    /// call. Each count of sends takes the decode's send there, dated at
-    /// the issue and whole, by the function a dispatch enters it by
-    /// ([`Self::dispatched_held`]). A host can make a decode's guard ahead
-    /// of its send, and sends the decode behind its prefill's answer. The
-    /// pairs decided in between read the decode in the count, as the
-    /// classic policy credits a pick where it is decided.
+    /// The counts' part of a pair's decode, taken where the side's issue is told: with its
+    /// prefill at the pair's first decision, or at its decode call. Each count of sends takes
+    /// the decode's send there, dated at the issue and whole ([`Self::dispatched_held`]). A host
+    /// sends the decode behind its prefill's answer, so the pairs decided in between read the
+    /// decode in the count, as the classic policy credits a pick where it is decided.
     ///
     /// The side's dispatch then tells the counts nothing
-    /// ([`lease_events::pair`](crate::engine::lease_events::pair)). A side
-    /// that stood chosen is issued by its dispatch and counted there, and
-    /// so is a decode sent to another target than the pick's first. A
-    /// served controller issues a pair again where a late dispatch files
-    /// its lease again, and counts the decode at that issue too. A
-    /// decode that is issued and never sent counts until its worker's next
-    /// report or the count's time limit: no word takes a send back. An
-    /// admission's load limit lets it go at the release that ends the side
+    /// ([`lease_events::pair`](crate::engine::lease_events::pair)); a side that stood chosen, and
+    /// a decode sent to another target than the pick's first, are issued by their dispatch and
+    /// counted there. A decode issued and never sent counts until its worker's next report or the
+    /// count's time limit; an admission's load limit lets it go at the release that ends the side
     /// ([`Self::send_ended`]).
     #[cfg(feature = "in-process")]
     #[inline]
@@ -257,13 +225,10 @@ impl Engine {
         self.dispatched_held(decode, target, Side::Decode, 0, present, || 0);
     }
 
-    /// Out of line: a document of several counts is rare, and so is one
-    /// whose count credits a send's remainder. One count that counts every
-    /// send whole is told in line ([`Self::dispatched_held`]). One byte of
-    /// the engine names the road here ([`Tells`]). Under a document that
-    /// turns an admission on it names a road of its own
-    /// (`Engine::credit_admitted`): the two roads of every other document
-    /// keep nothing for the load limits.
+    /// Out of line: a document of several counts, or whose count credits a send's remainder, is
+    /// rare; one count that counts every send whole is told in line ([`Self::dispatched_held`]).
+    /// One byte of the engine names the road ([`Tells`]); under a document that turns an admission
+    /// on it is `Engine::credit_admitted`, as the other two roads keep nothing for load limits.
     #[inline(never)]
     fn credit_dispatch(
         &self,
@@ -299,21 +264,9 @@ impl Engine {
         }
     }
 
-    /// [`Self::credit_dispatch`] under a document that turns an admission
-    /// on. The tallies take the send as they do under any document: by
-    /// the holding its decision states where the engine's byte says that
-    /// one of them credits a remainder ([`Tells::LoadLimitsHolding`]), and
-    /// whole under the other word. Then the send is counted to the
-    /// admission's load limits ([`Admitted::sent`]): by its worker as a tally
-    /// names it, and by the size a tally counts. A part the send's
-    /// request booked on those load limits ends there, on the pool of the side
-    /// that went ([`Admitted::unbook`]): the load limits count the send from
-    /// here. The road takes `present` and `stated` by reference: its
-    /// caller hands on what it was handed, and copies neither for the
-    /// call.
-    ///
-    /// [`Admitted::sent`]: super::admission::Admitted::sent
-    /// [`Admitted::unbook`]: super::admission::Admitted::unbook
+    /// [`Self::credit_dispatch`] under a document that turns an admission on: the tallies take
+    /// the send by its decision's holding under [`Tells::LoadLimitsHolding`], else whole; then
+    /// the load limits count it and end any part its request booked ([`Self::load_limits_take`]).
     #[cfg(feature = "in-process")]
     #[inline(never)]
     fn credit_admitted(
@@ -325,22 +278,9 @@ impl Engine {
         present: &impl Fn() -> bool,
         stated: &impl Stated,
     ) {
-        // A send of a lease issued ahead of the generation a count takes
-        // ends from is born ended in that count: its end takes nothing,
-        // so the row that takes it keeps it among its ended sends in
-        // the same step. Each count is told this engine's generation
-        // with the send: one that a later engine's count took a copy
-        // of hands the send on ([`DispatchCredit::dispatched_from`]).
-        // One compare a count ahead of the record, and one behind it.
-        //
-        // The holding is read ahead of the loop. A document whose
-        // tallies take a send whole hands each count a constant zero
-        // there, so its road holds no instruction of a remainder.
-        //
-        // The load limits take the send by the holding too, where the
-        // tallies do: a load limit may read the tokens left to prefill.
-        // Each word states the load limits' part itself, so the other
-        // word's send runs no test of a holding.
+        // A send of a lease issued ahead of the generation a count takes ends from is born ended
+        // in that count (`ahead`): its end takes nothing. The holding is read once, for the load
+        // limits too (they may read tokens left to prefill); each branch states their part alone.
         let since = since_decision_micros;
         if self.tells == Tells::LoadLimitsHolding {
             let held = stated.holding();
@@ -370,13 +310,10 @@ impl Engine {
         }
     }
 
-    /// The load limits' part of a send, behind its count: the load limits'
-    /// sums take it, by its worker as a count of sends names it and by the
-    /// size one counts, and a part its request booked ends on the pool of
-    /// the side that went. A send its stages hear of
-    /// ([`Self::credit_admitted`]) and one its sessions rule keeps from the
-    /// profile ([`Self::credit_untold`]) reach the load limits by this one
-    /// road, in line at both.
+    /// The load limits' part of a send, behind its count: their sums take it by its worker as a
+    /// count of sends names it and by the size one counts, and a part its request booked ends on
+    /// the pool of the side that went. The one road of [`Self::credit_admitted`] and
+    /// [`Self::credit_untold`], in line at both.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     fn load_limits_take(
@@ -412,19 +349,13 @@ impl Engine {
         }
     }
 
-    /// The dispatch of a side that its sessions rule keeps from the
-    /// profile
-    /// ([`stages_hear`](crate::engine::lease_events::stages_hear)): no
-    /// count of sends takes it, and no stage hears it. Under a document
-    /// that turns an admission on, the admissions' own count takes the
-    /// send and the load limits count it behind that count
-    /// ([`Self::credit_untold`]). `stated` says the key its request booked
-    /// a part under on those load limits, where its pick bears that word
-    /// ([`Stated::booked`]): it is asked behind the test, as the load limits
-    /// alone read it. Under any other document this is one test, on a
-    /// road that such a pick alone takes. The test stands in line at its
-    /// two callers: as a call it handed the dispatch's words over for a
-    /// document that reads none of them.
+    /// The dispatch of a side that its sessions rule keeps from the profile
+    /// ([`stages_hear`](crate::engine::lease_events::stages_hear)): no count of sends takes it,
+    /// and no stage hears it. Under a document that turns an admission on, the admissions' own
+    /// count takes the send and the load limits count it behind that count
+    /// ([`Self::credit_untold`]); `stated` ([`Stated::booked`]) is asked behind that test, as the
+    /// load limits alone read it. Under any other document this is one test, in line at its two
+    /// callers so that they hand over no words for a document that reads none of them.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn dispatched_untold(
@@ -442,12 +373,9 @@ impl Engine {
         }
     }
 
-    /// Out of line, as [`Self::credit_dispatch`] is, and by the same
-    /// order: the count first, the load limits' sums second, and the end of a
-    /// part the send's request booked last, on the pool of the side that
-    /// went. The count is the admissions' own
-    /// ([`Admitted::dispatched_untold`]): it takes the send whole, by its
-    /// worker as a count of sends names it.
+    /// Out of line, as [`Self::credit_dispatch`] is. The admissions' own count takes the send
+    /// whole, by its worker as a count of sends names it ([`Admitted::dispatched_untold`]);
+    /// then the load limits take it whole too ([`Self::load_limits_take`]).
     ///
     /// [`Admitted::dispatched_untold`]: super::admission::Admitted::dispatched_untold
     #[cfg(feature = "in-process")]
@@ -463,23 +391,17 @@ impl Engine {
         stated: &impl Stated,
     ) {
         admitted.dispatched_untold(lease, target, side, since_decision_micros, present);
-        // The admissions' own count takes the send whole: so do the load
-        // limits.
         Self::load_limits_take(admitted, lease, target, side, stated, Some(0));
     }
 
-    /// The end of a send that the admissions' own counts took: the send
-    /// of a side that its sessions rule keeps from the profile, under
-    /// `lease`, to the worker and the rank its dispatch counted it on
-    /// ([`Self::dispatched_untold`]). Each own count of the side's pool
-    /// takes the end as a count of sends takes one
-    /// ([`Admitted::untold_ended`]), and a load limit reads that count less
-    /// its ended sends. No count of sends hears it: none took the send.
+    /// The end of a send that the admissions' own counts took ([`Self::dispatched_untold`]): the
+    /// send of a side that its sessions rule keeps from the profile, under `lease`, to the worker
+    /// and rank its dispatch counted it on. Each own count of the side's pool takes the end as a
+    /// count of sends takes one ([`Admitted::untold_ended`]), and a load limit reads that count
+    /// less its ended sends. No count of sends hears it: none took the send.
     ///
-    /// Cold and out of line, as that dispatch's road is. The rule of a
-    /// lease's words calls it for the completion of a kept side alone,
-    /// under a document whose admission states a load limit
-    /// ([`Self::ends_sends`]).
+    /// Cold and out of line. The rule of a lease's words calls it for the completion of a kept
+    /// side alone, under a document whose admission states a load limit ([`Self::ends_sends`]).
     ///
     /// [`Admitted::untold_ended`]: super::admission::Admitted::untold_ended
     #[cfg(feature = "in-process")]
@@ -491,47 +413,18 @@ impl Engine {
         }
     }
 
-    /// The last step of a push, ahead of the store that puts this
-    /// engine's document in force, under a document that states a
-    /// load limit. Each count takes over once more what the counts of
-    /// `standing` hold, and its ends by the same rule, as
-    /// [`Self::succeed`] had it do first (`Engine::succeed_counts`).
-    /// The admissions' own counts take over with them, and take their
-    /// ends by the same rule ([`Self::succeed_untold`]).
-    /// Then each count built new hears `list`, the workers that stand,
-    /// where the push told one: the second take-over brought back each
-    /// row under an id that stands no more. A count kept is the standing
-    /// one itself, as each count under a standing count's settings
-    /// is: it takes nothing over and hears no list here. The
-    /// admissions' own counts hear the list here alone: the push's
-    /// first list is told to an engine that holds no admission
-    /// (`Engine::hearing`).
+    /// The last step of a push, ahead of the store that puts this engine's document in force,
+    /// under a document that states a load limit: the counts and the admissions' own counts take
+    /// over once more (`Engine::succeed_counts`, [`Self::succeed_untold`]) for the words the
+    /// standing engine took since [`Self::succeed`], then hear `list`, if given, to drop rows
+    /// brought back under a gone id. A count kept (the standing one) takes nothing, hears no list.
     ///
-    /// The engine that stood took words while the push did its own
-    /// work behind [`Self::succeed`]. A copy made there lacks each send
-    /// told since: the second copy holds them for the stages that read
-    /// the count whole. A count that read its held sends as ended
-    /// ([`DispatchCredit::ends_from`]) read none of the sends counted
-    /// since. The second take-over reads each as it stands. A copy that
-    /// is told on took each word as it came: it is laid once.
-    ///
-    /// A thread may enter under the document that stood until the
-    /// push's document and its number both stand, and an entry that
-    /// read that document speaks to its engine to the entry's end. A
-    /// word it tells a count kept reaches the one set of rows, and its
-    /// send's end finds the row that counted it. A load limit's count that
-    /// took a copy of the count its load limit read is handed such a word by
-    /// that count ([`DispatchCredit::copy_told`]). Any other copy's
-    /// load limits read nothing of it: such a copy takes ends from this
-    /// engine's own generation, and keeps no send of an older lease for
-    /// a load limit to read. Under a count that starts taking ends, a send
-    /// told there
-    /// behind this step counts on, to its worker's next report, and
-    /// with no report to that worker's next membership change.
-    ///
-    /// The list states no instant here. A row it drops is noted at the
-    /// instant the row counted its sends through, and the note the
-    /// push's first list left stands where it is later.
+    /// A thread that read the standing document may still tell its engine a word behind this step:
+    /// a kept count's rows take it, and so does a copy told on ([`DispatchCredit::copy_told`]); any
+    /// other copy's load limits read nothing of it, and under a count that starts taking ends the
+    /// send counts on to its worker's next report, or with none its next membership change. The
+    /// list states no instant: a row it drops is noted when the row counted its sends through, and
+    /// a later note the push's first list left stands.
     #[cfg(feature = "in-process")]
     pub(crate) fn succeed_again(&self, standing: &Engine, list: Option<&Membership<'_>>) {
         if !self.ends_sends() {
@@ -557,18 +450,15 @@ impl Engine {
         }
     }
 
-    /// The admissions' own counts' part of a take-over, at both runs of
-    /// a push ([`Self::succeed`], [`Self::succeed_again`]). Each goes on
-    /// from the own counts of `standing`
-    /// ([`Admitted::succeed_untold`]), and then takes its ends by the
-    /// rule of a count of sends ([`Self::ends_behind`]). A count that
-    /// goes on with the entries of the standing own count under its
-    /// settings takes ends on as that one did. Every other reads each send it
-    /// holds as ended and takes the ends of this engine's own leases
-    /// and of later ones: a copy, and a count where none stood, behind
-    /// an engine that holds no admission too. So a pick kept from its
-    /// profile that was sent ahead of such a push takes nothing at its
-    /// end, of a row that a later one laid.
+    /// The admissions' own counts' part of a take-over, at both runs of a push ([`Self::succeed`],
+    /// [`Self::succeed_again`]). Each goes on from the own counts of `standing`
+    /// ([`Admitted::succeed_untold`]), then takes its ends by the rule of a count of sends
+    /// ([`Self::ends_behind`]): one that goes on with the entries of the standing own count under
+    /// its settings takes ends on as that one did; every other (a copy, or a count where none
+    /// stood, behind an engine that holds no admission too) reads each send it holds as ended and
+    /// takes the ends of this engine's own leases and of later ones. So a pick kept from its
+    /// profile that was sent ahead of such a push takes nothing at its end of a row a later one
+    /// laid.
     ///
     /// [`Admitted::succeed_untold`]: super::admission::Admitted::succeed_untold
     #[cfg(feature = "in-process")]
@@ -603,26 +493,18 @@ impl Engine {
         self.tells == Tells::LoadLimitsHolding
     }
 
-    /// The end of a send, told to each count of sends that took the send
-    /// ([`Self::credit_admitted`]): the send of the side `side` under
-    /// `lease` to the worker and the rank its dispatch counted it on,
-    /// made at the lease's issue. Each count gives back the size it took
-    /// of the send: `held` states what the send's worker held of its
-    /// prompt where a count credits a send's remainder
-    /// ([`Self::ends_by_holding`]), and nothing under any other document.
-    /// The rank's row keeps it among its ended sends
-    /// ([`DispatchCredit::send_ended`]), and an admission's load limits read
-    /// the row's sends less them. No stage hears an end: each reads a
-    /// send until a report states it, as it did.
+    /// The end of a send, told to each count of sends that took it ([`Self::credit_admitted`]):
+    /// the send of the side `side` under `lease` to the worker and rank its dispatch counted it
+    /// on. Each count gives back the size it took: `held` states what the send's worker held of
+    /// its prompt where a count credits a send's remainder ([`Self::ends_by_holding`]), and
+    /// nothing under any other document. The rank's row keeps it among its ended sends
+    /// ([`DispatchCredit::send_ended`]), and an admission's load limits read the row's sends less
+    /// them. No stage hears an end: each reads a send until a report states it.
     ///
-    /// The count dates a send at its dispatch, at or behind its lease's
-    /// issue. So the row is asked of the issue's instant: a send whose
-    /// worker's report was sampled between the two ends nothing here,
-    /// and counts to the next report.
-    ///
-    /// Out of line: the rule of a lease's words calls it under a document
-    /// whose admission states a load limit, and under no other
-    /// ([`Self::ends_sends`]).
+    /// The count dates a send at its dispatch, at or behind its lease's issue, and the row is
+    /// asked of the issue's instant: a send whose worker's report was sampled between the two ends
+    /// nothing here, and counts to the next report. Out of line: the rule of a lease's words calls
+    /// it under a document whose admission states a load limit, and under no other.
     #[cfg(feature = "in-process")]
     #[inline(never)]
     pub(crate) fn send_ended(&self, lease: &Lease, went: (WorkerId, u16), side: Side, held: u32) {
@@ -678,16 +560,10 @@ impl Engine {
         }
     }
 
-    /// Out of line, as [`Self::credit_dispatch`] is: a document of several
-    /// counts is rare, and so is one whose count credits a send's
-    /// remainder. The engine's byte names the road here too ([`Tells`]).
-    /// Where one count credits a remainder, each takes the send less the
-    /// share it states of what its worker holds
-    /// ([`DispatchCredit::sent_holding`]), as each takes a lease's
-    /// dispatch by its holding: a count with no floor counts the send
-    /// whole there. Under a document that turns an admission on the byte
-    /// names a road of its own ([`Self::sent_admitted`]): the two roads
-    /// of every other document keep nothing for the load limits.
+    /// Out of line, as [`Self::credit_dispatch`] is, by the same byte ([`Tells`]). Where one
+    /// count credits a remainder, each takes the send less the share it states of what its worker
+    /// holds ([`DispatchCredit::sent_holding`]): a count with no floor counts it whole there.
+    /// Under a document that turns an admission on, the road is [`Self::sent_admitted`].
     #[cfg(feature = "in-process")]
     #[inline(never)]
     fn credit_sent(&self, sent: RankSend, present: impl Fn() -> bool) {
@@ -705,21 +581,11 @@ impl Engine {
         }
     }
 
-    /// [`Self::credit_sent`] under a document that turns an admission on:
-    /// the tallies take the send as they do under any document, by the
-    /// engine's byte, and then the send is counted to the admission's
-    /// load limits ([`Admitted::sent`]), as a dispatch is
-    /// ([`Self::credit_admitted`]): by its worker as a tally names it,
-    /// and by the size a tally counts. The send is of a place that holds
-    /// no lease beside the admission ([`Self::owes_sends_unadmitted`]),
-    /// or of a placement made under the document before. Each count
-    /// records it whole. Its placement tells its end while this document
-    /// stands ([`Self::sent_ended`]): a load limit reads it from its
-    /// dispatch to its request's end. A send still in flight when a push
-    /// succeeds this document is ended by no word, and a load limit reads
-    /// it as a stage does, until its worker's next report states it.
-    ///
-    /// [`Admitted::sent`]: super::admission::Admitted::sent
+    /// [`Self::credit_sent`] under a document that turns an admission on: the tallies take the
+    /// send by the engine's byte, then the load limits count it ([`Self::lines_sent`]). Its
+    /// placement tells its end while this document stands ([`Self::sent_ended`]); a send still in
+    /// flight when a push succeeds this document is ended by no word, and a load limit reads it
+    /// as a stage does, until its worker's next report states it.
     #[cfg(feature = "in-process")]
     #[inline(never)]
     fn sent_admitted(&self, sent: RankSend, present: &impl Fn() -> bool) {
@@ -835,27 +701,13 @@ fn tell_completed<'p>(
     }
 }
 
-/// What an engine kept of the stages that stood by an earlier generation
-/// ([`Engine::stood_by`]): the engine's session table, and each of its
-/// profiles whose object was made below a generation. It hears the words
-/// of a lease issued under that earlier generation.
-///
-/// It holds nothing of its own. A word told to the stages walks the
-/// engine's list of the stages that take it ([`Takers`]), beside the
-/// generations their profiles were made under, and tells the ones whose
-/// profile stood. Of a stage built since it tells one part at most: the
-/// part that hears for something that outlived a stage that stood, as a
-/// plugin outlives its stage ([`Lifecycle::lasting_part`]), where the engine
-/// carried that hearing ([`Engine::keep_from`]): one entry for each such
-/// stage of its own. So an engine keeps no list for an earlier generation,
-/// whatever the number of generations its profiles were made under: a
-/// document that gained one profile at each of a thousand applies holds a
-/// thousand profiles once.
-///
-/// A host that tells leases off a file of its own names the engine whole
-/// as one too (`Engine::stands`): every profile stood, under no
-/// generation's bound, so a profile made under the last generation a
-/// document can bear hears as any other.
+/// What an engine kept of the stages that stood by an earlier generation ([`Engine::stood_by`]):
+/// the session table, and each profile whose object was made below that generation. It hears
+/// the words of a lease issued under it, and holds nothing of its own: a word walks the engine's
+/// takers ([`Takers`]) and tells those whose profile stood, and of a stage built since at most
+/// its lasting part ([`Lifecycle::lasting_part`]). So no earlier generation costs a list. Under
+/// no bound it is the engine whole, as a host that tells leases off a file names it
+/// (`Engine::stands`).
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stood<'a> {
@@ -867,12 +719,10 @@ pub(crate) struct Stood<'a> {
 
 #[cfg(feature = "in-process")]
 impl<'a> Stood<'a> {
-    /// The stages of `takers`, one of the engine's lists of the stages
-    /// that take a word ([`Engine::taking`]), whose profile stood: in the
-    /// list's order. A stage built since stands in that order by one part
-    /// at most: the part that hears on in the place of a stage that stood
-    /// ([`Lifecycle::lasting_part`]), where the engine carried that hearing
-    /// from a generation below the bound ([`Engine::keep_from`]).
+    /// The stages of `takers` ([`Engine::taking`]) whose profile stood, in the list's order. A
+    /// stage built since stands in that order by one part at most, the part that hears on in the
+    /// place of a stage that stood ([`Lifecycle::lasting_part`]), where the engine carried that
+    /// hearing from a generation below the bound ([`Engine::keep_from`]).
     #[inline]
     fn stages(self, takers: &'a [StagePlace]) -> impl Iterator<Item = &'a dyn Lifecycle> {
         let Self { engine, below } = self;
@@ -913,31 +763,18 @@ impl<F: Fn() -> u32> Stated for F {
     }
 }
 
-/// What hears a lease's words at the engine that issued it: that engine's
-/// session table, and its stages. An engine whole is one: the engine in
-/// force hears the leases of its own generation. A host that holds its
-/// decisions names it as the engine itself, and a host with a file of
-/// leases as a [`Stood`] under no bound (`Engine::stands`). What a later
-/// engine kept of the stages that stood by the lease's generation is the
-/// other (a [`Stood`] by [`Engine::stood_by`]): the same table, and of a
-/// stage built since no more than the part that hears on
-/// ([`Lifecycle::lasting_part`]). The rule of a lease's words tells either in
-/// its one order ([`lease_events`](crate::engine::lease_events)).
-///
-/// The engine itself says by a constant that its requests may book their
-/// parts on an admission's load limits ([`Self::BOOKS`]), and the rule
-/// tells it where a booking ends ([`Self::unbooked`]). A [`Stood`] says
-/// no: as that hearer runs it, the rule holds no instruction of a
-/// booking.
+/// What hears a lease's words at the engine that issued it: that engine's session table and
+/// stages. Either the engine whole, for the leases of its own generation (the engine itself, or
+/// a [`Stood`] under no bound), or what a later engine kept of the stages of the lease's
+/// generation (a [`Stood`] by [`Engine::stood_by`]). The rule of a lease's words tells either
+/// in its one order ([`lease_events`](crate::engine::lease_events)). A hearer that says
+/// [`Self::BOOKS`] is told beside its own engine as the engine in force: the rule ends a pair's
+/// booking at its prefill's end behind that engine's test of a load limit. For a [`Stood`],
+/// which says no, the rule holds no instruction of a booking.
 #[cfg(feature = "in-process")]
 pub(crate) trait Issuing: Copy {
-    /// Whether the requests of this hearer's engine book their parts on
-    /// an admission's load limits: the rule of a lease's words then tells it
-    /// where a booking ends ([`Self::unbooked`]), and a dispatch told
-    /// under it states the word of its request's part
-    /// ([`Stated::booked`]). A hearer that says so is told beside its own
-    /// engine as the engine in force: the rule ends a pair's booking at
-    /// its prefill's end behind that engine's test of a load limit.
+    /// Whether this hearer's engine's requests book parts on an admission's load limits: the
+    /// rule then tells it where a booking ends ([`Self::unbooked`]) and a dispatch states its part.
     const BOOKS: bool = false;
 
     /// Ends, on the pools `pools`, the booking an admission's load limits keep
@@ -949,12 +786,10 @@ pub(crate) trait Issuing: Copy {
         let _ = (held, pools);
     }
 
-    /// Ends the decodes' part of that booking at its prefill's end, and at
-    /// the release of a prefill that never went: a decode that never went
-    /// leaves with its prefill. A part that books on to its decode's send
-    /// stays: that side was issued and its sessions rule keeps it from
-    /// the profile, so it goes at its own instant and is counted there.
-    /// Told as [`Self::unbooked`] is.
+    /// Ends the decodes' part of that booking at its prefill's end, and at the release of a
+    /// prefill that never went. A part that books on to its decode's send stays: that side was
+    /// issued and its sessions rule keeps it from the profile, so it goes at its own instant. Told
+    /// as [`Self::unbooked`] is.
     #[inline(always)]
     fn left(self, held: &HeldDecision<'_>) {
         let _ = held;
@@ -995,11 +830,9 @@ pub(crate) trait Issuing: Copy {
     }
 }
 
-// The engine in force, as it hears the words of its own leases: what its
-// stages and its table hear, and where the booking a request keeps on an
-// admission's load limits ends. Each end is one test in line, of whether
-// an admission of the engine keeps a booking, and a call out of line
-// behind it: an engine none of whose admissions keeps one calls nothing.
+// The engine in force, hearing its own leases. A booking's end is one test in line (does an
+// admission keep a booking?) and a call behind it: an engine whose admissions keep none calls
+// nothing.
 #[cfg(feature = "in-process")]
 impl Issuing for &Engine {
     const BOOKS: bool = true;
@@ -1054,15 +887,12 @@ impl Issuing for &Engine {
     }
 }
 
-/// The engine itself, as a road out of line names it for a lease of its
-/// own: a word told there (`InProcess::told_held`), and a side issued by
-/// a decode call behind a held lease. It hears what the engine itself
-/// hears, the ends of a booking too ([`Issuing::BOOKS`]).
+/// The engine itself, as a road out of line names it for a lease of its own: a word told there
+/// (`InProcess::told_held`), and a side issued by a decode call behind a held lease. It hears
+/// what the engine itself hears, a booking's ends too ([`Issuing::BOOKS`]).
 ///
-/// A type of that road's own, so that the rule of a lease's words has one
-/// caller in line and stands in it. Named by one type on both roads, the
-/// rule stood in neither caller, and a word told in line paid a call for
-/// it: 31 to 49 instructions a word, counted with Callgrind.
+/// A type of its own so the rule of a lease's words has one caller in line and stands in it;
+/// one type for both roads put it in neither, at 31 to 49 instructions a word (Callgrind).
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Apart<'a>(pub(crate) &'a Engine);
@@ -1198,11 +1028,9 @@ impl Engine {
     /// that is gone until the session's idle time or two other workers end
     /// it, and is a routable pin again once a worker stands under its id.
     ///
-    /// `now` is the engine's clock: it reads zero where its host states
-    /// no instant. Each tally of sends reads the change's instant on it
-    /// behind its own removal, and notes it beside the worker the
-    /// change names ([`DispatchCredit::membership_at`]). No stage is
-    /// told it.
+    /// `now` is the engine's clock: it reads zero where its host states no instant. Each tally of
+    /// sends reads the change's instant on it behind its own removal, and notes it beside the
+    /// worker the change names ([`DispatchCredit::membership_at`]); no stage is told it.
     pub(crate) fn membership_stages_at(&self, change: &Membership<'_>, now: &dyn Fn() -> u64) {
         for credit in &self.sent_credits {
             credit.membership_at(change, now);
@@ -1228,10 +1056,9 @@ impl Engine {
     /// reads zero where a host states no instant.
     pub(crate) fn membership_heard_at(&self, change: &Membership<'_>, now: &dyn Fn() -> u64) {
         match change {
-            // The pins of a worker that left stand for the absence's
-            // time: its key may be registered again, and a host that
-            // knows says which way ([`Engine::pins_follow`],
-            // [`Engine::pins_forget`]).
+            // The pins of a worker that left stand for the absence's time: its key may be
+            // registered again, and a host that knows says which way
+            // ([`Engine::pins_follow`], [`Engine::pins_forget`]).
             Membership::Removed(worker) => self.sessions.left(*worker),
             Membership::Replaced { old, new } => {
                 self.sessions.left(*old);

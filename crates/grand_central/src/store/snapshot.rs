@@ -1,43 +1,28 @@
-//! The store's published world (design 10.3): what the store
-//! publishes together of one membership.
+//! The store's published world: what the store publishes together for
+//! one membership.
 //!
-//! One invariant: **a decision reads one publication.** A world is
-//! everything the store published together: the gateways' standing
-//! vetoes, a controller's list of every member's id, and the generation
-//! they were published under ([`StoreSnapshot::spec`]). One load hands a
-//! decision all of it, so the vetoes it reads and the engine with its
-//! number are of one publication, never the vetoes of one and the engine of
-//! the next. A published world never changes: a reader reads memory nobody
-//! is writing, through no lock.
-//!
-//! **A world holds no row of a worker.** A decision reads a worker's facts
-//! and its status on its worker object. A world names a worker by its id
-//! alone: in a veto, and in the list of members a controller's decision
-//! tests its pick against.
-//!
-//! **A membership write is in force when it answers.** A join's write puts
-//! its worker's id among a controller's list of the members' ids and
-//! publishes at once. A leave's takes the id out with every gateway's veto
-//! on the worker, and publishes at once: the worker that left holds no
-//! veto from there on. A refresh and a patch write their row and publish
-//! nothing, and so does a status change: no world holds a row or a status.
-//! The list is copied at each join and each leave, eight bytes a member,
-//! and every world until the next shares it.
-//!
-//! **The store derives no pair class.** A model's pair classes are derived
-//! by whoever holds its worker objects, from what its prefills and decodes
-//! report ([`PairClasses::derive`](crate::store::pairing::PairClasses::derive)).
-//!
-//! **A veto is published in its gateway's run.** The writer keeps each
-//! gateway's list by worker id and publishes the lists themselves, one run
-//! a gateway, whatever models a vetoed worker serves: a decision reads
-//! its gateway's run against the ids of its own list, and a veto on a
-//! worker that list does not hold is passed over unread
-//! ([`GatewayVetoes::standing_among`]). A veto's publication replaces its own gateway's
-//! list and shares every other with the publication before. A veto leaves
-//! with its worker in the leave's own write, so no publication shows a
-//! veto on a worker that left, and that write drops the vetoes past their
-//! end.
+//! - **A decision reads one publication.** A world holds the gateways'
+//!   standing vetoes, a controller's list of every member's id, and the
+//!   generation they were published under ([`StoreSnapshot::spec`]), all in
+//!   one load: never the vetoes of one publication and the engine of the
+//!   next. A published world never changes, so it is read through no lock.
+//! - **A world holds no row of a worker.** It names a worker by id alone: in
+//!   a veto, and in the members' list a controller's decision tests its pick
+//!   against. A decision reads a worker's facts and status on its object.
+//! - **A membership write is in force when it answers.** A join puts its id
+//!   in a controller's list and publishes at once; a leave takes out the id
+//!   and every gateway's veto on the worker, and publishes at once. A
+//!   refresh, a patch and a status change publish nothing. The list is
+//!   copied at each join and leave, eight bytes a member, and shared by
+//!   every world until the next.
+//! - **The store derives no pair class**: whoever holds a model's worker
+//!   objects does ([`PairClasses::derive`](crate::store::pairing::PairClasses::derive)).
+//! - **A veto is published in its gateway's run**, one run a gateway, whatever
+//!   models the vetoed worker serves. A decision reads its gateway's run
+//!   against its own list's ids and passes over a veto on a worker that list
+//!   does not hold ([`GatewayVetoes::standing_among`]). A veto's write
+//!   replaces its gateway's list and shares every other; a leave's write
+//!   also drops the vetoes past their end.
 
 use std::{mem, sync::Arc, time::Instant};
 
@@ -98,9 +83,8 @@ impl VetoEnds {
     }
 }
 
-/// A veto weighs forty bytes at the most, in a run and in a join a deciding
-/// thread keeps of one: the figure the bound of a thread's joins is stated
-/// by.
+/// A veto weighs at most forty bytes, in a run and in a deciding thread's
+/// join of one: the figure the bound of a thread's joins is stated in.
 const _: () =
     assert!(size_of::<(WorkerId, VetoEnds)>() <= 40 && size_of::<(u32, VetoEnds)>() <= 40);
 
@@ -154,11 +138,8 @@ pub(crate) struct StandingVeto {
     pub(crate) held: bool,
 }
 
-/// How many ids a list holds for each veto of a run where a search of the
-/// list for each veto costs less than one walk of its ids. A walk pays a
-/// compare for each id, and a search pays the list's logarithm in steps
-/// for each veto: counted, the two meet near 16 ids a veto over lists of
-/// 64 to 256 ids.
+/// Ids a list holds per veto from which a search per veto (the list's logarithm in steps) costs
+/// less than one walk (a compare an id): where the two counted equal over lists of 64 to 256 ids.
 #[cfg_attr(
     not(any(test, feature = "controller")),
     expect(
@@ -331,17 +312,11 @@ impl StandingAmong<'_> {
         veto.1.standing(place, self.now)
     }
 
-    /// The run `vetoes` whole, joined to the ids `listed`. `handed` is
-    /// asked of each veto on a worker of the list, with the veto's two
-    /// ends and the worker's place, and `each` takes what it answers.
-    /// Where the list holds [`SEARCHED`] ids a veto or more, each veto's
-    /// worker is sought ([`Self::place_of`]): a few vetoes over a long
-    /// list. Else one walk of the ids beside the vetoes joins the two: a
-    /// veto under the next listed id costs one compare, and past the
-    /// list's last id no veto behind is on a worker of the list.
-    ///
-    /// Kept out of line, so that a read of no veto pays one test and no
-    /// call ([`Iterator::fold`]).
+    /// The run `vetoes` whole, joined to the ids `listed`: `handed` is asked of
+    /// each veto on a listed worker (its two ends, the worker's place) and
+    /// `each` takes what it answers. With [`SEARCHED`] ids a veto or more each
+    /// veto's worker is sought ([`Self::place_of`]); else one walk joins the two.
+    /// Out of line, so a read of no veto pays one test and no call ([`Iterator::fold`]).
     #[inline(never)]
     fn joined<T, A>(
         vetoes: &[(WorkerId, VetoEnds)],
@@ -405,28 +380,19 @@ impl Iterator for StandingAmong<'_> {
     }
 }
 
-/// The most runs a world holds where a reader still walks to its own, past
-/// half of them at the most; above it the run is found by search. A few
-/// gateways that each hold a veto is the shape a fleet has, and
-/// there a walk reads the runs in order while a search waits for each of
-/// its steps. The count is where the walk's farthest place, the middle,
-/// met the search when the two were timed alone.
+/// The most runs [`run_of`] walks (to the middle at most) before it searches, where the two timed
+/// equal: a walk reads a fleet's few runs in order, while a search waits on each step.
 const WALKED_RUNS: usize = 160;
 
-/// The runs a walk passes in one step while every one of them is short of
-/// the gateway it seeks. A walk run by run is a loop of a few instructions
-/// whose time follows where the build's text puts it; by strides the walk
-/// is the shorter wherever it sits.
+/// Runs a walk passes in one step while all are short of the gateway: a run-by-run
+/// loop's time follows where the build puts it; by strides the walk is shorter wherever it sits.
 const STRIDE: usize = 4;
 
-/// `gateway`'s run among a world's runs, sorted by gateway. While the runs
-/// are at most [`WALKED_RUNS`] the two ends are asked first, which is the
-/// whole answer where one gateway alone holds a veto, and a gateway
-/// between them is walked to from the nearer end, over the runs between
-/// the two ends alone: from the front to the first gateway not under it,
-/// or from the back to the first not above it, [`STRIDE`] runs a step
-/// while a whole stride is short of it. Above that count the run is found
-/// by one search.
+/// `gateway`'s run among a world's runs, sorted by gateway. Up to
+/// [`WALKED_RUNS`] runs, the two ends are asked first (the whole answer where
+/// one gateway alone holds a veto), then the runs between them are walked
+/// from the nearer end, [`STRIDE`] runs a step while a whole stride is short
+/// of it. Above that count the run is found by one search.
 fn run_of(runs: &[GatewayRun], gateway: GatewayId) -> Option<&GatewayRun> {
     if runs.len() > WALKED_RUNS {
         let at = runs
@@ -587,9 +553,8 @@ pub struct StoreSnapshot {
     /// The standing vetoes, a run a gateway, sorted by gateway: empty
     /// while no veto stands in the store.
     vetoes: Arc<[GatewayRun]>,
-    /// The generation this publication was made under: its document as the
-    /// store's engine holds it, and its number, read with the vetoes in one
-    /// load.
+    /// The generation this publication was made under (its document as the
+    /// store's engine holds it, and its number), read with the vetoes in one load.
     spec: Arc<Applied>,
     /// The served decider reads this with the world, before following
     /// the pointer to the generation.
@@ -705,18 +670,12 @@ pub(super) fn left_models(old: &mut WorkerFacts, new: &WorkerFacts) -> Vec<Strin
 /// order they were made.
 pub(super) struct Writer {
     origin: Instant,
-    /// Every member's id, in id order. A join's write puts its id in, a
-    /// leave's takes it out and a cut laid whole replaces the list: each
-    /// copies it once, eight bytes a member, and a world carries the list
-    /// itself ([`StoreSnapshot::lists`]).
+    /// Every member's id, in id order: copied once by each join, leave and cut
+    /// laid whole, and carried by each world itself ([`StoreSnapshot::lists`]).
     #[cfg(feature = "controller")]
     members: Arc<[WorkerId]>,
-    /// Every replaced world a reader still held when the cell let it go
-    /// ([`Self::replaced`]), until a publication finds no reader holding it
-    /// and lets it go. The cell holds the standing world and the writer
-    /// each of these, so a decision that drops the last reader's hold
-    /// frees nothing: not the world, its vetoes, its members' ids nor its
-    /// generation.
+    /// Replaced worlds a reader still held ([`Self::replaced`]), so a decider's drop
+    /// frees nothing; a publication frees each once no reader holds it.
     worlds: Vec<Arc<StoreSnapshot>>,
     /// How many worlds the writer published.
     publications: u64,
@@ -727,12 +686,8 @@ pub(super) struct Writer {
     /// The generation every world is published under until the next is
     /// applied: the unbound one at the start.
     spec: Arc<Applied>,
-    /// The generation before the standing one, kept one apply longer: the
-    /// publication that lets go of the last world published under it
-    /// frees no stage, the next apply does. The stages its successor did
-    /// not keep stay resident that long, with what they held when it was
-    /// replaced. The session table and the records of sent prefixes are
-    /// the engine's, one for the store's life.
+    /// The generation before the standing one, kept one apply longer: the publication
+    /// letting go of its last world frees no stage; the next apply does ([`Self::apply`]).
     retired: Option<Arc<Applied>>,
 }
 
@@ -779,23 +734,18 @@ impl Writer {
         }
     }
 
-    /// Publish every world from here on under `spec`, the first at once:
-    /// the standing membership under the new generation. A number at or
-    /// under the standing one is refused by naming the standing one, and
-    /// nothing is published: the number only rises, so no reader sees a
-    /// generation and then a lower one.
+    /// Publish every world from here on under `spec`, the first at once. The
+    /// generation goes on the store's engine first ([`Applied::next`]), which
+    /// refuses a number at or under the standing one by naming it, and nothing
+    /// is published: no reader sees a generation and then a lower one. The
+    /// caller holds both the store's locks and has asked its last check that may refuse it.
     ///
-    /// The generation is put in place of the standing one on the store's
-    /// engine first ([`Applied::next`]), which refuses the number: the
-    /// caller holds both the store's locks and asked its last word.
-    ///
-    /// The generation this one replaces is kept until the next apply, and
-    /// the one kept until now is handed back for the caller to let go
-    /// outside the store's lock: the stages a generation's successor did
-    /// not keep are freed by the thread that applies, never by a decider.
-    /// A world a decider holds across two applies keeps its generation
-    /// past the hand-back: those stages then go with that world, at the
-    /// publication that lets it go.
+    /// The replaced generation is kept until the next apply, and the one kept
+    /// until now is handed back for the caller to let go outside the store's
+    /// lock: the thread that applies frees the stages a successor did not keep,
+    /// never a decider. A world a decider holds across two applies keeps its
+    /// generation past the hand-back: those stages then go with that world, at
+    /// the publication that lets it go.
     pub(super) fn apply(
         &mut self,
         spec: AppliedSpec,
@@ -939,15 +889,11 @@ impl Writer {
         Some(self.publish())
     }
 
-    /// The one door every publication goes through: one world of what the
-    /// writer holds. A publication never waits for a reader.
-    ///
-    /// A controller's world names in its runs of vetoes that world's
-    /// members alone. A veto is written for a worker with a row, under the
-    /// store's membership lock, by the store's two veto doors and no other
-    /// writer. A join lists its member in the world its write publishes. A
-    /// leave takes the member's vetoes out with its id. A cut laid whole
-    /// keeps its members' vetoes alone.
+    /// The one door every publication goes through; it never waits for a reader.
+    /// A controller's world's runs name that world's members alone: only the
+    /// store's two veto doors write a veto, for a worker with a row, under the
+    /// membership lock; a join lists its member in the world it publishes; a
+    /// leave takes its vetoes with its id; a cut laid whole keeps only its members'.
     fn publish(&mut self) -> Arc<StoreSnapshot> {
         // A world no reader holds any more is let go here, by a write.
         self.worlds

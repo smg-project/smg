@@ -6,10 +6,20 @@ workers:
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
 script:
-  # The admission counts a worker once the gateway has read its first load
-  # report: until then the limit counts no worker and holds every request.
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
   - until:
-      gateway_reads: { worker: a, running: 0 }
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
   # Unmarked, band 0, so never held. 32 passes of 250 ms: it runs 8
   # seconds, and fills the load limit while it runs.
   - send:
@@ -31,6 +41,9 @@ script:
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
 
 expect:
+  - answers:
+      of: prime
+      status: 200
   # Placed at once: one pass, well under the 3 seconds that a hold would
   # take at the least.
   - answers:
@@ -45,7 +58,7 @@ expect:
       of: bulk
       status: 200
       took_ms: { min: 3000, max: 11000 }
-  - received: { a: 3 }
+  - received: { a: 4 }
   - metric:
       name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "-100", result: held }
@@ -54,4 +67,4 @@ expect:
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: streamed }
-      is: 3
+      is: 4

@@ -50,8 +50,8 @@ use crate::{
     middleware::{
         request_id,
         scheduler::{
-            policy::ServingTenants, settings_from_config, Class, StaticTenantPolicyResolver,
-            TenantPolicyResolver, PRIORITY_HEADER,
+            policy::ServingTenants, state::settings_for_runtime, Class,
+            StaticTenantPolicyResolver, TenantPolicyResolver, PRIORITY_HEADER,
         },
     },
     policies::{CacheNamespace, PolicyRegistry},
@@ -111,7 +111,7 @@ impl Callers {
             tenants: ServingTenants::from_config(config),
             ..Self::default()
         };
-        match settings_from_config(config) {
+        match settings_for_runtime(config) {
             Ok(settings) => {
                 callers.set_classes(StaticTenantPolicyResolver::from_settings(&settings));
             }

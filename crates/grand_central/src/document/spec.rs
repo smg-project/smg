@@ -42,6 +42,7 @@ use crate::{
 mod digest;
 mod presets;
 mod refusal;
+mod report_age;
 pub(crate) mod routing_key;
 mod stages;
 mod validate;
@@ -1773,6 +1774,12 @@ pub struct AdmissionRateLimit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1))]
     pub output_tokens_per_minute: Option<u32>,
+    /// The budget in input tokens a minute, the whole prompt, cached or
+    /// not: from 1 to 4294967295. Left out, that kind has no budget of its
+    /// own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("minimum" = 1))]
+    pub input_tokens_per_minute: Option<u32>,
     /// The seconds of its rate that each budget's bucket holds: from 1 to
     /// 60 (default 60, a whole minute's amount). A wave of requests behind
     /// a quiet spell passes that part of a minute's amount and no more.
@@ -1821,10 +1828,11 @@ impl AdmissionRateLimit {
         *seconds == Self::BURST_SECONDS_UNSTATED
     }
 
-    /// The limit's five amounts by their names, in the order a refusal
+    /// The limit's six amounts by their names, in the order a refusal
     /// names them: the requests, the tokens of every kind together, then
-    /// the output's, the uncached input's and the cached input's.
-    pub(crate) const fn amounts(&self) -> [(&'static str, Option<u32>); 5] {
+    /// the output's, the uncached input's, the cached input's and the
+    /// whole input's.
+    pub(crate) const fn amounts(&self) -> [(&'static str, Option<u32>); 6] {
         [
             ("requests_per_minute", self.requests_per_minute),
             ("tokens_per_minute", self.tokens_per_minute),
@@ -1834,6 +1842,7 @@ impl AdmissionRateLimit {
                 self.uncached_tokens_per_minute,
             ),
             ("cached_tokens_per_minute", self.cached_tokens_per_minute),
+            ("input_tokens_per_minute", self.input_tokens_per_minute),
         ]
     }
 
@@ -2820,10 +2829,13 @@ const SINGLE_BEHIND_A_PLAN_BY_REQUEST: &str =
 /// nothing behind any other refusal of that kind. A binding of the earlier
 /// one's plan that names its models and asks nothing takes the rest of
 /// their requests under that plan first, and the `single` binding behind
-/// the two shares none with the one that asks.
+/// the two shares none with the one that asks. The words name the
+/// `overload` block too: the binding written between the two shares a
+/// request with the one that asks, so the check holds the two to one
+/// block.
 fn cure_behind(what: &str) -> &'static str {
     if what == SINGLE_BEHIND_A_PLAN_BY_REQUEST {
-        ": behind that binding, write one of the same plan and models that asks no fact of the request"
+        ": behind that binding, write one of the same plan, overload block and models that asks no fact of the request"
     } else {
         ""
     }
@@ -2926,6 +2938,10 @@ pub enum SpecError {
     Duplicate { path: String, name: String },
     #[error("{path}: unknown profile {name:?}")]
     UnknownProfileAt { path: String, name: String },
+    /// A binding whose overload block switches the veto on or sheds, and a
+    /// profile its requests can be decided by that lists no `not-overloaded`.
+    #[error("bindings[{index}].overload asks for the decision's overload veto, which only the `not-overloaded` filter applies, and profiles.{profile}.filter does not list it: add `not-overloaded` there, or set the block's `enabled` and `shed_when_all_vetoed` to false")]
+    OverloadWithoutFilter { index: usize, profile: String },
     #[error("{path}: names {count} of percent, tenants and header; name exactly one")]
     CanaryForm { path: String, count: usize },
     /// A canary whose profiles are written in a form its binding's plan
@@ -2994,6 +3010,7 @@ impl SpecError {
                 format!("bindings[{index}].profile.{side}")
             }
             Self::BadModelGlob { index, .. } => format!("bindings[{index}].match.model"),
+            Self::OverloadWithoutFilter { index, .. } => format!("bindings[{index}].overload"),
             Self::BadSessions { rule, name, .. } => format!("sessions.{rule}.{name}"),
             Self::NoBindings { .. } => "bindings".to_owned(),
             Self::IndexOverlap { first, .. } => format!("index.{first}"),
@@ -3211,9 +3228,8 @@ impl PolicySpec {
         self.sessions.get(binding.sessions.as_ref()?)
     }
 
-    /// Whether a binding names the admission `name`: such an admission is
-    /// on. One that no binding names is checked for its shape and does
-    /// nothing.
+    /// Whether a binding names the admission `name`. The validator checks
+    /// unbound admissions for shape, but they stay inactive.
     #[must_use]
     pub fn names_admission(&self, name: &str) -> bool {
         let mut named = self.bindings.iter().flat_map(|binding| &binding.admission);
