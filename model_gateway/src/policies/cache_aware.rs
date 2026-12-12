@@ -585,10 +585,24 @@ impl CacheAwarePolicy {
     /// adapter callback never runs under our read lock (avoids a future
     /// deadlock if the adapter path ever wants to write back into any
     /// policy state).
-    fn sync_local_insert(&self, model_id: &str, delta: TreeDelta) {
+    fn sync_local_insert(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        node_hash: u64,
+        worker_url: &str,
+    ) {
         let adapter = self.mesh_tree_sync.read().as_ref().map(Arc::clone);
         if let Some(adapter) = adapter {
-            adapter.on_local_insert(model_id, delta);
+            adapter.on_local_insert(
+                model_id,
+                TreeDelta {
+                    tree_kind,
+                    node_hash,
+                    worker_url: worker_url.to_owned(),
+                    epoch: 0,
+                },
+            );
         }
     }
 
@@ -768,7 +782,7 @@ impl CacheAwarePolicy {
     }
 
     /// Select the expected-wait worker (used when KV pressure abandons
-    /// affinity), then record only that final dispatch in the local tree.
+    /// affinity), then record and publish the final dispatch as on the balanced path.
     /// Handles requests routed by token ids and requests routed by text.
     fn select_worker_fallback(
         &self,
@@ -797,11 +811,9 @@ impl CacheAwarePolicy {
                 // hash a repair page's entry (an aligned path) names it by.
                 let aligned = tree.aligned_len(tokens.len());
                 if self.mesh_attached() && aligned > 0 {
-                    tree.insert_tokens_with_hash(
-                        tokens,
-                        worker_url,
-                        kv_index::hash_token_path(&tokens[..aligned]),
-                    );
+                    let hash = kv_index::hash_token_path(&tokens[..aligned]);
+                    tree.insert_tokens_with_hash(tokens, worker_url, hash);
+                    self.sync_local_insert(model_id, TreeKind::Token, hash, worker_url);
                 } else {
                     tree.insert_tokens(tokens, worker_url);
                 }
@@ -815,7 +827,9 @@ impl CacheAwarePolicy {
             if let Some(tree) = tree {
                 // The empty text ends at the root, which no hash names.
                 if self.mesh_attached() && !text.is_empty() {
-                    tree.insert_text_with_hash(text, worker_url, kv_index::hash_node_path(text));
+                    let hash = kv_index::hash_node_path(text);
+                    tree.insert_text_with_hash(text, worker_url, hash);
+                    self.sync_local_insert(model_id, TreeKind::String, hash, worker_url);
                 } else {
                     tree.insert_text(text, worker_url);
                 }
@@ -3502,15 +3516,7 @@ impl CacheAwarePolicy {
 
         let idx = selected_idx?;
         if let Some(node_hash) = path_hash {
-            self.sync_local_insert(
-                model_id,
-                TreeDelta {
-                    tree_kind: TreeKind::Token,
-                    node_hash,
-                    worker_url: workers[idx].url().to_string(),
-                    epoch: 0,
-                },
-            );
+            self.sync_local_insert(model_id, TreeKind::Token, node_hash, workers[idx].url());
         }
         Some(idx)
     }
@@ -3598,15 +3604,7 @@ impl CacheAwarePolicy {
 
         let idx = selected_idx?;
         if let Some(node_hash) = path_hash {
-            self.sync_local_insert(
-                model_id,
-                TreeDelta {
-                    tree_kind: TreeKind::String,
-                    node_hash,
-                    worker_url: workers[idx].url().to_string(),
-                    epoch: 0,
-                },
-            );
+            self.sync_local_insert(model_id, TreeKind::String, node_hash, workers[idx].url());
         }
         Some(idx)
     }

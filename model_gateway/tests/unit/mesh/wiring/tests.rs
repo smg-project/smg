@@ -275,6 +275,90 @@ async fn producer_hook_publishes_delta_on_select_worker() {
     );
 }
 
+#[tokio::test]
+async fn kv_pressure_fallback_publishes_the_selected_prefix() {
+    use std::collections::HashMap;
+
+    use kv_index::{hash_node_path, hash_token_path};
+    use smg_worker::load::state::{one_rank_load, TestFeed};
+
+    use crate::{mesh::adapters::TreeDelta, policies::test_support::make_workers};
+
+    let mut config = cache_aware_policy_config();
+    let PolicyConfig::CacheAware {
+        overload_token_usage_threshold,
+        ..
+    } = &mut config
+    else {
+        panic!("expected a cache-aware policy")
+    };
+    *overload_token_usage_threshold = 0.8;
+    let registry = Arc::new(PolicyRegistry::new(config));
+    let mesh = MeshKV::new("node-a".into());
+    let _adapters = MeshAdapters::start(
+        &mesh,
+        "node-a".into(),
+        Arc::new(WorkerRegistry::new()),
+        empty_cluster_state(),
+        registry.clone(),
+    );
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let policy = registry.get_default_policy();
+    as_cache_aware(policy.as_ref())
+        .unwrap()
+        .init_workers(&workers);
+    let text = "shared prefix";
+    let tokens = [7; 33];
+    let requests = [
+        (
+            SelectWorkerInfo {
+                request_text: Some(text),
+                ..Default::default()
+            },
+            TreeKind::String,
+            hash_node_path(text),
+        ),
+        (
+            SelectWorkerInfo {
+                tokens: Some(&tokens),
+                ..Default::default()
+            },
+            TreeKind::Token,
+            hash_token_path(&tokens[..32]),
+        ),
+    ];
+    for (info, _, _) in &requests {
+        assert_eq!(policy.select_worker(&workers[..1], info), Some(0));
+    }
+    mesh.collect_round_batch();
+
+    // Both prefixes are on w1. Under KV pressure the gateway routes to w2 instead.
+    workers[0].increment_load();
+    let feed = TestFeed::attached_to(|rx| registry.set_load_receiver(rx));
+    feed.publish(&HashMap::from([
+        (workers[0].url().into(), one_rank_load(100_000, 0.9, 100.0)),
+        (workers[1].url().into(), one_rank_load(0, 0.1, 100.0)),
+    ]));
+    for (info, tree_kind, node_hash) in requests {
+        assert_eq!(policy.select_worker(&workers, &info), Some(1));
+        let batch = mesh.collect_round_batch();
+        let [(key, bytes)] = batch.drain_entries.as_slice() else {
+            panic!("expected one model's mesh delta batch")
+        };
+        assert_eq!(key, &format!("td:{UNKNOWN_MODEL_ID}"));
+        let deltas: Vec<TreeDelta> = bincode::deserialize(bytes).unwrap();
+        assert_eq!(
+            deltas,
+            [TreeDelta {
+                tree_kind,
+                node_hash,
+                worker_url: workers[1].url().into(),
+                epoch: 0
+            }]
+        );
+    }
+}
+
 /// The `TreeHandle` bridge must return the documented fallback
 /// values (`false` / `None` / `0`) when the model has no
 /// cache-aware policy in the chain — otherwise the tree adapter
