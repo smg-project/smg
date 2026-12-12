@@ -630,6 +630,19 @@ impl PushedFile {
         }
     }
 
+    /// Whether this decode worker still needs a one-shot width/capacity probe:
+    /// either its managed rank width is unknown (`managed_ranks.is_none()`), or
+    /// at least one pushed row lacks KV capacity (`max_total_num_tokens <= 0`)
+    /// with no probe-learned fallback capacity yet (for example after a
+    /// readiness eviction while the KV-event stream stays open).
+    fn needs_decode_probe(&self) -> bool {
+        self.managed_ranks.is_none()
+            || self.report.loads.iter().any(|row| {
+                row.max_total_num_tokens <= 0
+                    && self.report.fallback_rank_kv_capacity(row.dp_rank).is_none()
+            })
+    }
+
     /// Records the engine's declared managed rank count from an authoritative
     /// native `GetLoads` poll so unpinned workers whose `spec.dp_size` was not
     /// set still verify pushed rank coverage.
@@ -1704,6 +1717,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     aggregate: None,
                     sampled_at: report.sampled_at,
                     dp_rank_count_unverified: report.dp_rank_count_unverified,
+                    rank_kv_capacities: report.rank_kv_capacities.clone(),
                 }),
             ));
         }
@@ -2200,10 +2214,11 @@ impl<G: Generation> WorkerMonitor<G> {
         self.load_state.enqueue_eviction(Arc::clone(worker));
     }
 
-    /// Claims the width-probe slot for an unpinned decode worker whose pushed
-    /// report still lacks a verified rank width. Returns `true` when no probe
-    /// is in flight (or an in-flight probe outlived the fetch deadline), no
-    /// prior answer settled the worker's width, and any backoff has elapsed.
+    /// Claims the probe slot for a decode worker whose pushed report still
+    /// lacks a verified rank width or per-rank KV capacity. Returns `true`
+    /// when no probe is in flight (or an in-flight probe outlived the fetch
+    /// deadline), no prior answer settled the probe, and any backoff has
+    /// elapsed.
     fn take_unverified_width_probe(
         &self,
         worker: &Arc<dyn Worker>,
@@ -2215,7 +2230,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some(file) = reports.get_mut(worker.url()) else {
             return false;
         };
-        if !Arc::ptr_eq(&file.pusher, worker) || file.managed_ranks.is_some() {
+        if !Arc::ptr_eq(&file.pusher, worker) || !file.needs_decode_probe() {
             return false;
         }
         match file.width_probe {
@@ -2307,7 +2322,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some(file) = reports.get_mut(worker.url()) else {
             return;
         };
-        if !Arc::ptr_eq(&file.pusher, worker) || file.managed_ranks.is_some() {
+        if !Arc::ptr_eq(&file.pusher, worker) || !file.needs_decode_probe() {
             return;
         }
         if let WidthProbeState::InFlight {
@@ -2324,14 +2339,16 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    /// Applies the answer of an out-of-band width-only probe without invoking
-    /// `sink.fetch_failed` or modifying published pushed rows / overload
-    /// verdicts. A populated answer settles the probe, records `managed_ranks`
-    /// when it verifies the width, and immediately flushes the verified report
-    /// (leaving per-rank token telemetry to each rank's pushed stream and
-    /// ordinary fallback polls). `FetchFailure::Unsupported` settles
-    /// immediately; transient failures and empty startup responses retry with
-    /// capped `1x..=16x` backoff.
+    /// Applies the answer of an out-of-band decode width/capacity probe
+    /// without invoking `sink.fetch_failed` or modifying published pushed rows
+    /// / overload verdicts. A populated answer settles the probe, records
+    /// `managed_ranks` when it verifies the width, captures any positive
+    /// per-rank KV capacities into `rank_kv_capacities` (used only as an
+    /// active-KV fallback so `named_values()` and `/loads` stay untouched
+    /// while preserving newer pushed usage), and immediately flushes the
+    /// updated report. `FetchFailure::Unsupported` settles immediately;
+    /// transient failures and empty startup responses retry with capped
+    /// `1x..=16x` backoff.
     fn apply_width_probe_result(
         &self,
         engine: &[(Arc<dyn Worker>, Option<WorkerLoadResponse>)],
@@ -2364,8 +2381,26 @@ impl<G: Generation> WorkerMonitor<G> {
                         .filter(|file| Arc::ptr_eq(&file.pusher, worker))
                     {
                         file.width_probe = WidthProbeState::Settled;
+                        let mut updated = false;
                         if let Some(declared) = declared {
                             file.record_polled_ranks(declared);
+                            updated = true;
+                        }
+                        if load.ranks_are_dp_ranks() {
+                            let mut caps: Vec<(i32, i32)> = load
+                                .loads
+                                .iter()
+                                .filter(|row| row.max_total_num_tokens > 0)
+                                .map(|row| (row.dp_rank, row.max_total_num_tokens))
+                                .collect();
+                            if !caps.is_empty() {
+                                caps.sort_unstable_by_key(|&(rank, _)| rank);
+                                caps.dedup_by_key(|&mut (rank, _)| rank);
+                                file.report.rank_kv_capacities = Some(Arc::from(caps));
+                                updated = true;
+                            }
+                        }
+                        if updated {
                             needs_flush = true;
                             if !std::mem::replace(&mut file.queued, true) {
                                 flush_workers.push(Arc::clone(worker));
@@ -2784,6 +2819,7 @@ impl<G: Generation> WorkerMonitor<G> {
             aggregate: None,
             sampled_at: answer.sampled_at,
             dp_rank_count_unverified: false,
+            rank_kv_capacities: None,
         })
     }
 
@@ -7485,6 +7521,129 @@ mod native_loads_tests {
         assert_eq!(complete.dp_rank_count, 2);
         assert!(!complete.dp_rank_count_unverified);
         assert_eq!(complete.verified_dp_rank_count(), Some(2));
+
+        // Readiness eviction clears `PushedFile` while the KV-event stream
+        // stays open, so recovery can start with core-only event batches
+        // lacking `max_total_num_tokens`. A decode probe restores the missing
+        // per-rank capacity for active-KV pricing while preserving newer pushed
+        // usage and leaving `named_values()` / fixed counts untouched.
+        let recovery_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-evict-recover:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 1)
+                .build(),
+        );
+        recovery_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&recovery_worker)).unwrap();
+        let t_rec0 = t_next + Duration::from_secs(1);
+        let mut initial_full = PushedRecord::requests(1, 0)
+            .used_tokens(50_000)
+            .total_tokens(200_000);
+        initial_full.snapshot.token_usage = 0.25;
+        monitor.apply_pushed_load(&recovery_worker, 0, &initial_full, t_rec0);
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(recovery_worker.url())
+                .expect("before eviction")
+                .0
+                .total_active_kv_tokens(),
+            Some(50_000)
+        );
+        // Normal worker with capacity does not need a decode probe.
+        assert!(!monitor.take_unverified_width_probe(
+            &recovery_worker,
+            t_rec0,
+            probe_interval,
+            loop_a
+        ));
+        monitor.evict_worker_loads(&recovery_worker);
+        // Worker recovers and its still-open stream emits a core-only event
+        // batch with newer usage (0.60) and no `max_total_num_tokens`.
+        let t_rec1 = t_rec0 + Duration::from_secs(1);
+        let mut core_after_evict = PushedRecord::requests(3, 0);
+        core_after_evict.snapshot.token_usage = 0.60;
+        monitor.apply_pushed_load(&recovery_worker, 0, &core_after_evict, t_rec1);
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(recovery_worker.url())
+                .expect("core-only after eviction")
+                .0
+                .total_active_kv_tokens(),
+            None
+        );
+        assert!(
+            monitor.take_unverified_width_probe(&recovery_worker, t_rec1, probe_interval, loop_a),
+            "recovered decode worker missing capacity must trigger a one-shot probe"
+        );
+        let probe_answer = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_used_tokens: 20_000,
+                max_total_num_tokens: 200_000,
+                token_usage: 0.10,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        monitor.apply_width_probe_result(
+            &[(Arc::clone(&recovery_worker), Some(probe_answer))],
+            None,
+            t_rec1,
+        );
+        let recovered = monitor
+            .load_state
+            .snapshot()
+            .report(recovery_worker.url())
+            .expect("recovered report flushed")
+            .0
+            .clone();
+        assert_eq!(
+            recovered.total_active_kv_tokens(),
+            Some(120_000),
+            "probe must restore capacity while preserving newer pushed usage (0.60 * 200_000)"
+        );
+        assert_eq!(recovered.loads[0].num_running_reqs, 3);
+        assert_eq!(recovered.loads[0].max_total_num_tokens, 0);
+        assert_eq!(recovered.loads[0].named_values().count(), 0);
+        // Subsequent core-only pushes continue using the restored capacity.
+        let mut core_follow_up = PushedRecord::requests(4, 0);
+        core_follow_up.snapshot.token_usage = 0.75;
+        monitor.apply_pushed_load(
+            &recovery_worker,
+            0,
+            &core_follow_up,
+            t_rec1 + Duration::from_millis(50),
+        );
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(recovery_worker.url())
+                .expect("follow-up core-only")
+                .0
+                .total_active_kv_tokens(),
+            Some(150_000)
+        );
+        assert!(
+            !monitor.take_unverified_width_probe(
+                &recovery_worker,
+                t_rec1 + Duration::from_secs(60),
+                probe_interval,
+                loop_a,
+            ),
+            "settled recovery probe must not re-fire"
+        );
 
         // An answer that cannot verify width (e.g. Prometheus scrape) or
         // `FetchFailure::Unsupported` settles the probe immediately.

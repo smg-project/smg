@@ -636,6 +636,7 @@ macro_rules! impl_rank_load_conversions {
                     aggregate: None,
                     sampled_at: None,
                     dp_rank_count_unverified: false,
+                    rank_kv_capacities: None,
                 }
             }
         }

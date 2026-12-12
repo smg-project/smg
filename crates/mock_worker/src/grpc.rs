@@ -9,7 +9,7 @@
 //! its responses.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     future::{pending, Future},
     pin::{pin, Pin},
     sync::{
@@ -2770,6 +2770,7 @@ struct LoadRecords {
     /// as the Rust relay's.
     next_tick: Instant,
     sample: u64,
+    seen_ranks: BTreeSet<Option<i32>>,
 }
 
 #[expect(
@@ -2798,8 +2799,9 @@ impl LoadRecords {
 
     fn record(&mut self, rank: Option<i32>, load_only: bool) -> common::EngineLoad {
         self.sample += 1;
-        // As the Rust relay: telemetry on heartbeats and the first record.
-        let mut record = self.current(rank, !load_only && self.sample > 1);
+        // As the Rust relay: telemetry on heartbeats and each rank's first record.
+        let first_for_rank = self.seen_ranks.insert(rank);
+        let mut record = self.current(rank, !load_only && !first_for_rank);
         record.sample = self.sample;
         record.load_only = load_only;
         record
@@ -2905,6 +2907,7 @@ fn with_load_records(
         to_visit: 0..0,
         next_tick: Instant::now() + LOAD_TICK,
         sample: 0,
+        seen_ranks: BTreeSet::new(),
     };
     Box::pin(stream::unfold(records, |mut records| async move {
         loop {
@@ -5471,5 +5474,45 @@ mod tests {
             .await
             .expect("the answer is sent once the worker is resumed");
         assert_eq!(ids, [vec![], vec![7, 8, 9]]);
+    }
+
+    /// On a multi-rank mock stream, each rank's first event batch carries full
+    /// telemetry (including `max_total_num_tokens`) before the first heartbeat,
+    /// while subsequent event batches per rank carry core fields only.
+    #[tokio::test]
+    async fn mock_load_records_emit_full_telemetry_on_each_ranks_first_batch() {
+        let (service, _stop) = scheduler_with_ranks(2, 65_182);
+        let ranks: Vec<RankLoadSource> = service
+            .ranks
+            .iter()
+            .enumerate()
+            .map(|(dp_rank, rank)| RankLoadSource::of(&service, dp_rank, rank))
+            .collect();
+        let mut records = LoadRecords {
+            beats: vec![(None, RankClock::new()), (None, RankClock::new())],
+            stream: Box::pin(stream::pending()),
+            ranks,
+            like: LoadsLike::Mock,
+            step_reports: false,
+            records_before_first_batch: false,
+            to_visit: 0..0,
+            next_tick: Instant::now() + LOAD_TICK,
+            sample: 0,
+            seen_ranks: BTreeSet::new(),
+        };
+        let rank0_first = records.record(Some(0), false);
+        let rank1_first = records.record(Some(1), false);
+        let rank0_second = records.record(Some(0), false);
+        let rank1_second = records.record(Some(1), false);
+        assert!(
+            rank0_first.max_total_num_tokens.is_some_and(|cap| cap > 0),
+            "rank 0's first event batch must carry KV capacity"
+        );
+        assert!(
+            rank1_first.max_total_num_tokens.is_some_and(|cap| cap > 0),
+            "rank 1's first event batch must carry KV capacity before first heartbeat"
+        );
+        assert_eq!(rank0_second.max_total_num_tokens, None);
+        assert_eq!(rank1_second.max_total_num_tokens, None);
     }
 }

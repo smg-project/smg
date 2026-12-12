@@ -85,8 +85,9 @@ message EngineLoad {
   // with what its engine reports and left unset otherwise (absent is
   // distinct from zero): what the gateway's smg_engine_* gauges and GET
   // /loads show under pushes exactly as under a GetLoads poll. Sent on the
-  // heartbeat cadence (load_only batches and a stream's first record), not
-  // on every event batch; no routing input reads these fields.
+  // heartbeat cadence (load_only batches and each rank's first record), not
+  // on every event batch; decode least_load also reads `max_total_num_tokens`
+  // alongside the core KV occupancy ratio to price active KV tokens.
   optional double cache_hit_rate = 10;
   optional int32 num_used_tokens = 11;
   optional int32 max_total_num_tokens = 12;

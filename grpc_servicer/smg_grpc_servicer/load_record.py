@@ -25,7 +25,7 @@ data-parallel ranks wants the Rust servicer. What is mirrored:
   (any of the three protos) to the record, as ``crates/grpc_client``'s
   ``engine_load.rs`` does;
 - :class:`LoadRecorder` numbers and paces one stream's records: the record
-  on every batch, telemetry on the first record and the heartbeats only,
+  on every batch, telemetry on each rank's first record and the heartbeats only,
   a ``load_only`` batch when the record moved or after
   :data:`HEARTBEAT_INTERVAL` of silence (:data:`HEARTBEAT_BACKOFF` once the
   engine has been idle for two heartbeats), checked every :data:`LOAD_TICK`;
@@ -75,7 +75,7 @@ LoadSource = Callable[["int | None"], "common_pb2.EngineLoad | None"]
 #: same names as the record's.
 _SECTIONS = ("memory", "queues", "speculative", "lora", "disaggregation")
 #: The record's telemetry beyond the routing core: what rides the heartbeats
-#: and the first record, not every event batch.
+#: and each rank's first record, not every event batch.
 _TELEMETRY = ("cache_hit_rate", "num_used_tokens", "max_total_num_tokens", *_SECTIONS)
 
 

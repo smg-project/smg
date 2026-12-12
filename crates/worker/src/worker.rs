@@ -1947,6 +1947,21 @@ impl SchedulerLoadSnapshot {
     }
 
     /// Non-evictable KV tokens currently allocated on this rank for active
+    /// requests using an explicit positive `capacity`, or `None` when
+    /// `capacity <= 0` or the selected ratio is `NaN`.
+    pub(crate) fn active_kv_tokens_with_capacity(&self, capacity: i32) -> Option<u64> {
+        if capacity <= 0 {
+            return None;
+        }
+        let ratio = self.active_token_usage.unwrap_or(self.token_usage);
+        if ratio.is_nan() {
+            return None;
+        }
+        let tokens = (ratio.clamp(0.0, 1.0) * f64::from(capacity)).round();
+        Some(tokens as u64)
+    }
+
+    /// Non-evictable KV tokens currently allocated on this rank for active
     /// requests, or `None` when the rank does not report absolute KV capacity
     /// (such as a ratio-only Prometheus scrape) or when the selected ratio is
     /// `NaN`.
@@ -1959,15 +1974,7 @@ impl SchedulerLoadSnapshot {
     /// transfer-queue allocations — while excluding reclaimable prefix cache
     /// on engines that distinguish it.
     pub fn active_kv_tokens(&self) -> Option<u64> {
-        if self.max_total_num_tokens <= 0 {
-            return None;
-        }
-        let ratio = self.active_token_usage.unwrap_or(self.token_usage);
-        if ratio.is_nan() {
-            return None;
-        }
-        let tokens = (ratio.clamp(0.0, 1.0) * f64::from(self.max_total_num_tokens)).round();
-        Some(tokens as u64)
+        self.active_kv_tokens_with_capacity(self.max_total_num_tokens)
     }
 }
 
@@ -2129,6 +2136,15 @@ pub struct WorkerLoadResponse {
     #[serde(skip)]
     #[schemars(skip)]
     pub dp_rank_count_unverified: bool,
+    /// Per-rank positive KV token capacities (`(dp_rank, max_total_num_tokens)`,
+    /// sorted by `dp_rank`) learned from a decode probe when a pushed row has
+    /// not carried `max_total_num_tokens` yet (for example after a readiness
+    /// eviction while the KV-event stream stays open). Used only as a fallback
+    /// by [`Self::sum_active_kv_tokens`]; never serialized and never alters
+    /// `named_values()` or `/loads` fixed counts.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub rank_kv_capacities: Option<Arc<[(i32, i32)]>>,
 }
 
 impl WorkerLoadResponse {
@@ -2197,12 +2213,24 @@ impl WorkerLoadResponse {
         u32::try_from(self.loads.len()).ok()
     }
 
+    /// Returns the probe-learned positive KV token capacity for `dp_rank`, if any.
+    pub(crate) fn fallback_rank_kv_capacity(&self, dp_rank: i32) -> Option<i32> {
+        let caps = self.rank_kv_capacities.as_deref()?;
+        let idx = caps.binary_search_by_key(&dp_rank, |&(r, _)| r).ok()?;
+        Some(caps[idx].1).filter(|&cap| cap > 0)
+    }
+
     /// Sums per-rank active KV tokens across `self.loads` without re-checking
     /// rank coverage; callers that already verified [`Self::verified_dp_rank_count`]
     /// can call this to avoid running the coverage check twice.
     pub fn sum_active_kv_tokens(&self) -> Option<u64> {
         self.loads.iter().try_fold(0u64, |sum, rank| {
-            Some(sum.saturating_add(rank.active_kv_tokens()?))
+            let capacity = if rank.max_total_num_tokens > 0 {
+                rank.max_total_num_tokens
+            } else {
+                self.fallback_rank_kv_capacity(rank.dp_rank)?
+            };
+            Some(sum.saturating_add(rank.active_kv_tokens_with_capacity(capacity)?))
         })
     }
 

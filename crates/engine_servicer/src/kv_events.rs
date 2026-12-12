@@ -110,7 +110,7 @@
 //! clock (`RankClock`), so a quiet rank keeps reporting while another
 //! publishes. The record's routing core rides every
 //! batch; the engine's telemetry (cache hit rate, token counts, SGLang's
-//! sections) rides the heartbeats and the stream's first record. The
+//! sections) rides the heartbeats and each rank's first record. The
 //! gateway feeds the record where its `GetLoads` poll goes, admits nothing
 //! from a `load_only` batch, and does not poll a worker while its records
 //! arrive: `GetLoads` is the fallback. Before a rank's first batch there is

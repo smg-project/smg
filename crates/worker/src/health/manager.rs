@@ -2186,6 +2186,7 @@ impl WorkerManager {
             loads,
             sampled_at: None,
             dp_rank_count_unverified: false,
+            rank_kv_capacities: None,
         }
     }
 
