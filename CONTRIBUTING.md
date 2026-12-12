@@ -226,6 +226,46 @@ image **by digest** (`repo/image@sha256:...`) rather than by tag: the value is
 read at job start, so a mutable tag silently changes the CI environment with no
 workflow change to review.
 
+### AMD job resources
+
+The reusable GPU workflow accepts `resources` as JSON, for example
+`'{"nodes":1,"gpus_per_node":1}'`. A declaration selects the dedicated shared
+runner `SMG_RUNNER_AMD_SHARED_GPU_<count>` (fallback `<count>-gpu-mi300x-shared`).
+There is no additional enablement flag. Declared resources are validated on a
+CPU runner before GPU scheduling; callers without resources skip this check.
+The AMD one-GPU chat row is the first caller; existing AMD enablement gates and
+test selection still apply.
+
+Add `"exclusive":true` to use the original `runner` and container options with
+whole-host exclusion. Without `resources`, existing behavior is unchanged.
+`nodes` defaults to one; Actions admission currently supports one host only.
+`gpu_tier` continues to select tests/models, while `gpus_per_node` describes the
+reservation and must match the shared runner's configured GPU count.
+
+Deploy and qualify [infra #12 then #11](https://github.com/andyluo7/vllm-router-ci/pull/11)
+before merging shared callers, including dedicated shared runner registrations
+with the labels above. Without a matching registration, Actions stays queued;
+installing the container hook alone is insufficient. Preserve the existing
+exclusive SMG registrations and recovery behavior; its deployed preclaim must
+participate in the admission gate and reject retained shared claims while holding
+the host lock. After this host acceptance, Router and SMG can merge independently.
+Infra #12 alone supports exclusive admission; it does not enable shared callers.
+
+The installed infra container hook validates the node/GPU request and acquires
+the lease in `prepare_job`, before creating the job container. Idle listeners and
+action downloads hold no GPUs. Infra carries the grant through hook state and
+owns cancellation, cleanup and quarantine; the workflow only verifies admission.
+Shared jobs add infra's six-hour admission bound to the caller's job timeout.
+The existing pytest step timeout and infra's granted-lease limit still bound
+execution; undeclared and exclusive jobs retain their original job timeout.
+The hook supplies scoped devices, CPU/RAM limits and `/models`. Shared jobs supply
+only an image, without legacy Docker options, and use private PID/IPC/network namespaces.
+Do not attach shared labels to legacy runners or allocate GPUs in a workflow step.
+
+Verify concurrent jobs and cancellation before rollout. To roll back a caller,
+set `"exclusive":true` or revert its resource declaration, then drain shared
+runners. Retain host claim guards until all shared claims are resolved.
+
 ### Benchmark workflows
 
 The `benchmark-*` workflows are gated so a fork does not silently burn its

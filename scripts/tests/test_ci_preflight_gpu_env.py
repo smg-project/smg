@@ -77,7 +77,7 @@ def _ibv_runner(
 _TOKEN_RE = re.compile(
     r"\s*(?:"
     r"('(?:[^']|'')*')"
-    r"|(\|\||&&|!=|==|[!(),])"
+    r"|(\|\||&&|!=|==|[!(),.])"
     r"|([A-Za-z_][A-Za-z0-9_.-]*)"
     r")"
 )
@@ -145,7 +145,13 @@ def _eval_gha_expr(expr: str, ctx: dict[str, dict[str, Any]]) -> Any:
             take("!")
             val = parse_unary(active)
             return (not val) if active else None
-        return parse_primary(active)
+        value = parse_primary(active)
+        while peek() == ("OP", "."):
+            take(".")
+            key = take()[1]
+            if active:
+                value = value.get(key, "")
+        return value
 
     def parse_primary(active: bool = True) -> Any:
         tok = peek()
@@ -182,7 +188,7 @@ def _eval_gha_expr(expr: str, ctx: dict[str, dict[str, Any]]) -> Any:
         if not active:
             return None
         root, _, key = ident.partition(".")
-        return ctx[root][key]
+        return ctx[root].get(key, "")
 
     result = parse_or()
     assert idx == len(tokens), f"Trailing tokens: {tokens[idx:]!r}"
@@ -1188,6 +1194,28 @@ def test_main_swallows_unexpected_errors_only_on_non_rdma_lanes(monkeypatch):
 
     monkeypatch.setenv("E2E_PD_REQUIRE_RDMA", "1")
     assert preflight.main(["--gpu-vendor", "nvidia"]) == 1
+
+
+@pytest.mark.parametrize("exclusive", [False, True])
+def test_resource_container_options_remain_owned_by_the_executor(exclusive):
+    workflow = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/e2e-gpu-job.yml").read_text()
+    )
+    result = _eval_gha_expr(
+        workflow["jobs"]["run"]["container"],
+        {
+            "inputs": {
+                "resources": json.dumps({"gpus_per_node": 1, "exclusive": exclusive}),
+                "container_image": "",
+                "container_options": "--ipc=host",
+            },
+            "vars": {"SMG_CI_GPU_CONTAINER_IMAGE": "rocm:1"},
+        },
+    )
+    expected = {"image": "rocm:1"}
+    if exclusive:
+        expected["options"] = "--ipc=host --ulimit memlock=-1:-1"
+    assert result == expected
 
 
 def test_workflows_configure_unlimited_memlock_and_preflight():

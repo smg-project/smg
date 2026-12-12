@@ -1638,6 +1638,7 @@ jobs:
       engine: vllm
       gpu_tier: "1"
       runner: ${{ vars.SMG_RUNNER_AMD_GPU_1 || '1-gpu-mi300x' }}
+      resources: '{"nodes":1,"gpus_per_node":1}'
       # Measured on the AMD runner: the suite's eight vLLM workers took 18:52
       # to come up and the step 21:58 end to end before the servicers'
       # planned warm-up; with it (the default level, up to 300 s per worker)
