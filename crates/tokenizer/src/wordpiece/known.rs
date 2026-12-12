@@ -245,9 +245,13 @@ const fn own_slot(at: &[u8; BLOCKS], c: u32) -> Option<usize> {
 /// a block left out of `MORE_BLOCKS` that a list still names stops the
 /// build here.
 const fn set_listed(entries: &mut [u32; HELD << 8], at: &[u8; BLOCKS], c: u32, entry: u32) {
-    match own_slot(at, c) {
-        Some(slot) => entries[slot] = entry,
-        None => panic!("a list of known.rs names a character of a block the table does not hold"),
+    let slot = own_slot(at, c);
+    assert!(
+        slot.is_some(),
+        "a list of known.rs names a character of a block the table does not hold"
+    );
+    if let Some(slot) = slot {
+        entries[slot] = entry;
     }
 }
 

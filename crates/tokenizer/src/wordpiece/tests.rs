@@ -427,12 +427,7 @@ fn punctuation_of_every_code_point() -> Vec<bool> {
 /// pre-tokenizer cuts (a whitespace ends a word, a character of
 /// `punctuation` is a word of its own), each behind a line feed, into
 /// `words`.
-fn library_words(
-    normalizer: &BertNormalizer,
-    punctuation: &[bool],
-    text: &str,
-    words: &mut String,
-) {
+fn library_words(normalizer: BertNormalizer, punctuation: &[bool], text: &str, words: &mut String) {
     words.clear();
     let mut normalized = NormalizedString::from(text);
     normalizer
@@ -504,14 +499,14 @@ fn every_code_point_leaves_the_words_of_the_library_under(flags: Flags, punctuat
     for first in (0..=0x10_FFFF).step_by(CHUNK as usize) {
         chunk_text(first, CHUNK, &mut text);
         direct_words(&encoder, &text, &mut ours);
-        library_words(&normalizer, punctuation, &text, &mut theirs);
+        library_words(normalizer, punctuation, &text, &mut theirs);
         if ours == theirs {
             continue;
         }
         for code in first..first + CHUNK {
             chunk_text(code, 1, &mut text);
             direct_words(&encoder, &text, &mut ours);
-            library_words(&normalizer, punctuation, &text, &mut theirs);
+            library_words(normalizer, punctuation, &text, &mut theirs);
             assert_eq!(ours, theirs, "U+{code:04X} in {text:?} under {flags:?}");
         }
         panic!("the code points from U+{first:04X} differ only together under {flags:?}");
@@ -567,14 +562,14 @@ fn the_pre_tokenizer_cuts_as_the_class_says(punctuation: &[bool]) {
     let none = BertNormalizer::new(false, false, Some(false), false);
     for first in (0..=0x10_FFFF).step_by(CHUNK as usize) {
         chunk_text(first, CHUNK, &mut text);
-        library_words(&none, punctuation, &text, &mut ours);
+        library_words(none, punctuation, &text, &mut ours);
         pre_tokenized_words(&text, &mut theirs);
         if ours == theirs {
             continue;
         }
         for code in first..first + CHUNK {
             chunk_text(code, 1, &mut text);
-            library_words(&none, punctuation, &text, &mut ours);
+            library_words(none, punctuation, &text, &mut ours);
             pre_tokenized_words(&text, &mut theirs);
             assert_eq!(
                 ours, theirs,
