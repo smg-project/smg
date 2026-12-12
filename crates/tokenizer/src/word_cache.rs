@@ -301,10 +301,19 @@ fn model_token<'a>(
 /// added token's first (its own map, as `id_to_token` looks), then the
 /// model's ([`model_token`]). The added vocabulary is read once, not asked
 /// at every id: its ids in order, and the lengths and first bytes of its
-/// texts. Every special token is one of those texts (the added vocabulary
-/// enters a special token's text in its map of texts as it enters it in
-/// its set of special ones, and takes neither out), so a token whose length
-/// or first byte none of them has is not special, and is not looked up.
+/// texts (`get_vocab`).
+///
+/// `is_special_token` is asked only where a token has the length and first
+/// byte of one of those texts, which is exact while every special text is
+/// one of them. `tokenizers` 0.23.2 fills its special set only in
+/// `AddedVocabulary::add_tokens`, after entering the same text in its map
+/// of texts, and takes nothing out of either; the special set has no
+/// public size or walk to check this against at load. A release that
+/// called another text special (a normalized spelling, say) would turn
+/// that token's decode from special to text: the test
+/// `the_walk_calls_special_what_the_added_vocabulary_calls_special` holds
+/// the walk to `is_special_token` at every id of vocabularies with such
+/// tokens, in every build, and the walk asserts it in debug builds.
 pub(crate) fn decode_entries<'a>(
     tokenizer: &'a TokenizerOf<ModelWrapper>,
     listing: Option<&'a Listing>,
@@ -1495,6 +1504,122 @@ mod tests {
         assert!(!shapes.may_be(""));
         let empty = [String::new()];
         assert!(TextShapes::of(empty.iter()).may_be(""));
+    }
+
+    /// The walk calls a token special exactly where `is_special_token`
+    /// does, at every id, and gives it the token `id_to_token` gives, with
+    /// the read's listing and without it: on the decode fixtures of the
+    /// three tables and on a vocabulary built with added tokens of many
+    /// shapes (specials of every length to 130 bytes and past it, with
+    /// ASCII and multi-byte first bytes, one on a model piece's id; texts
+    /// of the same shapes; a special added again as text; normalized
+    /// specials whose normalized spelling has another length and first
+    /// byte than any added text, and one whose normalized spelling is
+    /// another special). The walk asks `is_special_token` only where a
+    /// token has the shape of an added text, so this fails, in every build,
+    /// if `tokenizers` calls special a text that is not in its map of
+    /// added texts: a normalized spelling, say.
+    #[test]
+    fn the_walk_calls_special_what_the_added_vocabulary_calls_special() {
+        use tokenizers::{
+            normalizers::{Lowercase, Sequence, NFKC},
+            pre_tokenizers::metaspace::PrependScheme,
+        };
+
+        use crate::{
+            byte_fallback::tests::synthetic,
+            byte_level::tests::byte_level_tokenizer,
+            token_text::tests::{metaspace, word_piece},
+        };
+
+        let mut built = byte_level_tokenizer();
+        built
+            .with_normalizer(Some(Sequence::new(vec![NFKC.into(), Lowercase.into()])))
+            .expect("a normalizer");
+        let firsts = ['<', 'a', 'Z', '\u{e9}', '\u{65e5}', '\u{1f642}', '['];
+        let mut specials = Vec::new();
+        let mut texts = Vec::new();
+        for len in (1..=130).chain([255, 256]) {
+            let mut special = firsts[len % firsts.len()].to_string();
+            while special.len() < len {
+                special.push('x');
+            }
+            let mut text = special.clone();
+            if text.pop().is_some() && !text.is_empty() {
+                text.push('y');
+                texts.push(AddedToken::from(text, false).normalized(false));
+            }
+            specials.push(AddedToken::from(special, true));
+        }
+        built.add_special_tokens(specials).expect("specials");
+        built.add_tokens(texts).expect("texts");
+        built
+            .add_special_tokens([
+                AddedToken::from("<again>", true),
+                AddedToken::from("\u{fb01}X", true).normalized(true),
+                AddedToken::from("\u{fb01}", true).normalized(true),
+                AddedToken::from("[q]", true),
+                AddedToken::from("[Q]", true).normalized(true),
+            ])
+            .expect("more specials");
+        built
+            .add_tokens([AddedToken::from("<again>", false)])
+            .expect("a special again as text");
+        let added = built.get_added_vocabulary();
+        assert!(added.is_special_token("<again>"));
+        assert_eq!(built.token_to_id("a"), built.get_model().token_to_id("a"));
+        assert!(added.is_special_token("a"), "a special on a piece's id");
+        let shapes = TextShapes::of(added.get_vocab().keys());
+        for (content, spelling) in [("\u{fb01}X", "fix"), ("\u{fb01}", "fi")] {
+            let id = built.token_to_id(content).expect("an id");
+            assert_eq!(built.id_to_token(id).as_deref(), Some(spelling));
+            assert!(
+                !shapes.may_be(spelling),
+                "{spelling}: no added text's shape"
+            );
+        }
+        let id = built.token_to_id("[Q]").expect("an id");
+        assert_eq!(built.id_to_token(id).as_deref(), Some("[q]"));
+
+        let fixtures = [
+            ("built", built),
+            ("byte-level", byte_level_tokenizer()),
+            ("byte-fallback", synthetic(false)),
+            ("word-piece", word_piece(true)),
+            ("metaspace", metaspace(PrependScheme::Always)),
+        ];
+        for (name, tokenizer) in &fixtures {
+            let listing = Listing::of(&tokenizer.get_vocab(false).into_iter().collect());
+            assert!(listing.is_some(), "{name}: a listing");
+            let added = tokenizer.get_added_vocabulary();
+            let max_id = tokenizer.get_vocab(true).into_values().max().expect("ids");
+            let expected: Vec<Option<(String, bool)>> = (0..=max_id)
+                .map(|id| {
+                    let token = tokenizer.id_to_token(id)?;
+                    let special = added.is_special_token(&token);
+                    Some((token, special))
+                })
+                .collect();
+            let specials = expected.iter().flatten().filter(|(_, s)| *s).count();
+            assert!(specials > 0, "{name}: a special id");
+            for read in [listing.as_ref(), None] {
+                let walked: Vec<Option<(String, bool)>> = decode_entries(tokenizer, read, max_id)
+                    .map(|entry| entry.map(|(token, special)| (token.into_owned(), special)))
+                    .collect();
+                assert_eq!(walked, expected, "{name}, listed: {}", read.is_some());
+            }
+        }
+        let (_, built) = &fixtures[0];
+        let added = built.get_added_vocabulary();
+        let shapes = TextShapes::of(added.get_vocab().keys());
+        let asked_not_special = (0..built.get_vocab_size(true) as u32)
+            .filter_map(|id| built.id_to_token(id))
+            .filter(|token| shapes.may_be(token) && !added.is_special_token(token))
+            .count();
+        assert!(
+            asked_not_special > 100,
+            "texts of a special's shape that are not special: {asked_not_special}"
+        );
     }
 
     /// A tokenizer of `pieces` (each on its id, no merges) under `decoder`.

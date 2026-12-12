@@ -309,7 +309,7 @@ impl TokenTextTable {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use tokenizers::{
         decoders::wordpiece::WordPiece as WordPieceDecoder,
         models::{bpe::Vocab, unigram::Unigram, wordpiece::WordPiece},
@@ -330,7 +330,7 @@ mod tests {
     /// punctuation and clitics the cleanup reads, tokens with spaces in them
     /// (the crate's pass), a continuation with no text, a piece ending in
     /// U+FFFD, and three special tokens; the `[CLS] ... [SEP]` template.
-    fn word_piece(cleanup: bool) -> HfTokenizer {
+    pub(crate) fn word_piece(cleanup: bool) -> HfTokenizer {
         let pieces = [
             "[UNK]",
             "[CLS]",
@@ -393,7 +393,7 @@ mod tests {
     /// A small Unigram vocabulary under a `Metaspace` decoder: marked and
     /// unmarked pieces, a lone marker, a piece with a marker inside, a piece
     /// ending in U+FFFD, and two special tokens.
-    fn metaspace(scheme: PrependScheme) -> HfTokenizer {
+    pub(crate) fn metaspace(scheme: PrependScheme) -> HfTokenizer {
         let pieces = [
             "<unk>",
             "<s>",
