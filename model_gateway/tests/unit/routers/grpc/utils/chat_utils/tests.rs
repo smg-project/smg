@@ -15,6 +15,7 @@ use openai_protocol::{
 use serde_json::json;
 
 use super::*;
+use crate::observability::logging::test_support::TestSubscriber;
 
 /// The error frame is `data: {"error":{"message":..,"type":..}}` with
 /// the message escaped as JSON, whatever it carries.
@@ -4937,17 +4938,13 @@ fn the_text_of_a_conversation_is_summed_over_every_kind_of_message() {
     assert_eq!(message_text_bytes(&conversation), whole);
 }
 
-/// A runtime of one thread whose blocking pool has the subscriber of
-/// `dispatch`, as the thread of the case has it: a span of that subscriber
-/// entered on the pool is the current span there.
-fn runtime_with_subscriber(dispatch: &tracing::Dispatch) -> tokio::runtime::Runtime {
-    let on_pool = dispatch.clone();
+/// A runtime of one thread whose blocking pool has `subscriber`, as the
+/// thread of the case has it: a span of that subscriber entered on the pool
+/// is the current span there.
+fn runtime_with_subscriber(subscriber: &TestSubscriber) -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .on_thread_start(move || {
-            // Kept for the life of the thread: the pool ends with the runtime.
-            std::mem::forget(tracing::dispatcher::set_default(&on_pool));
-        })
+        .on_thread_start(subscriber.on_thread_start())
         .build()
         .unwrap()
 }
@@ -4958,13 +4955,13 @@ fn runtime_with_subscriber(dispatch: &tracing::Dispatch) -> tokio::runtime::Runt
 #[test]
 fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
     let _alone = PERMIT_CASES.lock();
-    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
-    let runtime = runtime_with_subscriber(&dispatch);
+    let subscriber = TestSubscriber::install(tracing_subscriber::registry());
+    let runtime = runtime_with_subscriber(&subscriber);
     let recorder = Arc::new(RecordsRenders::new());
     let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
     let here = std::thread::current().id();
     let provider = ProviderProfile::for_model("m");
-    tracing::dispatcher::with_default(&dispatch, || {
+    {
         let span = tracing::info_span!("long_request");
         let _entered = span.enter();
         for bytes in [RENDER_OFFLOAD_MIN_BYTES - 1, RENDER_OFFLOAD_MIN_BYTES] {
@@ -4985,7 +4982,7 @@ fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
                 ))
                 .unwrap();
         }
-    });
+    }
     let seen = recorder.seen.lock();
     assert_eq!(
         (seen.len(), seen[0] == here, seen[1] == here),
@@ -5031,12 +5028,12 @@ fn a_body_read_on_the_blocking_pool_is_normalized_inside_the_span_of_its_request
     use axum::extract::FromRequest as _;
     use openai_protocol::validated::ValidatedJson;
 
-    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
-    let runtime = runtime_with_subscriber(&dispatch);
+    let subscriber = TestSubscriber::install(tracing_subscriber::registry());
+    let runtime = runtime_with_subscriber(&subscriber);
     let here = std::thread::current().id();
     // The extractor reads a body on the pool from 8 MiB on.
     let (short, long) = (1024, 9 * 1024 * 1024);
-    let read = tracing::dispatcher::with_default(&dispatch, || {
+    let read = {
         let span = tracing::info_span!("long_request");
         let _entered = span.enter();
         [short, long].map(|pad| {
@@ -5056,7 +5053,7 @@ fn a_body_read_on_the_blocking_pool_is_normalized_inside_the_span_of_its_request
             assert_eq!(read.pad.len(), pad);
             (read.thread.is_some_and(|thread| thread != here), read.span)
         })
-    });
+    };
     assert_eq!(
         read,
         [

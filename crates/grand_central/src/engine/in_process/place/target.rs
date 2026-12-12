@@ -569,11 +569,9 @@ pub(super) fn a_side_reads(
 /// the lists' host masks. Both ascending.
 pub(crate) type SidePlaces<'a> = (Option<&'a [u32]>, &'a [u32]);
 
-/// Whether `found` takes a place of `workers` that can be sent to: one among
-/// `among` (every place for `None`) that `masked` (ascending) does not hold, whose
-/// worker passes `state` and then `admits` (every worker for `None`). Places go to
-/// `found` ascending until it takes one: no worker behind it is read, and the rule
-/// is asked only of a worker that passes `state` at an unmasked place.
+/// Visit `among` (all places for `None`) in ascending order. `masked` must also be sorted.
+/// Test only unmasked workers, first against `state` and then the route rule, if any.
+/// Stop reading workers as soon as `found` accepts a qualifying place.
 fn any_taking(
     admits: Option<WorkerRule<'_>>,
     workers: &[Arc<dyn Worker>],
@@ -600,10 +598,8 @@ fn any_taking(
     }
 }
 
-/// The places of `workers` a request can be sent to at this
-/// read, ascending: every place of the count's walk ([`any_taking`]),
-/// which ends at none of them. They are kept in a list made once for the
-/// places the count reads on the side, so that no place grows it.
+/// Collect every qualifying place in ascending order ([`any_taking`]).
+/// Reserve space for the whole search so the list never needs to grow.
 fn taking(
     admits: Option<WorkerRule<'_>>,
     workers: &[Arc<dyn Worker>],
@@ -618,9 +614,8 @@ fn taking(
     places
 }
 
-/// The places of `workers` the rule takes, masked or not and in any state, then
-/// those of them unmasked whose worker is available, from one walk that asks
-/// the rule once a place.
+/// Read availability before asking the rule once per place, even at masked places.
+/// Keep both the places it accepts and the unmasked, available subset.
 fn taking_and_available(
     admits: Option<WorkerRule<'_>>,
     workers: &[Arc<dyn Worker>],
@@ -1015,15 +1010,15 @@ pub(crate) enum PairPlaces {
     Prefill(u32, Vec<u32>),
 }
 
-impl PairLists<'_> {
+impl<'a> PairLists<'a> {
     /// A scorer may use every decode's load to estimate a missing report.
     /// Keep the decodes the route takes even when only the prefill was named.
-    pub(crate) fn held_at<'a>(&'a self, places: &'a PairPlaces) -> PairLists<'a> {
+    pub(crate) fn held_to(&self, places: &'a PairPlaces) -> Self {
         let (prefill, decodes) = match places {
             PairPlaces::Both(prefill, decode) => (prefill, slice::from_ref(decode)),
             PairPlaces::Prefill(prefill, decodes) => (prefill, decodes.as_slice()),
         };
-        PairLists {
+        Self {
             prefill_places: Some(slice::from_ref(prefill)),
             decode_places: Some(decodes),
             ..*self
@@ -1051,13 +1046,14 @@ pub(crate) fn reached_pair(
     steers: impl FnOnce() -> bool,
 ) -> ReachedPair {
     let available = |worker: &dyn Worker| worker.is_available();
-    let workers = lists.decode.workers;
+    let decode_workers = lists.decode.workers;
     // A pair held to its prefill alone hands placement every decode the
     // rule takes: placement reads their states and the binding's labels.
     let (mut decodes, routed) = if decode_named {
-        (taking(admits, workers, decode_places, available), None)
+        let decodes = taking(admits, decode_workers, decode_places, available);
+        (decodes, None)
     } else {
-        let (taken, available) = taking_and_available(admits, workers, decode_places);
+        let (taken, available) = taking_and_available(admits, decode_workers, decode_places);
         (available, Some(taken))
     };
     let lifted = decodes.is_empty() && steers();
@@ -1069,13 +1065,13 @@ pub(crate) fn reached_pair(
             Some(taken) => {
                 let unmasked = |place: &u32| decode_places.1.binary_search(place).is_err();
                 let eligible = |place: &u32| {
-                    let worker = workers.get(*place as usize);
+                    let worker = decode_workers.get(*place as usize);
                     worker.is_some_and(|worker| but_overloaded(worker.as_ref()))
                 };
                 let kept = taken.iter().copied().filter(unmasked);
                 kept.filter(eligible).collect()
             }
-            None => taking(admits, workers, decode_places, but_overloaded),
+            None => taking(admits, decode_workers, decode_places, but_overloaded),
         };
     }
     let classes = lists.classes;
@@ -1164,7 +1160,7 @@ fn held_pair<'a, B: Beside<'a>>(
         PairPlaces::Both(..) => super::Named::Both,
         PairPlaces::Prefill(..) => super::Named::Prefill,
     };
-    let placed = beside.asks(engine, request, lists.held_at(&places), &mut call);
+    let placed = beside.asks(engine, request, lists.held_to(&places), &mut call);
     placed.map_err(|unplaced| beside.held(unplaced, &call))
 }
 
