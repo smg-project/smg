@@ -50,12 +50,15 @@ use super::{
     request_id::RequestId,
     request_start::{clock_now, RequestStarted},
 };
+#[cfg(feature = "gateway-api")]
+use crate::gateway_api::listeners::ClientCertIdentity as GatewayClientCertIdentity;
 use crate::{
     config::AccessLogField,
     observability::{
         metrics::{method_to_static_str, Metrics},
         otel_trace::{extract_trace_context_http, inject_trace_context_http, is_otel_enabled},
     },
+    server::ClientCertIdentity,
 };
 
 /// Response-extension marker for orchestrator probe responses (`/health`,
@@ -334,6 +337,11 @@ impl<B> MakeSpan<B> for RequestSpan {
             response_bytes = Empty,
             response_bytes_sent = Empty,
             worker = Empty,
+            // Verified client-certificate identity when inbound mTLS is active
+            // (classic HTTPS or Gateway API listener); recorded only when
+            // present, never emitted otherwise.
+            client_cert_subject = Empty,
+            client_cert_spiffe_uri = Empty,
             // What the Symphony reader leaves of an output it did not read
             // clean (`regular::symphony::telemetry::Mark`), recorded when
             // the output ends, never for a clean one.
@@ -422,6 +430,23 @@ impl<B> OnRequest<B> for RequestLogger {
         // This will work if RequestIdLayer has already run
         if let Some(request_id) = request.extensions().get::<RequestId>() {
             span.record("request_id", request_id.0.as_str());
+        }
+        if let Some(identity) = request.extensions().get::<ClientCertIdentity>() {
+            if !identity.subject.is_empty() {
+                span.record("client_cert_subject", identity.subject.as_str());
+            }
+            if let Some(spiffe) = identity.spiffe_uri() {
+                span.record("client_cert_spiffe_uri", spiffe);
+            }
+        }
+        #[cfg(feature = "gateway-api")]
+        if let Some(identity) = request.extensions().get::<GatewayClientCertIdentity>() {
+            if !identity.subject.is_empty() {
+                span.record("client_cert_subject", identity.subject.as_str());
+            }
+            if let Some(spiffe) = identity.spiffe_uri() {
+                span.record("client_cert_spiffe_uri", spiffe);
+            }
         }
 
         let method = method_to_static_str(request.method().as_str());

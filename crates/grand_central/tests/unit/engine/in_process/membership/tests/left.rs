@@ -91,7 +91,7 @@ fn a_worker_the_follow_keeps_no_models_of_keeps_no_model_for_its_id() {
     host.state(1, 7);
     let (engine, heard, mut follow) = following(&host);
     let _ = told(&heard);
-    let unknown = follow.told.get_mut(&object(&registry, 1));
+    let unknown = follow.workers.get_mut(&object(&registry, 1));
     unknown.expect("a worker held").models = None;
 
     serves(&registry, 0, "model-b");
@@ -143,7 +143,11 @@ fn an_id_left_the_models_no_worker_held_under_it_names() {
     assert_eq!(answer, of_own, "the second names it under another id");
     assert_eq!(left(&mut follow, unheld, None, lost()), []);
 
-    follow.told.get_mut(&third).expect("a worker held").models = None;
+    follow
+        .workers
+        .get_mut(&third)
+        .expect("a worker held")
+        .models = None;
     let answer = left(&mut follow, shared, Some(&first), lost());
     assert_eq!(answer, [(shared, named(&["model-c", "model-d"]))]);
 

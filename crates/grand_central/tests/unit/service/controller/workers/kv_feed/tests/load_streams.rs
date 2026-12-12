@@ -218,21 +218,21 @@ async fn held_by_another() -> (tempfile::TempDir, Config, Running) {
         settings: QUICK,
         advertise: None,
     };
-    let other = election::elector(&config.election, "other@127.0.0.1:1".to_owned())
+    let holder = "other@127.0.0.1:1";
+    let other = election::elector(&config.election, holder.to_owned())
         .await
         .expect("the lease's directory stands");
-    let fence = other.fence();
-    let (standing, _stood) = watch::channel(ElectionObservation::default());
+    let (standing, mut stood) = watch::channel(ElectionObservation::default());
+    let deadline = Instant::now() + WHOLE;
     let held = election::start(other, Arc::new(MemoryStore::new()), standing)
         .expect("the election's thread starts");
-    let leads = async {
-        while fence.leader_term(Instant::now()).is_none() {
-            sleep(POLL).await;
-        }
-    };
-    timeout(WAIT, leads)
-        .await
-        .expect("the other holder takes the lease");
+
+    let taken = stood.wait_for(|seen| seen.holder == holder);
+    let taken = tokio::time::timeout_at(deadline.into(), taken).await;
+    assert!(
+        matches!(taken, Ok(Ok(_))),
+        "the other holder takes the lease before the replica starts"
+    );
     (directory, config, held)
 }
 

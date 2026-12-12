@@ -43,7 +43,7 @@ pub(crate) fn encode_plan_in(
           }},
           "bindings": [
             {{ "plan": "epd",
-              "profiles": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }} }}
+              "profile": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }} }}
           ]
         }}"#
     );
@@ -475,14 +475,15 @@ async fn a_served_encode_requests_side_its_rule_keeps_is_issued_to_no_stage() {
             "encoders": { "filter": ["healthy"], "pick": "random" },
             "sides": { "filter": ["healthy"], "pick": "worded" }
           },
+          "sessions": { "sticky": { "sticky_header": "x-session-id", "inflight_cap": 65535 } },
           "bindings": [
             { "plan": "epd",
-              "profiles": { "encode": "encoders", "prefill": "sides", "decode": "sides" },
-              "sessions": { "sticky_header": "x-session-id", "inflight_cap": 65535 } }
+              "profile": { "encode": "encoders", "prefill": "sides", "decode": "sides" },
+              "sessions": "sticky" }
           ]
         }"#;
         let mut document: PolicySpec = serde_json::from_str(document).expect("a document");
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         let rule = rule.expect("the plan's rule");
         (rule.assignment, rule.rule_placed) = (Assignment::Delegate, kept);
         let digest = document.digest().expect("the document digests");

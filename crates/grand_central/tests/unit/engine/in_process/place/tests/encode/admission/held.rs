@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use super::{admitted::by_turns, encoders_load_limit::queued, *};
 use crate::{
-    document::spec::{Admission, BindingAdmission},
+    document::spec::Admission,
     engine::{
         decision::BINDING,
         framework::admission::{booked::tests::booked, AdmissionResult},
@@ -37,13 +37,13 @@ fn holding(mut document: PolicySpec, lines: Value) -> &'static InProcess {
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     let catalog = StageRegistry::builtin()
         .stating_priorities()
         .holding_requests();

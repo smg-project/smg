@@ -440,8 +440,8 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
         ),
         // A key with nothing under it inside a list's item is a key's.
         (
-            document("{pick: random}", "bindings:\n- profiles:\n"),
-            format!("bindings[0].profiles: invalid type: null, expected a map: {EMPTY}"),
+            document("{pick: random}", "bindings:\n- labels:\n"),
+            format!("bindings[0].labels: invalid type: null, expected a sequence: {EMPTY}"),
         ),
         // No cure where neither text, a list nor a map stands.
         (
@@ -492,7 +492,7 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
 fn an_admissions_key_is_unknown(key: &str) {
     let refusal_of = |key: &str| {
         let document = format!(
-            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    load_limits:\n    - used: {{sent.requests: 1}}\n      capacity_per_worker: 4\n    scheduler:\n      retry_after_s: {{min: 10, max: 30}}\n      queues:\n      - priority: {{max: -1}}\n        size: 500\n        timeout_ms: 60000\n    {key}: 1\n"
+            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    load_limits:\n    - used: {{sent.requests: 1}}\n      capacity_per_worker: 4\n    scheduler:\n      retry_after_s: {{min: 10, max: 30}}\n      queues:\n      - priority: -1\n        size: 500\n        timeout_ms: 60000\n    {key}: 1\n"
         );
         refusal(Format::Yaml, document.as_bytes())
     };
@@ -618,32 +618,24 @@ fn an_admission_that_writes_the_old_word_of_its_mode_is_told_the_modes_words() {
     );
 }
 
-/// A binding's six blocks are optional, and the key of one with nothing
-/// under it reads as the key left out: in YAML, where the key stands
-/// bare or under `~`, and as a JSON null. The schema file states each
-/// of the six as its block or a null. So an emptied `sessions:` keeps
-/// no session, and no read says so.
+/// The view's routing key and a binding's five blocks are optional, and
+/// the key of one with nothing under it reads as the key left out: in
+/// YAML, where the key stands bare or under `~`, and as a JSON null. The
+/// schema file states each of the six as its block or a null. So an
+/// emptied `sessions:` keeps no session, and no read says so.
 #[test]
-fn a_bindings_block_with_nothing_under_it_reads_as_the_key_left_out() {
-    const BLOCKS: [&str; 6] = [
-        "overload",
-        "routing_key",
-        "sessions",
-        "shadow",
-        "canary",
-        "admission",
-    ];
-    // One document, its binding with `more` among its keys, in each form.
+fn a_block_with_nothing_under_it_reads_as_the_key_left_out() {
+    const BLOCKS: [&str; 5] = ["overload", "sessions", "shadow", "canary", "admission"];
     let yaml = |more: &str| {
         format!(
             "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\n\
                  bindings:\n- match: {{model: m}}\n  profile: default\n{more}"
         )
     };
-    let json = |more: &str| {
+    let json = |binding: &str, view: &str| {
         format!(
             "{{\"apiVersion\":\"smg.policy/v1\",\"profiles\":{{\"default\":{{\"pick\":\"random\"}}}},\
-                 \"bindings\":[{{\"match\":{{\"model\":\"m\"}},\"profile\":\"default\"{more}}}]}}"
+                 \"bindings\":[{{\"match\":{{\"model\":\"m\"}},\"profile\":\"default\"{binding}}}]{view}}}"
         )
     };
     // What a document reads as, once its check passed.
@@ -655,14 +647,19 @@ fn a_bindings_block_with_nothing_under_it_reads_as_the_key_left_out() {
         read
     };
     let left_out = checked(Format::Yaml, yaml(""));
-    assert_eq!(checked(Format::Json, json("")), left_out);
+    assert_eq!(checked(Format::Json, json("", "")), left_out);
     for block in BLOCKS {
         for bare in [format!("  {block}:\n"), format!("  {block}: ~\n")] {
             assert_eq!(checked(Format::Yaml, yaml(&bare)), left_out, "{block}");
         }
         let null = format!(",\"{block}\":null");
-        assert_eq!(checked(Format::Json, json(&null)), left_out, "{block}");
+        assert_eq!(checked(Format::Json, json(&null, "")), left_out, "{block}");
     }
+    for bare in ["view:\n  routing_key:\n", "view:\n  routing_key: ~\n"] {
+        assert_eq!(checked(Format::Yaml, yaml(bare)), left_out);
+    }
+    let null = json("", r#","view":{"routing_key":null}"#);
+    assert_eq!(checked(Format::Json, null), left_out);
 }
 
 /// A whole number past 64 bits reads as a fraction where one stands, as
@@ -711,6 +708,34 @@ fn a_fraction_of_a_limits_seconds_of_burst_is_refused_at_the_words_path() {
         refusal(Format::Json, json),
         format!("not a policy spec in json: {refused}")
     );
+}
+
+/// An admission's `share` takes a number above 0, at most 1, or the word
+/// `auto`. Another word is refused where the document is read, and so is
+/// a written 0, which would read as the word: in both forms, at the key's
+/// own path, and by what the key takes.
+#[test]
+fn a_share_that_is_no_part_and_no_auto_is_refused_at_the_keys_path() {
+    let takes = "expected a number above 0, at most 1, or the word `auto`";
+    for (share, read) in [("\"half\"", "string \"half\""), ("0", "integer `0`")] {
+        let refused = format!("admissions.held.share: invalid value: {read}, {takes}");
+        let yaml = format!(
+            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\n\
+             admissions:\n  held:\n    share: {share}\n    rate_limits:\n      \
+             - {{requests_per_minute: 600}}\n"
+        );
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"default":{{"pick":"random"}}}},"admissions":{{"held":{{"share":{share},"rate_limits":[{{"requests_per_minute":600}}]}}}}}}"#
+        );
+        assert_eq!(
+            refusal(Format::Yaml, yaml.as_bytes()),
+            format!("not a policy spec in yaml: {refused}")
+        );
+        assert_eq!(
+            refusal(Format::Json, json.as_bytes()),
+            format!("not a policy spec in json: {refused}")
+        );
+    }
 }
 
 /// One document in both forms, with `number` the weight of its one

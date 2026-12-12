@@ -12,7 +12,10 @@ use super::{
     side_shadows::{decode_again, shadowing, Seen},
     *,
 };
-use crate::{document::spec::Bounds, engine::in_process::with_shadow::tests::Rule};
+use crate::{
+    document::spec::{Bounds, ProfileNames},
+    engine::in_process::with_shadow::tests::Rule,
+};
 
 /// The fewest token ids of a prompt the document's first binding takes.
 const LONG: u32 = 4_096;
@@ -44,9 +47,10 @@ fn by_size(prefill: &str, decode: &str, prefills: usize, decodes: usize) -> Host
         min: Some(LONG),
         max: None,
     });
-    first
-        .profiles
-        .insert("prefill".to_owned(), "long".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut first.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "long".to_owned());
     document.bindings.insert(0, first);
     host_of(document, prefills, decodes)
 }
@@ -171,9 +175,10 @@ fn rests_by_size() -> [PolicySpec; 2] {
         min: Some(LONG),
         max: None,
     });
-    first
-        .profiles
-        .insert("prefill".to_owned(), "long".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut first.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "long".to_owned());
     sized.bindings.insert(0, first);
     [pair("round_robin"), sized]
 }

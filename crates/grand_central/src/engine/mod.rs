@@ -1,9 +1,9 @@
 //! The decision engine: the stages run over one request's candidate workers,
-//! what a decision reads (the view) and what it returns, and the engine that
-//! decides over the policy store. Behind the `in-process` feature,
-//! `InProcess` is the engine in a gateway's own process: it gives the
-//! gateway's own placement its pick over the gateway's worker objects, read
-//! in place.
+//! what a decision reads (the view) and what it returns, and the engine
+//! itself: the validated profiles and the ordered bindings over them.
+//! Behind the `in-process` feature, `InProcess` is the engine in a
+//! gateway's own process: it gives the gateway's own placement its pick
+//! over the gateway's worker objects, read in place.
 //!
 //! [`PromptHashes`] are the block hashes of a request's prompt, made under
 //! its [`HashSeeds`]. A caller writes them into the request facts of the
@@ -83,6 +83,10 @@ pub use in_process::policy_labels::{PolicyLabelHost, PolicyLabels};
 #[cfg(feature = "in-process")]
 pub use in_process::put_out::Preemptible;
 #[cfg(feature = "in-process")]
+pub use in_process::refusal::RefusalBlock;
+#[cfg(feature = "in-process")]
+pub(crate) use in_process::refusal::Refusals;
+#[cfg(feature = "in-process")]
 pub use in_process::request::issued::IssuedSession;
 #[cfg(feature = "in-process")]
 pub use in_process::request::RuleCell;
@@ -94,6 +98,8 @@ pub use in_process::request_hold::RequestHold;
 pub use in_process::start::WorkerData;
 #[cfg(feature = "in-process")]
 pub use in_process::unplaced::{Declined, GivenUp, Refusal, Turn, Unplaced};
+#[cfg(feature = "follower")]
+pub use in_process::{ByHost, WithoutController};
 #[cfg(feature = "in-process")]
 pub use in_process::{
     InProcess, LendsLists, SpecHandle, WorkerLists, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,

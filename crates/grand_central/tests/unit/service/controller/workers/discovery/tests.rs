@@ -19,8 +19,17 @@ use crate::{
         },
         elector::{ElectError, ElectionSettings, Elector},
     },
+    stages::registry::StageRegistry,
     store::{MemoryStore, Registrant, WorkerFacts, WorkerRow},
 };
+
+/// The `own_client` example's client of a made-up protocol, taken in as it
+/// stands: a host's own connector.
+#[path = "../../../../../../examples/own_client/client.rs"]
+pub(super) mod client;
+/// That example's worker, which speaks the made-up protocol alone.
+#[path = "../../../../../../examples/own_client/worker.rs"]
+mod worker;
 
 impl Discovery {
     /// A discovery over a host its case built, which hands that host a
@@ -256,6 +265,51 @@ async fn a_leading_controller_registers_what_its_source_names_and_removes_what_i
         gone.is_some(),
         "the worker the manifest dropped still stands"
     );
+    Ok(())
+}
+
+/// A controller bound with a host's connector registers what its source
+/// names through that connector ([`Controller::bind_dialing`]). The
+/// connector is the `own_client` example's, of a made-up protocol, and the
+/// worker speaks that protocol alone. A registration's dial, its question
+/// of the runtime and its read of the model all go through the client: the
+/// row stands with the model the worker said, and no line of another
+/// protocol reached the worker.
+#[tokio::test]
+async fn a_controller_bound_with_a_hosts_connector_registers_a_found_worker_through_it(
+) -> Result<(), Box<dyn Error>> {
+    let told = worker::Told::of("made-up", 0, 0);
+    let (address, _worker) = worker::serve(Arc::clone(&told)).await?;
+    let url = format!("grpc://{address}");
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish(&[url.as_str()])?;
+    let mut config = valid();
+    config.discovery = Some(DiscoverySettings::new(file.settings(), None, None)?);
+    let catalog = StageRegistry::builtin();
+    let controller = Controller::bind_dialing(config, catalog, Arc::new(client::Lines)).await?;
+    let workers = controller.workers();
+
+    let (stop, stopped) = oneshot::channel();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let passes = async {
+        let found = until(SERVED, || workers.read_row_under(&url)).await;
+        let _ = stop.send(());
+        found
+    };
+    let (served, found) = tokio::join!(serve, passes);
+    served?;
+    let row = found.expect("the leader registered the manifest's worker");
+    assert!(
+        matches!(&row.maker, Registrant::Provider(by) if by.provider() == "discovery"),
+        "{:?}",
+        row.maker
+    );
+    assert_eq!(row.facts.models, ["made-up"]);
+    let (health, model) = (told.asked("health"), told.asked("model"));
+    assert!(health >= 1 && model >= 1, "asked: {health} and {model}");
+    assert_eq!(told.asked_no_word(), 0, "a line of another protocol");
     Ok(())
 }
 

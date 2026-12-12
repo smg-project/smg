@@ -1,6 +1,6 @@
 [workspace]
 members = ["model_gateway", "model_gateway/test_harness", "crates/protocols", "crates/worker", "crates/service_discovery", "crates/response_template", "crates/symphony", "crates/workflow", "crates/tokenizer", "crates/auth", "crates/mcp",
-    "crates/external_router", "crates/kv_index", "crates/data_connector", "crates/multimodal", "crates/mm_rdma", "crates/wasm", "crates/mesh", "crates/grpc_client", "crates/engine_zmq_client", "crates/engine_zmq_adapter", "crates/engine_servicer", "bindings/python", "bindings/golang", "clients/rust", "clients/openapi-gen", "crates/mock_worker", "crates/gateway_perf", "crates/rl", "crates/grand_central", "examples/grand-central", "crates/gateway_api"]
+    "crates/external_router", "crates/kv_index", "crates/data_connector", "crates/multimodal", "crates/mm_rdma", "crates/wasm", "crates/mesh", "crates/grpc_client", "crates/engine_zmq_client", "crates/engine_zmq_adapter", "crates/engine_servicer", "bindings/python", "bindings/golang", "clients/rust", "clients/openapi-gen", "crates/mock_worker", "crates/gateway_perf", "crates/grand_central_perf", "crates/gateway_e2e", "crates/rl", "crates/grand_central", "examples/grand-central", "crates/gateway_api"]
 resolver = "2"
 
 [workspace.package]

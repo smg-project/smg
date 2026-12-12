@@ -2,6 +2,8 @@
 //! gateway's start checks it: the tenant keys and the priority ranges it
 //! takes, and each one it refuses, by field, value and reason.
 
+use smg_grand_central::document::{CanarySpec, ProfileNames};
+
 use super::*;
 
 /// A spec whose first binding matches by `matcher`, the fields of a JSON
@@ -13,7 +15,11 @@ fn matching(matcher: &str) -> PolicySpec {
             "bindings":[{{"match":{{"model":"*",{matcher}}},"profile":"p"}},
                         {{"match":{{"model":"*"}},"profile":"p"}}]}}"#
     );
-    serde_json::from_str(&text).expect("a policy spec")
+    let mut spec: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+    if let Some(tenant) = &spec.bindings[0].matcher.tenant {
+        spec.tenants.entry(tenant.clone()).or_default();
+    }
+    spec
 }
 
 /// A gateway's settings with its priority scheduler on or off, and its
@@ -127,7 +133,12 @@ fn canary_of(tenants: &str) -> PolicySpec {
             "bindings":[{{"match":{{"model":"*"}},"profile":"live",
                           "canary":{{"profile":"next","tenants":{tenants}}}}}]}}"#
     );
-    serde_json::from_str(&text).expect("a policy spec")
+    let mut spec: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+    let canary = spec.bindings[0].canary.as_ref().expect("a canary");
+    for tenant in &canary.tenants {
+        spec.tenants.entry(tenant.clone()).or_default();
+    }
+    spec
 }
 
 /// A canary by `tenants` is checked as a `match.tenant` is. Over this
@@ -186,8 +197,12 @@ fn decode_canary(mut spec: PolicySpec, by: &str) -> PolicySpec {
     let mut next = spec.profiles["decode"].clone();
     next.pick = "random".into();
     spec.profiles.insert("next".to_owned(), next);
-    let canary = format!(r#"{{"profiles":{{"decode":"next"}},{by}}}"#);
-    spec.bindings[0].canary = Some(serde_json::from_str(&canary).expect("a canary"));
+    let canary = format!(r#"{{"profile":{{"decode":"next"}},{by}}}"#);
+    let canary: CanarySpec = serde_json::from_str(&canary).expect("a canary");
+    for tenant in &canary.tenants {
+        spec.tenants.entry(tenant.clone()).or_default();
+    }
+    spec.bindings[0].canary = Some(canary);
     spec
 }
 
@@ -276,9 +291,10 @@ fn an_epd_canary_is_taken_by_a_share_a_header_or_tenant_keys() {
     // as under every other.
     let mut stray = by_keys;
     let canary = stray.bindings[0].canary.as_mut().expect("the canary");
-    canary
-        .profiles
-        .insert("decode".to_owned(), "nope".to_owned());
+    let ProfileNames::Sides(sides) = &mut canary.profile else {
+        panic!("a pair's canary names its profiles by side");
+    };
+    sides.insert("decode".to_owned(), "nope".to_owned());
     let answer = hosted(&config, &stray);
     assert!(
         matches!(answer, Err(SpecError::UnknownProfileAt { .. })),
@@ -375,9 +391,15 @@ fn a_pairs_plan_stands_beside_a_single_binding_that_matches_by_a_tenant() {
                 "bindings":[{{"match":{{"model":"chat-*","tenant":"auth:acme"}},"profile":"p"}},
                             {{"match":{{"model":"chat-*"}},"profile":"p"}},
                             {{"match":{{"model":"pair-*"{pairs}}},"plan":"pd-pair",
-                              "profiles":{{"prefill":"p","decode":"p"}}}}]}}"#
+                              "profile":{{"prefill":"p","decode":"p"}}}}]}}"#
         );
-        serde_json::from_str(&text).expect("a policy spec")
+        let mut spec: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+        for binding in &spec.bindings {
+            if let Some(tenant) = &binding.matcher.tenant {
+                spec.tenants.entry(tenant.clone()).or_default();
+            }
+        }
+        spec
     };
     let config = gateway(false, false);
     assert_eq!(hosted(&config, &spec("")), Ok(()));

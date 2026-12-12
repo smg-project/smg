@@ -342,19 +342,22 @@ async fn a_requests_own_snapshot_is_read_ahead_of_the_engines() {
 }
 
 /// An engine whose document reads no load report and no named signal, and
-/// none of whose stages keeps a report, keeps its host's channel and no
-/// snapshot of it: its draws look no report up, so its list never converts
-/// one.
+/// none of whose stages keeps a report, keeps its host's channel and the
+/// channel's newest snapshot, which nothing reads: its draws look no
+/// report up, so its list never converts one.
 #[tokio::test(start_paused = true)]
-async fn an_engine_whose_document_reads_no_report_keeps_no_snapshot() {
+async fn an_engine_whose_document_reads_no_report_reads_no_snapshot() {
     let engine = preset("random");
     let list = pool(32);
     let members = PublishedList::new(Arc::clone(&list));
     let (_feed, channel) = monitor(&reports(32, 2));
+    let newest = Arc::clone(&channel.borrow());
     engine.set_loads(channel);
     let task = running(&engine).await;
     assert!(engine.loads.feed.lock().1.is_some(), "the channel is kept");
-    assert!(engine.loads.newest().is_none(), "and no snapshot of it");
+    let kept = engine.loads.newest.load_full();
+    let kept = kept.expect("and its newest snapshot");
+    assert!(Arc::ptr_eq(&kept, &newest), "the one its host published");
     for seed in 0..256 {
         let _ = picked(&engine, &asks(seed, &members, None));
     }
@@ -364,34 +367,70 @@ async fn an_engine_whose_document_reads_no_report_keeps_no_snapshot() {
 }
 
 /// The channel a host handed once serves each document put in force
-/// later. Under a document that reads no report the task keeps no
-/// snapshot of it. Under a document that reads reports, put in force with
-/// no second hand-over, the task keeps the newest from its next upkeep on,
-/// and a decision picks by it. A document that reads none again lets the
-/// snapshot go.
+/// later. Under a document that reads no report the task keeps the
+/// channel's newest snapshot all the same, at the hand-over and at each
+/// publication, and nothing reads it. A document that reads reports, put
+/// in force with no second hand-over, finds the last of them at hand: a
+/// decision picks by it at once, with no upkeep between the document and
+/// the decision. A publication that the task has not told yet is read by
+/// no decision: the task tells it at its next step, and the decisions
+/// behind that read it. A document that reads none again leaves the task
+/// its snapshot.
 #[tokio::test(start_paused = true)]
 async fn a_channel_handed_once_serves_each_document_put_in_force_later() {
     let engine = preset("random");
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
-    let (_feed, channel) = monitor(&reports(4, 2));
+    let (feed, channel) = monitor(&reports(4, 2));
     engine.set_loads(channel);
     let task = running(&engine).await;
-    assert!(engine.loads.newest().is_none(), "none under the first");
+    assert!(engine.loads.newest().is_some(), "kept under the first");
 
+    // A publication under the document that reads none: the task takes it
+    // and keeps it, told to nobody.
+    feed.publish(&reports(4, 3));
+    settle().await;
+
+    // A publication that the task has not told yet, and then the document.
+    feed.publish(&reports(4, 1));
     let applied = engine.apply(stock("least_load", 2));
     applied.expect("a number above the standing one");
-    sleep(Duration::from_secs(1)).await;
     for seed in 0..32 {
         let place = picked(&engine, &asks(seed, &members, None));
-        assert_eq!(place, 2, "seed {seed}: the shortest queue handed once");
+        assert_eq!(place, 3, "seed {seed}: the snapshot the task kept last");
+    }
+    settle().await;
+    for seed in 0..32 {
+        let place = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(place, 1, "seed {seed}: the next one, behind its telling");
     }
 
     let applied = engine.apply(stock("random", 3));
     applied.expect("a number above the standing one");
     sleep(Duration::from_secs(1)).await;
-    assert!(engine.loads.newest().is_none(), "none under the third");
+    assert!(engine.loads.newest().is_some(), "kept under the third");
     task.abort();
+}
+
+/// An engine whose task was never spawned reads no report behind a
+/// document that starts to read them: nothing follows the channel its
+/// host handed, so no snapshot is kept at hand.
+#[tokio::test(start_paused = true)]
+async fn an_engine_with_no_task_reads_no_report_behind_a_document_that_reads_them() {
+    let engine = preset("random");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (_feed, channel) = monitor(&reports(4, 2));
+    engine.set_loads(channel);
+
+    let applied = engine.apply(stock("least_load", 2));
+    applied.expect("a number above the standing one");
+    assert!(engine.loads.newest().is_none(), "no snapshot is kept");
+    let mut unread = [0_u32; 4];
+    for seed in 0..64 {
+        unread[picked(&engine, &asks(seed, &members, None)) as usize] += 1;
+    }
+    assert!(unread.iter().all(|&picks| picks > 0), "{unread:?}");
 }
 
 /// The engine of a document that reads two named signals and no load

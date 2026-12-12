@@ -29,7 +29,7 @@ use smg_worker::{
 
 use super::{admitting, counted, pool, side, stock, Open};
 use crate::{
-    document::spec::{Admission, AppliedSpec, BindingAdmission, FilterSpec, PolicySpec},
+    document::spec::{Admission, AppliedSpec, FilterSpec, PolicySpec},
     engine::{
         framework::{AloneAsks, InTheWay, Place, ADMISSIONS},
         in_process::{
@@ -47,6 +47,7 @@ mod drawn;
 mod enforced;
 mod kinds;
 mod narrowed;
+mod refusal_block;
 mod trued;
 mod would_refuse;
 
@@ -60,7 +61,7 @@ fn limiting(mut document: PolicySpec, number: u64, limits: Value) -> PolicySpec 
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 
@@ -111,6 +112,21 @@ fn hosted(document: &PolicySpec) -> &'static InProcess {
 /// The engine of a document as `applied`, for the life of the process.
 fn hosted_as(applied: AppliedSpec) -> &'static InProcess {
     Box::leak(Box::new(InProcess::new(applied)))
+}
+
+/// The engine of the stock rotation under `limits`, each admission's
+/// `share` left out, in a host that states each request's tenant and band
+/// and the count of hosts.
+pub(super) fn among_hosts(limits: Value) -> &'static InProcess {
+    let document = limiting(stock("round_robin"), 1, limits);
+    let mut admissions = document.admissions.values();
+    assert!(admissions.all(Admission::share_is_auto), "a share left out");
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities()
+        .stating_hosts();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted_as(applied.expect("the document validates"))
 }
 
 /// What each limit of the admission `batch` counted under the document
@@ -957,7 +973,7 @@ fn capped_beside_a_load_limit() -> PolicySpec {
     });
     let capped: Admission = serde_json::from_value(capped).expect("a well-formed admission");
     document.admissions.insert("capped".to_owned(), capped);
-    document.bindings[0].admission = Some(BindingAdmission::Named("capped".to_owned()));
+    document.bindings[0].admission = Some("capped".to_owned());
     document
 }
 
@@ -1181,10 +1197,11 @@ fn a_page_shows_what_each_limit_counted() {
         let times = page.lines().filter(|line| **line == row).count();
         assert_eq!(times, 1, "{row}: {page}");
     }
-    // The limit's two, and the spec's two behind them.
-    assert_eq!(page.matches("# TYPE ").count(), 4, "{page}");
-    // The spec's two heads of two lines, its gauge's row and its two counts.
-    assert_eq!(page.lines().count(), 2 * 2 + 2 * 5 + 2 + 7, "{page}");
+    // The limit's two, then the count of hosts and the spec's two.
+    assert_eq!(page.matches("# TYPE ").count(), 5, "{page}");
+    // The count's head of two lines and its row, then the spec's two
+    // heads of two lines, its gauge's row and its two counts.
+    assert_eq!(page.lines().count(), 2 * 2 + 2 * 5 + 2 + 3 + 7, "{page}");
 }
 
 /// A ready worker at `place` of a case's list whose registration carries
@@ -1219,7 +1236,7 @@ fn labelled_picked(pick: &str, limits: &str) -> (&'static InProcess, Arc<[Arc<dy
           PICK}},
         "admissions":{"batch":{"rate_limits":[LIMITS]}},
         "bindings":[
-          {"match":{"model":"*","labels":["tier=gold"]},"profile":"gold",
+          {"match":{"model":"*"},"labels":["tier=gold"],"profile":"gold",
            "admission":"batch"}]}"#;
     let text = text.replace("PICK", pick).replace("LIMITS", limits);
     let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");

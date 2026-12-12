@@ -1,6 +1,5 @@
-//! The cases of an admission's load limits: each load limit's use and ceiling
-//! as the four events restate them, the latch, the judge of a request of a
-//! held band, and the counts.
+//! Admission load limits, covering use and ceiling after each of the four
+//! events, the latch, judgments for held bands and the counts.
 
 use std::{
     cell::RefCell,
@@ -36,8 +35,10 @@ use crate::{
 };
 
 mod charged;
+mod follows;
 mod limited;
 mod measure;
+mod ranks;
 mod reserved;
 mod shared;
 mod signals;
@@ -536,7 +537,7 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
         "one bound under a share"
     );
     assert_eq!(
-        stands("self.hold.own_bound(room, sent)"),
+        stands("self.own_bound(room, sent)"),
         2,
         "the booking and the look"
     );
@@ -741,7 +742,7 @@ fn a_later_engine_goes_on_from_the_counts_of_a_name_that_stands() {
 }
 
 /// An admission's tickets as a scrape reads them. Each end is counted
-/// under the ticket's band, and its wait in the first bucket whose bound
+/// under the request's band, and its wait in the first bucket whose bound
 /// it does not pass: a wait at a bound is under it, and one past the last
 /// bound is behind them all. A band the range can hold is told at zero. A
 /// band it cannot hold is told once a ticket of it was counted, so the

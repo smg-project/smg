@@ -387,11 +387,11 @@ impl NativeLoadsPath {
         }
     }
 
-    /// Where to probe this route on `worker`: its engine's address (a
-    /// dp-aware rank worker's URL carries the router's `@rank` suffix, which
-    /// is no part of the host).
+    /// Where to probe this route on `worker`: its HTTP dial base (the SNI
+    /// origin when a pinned TLS client dials an IP-hosted backend, else the
+    /// rank-free base URL without the router's `@rank` suffix).
     fn probe_url(self, worker: &Arc<dyn Worker>) -> String {
-        let base = worker.base_url();
+        let base = worker.http_base_url();
         match self {
             Self::Engine => Self::engine_url(base),
             // A gateway serves a whole fleet, so an unscoped `/loads` blends
@@ -1466,21 +1466,21 @@ impl<G: Generation> WorkerMonitor<G> {
                 });
             }
         }
-        // A worker polled because a rank's records went quiet (`fallback`)
-        // takes the poll's figures for the ranks that pushed nothing since
-        // the tick began. A rank that pushed since keeps the stream's row,
-        // in the report on file and in the report this poll publishes,
-        // whether the poll's answer names the rank or not.
+        // As on file, ranks that pushed since the poll began keep their
+        // rows even if the answer omitted them. The rest take the poll.
         for ((_, response), (newer, stream_sampled_at)) in engine.iter_mut().zip(kept) {
             let Some(load) = response.as_mut().filter(|load| !load.loads.is_empty()) else {
                 continue;
             };
-            // One sample instant per report, the earlier of the two: the
-            // carried rows keep their stream's, so the scorer releases
-            // no dispatch they never saw; the poll's own rows cost their
-            // in-flight dispatches once more until the next report, the
-            // safe side.
+            // The earlier instant keeps credit for sends the push missed,
+            // even if the polled rows count them again until the next report.
+            // Two polls can carry the same push, so date their own rows.
             load.sampled_at = Some(stream_sampled_at.map_or(read_at, |at| at.min(read_at)));
+            if stream_sampled_at.is_some() {
+                for row in &mut load.loads {
+                    row.sampled_at.get_or_insert(read_at);
+                }
+            }
             let polled_rows = load.loads.len();
             for row in newer {
                 if let Some(entry) = load
@@ -2569,7 +2569,7 @@ impl<G: Generation> WorkerMonitor<G> {
     async fn fetch_http_load_vllm(
         worker: &Arc<dyn Worker>,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
-        let url = format!("{}/metrics", worker.base_url());
+        let url = format!("{}/metrics", worker.http_base_url());
         let body = Self::authed_text(worker, &url).await?;
         scrape::vllm(&body)
             .map(Self::single_rank)
@@ -2582,7 +2582,7 @@ impl<G: Generation> WorkerMonitor<G> {
     async fn fetch_http_load_sglang(
         worker: &Arc<dyn Worker>,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
-        let url = format!("{}/metrics", worker.base_url());
+        let url = format!("{}/metrics", worker.http_base_url());
         let body = Self::authed_text(worker, &url).await?;
         scrape::sglang(&body)
             .map(Self::single_rank)
@@ -7632,6 +7632,39 @@ mod native_loads_tests {
         monitor.evict_worker_loads(&next);
         monitor.flush_pending_evictions();
         assert_eq!(reads(), (None, None), "a kept report ends with its worker");
+    }
+
+    #[test]
+    fn native_loads_probe_url_uses_http_base_url_when_sni_override_set() {
+        let plain: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("https://10.0.0.5:8443")
+                .model(ModelCard::new("llama"))
+                .build(),
+        );
+        assert_eq!(
+            NativeLoadsPath::Engine.probe_url(&plain),
+            "https://10.0.0.5:8443/v1/loads?include=core,disagg,queues,memory"
+        );
+        assert_eq!(
+            NativeLoadsPath::Gateway.probe_url(&plain),
+            "https://10.0.0.5:8443/loads?model=llama"
+        );
+
+        let sni_pinned: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("https://10.0.0.5:8443")
+                .http_request_base_url("https://vllm.ml.svc:8443")
+                .model(ModelCard::new("llama"))
+                .build(),
+        );
+        assert_eq!(sni_pinned.base_url(), "https://10.0.0.5:8443");
+        assert_eq!(
+            NativeLoadsPath::Engine.probe_url(&sni_pinned),
+            "https://vllm.ml.svc:8443/v1/loads?include=core,disagg,queues,memory"
+        );
+        assert_eq!(
+            NativeLoadsPath::Gateway.probe_url(&sni_pinned),
+            "https://vllm.ml.svc:8443/loads?model=llama"
+        );
     }
 }
 

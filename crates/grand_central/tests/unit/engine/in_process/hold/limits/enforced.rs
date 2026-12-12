@@ -290,7 +290,7 @@ async fn a_turn_behind_an_apply_that_renames_the_admission_is_charged_once() {
     next.generation = 2;
     let admission = next.admissions.remove("batch").expect("the admission");
     next.admissions.insert("bulk".to_owned(), admission);
-    next.bindings[0].admission = Some(BindingAdmission::Named("bulk".to_owned()));
+    next.bindings[0].admission = Some("bulk".to_owned());
     engine
         .apply(validated(&next))
         .expect("a number above the standing");
@@ -369,7 +369,7 @@ async fn a_ticket_that_waits_through_an_apply_that_renames_the_admission_is_char
     next.generation = 2;
     let admission = next.admissions.remove("batch").expect("the admission");
     next.admissions.insert("bulk".to_owned(), admission);
-    next.bindings[0].admission = Some(BindingAdmission::Named("bulk".to_owned()));
+    next.bindings[0].admission = Some("bulk".to_owned());
     engine
         .apply(validated(&next))
         .expect("a number above the standing");

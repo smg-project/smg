@@ -398,6 +398,8 @@ class RouterArgs:
     cb_timeout_duration_secs: int = 60
     cb_window_duration_secs: int = 120
     chat_template: str | None = None
+    # Check the policy_spec file as a start would, say the result, start nothing
+    check_policy_spec: bool = False
     # mTLS for worker communication: the client certificate and key (with ca_cert_paths)
     client_cert_path: str | None = None
     client_key_path: str | None = None
@@ -653,6 +655,8 @@ class RouterArgs:
     prefix_hash_balance_abs_threshold: int = 10
     prefix_hash_load_factor: float = 1.25
     prefix_token_count: int = 256
+    # Print the policy document that the routing settings mean, start nothing
+    print_policy_spec: bool = False
     # Priority-aware admission scheduler
     priority_scheduler_config: str | None = None
     priority_scheduler_default_max_class: str = "default"
@@ -760,6 +764,10 @@ class RouterArgs:
     tenant_rate_limit_enabled: bool = False
     # Opt-in per-tenant token usage Prometheus metrics for HTTP workers
     tenant_token_metrics_enabled: bool = False
+    # Inbound mTLS client certificate verification mode ("required" or "optional")
+    tls_client_auth: str | None = None
+    # CA certificate paths (PEM) for verifying inbound client TLS certificates (mTLS)
+    tls_client_ca_paths: list[str] = dataclasses.field(default_factory=list)
     # Tokenizer cache configuration
     tokenizer_cache_enable_l0: bool = False
     tokenizer_cache_enable_l1: bool = False
@@ -1121,6 +1129,28 @@ class RouterArgs:
                 " with them, unless the document switches its overload block off."
             ),
         )
+        if not use_router_prefix:
+            # The two switches answer and exit, under the Rust CLI's names. The
+            # serving command starts engine workers first, so it takes neither.
+            routing_group.add_argument(
+                "--print-policy-spec",
+                action="store_true",
+                default=RouterArgs.print_policy_spec,
+                help=(
+                    "Print the policy document that the routing options mean, then exit."
+                    " Nothing is started and no secret is read. Refused beside"
+                    " --policy-spec and --check-policy-spec."
+                ),
+            )
+            routing_group.add_argument(
+                "--check-policy-spec",
+                action="store_true",
+                default=RouterArgs.check_policy_spec,
+                help=(
+                    "Check the file of --policy-spec as a start of this command line"
+                    " would, say the result in one line, then exit. Nothing is started."
+                ),
+            )
         routing_group.add_argument(
             f"--{prefix}encode-policy",
             type=str,
@@ -1199,9 +1229,9 @@ class RouterArgs:
             type=float,
             default=RouterArgs.least_load_default_throughput,
             help=(
-                "Input throughput (tokens/s) for least_load prefill workers; fallback"
-                " output throughput for other workers when no candidate reports a live"
-                " rate."
+                "Throughput (tokens/s) used for least_load decode workers, and"
+                " fallback for prefill and regular workers when no candidate in"
+                " the pool reports a usable live rate."
                 " Shared across roles; separate prefill/decode values require"
                 " constructing RouterConfig programmatically in Rust."
             ),
@@ -2600,7 +2630,12 @@ class RouterArgs:
             default=False,
             help=(
                 "Enable the priority-aware admission scheduler. When unset (default),"
-                " the legacy concurrency-limit middleware stays wired."
+                " the legacy concurrency-limit middleware stays wired. Refused together"
+                " with --grand-central on, where no --policy-spec and no"
+                " --grand-central-address is given and the flags make a pair wait: a"
+                " prefill cap (a pair mode, or --enable-igw), or the decode admission"
+                " (a pair over gRPC or ZMQ, or --enable-igw; not with"
+                " --disable-pd-admission, nor with --pd-admission-wait-secs 0)."
             ),
         )
         scheduler_group.add_argument(
@@ -3254,6 +3289,28 @@ class RouterArgs:
             default=None,
             help="Path to server TLS private key (PEM format)",
         )
+        tls_group.add_argument(
+            f"--{prefix}tls-client-ca-paths",
+            type=str,
+            nargs="+",
+            action="extend",
+            default=[],
+            help=(
+                "Path(s) to CA certificate(s) (PEM format) for verifying inbound client TLS"
+                " certificates (mTLS). Can specify multiple CAs. Requires --tls-cert-path and"
+                " --tls-key-path."
+            ),
+        )
+        tls_group.add_argument(
+            f"--{prefix}tls-client-auth",
+            type=str,
+            choices=["required", "optional"],
+            default=None,
+            help=(
+                "Inbound client certificate verification mode when --tls-client-ca-paths is set:"
+                " required (default when CAs are given) or optional."
+            ),
+        )
 
         # Tracing configuration
         trace_group.add_argument(
@@ -3604,6 +3661,23 @@ class RouterArgs:
         args_dict["jwt_role_mapping"] = cls._parse_jwt_role_mapping(
             cli_args_dict.get(f"{prefix}jwt_role_mapping", [])
         )
+
+        if args_dict.get("print_policy_spec"):
+            # The print reads the routing part of the line and no secret, as
+            # the Rust CLI's print does: no flag of one, no environment and no
+            # file. What the loop above copied of a secret is taken out again.
+            for sources in (
+                _API_KEY_SOURCES,
+                _TENANT_API_KEYS_SOURCES,
+                _CONTROL_PLANE_API_KEYS_SOURCES,
+                _POSTGRES_DB_URL_SOURCES,
+                _REDIS_URL_SOURCES,
+            ):
+                for flag in (sources.flag, sources.file_flag):
+                    args_dict.pop(flag.lstrip("-").replace("-", "_"), None)
+            # The history store is no part of routing, and its URL was taken out.
+            args_dict.pop("history_backend", None)
+            return cls(**args_dict)
 
         # The secrets the environment or a file may give in a flag's place:
         # the shared key, the per-tenant keys and the store URLs. They are

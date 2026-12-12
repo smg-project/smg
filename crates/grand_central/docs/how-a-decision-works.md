@@ -29,7 +29,9 @@ The rest of the page names each step and its rules.
 
 A *binding* is a rule that says which requests use which profile.
 Grand Central reads the bindings in order, and the first one that matches decides.
-A binding can match on the model, the phase, the prompt's size, its estimated uncached tokens, a header, the tenant and the priority.
+A binding can match on the model, the prompt's size, its estimated uncached tokens, a header, the tenant and the priority.
+A single request passes over a binding of `pd-pair` or `epd`.
+
 A request that no binding takes is refused.
 A spec with one profile and no bindings sends every request that one worker answers alone to that profile, whatever its model.
 
@@ -61,8 +63,8 @@ The binding's *plan* says which kinds of worker one decision chooses:
 | Plan | What one decision picks | The profiles the binding names |
 |---|---|---|
 | `single` (the default) | One worker, with alternates. | `profile` |
-| `pd-pair` | A prefill worker and a decode worker that can pair. | `profiles.prefill` and `profiles.decode` |
-| `epd` | A prefill-decode pair, then an encode worker for each encode item. | `profiles.encode`, `profiles.prefill` and `profiles.decode` |
+| `pd-pair` | A prefill worker and a decode worker that can pair. | `profile.prefill` and `profile.decode` |
+| `epd` | A prefill-decode pair, then an encode worker for each encode item. | `profile.encode`, `profile.prefill` and `profile.decode` |
 
 A *prefill* worker reads the prompt, and a *decode* worker writes the answer from it.
 An *encode* worker turns an image or other media item into input for the prefill.
@@ -106,7 +108,7 @@ The five built-in filters:
 
 A worker is *overloaded* when its queue reaches 8 requests or its KV-cache use reaches 0.8.
 Those are the defaults; a worker's registration can set others.
-A request with a routing key can keep its key's worker while that worker is overloaded, even beside free workers: [the conditions](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
+While a binding steers, [`session_key_keeps_overloaded_owner: true`](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) lets a session stay on its overloaded ring owner even beside free workers.
 A *circuit breaker* is a switch that repeated failures open on a worker, and `healthy` keeps that worker out while it is open.
 
 ## The three outcomes
@@ -134,7 +136,7 @@ The gateway's answers:
 - A placed request that a queue with `can_preempt` puts out ahead of its answer's head answers 503 `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
   An answer put out behind its 200 head ends there with no data frame: a stream ends with no event, and no header marks it.
 - A request over a rate limit answers 429 `policy_rate_limit_exceeded`, with `Retry-After`.
-  A request that asks more than a whole budget gets no `Retry-After`: no retry helps it.
+  A request that asks more than its limit states gets no `Retry-After`: no retry helps it.
 - A request that names a profile its binding cannot take answers 400 `unknown_policy_profile`.
 - A request that no binding takes answers 501 `no_policy_plan_for_model`.
 - At shutdown, every held request answers 503 `server_shutting_down`.

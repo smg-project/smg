@@ -125,6 +125,21 @@ pub trait WorkerJobs: Send + Sync {
         asker: WorkerJobAsker,
     ) -> Result<bool, String>;
 
+    /// Same as [`Self::add_worker`], additionally carrying the expected
+    /// `BackendTlsPolicyConfig` BLAKE3 digest for an `https://`
+    /// `InferencePool` worker outside [`WorkerSpec`] so a queued registration
+    /// never probes or commits with a different policy than the one stamped
+    /// into its discovery spec hash.
+    async fn add_worker_with_pool_tls_digest(
+        &self,
+        spec: WorkerSpec,
+        mode: WorkerRegistrationMode,
+        asker: WorkerJobAsker,
+        _expected_pool_tls_digest: Option<[u8; 32]>,
+    ) -> Result<bool, String> {
+        self.add_worker(spec, mode, asker).await
+    }
+
     /// Whether the host's record of the address `url`, as written, shows a
     /// job in flight. The queue keeps one record per address. It writes the
     /// record for a registration or a label re-read at the claim and a plain
@@ -146,6 +161,10 @@ pub enum WorkerJob {
         spec: Box<WorkerSpec>,
         mode: WorkerRegistrationMode,
         asker: WorkerJobAsker,
+        /// Optional expected `BackendTlsPolicyConfig` digest bound to a
+        /// discovery-queued `https://` `InferencePool` registration (kept
+        /// process-local and outside [`WorkerSpec`]).
+        expected_pool_tls_digest: Option<[u8; 32]>,
     },
     Update {
         url: String,
@@ -277,10 +296,22 @@ where
         mode: WorkerRegistrationMode,
         asker: WorkerJobAsker,
     ) -> Result<bool, String> {
+        self.add_worker_with_pool_tls_digest(spec, mode, asker, None)
+            .await
+    }
+
+    async fn add_worker_with_pool_tls_digest(
+        &self,
+        spec: WorkerSpec,
+        mode: WorkerRegistrationMode,
+        asker: WorkerJobAsker,
+        expected_pool_tls_digest: Option<[u8; 32]>,
+    ) -> Result<bool, String> {
         let job = WorkerJob::Add {
             spec: Box::new(spec),
             mode,
             asker,
+            expected_pool_tls_digest,
         };
         self.submit_unless_registering(job.into()).await
     }

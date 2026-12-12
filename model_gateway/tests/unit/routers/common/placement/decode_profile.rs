@@ -2,7 +2,7 @@
 //! spec whose `pd-pair` bindings name a decode profile each, taken by the
 //! gateway's own check and placed by its one pair selection.
 
-use smg_grand_central::document::{DecodePick, PolicySpec};
+use smg_grand_central::document::{DecodePick, PolicySpec, ProfileNames};
 use smg_worker::identity::basic::WorkerType;
 
 use super::{
@@ -36,8 +36,10 @@ fn a_fact_of_the_request_chooses_a_pairs_decode_profile() {
     let mut long = document.bindings[0].clone();
     let sized = serde_json::json!({"min": 8});
     long.matcher.prompt_tokens = serde_json::from_value(sized).expect("a size's bounds");
-    long.profiles
-        .insert("decode".to_owned(), "turned".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+        panic!("a pair binding names its profiles by side");
+    };
+    sides.insert("decode".to_owned(), "turned".to_owned());
     document.bindings.insert(0, long);
     let policies = supplied_with(&document, true);
     let settings = RouterConfig::default();

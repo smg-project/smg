@@ -168,6 +168,7 @@ const REDACTED: &[&str] = &[
     "redis",
     "oracle",
     "ca_certificates",
+    "server_client_tls",
 ];
 
 /// The keys in force, as the view names them: the shared key by its
@@ -277,6 +278,13 @@ pub(crate) fn redacted(config: &RouterConfig, keys: &KeysInForce) -> serde_json:
             "redis" => with_masked_url(value, "url"),
             "oracle" => without(value, "password"),
             "ca_certificates" => json!(config.ca_certificates.len()),
+            "server_client_tls" => match config.server_client_tls.as_deref() {
+                Some(client_tls) => json!({
+                    "ca_certs": client_tls.ca_certs.len(),
+                    "auth_mode": config.effective_server_client_auth(),
+                }),
+                None => Value::Null,
+            },
             plain if PLAIN.contains(&plain) => value,
             _ => continue,
         };

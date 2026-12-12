@@ -212,9 +212,8 @@ fn keyed(group: &mut BenchmarkGroup<'_, WallTime>) {
 
     let mut spec = PolicySpec::preset("manual").expect("the preset");
     let rule = spec
-        .bindings
-        .first_mut()
-        .and_then(|binding| binding.sessions.as_mut())
+        .sessions
+        .get_mut("manual")
         .expect("the preset's sessions rule");
     rule.ttl_s = 1;
     rule.sweep_s = 1;
@@ -240,8 +239,9 @@ fn keyed(group: &mut BenchmarkGroup<'_, WallTime>) {
 }
 
 /// A full document of this build's stages, the size of the largest
-/// acceptance-corpus item: the view, two index entries, three profiles,
-/// the plan rules and two bindings with their overload defaults.
+/// acceptance-corpus item, less its pair binding: the view, two index
+/// entries, three profiles, the plan rules and the binding of every other
+/// model with its overload default. [`spec_document`] adds the pair's.
 const SPEC_DOCUMENT: &str = r#"{
   "apiVersion": "smg.policy/v1",
   "generation": 4,
@@ -254,19 +254,38 @@ const SPEC_DOCUMENT: &str = r#"{
   },
   "plans": { "pd-pair": { "pairing": "strict" } },
   "bindings": [
-    { "match": { "model": "pd/*", "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "prefill", "decode": "decode" },
-      "overload": { "enabled": true, "shed_when_all_vetoed": true } },
-    { "match": { "model": "*" }, "profile": "default", "overload": { "enabled": false }, "admission": { "enabled": false } }
+    { "match": { "model": "*" }, "profile": "default", "overload": { "enabled": false } }
   ]
 }"#;
 
+/// [`SPEC_DOCUMENT`] with a pair binding ahead of its own, as this build
+/// writes one: the pair preset's binding for the models under `pd/`, over
+/// the document's own `prefill` and `decode` profiles. The two sides of
+/// the pull-request gate may read other layouts of a pair's binding, and
+/// each side times the document in its own.
+fn spec_document() -> String {
+    let mut spec: PolicySpec = serde_json::from_str(SPEC_DOCUMENT).expect("the document parses");
+    let pair = PolicySpec::pair_presets("least_load", "least_load").expect("the pair presets");
+    let mut pair = pair
+        .bindings
+        .into_iter()
+        .next()
+        .expect("the pair's binding");
+    "pd/*".clone_into(&mut pair.matcher.model);
+    pair.overload = serde_json::from_str(r#"{ "enabled": true, "shed_when_all_vetoed": true }"#)
+        .expect("the pair's overload block");
+    spec.bindings.insert(0, pair);
+    serde_json::to_string_pretty(&spec).expect("the document's text")
+}
+
 fn spec_parse_validate(c: &mut Criterion) {
+    let document = spec_document();
     let mut group = c.benchmark_group("engine/spec");
-    group.throughput(Throughput::Bytes(SPEC_DOCUMENT.len() as u64));
+    group.throughput(Throughput::Bytes(document.len() as u64));
     group.bench_function("parse_validate", |b| {
         b.iter(|| {
             let spec: PolicySpec =
-                serde_json::from_str(black_box(SPEC_DOCUMENT)).expect("the document parses");
+                serde_json::from_str(black_box(&document)).expect("the document parses");
             spec.validate().expect("the document validates")
         });
     });

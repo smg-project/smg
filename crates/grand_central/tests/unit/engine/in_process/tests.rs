@@ -130,7 +130,7 @@ fn a_place_is_found_by_its_model_and_phase() {
         .remove("round_robin")
         .expect("the preset's profile");
     document.profiles.insert("anything".to_string(), profile);
-    document.bindings[0].profile = Some("anything".to_string());
+    document.bindings[0].profile = Some("anything".into());
     document.bindings[0].matcher.model = "served-*".to_string();
     let engine = engine_of(&document);
     assert!(matches!(
@@ -223,11 +223,15 @@ fn a_pairs_side_is_picked_alone_at_its_own_place_only() {
         engine.spec().place_for(MODEL, Phase::Decode),
         Place::Alone(_)
     ));
-    // The pair plan has no side for a single request, and none for an
-    // encode one: a binding names the model, so the place is not
-    // unbound.
-    assert_eq!(engine.spec().place_for(MODEL, Phase::Single), Place::NoSide);
-    assert_eq!(engine.spec().place_for(MODEL, Phase::Encode), Place::NoSide);
+    // Single and encode requests pass over the pair binding.
+    assert_eq!(
+        engine.spec().place_for(MODEL, Phase::Single),
+        Place::Unbound
+    );
+    assert_eq!(
+        engine.spec().place_for(MODEL, Phase::Encode),
+        Place::Unbound
+    );
 
     for (filter, own) in [
         ("has-capacity", Phase::Prefill),

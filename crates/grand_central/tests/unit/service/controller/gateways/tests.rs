@@ -19,8 +19,10 @@ use crate::{
     },
     store::{GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord},
     tracking::lease::{Lease, LeaseId},
-    worker_host::SentTrees,
+    worker_host::{KvTables, SentTrees},
 };
+
+mod block_sizes;
 
 impl SessionPlace {
     /// The session ended at `now`, where a case names the instant.
@@ -34,6 +36,12 @@ impl Gateways {
     /// The trees whose pass the table's sweep runs, where it keeps any.
     pub(in crate::service::controller) fn kept_trees(&self) -> Option<&Arc<SentTrees>> {
         self.trees.as_ref()
+    }
+
+    /// The KV tables whose block sizes the table's sweep reads, where it
+    /// was handed any.
+    pub(in crate::service::controller) fn read_tables(&self) -> Option<&Arc<KvTables>> {
+        self.sizes.as_ref()
     }
 
     /// The ceiling of rows.
@@ -787,7 +795,7 @@ async fn the_sweeps_task_ends_the_absence_of_a_key_that_stays_away() {
     // rules: one second.
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the preset's rule");
     (rule.ttl_s, rule.sweep_s) = (1, 1);
     let spec = AppliedSpec::validate(&document).expect("the document validates");
@@ -1665,4 +1673,140 @@ fn the_hold_of_the_tables_lock_by_a_snapshot_measured() {
             .expect("stdout");
         }
     }
+}
+
+/// Whether a pass of the sweep told the sessions since `counts` was read
+/// last: the read marks it seen.
+fn told(counts: &mut watch::Receiver<u64>) -> bool {
+    let told = counts.has_changed().expect("the table stands");
+    counts.mark_unchanged();
+    told
+}
+
+/// The count of hosts that the page of `store`'s engine shows as stated
+/// to it, and 0 where it shows none: the page a controller's scrape reads.
+fn hosts_shown(store: &MemoryStore) -> u64 {
+    let mut page = String::new();
+    store.with_snapshot(|world| world.applied().render_series(&mut page));
+    let shown = page
+        .lines()
+        .find_map(|line| line.strip_prefix("smg_policy_hosts "));
+    shown.map_or(0, |count| count.parse().expect("a count"))
+}
+
+/// The table states how many gateways are present, and none for one grace
+/// period behind a take: the count that the leader before told stands with
+/// each gateway meanwhile. A `Welcome` moves the count where it is read,
+/// and the sessions are told at the sweep's next pass, once. A pass that
+/// finds the count as it stood tells nobody. A gateway whose session ended
+/// counts until the sweep lets it go, and its next `Hello` counts it again.
+#[test]
+fn the_table_states_its_count_from_one_grace_period_behind_a_take() {
+    let (_elector, _store, gateways, t0) = leading(GRACE);
+    let mut counts = gateways.counts();
+    assert_eq!(gateways.stated(), 0, "no read of the fence yet");
+
+    // Two gateways come inside the period behind the take.
+    let gone = welcomed(&gateways, A, "gateway-a", TERM, t0);
+    let _b = welcomed(&gateways, B, "gateway-b", TERM, t0 + MS);
+    assert_eq!(gateways.sweep(t0 + GRACE - MS), 0);
+    assert_eq!((gateways.stated(), told(&mut counts)), (0, false));
+
+    // The period's end: the pass states the rows, and tells the sessions.
+    assert_eq!(gateways.sweep(t0 + GRACE), 0);
+    assert_eq!((gateways.stated(), told(&mut counts)), (2, true));
+
+    let later = t0 + GRACE + MS;
+    let _c = welcomed(&gateways, C, "gateway-c", TERM, later);
+    assert_eq!((gateways.stated(), told(&mut counts)), (3, false));
+    assert_eq!(gateways.sweep(later), 0);
+    assert_eq!((gateways.stated(), told(&mut counts)), (3, true));
+    assert_eq!(gateways.sweep(later + MS), 0);
+    assert_eq!(
+        (gateways.stated(), told(&mut counts)),
+        (3, false),
+        "the count as it stood"
+    );
+
+    gone.end(later);
+    assert_eq!(gateways.sweep(later + GRACE - MS), 0);
+    assert_eq!((gateways.stated(), told(&mut counts)), (3, false));
+    assert_eq!(gateways.sweep(later + GRACE), 1);
+    assert_eq!((gateways.stated(), told(&mut counts)), (2, true));
+    let _a = welcomed(&gateways, A, "gateway-a", TERM, later + GRACE);
+    assert_eq!(gateways.stated(), 3);
+}
+
+/// A replica states no count from the read that finds its fence closed.
+/// Its next take states none for one grace period again, and the rows
+/// that stand count from there.
+#[test]
+fn a_closed_fence_states_no_count_and_a_take_states_none_for_one_period() {
+    let (mut elector, _store, gateways, t0) = leading(GRACE);
+    let _a = welcomed(&gateways, A, "gateway-a", TERM, t0);
+    let _b = welcomed(&gateways, B, "gateway-b", TERM, t0);
+    assert_eq!(gateways.sweep(t0 + GRACE), 0);
+    assert_eq!(gateways.stated(), 2);
+
+    assert!(elector.release().expect("the release"));
+    assert_eq!(gateways.sweep(t0 + GRACE + MS), 0);
+    assert_eq!(gateways.stated(), 0, "nobody leads here");
+
+    let retaken = t0 + 3 * GRACE;
+    assert_eq!(
+        elector.tick(retaken).expect("the take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    assert_eq!(gateways.sweep(retaken), 0);
+    assert_eq!(gateways.sweep(retaken + GRACE - MS), 0);
+    assert_eq!(gateways.stated(), 0, "inside the period behind the take");
+    assert_eq!(gateways.sweep(retaken + GRACE), 0);
+    assert_eq!(gateways.stated(), 2, "the sessions that stand");
+}
+
+/// The take's rule holds at whichever read of the table finds the take
+/// first. A gateway's presence asked right behind a take under a later
+/// term states no count from that read, with no pass and no `Hello`
+/// between: a frame made there states none.
+#[test]
+fn a_take_that_a_presence_reads_first_states_no_count_from_that_read() {
+    let (mut elector, _store, gateways, t0) = leading(GRACE);
+    let _a = welcomed(&gateways, A, "gateway-a", TERM, t0);
+    assert_eq!(gateways.sweep(t0 + GRACE), 0);
+    assert_eq!(gateways.stated(), 1);
+
+    // The lease is given up and taken again with no read of the table
+    // between: the table was last read under the earlier term.
+    assert!(elector.release().expect("the release"));
+    let retaken = t0 + 3 * GRACE;
+    assert_eq!(
+        elector.tick(retaken).expect("the take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    assert_eq!(gateways.stated(), 1, "no read behind the take yet");
+    assert!(gateways.presence(A, retaken).is_some());
+    assert_eq!(gateways.stated(), 0, "the first read behind the take");
+}
+
+/// A pass that tells the sessions a count states it to the engine of the
+/// replica's store too, whose page shows it. No count is stated to that
+/// engine while the table states none: its page keeps the last one.
+#[test]
+fn a_pass_states_the_count_it_tells_to_the_engine_of_the_replicas_store() {
+    let (mut elector, store, gateways, t0) = leading(GRACE);
+    let _a = welcomed(&gateways, A, "gateway-a", TERM, t0);
+    let _b = welcomed(&gateways, B, "gateway-b", TERM, t0);
+    assert_eq!(gateways.sweep(t0 + GRACE - MS), 0);
+    assert_eq!(hosts_shown(&store), 0, "no count is stated yet");
+    assert_eq!(gateways.sweep(t0 + GRACE), 0);
+    assert_eq!(hosts_shown(&store), 2);
+
+    let _c = welcomed(&gateways, C, "gateway-c", TERM, t0 + GRACE);
+    assert_eq!(hosts_shown(&store), 2, "at the pass, as the sessions are");
+    assert_eq!(gateways.sweep(t0 + GRACE + MS), 0);
+    assert_eq!(hosts_shown(&store), 3);
+
+    assert!(elector.release().expect("the release"));
+    assert_eq!(gateways.sweep(t0 + GRACE + 2 * MS), 0);
+    assert_eq!((gateways.stated(), hosts_shown(&store)), (0, 3));
 }

@@ -1120,15 +1120,12 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
 /// that takes every other request.
 fn matching_the_tenant(tenant: &str) -> String {
     format!(
-        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\nbindings:\n- match: {{tenant: \"{tenant}\"}}\n  profile: default\n- match: {{model: \"*\"}}\n  profile: default\n"
+        "apiVersion: smg.policy/v1\ntenants: {{ \"{tenant}\": {{}} }}\n\
+         profiles:\n  default:\n    filter: [healthy]\n    pick: random\n\
+         bindings:\n- match: {{tenant: \"{tenant}\"}}\n  profile: default\n\
+         - match: {{model: \"*\"}}\n  profile: default\n"
     )
 }
-
-/// A spec whose first binding is scoped to the decode phase and names a
-/// shadow by one profile, with a binding behind it that takes every
-/// request. A gateway asks a single request at the `single` phase alone, so
-/// it would load that shadow and never run it.
-const SHADOW_OUTSIDE_THE_SINGLE_PHASE: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n  beside:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {model: \"*\", phase: [decode]}\n  profile: default\n  shadow: beside\n- match: {model: \"*\"}\n  profile: default\n";
 
 /// A pushed spec is checked over the table the start checks its own spec
 /// over (`RouterConfig::stage_table`). So a spec that matches by a tenant
@@ -1138,10 +1135,6 @@ const SHADOW_OUTSIDE_THE_SINGLE_PHASE: &str = "apiVersion: smg.policy/v1\nprofil
 /// resolves to is refused as a start refuses it, by what the table says of
 /// a caller. The controller holds the gateway's words, and the spec before
 /// stands. The answer is one over the stock table and over a host's own.
-///
-/// A spec whose shadow by one profile stands outside the `single` phase is
-/// refused the same, in the words a start refuses it by: the check over the
-/// table says them at a push too.
 ///
 /// A judge the host's table brought stays ahead of what the gateway's table
 /// says: a pushed spec it refuses is refused in the host's words, and the
@@ -1233,22 +1226,6 @@ async fn a_push_meets_the_starts_check(own: Option<StageRegistry>, judged: bool)
         assert_eq!(
             refusal,
             "bindings[0].match.tenant = header:acme is not a key any request resolves to while tenant_resolution.trust_tenant_header is off: trust the header, or name an `auth:` key, an `ip:` key or `anonymous`"
-        );
-        assert_eq!(in_force(&app), standing);
-
-        // A shadow by one profile outside the `single` phase: this gateway
-        // would load it and never run it. Its start refuses such a spec,
-        // and the check over its table refuses the push in the same words.
-        std::fs::write(file.path(), SHADOW_OUTSIDE_THE_SINGLE_PHASE)
-            .expect("the spec with the shadow is written");
-        let shadows = |acks: &[GatewayAckRow]| match acks {
-            [row] if !row.accepted && row.error.contains("shadow") => Some(row.error.clone()),
-            _ => None,
-        };
-        let refusal = acks_the_controller_holds(control, "the shadow's refusal", shadows).await;
-        assert_eq!(
-            refusal,
-            "bindings[0].shadow: a shadow outside the single phase is not in this build"
         );
         assert_eq!(in_force(&app), standing);
 
@@ -1501,7 +1478,10 @@ fn spec_of(pairing: Option<&str>, pair_sheds: Option<bool>, single_sheds: Option
         })
     };
     format!(
-        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy, not-overloaded]\n    pick: random\n{plans}bindings:\n  - match: {{ model: \"*\", phase: [prefill, decode] }}\n    plan: pd-pair\n    profiles: {{ prefill: default, decode: default }}\n{}  - match: {{ model: \"*\" }}\n    profile: default\n{}",
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy, not-overloaded]\
+         \n    pick: random\n{plans}bindings:\n  - match: {{ model: \"*\" }}\n    plan: pd-pair\
+         \n    profile: {{ prefill: default, decode: default }}\n\
+         {}  - match: {{ model: \"*\" }}\n    profile: default\n{}",
         block(pair_sheds),
         block(single_sheds),
     )
@@ -3239,6 +3219,7 @@ async fn kept_stating(app: &AppContext, stated: Stated) -> placement::Placed {
 /// resolves no request to such a key, and refuses the spec by that binding.
 fn bound_by_a_header_key(spec: PolicySpec) -> PolicySpec {
     let mut text = serde_json::to_value(spec).expect("the spec's text");
+    text["tenants"]["header:team-a"] = serde_json::json!({});
     let bindings = text["bindings"].as_array_mut();
     let bindings = bindings.expect("the spec's bindings");
     let mut first = bindings[0].clone();
@@ -3486,9 +3467,9 @@ fn reserving_spec() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
     batch["load_limits"][0]["capacity_per_worker"] = 2.into();
-    let under = serde_json::json!({ "priority": { "max": -1 }, "size": 1, "timeout_ms": 60_000 });
+    let under = serde_json::json!({ "priority": -1, "size": 1, "timeout_ms": 60_000 });
     let own = serde_json::json!({
-        "priority": { "min": 0, "max": 0 },
+        "priority": 0,
         "size": 1,
         "timeout_ms": 60_000,
         "reserved_share": 0.5,
@@ -4204,7 +4185,7 @@ const HOLDS_BY_A_REPORT: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "admissions":{"batch":{
         "load_limits":[{"used":{"load.queued":1,"sent.requests":1},"capacity_per_worker":4}],
         "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
-            "queues":[{"priority":{"max":0},"size":1,"timeout_ms":300}]}}},
+            "queues":[{"priority":0,"size":1,"timeout_ms":300}]}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
 
 /// With no answer of its controller, a gateway places no request of a
@@ -4338,8 +4319,8 @@ async fn a_controllers_shed_is_the_requests_answer() {
 
 /// A spec that reads the worker a request names, by its number, from the
 /// header `x-smg-target-worker`. Its one profile scores by the hash ring,
-/// as a binding with a target entry asks.
-const READS_THE_NAMED_WORKER: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    score: [consistent-hash]\n    pick: best\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  routing_key:\n    sources:\n    - header: x-smg-routing-key\n    - header: x-smg-target-worker\n      target: true\n";
+/// and the view names the target header.
+const READS_THE_NAMED_WORKER: &str = "apiVersion: smg.policy/v1\nview:\n  routing_key:\n    sources:\n    - header: x-smg-routing-key\n    - header: x-smg-target-worker\n      target: true\nprofiles:\n  default:\n    filter: [healthy]\n    score: [consistent-hash]\n    pick: best\nbindings:\n- match: {model: \"*\"}\n  profile: default\n";
 
 /// A request whose named worker cannot take it is answered under a
 /// controller as it is in process. The spec sheds a request whose number
@@ -4449,11 +4430,11 @@ async fn a_request_whose_named_worker_cannot_take_it_is_answered_as_in_process()
     served.expect("the controller stops clean");
 }
 
-/// A spec that states a sessions rule beside a match on a fact of the
+/// A binding names its sessions rule beside a match on a fact of the
 /// request, the prompt's size. A long prompt's rule reads `x-talk`, and
 /// every other request's reads `x-chat`. Neither rule has a cap, and the
 /// one profile takes turns.
-const KEYS_BY_BINDING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk, x-chat]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {prompt_tokens: {min: 8}}\n  profile: default\n  sessions: {sticky_header: x-talk, inflight_cap: 65535}\n- profile: default\n  sessions: {sticky_header: x-chat, inflight_cap: 65535}\n";
+const KEYS_BY_BINDING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk, x-chat]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nsessions:\n  long: {sticky_header: x-talk, inflight_cap: 65535}\n  short: {sticky_header: x-chat, inflight_cap: 65535}\nbindings:\n- match: {prompt_tokens: {min: 8}}\n  profile: default\n  sessions: long\n- profile: default\n  sessions: short\n";
 
 /// The regular HTTP router of a gateway under a controller, beside the two
 /// workers its controller was told and the selection series as the case's
@@ -4666,7 +4647,7 @@ async fn a_session_keeps_its_worker_under_a_rule_beside_a_match_on_the_request()
 /// A spec whose one profile is the plain hash ring. A request's routing
 /// key is the value of its `x-smg-routing-key` header, and the ring places
 /// the request by where that text stands on it.
-const KEYED_BY_THE_RING: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    score: [consistent-hash]\n    pick: best\nbindings:\n- match: {model: sample-model}\n  profile: default\n  routing_key: {sources: [{header: x-smg-routing-key}]}\n";
+const KEYED_BY_THE_RING: &str = "apiVersion: smg.policy/v1\nview:\n  routing_key: {sources: [{header: x-smg-routing-key}]}\nprofiles:\n  default:\n    filter: [healthy]\n    score: [consistent-hash]\n    pick: best\nbindings:\n- match: {model: sample-model}\n  profile: default\n";
 
 /// A routing key has one worker in a gateway's own process and under its
 /// controller. The controller's spec places a request by the plain hash
@@ -5267,7 +5248,9 @@ async fn the_gateways_off_switch_reaches_a_followed_workers_breaker() {
 /// any other caller is bound to nothing.
 pub(crate) fn binding_the_tenant_alone(tenant: &str) -> String {
     format!(
-        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\nbindings:\n- match: {{tenant: \"{tenant}\"}}\n  profile: default\n"
+        "apiVersion: smg.policy/v1\ntenants: {{ \"{tenant}\": {{}} }}\n\
+         profiles:\n  default:\n    filter: [healthy]\n    pick: random\n\
+         bindings:\n- match: {{tenant: \"{tenant}\"}}\n  profile: default\n"
     )
 }
 
@@ -5987,16 +5970,16 @@ pub(crate) fn shadowed_pair(epd: bool, canary: Option<serde_json::Value>) -> ser
     let mut binding = serde_json::json!({
         "match": { "model": "*" },
         "plan": if epd { "epd" } else { "pd-pair" },
-        "profiles": on_each_side("live"),
+        "profile": on_each_side("live"),
         "shadow": on_each_side("twin"),
     });
     if epd {
-        binding["profiles"]["encode"] = "live".into();
+        binding["profile"]["encode"] = "live".into();
     }
     if let Some(rule) = canary {
         profiles["next"] = in_turn();
         binding["canary"] = rule;
-        binding["canary"]["profiles"] = on_each_side("next");
+        binding["canary"]["profile"] = on_each_side("next");
     }
     serde_json::json!({
         "apiVersion": "smg.policy/v1",
@@ -6121,7 +6104,7 @@ async fn gateway_under_the_limit(address: SocketAddr, url: &str) -> (Arc<AppCont
 async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_hint() {
     const BUDGET: u32 = 3;
     let spec = limited_to("requests_per_minute", BUDGET);
-    let (controller, [address, _], _file) = controller_limiting(&spec).await;
+    let (controller, [address, admin], _file) = controller_limiting(&spec).await;
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
@@ -6141,13 +6124,9 @@ async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_h
         let ((refusal, _), answered) = generated_until_refused(&router, &app, None).await;
         limits_refusal(refusal);
 
-        // The controller passed its budget and no ask more, and the worker
-        // was sent the requests that were answered and no other.
+        // A controller grant can arrive too late to prevent a local refusal.
         let budget = u64::from(BUDGET);
-        assert!(
-            answered >= budget,
-            "the controller passed its budget: {answered}"
-        );
+        assert_eq!(limit_counted(admin, "passed").await, budget);
         let by_controller = counted_for_the_controller(&series);
         assert!(by_controller <= budget, "and no ask more: {by_controller}");
         let reached = u64::try_from(sent.load(Ordering::SeqCst)).ok();

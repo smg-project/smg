@@ -1,4 +1,4 @@
-//! The election wired into the run loop (design 10.1): where the lease lives,
+//! The election wired into the run loop: where the lease lives,
 //! the identity this replica holds it under, the thread that steps the
 //! elector, the standing the `Leader` call answers from on a replica that
 //! does not lead, and the reader of who leads ([`Leadership`]).
@@ -53,11 +53,12 @@
 //! to every candidate.
 //!
 //! A standby that reads the name at the end of its stream says so, with
-//! the term of the leader whose stream it stood on
+//! the take and term the leader states it left; a leader of an older build
+//! states none, and the standby says the holder and term it dialed
 //! (`ElectionNotifier::named`). The leader ends a stream with the name
 //! only behind this thread's answer. The elector of every replica that
-//! reads the name is handed that term, named or not, and binds the word
-//! to the one take it saw held under it. It waits out no duration that
+//! reads the name is handed that take, named or not, and binds the word
+//! to it where it is the take it saw held last. It waits out no duration that
 //! take's own release states, inside one renew deadline of its last
 //! sight of the take held (`Elector::named_under`).
 //!
@@ -95,7 +96,7 @@ use crate::service::elector::KubernetesLease;
 use crate::{
     service::{
         elector::{
-            term_said, ElectError, ElectionSettings, Elector, Fence, FileLease, LeaseBackend,
+            term_said, ElectError, ElectionSettings, Elector, Fence, FileLease, LeaseBackend, Take,
             TickOutcome,
         },
         replication::{Log, NotLeading},
@@ -149,7 +150,8 @@ impl fmt::Display for LeasePlace {
     }
 }
 
-/// The election's configuration (design 10.1). The default is one replica
+/// The election's configuration (`docs/service.md`, "Leader election").
+/// The default is one replica
 /// that leads itself over a lease in its own process.
 ///
 /// The record gains fields: code outside this crate starts from the default
@@ -172,7 +174,7 @@ pub struct ElectionConfig {
     pub advertise: Option<String>,
 }
 
-/// The holder identity (design 10.1): `controller-id@host:port`, dialable
+/// The holder identity: `controller-id@host:port`, dialable
 /// without a Service and unique per instance; the id alone when no address
 /// is known.
 pub(crate) fn identity(controller_id: &str, address: Option<&str>) -> String {
@@ -394,12 +396,6 @@ impl Leadership {
         self.fence.leader_term(now)
     }
 
-    /// The term of the last lease this replica held, `0` before any
-    /// ([`Fence::term`]).
-    pub(crate) fn held_term(&self) -> u64 {
-        self.fence.term()
-    }
-
     /// The highest term this replica knows: the larger of the term the
     /// election's last sight states ([`ElectionObservation::term`]) and the
     /// term of the last lease this replica held ([`Fence::term`]). The
@@ -522,9 +518,10 @@ enum Word {
     /// tells behind its leave ([`ElectionNotifier::hand_over_told`]).
     HandOver(u64, Option<oneshot::Sender<()>>),
     /// A leader that left named its successor: this replica (`true`) or
-    /// another, and the term of the leader whose stream told the name
+    /// another, and the term and take the leader states it left, or for a
+    /// leader of an older build the holder and term dialed
     /// ([`ElectionNotifier::named`]).
-    Named(bool, u64),
+    Named(bool, u64, Take),
 }
 
 /// The running election: its words and its end.
@@ -640,16 +637,16 @@ impl ElectionNotifier {
     /// holds the lease keeps its steps, and one word counts between two
     /// steps.
     ///
-    /// `under` is the term of the leader whose stream stood: the lease's
-    /// term as this replica read that leader under it. The replica's
-    /// elector is handed it ahead of that step, named or not. It waits
-    /// out no duration that the release of the take it saw held under
-    /// that term states ([`Elector::named_under`]). The word is the
+    /// `under` and `take` are the term and take the leader states it
+    /// left. The replica's elector is handed them ahead of that step,
+    /// named or not. Where that take is the one it saw held last, it waits
+    /// out no duration that take's release states
+    /// ([`Elector::named_under`]). The word is the
     /// leader's own, told on every stream alike behind the election's
     /// answer to its leave: it asks nothing of who is named.
-    pub(crate) fn named(&self, own: bool, under: u64) {
+    pub(crate) fn named(&self, own: bool, under: u64, take: Take) {
         if let Some(words) = self.words.upgrade() {
-            let _ = words.send(Word::Named(own, under));
+            let _ = words.send(Word::Named(own, under, take));
         }
     }
 }
@@ -719,7 +716,7 @@ fn run_loop(
         // own time, after the period or after a step that took longer than
         // the period, fits in the deadline.
         let began = Instant::now();
-        let ticked = elector.tick(began);
+        let ticked = elector.tick_taking(began, |term| taken(store, term));
         // The standing's term is the highest this replica saw or was told,
         // read before anybody is named: the loop's one reader of a term. The
         // elector counts the term of every record a step read, whatever the
@@ -832,12 +829,12 @@ fn run_loop(
                     match left {
                         Some(left) => again = left.alone,
                         // A term that leaves none to take: the replica
-                        // leads on as it stands.
+                        // keeps the lease, and its lead stays closed.
                         None => warn!(
                             identity = elector.identity(),
                             term,
                             followed,
-                            "the election refused the term the log followed: this replica keeps the lease, its writes stand under no term and no standby follows them until a later take"
+                            "the election refused the term the log followed: this replica keeps the lease and leads nothing until a later take"
                         ),
                     }
                 }
@@ -902,8 +899,8 @@ fn run_loop(
                 // sooner. It takes what the record's rules give it, and it
                 // waits out no duration that the release of the take its
                 // word is bound to states.
-                Ok(Word::Named(true, under)) => {
-                    elector.named_under(under);
+                Ok(Word::Named(true, under, take)) => {
+                    elector.named_successor_under(under, &take);
                     info!(
                         identity = elector.identity(),
                         under,
@@ -915,8 +912,8 @@ fn run_loop(
                 // period from here: no step is made and nothing is written.
                 // Its elector is handed the word too: that step waits out
                 // no duration that the leave's release states.
-                Ok(Word::Named(false, under)) => {
-                    elector.named_under(under);
+                Ok(Word::Named(false, under, take)) => {
+                    elector.named_under(under, &take);
                     info!(
                         identity = elector.identity(),
                         "the leader that left named another replica its successor; this replica's next step waits one renew period"
@@ -980,13 +977,26 @@ enum Streak {
     Gone,
     /// The lease stands free and this replica waits its turn.
     Waiting,
+    /// A release this replica waits out longer for its sync.
+    Unsynced,
 }
 
-/// One line a change of role, a gone streak or a waiting one; a take's term
-/// to the store, and the step that finds its lead open. Where that take
-/// started no term in the store's log: one warning, and the term the log
-/// followed. The loop leaves the lease for that term, or keeps it where no
-/// term is left to take above it.
+/// A take's term to the store, ahead of the fence's stamp
+/// ([`Elector::tick_taking`]): from here the store's log refuses the old
+/// leader's snapshots and events. The list the take leads with is read first
+/// ([`MemoryStore::lead_taken`]): no row is written under the term ahead of
+/// its rise, so a row the read finds is an earlier leader's. Says whether
+/// the log started the term: one it followed already starts none.
+pub(super) fn taken(store: &MemoryStore, term: u64) -> bool {
+    store.lead_taken();
+    store.set_term(term);
+    store.followed().is_none()
+}
+
+/// One line a change of role, a gone streak or a waiting one, and the step
+/// that finds a lead open. Where a take started no term in the store's log:
+/// one warning, and the term the log followed. The loop leaves the lease
+/// for that term, or keeps it where no term is left to take above it.
 fn report(
     elector: &Elector,
     tick: &TickOutcome,
@@ -996,6 +1006,7 @@ fn report(
     leading: &mut bool,
 ) -> Option<u64> {
     let now = match tick {
+        TickOutcome::Gone { .. } if elector.waits_out_of_sync() => Streak::Unsynced,
         TickOutcome::Gone { .. } => Streak::Gone,
         TickOutcome::Waiting { .. } => Streak::Waiting,
         _ => Streak::None,
@@ -1005,14 +1016,6 @@ fn report(
     match tick {
         TickOutcome::Acquired { term } => {
             following.clear();
-            // The list this take leads with: the replica's first take
-            // bears it, unproven over no row in its store and proven over
-            // a row, and a later take turns nothing
-            // ([`MemoryStore::lead_taken`]). It is read ahead of the
-            // term's rise: no row is written under the term until then,
-            // so a row the first read finds is a leader's before this one.
-            store.lead_taken();
-            store.set_term(*term);
             // The take started no term in the store's log.
             followed = store.followed();
             if let Some(followed) = followed {
@@ -1046,7 +1049,15 @@ fn report(
         TickOutcome::Gone { term } => {
             // One line a streak; a holder followed after it is named anew.
             following.clear();
-            if was != Streak::Gone {
+            if *streak == Streak::Unsynced {
+                if was != Streak::Unsynced {
+                    info!(
+                        identity = elector.identity(),
+                        term,
+                        "the lease is released and this replica is not synced with its leader; it takes the lease two renew periods later than a synced standby would, unless one takes it first"
+                    );
+                }
+            } else if was != Streak::Gone {
                 warn!(
                     identity = elector.identity(),
                     term,
@@ -1076,9 +1087,8 @@ fn report(
     // with no wait to name. Such a take holds the lease and leads nothing
     // until a renewal lands under the deadline: it says so in one line.
     match tick {
-        // A take that started no term says no line of a lead: the loop
-        // leaves it in this step. Where the loop keeps the lease, the next
-        // renewal says it.
+        // A take that started no term says no line of a lead: its lead
+        // stays closed, and the loop leaves it in this step or keeps it.
         TickOutcome::Acquired { .. } if followed.is_some() => {}
         TickOutcome::Acquired { term } | TickOutcome::Renewed { term } => {
             if !*leading {
@@ -1089,7 +1099,12 @@ fn report(
                     // no row is written ahead of the replica's first open
                     // lead ([`MemoryStore::lead_opened`]).
                     store.lead_opened(at);
-                    info!(identity = elector.identity(), term, "leading");
+                    info!(
+                        identity = elector.identity(),
+                        term,
+                        took_unsynced = elector.took_unsynced(),
+                        "leading"
+                    );
                 } else if matches!(tick, TickOutcome::Acquired { .. }) && elector.waits_to_lead() {
                     info!(
                         identity = elector.identity(),

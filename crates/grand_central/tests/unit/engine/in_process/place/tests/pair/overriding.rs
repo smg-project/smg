@@ -55,7 +55,7 @@ fn labels(placement: &Placement<'_>) -> (&'static str, Option<&'static str>) {
 /// A binding whose two sides are `first`, which lets a request name its
 /// profile.
 const FIRST_ALLOWED: &str =
-    r#""profiles": { "prefill": "first", "decode": "first" }, "override": "allowed""#;
+    r#""profile": { "prefill": "first", "decode": "first" }, "override": "allowed""#;
 
 /// Under a pair's binding that says `override: allowed`, the profile a
 /// request names decides both of its sides, and a request that names none
@@ -67,7 +67,7 @@ const FIRST_ALLOWED: &str =
 #[test]
 fn a_pair_that_names_a_profile_is_decided_by_it_on_both_sides() {
     let allowed = engine(FIRST_ALLOWED);
-    let written = engine(r#""profiles": { "prefill": "turns", "decode": "turns" }"#);
+    let written = engine(r#""profile": { "prefill": "turns", "decode": "turns" }"#);
     let (lists, others) = (Lists::of(4, 4), Lists::of(4, 4));
     let (classes, other_classes) = (lists.every(), others.every());
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
@@ -103,7 +103,7 @@ fn a_pair_that_names_a_profile_is_decided_by_it_on_both_sides() {
 #[test]
 fn a_pair_that_names_one_sides_profile_is_decided_by_it_on_both_sides() {
     let allowed =
-        engine(r#""profiles": { "prefill": "first", "decode": "turns" }, "override": "allowed""#);
+        engine(r#""profile": { "prefill": "first", "decode": "turns" }, "override": "allowed""#);
     let lists = Lists::of(4, 4);
     let classes = lists.every();
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
@@ -139,7 +139,7 @@ fn a_pair_that_names_one_sides_profile_is_decided_by_it_on_both_sides() {
 /// and neither does any pair under a locked binding.
 #[test]
 fn a_name_both_sides_already_hold_names_nothing() {
-    let sides = r#""profiles": { "prefill": "turns", "decode": "turns" }"#;
+    let sides = r#""profile": { "prefill": "turns", "decode": "turns" }"#;
     for (word, locked) in [("allowed", false), ("locked", true)] {
         let engine = engine(&format!(r#"{sides}, "override": "{word}""#));
         let in_force = engine.in_force();
@@ -195,17 +195,23 @@ fn a_name_both_sides_already_hold_names_nothing() {
 /// with no name is placed.
 #[test]
 fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
-    let rule = |sides: &str| {
-        format!(
-            r#"{FIRST_ALLOWED}, "shadow": {{ "prefill": "shade" }},
-               "sessions": {{ "sticky_header": "x-session-id", "inflight_cap": 65535{sides} }}"#
-        )
+    let ruled = |sides: &str| {
+        let mut document = spec(&format!(
+            r#"{FIRST_ALLOWED}, "shadow": {{ "prefill": "shade" }}, "sessions": "sticky""#
+        ));
+        let rule =
+            format!(r#"{{ "sticky_header": "x-session-id", "inflight_cap": 65535{sides} }}"#);
+        document.set_rule(
+            0,
+            Some(serde_json::from_str(&rule).expect("a sessions rule")),
+        );
+        hosted(InProcess::new(validated(&document)))
     };
     let lists = Lists::of(4, 4);
     let classes = lists.every();
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
 
-    let prefill_alone = engine(&rule(r#", "sides": ["prefill"]"#));
+    let prefill_alone = ruled(r#", "sides": ["prefill"]"#);
     for name in ["nobody", "shade", "sticky", "Turns", "turns "] {
         let declined = prefill_alone.place_overriding(&request, name.as_bytes());
         assert_eq!(declined.err(), Some(DECLINED), "{name}");
@@ -218,7 +224,7 @@ fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
     let turns = turns.expect("a profile the binding could name");
     assert_eq!(labels(&turns), ("turns", Some("turns")));
 
-    let both = engine(&rule(""));
+    let both = ruled("");
     let sticky = both.place_overriding(&request, b"sticky");
     let sticky = sticky.expect("a rule that covers both sides places both");
     assert_eq!(labels(&sticky), ("sticky", Some("sticky")));
@@ -294,7 +300,7 @@ fn spec_later(binding: &str, generation: u64) -> PolicySpec {
 #[test]
 fn a_decode_decided_again_for_a_named_pair_is_decided_by_the_name() {
     let allowed = hosted(InProcess::new(validated(&spec_later(FIRST_ALLOWED, 1))));
-    let sides = r#""profiles": { "prefill": "turns", "decode": "turns" }"#;
+    let sides = r#""profile": { "prefill": "turns", "decode": "turns" }"#;
     let written = hosted(InProcess::new(validated(&spec_later(sides, 1))));
     let (lists, others) = (Lists::of(4, 4), Lists::of(4, 4));
     let (classes, other_classes) = (lists.every(), others.every());
@@ -406,7 +412,7 @@ fn a_decode_decided_again_behind_a_newer_spec_goes_by_the_name_it_kept() {
     assert_eq!(declined.decode_again(&request), Ok(()), "asked again");
 
     // A locked binding ignores the name: its own decode side decides.
-    let locked = r#""profiles": { "prefill": "first", "decode": "first" }"#;
+    let locked = r#""profile": { "prefill": "first", "decode": "first" }"#;
     apply(spec_later(locked, 4));
     assert_eq!(ignored.decode_again(&request), Ok(()));
     assert_eq!(lists.places(&ignored).1, 0, "the binding's own decode side");
@@ -426,7 +432,7 @@ fn a_decode_decided_again_behind_a_newer_spec_goes_by_the_name_it_kept() {
 /// ignores the name.
 #[test]
 fn a_pair_that_names_its_bindings_own_profile_goes_by_the_name_behind_a_newer_spec() {
-    let turns = r#""profiles": { "prefill": "turns", "decode": "turns" }, "override": "allowed""#;
+    let turns = r#""profile": { "prefill": "turns", "decode": "turns" }, "override": "allowed""#;
     let engine = hosted(InProcess::new(validated(&spec_later(turns, 1))));
     let lists = Lists::of(4, 4);
     let classes = lists.every();
@@ -473,7 +479,7 @@ fn a_pair_that_names_its_bindings_own_profile_goes_by_the_name_behind_a_newer_sp
     assert_eq!(declined.decode_again(&request).err(), Some(DECLINED));
 
     // A locked binding ignores the name: its own decode side decides.
-    let locked = r#""profiles": { "prefill": "first", "decode": "first" }"#;
+    let locked = r#""profile": { "prefill": "first", "decode": "first" }"#;
     apply(spec_later(locked, 4));
     assert_eq!(ignored.decode_again(&request), Ok(()));
     assert_eq!(decode_of(&ignored), 0, "the binding's own decode side");
@@ -483,26 +489,16 @@ fn a_pair_that_names_its_bindings_own_profile_goes_by_the_name_behind_a_newer_sp
 /// says `override: allowed` lets a request name any profile of the spec
 /// for both sides, so the engine answers for each side of the binding with
 /// every profile's needs. The same spec with the binding locked says each
-/// side's own profile's needs alone. Both hold behind a binding that
-/// covers the decode phase first: a pair's two sides are decided under its
-/// own binding, whatever binding a decode alone resolves to.
+/// side's own profile's needs alone.
 #[test]
 fn the_spec_in_force_says_what_a_named_pair_reads() {
-    let said = |word: &str, ahead: bool| {
+    let said = |word: &str| {
         let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
         document.generation = 1;
         let reads = PolicySpec::preset("cache_aware").expect("a built-in preset");
         document.profiles.extend(reads.profiles);
         document.bindings[0].profile_override =
             serde_json::from_str(&format!(r#""{word}""#)).expect("the word");
-        if ahead {
-            let own = &document.bindings[0].profiles["decode"];
-            let alone = format!(
-                r#"{{ "match": {{ "model": "*", "phase": ["decode"] }}, "profile": "{own}" }}"#
-            );
-            let alone = serde_json::from_str(&alone).expect("a binding of the decode phase");
-            document.bindings.insert(0, alone);
-        }
         let host = InProcess::new(validated(&document));
         let in_force = host.in_force();
         let engine = in_force.spec.engine();
@@ -511,16 +507,14 @@ fn the_spec_in_force_says_what_a_named_pair_reads() {
         let sides = [Phase::Prefill, Phase::Decode].map(|phase| engine.needs_for(MODEL, phase));
         (sides, every)
     };
-    for ahead in [false, true] {
-        let (sides, every) = said("allowed", ahead);
-        assert!(
-            every.affinity,
-            "{every:?}: a profile that reads who holds a prompt"
-        );
-        assert_eq!(sides, [every; 2], "every profile a pair could name");
-        let (sides, _) = said("locked", ahead);
-        assert!(sides.iter().all(|needs| !needs.affinity), "{sides:?}");
-    }
+    let (sides, every) = said("allowed");
+    assert!(
+        every.affinity,
+        "{every:?}: a profile that reads who holds a prompt"
+    );
+    assert_eq!(sides, [every; 2], "every profile a pair could name");
+    let (sides, _) = said("locked");
+    assert!(sides.iter().all(|needs| !needs.affinity), "{sides:?}");
 }
 
 /// A pair's binding that says the word and holds no profile a request
@@ -576,7 +570,7 @@ fn a_pair_whose_binding_holds_no_name_declines_every_name() {
         },
         "bindings": [{
             "plan": "pd-pair",
-            "profiles": { "prefill": "p", "decode": "q" },
+            "profile": { "prefill": "p", "decode": "q" },
             "override": "allowed"
         }]
     }"#;

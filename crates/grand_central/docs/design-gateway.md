@@ -110,7 +110,9 @@ request ──> route (HTTP or gRPC, any family)
   The route's own test is asked before that word is said, as classic asks it.
 
   A pair the policy spec in force binds no pair plan for is refused with a 501 under the code `no_policy_plan_for_model`, with no retry hint.
+  Its text says one sentence more: where a pair's binding of the model stands behind a single binding that matches it, write the pair's binding first.
   The start's warning names that family too.
+  An encode request that the spec binds no encode plan for is refused the same way, and its text says that sentence of an `epd` binding.
 
   A model with no worker on a side, or with no pair that shares a transfer protocol, is answered for that ahead of the engine, as under classic.
   A pair the engine declined under any other name is answered as classic answers a policy that picked nobody.
@@ -736,10 +738,8 @@ The shed word reaches no request today.
 Under a controller the gateway polls no load and builds a followed worker with no overload threshold, so it judges none overloaded, and the block's `enabled` has no reader there.
 
 A pushed document is not made from the gateway's own settings, and it is checked over the start's table.
-That table says the gateway asks a single request at the `single` phase alone.
-So the check refuses a shadow profile on a single request's binding whose match leaves the `single` phase out: the gateway would load it and never run it.
-A push of such a document is refused in a start's words.
-The gateway's own engine keeps the document it ran, and the controller decides under the new one, until it pushes a document the gateway takes.
+If the gateway refuses a push, its engine keeps the document it ran.
+The controller decides under the new one until it pushes a document the gateway takes.
 The controller logs the refusal, and its spec read call, `GetPolicySpec`, lists it ([what each call does](service.md#what-each-call-does)).
 
 Three things a label's document cannot do are met behind a push's apply.

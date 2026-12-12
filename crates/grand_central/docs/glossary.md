@@ -66,7 +66,7 @@ Every word here is one the crate's own pages use.
 | preset | A complete policy spec under a name, such as `cache_aware` or `least_load`. | |
 | plan | Which roles one decision fills: `single`, `pd-pair` or `epd`. | |
 | role | What a worker does for a request: it serves all of it, or its prefill, its decode or its encode part. | |
-| phase | The role that one decision is for: `single`, `prefill`, `decode` or `encode`; a binding's `match.phase` lists the phases it matches. | |
+| phase | The role that one decision is for: `single`, `prefill`, `decode` or `encode`. | |
 
 ## In the gateway
 
@@ -109,7 +109,7 @@ Every word here is one the crate's own pages use.
 |---|---|---|
 | generation | The spec's number; zero asks the service to number the spec. | |
 | view | The spec's block that limits what a decision may read of a request and of a worker: the headers, labels, zones and runtime families a stage may read, among others. | |
-| match | A binding's block of fields. Each matches a request, by a fact such as its model, phase, prompt size, header, tenant or priority, except `labels`, which limits the workers. | In the cache stages, the part of a prompt's prefix that a worker holds. |
+| match | A binding's block of fields. Each matches a request by a fact such as its model, prompt size, header, tenant or priority. | In the cache stages, the part of a prompt's prefix that a worker holds. |
 | tenant | The caller a request belongs to, under the gateway's own key for that caller. | |
 | priority band | A request's class as a number: 200, 100, 0 or -100, and 0 when it names none; a tenant's `max_priority` can cut it lower. The `x-smg-priority` header names it. | |
 | priority scheduler | The gateway's own queue by priority class, turned on with `--priority-scheduler-enabled`; its settings also cap each tenant's class. | |
@@ -150,7 +150,7 @@ Every word here is one the crate's own pages use.
 
 | Term | What it means | Not to be confused with |
 |---|---|---|
-| sessions rule | A binding's `sessions` block: it pins a key to a worker, and a later request of the key follows that pin where it can. | |
+| sessions rule | A rule the spec lists by name under `sessions`. A binding names it to pin a key to a worker. Requests with that key follow the pin where they can. | |
 | session | A routing key within one model and one phase. | `Session`, a call of the service: it carries a gateway's hello, then its dispatch, completion, release and veto frames. |
 | pin | The sessions rule's record of the worker a key goes to; a key keeps two pins at most. | |
 | cap | `inflight_cap`: the requests of one key in flight at a worker before the next one is placed again; 2 by default. | A scheduler's `size`, and a queue's: the tickets that may wait at once, which the pages call a cap too. |
@@ -181,7 +181,7 @@ Every word here is one the crate's own pages use.
 | admission | A hold, a list of rate limits, or both, under a name that bindings point to. | The gateway's own prefill admission: a slot on a prefill worker. |
 | hold | An admission's `scheduler`: the queues in which low-priority requests wait while workers are busy. | The gateway's priority scheduler, which is the gateway's own queue by class. |
 | held band | A priority band that a queue of the scheduler takes. The page on holding requests calls it a band that may wait. | `held`, the first answer of a request that got a ticket. |
-| `queues` | The list of an admission's `scheduler`. A queue gives a range of bands its longest wait and its cap, and may reserve a share of every load limit. | The gateway's request queue, `--queue-size`, which stays ahead of the hold. |
+| `queues` | The list of an admission's `scheduler`. A request's priority picks its queue. Each queue sets its longest wait and cap and may reserve a share of every load limit. | The gateway's request queue, `--queue-size`, which stays ahead of the hold. |
 | load limit | One check of an admission's `load_limits`: it compares the summed load of one pool of workers with its ceiling. | |
 | pool | The workers of one side of a plan, for one model. | |
 | crossed | A load limit's state from the moment its use reaches its ceiling; no ticket gets a turn under a crossed load limit. | |
@@ -201,8 +201,9 @@ Every word here is one the crate's own pages use.
 |---|---|---|
 | rate limit | A budget of requests or tokens a minute, for each tenant or for the admission as a whole. | A load limit's ceiling: the use at which the load limit is crossed. |
 | budget | The amount a rate limit allows; it refills evenly, the whole amount in a minute. | At the service, a request's budget: the time the service is given to decide it. |
-| kind of token | One of the three parts of a request's tokens that a rate limit can budget by itself: uncached input, cached input or output. | An index's `kind`: `tree` or `hash`. |
-| `by: admission` | A limit's setting for one budget that every request of the admission draws on; `by: tenant`, the default, keeps a budget for each tenant. | |
+| kind of token | A kind a rate limit can budget by itself: uncached input, cached input, input or output. Input is the whole prompt, both parts. | An index's `kind`: `tree` or `hash`. |
+| part of the input | Uncached or cached input: a kind that a rate limit charges by an estimate of the cached part. | Input: the whole prompt, charged with no estimate. |
+| `shared: true` | Every request of the admission draws on one budget. The default, `shared: false`, gives each tenant its own budget. | `share`, the part of a budget one host may use. |
 | true up | To correct a request's charge when the request succeeds: the prompt's true count, plus the answer's tokens. The page on rate limit tenants says that the charge is corrected. | |
 | fingerprint | An eight-byte stand-in for a text, such as a tenant's key: Grand Central gets the fingerprint and no text of the key. | |
 

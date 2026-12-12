@@ -260,7 +260,7 @@ pub struct DecisionGuard<D: Deref<Target: DecisionEngine>> {
     /// where it made this guard, in one byte ([`Told`]). One word is
     /// whether the document the decision was made under takes an end, for
     /// a stage, a rate limit of tokens or a load limit's count of sends
-    /// ([`Self::set_told`]). The rest is what the decision's placement
+    /// ([`Self::take_as_told`]). The rest is what the decision's placement
     /// states of its request's routing key: a single request's source
     /// ([`Self::tell_key_from`]), or both sides' words as a call that
     /// judged them stated them ([`Self::set_key_read`]). Nothing where no
@@ -713,21 +713,23 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// States what the call that places a request states of its placement
-    /// in one byte ([`Told`]). One word is whether the document the
-    /// decision was made under takes an end: a stage of it does, a rate
-    /// limit of tokens, or a count of sends under a load limit. The call
-    /// states it of the document it decided under, and the split of the
-    /// placement reads it ([`Self::takes_end`]). The rest is what a
-    /// request of one side states of its routing key, which the placement
-    /// reads ([`Self::was_told`]).
+    /// in one byte ([`Told`]), and takes the target at `index` of the pick
+    /// for it ([`Self::take`]): what that take answers. One word of the
+    /// byte is whether the document the decision was made under takes an
+    /// end: a stage of it does, a rate limit of tokens, or a count of sends
+    /// under a load limit. The call states it of the document it decided
+    /// under, and the split of the placement reads it
+    /// ([`Self::takes_end`]). The rest is what a request of one side states
+    /// of its routing key, which the placement reads ([`Self::was_told`]).
     #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) fn set_told(&mut self, told: Told) {
+    pub(crate) fn take_as_told(&mut self, told: Told, index: usize) -> Option<Target> {
         self.told = told;
+        self.take(index)
     }
 
     /// Joins the kind of source a single request's routing key came
-    /// `from` to what the handle was told ([`Self::set_told`]): the call
+    /// `from` to what the handle was told ([`Self::take_as_told`]): the call
     /// that places the request states it where its walk makes the
     /// placement, and reads nothing of the decision for it. The placement
     /// reads the kind with the decision's verdict where it is asked its
@@ -739,7 +741,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// What the call that placed the request stated of its placement
-    /// ([`Self::set_told`], [`Self::tell_key_from`]): nothing where no
+    /// ([`Self::take_as_told`], [`Self::tell_key_from`]): nothing where no
     /// call stated it.
     #[cfg(feature = "in-process")]
     #[inline]
@@ -749,7 +751,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// Whether the document the decision was made under takes an end
-    /// ([`Self::set_told`]). A document put in force since the
+    /// ([`Self::take_as_told`]). A document put in force since the
     /// decision changes nothing here: a word of the handle's lease goes to
     /// the stages that stood at its issue.
     #[cfg(feature = "in-process")]
@@ -790,7 +792,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// request judges its sides and states them where its walk makes the
     /// placement, and the placement reads them
     /// ([`Self::stated_key_read`]). The words stand in the byte the handle
-    /// was told ([`Self::set_told`]), beside its word on an end.
+    /// was told ([`Self::take_as_told`]), beside its word on an end.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn set_key_read(&mut self, read: KeyReads) {
@@ -835,6 +837,14 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[must_use]
     pub(crate) fn target(&self) -> &Target {
         &self.target
+    }
+
+    /// Whether the target that the handle names is a pair's: it names a
+    /// decode beside its prefill.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn pairs(&self) -> bool {
+        self.target.pair.is_some()
     }
 
     /// The pair's session under the decode phase, as the decision the
@@ -1298,14 +1308,18 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// [`Self::asked`] for a request that may name its worker. `named` is
-    /// what the target source of the request's binding answered for it
+    /// what the spec's target source answered for the request
     /// ([`KeySources::target`](crate::document::KeySources::target)), which
     /// its host reads once, where it derives the request's keys: the
     /// number, `Some(None)` for a text that is no number, and `None` for a
     /// request that names no worker, which is asked as [`Self::asked`]
     /// asks it.
     ///
-    /// The frame states the number (`DecideRequest.named_worker`). The
+    /// The frame states the number (`DecideRequest.named_worker`). It
+    /// holds a pair on each side whose profile is the plain hash ring, and
+    /// a frame of one list where the profile that decides it is: under any
+    /// other profile the controller decides the frame as one that states
+    /// no number. The
     /// controller counts it over its own list, from 0 and in that list's
     /// order, among the workers this gateway can be sent to: by its reach
     /// and wires, its standing vetoes, and each worker's own test of being
@@ -1357,7 +1371,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Self::sendable(link, request)?;
         let (mut asked, left_out) = wire::request(request, named);
         asked.decode_later = link.states_later(request.constraints.decode_later);
-        Self::answered(link, (asked, left_out), now, budget, |_, _| Ok(())).await
+        let frame = (asked, left_out);
+        Self::answered(link, frame, now, budget, &mut false, |_, _| Ok(())).await
     }
 
     /// [`Self::asked`] for an encode request, its pair's one request: the
@@ -1404,8 +1419,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// [`Self::asked_encode`] for an encode request that may name its
-    /// worker. `named` is what the target source of the request's binding
-    /// answered for it, as [`Self::asked_naming`] takes it. A request that
+    /// worker. `named` is what the spec's target source answered for the
+    /// request, as [`Self::asked_naming`] takes it. A request that
     /// names none is asked as [`Self::asked_encode`] asks it.
     ///
     /// The frame states the one number for its pair
@@ -1467,7 +1482,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         let beside = |told: Option<&proto::EncodePlaced>, decision: &Decision| {
             wire::placed(told, decision, &items, placed)
         };
-        Self::answered(link, (asked, left_out), now, budget, beside).await
+        Self::answered(link, (asked, left_out), now, budget, &mut false, beside).await
     }
 
     /// Asks the controller for the decode side of the pair's lease, over
@@ -1527,19 +1542,15 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         budget: Duration,
     ) -> Result<Option<Target>, DecodeRefused> {
         let (link, lease) = self.decode_out()?;
-        // A frame that is not written did not leave: the wait is zero, no
-        // session stands, or the handle sends nobody the request. A wait
-        // of zero reads no answer, and the link reads a session that is
-        // gone as one that ended under the call: a frame sent under either
-        // could only give the side up. Both are read here first, as the
-        // placing call's first half reads them.
+        // Check for a zero wait or no session before sending. Otherwise
+        // the link would report a timeout or session loss and give up the side.
         let unsent = budget.is_zero() || !link.stands() || Self::sendable(&link, request).is_err();
         let answer = if unsent {
             DecodeAnswer::NotSent
         } else {
             let (mut asked, left_out) = wire::request(request, None);
             asked.decode_of = Some(lease.0);
-            DecodeAnswer::of(&link, (asked, left_out), lease, now, budget).await
+            DecodeAnswer::of(&link, (asked, left_out), lease, now, budget, &mut false).await
         };
         let taken = self.decode_answered(answer, Instant::now(), &mut None, |_| true)?;
         Ok(taken.then_some(self.target))
@@ -1603,6 +1614,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         (asked, left_out): (proto::DecideRequest, usize),
         now: Instant,
         budget: Duration,
+        queued: &mut bool,
         beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
     ) -> Result<Self, DecisionUnavailable> {
         // A frame that states the later decode is answered a pick under
@@ -1612,7 +1624,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         } else {
             wire::Asks::Whole
         };
-        let told = link.ask_cut(asked, left_out, budget).await?;
+        let told = link.ask_cut(asked, left_out, budget, queued).await?;
         Self::told(link, told, now, asks, beside)
     }
 
@@ -1627,6 +1639,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         (asked, left_out): (proto::DecideRequest, usize),
         now: Instant,
         waits: (Duration, Duration),
+        queued: &mut bool,
         beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
         kept: &mut Option<Box<KeptAsk>>,
     ) -> Result<Self, DecisionUnavailable> {
@@ -1637,7 +1650,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             wire::Asks::Whole
         };
         let mut end = None;
-        let told = link.ask_keeping(asked, left_out, waits, &mut end).await;
+        let told = link
+            .ask_keeping(asked, left_out, waits, &mut end, queued)
+            .await;
         // The frame left at `now`: its answer is read by that instant.
         let left = now;
         *kept = end.map(|end| Box::new(KeptAsk { end, left, asks }));
@@ -1928,12 +1943,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
 /// ([`DecisionGuard::decode_answered`]).
 #[cfg(feature = "follower")]
 pub(crate) enum DecodeAnswer {
-    /// No frame left: it was not written, or the link sent it nowhere (no
-    /// credit, an ask under its id in flight, or a send that failed). No
-    /// issue stands.
+    /// No frame left the host. No issue stands.
     NotSent,
-    /// No issue stands: the controller refused the call, or its decision
-    /// picked nobody and is kept here.
+    /// The controller refused the call or picked nobody. No issue stands.
     Kept(Option<Decision>),
     /// The frame left and no answer was read, or its session ended under
     /// the call: an issue may stand.
@@ -1947,18 +1959,17 @@ impl DecodeAnswer {
     /// Sends a decode call's frame `asked` over `link` and waits for its
     /// answer, `wait` at most: the decode side of `lease`, read at `now`.
     /// An answer that cannot be read as a decode call's gives back the
-    /// decode side alone, as late, and never the whole lease. Where the
-    /// link cannot say whether the frame left, it is read as one that
-    /// left: a session that ended under the call, ahead of the frame's
-    /// queueing or behind it.
+    /// decode side alone, as late, and never the whole lease. Session loss
+    /// gives up the side even when the frame was never queued.
     pub(crate) async fn of(
         link: &Link,
         (asked, left_out): (proto::DecideRequest, usize),
         lease: LeaseId,
         now: Instant,
         wait: Duration,
+        queued: &mut bool,
     ) -> Self {
-        let told = match link.ask_cut(asked, left_out, wait).await {
+        let told = match link.ask_cut(asked, left_out, wait, queued).await {
             Ok((told, _)) => told,
             Err(DecisionUnavailable::Busy(_)) => return Self::Kept(None),
             Err(

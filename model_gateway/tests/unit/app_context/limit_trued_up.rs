@@ -649,7 +649,7 @@ async fn an_http_chat_that_stated_too_much_leaves_its_tenant_room() {
     stated_too_much(chat.estimated_input_tokens(None), counts);
 
     let second = beside_a_limiting_controller(|limiting| async move {
-        second_chat(limiting, counts, chat).await
+        Box::pin(second_chat(limiting, counts, chat)).await
     });
 
     passes(Box::pin(second).await);
@@ -674,7 +674,7 @@ async fn an_http_chat_answers_output_takes_its_tenants_budget() {
     output_takes_the_budget(chat.estimated_input_tokens(None), counts);
 
     let second = beside_a_limiting_controller(|limiting| async move {
-        second_chat(limiting, counts, chat).await
+        Box::pin(second_chat(limiting, counts, chat)).await
     });
 
     is_refused(Box::pin(second).await);

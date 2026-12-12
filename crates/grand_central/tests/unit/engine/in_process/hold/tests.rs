@@ -14,8 +14,7 @@ use smg_worker::{
 
 use crate::{
     document::spec::{
-        Admission, AdmissionMode, AppliedSpec, BindingAdmission, DecodePick, FilterSpec, Override,
-        PolicySpec,
+        Admission, AdmissionMode, AppliedSpec, DecodePick, FilterSpec, Override, PolicySpec,
     },
     engine::{
         decision::{Decision, ShedReason, Targets, ADMISSION, ADMISSION_CLOSED},
@@ -53,7 +52,9 @@ mod bands;
 mod decode_call;
 mod limits;
 mod order;
+mod pushed;
 mod put_out;
+mod refusal_block;
 mod signals;
 mod sized;
 mod smallest_first;
@@ -72,19 +73,20 @@ fn holding(
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": queue_size, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": queue_size, "timeout_ms": 1000 }],
         },
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 
 /// `document`, whose admission `batch` holds its bands in `queues` in
 /// place of its one queue, under that queue's size as the cap of them all.
-/// The queues leave no band under zero between them.
+/// Each queue holds its priority and every band under it, down to the
+/// next queue.
 fn queued(mut document: PolicySpec, queues: Value) -> PolicySpec {
     let batch = document.admissions.get_mut("batch").expect("the admission");
     let scheduler = batch.scheduler.as_mut().expect("a scheduler");
@@ -122,13 +124,13 @@ fn logging(mut document: PolicySpec, number: u64, load_limits: Value, share: f64
         "load_limits": load_limits,
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 
@@ -391,7 +393,7 @@ fn a_request_its_rule_keeps_from_the_profile_books_until_its_send_or_its_release
     let mut document = holding(stock("round_robin"), 1, load_limits, 8);
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -1142,7 +1144,7 @@ fn a_kept_decode_that_a_call_issues_books_on_to_its_send() {
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let sides = Sides::two();
     let talks = [("x-talk", "talk-1")];
@@ -1234,7 +1236,7 @@ fn a_kept_decode_issued_with_its_prefill_books_on_past_its_prefills_end() {
     let mut document = holding(presets, 1, load_limits, 8);
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let sides = Sides::two();
     let talks = [("x-talk", "talk-1")];
@@ -1310,7 +1312,7 @@ fn a_kept_side_books_on_to_its_send_under_count_only_at_a_share_under_one() {
     let mut document = logging(presets, 1, load_limits, 0.5);
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = log_hosted(&document);
     let sides = Sides::two();
     let talks = [("x-talk", "talk-1")];
@@ -1858,7 +1860,7 @@ fn a_kept_decode_issued_with_its_prefill_books_on_past_its_prefills_release() {
     let mut document = holding(presets, 1, load_limits, 8);
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     // The sides of a split placement outlive the call that placed it:
     // the lists they read are their host's for the life of the process.

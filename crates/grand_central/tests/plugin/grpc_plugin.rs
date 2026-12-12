@@ -275,7 +275,6 @@ fn filter_then_picker(filter: &Arc<Plugin>, picker: &Arc<Plugin>) -> Profile {
 
 fn binding(plan: Plan, decode_profile: Option<u16>) -> Binding {
     let mut binding = Binding::of("*".into(), 0);
-    binding.phases = vec![];
     binding.plan = plan;
     binding.decode_profile = decode_profile;
     binding.shadow = None;

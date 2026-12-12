@@ -1,5 +1,5 @@
 use super::*;
-use crate::document::spec::{BindingSpec, Match, Pairing};
+use crate::document::spec::{BindingSpec, Match, Pairing, ProfileNames};
 
 const OWN: &str = "round_robin";
 
@@ -57,7 +57,7 @@ fn document(labels: &BTreeMap<String, String>, generation: u64) -> PolicySpec {
                 model: model.clone(),
                 ..Match::default()
             },
-            profile: Some(name),
+            profile: Some(ProfileNames::One(name)),
             ..BindingSpec::default()
         };
         document.bindings.insert(0, binding);

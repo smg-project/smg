@@ -773,6 +773,7 @@ impl WorkerService {
             config: Box::new(config),
             registration_mode: WorkerRegistrationMode::CreateOnly,
             asker: WorkerJobAsker::Api,
+            expected_pool_tls_digest: None,
         };
 
         // Exactly one create per URL is in flight at a time, so that attempt
@@ -902,6 +903,7 @@ impl WorkerService {
                 expected_revision: existing.revision(),
             },
             asker: WorkerJobAsker::Api,
+            expected_pool_tls_digest: None,
         };
 
         let job_queue = self.get_job_queue()?;

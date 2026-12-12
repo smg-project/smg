@@ -5,11 +5,20 @@
 //! until the bucket has room as its `Retry-After`. A request larger than
 //! the bucket is placed from a full bucket, and the one behind it waits its
 //! debt out. One over a minute's amount is refused with no `Retry-After`.
+//!
+//! A gateway that reads a `share` holds that part of each amount. A request
+//! that asks more than the gateway's part, and no more than the limit
+//! states, is placed from a full counter as well.
+
+use smg_grand_central::document::{AppliedSpec, PolicySpec};
 
 use super::{
+    hold::limited_spec,
     limit_refusal::{hint, refusal, single_asked, single_under},
+    tests::{engine_on, pd_registry},
     *,
 };
+use crate::config::types::PolicyConfig;
 
 /// One limit by admission in `enforce`, as a spec writes it: `amount` of
 /// `unit` a minute, in a bucket of `seconds` of them.
@@ -51,4 +60,36 @@ fn a_request_past_a_limits_bucket_is_answered_429_with_the_buckets_hint() {
     let larger = single_asked(&gateway, || Stated::nothing().sized(4));
     assert!(larger.is_ok(), "a full bucket takes a body of two buckets");
     assert_eq!(refused_for(&gateway, 1).as_deref(), Some("3"));
+}
+
+/// A gateway that holds an eighth of a limit of 60,000 tokens a minute
+/// keeps 7,500 of them. A body of 8,000 asks more than that part and no
+/// more than the limit states: it is placed from the full counter. The
+/// request behind it is answered the limit's 429 with the seconds until
+/// the refill has paid, and a body over the limit's 60,000 is refused with
+/// no `Retry-After`.
+#[test]
+fn a_request_over_a_gateways_share_is_placed_from_a_full_counter() {
+    let limits = serde_json::json!([
+        { "by": "admission", "tokens_per_minute": 60_000, "mode": "enforce" }
+    ]);
+    let registry = pd_registry(&[("http://w:1", WorkerType::Regular, None)]);
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let stock = PolicySpec::preset("round_robin").expect("a stock preset");
+    let mut document = limited_spec(stock, limits);
+    for admission in document.admissions.values_mut() {
+        admission.share = 0.125;
+    }
+    let applied = AppliedSpec::validate(&document).expect("a valid document");
+    engine_on(&policies, applied);
+    let gateway = (registry, policies);
+
+    assert_eq!(
+        refused_for(&gateway, 60_001),
+        None,
+        "over the limit's amount: no wait gives room"
+    );
+    let larger = single_asked(&gateway, || Stated::nothing().sized(8_000));
+    assert!(larger.is_ok(), "a full counter takes a body over its part");
+    assert_eq!(refused_for(&gateway, 500).as_deref(), Some("8"));
 }

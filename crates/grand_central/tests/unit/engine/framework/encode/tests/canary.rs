@@ -40,7 +40,7 @@ fn canaried(by: &str, refuses: bool) -> PolicySpec {
     }
     spec.profiles.insert("next-encode".to_owned(), next);
     spec.view.headers.insert(0, "x-canary".to_owned());
-    let canary = format!(r#"{{"profiles":{{"encode":"next-encode"}},{by}}}"#);
+    let canary = format!(r#"{{"profile":{{"encode":"next-encode"}},{by}}}"#);
     spec.bindings[0].canary = serde_json::from_str(&canary).ok();
     assert!(spec.bindings[0].canary.is_some(), "{canary}");
     spec

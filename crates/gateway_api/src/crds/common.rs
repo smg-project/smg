@@ -67,6 +67,24 @@ pub struct SecretObjectReference {
     pub namespace: Option<String>,
 }
 
+/// A reference to a Kubernetes object in the same or another namespace
+/// (Gateway API `ObjectReference`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectReference {
+    /// API group of the referent; `""` for the core group.
+    #[serde(default)]
+    pub group: String,
+    /// Kind of the referent (for example, `ConfigMap`).
+    #[serde(default)]
+    pub kind: String,
+    /// Name of the referent.
+    pub name: String,
+    /// Namespace of the referent; the referrer's namespace when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+}
+
 /// A group and kind of Route (Gateway API `RouteGroupKind`).
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

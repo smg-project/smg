@@ -18,6 +18,7 @@
 //! (`worker_selection.rs:2518-2533`, `:2620-2655`).
 
 use super::*;
+use crate::document::spec::ProfileNames;
 
 /// One item, under a key its host holds as a fingerprint.
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
@@ -801,9 +802,12 @@ fn an_encode_request_shed_over_its_encoders_keeps_its_shed_whatever_its_rule_tak
 fn an_encoders_shed_is_told_from_a_pairs_under_one_profile_for_both_sides() {
     let mut document = fewest(DecodePick::default());
     for binding in &mut document.bindings {
-        let prefill = binding.profiles.get("prefill").cloned();
+        let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+            panic!("expected profiles by side");
+        };
+        let prefill = sides.get("prefill").cloned();
         let prefill = prefill.expect("the prefill side's profile");
-        binding.profiles.insert("encode".to_owned(), prefill);
+        sides.insert("encode".to_owned(), prefill);
     }
     let mut shedding = document.clone();
     for binding in &mut shedding.bindings {

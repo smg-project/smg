@@ -3,6 +3,7 @@
 //! lease.
 
 use super::*;
+use crate::document::ProfileNames;
 
 /// A scorer that ranks every worker alike, keeping what the engine
 /// tells it of each side of a lease.
@@ -115,8 +116,8 @@ fn later_spec_over(
                 "told": { "score": ["heard-sides"], "pick": "count-first" }
               },
               "bindings": [
-                { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-                  "profiles": { "prefill": "side", "decode": "told" } },
+                { "plan": "pd-pair",
+                  "profile": { "prefill": "side", "decode": "told" } },
                 { "profile": "side" }
               ]
             }"#,
@@ -514,44 +515,6 @@ async fn a_decode_frame_that_names_no_lease_has_no_decision_and_is_counted() {
     assert_eq!(told.lock().len(), heard);
 }
 
-/// A served decode call's kept record names the pair binding the call
-/// decided under, whatever phase its frame states. A binding of the
-/// decode phase stands ahead of the pair's here: it decides a decode
-/// asked alone, and no pair's.
-#[tokio::test]
-async fn a_served_decode_calls_record_names_its_pairs_binding() {
-    use crate::{
-        document::spec::{BindingSpec, Match},
-        engine::view::Phase,
-    };
-
-    let (mut bed, told, _) = later_bed();
-    let sampled = later_spec_with(2, &told, |document| {
-        let ahead = BindingSpec {
-            matcher: Match {
-                phase: vec![Phase::Decode],
-                ..Match::default()
-            },
-            profile: Some("side".into()),
-            ..BindingSpec::default()
-        };
-        document.bindings.insert(0, ahead);
-        document.explain.sample = 1;
-    });
-    bed.store.apply(sampled).expect("a later generation");
-    let (id, _, _) = held(&mut bed).await;
-    // The call is asked under an id of its own: the pair's two first
-    // frames left their records under the same binding, and a record
-    // looked up by either's id would be that frame's.
-    let no_record = bed.deciders.explain(1, GATEWAY, &[3]);
-    assert!(no_record.is_none(), "no frame was asked under the id yet");
-    let answer = bed.ask(phased(call(3, id), proto::Phase::Decode)).await;
-    assert_eq!(sides_of(&answer), [(id, proto::Side::Decode, 0)]);
-    let record = bed.deciders.explain(answer.term, GATEWAY, &[3]);
-    // The pair's binding is the document's second.
-    assert_eq!(record.expect("the sampled call").binding, Some(1));
-}
-
 /// Two pairs under two pair bindings that a fact of the request tells
 /// apart, over the catalog a controller validates a document over: the
 /// four records they keep. `asks` writes the first binding's match, and
@@ -576,7 +539,10 @@ async fn each_pairs_two_records_name_its_binding(
         let short = document.profiles["side"].clone();
         document.profiles.insert("long".into(), short);
         let mut ahead = document.bindings[0].clone();
-        ahead.profiles.insert("prefill".into(), "long".into());
+        let Some(ProfileNames::Sides(sides)) = &mut ahead.profile else {
+            panic!("the pair names its sides");
+        };
+        sides.insert("prefill".into(), "long".into());
         document.bindings.insert(0, ahead);
         asks(document);
         document.explain.sample = 1;
@@ -642,6 +608,9 @@ async fn a_pairs_two_records_name_the_binding_its_frames_tenant_resolved_to() {
     use proto::identity::Form;
 
     let asks = |document: &mut PolicySpec| {
+        document
+            .tenants
+            .insert("acme".into(), spec::TenantSpec::default());
         document.bindings[0].matcher.tenant = Some("acme".into());
     };
     let called = |mut frame: proto::DecideRequest, named: bool| {
@@ -676,8 +645,11 @@ async fn a_matched_pairs_decode_call_runs_the_decode_profile_of_the_binding_its_
         document.profiles.insert("long".into(), prefill);
         document.profiles.insert("long-told".into(), decode);
         let mut ahead = document.bindings[0].clone();
-        ahead.profiles.insert("prefill".into(), "long".into());
-        ahead.profiles.insert("decode".into(), "long-told".into());
+        let Some(ProfileNames::Sides(sides)) = &mut ahead.profile else {
+            panic!("the pair names its sides");
+        };
+        sides.insert("prefill".into(), "long".into());
+        sides.insert("decode".into(), "long-told".into());
         ahead.matcher.prompt_tokens = Some(Bounds {
             min: Some(1_024),
             max: None,
@@ -745,7 +717,10 @@ async fn a_matched_pairs_canary_decides_both_calls_under_the_binding_its_frames_
             document.profiles.insert(name.into(), plain.clone());
         }
         let mut ahead = document.bindings[0].clone();
-        ahead.profiles.insert("prefill".into(), "long".into());
+        let Some(ProfileNames::Sides(sides)) = &mut ahead.profile else {
+            panic!("the pair names its sides");
+        };
+        sides.insert("prefill".into(), "long".into());
         ahead.matcher.prompt_tokens = Some(Bounds {
             min: Some(1_024),
             max: None,
@@ -754,7 +729,7 @@ async fn a_matched_pairs_canary_decides_both_calls_under_the_binding_its_frames_
         for (at, prefill) in [(0, "next-long"), (1, "next-side")] {
             let canary = serde_json::json!({
                 "percent": 50,
-                "profiles": { "prefill": prefill, "decode": "next-told" }
+                "profile": { "prefill": prefill, "decode": "next-told" }
             });
             let canary = serde_json::from_value(canary).expect("a canary of this build");
             document.bindings[at].canary = Some(canary);
@@ -841,9 +816,10 @@ async fn a_served_encode_request_finds_its_binding_by_the_facts_its_frames_state
               },
               "bindings": [
                 { "match": { "prompt_tokens": { "min": 1024 } }, "plan": "epd",
-                  "profiles": { "encode": "encoders", "prefill": "long-prefills", "decode": "decodes" } },
+                  "profile": { "encode": "encoders", "prefill": "long-prefills",
+                               "decode": "decodes" } },
                 { "plan": "epd",
-                  "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" } }
+                  "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" } }
               ]
             }"#,
     )

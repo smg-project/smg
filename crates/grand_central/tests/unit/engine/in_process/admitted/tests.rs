@@ -24,10 +24,7 @@ use smg_worker::{
 use tokio::time::sleep;
 
 use crate::{
-    document::spec::{
-        Admission, AppliedSpec, BindingAdmission, FilterSpec, KeySourceSpec, PolicySpec,
-        RoutingKeySpec, TenantSpec,
-    },
+    document::spec::{Admission, AppliedSpec, FilterSpec, PolicySpec, TenantSpec},
     engine::{
         decision::Targets,
         decision_engine::{Decides, Request, RequestMaker},
@@ -41,13 +38,13 @@ use crate::{
         view::{Candidate, Phase, RequestFacts, WireModes},
         PairAdmission, PairLists, PartnerClasses, PlaceRequest,
     },
-    policies::consistent_hashing::target_source,
     stages::{pickers::push_drawn, registry::StageRegistry, Lifecycle},
     store::GatewayId,
     tracking::{lease::Side, Placement},
 };
 
 mod ended;
+mod fleet;
 mod labels;
 mod limits;
 mod shared;
@@ -61,13 +58,13 @@ fn admitting(mut document: PolicySpec, number: u64, load_limits: Value) -> Polic
         "load_limits": load_limits,
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 
@@ -700,7 +697,7 @@ async fn a_send_its_sessions_rule_keeps_from_the_profile_is_in_its_admissions_lo
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -763,7 +760,7 @@ async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
     let mut document = admitting(stock("round_robin"), 1, load_limits());
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -1072,16 +1069,7 @@ fn a_pairs_call_that_decides_again_judges_its_pair_once() {
 #[test]
 fn a_request_that_names_its_worker_is_judged_once() {
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
-    let mut document = stock("round_robin");
-    let keyed = KeySourceSpec {
-        header: Some("x-session".to_owned()),
-        ..KeySourceSpec::default()
-    };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
-        sources: vec![keyed, target_source()],
-        strip_lineage: false,
-    });
-    let engine = hosted(&admitting(document, 1, load_limits));
+    let engine = hosted(&admitting(stock("consistent_hashing"), 1, load_limits));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let request = PlaceRequest {

@@ -35,12 +35,9 @@ use crate::{
     routers::grpc::regular::symphony::telemetry as symphony_telemetry,
 };
 
-/// Per-thread caches of the handles the gateway's per-request records go
-/// through: the HTTP layer's, the stream-timing set's, the selection's, the
-/// cache-aware decision's, the index lookup's, the admission gauges' and the
-/// body path's. The worker's own caches are the worker module's
-/// (`smg_worker::metrics::writers`); the helpers and the installed flag are the
-/// worker crate's, so every writer records the same way.
+/// Per-thread handles for the gateway's per-request metrics. The worker
+/// keeps its own caches in `smg_worker::metrics::writers`. Both use the
+/// worker crate's helpers and installed flag.
 mod handles {
     use std::{
         cell::{OnceCell, RefCell},
@@ -274,6 +271,8 @@ mod handles {
         pub(super) static ADMISSION_INFLIGHT: RefCell<Option<Gauge>> = const { RefCell::new(None) };
         /// `smg_router_request_body_path_total` by path, then reason.
         pub(super) static REQUEST_BODY_PATHS: RefCell<FxHashMap<(&'static str, &'static str), Counter>> = RefCell::new(FxHashMap::default());
+        /// `smg_router_controller_ask_duration_seconds` by kind, then outcome.
+        pub(super) static CONTROLLER_ASKS: RefCell<FxHashMap<(&'static str, &'static str), Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_router_request_buffers_released_early_bytes_total`: one series.
         pub(super) static REQUEST_BUFFERS_RELEASED_EARLY: RefCell<Option<Counter>> = const { RefCell::new(None) };
         /// `smg_tenant_tokens_total` and `smg_tenant_token_usage_outcomes_total`.
@@ -304,6 +303,7 @@ mod handles {
         ADMISSION_QUEUE_DEPTH.set(None);
         ADMISSION_INFLIGHT.set(None);
         REQUEST_BODY_PATHS.with_borrow_mut(HashMap::clear);
+        CONTROLLER_ASKS.with_borrow_mut(HashMap::clear);
         REQUEST_BUFFERS_RELEASED_EARLY.set(None);
         TENANT_TOKENS.with_borrow_mut(TenantTokenCache::clear);
     }
@@ -461,16 +461,7 @@ pub(crate) const DISPATCH_WAIT_SECONDS: &str = "smg_router_dispatch_wait_seconds
 pub(crate) const DISPATCH_WAIT_AFTER_BODY_SECONDS: &str =
     "smg_router_dispatch_wait_after_body_seconds";
 
-/// The round trip of each ask a gateway sends its controller for a pair:
-/// the pair's first ask (`kind="pair"`) and its decode asked again behind
-/// the prefill (`kind="decode"`), from the instant the route begins to
-/// state the ask to its answer, or to the end of the wait
-/// (`outcome="unanswered"`). An ask that never left the gateway (no
-/// session, no credit, a request its engine decides without asking, a
-/// decode the gateway placed itself) is not observed. Its name takes the
-/// duration buckets.
-pub(crate) const CONTROLLER_ASK_DURATION_SECONDS: &str =
-    "smg_router_controller_ask_duration_seconds";
+const CONTROLLER_ASK_DURATION_SECONDS: &str = "smg_router_controller_ask_duration_seconds";
 
 /// Histogram buckets for `smg_router_time_to_first_token_seconds`: six per
 /// decade (1, 1.5, 2, 3, 5, 7.5) from 10 ms to 10 s, where a first-token
@@ -820,7 +811,7 @@ pub(crate) fn init_metrics() {
     );
     describe_histogram!(
         CONTROLLER_ASK_DURATION_SECONDS,
-        "Round trip of each ask a gateway under a controller sends for a pair, by kind (pair: the pair's first ask; decode: its decode asked again behind the prefill) and outcome (answered: the controller's decision or Busy came back inside the gateway's wait; unanswered: the wait ran out, or the session ended under a decode's ask): from the route's statement of the ask to its answer or the wait's end; an ask that never left (no session, no credit, a request the gateway's engine decides without asking, a decode the gateway placed itself) is not observed, nor a pair's ask whose session ended under it"
+        "Round trip of each controller ask for a pair or its later decode, by kind (pair or decode) and outcome (answered for a decision or Busy, unanswered for a timeout, cancellation or lost decode answer). Measured from the start of the ask until the answer or the end of the wait. Excludes unsent frames, waits on a kept ask and pair asks whose session ended"
     );
     describe_histogram!(
         "smg_router_tpot_seconds",
@@ -2061,6 +2052,14 @@ impl Metrics {
             "router_type" => router_type
         )
         .increment(1);
+    }
+
+    pub(crate) fn record_controller_ask(kind: &'static str, heard: bool, elapsed: Duration) {
+        let outcome = if heard { "answered" } else { "unanswered" };
+        let build =
+            || histogram!(CONTROLLER_ASK_DURATION_SECONDS, "kind" => kind, "outcome" => outcome);
+        let record = |h: &metrics::Histogram| h.record(elapsed.as_secs_f64());
+        handles::with_static(&handles::CONTROLLER_ASKS, (kind, outcome), build, record);
     }
 
     /// Record one per-request body-path decision with its dominant reason.

@@ -200,7 +200,7 @@ fn selection<'a>(
 ) -> impl for<'c> FnMut(Option<&PrefillSelectionContext<'c>>) -> Result<PlacedPair, Box<PairFailure>>
        + Send
        + 'a {
-    let mut ran = false;
+    let mut ran = Runs::default();
     move |capacity| {
         let inputs = PlacementInputs::default().at_run(&mut ran);
         let stated = Stated::nothing;
@@ -224,8 +224,8 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_charged_once() {
     let pairs = pairs_of(&registry, &policies);
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let hand_on = |pair: PlacedPair| {
-        let (prefill, unsent) = pair.prefill.unsent();
-        ((prefill, pair.decode), unsent)
+        let (prefill, unsent, count) = pair.prefill.unsent();
+        ((prefill, pair.decode), unsent, count)
     };
     let first = acquire_prefill(
         Some(&admission),
@@ -511,9 +511,9 @@ const OWN_ID: &str = "conversation-1";
 /// A gateway of two regular workers whose engine runs the stock single
 /// document beside another model's place: under `limits`, the limits of
 /// its one admission, or under no admission. The stock profile takes
-/// turns, and its binding reads a request's own id as its routing key.
+/// turns, and the view reads a request's own id as its routing key.
 /// Ahead of it stands another model's binding under the stock profile
-/// `beside`, which names no admission and reads no routing key.
+/// `beside`, which names no admission.
 fn turns_beside(
     beside: &str,
     limits: Option<serde_json::Value>,
@@ -526,7 +526,7 @@ fn turns_beside(
     let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
     let mut source = KeySourceSpec::default();
     source.rid = true;
-    document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
     if let Some(limits) = limits {
         document = limited_spec(document, limits);
     }
@@ -536,7 +536,6 @@ fn turns_beside(
     ahead.matcher.model = "another-model".into();
     ahead.profile = Some(beside.into());
     ahead.admission = None;
-    ahead.routing_key = None;
     document.bindings.insert(0, ahead);
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     engine_on(&policies, spec);
@@ -579,8 +578,7 @@ fn asked_beside(
 ///
 /// One pick reads no fact of a request, so its placement names no routing
 /// value: the route's guard counts each request under the route's own key,
-/// not under the id the binding's routing key reads. A whole decision
-/// names that id.
+/// not under the id the view reads. A whole decision names that id.
 ///
 /// The two requests behind the four are over the budget, and each is
 /// refused with a hint. The limit counts each request it passed once, and
@@ -641,10 +639,9 @@ fn a_limit_beside_a_count_of_sends_places_a_request_by_one_pick() {
 ///
 /// The four bodies of one token that the limit passes take the rotation's
 /// turns, and each placement keeps the engine's side of its request. A
-/// whole decision names the id the binding's routing key reads, so the
-/// route's guard counts each request under that id and not under the
-/// route's own key. Under no admission the same bodies go by one pick,
-/// which names no routing value.
+/// whole decision names the id the view reads, so the route's guard counts
+/// each request under that id and not under the route's own key. Under no
+/// admission the same bodies go by one pick, which names no routing value.
 ///
 /// A fifth body is over what is left, and is refused with a hint. The
 /// limit counts each request it passed once, and the refusal once.
@@ -703,8 +700,8 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
     let pairs = pairs_of(&registry, &policies);
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let hand_on = |pair: PlacedPair| {
-        let (prefill, unsent) = pair.prefill.unsent();
-        ((prefill, pair.decode), unsent)
+        let (prefill, unsent, count) = pair.prefill.unsent();
+        ((prefill, pair.decode), unsent, count)
     };
     let admitted = || {
         acquire_prefill(

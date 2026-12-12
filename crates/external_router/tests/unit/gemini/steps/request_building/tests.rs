@@ -7,7 +7,7 @@ use super::request_building;
 use crate::{
     gemini::context::{RequestContext, SharedComponents},
     tenant::{TenantKey, TenantRequestMeta},
-    test_support::{http_client, StubWorkers},
+    test_support::StubWorkers,
 };
 
 /// The step's upstream payload for a request with this body, routed to
@@ -15,7 +15,6 @@ use crate::{
 async fn payload_of(body: serde_json::Value) -> serde_json::Value {
     let request: InteractionsRequest = serde_json::from_value(body).expect("a request");
     let components = SharedComponents {
-        client: http_client(),
         workers: Arc::new(StubWorkers::default()),
         request_timeout: Duration::from_secs(5),
     };

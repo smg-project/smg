@@ -858,14 +858,14 @@ fn pairs_by_request() -> PolicySpec {
             {
                 "match": {"header": {"name": "x-tier", "values": ["gold"]}},
                 "plan": "pd-pair",
-                "profiles": {"prefill": "tier", "decode": "decode"},
+                "profile": {"prefill": "tier", "decode": "decode"},
             },
             {
                 "match": {"prompt_tokens": {"min": 8}},
                 "plan": "pd-pair",
-                "profiles": {"prefill": "long", "decode": "decode"},
+                "profile": {"prefill": "long", "decode": "decode"},
             },
-            {"plan": "pd-pair", "profiles": {"prefill": "short", "decode": "decode"}},
+            {"plan": "pd-pair", "profile": {"prefill": "short", "decode": "decode"}},
         ],
     });
     serde_json::from_value(spec).expect("a well-formed policy spec")

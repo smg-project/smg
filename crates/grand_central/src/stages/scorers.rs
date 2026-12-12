@@ -293,6 +293,12 @@ impl Scorer for LeastRequests {
         true
     }
 
+    // It costs the rows it is handed by their counts in flight: no fact of
+    // the request ([`RequestFacts::in_flight`] reads a row).
+    fn reads_request(&self) -> bool {
+        false
+    }
+
     fn score(
         &self,
         facts: &RequestFacts<'_>,
@@ -366,6 +372,13 @@ impl Scorer for FewestSessions {
     // Scores by the sessions a row holds: a late count moves the pick.
     fn refuses_by_reports(&self) -> bool {
         false
+    }
+
+    /// The rows a picker drew are scored among themselves: each row's
+    /// count of session keys is read off that row alone, and the scores
+    /// are normalized over the rows handed.
+    fn row_wise(&self) -> bool {
+        true
     }
 
     fn score(

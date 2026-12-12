@@ -22,6 +22,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `signals` | map of name to signal | At most 64; a name is a lower-case letter, then lower-case letters, digits and `_`, 63 bytes at most | Empty | The named report values the spec's stages read. |
 | `plugins` | map of name to plugin | Each a plugin loaded under that name | Empty | The plugins the spec's profiles name. |
 | `profiles` | map of name to profile | 1 to 65535; a name of one character or more | Required | The profiles. |
+| `sessions` | map of name to rule | A name is written as a signal's: `by_talk` is taken, and `by-talk` is refused | Empty | The sticky rules that bindings can name. |
 | `admissions` | map of name to admission | At most 16; a name is written as a signal's | Empty | The holds and rate limits that bindings refer to. |
 | `tenants` | map of tenant id to tenant | At most 1,024 ids, each of one character or more; the key `"*"` stands beside them | Empty | What the spec states of each tenant. |
 | `plans` | map | See below | See below | The plans' rules. |
@@ -40,6 +41,23 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `labels` | list of strings | At most 64, unique; each `key` or `key=value` | `[]` | The worker labels a stage may read. |
 | `zones` | list of strings | At most 256, unique; each not empty | `[]` | The zones a stage may tell apart. |
 | `runtimes` | list of strings | At most 64, unique; each not empty | `[]` | The runtime families a stage may tell apart. The key's first name, `engines`, is still read for one release. |
+| `routing_key` | map | See below | Unset | Where every binding's requests read their routing key. |
+
+### `view.routing_key`
+
+Every binding uses this block where the view names it.
+Without it, a binding reads its sessions rule's headers, or gives its requests no key where it has no rule.
+The validator checks the block once and reports an entry's errors under `view.routing_key.sources[M]`.
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `sources` | list | 1 to 8 plain entries, plus up to 4 client and 1 target; 13 at most | Required | The sources, read in order; the first with a value is the key. |
+| `sources[].header` | string | Lower case; credential headers refused | Unset | A request header to read. |
+| `sources[].rid` | boolean | | `false` | `true` reads the request's own id. |
+| `sources[].max_bytes` | integer | 1 to 8192 | `128` | The longest value the source accepts, in bytes. |
+| `sources[].client` | boolean | | `false` | The header tells one client from another, not one session. |
+| `sources[].target` | boolean | | `false` | The header picks one worker by number, among those that can serve the request, and gives no key. Only a profile that scores by `consistent-hash` with no `prefix_tokens` reads it. |
+| `strip_lineage` | boolean | | `false` | Whether to cut the turn and retry suffixes off a key, so that `conv_t2_r1` is keyed as `conv`. |
 
 ## `index.<pattern>`
 
@@ -83,7 +101,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `headroom` | number | 0 to under 1 | `0` | The share of the capacity kept free. |
 
 A rule that writes the old word `capacity` is refused at that word, and the refusal names `capacity_per_worker`.
-The old word stays known for one release, as [an admission's old words](#the-eight-words-of-the-old-layout) do.
+The old word stays known for one release, as [an admission's old words](#the-seven-words-of-the-old-layout) do.
 
 The value names of `used` are these, or `signal.<name>`:
 
@@ -134,6 +152,7 @@ Every scorer has a `weight` setting: a number above 0, `1` by default.
 | `consistent-hash` | `prefix_tokens` | integer | 1 or above | Unset | The depth at which a request with no routing key is keyed by its prefix, in tokens. |
 | `consistent-hash` | `bounded_load.factor` | number | 1 or above | `1.25` | The relative part of the bounded-load rule. |
 | `consistent-hash` | `bounded_load.abs_margin` | integer | 0 or above | `10` | The absolute part of the bounded-load rule, in requests. |
+| `consistent-hash` | `session_key_keeps_overloaded_owner` | boolean | `true` requires a lone ring without `prefix_tokens` or `bounded_load` and a bare `best` | `true` where allowed, otherwise `false` | While the binding steers, a session key can [keep its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto). |
 | `resident-work` | `request_tokens` | integer | 0 or above | Required | What one request adds to a worker's resident tokens. |
 | `least-cost` | `terms` | map of value name to coefficient | At least one; no coefficient of 0; each from -1e15 to 1e15 | Required | The fields whose weighted sum is a worker's cost. |
 | `least-cost` | `margin` | number, or a map of `absolute` and `relative` | `absolute` 0 to 1e15; `relative` 0 to 1e6 | `0` | How far above the least cost a worker still ties for the top score. |
@@ -149,13 +168,31 @@ The `least-cost` weight is at most 1e15.
 | `best` | `sample` | integer | 1 to 64 | Required when the map is written | How many workers the picker scores as a random sample, once the pool has more than twice this many worker rows, and at least 16. |
 | `best-with-temperature` | `temperature` | number | 0 or above | Required | The temperature of the random pick by score; 0 picks as `best` does. |
 
+## `sessions.<name>`
+
+With `view.routing_key`, write no `sticky_header`: the validator says it must be `left out while the spec names view.routing_key`.
+Without the block, write `sticky_header`: the validator says it must be `named while the spec names no view.routing_key`.
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `sticky_header` | string | Lower case; listed in `view.headers` | Required without `view.routing_key` | The header whose value is the session key. |
+| `headers` | list of strings | Unique; each listed in `view.headers` | `[]`: only the sticky header | The headers looked up in order for the key. |
+| `ttl_s` | integer | 1 or above; `4294967295` for ever | `14400` | How long an idle key stays pinned, in seconds. |
+| `sweep_s` | integer | 1 or above | `120` | The seconds between sweeps of idle keys. |
+| `assignment` | string | `delegate`, `random`, `min_load` or `min_group` | `delegate` | How a key seen for the first time finds its worker. |
+| `inflight_cap` | integer | 1 to 65535; `65535` is no cap | `2` | How many requests of one key a worker has in flight before the next one is placed again. |
+| `issue_session_id` | boolean | | `false` | Whether a request that carries no key is given one. |
+| `recovery` | string | `original` or `latest` | `original` | Which of a key's two pins wins once both can be used again. |
+| `rule_placed` | string | `told` or `untold` | `told` | Whether a request that the rule placed by itself is reported to the profile's stages. |
+| `sides` | list of strings | `prefill`, `decode` or both, each once | Unset: both sides | The sides of a pair the rule covers. |
+
 ## `admissions.<name>`
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `load_limits` | list of load limits | At most 4; only with a `scheduler` | `[]` | What the workers can hold: the limits that the scheduler holds requests for. |
 | `scheduler` | map | See below; only with a load limit | Unset; required with a load limit | The queues that hold requests while a load limit is full. |
-| `share` | number | Above 0, at most 1 | `1` | The part of a load limit's room and a rate limit's budget one host may use. |
+| `share` | number or `auto` | Above 0, at most 1; `auto` is one part of as many as the host counts, and the whole in a host that states no count | `auto` | The part of a load limit's room and a rate limit's budget one host may use. |
 | `rate_limits` | list of rate limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 
 An admission that a binding names is on.
@@ -183,58 +220,86 @@ Every other load limit refuses it.
 | `mode` | string | `count-only` or `enforce` | `count-only` | Whether the scheduler holds requests, or only judges and counts. |
 | `retry_after_s` | map of `min` and `max` | Each 1 to 65535, `min` at or under `max` | Required | The range a refusal's retry hint is drawn from, in seconds. |
 | `size` | integer | 1 to 65535 | The sum of the queues' sizes, 65535 at the most | The most requests held at one time over all the queues: in one gateway, or at a controller for all its gateways. |
-| `queues` | list of queues | 1 to 4 | Required | The queues, each for a range of priority bands. |
+| `queues` | list of queues | 1 to 8 | Required | A request's priority picks its queue. A request above the highest queue priority never waits, unless the top queue leaves `priority` out. |
+| `refusal` | map | See [below](#refusal) | Status 429 and no header | How a request is answered that a full queue refuses, or that waited its queue's `timeout_ms`. |
 
 ### `admissions.<name>.scheduler.queues[]`
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `priority` | map of `min` and `max` | Signed 32-bit integers, both inclusive; no band in two queues, and none left out between two queues | Every band | The queue's bands. |
+| `priority` | integer | A signed 32-bit integer that no other queue of the scheduler states | Unset: the top queue, holding every priority above the others (one queue at most) | The queue holds its priority and every lower number above the next queue's priority. The lowest queue holds every number below its own. |
 | `size` | integer | 1 to 65535; at most the scheduler's `size` where one is written | Required | The most tickets of the queue's bands at one time, beside the scheduler's cap over every queue. |
 | `timeout_ms` | integer | 1 to 3599999 | Required | The longest that a request of the queue's bands waits. |
 | `reserved_share` | number | 0 to under 1; a scheduler's shares sum under 1; above 0 only where another queue's band lies under the queue | `0` | The share of every load limit's ceiling that the bands under the queue leave free, but for a starved ticket. |
 | `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age at which the first waiting request of the queue's bands is tried ahead of every higher band, against each load limit's whole ceiling. |
 | `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`; each but `fifo` needs `starvation_threshold_ms` | `fifo` | Which waiting request of a band goes next: the first, the earliest that fits, the tightest fit, the smallest that fits, or the next tenant's earliest that fits. |
-| `can_preempt` | boolean | `true` only where another queue's band lies under the queue | `false` | Whether a request of the queue's bands that would wait puts one placed request of a lower band out, before that request's first data frame. |
+| `can_preempt` | boolean | `true` only where a queue under the queue writes `preemptible: before_first_byte` or `always` | `false` | Whether a request of the queue's bands that would wait evicts one placed request of a lower queue, as far as that queue's `preemptible` reaches. |
+| `preemptible` | string | `never`, `before_first_byte` or `always`; without effect where no queue over the queue writes `can_preempt: true` | `never` | How far an eviction reaches into the queue's requests. One whose client received nothing waits again, first among those of its queue. Under `always` any other ends with an error. |
 
 A request whose band no queue takes is never held.
-A queue that states no `priority` takes every band, so it is its scheduler's one queue.
+
+Under a controller a queue's `never` holds, and its other two values act alike: a request is evicted before its first byte alone, and ends.
+An SMG gateway does not put a request back yet: it answers 503, and it reads `always` as `before_first_byte`.
+
+A queue that states no `priority` is the top queue: it takes every band above the other queues.
+One queue at most leaves it out.
 A queue that states its `size` and `timeout_ms` alone reserves nothing, does not age, and its order is `fifo`.
 
 ### `admissions.<name>.rate_limits[]`
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `by` | string | `tenant` or `admission` | `tenant` | Whose budget the limit is. |
+| `shared` | boolean | `false` or `true` | `false` | Each tenant has its own budget. Set `true` for one budget across the admission. |
+| `by` | string | `tenant` or `admission` | Unset | Deprecated for one release. Use `shared: false` for `tenant` and `shared: true` for `admission`. A limit cannot set both keys. |
 | `requests_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in requests a minute. |
 | `tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in tokens of every kind together a minute. |
 | `uncached_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in uncached input tokens a minute: the part of a prompt that the worker computes. |
 | `cached_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in cached input tokens a minute: the part of a prompt that the worker takes from its cache. |
 | `output_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in output tokens a minute: the tokens of the answer. |
+| `input_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in input tokens a minute: the whole prompt, cached or not. |
 | `burst_s` | integer | 1 to 60 | `60` | The seconds of each amount that a limit's counter holds: what bounds a burst. |
 | `mode` | string | `count-only` or `enforce` | `count-only` | Whether the limit refuses, or only judges and counts. |
+| `refusal` | map | See [below](#refusal); the limits in `enforce` of one admission that state one amount answer alike | Status 429 and no header | How a request over the limit's budget is answered. |
 
-### The eight words of the old layout
+### `refusal`
+
+A rate limit and a scheduler each take the block, with the same two keys.
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `status` | integer | 400 to 599 | 429 in a rate limit and in a scheduler | The status of the answer to a request that the place refuses. |
+| `headers` | map of names to texts | At most 64, and 8192 bytes of names and texts; a lowercase header name, written once, outside those below; a text of printable ASCII with no space at either end | `{}` | The headers added to that answer, as written: none is computed from a budget. |
+
+No block names a header that the answer's host writes itself:
+
+- the retry hint, `retry-after`;
+- the headers of the answer's body: `content-length`, `content-type`, `content-encoding` and `transfer-encoding`;
+- those of its connection: `connection`, `keep-alive`, `proxy-connection`, `te`, `trailer` and `upgrade`.
+
+The retry hint of a refusal stays computed, and the code in the answer's body stays as it is.
+A limit in `count-only` refuses nobody, so its block answers nothing and no other limit's block is held to it.
+
+A host says on its stage registry that it answers by the block: `StageRegistry::answering_refusal_blocks`.
+Under any other host a block in an admission that a binding names is refused.
+The refusal names the block's path: `admissions.<name>.rate_limits[N].refusal`, or `admissions.<name>.scheduler.refusal`.
+The engine hands such a host the block of the place that refused, beside the refusal: [Admissions](policy-spec.md#admissions) has the rules.
+
+### The seven words of the old layout
 
 A spec that writes one of these words is refused at the word's path, and the refusal names its new place.
 The words stay known for one release.
-A ninth old word stands outside an admission: the `capacity` of a `has-room` rule, refused the same way and written `capacity_per_worker`.
+An eighth old word stands outside an admission: the `capacity` of a `has-room` rule, refused the same way and written `capacity_per_worker`.
 
-An admission of the old layout that wrote no `priority` held the bands under 0: its queue writes `priority: { max: -1 }`.
+An admission of the old layout that wrote no `priority` held the bands under 0: its queue writes `priority: -1`.
 The refusal of `queue_size` says so, and `queue_timeout_ms` moves into that same queue.
 
-The old `enabled` was `false` by default, and an admission is on now where a binding names it.
-So one that left the word out is on, and its spec meets no refusal for it.
-One that wrote `false` is refused first, and is on once the word is out.
-To keep such an admission off, take its name out of each binding: [a worked example](rate-limit-tenants.md#a-worked-example) shows the refusal that says so.
-Two other fields named `enabled` stand as they were: the form `admission: { enabled: false }` on a binding, and a binding's `overload.enabled`.
+The reader refuses `enabled` on an admission as an unknown field.
 
 | Old word | Type | Bounds | Written now |
 |---|---|---|---|
-| `admissions.<name>.enabled` | null | A value is refused | Left out: an admission is on where a binding names it, and off where none does. |
 | `admissions.<name>.mode` | null | A value is refused | `scheduler.mode` |
-| `admissions.<name>.priority` | null | A value is refused | Each queue's own `priority`: a queue that states none takes every band. |
-| `admissions.<name>.queue_size` | null | A value is refused | A queue's `size`, and that queue's `priority: { max: -1 }` where the admission wrote no `priority`; the cap over all queues is `scheduler.size`. |
+| `admissions.<name>.priority` | null | A value is refused | Each queue's own `priority`: a queue that states none takes every band alone, and beside `priority: 100` holds 101 and up. |
+| `admissions.<name>.queue_size` | null | A value is refused | A queue's `size`, and that queue's `priority: -1` where the admission wrote no `priority`; the cap over all queues is `scheduler.size`. |
 | `admissions.<name>.queue_timeout_ms` | null | A value is refused | A queue's `timeout_ms`, in the queue that takes the `size`. |
 | `admissions.<name>.retry_after_s` | null | A value is refused | `scheduler.retry_after_s` |
 | `admissions.<name>.bands` | null | A value is refused | `scheduler.queues`: an entry's `queue_size`, `queue_timeout_ms` and `queue_order` are a queue's `size`, `timeout_ms` and `order`. |
@@ -247,6 +312,7 @@ Two other fields named `enabled` stand as they were: the form `admission: { enab
 | `max_priority` | integer | A signed 32-bit integer | Unset: no bound | The tenant's highest priority band: the engine cuts the band a request of the tenant states to it. |
 
 The key `"*"` is every request that no id names, and a request of no tenant too.
+A binding's `match.tenant` and each of its `canary.tenants` must be listed by their own ids.
 
 ## `plans.pd-pair`
 
@@ -260,30 +326,27 @@ The key `"*"` is every request that no id names, and a request of no tenant too.
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `match` | map | See below | `{ model: "*" }` | Which requests the binding applies to. |
-| `profile` | string | A profile's name | Unset | The profile of a `single` decision. |
-| `plan` | string | `single`, `pd-pair` or `epd` | `single` | Which roles one decision fills. |
-| `profiles` | map of side to profile name | `single`, or every side of the plan | Empty | The profile of each side. |
+| `profile` | string or map of side to profile name | One name under `single`, every side under `pd-pair` or `epd` | Required | The profile that decides each side. |
+| `plan` | string | `single`, `pd-pair` or `epd` | `single` | Which roles one decision fills. A single request passes over a binding of `pd-pair` or `epd`. |
+| `labels` | list of strings | Unique, listed in `view.labels` | `[]`: no restriction | The binding's workers must carry every label. |
 | `overload` | map | See below | Unset | The binding's settings for the overload check. |
-| `routing_key` | map | See below | Unset | Where the binding's requests take their routing key from. |
-| `sessions` | map | See below | Unset | The sessions rule. |
+| `sessions` | string | The name of a rule under `sessions` | Unset | The sticky rule the binding follows. |
 | `shadow` | string, or a map of side to profile name | | Unset | A second profile that decides next to the live one, and is only counted. |
 | `canary` | map | See below | Unset | A second profile that decides a share of the requests. |
 | `override` | string | `allowed` or `locked` | `locked` | Whether a request may name the profile that decides it. |
-| `admission` | string, or `{ enabled: false }` | An admission's name | Unset | The admission the binding's requests are under: an admission is on where a binding names it. |
+| `admission` | string | A name in `admissions` | Unset | The admission the binding's requests are under. |
 
 ### `bindings[].match`
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `model` | string | An exact id, `prefix*`, `*suffix` or `*` | `*` | The request's model id, after any model alias is applied. |
-| `phase` | list of strings | `single`, `prefill`, `decode`, `encode` | `[]`: every phase | The phases the binding covers. |
-| `tenant` | string | Not empty | Unset | The tenant the request resolved to. |
+| `tenant` | string | An id listed in `tenants` | Unset | The tenant the request resolved to. |
 | `priority` | map of `min` and `max` | Signed 32-bit integers | Unset | The request's priority band, as a closed range. |
 | `header.name` | string | Lower case; listed in `view.headers` | Required in `header` | A request header. |
 | `header.values` | list of strings | Unique | `[]`: the header being present is enough | The values that match. |
 | `prompt_tokens` | map of `min` and `max` | 0 to 4294967295 | Unset | The request's prompt size, as a closed range. |
 | `uncached_tokens` | map of `min` and `max` | 0 to 4294967295; where the engine estimates it: an SMG gateway, and the standalone controller on a `single` binding | Unset | The request's estimated uncached tokens, as a closed range: its prompt size less the deepest prefix the index of cache events holds for a worker, or for a prefill. |
-| `labels` | list of strings | Unique | `[]`: no restriction | Worker labels: the binding's requests go only to workers that carry them. |
 
 ### `bindings[].overload`
 
@@ -294,44 +357,22 @@ The key `"*"` is every request that no id names, and a request of no tenant too.
 | `token_usage` | null | A number is refused | Unset | Kept only so that a number written here is refused, with the field's path. |
 | `shed_when_all_vetoed` | boolean | | `false` | Whether to refuse with 503 when every usable worker is over its thresholds, instead of falling back. |
 
-### `bindings[].routing_key`
-
-| Field | Type | Bounds | Default | Meaning |
-|---|---|---|---|---|
-| `sources` | list | 1 to 8 plain entries, plus up to 4 client and 1 target; 13 at most | Required | The sources, read in order; the first with a value is the key. |
-| `sources[].header` | string | Lower case; credential headers refused | Unset | A request header to read. |
-| `sources[].rid` | boolean | | `false` | `true` reads the request's own id. |
-| `sources[].max_bytes` | integer | 1 to 8192 | `128` | The longest value the source accepts, in bytes. |
-| `sources[].client` | boolean | | `false` | The header tells one client from another, not one session. |
-| `sources[].target` | boolean | | `false` | The header picks one worker by its number among the workers that can serve the request, and gives no key. |
-| `strip_lineage` | boolean | | `false` | Whether to cut the turn and retry suffixes off a key, so that `conv_t2_r1` is keyed as `conv`. |
-
-### `bindings[].sessions`
-
-| Field | Type | Bounds | Default | Meaning |
-|---|---|---|---|---|
-| `sticky_header` | string | Lower case; listed in `view.headers` | Required without `routing_key` | The header whose value is the session key. |
-| `headers` | list of strings | Unique; each listed in `view.headers` | `[]`: only the sticky header | The headers looked up in order for the key. |
-| `ttl_s` | integer | 1 or above; `4294967295` for ever | `14400` | How long an idle key stays pinned, in seconds. |
-| `sweep_s` | integer | 1 or above | `120` | The seconds between sweeps of idle keys. |
-| `assignment` | string | `delegate`, `random`, `min_load` or `min_group` | `delegate` | How a key seen for the first time finds its worker. |
-| `inflight_cap` | integer | 1 to 65535; `65535` is no cap | `2` | How many requests of one key a worker has in flight before the next one is placed again. |
-| `issue_session_id` | boolean | | `false` | Whether a request that carries no key is given one. |
-| `recovery` | string | `original` or `latest` | `original` | Which of a key's two pins wins once both can be used again. |
-| `rule_placed` | string | `told` or `untold` | `told` | Whether a request that the rule placed by itself is reported to the profile's stages. |
-| `sides` | list of strings | `prefill`, `decode` or both, each once | Unset: both sides | The sides of a pair the rule covers. |
+A block with `enabled` or `shed_when_all_vetoed` true is refused where a profile that can decide the binding's requests does not list `not-overloaded`.
 
 ### `bindings[].canary`
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `profile` | string | A profile's name | Empty | The canary's profile under the `single` plan. |
-| `profiles` | map of side to profile name | | Empty | The canary's profiles, by side or by the key `single`. |
+| `profile` | string or map of side to profile name | One name under `single`, one or more sides under `pd-pair` or `epd` | Required | Each side left out uses the binding's profile for that side. |
 | `percent` | integer | 1 to 100 | Unset | The percent of routing keys, and of requests with no key, that the canary decides. |
-| `tenants` | list of strings | Unique; each not empty | `[]` | The tenants whose requests the canary decides. |
+| `tenants` | list of strings | Unique ids listed in the spec's `tenants` | `[]` | The tenants whose requests the canary decides. |
 | `header.name`, `header.values` | as in `match.header` | | Unset | A request header that selects the canary. |
 
 A canary sets exactly one of `percent`, `tenants` and `header`.
+
+A canary whose profile alone scores by `consistent-hash` with no `prefix_tokens` has a limit beside a target entry.
+By `percent` it holds every single request of its binding to the number, also those the binding's own profile decides.
+By `tenants` or `header` the number holds the canary's requests alone.
 
 ## `explain`
 

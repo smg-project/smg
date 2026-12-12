@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::{
     audio::{
         decode::audio_max_decoded_bytes,
+        reserve_refused,
         transforms::{
             bandlimited_resample, ensure_resampled_within_cap, hann_window, mel_bands, mel_basis,
         },
@@ -276,11 +277,8 @@ impl Qwen3AudioProcessor {
                 ));
             }
             if samples.len() < pad_to {
-                let pad_error = |e: std::collections::TryReserveError| {
-                    TransformError::ShapeError(format!(
-                        "failed to allocate the Qwen3 audio pad: {e}"
-                    ))
-                };
+                let pad_error =
+                    |error| reserve_refused("failed to allocate the Qwen3 audio pad", error);
                 let mut padded = match samples {
                     Cow::Borrowed(borrowed) => {
                         let mut padded = Vec::new();
@@ -337,9 +335,8 @@ impl Qwen3AudioProcessor {
         // The features take their storage from the thread's scratch pool, as
         // the image tensors do: the encoder input gives it back when it is
         // written out, so the next clip's features land on mapped pages.
-        let mut all_features = scratch::try_take_f32_cap(feature_values).map_err(|e| {
-            TransformError::ShapeError(format!("failed to allocate Qwen3 audio features: {e}"))
-        })?;
+        let mut all_features = scratch::try_take_f32_cap(feature_values)
+            .map_err(|error| reserve_refused("failed to allocate Qwen3 audio features", error))?;
         all_features.resize(feature_values, 0.0);
         let frontend = self
             .frontend

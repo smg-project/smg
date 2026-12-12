@@ -56,10 +56,10 @@ fn token_stage(wait_ms: u32, tickets: u32) -> (WorkerSelectionStage, Arc<WorkerR
                 "load_limits":[{{"pool":"prefill","used":{{"sent.uncached_tokens":1}},
                     "capacity_per_worker":{ROOM}}}],
                 "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
-                    "queues":[{{"priority":{{"max":0}},"size":{tickets},
+                    "queues":[{{"priority":0,"size":{tickets},
                         "timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
-                "profiles":{{"prefill":"p","decode":"p"}},"admission":"batch"}}]}}"#
+                "profile":{{"prefill":"p","decode":"p"}},"admission":"batch"}}]}}"#
     );
     let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
     let stage = round_robin_pd_stage(Arc::clone(&registry));

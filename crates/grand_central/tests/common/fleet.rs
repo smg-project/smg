@@ -101,10 +101,10 @@ use crate::{
 
 /// The leader's address and the standby's of a pair: one host, two
 /// addresses, so both listen on one replication port as replicas
-/// configured alike do. Linux routes the second with no alias; another
-/// host refuses its bind, and a case that binds it is ignored there.
+/// configured alike do. Linux routes the second with no alias; where a
+/// host has no such address, a case that binds it skips.
 const LEADER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-const STANDBY: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+pub const STANDBY: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 
 /// How often the harness's dialer asks every engine: the check interval of
 /// every registration.

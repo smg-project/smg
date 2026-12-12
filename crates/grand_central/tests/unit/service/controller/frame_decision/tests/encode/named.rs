@@ -58,7 +58,7 @@ fn store_of(mut document: PolicySpec) -> Arc<MemoryStore> {
 
 /// The encode plan's document whose pair is the presets `prefill` and
 /// `decode`, with the encoders under the preset `encode`. A side that is
-/// the hash ring brings the binding its target source.
+/// the hash ring sets the view's target source.
 fn encode_plan_of(encode: &str, prefill: &str, decode: &str) -> PolicySpec {
     let document = PolicySpec::epd_presets(encode, prefill, decode);
     document.expect("presets of this build")
@@ -875,18 +875,18 @@ fn where_no_prefill_is_counted_an_encode_requests_frame_leaves_its_hold() {
     }
 }
 
-/// Under a binding that names no target source an encode request's frame
+/// Under a view that names no target source an encode request's frame
 /// is read for no number: its host read the number under another
-/// document. The encode plan here pairs two hash rings, and its binding's
-/// block of sources is left the target source out. Over three prefills and
+/// document. The encode plan here pairs two hash rings, and the view's
+/// block leaves out the target source. Over three prefills and
 /// three decodes, each of eight frames is answered with a number as it is
 /// with none, by its own decision's pick: over the frames the picks are
 /// more than one pair. The numbers are those that reach a pair where a
 /// side reads them, one past the workers, and the widest.
 #[test]
-fn an_encode_requests_number_is_not_read_under_a_binding_that_names_no_target_source() {
+fn an_encode_requests_number_is_not_read_under_a_view_that_names_no_target_source() {
     let mut document = encode_plan_of("random", RING, RING);
-    let block = document.bindings[0].routing_key.as_mut();
+    let block = document.view.routing_key.as_mut();
     let block = block.expect("the ring's block of sources");
     block.sources.retain(|source| !source.target);
     let store = store_of(document);

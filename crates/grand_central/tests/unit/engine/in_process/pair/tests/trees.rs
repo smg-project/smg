@@ -396,35 +396,6 @@ fn a_side_whose_profile_is_named_no_row_walks_its_tree_too() {
     assert_eq!(lent.recorded(), []);
 }
 
-/// A side whose own profile reads no sent prefix walks no tree, though its
-/// list's table holds one: a binding of the decode phase alone under
-/// `cache_aware` is listed ahead of a pair whose sides take turns, so the
-/// decodes' table asks for the tree of a decode request asked alone. The
-/// pair's decode side is not decided inside it: the maker is asked for no
-/// entry, and the tree stores nothing.
-#[test]
-fn a_side_whose_own_profile_reads_no_sent_prefix_walks_no_tree() {
-    let pair = PolicySpec::pair_presets("round_robin", "round_robin");
-    let mut document = pair.expect("the pair presets");
-    let stock = PolicySpec::preset("cache_aware").expect("a preset");
-    let mut ahead = stock.bindings[0].clone();
-    ahead.matcher.phase = vec![Phase::Decode];
-    ahead.profile = Some("ahead".into());
-    document.bindings.insert(0, ahead);
-    let aware = stock.profiles.into_values().next();
-    document
-        .profiles
-        .insert("ahead".into(), aware.expect("the preset's profile"));
-    let lent = Lent::under(document, [Some(16); 2], None);
-    let spec = lent.host.engine.spec();
-    assert!(!spec.engine().side_reads_sent(MODEL, Phase::Decode));
-    assert!(spec.engine().reads_sent_for(MODEL, Phase::Decode));
-    let sent = tokens(1_000, 4);
-    let (_, asked) = lent.decide(&sent, 1);
-    assert!(asked.is_empty(), "no entry is asked for: {asked:?}");
-    assert_eq!(lent.holders(&sent), NOBODY);
-}
-
 /// A pair's request of text reads the record of sent prefixes on both
 /// sides, whatever its host lends: a side walks its token tree for a
 /// request hashed by token blocks alone, and the maker is asked for no
@@ -875,9 +846,6 @@ fn the_crates_own_owner_lends_each_side_of_a_pair_its_tree() {
 fn a_pair_whose_sides_read_no_sent_prefix_is_made_no_sides_map() {
     let pair = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = pair.expect("the pair presets");
-    for binding in &mut document.bindings {
-        binding.matcher.phase = vec![Phase::Prefill, Phase::Decode];
-    }
     let single = PolicySpec::preset("cache_aware").expect("a preset");
     document.profiles.extend(single.profiles);
     document.bindings.extend(single.bindings);

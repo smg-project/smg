@@ -1,8 +1,8 @@
-//! The order inside a band in a host's own process, from the document to
-//! the turn: under a queue that says `first-fit`, a request that fits
-//! passes a waiting ticket of its band that does not. Under one that says
+//! The order inside a queue in a host's own process, from the document to
+//! the turn. Under `first-fit`, a request that fits passes a waiting
+//! ticket of the same queue that does not. Under a queue that says
 //! `best-fit`, the waiting ticket that fills the room goes ahead of the
-//! band's earliest one. Under one that says `tenant-fair`, the band's
+//! queue's earliest one. Under one that says `tenant-fair`, the queue's
 //! tenants take turns.
 
 use super::*;
@@ -17,7 +17,7 @@ fn ordered(order: Option<&str>) -> &'static InProcess {
     // The queue's own longest wait leaves its threshold far off: no
     // ticket of a case turns starved while the case runs.
     let mut own = json!({
-        "priority": { "min": -100, "max": -100 },
+        "priority": -100,
         "size": 3,
         "timeout_ms": 600_000,
         "starvation_threshold_ms": 599_999,
@@ -26,9 +26,9 @@ fn ordered(order: Option<&str>) -> &'static InProcess {
         own["order"] = json!(order);
     }
     let queues = json!([
-        { "priority": { "max": -101 }, "size": 3, "timeout_ms": 1000 },
+        { "priority": -101, "size": 3, "timeout_ms": 1000 },
         own,
-        { "priority": { "min": -99, "max": -1 }, "size": 3, "timeout_ms": 1000 },
+        { "priority": -1, "size": 3, "timeout_ms": 1000 },
     ]);
     let document = queued(holding(stock("round_robin"), 1, load_limits, 3), queues);
     let catalog = StageRegistry::builtin()

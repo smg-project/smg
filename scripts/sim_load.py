@@ -19,6 +19,7 @@ import argparse
 import json
 import random
 import statistics
+import sys
 import threading
 import time
 import urllib.error
@@ -84,6 +85,7 @@ def send_streaming(url: str, endpoint: str, model: str, prompt: str, max_tokens:
     start = time.perf_counter()
     last = start
     res = Result(ok=False)
+    done = False
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             for raw in resp:
@@ -92,11 +94,15 @@ def send_streaming(url: str, endpoint: str, model: str, prompt: str, max_tokens:
                     continue
                 payload = line[len("data:") :].strip()
                 if payload == "[DONE]":
+                    done = True
                     break
                 try:
                     obj = json.loads(payload)
                 except json.JSONDecodeError:
                     continue
+                # The gateway ends a failed stream with an error frame, then [DONE].
+                if "error" in obj:
+                    return Result(ok=False)
                 if _chunk_text(endpoint, obj):
                     now = time.perf_counter()
                     if res.ttft is None:
@@ -106,7 +112,7 @@ def send_streaming(url: str, endpoint: str, model: str, prompt: str, max_tokens:
                     last = now
                     res.output_tokens += 1
         res.e2e = time.perf_counter() - start
-        res.ok = res.output_tokens > 0
+        res.ok = done and res.output_tokens > 0
         return res
     except (urllib.error.URLError, TimeoutError, OSError):
         return Result(ok=False)
@@ -214,6 +220,8 @@ def main() -> None:
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2)
+    if not ok:
+        sys.exit("no request succeeded")
 
 
 if __name__ == "__main__":

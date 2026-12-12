@@ -64,12 +64,16 @@ This table says what each section of this page means for such a gateway:
 - A spec can set rate limits: each allows a *budget* of requests or tokens, for each *tenant* (the caller that a request belongs to) or for all together.
 - A budget refills evenly, the whole amount in a minute.
 - For the requests it decides by itself, each gateway counts those limits by itself, and may hand out only its `share` of each budget.
-- `share` is a field of the spec's admission, `admissions.NAME.share`, and 1 by default: each gateway then hands out a whole budget.
+- `share` is a field of the spec's admission, `admissions.NAME.share`, and `auto` by default: in this build each gateway then hands out a whole budget.
 - So set it to one over the number of gateways: [Several gateways](rate-limit-tenants.md#several-gateways) has the rule.
 - An answer `Busy` means the same: decide this one yourself.
 - `smg_grand_central_decide_busy_total` counts the controller's `Busy` answers, and `smg_grand_central_decide_budget_outlasted_total` the decisions it dropped because too little time was left.
 - A controller that is down raises neither counter: its `/readiness` no longer answers 200.
 - On a gateway, `smg_worker_selection_total` counts a request that the controller placed under `policy="controller"`, and a request the gateway decided by itself under another name.
+- `smg_policy_placed_without_controller_total{reason}` counts each request the gateway placed by itself, by why.
+- Its `reason` is `no-session`, `late`, `busy`, `no-credit`, `in-flight` or `unsent` for an ask with no answer.
+- It is `past-deadline` or `no-target-held` for an answer the gateway gave up.
+- It is `not-asked` where the placing call asks no controller by its own rule; a route that never asks counts nothing.
 - No fixed fraction under `controller` is normal: a gateway never asks about a few kinds of request.
 - [A gateway that calls the service](service.md#a-gateway-that-calls-the-service) lists those kinds of request, route by route.
 - The choice of an encode worker, which turns an image or other media item into a model's input, never counts under `controller` either.
@@ -94,6 +98,7 @@ This table says what each section of this page means for such a gateway:
 - With no lease flag, the restarted controller treats a held request that asks again as a new arrival: the request keeps no place from before the restart.
 - A controller on a lease file or a named `Lease` takes the lead again in the way a new leader does: [The leader changes](#the-leader-changes) has the rules.
 - It first waits out its earlier run's lease, `--lease-duration-ms`, unless that run gave the lease up at its shutdown.
+- Where it copies a leader's list, it holds no frame of a leader at its start, and waits two renew periods more in both cases.
 - It keeps the number of a *ticket*, a held request's place in the hold, that its earlier run issued: that request keeps its place among the held requests that asked.
 - A request that reaches the controller before the first watch does is decided over the workers registered again by then.
 - With no worker registered yet for its model, the controller answers that request `Busy` too, until the list is proven.
@@ -125,24 +130,29 @@ This table says what each section of this page means for such a gateway:
 - Its end, good or bad, is not counted by the controller's circuit breaker for that worker.
 - The requests that a gateway decided by itself are not restored: the controller keeps no count of them, before or after.
 - A spec's sessions rule keeps the requests that share a key on one worker, a *sticky session*, and records that worker as the key's *session pin*.
-- Under a spec with a sessions rule, the controller restores session pins too: for each key, the worker on which a controller last placed it.
+- Under a spec whose bindings name a sessions rule, the controller restores session pins too: for each key, the worker on which a controller last placed it.
 - The controller's log line `a gateway is welcomed` counts what each gateway listed and what was restored: [The leader changes](#the-leader-changes) has its fields.
 - A restarted controller's rate-limit counters start full, its circuit breakers closed and its failed-probe counts at nothing.
 - Its *decision records* are gone too: what it had kept of single decisions, for an operator to read later.
 - So in the minute that a budget takes to refill, a tenant can spend five budgets, with no [`burst_s`](rate-limit.md#the-bucket) written.
 - A full counter and that minute's refill are then two budgets at the controller, and two at the gateways by `share`; the new run's full counter is the fifth.
+- Requests that ask more than one gateway's `share` of a budget can raise that sum, by one budget for each further gateway: [Several gateways](rate-limit-tenants.md#several-gateways) says how.
 
 ## The leader changes
 
 - Controllers that run together are called replicas, and share one lease: a file, or a named Kubernetes `Lease`.
 - The controller that holds the lease leads; the others are standbys, and one of them takes over when the leader fails.
 - A leader renews the lease every `--lease-renew-period-ms`, 1 second by default, and each standby looks at the lease as often.
-- When the leader fails, the lease stops changing: a standby takes it once it has seen it unchanged for `--lease-duration-ms`, 3 seconds by default.
-- A leader that shuts down gives the lease up, and a standby takes it at its next look.
+- A standby waits for the lease to stand unchanged for `--lease-duration-ms`, 3 seconds by default.
+  A clean shutdown normally releases it at once.
+- An unsynced standby waits two renew periods more in either case.
+- With checks on time, [failover](guarantees.md#replication) takes up to 4 s from the leader's death for a synced standby and 6 s for an unsynced one by default.
 - A standby copies its leader's worker list over the leader's replication listener, `--replication-listen`.
 - It copies only where `--identity-as-told` lists `replication` and the controllers start without `--tls-cert`.
 - So under TLS no standby copies it: each replica writes `this replica follows no leader` in its log at its start, with the reason.
-- `smg_grand_central_replication_synced` reads 1 on a standby that has its leader's list; where standbys copy it, alarm on a standby that reads 0, as [What to alert on](watch-it.md#what-to-alert-on) says.
+- `smg_grand_central_replication_synced` drops to 0 on a restore request, a rejected event or a change of leader, and once the last frame is older than the sync bound.
+- It returns to 1 when a frame leaves the standby at its leader's head; after a restore request, once the snapshot is restored and caught up.
+  [What to alert on](watch-it.md#what-to-alert-on) covers a standby that stays at 0.
 - [Run more than one controller](run-as-a-service.md#6-run-more-than-one-controller) has the setup.
 - Such a standby keeps the worker list and each worker's status: its list counts as proven at once, and a worker that a `RegisterWorker` call registered stays.
 - A standby that copied nothing takes over with no worker, as a restarted controller does.
@@ -152,7 +162,7 @@ This table says what each section of this page means for such a gateway:
 - It sends them in a series of messages, right after it connects.
 - Each message must come within 5 seconds of the one before, and all of them within 30 seconds.
 - A gateway that misses either bound has its connection ended, and sends the lists again on its next connection.
-- The new leader restores the listed requests and session pins whose workers it knows; it restores a pin only under a spec with a sessions rule.
+- The new leader restores the listed requests and session pins whose workers it knows; it restores a pin only under a spec whose bindings name a sessions rule.
 - A listed request whose worker it does not know is not restored, as [after a restart](#the-controller-restarts).
 - For each gateway, the new leader writes one log line, `a gateway is welcomed`: its fields `leases_restored` and `pins_restored` count what it restored.
 - Its fields `leases` and `pins` count what the gateway listed, and no series counts either.
@@ -172,6 +182,7 @@ What a new leader does not keep:
 | A held request's ticket at a full hold | New arrivals can fill the hold before its gateway asks: the request, if it would still wait, then gets 429 with the code `policy_hold_full`. |
 
 In the minute that a budget takes to refill, a tenant can spend five budgets with no `burst_s` written, as [after a restart](#the-controller-restarts).
+Requests that ask more than one gateway's `share` of a budget can raise that sum, as the same list says.
 
 A *pair* is a request that two workers serve together: one reads the prompt (prefill), and another writes the answer (decode).
 Under `plans.pd-pair.decode: after-prefill`, a pair's decode worker is picked a second time once its prefill has answered: [Pick the decode after the prefill](prefill-decode-and-encode.md#pick-the-decode-after-the-prefill) has the rules.

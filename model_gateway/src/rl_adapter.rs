@@ -15,7 +15,9 @@ use smg_rl::{
     RlWorkerView,
 };
 use smg_worker::{
-    connection::http_client::WorkerHttpClientCache, identity::basic::Worker, registry::WorkerId,
+    connection::http_client::{LazyHttpClient, WorkerHttpClientCache, STALE_POOL_TLS_POLICY},
+    identity::basic::{is_tls_policy_current, try_http_client, Worker},
+    registry::WorkerId,
 };
 use tracing::warn;
 
@@ -30,17 +32,23 @@ use crate::{
 /// Label an engine (or an operator) sets to name the worker's RL control app.
 pub const CONTROL_URL_LABEL: &str = "rl.control_url";
 
+/// Cached entry for a gRPC/ZMQ control client slot, or the TLS generation and
+/// error string from the last failed build so a later reload retries it.
+type ControlClientEntry = Result<Arc<LazyHttpClient>, (u64, String)>;
+
 /// Read-only registry view for the RL crate.
 pub struct RegistryRlView {
     registry: Arc<WorkerRegistry>,
     client_cache: Arc<WorkerHttpClientCache>,
-    /// Control clients for gRPC and ZMQ workers, by pool config. The gateway
-    /// cache holds weak entries that live only while some HTTP worker uses the
-    /// same config, and these workers hold no client of their own, so without
-    /// a strong handle here every control call would build a fresh client. A
-    /// failed build is kept as well: logged once, reported on each 422.
+    /// Hot-reloadable control client slots for gRPC and ZMQ workers, by pool
+    /// config. The gateway cache holds weak entries that live only while some
+    /// HTTP worker uses the same config, and these workers hold no client of
+    /// their own, so storing cache-backed [`LazyHttpClient`] slots keeps each
+    /// shared pool warm while lazily swapping to new TLS credentials on
+    /// [`WorkerHttpClientCache::reload_tls`]. A failed build records the TLS
+    /// generation it failed at so a subsequent reload retries automatically.
     /// Pruned in [`RlWorkerView::list`] to the configs still registered.
-    control_clients: Mutex<HashMap<HttpPoolConfig, Result<Arc<reqwest::Client>, String>>>,
+    control_clients: Mutex<HashMap<HttpPoolConfig, ControlClientEntry>>,
 }
 
 impl RegistryRlView {
@@ -59,18 +67,30 @@ impl RegistryRlView {
             .control_clients
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(client) = clients.get(pool) {
-            return client.clone();
+        let live_gen = self.client_cache.tls_generation();
+        if let Some(entry) = clients.get(pool) {
+            match entry {
+                Ok(slot) => return Ok(slot.client()),
+                Err((failed_gen, err)) if *failed_gen >= live_gen => return Err(err.clone()),
+                Err(_) => {}
+            }
         }
-        let client = self.client_cache.get(pool, false);
-        if let Err(e) = &client {
-            warn!(
-                error = %e, ?pool,
-                "no HTTP client for RL control endpoints with this pool config"
-            );
+        match self.client_cache.slot(pool, false) {
+            Ok(slot) => {
+                let slot = Arc::new(slot);
+                let client = slot.client();
+                clients.insert(pool.clone(), Ok(slot));
+                Ok(client)
+            }
+            Err(e) => {
+                warn!(
+                    error = %e, ?pool,
+                    "no HTTP client for RL control endpoints with this pool config"
+                );
+                clients.insert(pool.clone(), Err((live_gen, e.clone())));
+                Err(e)
+            }
         }
-        clients.insert(pool.clone(), client.clone());
-        client
     }
 
     /// Drop the handles no registered gRPC or ZMQ worker needs anymore.
@@ -89,19 +109,35 @@ impl RegistryRlView {
     /// Where control calls for `worker` go and which client carries them.
     ///
     /// HTTP workers are controlled through themselves, with the client the
-    /// gateway negotiated for them. Other transports need an advertised or
-    /// operator-supplied `rl.control_url`, resolved against the worker's own
-    /// host, and use the shared control client for their pool config.
+    /// gateway negotiated for them. Discovery keeps the canonical
+    /// `worker.base_url()` as `control_url`; when the worker dials an
+    /// SNI-rewritten origin (`http_base_url() != base_url()`), the SNI origin
+    /// rides separately in `control_dial_url` for the gateway's pinned proxy
+    /// client. Other transports need an advertised or operator-supplied
+    /// `rl.control_url`, resolved against the worker's own host, and use the
+    /// shared control client for their pool config.
     fn control_endpoint(
         &self,
         worker: &Arc<dyn Worker>,
-    ) -> (Option<String>, Result<Arc<reqwest::Client>, String>) {
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Result<Arc<reqwest::Client>, String>,
+    ) {
         let spec = &worker.metadata().spec;
         if *worker.connection_mode() == ConnectionMode::Http {
-            let client = worker
-                .http_client_handle_if_initialized()
-                .unwrap_or_else(|| Arc::new(worker.http_client().clone()));
-            return (Some(worker.base_url().to_string()), Ok(client));
+            let client = if is_tls_policy_current(worker.as_ref()) {
+                worker.http_client_handle_if_initialized().map_or_else(
+                    || try_http_client(worker.as_ref()).map_err(str::to_owned),
+                    Ok,
+                )
+            } else {
+                Err(STALE_POOL_TLS_POLICY.to_string())
+            };
+            let base = worker.base_url();
+            let http_base = worker.http_base_url();
+            let dial_url = (http_base != base).then(|| http_base.to_string());
+            return (Some(base.to_string()), dial_url, client);
         }
         let url = spec
             .labels
@@ -109,13 +145,18 @@ impl RegistryRlView {
             .map(String::as_str)
             .filter(|v| !v.trim().is_empty())
             .map(|advertised| resolve_control_url(advertised, worker.base_url()));
-        (url, self.control_client(&spec.http_pool))
+        let client = if is_tls_policy_current(worker.as_ref()) {
+            self.control_client(&spec.http_pool)
+        } else {
+            Err(STALE_POOL_TLS_POLICY.to_string())
+        };
+        (url, None, client)
     }
 
     fn info(&self, worker: &Arc<dyn Worker>) -> Option<RlWorkerInfo> {
         let id = self.registry.get_id_by_url(worker.url())?;
         let spec = &worker.metadata().spec;
-        let (control_url, control_client) = self.control_endpoint(worker);
+        let (control_url, control_dial_url, control_client) = self.control_endpoint(worker);
         // A TokenSpeed engine on the direct ZMQ lane takes the RL routes as
         // control calls on the worker's own connection, when its handshake
         // declared the control reply: a connected engine that declared none
@@ -147,6 +188,7 @@ impl RegistryRlView {
             dp_size: worker.dp_size(),
             labels: spec.labels.clone(),
             control_url,
+            control_dial_url,
             control_client,
             control_calls,
         })

@@ -46,8 +46,8 @@ use crate::{
 /// (`RequestFacts.ring_positions`), the first 64 of a longer list: the
 /// field's range. The ring itself crosses in no frame.
 ///
-/// `named` is what the target source of the request's binding answered for
-/// it ([`KeySources::target`](crate::document::KeySources::target)): the
+/// `named` is what the spec's target source answered for the request
+/// ([`KeySources::target`](crate::document::KeySources::target)): the
 /// number the request names its worker by, `Some(None)` for a text that is
 /// no number, and `None` for a request that names no worker. The frame
 /// states the number (`DecideRequest.named_worker`), and a text that is no
@@ -615,6 +615,7 @@ pub(crate) fn limit_amount(number: i32) -> Option<LimitAmount> {
         Ok(proto::LimitAmount::OutputTokens) => Some(LimitAmount::OutputTokens),
         Ok(proto::LimitAmount::UncachedTokens) => Some(LimitAmount::UncachedTokens),
         Ok(proto::LimitAmount::CachedTokens) => Some(LimitAmount::CachedTokens),
+        Ok(proto::LimitAmount::InputTokens) => Some(LimitAmount::InputTokens),
         Ok(proto::LimitAmount::Unspecified) | Err(_) => None,
     }
 }

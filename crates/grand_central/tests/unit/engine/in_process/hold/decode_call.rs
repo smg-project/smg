@@ -195,7 +195,7 @@ fn a_kept_decode_whose_call_takes_no_decode_books_its_part_again() {
     let mut document = later();
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let sides = Sides::two();
     let talks = [("x-talk", "talk-1")];

@@ -488,3 +488,40 @@ async fn a_labelled_control_app_wins_over_the_engine_connection() {
     assert_eq!(control_app.seen().len(), 1);
     assert!(calls.seen().is_empty());
 }
+
+/// When `control_dial_url` is set (e.g. an SNI-pinned backend), discovery
+/// keeps reporting the canonical `control_url` while the proxy dials
+/// `control_dial_url`.
+#[tokio::test]
+async fn control_dial_url_overrides_proxy_target_without_changing_discovery_control_url() {
+    let dial_target = FakeEngine::start(StatusCode::OK, json!({"ok": true}), 0).await;
+    let mut w = worker("w-sni", "https://10.0.0.9:8443", RuntimeType::Sglang);
+    w.control_url = Some("https://10.0.0.9:8443".to_string());
+    w.control_dial_url = Some(dial_target.url.clone());
+    let app = router::<()>(state(vec![w], 5));
+
+    let listing = app
+        .clone()
+        .oneshot(Request::get("/workers").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(listing.status(), StatusCode::OK);
+    let listing_body = json_body(listing).await;
+    assert_eq!(
+        listing_body["workers"][0]["control_url"],
+        "https://10.0.0.9:8443"
+    );
+
+    let resp = app
+        .oneshot(
+            Request::post("/workers/w-sni/engine/pause_generation")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let seen = dial_target.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/pause_generation");
+}

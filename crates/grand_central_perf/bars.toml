@@ -1,0 +1,64 @@
+# The speed bar of `grand-central-perf`: bounds on the head's own figures, in each
+# figure's unit, at every pool size the bar's cell ran at. The bar's sentences stand
+# under "Cost" on the Grand Central crate's pages `docs/admission.md` and
+# `docs/rate-limit.md`. Each bar's note quotes its own, and says what the cell's figure
+# holds beside it.
+#
+# A figure keeps a bar where it is under the bar's number. Figures miss a bar only
+# where no repeat of the head is under it. A middle that is not under it, beside a
+# repeat that is, is suspect and never a failure: the figures are times, and a time
+# follows the machine's load. A bar whose cell did not run is not read. A bar whose cell
+# ran a repeat that gave no such figure is missed too.
+#
+# The crate's page names the cells its ticket bar is read by: the `in_process` cells
+# under `--admission enforced-issue` and `enforced-turn`, at `--entry place`. The `turn`
+# cells are that yardstick, less a plain decision. So a `turn` cell over its bar misses
+# the bar as its own page reads it, with the work the cell's turn holds beside a ticket
+# and a turn.
+#
+# "With no admission on, the bar is no instruction more" is no bound on a number. The
+# gate reads it on the `plain` cell's instructions against the base, at the gate's own
+# threshold (gates.toml): it does not hold the bar to one instruction. The bar's rates
+# at 96 callers are not read here yet.
+
+[[bar]]
+cell = "admitted"
+metric = "ns_added_per_decision"
+under = 1000
+note = "With one caller, under `enforce` a held band's request with room pays under 1 microsecond for the admission."
+
+[[bar]]
+cell = "turn-fifo"
+metric = "ns_added_per_decision"
+under = 5000
+note = "With one caller, a request that takes a ticket pays under 5 microseconds for its ticket and its turn together. The cell's turn holds a second ticket's issue and its give-up too: a cell under the bar keeps the sentence."
+
+[[bar]]
+cell = "turn-first-fit"
+metric = "ns_added_per_decision"
+under = 5000
+note = "With one caller, a request that takes a ticket pays under 5 microseconds for its ticket and its turn together. Here under `first-fit`, with a second ticket's issue and its give-up in the cell's turn."
+
+[[bar]]
+cell = "turn-best-fit"
+metric = "ns_added_per_decision"
+under = 5000
+note = "With one caller, a request that takes a ticket pays under 5 microseconds for its ticket and its turn together. Here under `best-fit`, with a second ticket's issue and its give-up in the cell's turn."
+
+[[bar]]
+cell = "turn-smallest-first"
+metric = "ns_added_per_decision"
+under = 5000
+note = "With one caller, a request that takes a ticket pays under 5 microseconds for its ticket and its turn together. Here under `smallest-first`, with a second ticket's issue and its give-up in the cell's turn."
+
+[[bar]]
+cell = "turn-tenant-fair"
+metric = "ns_added_per_decision"
+under = 5000
+note = "With one caller, a request that takes a ticket pays under 5 microseconds for its ticket and its turn together. Here under `tenant-fair`, with a second ticket's issue and its give-up in the cell's turn."
+
+[[bar]]
+cell = "rate-limit"
+metric = "ns_added_per_decision"
+under = 1000
+note = "With one caller, a rate limit adds under 1 microsecond to a decision."

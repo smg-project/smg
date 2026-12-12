@@ -183,6 +183,15 @@ async fn a_controller_hands_out_the_fence_its_bind_took() {
     assert!(!Arc::ptr_eq(&controller.elector.fence(), &bound));
 }
 
+/// The bind hands its candidate the lag's read of the sync: out of sync
+/// only once a standby runs.
+#[tokio::test]
+async fn a_controller_hands_its_candidate_the_sync_its_lag_reads() {
+    let controller = Controller::bind(valid()).await.expect("the listeners bind");
+    let now = Instant::now();
+    assert_eq!(controller.elector.reads_unsynced(now), Some(false));
+}
+
 /// The thread gone at its take, before the serve read ready, and at its
 /// first renewal, after: the serve ends with the error either way, so
 /// the process exits and its supervisor starts it again.
@@ -1256,9 +1265,59 @@ async fn a_replica_follows_under_a_shared_lease_alone_and_is_synced_within_its_p
     // Synced reads the configured poll interval, not the stock one: a frame
     // written through it lapses that interval on, by the shared state's read.
     let at = Instant::now();
+    replica.lag.of_one_take();
     replica.lag.applied(at);
     let (age, lapse) = replica.shared.sync(at).expect("a frame applied");
     assert_eq!(lapse, Lapse::At(at - age + Duration::from_secs(30)));
+}
+
+/// The serve's start tells whether a replica copies nothing from a
+/// leader: `1` under a shared lease where the replication listener places
+/// no principal or serves TLS, `0` where the replica follows and where
+/// its lease is its own.
+#[tokio::test]
+async fn a_replica_under_a_shared_lease_that_follows_no_leader_reads_replication_off() {
+    let read = |off: &str| Some(format!("smg_grand_central_replication_off {off}"));
+    // A lease of its own: nobody to follow, and nothing lost.
+    let mut alone = Controller::bind(valid()).await.expect("the listeners bind");
+    alone
+        .identity_as_told("replication")
+        .expect("a listener of the configuration");
+    assert_eq!(alone.tell_follows(), None);
+    assert_eq!(alone.metrics.replication_off_line(), read("0"));
+    // A shared lease, the replication listener placing no principal.
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut config = valid();
+    config.election.lease = election::LeasePlace::File(dir.path().join("lease"));
+    let unnamed = Controller::bind(config.clone())
+        .await
+        .expect("the listeners bind");
+    assert_eq!(unnamed.tell_follows(), None);
+    assert_eq!(unnamed.metrics.replication_off_line(), read("1"));
+    // The listener takes its callers' names in the clear: it follows.
+    let mut open = Controller::bind(config.clone())
+        .await
+        .expect("the listeners bind");
+    open.identity_as_told("replication")
+        .expect("a listener of the configuration");
+    let port = open
+        .addresses()
+        .of(Scope::Replication)
+        .map(|addr| addr.port());
+    assert_eq!(open.tell_follows(), port);
+    assert_eq!(open.metrics.replication_off_line(), read("0"));
+    // The same listener serving TLS, as a bind with its material marks it.
+    let mut sealed = Controller::bind(config).await.expect("the listeners bind");
+    sealed
+        .identity_as_told("replication")
+        .expect("a listener of the configuration");
+    for bound in &mut sealed.listeners {
+        if bound.scopes.contains(&Scope::Replication) {
+            bound.tls = true;
+        }
+    }
+    assert_eq!(sealed.tell_follows(), None);
+    assert_eq!(sealed.metrics.replication_off_line(), read("1"));
 }
 
 /// The bind builds the document door under the replica's fence wherever
@@ -1367,6 +1426,7 @@ async fn a_standbys_word_follows_its_sync_with_no_step_of_the_election() {
     // beside a slow host's pauses.
     let bound = Duration::from_secs(1);
     let (writer, lag) = Lag::new(bound);
+    writer.of_one_take();
     writer.follow();
     let (_standing, stepped) = watch::channel(ElectionObservation::default());
     let (phase, role) = detached(elector.fence(), stepped, Arc::clone(&lag));
