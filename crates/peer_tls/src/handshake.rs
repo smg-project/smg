@@ -12,6 +12,7 @@ use rustls::{
     client::Resumption,
     pki_types::{CertificateDer, ServerName},
     server::NoServerSessionStorage,
+    sign::CertifiedKey,
     version::TLS13,
     ClientConfig, ServerConfig,
 };
@@ -84,6 +85,9 @@ impl Connector {
     /// is on the list of live connections for as long as the [`Live`] is
     /// held. [`refusal_of`](crate::refusal_of) reads the reason of an error
     /// that is this side's refusal of the peer.
+    ///
+    /// While this side's files do not read, the dial is refused before a
+    /// byte of the handshake is sent ([`Refusal::Unreadable`]).
     pub async fn connect<IO>(&self, io: IO) -> io::Result<(client::TlsStream<IO>, Live)>
     where
         IO: AsyncRead + AsyncWrite + Unpin,
@@ -91,7 +95,7 @@ impl Connector {
         // Read before the handshake: should the files change under it,
         // the connection is listed as one that presented the older
         // certificate, and is retired at once whichever it presented.
-        let presented = self.rule.trust.identity();
+        let presented = self.presented().map_err(refused_io)?;
         let stream = TlsConnector::from(self.config())
             .connect(no_name(), io)
             .await?;
@@ -107,8 +111,22 @@ impl Connector {
     /// side holds at the call, so the caller lists it as soon as its
     /// handshake ends.
     pub fn list(&self, chain: &[CertificateDer<'_>]) -> Result<Live, Refusal> {
-        let presented = self.rule.trust.identity();
+        let presented = self.presented()?;
         Live::list(Arc::clone(&self.rule), chain, presented)
+    }
+
+    /// The certificate a dial of now presents. A side whose files do not
+    /// read has none, and dials nobody.
+    ///
+    /// A dial listed with no certificate would be taken for a connection
+    /// this side accepted, which a renewal of its own certificate never
+    /// retires. The files can read again while the handshake runs, so the
+    /// rule's own refusal of that dial is not enough.
+    fn presented(&self) -> Result<Option<Arc<CertifiedKey>>, Refusal> {
+        match self.rule.trust.identity() {
+            Some(identity) => Ok(Some(identity)),
+            None => Err(Refusal::Unreadable),
+        }
     }
 }
 

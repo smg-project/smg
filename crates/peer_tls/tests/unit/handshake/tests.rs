@@ -447,6 +447,49 @@ async fn a_set_that_does_not_read_admits_nobody() {
     assert!(dialed.is_ok() && accepted.is_ok());
 }
 
+/// A dial begun while this side's files do not read is refused before the
+/// handshake, even when the files read again while the peer answers. Such
+/// a dial has no certificate to be listed with: it would be taken for a
+/// connection this side accepted, and no renewal would retire it.
+#[tokio::test]
+async fn a_dial_begun_under_files_that_do_not_read_is_refused() {
+    let pair = Pair::new();
+    let connector = pair.connector(&[ENGINES]);
+    let acceptor = pair.acceptor(&[ROUTER]);
+    let stopped = std::time::Instant::now();
+    pair.dialer_files.put("allow.txt", "Not A Serial\n");
+    pair.dialer_trust.reload_at(stopped);
+    assert!(matches!(
+        pair.dialer_trust.reload_at(stopped + UNREADABLE_GRACE),
+        Reloaded::Unreadable { .. }
+    ));
+
+    // In this order: the dial begins, the peer answers its first flight,
+    // and the files read again before the dial reads that answer.
+    let (near, far) = duplex(64 * 1024);
+    let (dialed, accepted, reloaded) = tokio::join!(
+        biased;
+        connector.connect(near),
+        acceptor.accept(far),
+        async {
+            pair.dialer_files.put(
+                "allow.txt",
+                &lines(&[&pair.dialer.serial, &pair.listener.serial]),
+            );
+            pair.dialer_trust.reload()
+        },
+    );
+    assert!(matches!(reloaded, Reloaded::Changed { .. }));
+    let error = dialed.expect_err("a dial begun under files that do not read is listed");
+    assert_eq!(refusal_of(&error), Some(Refusal::Unreadable));
+    assert!(accepted.is_err(), "the peer met a handshake");
+    assert_eq!(pair.dialer_trust.live_connections(), 0);
+
+    // The next dial is under the files that read.
+    let (dialed, accepted) = handshake(&connector, &acceptor).await;
+    assert!(dialed.is_ok() && accepted.is_ok());
+}
+
 #[tokio::test]
 async fn a_connection_to_a_peer_that_no_longer_passes_is_closed() {
     let pair = Pair::new();
