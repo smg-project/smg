@@ -60,7 +60,11 @@ struct Plan {
     elements: usize,
 }
 
-pub(crate) struct Lfm2VlProcessor {
+/// The sizes of a config: everything the token geometry and the tile layout
+/// read, and so everything prompt expansion needs, apart from the
+/// normalization the pixels take ([`Lfm2VlProcessor`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Params {
     patch: usize,
     downsample: usize,
     min_image_tokens: usize,
@@ -71,6 +75,10 @@ pub(crate) struct Lfm2VlProcessor {
     splitting: bool,
     use_thumbnail: bool,
     tolerance: f64,
+}
+
+pub(crate) struct Lfm2VlProcessor {
+    params: Params,
     /// The normalization of the config's mean and std, which the wire's
     /// writer converts.
     norm: PixelNorm,
@@ -85,11 +93,9 @@ fn round_by_factor(number: usize, factor: usize) -> usize {
     transforms::round_half_to_even(number as f64 / factor as f64) as usize * factor
 }
 
-impl Lfm2VlProcessor {
-    /// The sizes and the normalization of `config`, each at the family's
-    /// default where the config leaves it out; a size the processor cannot
-    /// serve, and a mean or std that gives no usable normalization, is the
-    /// error.
+impl Params {
+    /// The sizes of `config`, each at the family's default where the config
+    /// leaves it out; a size the processor cannot serve is the error.
     pub(crate) fn from_config(config: &PreProcessorConfig) -> Result<Self, String> {
         // A size that is no whole number is refused, not read as the default:
         // a silent default would change the token geometry with no trace.
@@ -107,27 +113,7 @@ impl Lfm2VlProcessor {
         } else {
             (1, 1)
         };
-        // A mean or std of other than three channels is refused, not read as
-        // the default, and so is one whose table holds a value that is not
-        // finite: a std of zero or too near it, or a mean past `f32`.
-        let channels = |key: &str, values: Option<&[f64]>, default: [f64; 3]| match values {
-            None => Ok(default),
-            Some(&[a, b, c]) => Ok([a, b, c]),
-            Some(values) => Err(format!(
-                "{key} must give three channels, got {}",
-                values.len()
-            )),
-        };
-        let mean = channels("image_mean", config.image_mean.as_deref(), DEFAULT_MEAN)?;
-        let std = channels("image_std", config.image_std.as_deref(), DEFAULT_STD)?;
-        let table = transforms::to_tensor_and_normalize_table(&mean, &std);
-        if table.iter().flatten().any(|value| !value.is_finite()) {
-            return Err(format!(
-                "image_mean {mean:?} and image_std {std:?} give normalized values that are not \
-                 finite"
-            ));
-        }
-        let processor = Self {
+        let params = Self {
             patch: size("encoder_patch_size", 16)?,
             downsample: size("downsample_factor", 2)?,
             min_image_tokens: size("min_image_tokens", 64)?,
@@ -140,38 +126,36 @@ impl Lfm2VlProcessor {
             tolerance: config
                 .get_extra::<f64>("max_pixels_tolerance")
                 .unwrap_or(2.0),
-            norm: Self::norm(mean, std),
-            table,
         };
-        if processor.patch == 0
-            || processor.downsample == 0
-            || processor.max_image_tokens == 0
-            || processor.tile_size == 0
+        if params.patch == 0
+            || params.downsample == 0
+            || params.max_image_tokens == 0
+            || params.tile_size == 0
         {
             return Err(
                 "the patch, downsample factor, tile size and token bound must be positive".into(),
             );
         }
-        if !processor.tile_size.is_multiple_of(processor.patch) {
+        if !params.tile_size.is_multiple_of(params.patch) {
             return Err(format!(
                 "tile_size {} is not a multiple of encoder_patch_size {}",
-                processor.tile_size, processor.patch
+                params.tile_size, params.patch
             ));
         }
-        if processor.min_tiles == 0 || processor.min_tiles > processor.max_tiles {
+        if params.min_tiles == 0 || params.min_tiles > params.max_tiles {
             return Err(format!(
                 "min_tiles {} must be at least 1 and at most max_tiles {}",
-                processor.min_tiles, processor.max_tiles
+                params.min_tiles, params.max_tiles
             ));
         }
-        if processor.checked_tile_bytes().is_none() {
+        if params.checked_tile_bytes().is_none() {
             return Err(
                 "the patch, downsample factor, tile size, token bounds and tile count size a \
                  buffer past usize"
                     .into(),
             );
         }
-        Ok(processor)
+        Ok(params)
     }
 
     fn factor(&self) -> usize {
@@ -388,6 +372,41 @@ impl Lfm2VlProcessor {
         }
         Ok((rows, columns))
     }
+}
+
+impl Lfm2VlProcessor {
+    /// The sizes and the normalization of `config`: the sizes as
+    /// [`Params::from_config`] reads and refuses them, then the mean and std,
+    /// each at the family's default where the config leaves it out; a mean or
+    /// std that gives no usable normalization is the error.
+    pub(crate) fn from_config(config: &PreProcessorConfig) -> Result<Self, String> {
+        let params = Params::from_config(config)?;
+        // A mean or std of other than three channels is refused, not read as
+        // the default, and so is one whose table holds a value that is not
+        // finite: a std of zero or too near it, or a mean past `f32`.
+        let channels = |key: &str, values: Option<&[f64]>, default: [f64; 3]| match values {
+            None => Ok(default),
+            Some(&[a, b, c]) => Ok([a, b, c]),
+            Some(values) => Err(format!(
+                "{key} must give three channels, got {}",
+                values.len()
+            )),
+        };
+        let mean = channels("image_mean", config.image_mean.as_deref(), DEFAULT_MEAN)?;
+        let std = channels("image_std", config.image_std.as_deref(), DEFAULT_STD)?;
+        let table = transforms::to_tensor_and_normalize_table(&mean, &std);
+        if table.iter().flatten().any(|value| !value.is_finite()) {
+            return Err(format!(
+                "image_mean {mean:?} and image_std {std:?} give normalized values that are not \
+                 finite"
+            ));
+        }
+        Ok(Self {
+            params,
+            norm: Self::norm(mean, std),
+            table,
+        })
+    }
 
     /// The normalization of [`transforms::to_tensor_and_normalize_table`] as
     /// a [`PixelNorm`], whose table is that table bit for bit (a scale of one
@@ -416,19 +435,19 @@ impl Lfm2VlProcessor {
             .iter()
             .map(|image| {
                 let (width, height) = image.dimensions();
-                self.checked_layout(width, height)
+                self.params.checked_layout(width, height)
             })
             .collect::<Result<Vec<_>, _>>()?;
         for layout in &layouts {
             if layout.grid.is_none() || layout.thumbnail {
-                self.tile_patches(layout.resized)?;
+                self.params.tile_patches(layout.resized)?;
             }
         }
-        let tile_elements = self.tile_elements();
+        let tile_elements = self.params.tile_elements();
         let elements = layouts
             .iter()
             .try_fold(0usize, |sum, layout| {
-                sum.checked_add(Self::tile_count(layout) * tile_elements)
+                sum.checked_add(Params::tile_count(layout) * tile_elements)
             })
             .ok_or_else(|| {
                 TransformError::ReserveRefused(format!(
@@ -457,7 +476,7 @@ impl Lfm2VlProcessor {
     where
         F: FnMut(&[u8], usize, (usize, usize), (usize, usize)) -> Result<(), TransformError>,
     {
-        let side = self.tile_size;
+        let side = self.params.tile_size;
         for (image, layout) in images.iter().zip(layouts) {
             let (width, height, rgb) = transforms::rgb_bytes(image);
             let resize = |out_w: usize, out_h: usize| {
@@ -470,7 +489,7 @@ impl Lfm2VlProcessor {
                 )
             };
             let mut visit = |resized: &[u8], stride: usize, at, size| {
-                let (rows, columns) = self.tile_patches(size)?;
+                let (rows, columns) = self.params.tile_patches(size)?;
                 tile(resized, stride, at, (rows, columns))?;
                 shapes.extend([rows as i64, columns as i64]);
                 Ok(())
@@ -507,12 +526,12 @@ impl Lfm2VlProcessor {
         (rows, columns): (usize, usize),
         mut row: impl FnMut(&[u8]),
     ) {
-        let run = self.patch * 3;
+        let run = self.params.patch * 3;
         for patch_row in 0..rows {
             for patch_column in 0..columns {
-                for y in 0..self.patch {
-                    let start = (top + patch_row * self.patch + y) * stride
-                        + (left + patch_column * self.patch) * 3;
+                for y in 0..self.params.patch {
+                    let start = (top + patch_row * self.params.patch + y) * stride
+                        + (left + patch_column * self.params.patch) * 3;
                     row(&rgb[start..start + run]);
                 }
             }
@@ -535,7 +554,10 @@ impl Lfm2VlProcessor {
                 values.push(table[offset % 3][byte as usize]);
             }
         });
-        let padding = (self.max_patches() - rows * columns) * self.patch * self.patch * 3;
+        let padding = (self.params.max_patches() - rows * columns)
+            * self.params.patch
+            * self.params.patch
+            * 3;
         values.extend(std::iter::repeat_n(0.0, padding));
     }
 
@@ -553,7 +575,7 @@ impl Lfm2VlProcessor {
         writer: &WireWriter,
         band: &mut [u8],
     ) {
-        let run_bytes = self.patch * 3 * writer.element_size();
+        let run_bytes = self.params.patch * 3 * writer.element_size();
         let mut written = 0;
         self.for_each_patch_row(rgb, stride, at, patches, |row| {
             writer.write_run(&mut band[written..written + run_bytes], row, 0);
@@ -575,11 +597,11 @@ impl Lfm2VlProcessor {
         let tiles = shapes.len() / 2;
         let num_patches = layouts
             .iter()
-            .map(|layout| Self::tile_count(layout) as i64)
+            .map(|layout| Params::tile_count(layout) as i64)
             .collect();
         let feature_token_counts = layouts
             .iter()
-            .map(|layout| self.image_tokens(layout))
+            .map(|layout| self.params.image_tokens(layout))
             .collect();
         let item_sizes = images.iter().map(|image| image.dimensions()).collect();
         PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, item_sizes)
@@ -613,14 +635,14 @@ impl Lfm2VlProcessor {
             tiles,
             elements,
         } = self.plan(images)?;
-        let features = self.patch * self.patch * 3;
+        let features = self.params.patch * self.params.patch * 3;
         let refused = |reason: String| {
             TransformError::ReserveRefused(format!(
                 "cannot reserve {tiles} lfm2_vl tiles: {reason}"
             ))
         };
         // One tile's bytes are bounded when the processor is made.
-        let band_bytes = self.tile_elements() * writer.element_size();
+        let band_bytes = self.params.tile_elements() * writer.element_size();
         let len = elements
             .checked_mul(writer.element_size())
             .ok_or_else(|| refused("their size overflows usize".to_string()))?;
@@ -644,7 +666,7 @@ impl Lfm2VlProcessor {
                 "fewer lfm2_vl tiles than the {tiles} planned"
             )));
         }
-        let shape = vec![tiles, self.max_patches(), features];
+        let shape = vec![tiles, self.params.max_patches(), features];
         let encoder_input =
             EncoderInput::wire(wire, dtype, shape, norm).map_err(TransformError::ShapeError)?;
         Ok(self.with_layouts(images, &layouts, shapes, encoder_input))
@@ -680,7 +702,7 @@ impl VisionPreProcessor for Lfm2VlProcessor {
             tiles,
             elements,
         } = self.plan(images)?;
-        let features = self.patch * self.patch * 3;
+        let features = self.params.patch * self.params.patch * 3;
         let mut values = Vec::new();
         values.try_reserve_exact(elements).map_err(|error| {
             TransformError::ReserveRefused(format!("cannot reserve {tiles} lfm2_vl tiles: {error}"))
@@ -690,8 +712,9 @@ impl VisionPreProcessor for Lfm2VlProcessor {
             self.push_tile(rgb, stride, at, patches, &self.table, &mut values);
             Ok(())
         })?;
-        let pixel_values = Array3::from_shape_vec((tiles, self.max_patches(), features), values)
-            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
+        let pixel_values =
+            Array3::from_shape_vec((tiles, self.params.max_patches(), features), values)
+                .map_err(|error| TransformError::ShapeError(error.to_string()))?;
         Ok(self.with_layouts(images, &layouts, shapes, pixel_values.into()))
     }
 
@@ -714,7 +737,9 @@ impl VisionPreProcessor for Lfm2VlProcessor {
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
-        Ok(self.image_tokens(&self.checked_layout(width, height)?))
+        Ok(self
+            .params
+            .image_tokens(&self.params.checked_layout(width, height)?))
     }
 
     fn model_name(&self) -> &'static str {
@@ -736,7 +761,7 @@ mod tests {
     #[test]
     fn a_small_image_is_one_tile_resized_up_to_its_token_floor() {
         let processor = processor();
-        let layout = processor.layout(48, 64);
+        let layout = processor.params.layout(48, 64);
         assert_eq!(
             layout,
             ImageLayout {
@@ -751,7 +776,7 @@ mod tests {
     #[test]
     fn a_large_image_takes_the_closest_grid_and_a_thumbnail() {
         let processor = processor();
-        let layout = processor.layout(1000, 1600);
+        let layout = processor.params.layout(1000, 1600);
         assert_eq!(layout.grid, Some((3, 2)));
         assert_eq!(layout.resized, (384, 640));
         assert!(layout.thumbnail);
@@ -760,7 +785,7 @@ mod tests {
             processor.calculate_num_tokens(1600, 1000).unwrap(),
             6 * 256 + 240
         );
-        assert_eq!(processor.layout(1600, 1000).grid, Some((2, 3)));
+        assert_eq!(processor.params.layout(1600, 1000).grid, Some((2, 3)));
     }
 
     #[test]
@@ -861,7 +886,7 @@ mod tests {
     fn a_large_image_stays_whole_where_the_config_turns_splitting_off() {
         let processor = configured(serde_json::json!({"do_image_splitting": false}));
         assert_eq!(
-            processor.layout(1000, 1600),
+            processor.params.layout(1000, 1600),
             ImageLayout {
                 grid: None,
                 resized: (384, 640),
@@ -874,7 +899,7 @@ mod tests {
     #[test]
     fn a_split_image_takes_no_thumbnail_where_the_config_turns_it_off() {
         let processor = configured(serde_json::json!({"use_thumbnail": false}));
-        let layout = processor.layout(1000, 1600);
+        let layout = processor.params.layout(1000, 1600);
         assert_eq!(layout.grid, Some((3, 2)));
         assert!(!layout.thumbnail);
         assert_eq!(processor.calculate_num_tokens(1600, 1000).unwrap(), 6 * 256);
@@ -883,9 +908,9 @@ mod tests {
     #[test]
     fn an_image_past_the_token_bound_but_within_its_tolerance_is_not_split() {
         // 640 x 480 is 300 tokens of pixels: past the bound of 256, within twice it.
-        assert_eq!(processor().layout(480, 640).grid, None);
+        assert_eq!(processor().params.layout(480, 640).grid, None);
         let strict = configured(serde_json::json!({"max_pixels_tolerance": 1.0}));
-        assert_eq!(strict.layout(480, 640).grid, Some((3, 2)));
+        assert_eq!(strict.params.layout(480, 640).grid, Some((3, 2)));
     }
 
     #[test]
@@ -893,15 +918,15 @@ mod tests {
         // Two by two and three by three match a square alike: the later is taken
         // where the image covers more than half of its area.
         let processor = processor();
-        assert_eq!(processor.layout(1000, 1000).grid, Some((2, 2)));
-        assert_eq!(processor.layout(1100, 1100).grid, Some((3, 3)));
+        assert_eq!(processor.params.layout(1000, 1000).grid, Some((2, 2)));
+        assert_eq!(processor.params.layout(1100, 1100).grid, Some((3, 3)));
     }
 
     #[test]
     fn an_image_closest_to_one_tile_is_resized_to_one_full_tile_with_no_thumbnail() {
         let processor = configured(serde_json::json!({"min_tiles": 1, "max_tiles": 2}));
         assert_eq!(
-            processor.layout(800, 960),
+            processor.params.layout(800, 960),
             ImageLayout {
                 grid: Some((1, 1)),
                 resized: (448, 544),
@@ -930,7 +955,7 @@ mod tests {
             Lfm2VlProcessor::from_config(&serde_json::from_value(config).unwrap())
         };
         let processor = read(serde_json::json!({"max_image_tokens": 128.0})).unwrap();
-        assert_eq!(processor.max_image_tokens, 128);
+        assert_eq!(processor.params.max_image_tokens, 128);
         for config in [
             serde_json::json!({"encoder_patch_size": -16}),
             serde_json::json!({"max_image_tokens": 128.5}),
@@ -1028,9 +1053,9 @@ mod tests {
         let split = lcg_rgb_image(1601, 999, 5);
         let square = lcg_rgb_image(1100, 1100, 6);
         let default = processor();
-        assert_eq!(default.layout(197, 333).grid, None);
-        assert_eq!(default.layout(999, 1601).grid, Some((3, 2)));
-        assert_eq!(default.layout(1100, 1100).grid, Some((3, 3)));
+        assert_eq!(default.params.layout(197, 333).grid, None);
+        assert_eq!(default.params.layout(999, 1601).grid, Some((3, 2)));
+        assert_eq!(default.params.layout(1100, 1100).grid, Some((3, 3)));
         for (case, batch) in [
             ("333x197", vec![&odd]),
             ("641x479", vec![&inside]),
@@ -1054,7 +1079,7 @@ mod tests {
         assert_the_one_pass_wire_is_the_written_tensor(&whole, &[&split], "splitting off");
         let one_tile = configured(serde_json::json!({"min_tiles": 1, "max_tiles": 2}));
         let near_one = lcg_rgb_image(961, 801, 9);
-        assert_eq!(one_tile.layout(801, 961).grid, Some((1, 1)));
+        assert_eq!(one_tile.params.layout(801, 961).grid, Some((1, 1)));
         assert_the_one_pass_wire_is_the_written_tensor(&one_tile, &[&near_one], "one tile");
         let patch_14 = configured(serde_json::json!({"encoder_patch_size": 14, "tile_size": 448}));
         assert_the_one_pass_wire_is_the_written_tensor(&patch_14, &[&odd, &split], "patch 14");
