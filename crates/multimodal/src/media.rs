@@ -7198,6 +7198,8 @@ fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
                 blend_avx2::blend_eights(pixels, out),
                 0
             );
+            // `3 * done` is at most `out.len()`: the kernel writes whole
+            // groups within `out` alone.
             let (_, rest) = pixels.split_at(done);
             let (_, rest_out) = out.split_at_mut(3 * done);
             blend_over_white_by_arithmetic(rest, rest_out);
@@ -7301,6 +7303,15 @@ mod blend_avx2 {
     /// each pixel of `pixels`.
     #[target_feature(enable = "avx2")]
     pub(super) fn blend_eights(pixels: &[[u8; 4]], out: &mut [u8]) -> usize {
+        // `3 * len` cannot overflow: a slice of four-byte pixels is under
+        // `isize::MAX` bytes.
+        debug_assert_eq!(
+            out.len(),
+            3 * pixels.len(),
+            "the blend writes three bytes a pixel: a shorter `out` drops the \
+             groups behind its end without a word, a longer one keeps bytes \
+             nobody wrote"
+        );
         let (groups, _) = pixels.as_chunks::<8>();
         let (outs, _) = out.as_chunks_mut::<24>();
         let alpha_lanes: __m256i = bytemuck::must_cast(ALPHA_LANES);
