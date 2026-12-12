@@ -602,7 +602,7 @@ fn wire_len(elements: &[usize], element_size: usize) -> Result<usize, TransformE
         .iter()
         .try_fold(0usize, |total, &elements| total.checked_add(elements))
         .and_then(|total| total.checked_mul(element_size))
-        .ok_or_else(|| shape("GLM image wire size overflow"))
+        .ok_or_else(|| shape("GLM image batch size overflow"))
 }
 
 /// One image's patches as [`encode`] lays out its bytes, written once
@@ -996,7 +996,7 @@ impl Glm53FlashProcessor {
         // A pooled buffer: its bytes are a previous request's until every
         // image's band is written, and the bands cover it.
         let mut wire = buffer_pool::try_take(len).map_err(|error| {
-            TransformError::ReserveRefused(format!("cannot reserve GLM image wire: {error}"))
+            TransformError::ReserveRefused(format!("cannot reserve GLM image batch: {error}"))
         })?;
         let mut outputs = ImageOutputs::with_capacity(images.len());
         let mut patches = 0;
@@ -1117,6 +1117,11 @@ impl VisionPreProcessor for Glm53FlashProcessor {
         if self.modality != Modality::Image {
             return None;
         }
+        // Made per call: the processor keeps its normalization rather than a
+        // table, and `new` takes the vector formula from it where the core
+        // has one, which a writer of tables alone (`of_table`) would not.
+        // Its tables, 256 values a channel, are small beside one image's
+        // wire.
         let writer = WireWriter::new(&self.pixels.norm, dtype)?;
         Some(self.preprocess_into_wire(images, dtype, &writer))
     }
@@ -1345,9 +1350,11 @@ mod tests {
     /// The one-pass wire against `preprocess` written out, byte for byte, in
     /// `bfloat16` (the vector formula where the core has it), `float16` (the
     /// tables) and `float32`: odd sizes whose canvas runs past the content
-    /// on one side or both, sizes the budget raises and lowers, a size large
-    /// enough for the pool to band where it has threads free, a grey and a translucent
-    /// image, a translucent PNG decoded under each transparency policy, a
+    /// on one side or both, sizes the budget raises and lowers, a size whose
+    /// wire the pool may write in bands (whether it did depends on the threads
+    /// it has free; the band split itself is held by
+    /// `a_wire_written_in_bands_is_the_wire_written_whole`), a gray and a
+    /// translucent image, a translucent PNG decoded under each transparency policy, a
     /// batch of several sizes with a repeat, and configs with the resize
     /// off, a temporal patch of three, an expand factor, another patch size,
     /// their own mean and std, and no normalization or rescale.
@@ -1361,8 +1368,8 @@ mod tests {
         let tall = lcg_rgb_image(57, 333, 3);
         let tiny = lcg_rgb_image(20, 30, 4);
         let aligned = lcg_rgb_image(224, 168, 5);
-        let banded = lcg_rgb_image(1003, 701, 6);
-        let grey = DynamicImage::ImageLuma8(
+        let large = lcg_rgb_image(1003, 701, 6);
+        let gray = DynamicImage::ImageLuma8(
             image::GrayImage::from_raw(99, 101, lcg_bytes(99 * 101, 7)).unwrap(),
         );
         let alpha = translucent(121, 90, 8);
@@ -1372,8 +1379,8 @@ mod tests {
             ("57x333", vec![&tall]),
             ("20x30 raised", vec![&tiny]),
             ("224x168", vec![&aligned]),
-            ("1003x701 in bands", vec![&banded]),
-            ("grey 99x101", vec![&grey]),
+            ("1003x701", vec![&large]),
+            ("gray 99x101", vec![&gray]),
             ("rgba 121x90", vec![&alpha]),
             ("a batch of sizes", vec![&odd, &aligned, &wide, &odd]),
         ] {
@@ -1394,7 +1401,7 @@ mod tests {
         }
 
         let lowered = Glm53FlashProcessor::from_config_for(&config(64), Modality::Image).unwrap();
-        assert_the_one_pass_wire_is_the_written_bytes(&lowered, &[&banded, &odd], "lowered");
+        assert_the_one_pass_wire_is_the_written_bytes(&lowered, &[&large, &odd], "lowered");
         let with = |json: &str| {
             Glm53FlashProcessor::from_config_for(
                 &PreProcessorConfig::from_json(json).unwrap(),
@@ -1427,39 +1434,59 @@ mod tests {
         }
     }
 
-    /// What `preprocess` refuses the one-pass wire refuses, in every float
-    /// dtype; the `uint8` wire and a video processor take no one-pass wire.
+    /// The one-pass wire refuses, with `preprocess`'s own error and in every
+    /// float dtype, a canvas off the factor with the resize off, an aspect
+    /// past 200:1 under a filter that does not serve it, a plan past the
+    /// image decoder's allocation limit, a batch holding an image with no
+    /// pixels, and an empty batch; the `uint8` wire and a video processor
+    /// take no one-pass wire.
     #[test]
-    fn the_one_pass_wire_refuses_what_preprocess_refuses() {
+    fn the_one_pass_wire_refuses_a_plan_as_preprocess_does() {
         let mut no_resize = config(MAX_IMAGE_TOKENS);
         no_resize.do_resize = Some(false);
         let no_resize = Glm53FlashProcessor::from_config_for(&no_resize, Modality::Image).unwrap();
-        let unaligned = DynamicImage::ImageRgb8(RgbImage::from_pixel(30, 30, Rgb([1, 2, 3])));
-        let error = no_resize.preprocess(&[&unaligned]).unwrap_err().to_string();
-        for dtype in [
-            EncoderDtype::BFloat16,
-            EncoderDtype::Float16,
-            EncoderDtype::Float32,
+        let mut bilinear = config(MAX_IMAGE_TOKENS);
+        bilinear.resampling = Some(2);
+        let bilinear = Glm53FlashProcessor::from_config_for(&bilinear, Modality::Image).unwrap();
+        let past_the_limit = Glm53FlashProcessor::from_config_for(
+            &PreProcessorConfig::from_json(
+                r#"{"min_image_tokens":1000000,"max_image_tokens":2000000}"#,
+            )
+            .unwrap(),
+            Modality::Image,
+        )
+        .unwrap();
+        let default = Glm53FlashProcessor::new();
+        let rgb = |width, height| {
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([1, 2, 3])))
+        };
+        let (unaligned, thin, ordinary, empty) =
+            (rgb(30, 30), rgb(250, 1), rgb(640, 480), rgb(0, 0));
+        for (case, processor, batch) in [
+            ("off the factor", &no_resize, vec![&unaligned]),
+            ("past 200:1", &bilinear, vec![&thin]),
+            ("past the decoder limit", &past_the_limit, vec![&ordinary]),
+            ("no pixels", &default, vec![&ordinary, &empty]),
+            ("no images", &default, vec![]),
         ] {
-            let one_pass = no_resize
-                .preprocess_wire(&[&unaligned], dtype)
-                .expect("a float dtype is written in one pass");
-            assert_eq!(one_pass.unwrap_err().to_string(), error, "{dtype}");
-            assert!(
-                matches!(
-                    no_resize.preprocess_wire(&[], dtype),
-                    Some(Err(TransformError::EmptyBatch))
-                ),
-                "{dtype}"
-            );
+            let error = processor.preprocess(&batch).unwrap_err().to_string();
+            for dtype in [
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float16,
+                EncoderDtype::Float32,
+            ] {
+                let one_pass = processor
+                    .preprocess_wire(&batch, dtype)
+                    .expect("a float dtype is written in one pass");
+                assert_eq!(one_pass.unwrap_err().to_string(), error, "{case} {dtype}");
+            }
         }
-        let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(56, 56, Rgb([1, 2, 3])));
         assert!(no_resize
-            .preprocess_wire(&[&image], EncoderDtype::Uint8)
+            .preprocess_wire(&[&ordinary], EncoderDtype::Uint8)
             .is_none());
         let video = Glm53FlashProcessor::from_config_for(&video_config(), Modality::Video).unwrap();
         assert!(video
-            .preprocess_wire(&[&image], EncoderDtype::Float32)
+            .preprocess_wire(&[&ordinary], EncoderDtype::Float32)
             .is_none());
     }
 
