@@ -15,7 +15,7 @@ use serde::{
 };
 
 use super::{
-    keyed_once, COST_PARAMETER_LIMIT, FILTERS, PICKERS, RELATIVE_MARGIN_LIMIT, SCORERS,
+    keyed_once, PolicySpec, COST_PARAMETER_LIMIT, FILTERS, PICKERS, RELATIVE_MARGIN_LIMIT, SCORERS,
     SIGNAL_NAME_PATTERN, TYPED_PICKERS,
 };
 use crate::stages::{
@@ -406,6 +406,27 @@ pub struct ConsistentHashParams {
     /// The bounded-load rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounded_load: Option<BoundedLoadParams>,
+    /// While a `single` binding steers (`shed_when_all_vetoed: false`) among regular
+    /// workers, let a session key bypass `not-overloaded` for the whole ring walk.
+    /// The owner is the first worker the key maps to. It can take the request even
+    /// after reaching a load threshold. If it is down, an overloaded successor can
+    /// win ahead of a free worker. Session keys come from a configured header,
+    /// request ID (`rid`) or issued session ID. Client keys do not qualify.
+    /// Only a lone ring without `prefix_tokens` or `bounded_load` under bare
+    /// `best` accepts `true`. In `smg.policy/v1` that ring defaults to `true`.
+    /// All others default to `false`, which keeps the overload filter in effect.
+    // An audit must preserve an explicit false so older readers reject the document.
+    #[serde(
+        default,
+        deserialize_with = "bool_if_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub session_key_keeps_overloaded_owner: Option<bool>,
+}
+
+fn bool_if_present<'de, D: Deserializer<'de>>(value: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(value).map(Some)
 }
 
 impl Default for ConsistentHashParams {
@@ -414,6 +435,64 @@ impl Default for ConsistentHashParams {
             weight: 1.0,
             prefix_tokens: None,
             bounded_load: None,
+            session_key_keeps_overloaded_owner: None,
+        }
+    }
+}
+
+impl ConsistentHashParams {
+    /// An omitted v1 setting must give the same pick on either side of a failover.
+    pub(super) fn keeps_overloaded_owner(
+        &self,
+        scorers: usize,
+        pick: &PickSpec,
+    ) -> Result<bool, &'static str> {
+        let reason = if self.prefix_tokens.is_some() {
+            "valid with prefix_tokens"
+        } else if self.bounded_load.is_some() {
+            "valid with bounded_load"
+        } else if scorers != 1 {
+            "valid alongside another scorer"
+        } else if pick.name() != "best" {
+            "valid under a picker other than best"
+        } else if !matches!(pick, PickSpec::Name(_)) {
+            "valid with parameters on best"
+        } else {
+            return Ok(self.session_key_keeps_overloaded_owner.unwrap_or(true));
+        };
+        match self.session_key_keeps_overloaded_owner {
+            Some(true) => Err(reason),
+            Some(false) | None => Ok(false),
+        }
+    }
+}
+
+impl PolicySpec {
+    /// Compare settings in the saved ring's spelling so the supplied policy keeps its digest.
+    pub(in crate::document) fn match_saved_ring_defaults(&mut self, given: &Self) {
+        for (name, profile) in &mut self.profiles {
+            let Some(saved) = given.profiles.get(name) else {
+                continue;
+            };
+            let ([printed], [written]) = (&mut profile.score[..], &saved.score[..]) else {
+                continue;
+            };
+            let mut ring = match written {
+                ScoreSpec::Name(name) if name == "consistent-hash" => {
+                    ConsistentHashParams::default()
+                }
+                ScoreSpec::Params(ScoreStage::ConsistentHash(params)) => params.clone(),
+                _ => continue,
+            };
+            if ring.session_key_keeps_overloaded_owner.is_some()
+                || ring.keeps_overloaded_owner(1, &saved.pick) != Ok(true)
+            {
+                continue;
+            }
+            ring.session_key_keeps_overloaded_owner = Some(true);
+            if *printed == ScoreSpec::Params(ScoreStage::ConsistentHash(ring)) {
+                printed.clone_from(written);
+            }
         }
     }
 }

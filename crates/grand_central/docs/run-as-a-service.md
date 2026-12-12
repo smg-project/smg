@@ -80,7 +80,7 @@ There are two ways to fill the list:
 - Let the controller discover the workers: start it with `--discovery-provider` set to `kubernetes`, `file`, `slurm` or `consul`.
   [Worker discovery](service.md#worker-discovery) lists each provider's flags.
 - Register each worker: call `RegisterWorker` on the control listener.
-  No command-line client is included, so use a gRPC client of your own with [the controller's contract](../contracts/grand_central.proto).
+  Use a gRPC client of your own for registration with [the controller's contract](../contracts/grand_central.proto).
   [The controller's wire test](../tests/controller_cases/decisions.rs) shows the call in Rust.
 
 A controller that starts again has none of the workers it had before.
@@ -162,8 +162,7 @@ A gateway under the controller has no worker until the controller's list arrives
 1. Start the controller with the spec that the gateway runs, and give it the gateway's workers: [step 1](#1-build-and-start-the-controller) and [step 2](#2-give-the-controller-its-workers).
    A gateway that ran `--policy-spec FILE` gives the controller that file, and one that ran routing flags alone prints its spec with `--print-policy-spec`.
 2. The controller's start refuses a spec that it cannot run.
-   To check a spec against a controller that already runs, call `ApplyPolicySpec` in the mode `DRY_RUN` on the control listener: it changes nothing, under a spec file too.
-   The call takes a gRPC client of your own.
+   To check a spec against a running controller without changing it, [preview the edit](#5-change-the-spec) with `smg spec`.
 3. Restart one gateway with the two flags, and without its worker URLs, its discovery flags and `--enable-mesh`.
    Its `--policy-spec` may stay: the gateway runs that file until the controller's first spec arrives.
 4. Send that gateway requests once its `/readiness` answers 200.
@@ -199,22 +198,77 @@ For a few kinds of request the gateway never asks the controller.
 
 ## 5. Change the spec
 
-A controller reads its spec from one of two sources:
+Use the Rust `smg` executable with the controller's **control** listener.
+The Python launcher supports only `launch` and `serve`.
+Each replica reports its own running spec, if it has one.
+Send previews, writes and rollbacks to the leader.
 
-| Source | How you change the spec | What else |
+| Source | How you change the spec | What the controller allows |
 |---|---|---|
-| `--spec-file PATH` | Edit the file: a controller is woken by the write, alone or under a shared lease. | A changed file that is not valid is rejected, and the running spec stays. |
-| `--spec-store DIR` | Call `ApplyPolicySpec` on the control listener. | The store keeps the last 8 specs, and `RollbackPolicySpec` runs one of them again. |
+| `--spec-file PATH` | Edit the watched file. | You can read and preview. Writes report that the controller is read-only. |
+| `--spec-store DIR` | Use `smg spec` to apply or roll back. | The store retains the last eight generations for rollback. |
 
-A spec store with nothing in it starts too.
-Until the first `ApplyPolicySpec` call the controller decides no request: it answers `Busy`, and each gateway decides by itself.
+Enable `--identity-as-told control` only on loopback or behind a service that verifies callers.
+Anyone who can reach that listener can claim the name in `--principal`.
+
+Build the client from the repository root and set the listener and principal for the examples.
+For HTTPS, use an `https://` URL and add `--ca-cert FILE` before the verb.
+The PEM file must contain at least one usable root certificate and be at most 1 MiB.
+
+```sh
+cargo build --release --locked -p smg --bin smg
+smg_spec() { target/release/smg spec --controller http://127.0.0.1:30101 --principal operator "$@"; }
+```
+
+For a writable controller, replace `--spec-file policy.yaml` in [step 1](#1-build-and-start-the-controller) with `--spec-store DIR` and name an existing directory.
+With an empty store, the controller answers `Busy` until the first successful write and each gateway decides by itself.
+To start an empty store, preview and apply the first document.
+Use `--unguarded` only for this first write or to skip the digest check deliberately.
+
+```sh
+smg_spec apply policy.yaml --dry-run
+smg_spec apply policy.yaml --unguarded
+```
+
+Read the current spec with `smg_spec get > current.yaml`.
+`get` writes the original document alone to stdout.
+Set `digest` to the full `sha256:…` value that `get` prints on stderr alongside the generation, format and gateway replies.
+Save your changes in `edited.yaml`.
+Omit `generation` so the controller can assign the next number.
+
+```sh
+smg_spec apply edited.yaml --dry-run --expected-digest "$digest"
+smg_spec apply edited.yaml --expected-digest "$digest"
+```
+
+An apply accepts up to 128 KiB of YAML or, for a file with a `.json` extension, JSON.
+If the filename starts with a dash, put it after `--`, as in `smg_spec apply --dry-run -- -policy.yaml`.
+
+The preview reserves no generation.
+The controller checks any supplied digest and validates the document again when it takes the write.
+A stale digest or invalid edit leaves the running generation unchanged and prints the reason on stderr.
+Each validation issue takes one line, with control characters escaped.
+
+To restore generation 12, run `smg_spec rollback 12`.
+Rollback rechecks the retained document without a digest guard.
+A rollback that changes the spec gets a new generation.
+
+The command exits 0 on success, 1 on refusal or transport failure and 2 on usage errors.
+After a timeout, read the current spec before retrying.
+
+A start runs the newest stored spec that this build accepts.
+A newer one it refuses, such as one an older build stored under a looser rule, stays on file.
+The start logs it as `policy spec rejected`, with its generation and reason, and counts it in `smg_policy_spec_apply_total{result="rejected"}`.
+Alert on `smg_grand_central_spec_store_refused > 0`: the start counts before the first scrape, so the counter's rate shows nothing.
+
+To replace it, read it with `GetPolicySpec`, fix it, and apply it: the fix takes a number above the refused one.
+Where no stored spec is accepted, or the newest file cannot be read, the start is refused, naming that one and its reason.
 
 A spec store serves one controller only: the start refuses it together with `--lease-file` or `--lease-name`.
 [Updating a spec](guarantees.md#updating-a-spec) describes the calls and their modes.
 
 With a spec file, replace the file in one step: rename a new file over the old one, or swap a link as a mounted ConfigMap does.
 The controller reads a changed file once it has stood still for a second, so it reads no file half written.
-An edit in place that keeps the file's size, in the instant of the controller's last look, is seen only at the file's next change.
 
 To go back to an older spec, write the older spec to the file with no `generation` line, or with a number above the running one.
 A file that states a number under the running one is rejected as stale, and one that states the running number with changed content is rejected too.
@@ -228,8 +282,8 @@ A controller keeps that prefix for the profiles of an [audit](guarantees.md#an-a
 A spec that passes takes effect on the gateway's own engine.
 A spec that fails changes nothing there: the gateway keeps the spec it ran, and the controller receives the refusal.
 
-To confirm that each gateway took a new spec, call `GetPolicySpec` on the leader's control listener, with a gRPC client of your own.
-Its answer lists one row for each connected gateway that answered a spec the controller sent: the gateway's name, the generation, whether it accepted, and the error where it refused.
+To confirm that each gateway took a new spec, run `smg_spec get` against the leader.
+Each reply on stderr gives the gateway name, generation, acceptance and any error.
 A gateway that answered nothing has no row.
 Each gateway's own page shows it too: its `smg_policy_spec_apply_total{result}` rises under `applied` where it took a pushed spec, and under `rejected` where it refused one ([Watch it](watch-it.md#what-to-alert-on)).
 
@@ -328,7 +382,7 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
 | Copy a leader's worker list under TLS | A standby copies it only where the controllers start without `--tls-cert`. |
-| Keep the lease for a named successor past one renew period | Every other standby that read the name waits one renew period for it, and then takes the lease itself. |
+| Reserve the lease for a named successor | Other standbys that read the name check again after one renew period. If unsynced, they wait two renew periods from their first sight of the release. |
 | Size a pair's load limit by uncached tokens | A controller refuses `sent.uncached_tokens` on a load limit of the `prefill` or `decode` side. It takes the name on the `single` side. |
 | Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
 | Have the controller place an encode request with an item that names its worker by a number | The gateway decides that request itself. |

@@ -3026,7 +3026,7 @@ fn an_unbound_plans_refusal_is_written_under_its_own_sentence_and_allowance() {
     for expected in [
         "message=No plan of the policy spec in force for model",
         "model_id=\"unbound-1\"",
-        "reason=\"the policy spec in force binds no pair plan for model 'unbound-1'\"",
+        "reason=\"the policy spec in force binds no pair plan for model 'unbound-1'. Where a pair's binding of the model stands behind a single binding that matches it, write the pair's binding first\"",
         "suppressed=0",
     ] {
         assert!(line.contains(expected), "{expected} missing from {line:?}");
@@ -5516,7 +5516,7 @@ fn a_pair_the_spec_binds_no_plan_for_is_refused_as_that_on_an_open_fleet() {
     assert!(!is_retryable_response(&refusal));
     assert_eq!(
         refusal_reason(&refusal),
-        Some("the policy spec in force binds no pair plan for model 'm'")
+        Some("the policy spec in force binds no pair plan for model 'm'. Where a pair's binding of the model stands behind a single binding that matches it, write the pair's binding first")
     );
 }
 

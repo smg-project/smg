@@ -424,7 +424,7 @@ async fn a_document_that_switches_the_default_off_lifts_a_served_controllers_ver
     // door, as an operator's does.
     let switched = |enabled: bool| {
         format!(
-            "apiVersion: {API_VERSION}\nprofiles:\n  p:\n    pick: random\nbindings:\n  - profile: p\n    overload:\n      enabled: {enabled}\n"
+            "apiVersion: {API_VERSION}\nprofiles:\n  p:\n    filter: [not-overloaded]\n    pick: random\nbindings:\n  - profile: p\n    overload:\n      enabled: {enabled}\n"
         )
     };
     let file = tempfile::NamedTempFile::new().expect("a policy file");

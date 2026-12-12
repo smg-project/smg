@@ -741,7 +741,8 @@ impl Generations {
     /// `GetPolicySpec`: the standing generation's document from memory
     /// ([`DocumentManager::document`]), or, under a spec store, a generation on
     /// file, read from its file off the runtime's workers and answered with
-    /// the digest and the time it is listed under. It takes no lock an
+    /// the digest and the time it is listed under: one a start refused
+    /// unread, by its bytes as stored. It takes no lock an
     /// apply holds: the read waits on no validation and on no file's sync.
     /// A file an apply removed since the list was read is not held. No turn
     /// bounds the reads: one holds a file's bytes, the size bound at most,
@@ -758,7 +759,7 @@ impl Generations {
         let read = tokio::task::spawn_blocking(read);
         let unread = |why: String| Unanswered::Unread { generation, why };
         match read.await {
-            Ok(Ok(document)) => Ok(wire::spec_document(document)),
+            Ok(Ok(stored)) => Ok(wire::stored_document(stored)),
             Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Err(EnforceRefused::NotHeld(self.not_held(generation)).into())
             }
@@ -995,7 +996,7 @@ impl Generations {
     /// of the file: no count, which is the take's.
     pub(crate) fn shown(&self, document: Option<&[u8]>, format: Format) {
         let checked = document.map(|document| {
-            self.pass(self.standing(), document, format, Line::Claim)
+            self.look(self.standing(), document, format, Line::Claim)
                 .inspect_err(|rejected| {
                     debug!(%rejected, "policy spec file does not run on a standby: its take tells it");
                 })
@@ -1050,9 +1051,38 @@ impl Generations {
         self.observing(|number, standing, base| self.compare_file(number, standing, base));
     }
 
+    /// Compares the file at each start of this replica's sync, wherever it
+    /// starts ([`Lag::syncs`]), until `stop`. The starts are read from the
+    /// call on, not from the task's first step.
+    pub(crate) fn compares_at_syncs(
+        self: Arc<Self>,
+        mut stop: watch::Receiver<bool>,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        let mut syncs = self.lag.syncs();
+        async move {
+            loop {
+                tokio::select! {
+                    changed = syncs.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        self.compare_now();
+                    }
+                    _ = stop.wait_for(|stop| *stop) => return,
+                }
+            }
+        }
+    }
+
     /// The standby applies a stream under the leader's `term`.
     pub(crate) fn streams_under(&self, term: u64) {
         self.synced_term.fetch_max(term, Ordering::Relaxed);
+    }
+
+    /// The highest term a stream was applied under.
+    #[cfg(test)]
+    pub(crate) fn synced_term(&self) -> u64 {
+        self.synced_term.load(Ordering::Relaxed)
     }
 
     /// A restore under `term` that stated no generation: what runs is not known to be the

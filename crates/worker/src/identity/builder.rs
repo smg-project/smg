@@ -497,12 +497,13 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .health_config
             .unwrap_or_else(|| self.spec.health.apply_to(&HealthCheckConfig::default()));
 
+        let redacted_url = self.spec.redacted_url();
         let metadata = WorkerMetadata {
             overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
             pd_pairing: PdPairing::derive(&self.spec),
-            redacted_url: self.spec.redacted_url(),
+            running_window: running_window(&self.spec.labels, &redacted_url),
+            redacted_url,
             decoding: DecodingLabels::of(&self.spec),
-            running_window: running_window(&self.spec.labels),
             spec: Arc::new(self.spec),
             health_config,
             health_endpoint: self.health_endpoint,

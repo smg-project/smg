@@ -1301,8 +1301,8 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
               ],
               "pick": { "best-with-temperature": { "temperature": 0.05 } }
             },
-            "least_load": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" },
-            "spare": { "pick": "random" }
+            "least_load": { "filter": ["healthy", "not-overloaded"], "score": ["least-load"], "pick": "best" },
+            "spare": { "filter": ["not-overloaded"], "pick": "random" }
           },
           "plans": { "pd-pair": { "pairing": "lenient" } },
           "sessions": { "sticky": { "sticky_header": "x-session-id", "headers": ["x-session-id"], "ttl_s": 600, "sweep_s": 120, "assignment": "delegate", "inflight_cap": 2, "issue_session_id": false } },

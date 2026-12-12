@@ -854,7 +854,8 @@ fn a_header_reader_that_panics_at_the_hold_costs_its_request_alone() {
 /// two milliseconds spends a budget of one millisecond ahead of a
 /// decision: the request is shed under `budget`. So is a request whose
 /// reader takes no time and whose rule takes two milliseconds a worker.
-/// Each is placed under the widest budget a request states.
+/// Each is placed, behind the same wait, under the widest budget a request
+/// states.
 #[test]
 fn the_facts_at_a_hold_spend_the_requests_budget() {
     /// Headers whose first read of the shown header takes `takes`.
@@ -901,7 +902,9 @@ fn the_facts_at_a_hold_spend_the_requests_budget() {
         let said = format!("the facts take {at_facts:?}, the rule {at_rule:?}");
         let answer = engine.place(&request).err();
         assert_eq!(answer.as_ref(), Some(&spent), "{said}");
-        // Over seventy minutes: no run of the case lasts so long.
+        // Over seventy minutes: no run of the case lasts so long. The
+        // reader's next read is its slow one again.
+        headers.read.set(false);
         let roomy = PlaceRequest {
             budget_micros: u32::MAX,
             ..request

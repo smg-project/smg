@@ -164,8 +164,12 @@ A request under a rule then has the rule asked of two workers drawn at random ah
 Where the rule refuses most of them, no draw is tried: the rule is asked of the list at once.
 So on a list whose requests state two rules, the one that takes few workers pays those calls and not a draw at each request.
 
-Under these scorers a pair and an encode request are not decided so: their first decision reads every worker their filters keep.
-Neither is a request under `bucket`, which places a prefill.
+A pair and an encode request that state a rule are decided so too, where such a scorer may order a side of the pair.
+The engine asks the rule of every prefill and of every decode first, and each list is decided among the workers the rule takes of it.
+`bucket` holds a pair the same way by its prefills: its balance test reads the most and the least booked tokens over the prefills the rule takes.
+
+Under `power-of-two` or `power-of-two-count-first`, the pickers that draw two workers, a pair's rule is asked of the pick instead.
+The two are drawn among every worker the filters keep, so one of them can be a worker the rule refuses.
 
 ### `least-load`
 
@@ -412,14 +416,16 @@ The built-in policy keeps every model's booked sizes for as long as the gateway 
 
 ### `consistent-hash`
 
+By default the ring has no prefix or load bound.
 A load bound can pass the owner over.
-Both parameters are unset by default.
+While the binding steers, an unbounded ring can [keep a session on its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
 
 | Parameter | Default | Bound |
 |---|---|---|
 | `prefix_tokens` | Unset | At least one block of `view.block_size`, and at most `view.max_block_hashes` blocks. A host that lends its ring holds neither bound in a profile its ring places. |
 | `bounded_load.factor` | 1.25, with the `bounded_load` block present | Finite, 1 or above. |
 | `bounded_load.abs_margin` | 10, with the block present | 0 to 4,294,967,295. |
+| `session_key_keeps_overloaded_owner` | `true` where allowed, otherwise `false` | `true` requires `consistent-hash` as the only scorer, without `prefix_tokens` or `bounded_load`, and `best` without parameters. |
 
 ### `resident-work`
 
@@ -637,8 +643,7 @@ Under the kind `hash` no tree is asked for.
   Each alternate is drawn the same way among the workers left.
 
 - At `temperature: 0` the picker is `best`: the same targets for the same seed.
-  One rule still asks for a bare `best`: [a ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
-  Under this picker that veto stands for the key.
+  Even at zero temperature, `best-with-temperature` cannot be used with `session_key_keeps_overloaded_owner: true`.
 
 - Where one pick decides a single request's place ([design, section 5.6](design-engine.md#56-one-decision-step-by-step-built)), `best` takes a single draw and names no alternate.
   This picker does not: at zero it still draws by the request's seed and names its alternates.

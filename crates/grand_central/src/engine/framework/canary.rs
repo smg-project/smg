@@ -3,22 +3,22 @@
 //!
 //! A shadow's answer is only counted; a canary's serves the request,
 //! decided live under the canary's profile in place of the binding's own
-//! ([`Engine::decide_by_canary`]). A canary decides for its own binding only.
+//! (`Engine::decide_by_canary`). A canary decides for its own binding only.
 //!
 //! - **Beside a shadow.** A binding may name both. Its shadow is asked only
 //!   beside requests the binding's own profile decides: a shadow's counts
 //!   compare against one live profile.
 //! - **Beside a request match.** When the spec matches by a fact of the
 //!   request, the canary is read off the binding the engine's own lookup
-//!   finds ([`Engine::decide_by_request`]); where a binding of the model
+//!   finds (`Engine::decide_by_request`); where a binding of the model
 //!   names a shadow, that decision keeps the found place for the shadow
-//!   ([`Engine::decide_keeping_by_request`]).
+//!   (`Engine::decide_keeping_by_request`).
 //! - **Rows of its own.** A canary profile may read who holds a prompt
-//!   behind a binding's own profile that reads none ([`Canary::holds_alone`]).
+//!   behind a binding's own profile that reads none (`Canary::holds_alone`).
 //! - **Pairs.** A pair's canary is asked at the pair's first decision
 //!   ([`Engine::decides_a_pairs_share`]). A pair it takes runs the decode
 //!   profile of the canary of the binding it finds, or that binding's own
-//!   where it names none ([`Engine::canary_decode`]).
+//!   where it names none (`Engine::canary_decode`).
 //!
 //! The supported shapes are listed on [`Engine::decides_a_share`] and
 //! [`Engine::decides_a_pairs_share`]; the validator refuses every other
@@ -59,10 +59,10 @@ const RING_OF_ITS_OWN: &str = "a canary profile that reads a hash ring by a plac
 /// parameter of [`Engine::decide_as`]: nothing; the own profile decides.
 pub(super) const OWN: u8 = 0;
 /// The canary's profile decides: the entry's caller found that the canary
-/// takes the request ([`Engine::decide_by_canary`]).
+/// takes the request (`Engine::decide_by_canary`).
 pub(super) const TAKEN: u8 = 1;
 /// The decision asks the canary where it finds the binding, and the canary decides the
-/// request it takes ([`Engine::decide_by_request`], [`Engine::decide_keeping_by_request`]).
+/// request it takes (`Engine::decide_by_request`, `Engine::decide_keeping_by_request`).
 pub(super) const ASKED: u8 = 2;
 
 /// Which requests a canary decides: the one form its spec writes.
@@ -98,10 +98,10 @@ pub(crate) struct Canary {
     /// for the binding's own ([`ShadowRows::Unnamed`]), which would turn its pick to a draw.
     pub(super) unnamed: bool,
     /// Whether the canary profile reads a hash ring by another place than the binding's own
-    /// profile states on it ([`Engine::rings_apart`], [`Self::ring_of_its_own`]). Never on a pair.
+    /// profile states on it ([`Engine::rings_apart`], `Self::ring_of_its_own`). Never on a pair.
     ring_apart: bool,
     /// Whether only the canary profile reads who holds a prompt at the
-    /// binding's place ([`Self::holds_alone`]). Never on a pair.
+    /// binding's place (`Self::holds_alone`). Never on a pair.
     holds: bool,
 }
 
@@ -244,7 +244,7 @@ impl Engine {
     /// The canary decides over what the own profile's decision is handed live, so it
     /// reads the rows named for the own profile, or no affinity column, as the binding's
     /// shadow would ([`ShadowRows`]); or, named rows behind an own profile that reads no
-    /// affinity column, rows of its own ([`Canary::holds_alone`]). One that shows its rows
+    /// affinity column, rows of its own (`Canary::holds_alone`). One that shows its rows
     /// to a plugin is named no row; a stage of it that reads the column gets it whole.
     ///
     /// # Errors
@@ -349,7 +349,7 @@ impl Engine {
 
     /// Whether the canary profile at `second` reads the record of sent prefixes while
     /// another binding that shares a model with `own` keeps it for its shadow alone
-    /// ([`Self::pool_record_for`]). A model keeps one record under one bound, and no
+    /// (`Self::pool_record_for`). A model keeps one record under one bound, and no
     /// shadow's setting was read against a canary that holds alone
     /// ([`super::live_reader_beside`]). Per spec, from the bindings' patterns alone.
     fn record_kept_for_a_shadow(&self, own: &super::Binding, second: usize) -> bool {
@@ -371,7 +371,7 @@ impl Engine {
     }
 
     /// Whether any canary of the generation reads a hash ring by a place of
-    /// its own ([`Canary::ring_of_its_own`]). A request such a canary takes
+    /// its own (`Canary::ring_of_its_own`). A request such a canary takes
     /// states other places than the binding's own profile's, or none, so
     /// the generation's flag that a lent ring keys every request it places
     /// is read with this one
@@ -411,7 +411,7 @@ impl Engine {
     /// Each side's needs join its phase's, and a prefill or decode profile whose picker
     /// leaves placement to an assignment places its side ([`Self::places_side`]). An
     /// encode-side profile with a scorer, or under a picker that reads a count, clears the
-    /// binding's encode-request rows flag ([`super::Entry::stands`]) and `rows_stand`.
+    /// binding's encode-request rows flag (`super::Entry::stands`) and `rows_stand`.
     ///
     /// # Errors
     ///

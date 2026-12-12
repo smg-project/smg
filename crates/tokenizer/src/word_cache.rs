@@ -156,6 +156,15 @@ impl Listing {
             .count()
     }
 
+    /// Every token with its id, in id order. The walk borrows from the
+    /// listing and makes nothing, so a caller may take it twice.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, u32)> + Clone + '_ {
+        self.spans
+            .iter()
+            .zip(0_u32..)
+            .map(|(&(start, end), id)| (&self.text[start as usize..end as usize], id))
+    }
+
     /// How many ids the listing covers (`0..len`).
     pub(crate) fn len(&self) -> u32 {
         self.spans.len() as u32
@@ -1386,6 +1395,29 @@ mod tests {
     };
 
     use super::*;
+
+    /// A listing's entries are its tokens by id: the pairs the walk by id
+    /// gives, an empty token and a multi-byte one among them, and the same
+    /// pairs when the walk is taken again.
+    #[test]
+    fn a_listings_entries_are_its_tokens_in_id_order() {
+        let mut vocab = Vocab::default();
+        for (id, token) in ["b", "", "héllo", "a", "##ing"].into_iter().enumerate() {
+            vocab.insert(token.to_string(), id as u32);
+        }
+        let listing = Listing::of(&vocab).expect("a dense vocabulary lists");
+        let by_id: Vec<(&str, u32)> = (0..listing.len())
+            .filter_map(|id| listing.get(id).map(|token| (token, id)))
+            .collect();
+        let walk = listing.entries();
+        let entries: Vec<(&str, u32)> = walk.clone().collect();
+        assert_eq!(entries, by_id);
+        assert_eq!(
+            entries,
+            [("b", 0), ("", 1), ("héllo", 2), ("a", 3), ("##ing", 4)]
+        );
+        assert_eq!(walk.collect::<Vec<_>>(), entries);
+    }
 
     /// A BPE over three letters and one merge.
     fn letters() -> BPE {

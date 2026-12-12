@@ -41,7 +41,9 @@ use crate::{
 
 mod digest;
 mod presets;
+mod rate_limit;
 mod refusal;
+mod report_age;
 pub(crate) mod routing_key;
 mod stages;
 mod validate;
@@ -50,6 +52,7 @@ mod view_lists;
 pub use self::{
     digest::Digest,
     presets::{MANUAL_SESSION_HEADER, PRESETS},
+    rate_limit::RateLimitBy,
     refusal::RefusalSpec,
     stages::{
         AffinitySource, BestParams, BestWithTemperatureParams, BoundedLoadParams, BucketParams,
@@ -1075,22 +1078,18 @@ pub struct OverloadSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub token_usage: Option<f32>,
-    /// Shed with a 503 when every usable worker is vetoed, instead of
-    /// falling back to the least-vetoed one. The same word decides what a
-    /// session key does while its own worker is vetoed, where the ring
-    /// alone places the request: under the single plan, in a profile whose
-    /// only scorer is `consistent-hash` with no `prefix_tokens` and no
-    /// `bounded_load`, picked by `best` with no parameters, under no
-    /// sessions rule or one that delegates. A rule with an in-flight cap
-    /// keeps the key only under a host that counts the key's requests, as
-    /// the controller's own service does. A rule with
-    /// `inflight_cap: 65535` has no cap. Set, the key moves on: under a
-    /// sessions rule to its next routable pin, and to the ring's next
-    /// worker where no pin stands or no rule does. Unset, the key stays
-    /// on its worker over the veto. Everywhere else a keyed request
-    /// keeps the veto. The word is the overload veto's alone: a worker
-    /// the liveness check doubts still takes a request no other worker
-    /// can, unless it is over its thresholds too.
+    /// Return HTTP 503 when the overload filter excludes every usable worker.
+    /// With shedding off, the binding steers instead. Under the `single` plan
+    /// over regular workers, `session_key_keeps_overloaded_owner` can then
+    /// keep a session on its overloaded owner even if another worker is
+    /// free. If the binding has a sessions rule, it must delegate to the
+    /// ring. A routable pin takes precedence. If the rule caps requests in
+    /// flight, the host must count them per key, as the controller does.
+    /// A rule with `inflight_cap: 65535` has no cap. With shedding on, an
+    /// overloaded owner yields to the next routable pin or eligible ring
+    /// member. This setting affects only the overload veto. A worker the
+    /// liveness check doubts still takes a request no other worker can,
+    /// unless it is overloaded too.
     pub shed_when_all_vetoed: bool,
 }
 
@@ -1720,59 +1719,59 @@ impl AdmissionLoadLimit {
     }
 }
 
-/// Whose budget a rate limit of an admission is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-#[non_exhaustive]
-pub enum RateLimitBy {
-    /// Each tenant's own: one budget for each tenant a request states.
-    #[default]
-    Tenant,
-    /// The admission's: one budget for every request of the bindings that
-    /// name the admission.
-    Admission,
-}
-
 /// One limit of an admission's `rate_limits`: a budget for a minute, in
 /// requests, in tokens, in the tokens of one kind, or in several of them.
 /// The validator holds its shape. The engine over worker lists runs a
 /// limit of an admission that is on: it counts each request, and refuses
 /// one over a budget in `enforce`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = rate_limit::scope_keys)]
 #[non_exhaustive]
 pub struct AdmissionRateLimit {
-    /// Whose budget the limit is (default `tenant`).
-    #[serde(default, skip_serializing_if = "is_default")]
+    /// Use `shared: false` for `tenant` and `shared: true` for `admission`.
+    #[serde(
+        default,
+        rename(serialize = "shared"),
+        serialize_with = "rate_limit::write_shared",
+        skip_serializing_if = "is_default"
+    )]
+    #[schemars(extend("deprecated" = true))]
     pub by: RateLimitBy,
     /// The budget in requests a minute: from 1 to 4294967295. Left out,
     /// requests have no budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub requests_per_minute: Option<u32>,
     /// The budget in tokens a minute, of every kind together: from 1 to
     /// 4294967295. Left out, tokens have no budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub tokens_per_minute: Option<u32>,
     /// The budget in uncached input tokens a minute, the part of a prompt
     /// that its worker computes: from 1 to 4294967295. Left out, that
     /// kind has no budget of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub uncached_tokens_per_minute: Option<u32>,
     /// The budget in cached input tokens a minute, the part of a prompt
     /// that its worker takes from a cache: from 1 to 4294967295. Left
     /// out, that kind has no budget of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub cached_tokens_per_minute: Option<u32>,
     /// The budget in output tokens a minute, the tokens of an answer:
     /// from 1 to 4294967295. Left out, that kind has no budget of its
     /// own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub output_tokens_per_minute: Option<u32>,
+    /// The budget in input tokens a minute, the whole prompt, cached or
+    /// not: from 1 to 4294967295. Left out, that kind has no budget of its
+    /// own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
+    pub input_tokens_per_minute: Option<u32>,
     /// The seconds of its rate that each budget's bucket holds: from 1 to
     /// 60 (default 60, a whole minute's amount). A wave of requests behind
     /// a quiet spell passes that part of a minute's amount and no more.
@@ -1821,10 +1820,11 @@ impl AdmissionRateLimit {
         *seconds == Self::BURST_SECONDS_UNSTATED
     }
 
-    /// The limit's five amounts by their names, in the order a refusal
+    /// The limit's six amounts by their names, in the order a refusal
     /// names them: the requests, the tokens of every kind together, then
-    /// the output's, the uncached input's and the cached input's.
-    pub(crate) const fn amounts(&self) -> [(&'static str, Option<u32>); 5] {
+    /// the output's, the uncached input's, the cached input's and the
+    /// whole input's.
+    pub(crate) const fn amounts(&self) -> [(&'static str, Option<u32>); 6] {
         [
             ("requests_per_minute", self.requests_per_minute),
             ("tokens_per_minute", self.tokens_per_minute),
@@ -1834,6 +1834,7 @@ impl AdmissionRateLimit {
                 self.uncached_tokens_per_minute,
             ),
             ("cached_tokens_per_minute", self.cached_tokens_per_minute),
+            ("input_tokens_per_minute", self.input_tokens_per_minute),
         ]
     }
 
@@ -1872,6 +1873,25 @@ pub enum QueueOrder {
     /// fits goes, and requests of no tenant take turns as one tenant.
     /// No ticket passes a starved one.
     TenantFair,
+}
+
+/// How far an eviction reaches into the placed requests of one queue of an
+/// admission's scheduler, as that queue states it (`preemptible`). The
+/// queue whose requests evict states `can_preempt`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QueuePreemptible {
+    /// No request of the queue is evicted.
+    #[default]
+    Never,
+    /// A request may be evicted only before its first response byte.
+    /// An embedded host can resume it at the front of its queue.
+    BeforeFirstByte,
+    /// As under `before_first_byte`, but a host that keeps watching for
+    /// eviction can also end a stream with an error after its first byte.
+    /// The SMG gateway treats this as `before_first_byte`.
+    Always,
 }
 
 /// One queue of an admission's scheduler: the tickets of one priority and
@@ -1929,13 +1949,28 @@ pub struct AdmissionQueue {
     /// `starvation_threshold_ms`. Left out, it is `fifo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<QueueOrder>,
-    /// Whether a request of the queue's bands that would wait may put one
-    /// placed request of a lower band out, where that request has sent no
-    /// byte of its answer (default `false`). Written `true` only where
-    /// another queue's band lies under the queue: with none there, nobody
-    /// could be put out. It acts under `enforce` alone.
+    /// Whether a request of the queue's bands that would wait may evict one
+    /// placed request of a lower queue (default `false`). The lower queue
+    /// says how far that reaches (`preemptible`). Written `true` only where
+    /// a queue under it states a `preemptible` other than `never`: with
+    /// none there, nobody could be evicted. It acts under `enforce` alone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub can_preempt: bool,
+    /// When a higher queue may evict this queue's placed requests.
+    /// `never` (the default) protects every request. Under `before_first_byte`
+    /// or `always`, an embedded host can stop a request evicted before its
+    /// first response byte and put it back at the front of this queue.
+    /// A request put back cannot be evicted again. Under `always`, a host
+    /// that keeps watching for eviction can also end a stream with an error
+    /// after its first byte.
+    /// The standalone SMG gateway and the controller both treat `always`
+    /// as `before_first_byte` and never requeue. On eviction the gateway
+    /// returns HTTP 503 before sending headers. If headers have already
+    /// gone out, the body ends without a data frame.
+    /// Enabling eviction in a bound admission without a higher queue that
+    /// sets `can_preempt: true` gives a startup warning. The spec still loads.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub preemptible: QueuePreemptible,
 }
 
 /// What a queue's `priority` takes, as its read says where it refuses.
@@ -2820,10 +2855,13 @@ const SINGLE_BEHIND_A_PLAN_BY_REQUEST: &str =
 /// nothing behind any other refusal of that kind. A binding of the earlier
 /// one's plan that names its models and asks nothing takes the rest of
 /// their requests under that plan first, and the `single` binding behind
-/// the two shares none with the one that asks.
+/// the two shares none with the one that asks. The words name the
+/// `overload` block too: the binding written between the two shares a
+/// request with the one that asks, so the check holds the two to one
+/// block.
 fn cure_behind(what: &str) -> &'static str {
     if what == SINGLE_BEHIND_A_PLAN_BY_REQUEST {
-        ": behind that binding, write one of the same plan and models that asks no fact of the request"
+        ": behind that binding, write one of the same plan, overload block and models that asks no fact of the request"
     } else {
         ""
     }
@@ -2926,6 +2964,10 @@ pub enum SpecError {
     Duplicate { path: String, name: String },
     #[error("{path}: unknown profile {name:?}")]
     UnknownProfileAt { path: String, name: String },
+    /// A binding whose overload block switches the veto on or sheds, and a
+    /// profile its requests can be decided by that lists no `not-overloaded`.
+    #[error("bindings[{index}].overload asks for the decision's overload veto, which only the `not-overloaded` filter applies, and profiles.{profile}.filter does not list it: add `not-overloaded` there, or set the block's `enabled` and `shed_when_all_vetoed` to false")]
+    OverloadWithoutFilter { index: usize, profile: String },
     #[error("{path}: names {count} of percent, tenants and header; name exactly one")]
     CanaryForm { path: String, count: usize },
     /// A canary whose profiles are written in a form its binding's plan
@@ -2994,6 +3036,7 @@ impl SpecError {
                 format!("bindings[{index}].profile.{side}")
             }
             Self::BadModelGlob { index, .. } => format!("bindings[{index}].match.model"),
+            Self::OverloadWithoutFilter { index, .. } => format!("bindings[{index}].overload"),
             Self::BadSessions { rule, name, .. } => format!("sessions.{rule}.{name}"),
             Self::NoBindings { .. } => "bindings".to_owned(),
             Self::IndexOverlap { first, .. } => format!("index.{first}"),
@@ -3211,9 +3254,8 @@ impl PolicySpec {
         self.sessions.get(binding.sessions.as_ref()?)
     }
 
-    /// Whether a binding names the admission `name`: such an admission is
-    /// on. One that no binding names is checked for its shape and does
-    /// nothing.
+    /// Whether a binding names the admission `name`. The validator checks
+    /// unbound admissions for shape, but they stay inactive.
     #[must_use]
     pub fn names_admission(&self, name: &str) -> bool {
         let mut named = self.bindings.iter().flat_map(|binding| &binding.admission);

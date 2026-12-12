@@ -2441,18 +2441,20 @@ const NOT_LED: [&str; 2] = ["does not lead", "no longer leads"];
 /// answers ahead of that open too.
 #[tokio::test]
 async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() {
+    use tracing_subscriber::{filter::LevelFilter, Layer};
+
+    use crate::observability::logging::test_support::test_subscriber;
+
     const CASE: &str = "a gateway reads a restarted controller's list at once behind its word";
     // How soon a watch opens behind the word.
     const AT_ONCE: Duration = Duration::from_millis(2500);
     let lines = Stamped::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(lines.clone())
-        .finish();
-    // A second subscriber stays registered beside it: with one alone a
-    // line is on or off by the thread that reaches it first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _subscriber = test_subscriber(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(lines.clone())
+            .with_filter(LevelFilter::INFO),
+    );
     let began = Instant::now();
 
     let dir = lease_dir();
@@ -6104,7 +6106,7 @@ async fn gateway_under_the_limit(address: SocketAddr, url: &str) -> (Arc<AppCont
 async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_hint() {
     const BUDGET: u32 = 3;
     let spec = limited_to("requests_per_minute", BUDGET);
-    let (controller, [address, _], _file) = controller_limiting(&spec).await;
+    let (controller, [address, admin], _file) = controller_limiting(&spec).await;
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
@@ -6124,13 +6126,9 @@ async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_h
         let ((refusal, _), answered) = generated_until_refused(&router, &app, None).await;
         limits_refusal(refusal);
 
-        // The controller passed its budget and no ask more, and the worker
-        // was sent the requests that were answered and no other.
+        // A controller grant can arrive too late to prevent a local refusal.
         let budget = u64::from(BUDGET);
-        assert!(
-            answered >= budget,
-            "the controller passed its budget: {answered}"
-        );
+        assert_eq!(limit_counted(admin, "passed").await, budget);
         let by_controller = counted_for_the_controller(&series);
         assert!(by_controller <= budget, "and no ask more: {by_controller}");
         let reached = u64::try_from(sent.load(Ordering::SeqCst)).ok();

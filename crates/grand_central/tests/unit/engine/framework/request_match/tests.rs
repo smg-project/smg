@@ -33,9 +33,9 @@ mod tenant_bands;
 fn document(bindings: &str) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","profiles":{{
-            "first":{{"filter":["healthy"],"score":["least-load"],"pick":"best"}},
-            "second":{{"filter":["healthy"],"pick":"passthrough"}},
-            "third":{{"filter":["healthy"],"pick":"random"}}}},
+            "first":{{"filter":["healthy","not-overloaded"],"score":["least-load"],"pick":"best"}},
+            "second":{{"filter":["healthy","not-overloaded"],"pick":"passthrough"}},
+            "third":{{"filter":["healthy","not-overloaded"],"pick":"random"}}}},
             "bindings":[{bindings}]}}"#
     );
     let mut document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");

@@ -1,5 +1,5 @@
 //! The estimate at the decision, in a host's own process: a made single
-//! request under a limit that states an input kind is charged inside its
+//! request under a limit that states a part of the input is charged inside its
 //! decision, the part of its body that its deepest holder holds as cached
 //! and the rest as uncached. The limits stand ahead of the hold, a held
 //! request is charged once, and the end of its turn corrects each input
@@ -13,7 +13,11 @@ use std::{
 };
 
 use super::{
-    super::{counted, in_order_spec, validated},
+    super::{
+        counted, in_order_spec,
+        put_out::{put_out, putting_out},
+        validated,
+    },
     *,
 };
 use crate::{
@@ -132,7 +136,7 @@ fn lent(document: &PolicySpec) -> &'static InProcess {
 }
 
 /// What the first limit of the admission `batch` has spent of its two
-/// input kinds under the document `engine` runs, as its counter stands:
+/// parts of the input under the document `engine` runs, as its counter stands:
 /// the uncached input's tokens, then the cached input's.
 fn inputs(engine: &InProcess) -> [f64; 2] {
     let document = engine.in_force();
@@ -235,34 +239,52 @@ fn a_decision_charges_its_holders_part_as_cached_and_its_end_corrects_by_it() {
     stand(engine, 2.0 * whole, whole);
 }
 
-/// A request that the count of requests keeps out takes no estimate: its
-/// decision's naming is never asked for its prompt, and it is refused
-/// under that amount, as ever. The request ahead of it passed the look,
-/// and was named.
 #[test]
-fn a_request_that_the_count_of_requests_refuses_is_never_named() {
-    let limits = json!([{
-        "by": "admission",
-        "requests_per_minute": 1,
-        "uncached_tokens_per_minute": 100_000,
-        "mode": "enforce"
-    }]);
-    let engine = lent(&limiting(stock("cache_aware"), limits));
-    let list = pool(2);
-    let members = PublishedList::new(Arc::clone(&list));
+fn a_refusal_skips_the_cache_lookup_only_if_both_parts_can_take_the_whole_body() {
+    use LimitAmount::{InputTokens, Requests, UncachedTokens};
+
     let (seen, other) = (prompt(0), prompt(1_000_000));
-    let (first, second) = (Entry::of(&seen), Entry::of(&other));
-    let placed = engine.place(&stating(0, None, &members, &first));
-    let placed = placed.expect("the minute's one request");
-    assert!(first.asked() > 0, "a request that passes the look is named");
-    let (secs, amount) = refused(engine, &stating(0, None, &members, &second));
-    assert_eq!(amount, Some(LimitAmount::Requests));
-    assert!((55..=60).contains(&secs), "{secs} seconds");
-    assert_eq!(second.asked(), 0, "kept out ahead of its naming");
-    drop(placed);
+    let requests = ("requests_per_minute", 1);
+    let input = ("input_tokens_per_minute", 60);
+    for ((key, budget), uncached, cached, amount, seconds, named) in [
+        (requests, 100, 100, Requests, 60, false),
+        (requests, 100, 20, Requests, 60, true),
+        (requests, 20, 100, Requests, 0, true),
+        (requests, 20, 20, Requests, 0, true),
+        (input, 100, 100, InputTokens, 10, false),
+        (input, 100, 20, InputTokens, 10, true),
+        (input, 20, 100, UncachedTokens, 0, true),
+    ] {
+        let limits = json!([{
+            "by": "admission", "mode": "enforce", key: budget,
+            "uncached_tokens_per_minute": uncached, "cached_tokens_per_minute": cached
+        }]);
+        let engine = lent(&limiting(stock("cache_aware"), limits));
+        let admission = engine.standing_spec().engine().admitted().expect("batch");
+        admission.limits_of(0)[0].freeze_refill();
+        let members = PublishedList::new(pool(2));
+        let (first, second) = (Entry::of(&seen), Entry::of(&other));
+        let request = PlaceRequest {
+            body_tokens: 10,
+            ..stating(0, None, &members, &first)
+        };
+        let placed = engine.place(&request).expect("room for the first request");
+        assert!(first.asked() > 0, "a request that passes the look is named");
+        let next = PlaceRequest {
+            body_tokens: 60,
+            ..stating(0, None, &members, &second)
+        };
+        assert_eq!(refused(engine, &next), (seconds, Some(amount)), "{key}");
+        assert_eq!(
+            second.asked() > 0,
+            named,
+            "{key}, parts {uncached}/{cached}"
+        );
+        drop(placed);
+    }
 }
 
-/// A limit under `count-only` that states an input kind refuses nothing.
+/// A limit under `count-only` that states a part of the input refuses nothing.
 /// A request that it has no room for is placed, and its host reads the
 /// amount in the cell it lends ([`PlaceRequest::would_refuse_kept`]): the
 /// charge inside the decision tells it, as the step ahead of one does.
@@ -301,11 +323,7 @@ fn a_counted_limit_of_a_kind_tells_the_host_the_amount_it_lacks() {
     drop((placed, counted));
 }
 
-/// A request that passes the look may still be refused inside its
-/// decision: the look asks no kind for a part of the body, and the charge
-/// is the real test. The request is named. Nobody holds its prompt, the
-/// uncached budget has no room for its whole body, and it is shed under
-/// that amount: it takes no pick, and no limit takes anything.
+/// Without a cached prefix the whole body exceeds the remaining uncached budget.
 #[test]
 fn a_request_that_passes_the_look_is_refused_inside_its_decision() {
     let engine = lent(&limiting(stock("cache_aware"), by_kind(6_000)));
@@ -474,6 +492,46 @@ async fn a_held_request_is_charged_once_and_its_turn_ends_by_what_its_ticket_kep
     placed.sent(Side::Single);
     placed.ended(Side::Single, good(PROMPT));
     assert_eq!(words(engine), 0);
+    stand(engine, whole, whole);
+}
+
+/// A ticket's turn takes the part that its ticket kept whatever its
+/// profile reads. A spec pushed while the ticket stands turned keeps the
+/// admission and its limits, so the limit's counter crosses it, and names a
+/// profile that reads no holder of a prompt. The turn's decision charges
+/// nothing, as ever, and its end still corrects each input budget by what
+/// the first decision charged: its worker's count is the estimate itself
+/// here, and the end moves neither budget.
+///
+/// Asked behind the profile's word, the ticket's part was dropped under
+/// such a profile, and that end charged the cached input a second time.
+#[tokio::test]
+async fn a_turn_under_a_pushed_profile_that_names_no_holder_ends_by_what_its_ticket_kept() {
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let (engine, ticket, fitted) = held_under_a_full_load_limit(&members, &entry);
+    let whole = f64::from(PROMPT);
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1.5 }]);
+    let document = holding(stock("round_robin"), 1, load_limits, 8);
+    let mut next = limited_by(document, &by_kind(12_000));
+    next.generation = 2;
+    engine
+        .apply(validated(&next))
+        .expect("a number above the standing");
+    stand(engine, whole, whole);
+
+    let placed = engine.place(&stating(-100, Some(ticket), &members, &entry));
+    let mut placed = placed.expect("its turn came");
+    assert_eq!(words(engine), 1, "the word made again");
+    stand(engine, whole, whole);
+    placed.sent(Side::Single);
+    placed.ended(Side::Single, good(PROMPT));
     stand(engine, whole, whole);
 }
 
@@ -662,8 +720,8 @@ fn a_profile_that_names_no_holders_and_a_pair_charge_the_whole_body() {
     drop(placed);
 }
 
-/// A limit that states no input kind charges a request's whole body as it
-/// did, though a worker holds its prompt: a limit of tokens with no kind,
+/// A limit that states no part of the input charges a request's whole body as
+/// it did, though a worker holds its prompt: a limit of tokens with no kind,
 /// and one that states the output's budget alone, which asks the whole
 /// body of the uncached input and nothing of the cached one.
 #[test]
@@ -696,10 +754,98 @@ fn a_limit_with_no_input_kind_charges_the_whole_body_as_it_did() {
             "{spent} tokens are spent, not about two whole bodies"
         );
         if by_kind {
-            // The second request's own ask of each input kind: no budget
+            // The second request's own ask of each part of the input: no budget
             // is stated for either, so nothing of an earlier ask stands.
             assert_eq!(inputs(engine), [whole, 0.0], "no part as cached");
         }
         drop((first, second));
+    }
+}
+
+/// A request that an arrival puts out ahead of its first byte keeps the
+/// split of its estimate at a good end that states no count, as any
+/// request does: that end moves nothing. A worker holds the prompt, so
+/// the request's whole body was charged as cached. Two hosts go on from
+/// that end.
+///
+/// - One keeps the answer, and lets its wait go unasked: both input
+///   budgets stand as the decision charged them.
+/// - One runs the request again. The ticket of its put-back keeps the part
+///   that was charged as cached, and the second run's end corrects each
+///   input budget by it: its worker read the whole prompt from its cache,
+///   so that end moves nothing either.
+///
+/// Ended untrued at that first end, the request moved its estimate to the
+/// uncached budget, though its host kept the answer.
+#[tokio::test]
+async fn a_put_out_requests_end_with_no_count_keeps_its_estimates_split() {
+    for runs_again in [false, true] {
+        // Two workers of a send and a half each: the load limit's ceiling
+        // is three.
+        let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1.5 }]);
+        let document = putting_out(holding(stock("cache_aware"), 1, load_limits, 8));
+        let engine = lent(&limited_by(document, &by_kind(12_000)));
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        let tokens = prompt(0);
+        let entry = Entry::of(&tokens);
+        let whole = f64::from(PROMPT);
+        // A request of a band that no queue holds is sent the prompt and
+        // ends: its worker holds the prompt, and its send stands on the
+        // load limit.
+        let warm = engine.place(&stating(0, None, &members, &entry));
+        let mut warm = warm.expect("a placement");
+        warm.sent(Side::Single);
+        warm.ended(Side::Single, good(0));
+        drop(warm);
+        stand(engine, whole, 0.0);
+
+        // A request of no body, and the request of the prompt, fill the
+        // load limit. The second is sent, and an arrival with the right
+        // puts it out: it was placed last.
+        let bare = |priority: i32, ticket: Option<Ticket>| {
+            let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+            engine.preemptible(|| engine.place(&request))
+        };
+        let stating = |ticket: Option<Ticket>| {
+            let request = stating(-100, ticket, &members, &entry);
+            engine.preemptible(|| engine.place(&request))
+        };
+        let (stays, stays_wait) = bare(-100, None);
+        let (out, out_wait) = stating(None);
+        let mut out = out.expect("room");
+        let out_wait = out_wait.expect("a band under the queue is listed");
+        stand(engine, whole, whole);
+        out.sent(Side::Single);
+        let (arrival, _) = bare(-5, None);
+        let Err(Unplaced::Held(arrived)) = arrival.map(|_| ()) else {
+            panic!("the load limit is full: the arrival takes a ticket");
+        };
+
+        // The worker's answer ends good and states no count.
+        out.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        assert!(!out_wait.first_byte(), "an arrival put it out first");
+        stand(engine, whole, whole);
+        if !runs_again {
+            drop(out_wait);
+            stand(engine, whole, whole);
+            continue;
+        }
+        let Some(Unplaced::Held(back)) = put_out(&out_wait) else {
+            panic!("a request that sent no byte is put back");
+        };
+        let turn = engine.turn(back);
+        drop(out_wait);
+        assert_eq!(engine.turn(arrived).await, Turn::Now);
+        let (arrival, _) = bare(-5, Some(arrived));
+        drop(arrival.expect("its turn came"));
+        engine.sweep(Instant::now());
+        assert_eq!(turn.await, Turn::Now);
+        let (again, _) = stating(Some(back));
+        let mut again = again.expect("its turn came");
+        again.sent(Side::Single);
+        again.ended(Side::Single, good(PROMPT));
+        stand(engine, whole, whole);
+        drop((stays, stays_wait, out));
     }
 }

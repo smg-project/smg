@@ -35,7 +35,7 @@ use crate::{
             Side, SpecPush, WatchWorkersRequest, Welcome,
         },
         protocol::{
-            frame_ranges::{self, Refusal, HELLO_LEASES, MAX_REQUEST_ID},
+            frame_ranges::{self, Refusal, HELLO_LEASES, MAX_FRAME, MAX_REQUEST_ID},
             gateway_id, PAGED_FROM, PAGE_NAMED,
         },
     },
@@ -70,6 +70,12 @@ const VETO_KINDS: [gateway_veto::Kind; 2] =
     [gateway_veto::Kind::Breaker, gateway_veto::Kind::Liveness];
 
 const PAGE_PINS: usize = 1_024;
+
+/// Bytes one pin at its longest takes of its page: its body, and its entry's tag and length.
+const PIN_MAX: usize = 41;
+
+// A full page of pins leaves the room for a lease entry, which covers the frame around a page.
+const _: () = assert!(PAGE_PINS * PIN_MAX + ENTRY_MAX <= MAX_FRAME);
 
 const PIN_GENERATION: usize = HELLO_LEASES as usize / 2;
 
@@ -713,6 +719,10 @@ impl State {
         if let Some(wait) = ended(&frame).and_then(|(lease, _)| self.wait_of(lease)) {
             wait.ended();
         }
+        debug_assert!(
+            self.line.len() < LINE,
+            "the report line holds at most LINE reports"
+        );
         self.line.push_back((Instant::now(), frame));
     }
 

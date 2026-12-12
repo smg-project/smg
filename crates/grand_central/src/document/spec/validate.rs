@@ -14,6 +14,7 @@ use std::{
 
 use self::{
     admission::{check_admissions, check_admissions_alike, check_binding_admission, Host},
+    overload::check_overload_filters,
     profile::{accounting_of, check_own_rings, check_profile},
 };
 use super::{
@@ -49,6 +50,7 @@ use crate::{
 mod admission;
 #[cfg(feature = "in-process")]
 mod load_limits;
+mod overload;
 mod profile;
 mod refusal;
 
@@ -2708,6 +2710,21 @@ impl PolicySpec {
     /// stages read a request's block hashes and the document's signals,
     /// resolved.
     pub(in crate::document) fn built(
+        &self,
+        catalog: &StageRegistry,
+        denied_headers: &[&str],
+    ) -> Result<(Engine, HashDepths, Arc<[SignalColumn]>), SpecError> {
+        let built = self.built_but_the_overload_rule(catalog, denied_headers)?;
+        // A request may name a profile the binding would load under.
+        check_overload_filters(&self.bindings, &self.profiles, |at, name| {
+            self.can_name(at, name, catalog, denied_headers)
+        })?;
+        Ok(built)
+    }
+
+    /// [`PolicySpec::built`] by every rule but [`check_overload_filters`],
+    /// which builds the documents an override turns the bindings into.
+    fn built_but_the_overload_rule(
         &self,
         catalog: &StageRegistry,
         denied_headers: &[&str],

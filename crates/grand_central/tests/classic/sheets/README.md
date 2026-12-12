@@ -89,6 +89,7 @@ crates/grand_central/tests/classic/sheets/
   constraint_decider.json
 model_gateway/src/         the gateway's recorders, each a test module beside the code it runs
   policies/classic_rows.rs                                                  power_of_two.json
+  policies/classic_rows/classic_least_load_rows.rs                          least_load.json
   policies/classic_manual_rows.rs                                           manual.json
   policies/classic_prefix_hash_rows.rs                                      prefix_hash.json
   policies/classic_all_vetoed_rows.rs                                       all_vetoed.json
@@ -482,6 +483,7 @@ directory. The sha256 is of the file as committed.
 | sheet | policy | recorded from (commit) | rows | sha256 | recorder |
 |---|---|---|---|---|---|
 | `power_of_two.json` | power of two, under each of its four load metrics | `1b141d03b5ca9097f54f0ebc4b95d72e810a62c3` | 44: 24 sequence, 20 drawn | `602e1fe790cc5368ad05de2297b6e482b7a8893704ee448699ec467df9e0d87c` | `classic_rows.rs` |
+| `least_load.json` | least load, by its tally of sends: what the requests sent to a worker since its last report weigh, held or ended, behind a report that omits them or shows them, by their size, beside another queue and a faster worker; two rows past the 8,192 sends the tally keeps one by one | `281cdaed37f653e57e3df057d2ff8b3b5b5846a6` | 10: 10 sequence, 0 drawn | `63d6079fad4a680c38e9af21617599271e062ab2ce448bb0aa3e835adeb3fe2a` | `classic_least_load_rows.rs` |
 | `manual.json` | manual, under each of its assignment modes | `1b141d03b5ca9097f54f0ebc4b95d72e810a62c3` | 14: 9 sequence, 5 drawn | `d34189025a50a7a31f925c632ce1964a09dac0baab89370e6e87c5c842db9a5a` | `classic_manual_rows.rs` |
 | `prefix_hash.json` | prefix hash: a key from a prompt's prefix, from a routing key and from nothing; the load bound and where a passed key goes; how deep the key reads; the boundaries a prompt is keyed at and the hand-down between their workers | `d92647556e91a3601ef647f12ae5784df2080dc3` | 47: 31 sequence, 16 drawn | `7f64bde829f86aed7615d46a82332eaa4cd55b0cdbf1fff59ef1163b59679296` | `classic_prefix_hash_rows.rs` |
 | `all_vetoed.json` | every policy, over a pool whose every usable worker is over its overload thresholds or doubted by the liveness tracker; a routing key under consistent hashing whose own worker is over them or doubted; a pool behind open circuit breakers | `342e02185362a5f7fc3b1c2faff76e15233b3ae2` | 104: 98 sequence, 6 drawn | `c0d252e295e893e49490172a4a8db218d3800c9c4e684481653261670e015e9f` | `classic_all_vetoed_rows.rs` |
@@ -523,6 +525,7 @@ The overload and minimum-tokens sheets' recorders are tests of the worker crate:
 | sheet | test path |
 |---|---|
 | `power_of_two.json` | `policies::classic_rows` |
+| `least_load.json` | `classic_rows::classic_least_load_rows` |
 | `manual.json` | `policies::classic_manual_rows` |
 | `prefix_hash.json` | `policies::classic_prefix_hash_rows` |
 | `all_vetoed.json` | `policies::classic_all_vetoed_rows` |
@@ -611,6 +614,9 @@ A limit is a recorded row the replay does not decide as recorded, with the reaso
 fails once the reason no longer holds.
 
 - `power_of_two.json`: none. All 44 rows replay.
+- `least_load.json`: none. All 10 rows replay, two of them past the 8,192 sends a tally keeps one by one. No
+  row records the far bound: a rank with 49,152 folded sends folds no more and lets go the oldest sends
+  outside its folds, where the gateway counts on.
 - `all_vetoed.json`: none. All 104 rows replay.
 - `pair_index.json`: none. All 31 rows replay.
 - `encode_pair.json`: all 75 rows replay. In the twenty-six that place items by consistent hashing a key's

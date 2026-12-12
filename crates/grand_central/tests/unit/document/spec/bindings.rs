@@ -32,7 +32,11 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         r#"{"profile":"p","overload":{"waiting_requests":null,"token_usage":null}}"#,
         r#"{"profile":"p","overload":{"enabled":false,"shed_when_all_vetoed":true}}"#,
     ] {
-        assert!(spec_with_binding(block).validate().is_ok(), "{block}");
+        let mut spec = spec_with_binding(block);
+        if let Some(p) = spec.profiles.get_mut("p") {
+            p.filter.push("not-overloaded".into());
+        }
+        assert!(spec.validate().is_ok(), "{block}");
     }
 
     let sessions = spec_with_rule(
@@ -846,4 +850,365 @@ fn a_number_in_a_bindings_overload_block_is_refused_by_its_path() {
             "bindings[0].overload.token_usage = 0.9 is not {STATED}"
         ))
     );
+}
+
+/// How the stock catalog refuses a document of one binding written in YAML
+/// over `profiles`, or none where it loads.
+fn overload_refusal(binding: &str, profiles: &str) -> Option<SpecError> {
+    overload_refusal_in(&STOCK, &[binding], profiles)
+}
+
+fn overload_refusal_in(
+    catalog: &StageRegistry,
+    bindings: &[&str],
+    profiles: &str,
+) -> Option<SpecError> {
+    let bindings: String = bindings.iter().map(|b| format!("  - {b}\n")).collect();
+    let text = format!("apiVersion: smg.policy/v1\nbindings:\n{bindings}profiles:\n{profiles}");
+    let spec: PolicySpec = serde_yaml::from_str(&text).expect("a document");
+    spec.validate_in(catalog, &[]).err()
+}
+
+fn lacking(index: usize, profile: &str) -> SpecError {
+    SpecError::OverloadWithoutFilter {
+        index,
+        profile: profile.to_owned(),
+    }
+}
+
+/// `chat` lists the filter and `spare` does not.
+const CHAT_AND_SPARE: &str = "  chat:\n    filter: [not-overloaded]\n    pick: round-robin\n  \
+                              spare:\n    pick: random\n";
+
+#[test]
+fn an_overload_block_that_is_on_is_refused_where_its_profile_lists_no_not_overloaded() {
+    let binding = "{ profile: chat, overload: { enabled: true, shed_when_all_vetoed: false } }";
+    let refused = overload_refusal(binding, "  chat:\n    pick: round-robin\n");
+    assert_eq!(refused, Some(lacking(0, "chat")));
+    assert_eq!(
+        refused.map(|refusal| refusal.to_string()),
+        Some(
+            "bindings[0].overload asks for the decision's overload veto, which only the \
+             `not-overloaded` filter applies, and profiles.chat.filter does not list it: add \
+             `not-overloaded` there, or set the block's `enabled` and `shed_when_all_vetoed` \
+             to false"
+                .to_owned()
+        )
+    );
+}
+
+#[test]
+fn an_overload_block_loads_where_its_profile_lists_not_overloaded() {
+    for block in [
+        "{}",
+        "{ shed_when_all_vetoed: true }",
+        "{ enabled: false, shed_when_all_vetoed: true }",
+    ] {
+        let binding = format!("{{ profile: chat, overload: {block} }}");
+        let profiles = "  chat:\n    filter: [healthy, not-overloaded]\n    pick: round-robin\n";
+        assert_eq!(overload_refusal(&binding, profiles), None, "{block}");
+    }
+}
+
+/// With the switch off a worker's own thresholds still veto, and the shed
+/// word acts only where the filter's veto empties a pool.
+#[test]
+fn a_block_that_sheds_with_the_switch_off_is_refused_without_the_filter() {
+    let binding = "{ profile: chat, overload: { enabled: false, shed_when_all_vetoed: true } }";
+    let refused = overload_refusal(binding, "  chat:\n    pick: round-robin\n");
+    assert_eq!(refused, Some(lacking(0, "chat")));
+}
+
+#[test]
+fn a_binding_with_no_block_or_a_block_switched_off_loads_without_the_filter() {
+    for binding in [
+        "{ profile: chat }",
+        "{ profile: chat, overload: { enabled: false } }",
+        "{ profile: chat, overload: { enabled: false, shed_when_all_vetoed: false } }",
+    ] {
+        let profiles = "  chat:\n    pick: round-robin\n";
+        assert_eq!(overload_refusal(binding, profiles), None, "{binding}");
+    }
+}
+
+/// A request is decided by its binding's profile, its canary's, or under
+/// `override: allowed` by any profile but a shadow. A shadow decides none.
+#[test]
+fn an_overload_block_that_is_on_needs_the_filter_in_each_profile_a_request_can_be_decided_by() {
+    let on = "overload: { shed_when_all_vetoed: true }";
+    let refused = |rest: &str| {
+        overload_refusal(
+            &format!("{{ profile: chat, {on}, {rest} }}"),
+            CHAT_AND_SPARE,
+        )
+    };
+    assert_eq!(
+        refused("canary: { profile: spare, percent: 5 }"),
+        Some(lacking(0, "spare"))
+    );
+    assert_eq!(refused("shadow: spare"), None);
+    assert_eq!(refused("override: locked"), None);
+    // The stock catalog takes no profile name: that refusal comes first.
+    assert!(matches!(
+        refused("override: allowed"),
+        Some(SpecError::NotInBuild { path, .. }) if path == "bindings[0].override"
+    ));
+    #[cfg(feature = "in-process")]
+    {
+        let naming = StageRegistry::builtin().naming_profiles();
+        let binding = format!("{{ profile: chat, {on}, override: allowed }}");
+        let named = overload_refusal_in(&naming, &[&binding], CHAT_AND_SPARE);
+        assert_eq!(named, Some(lacking(0, "spare")));
+    }
+}
+
+#[test]
+fn a_pairs_sides_and_a_canarys_sides_each_need_the_filter() {
+    let pair = "plan: pd-pair, profile: { prefill: chat, decode: spare }";
+    let decode = format!("{{ {pair}, overload: {{}} }}");
+    assert_eq!(
+        overload_refusal(&decode, CHAT_AND_SPARE),
+        Some(lacking(0, "spare"))
+    );
+    let canary = "{ plan: pd-pair, profile: { prefill: chat, decode: chat }, overload: {}, \
+                  canary: { profile: { decode: spare }, percent: 5 } }";
+    // A pair's canary runs under a host that follows first decisions.
+    let follows = StageRegistry::builtin().following_first_decisions();
+    assert_eq!(
+        overload_refusal_in(&follows, &[canary], CHAT_AND_SPARE),
+        Some(lacking(0, "spare"))
+    );
+}
+
+#[test]
+fn of_two_bindings_that_lack_the_filter_the_first_is_named() {
+    let bindings = [
+        "{ match: { model: a }, profile: spare, overload: {} }",
+        "{ profile: spare, overload: {} }",
+    ];
+    let refused = overload_refusal_in(&STOCK, &bindings, CHAT_AND_SPARE);
+    assert_eq!(refused, Some(lacking(0, "spare")));
+}
+
+/// The binding can name a profile where the document naming it there builds.
+#[cfg(feature = "in-process")]
+#[test]
+fn under_override_allowed_a_profile_needs_the_filter_where_the_binding_can_name_it() {
+    let naming = StageRegistry::builtin().naming_profiles();
+    let on = "overload: { shed_when_all_vetoed: true }, override: allowed";
+    let single = format!("{{ profile: chat, {on}, shadow: spare }}");
+    let extra = format!("{CHAT_AND_SPARE}  extra:\n    pick: random\n");
+    // `manual` leaves a side to the sessions rule, so a pair can name it
+    // only where the rule covers both sides.
+    let pair = format!(
+        "{{ plan: pd-pair, profile: {{ prefill: chat, decode: chat }}, sessions: sticky, {on} }}"
+    );
+    let manual = "  chat:\n    filter: [not-overloaded]\n    pick: random\n  \
+                  sticky:\n    pick: manual\n";
+    let rule = |sides: &str| {
+        format!(
+            "view: {{ headers: [x-session-id] }}\nsessions:\n  \
+             sticky: {{ sticky_header: x-session-id, sides: {sides} }}\n"
+        )
+    };
+    for (head, binding, profiles, refused) in [
+        // A shadow is no live profile: no request is decided by it.
+        (String::new(), &single, CHAT_AND_SPARE, None),
+        (
+            String::new(),
+            &single,
+            extra.as_str(),
+            Some(lacking(0, "extra")),
+        ),
+        (rule("[prefill]"), &pair, manual, None),
+        (
+            rule("[prefill, decode]"),
+            &pair,
+            manual,
+            Some(lacking(0, "sticky")),
+        ),
+    ] {
+        let text = format!(
+            "apiVersion: smg.policy/v1\n{head}bindings:\n  - {binding}\nprofiles:\n{profiles}"
+        );
+        let spec: PolicySpec = serde_yaml::from_str(&text).expect("a document");
+        assert_eq!(spec.validate_in(&naming, &[]).err(), refused, "{text}");
+    }
+}
+
+/// Rows: a document, the names each binding can take (`false`: its own), the builds.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_names_a_binding_can_take_are_asked_of_the_submitted_document_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::document::applied::AppliedSpec;
+
+    let builds = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&builds);
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .judged_by(move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+    let yaml = |head: &str, binding: &str, profiles: &str| -> PolicySpec {
+        let text = format!(
+            "apiVersion: smg.policy/v1\ngeneration: 1\n{head}bindings:\n  - {binding}\n\
+             profiles:\n{profiles}"
+        );
+        serde_yaml::from_str(&text).expect("a document")
+    };
+    let on = "overload: { shed_when_all_vetoed: true }, override: allowed";
+    let extra =
+        format!("{CHAT_AND_SPARE}  extra:\n    filter: [not-overloaded]\n    pick: random\n");
+    let shadowed = yaml(
+        "",
+        &format!("{{ profile: chat, {on}, shadow: spare }}"),
+        &extra,
+    );
+    // `manual` leaves the decode side to a rule that covers only prefill,
+    // so the pair cannot name `sticky`.
+    let pair = yaml(
+        "view: { headers: [x-session-id] }\nsessions:\n  \
+         sticky: { sticky_header: x-session-id, sides: [prefill] }\n",
+        &format!(
+            "{{ plan: pd-pair, profile: {{ prefill: chat, decode: chat }}, sessions: sticky, {on} }}"
+        ),
+        "  chat:\n    filter: [not-overloaded]\n    pick: random\n  \
+         sticky:\n    pick: manual\n  extra:\n    filter: [not-overloaded]\n    pick: random\n",
+    );
+    // Long prompts under the preset's profile, which sheds; the rest under
+    // `alike`, that profile less its last scorer. `apart` filters by health
+    // alone and reads the holders by rows of its own, so neither binding
+    // can name it beside the other's profile: the document stands.
+    let mut matched = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    matched.generation = 1;
+    let Some(ProfileNames::One(own)) = matched.bindings[0].profile.clone() else {
+        panic!("expected one profile");
+    };
+    let held = matched.profiles[&own].clone();
+    let mut alike = held.clone();
+    assert!(alike.score.pop().is_some());
+    let mut apart = held;
+    apart.filter.truncate(1);
+    let mut turns = alike.clone();
+    turns.score.clear();
+    matched.profiles.insert("alike".to_owned(), alike);
+    matched.profiles.insert("apart".to_owned(), apart);
+    matched.profiles.insert("turns".to_owned(), turns);
+    let bindings = format!(
+        r#"[{{ "match": {{ "model": "*", "prompt_tokens": {{ "min": 8 }} }},
+              "profile": "{own}", "override": "allowed", "overload": {{}} }},
+            {{ "match": {{ "model": "*" }}, "profile": "alike", "override": "allowed" }}]"#
+    );
+    matched.bindings = serde_json::from_str(&bindings).expect("two bindings");
+
+    for (label, document, names, built) in [
+        // A shadow is no name, and its document is not built.
+        (
+            "shadow",
+            &shadowed,
+            vec![(0, "chat", false), (0, "extra", true)],
+            2,
+        ),
+        // The submitted document is built and asked of `sticky`; `extra` is
+        // built once more, and `sticky`, which lacks the filter, is not.
+        (
+            "pair",
+            &pair,
+            vec![(0, "chat", false), (0, "extra", true)],
+            3,
+        ),
+        (
+            "two bindings",
+            &matched,
+            vec![
+                (0, "alike", true),
+                (0, own.as_str(), false),
+                (0, "turns", true),
+                (1, "alike", false),
+                (1, own.as_str(), true),
+                (1, "turns", true),
+            ],
+            7,
+        ),
+    ] {
+        builds.store(0, Ordering::Relaxed);
+        let mut applied = AppliedSpec::validate_in(document, &catalog, &[])
+            .unwrap_or_else(|refusal| panic!("{label}: {refusal}"));
+        let mut taken: Vec<_> = applied
+            .take_named()
+            .into_iter()
+            .map(|named| (named.binding, named.name, named.spec.is_some()))
+            .collect();
+        taken.sort();
+        let mut names: Vec<_> = names
+            .into_iter()
+            .map(|(at, name, spec)| (at, Box::<str>::from(name), spec))
+            .collect();
+        names.sort();
+        assert_eq!(taken, names, "{label}");
+        assert_eq!(builds.load(Ordering::Relaxed), built, "{label}");
+    }
+}
+
+/// A profile the check could not name stays out when the judge takes it later.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_name_installed_for_an_overload_block_lists_the_filter_whatever_the_judge_said_first() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::document::applied::AppliedSpec;
+
+    let refused_once = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&refused_once);
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .judged_by(move |document| {
+            let profile = &document.bindings[0].profile;
+            let spare = matches!(profile, Some(ProfileNames::One(name)) if name == "spare");
+            if spare && !seen.swap(true, Ordering::Relaxed) {
+                return Err(SpecError::Kind("not yet".to_owned()));
+            }
+            Ok(())
+        });
+    let text = format!(
+        "apiVersion: smg.policy/v1\ngeneration: 1\nbindings:\n  - {{ profile: chat, \
+         overload: {{}}, override: allowed }}\nprofiles:\n{CHAT_AND_SPARE}"
+    );
+    let document: PolicySpec = serde_yaml::from_str(&text).expect("a document");
+    let mut applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("it validates");
+    assert!(refused_once.load(Ordering::Relaxed));
+    let names: Vec<_> = applied
+        .take_named()
+        .into_iter()
+        .map(|named| (named.name, named.spec.is_some()))
+        .collect();
+    assert_eq!(names, [(Box::<str>::from("chat"), false)]);
+}
+
+/// Rows: the bindings, the binding named on, the name, whether its document builds.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_named_profile_is_asked_the_overload_rule_of_its_binding_alone() {
+    let naming = StageRegistry::builtin().naming_profiles();
+    let on = "{ profile: chat, overload: {}, override: allowed }";
+    let off = "{ match: { model: a }, profile: chat, override: allowed }";
+    let other_lacks = "{ profile: spare, overload: {} }";
+    let profiles =
+        format!("{CHAT_AND_SPARE}  extra:\n    filter: [not-overloaded]\n    pick: random\n");
+    for (bindings, at, name, built) in [
+        (vec![on], 0, "spare", false),
+        (vec![on], 0, "extra", true),
+        (vec![off], 0, "spare", true),
+        (vec![off, other_lacks], 0, "extra", true),
+        (vec![off, other_lacks], 0, "spare", true),
+    ] {
+        let bindings: String = bindings.iter().map(|b| format!("  - {b}\n")).collect();
+        let text = format!("apiVersion: smg.policy/v1\nbindings:\n{bindings}profiles:\n{profiles}");
+        let spec: PolicySpec = serde_yaml::from_str(&text).expect("a document");
+        let named = spec.named_build(at, name, &naming, &[]);
+        assert_eq!(named.is_some(), built, "{name} on {at} of\n{text}");
+    }
 }

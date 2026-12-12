@@ -243,8 +243,8 @@
 //! takes it.
 //!
 //! `--limit-kinds 1`: each limit states a budget for the output's tokens,
-//! the uncached input's and the cached input's too. Its counters keep five
-//! numbers, and each end corrects the three kinds. The count beside the
+//! the uncached input's, the cached input's and the whole input's too. Its
+//! counters keep six numbers, and each end corrects the four kinds. The count beside the
 //! same run without the switch is what a limit by kind costs a request.
 //! A request that states no size of its body takes no estimate of a
 //! cached part under such a limit. The turns of the `cache_aware_body`
@@ -667,12 +667,13 @@ impl Limit {
     }
 }
 
-/// The three kinds' budgets as a limit writes them under `--limit-kinds
+/// The four kinds' budgets as a limit writes them under `--limit-kinds
 /// 1`: of the amount of the limit's tokens, which no counted run reaches.
 const KINDS: &str = concat!(
     r#""output_tokens_per_minute":4000000000,"#,
     r#""uncached_tokens_per_minute":4000000000,"#,
     r#""cached_tokens_per_minute":4000000000,"#,
+    r#""input_tokens_per_minute":4000000000,"#,
 );
 
 /// Whether the run's requests each state a tenant: under `--limit tenant`
@@ -763,8 +764,12 @@ fn scheduler_queues(run: &Run, held: bool) -> (Vec<(i32, String)>, String) {
         _ => {}
     }
     // Under `--put-out` the queue of the requests' band says
-    // `can_preempt`: the bench's `waited` file writes it.
-    own.extend(super::waited::queue(run, waiting).map(|words| (0, words)));
+    // `can_preempt`: the bench's `waited` file writes it. Each queue
+    // under it then lets its requests be put out (`preemptible`): the
+    // validator takes the right over such a queue alone.
+    let right = super::waited::queue(run, waiting);
+    let puts_out = right.is_some();
+    own.extend(right.map(|words| (0, words)));
     // Under `--queues` every queue holds the run's tickets and ages.
     let spread = format!(r#""size":{waiting},"timeout_ms":1000,"starvation_threshold_ms":400"#);
     if run.queues != 0 && run.ticketed.by_many() && own.is_empty() {
@@ -775,8 +780,14 @@ fn scheduler_queues(run: &Run, held: bool) -> (Vec<(i32, String)>, String) {
     // a queue of its own, and one queue a stretch of the held bands
     // between them, with the cap and the wait of every band that no
     // queue of its own names.
-    let stretch =
-        |last: i32| format!(r#"{{"priority":{last},"size":{waiting},"timeout_ms":1000}}"#);
+    let stretch = |last: i32| {
+        let reach = if puts_out && last < 0 {
+            r#","preemptible":"before_first_byte""#
+        } else {
+            ""
+        };
+        format!(r#"{{"priority":{last},"size":{waiting},"timeout_ms":1000{reach}}}"#)
+    };
     let mut queues = Vec::new();
     let mut least = None;
     // Under `--queues` a queue goes under the lowest only where that one reserves or puts out.

@@ -29,7 +29,7 @@ fn shadow_absent_keeps_every_preset_digest() {
         ),
         (
             "consistent_hashing",
-            "sha256:bebde0be848703143a30d748fc084514815be2aa6ace5e1a623142a0674882da",
+            "sha256:6a4c50717e27256d0cd9572e6c2ba4b998738af83f4fc4ca2f5326e5ef56e555",
         ),
         (
             "prefix_hash",
