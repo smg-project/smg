@@ -132,7 +132,7 @@ impl MuseSparkVisionSettings {
             smart_resize_grid(height, width, self.factor(), self.max_tokens);
         let tokens = grid_rows.saturating_mul(grid_cols);
         if tokens > self.max_tokens {
-            return Err(TransformError::ShapeError(format!(
+            return Err(TransformError::UnsupportedGeometry(format!(
                 "Muse Spark cannot fit a {width}x{height} input under its cap of {} merged tokens: its grid holds {tokens}",
                 self.max_tokens
             )));
@@ -910,12 +910,15 @@ mod tests {
             let cap = settings.max_tokens;
             assert_eq!(settings.plan(1, served).unwrap().tokens, cap);
             assert_eq!(smart_resize_grid(1, refused, 28, cap), (1, cap + 1));
-            let error = settings.plan(1, refused).unwrap_err().to_string();
+            let error = settings.plan(1, refused).unwrap_err();
             let expected = format!(
                 "a {refused}x1 input under its cap of {cap} merged tokens: its grid holds {}",
                 cap + 1
             );
-            assert!(error.contains(&expected), "{error}");
+            assert!(
+                matches!(&error, TransformError::UnsupportedGeometry(message) if message.contains(&expected)),
+                "{error:?}"
+            );
         }
     }
 

@@ -1159,6 +1159,7 @@ fn preprocess_clip(
                 // again.
                 Err(
                     error @ (TransformError::ShapeError(_)
+                    | TransformError::UnsupportedGeometry(_)
                     | TransformError::ReserveRefused(_)
                     | TransformError::CpuBudgetExhausted(_)),
                 ) => {

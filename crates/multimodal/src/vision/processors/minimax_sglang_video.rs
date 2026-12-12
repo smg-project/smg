@@ -3,6 +3,7 @@
 use super::MiniMaxM3VisionProcessor;
 use crate::{
     encoder_inputs::PreprocessedEncoderInputs,
+    error::MediaConnectorError,
     minimax_resize::{check_video_pixel_budget, sglang_dimensions},
     types::RgbFrameRef,
     vision::{
@@ -36,8 +37,14 @@ impl MiniMaxM3VisionProcessor {
             ));
         }
         let cap = clip.max_long_side_pixel.unwrap_or(cap as u32);
-        let (stage_w, stage_h) = sglang_dimensions(width, height, cap)
-            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
+        let (stage_w, stage_h) =
+            sglang_dimensions(width, height, cap).map_err(|error| match error {
+                // Frames past the 200:1 aspect limit.
+                MediaConnectorError::Image(_) => TransformError::UnsupportedGeometry(format!(
+                    "{width}x{height} MiniMax video frames: {error}"
+                )),
+                _ => TransformError::ShapeError(error.to_string()),
+            })?;
         let (stage_w, stage_h) = (stage_w as usize, stage_h as usize);
         let (out_h, out_w) = if self.inner.resizes() {
             self.inner
@@ -53,7 +60,7 @@ impl MiniMaxM3VisionProcessor {
         // Enforce MiniMax's API video pixel budget (`temporal_patch_size = 2`):
         // `scaled_width * scaled_height * ceil(frames / 2) <= 301,056,000`.
         check_video_pixel_budget(out_w_u32, out_h_u32, frame_count)
-            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
+            .map_err(|error| TransformError::UnsupportedGeometry(error.to_string()))?;
         Ok(SglangVideoDimensions {
             stage: (stage_w, stage_h),
             output: (out_w, out_h),
@@ -283,6 +290,41 @@ mod tests {
         assert!(matches!(output.encoder_input, EncoderInput::U8 { .. }));
     }
 
+    /// Frames past SGLang's 200:1 aspect limit are refused as the request's
+    /// geometry, before any frame is resized; a config whose pixel budget gives
+    /// no usable long-side cap is not.
+    #[test]
+    fn sglang_video_past_the_aspect_limit_is_the_requests_geometry() {
+        let mut config = PreProcessorConfig {
+            do_resize: Some(false),
+            ..PreProcessorConfig::default()
+        };
+        config.extra.insert(SGLANG_RESIZE_KEY.into(), true.into());
+        let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).unwrap();
+        let clip = VideoClipOptions {
+            sample_fps: 1.0,
+            max_long_side_pixel: Some(672),
+        };
+        let frame = vec![0u8; 402 * 2 * 3];
+        let frames = [RgbFrameRef {
+            width: 402,
+            height: 2,
+            data: &frame,
+        }];
+        let error = processor.preprocess_video_rgb(&frames, &clip).unwrap_err();
+        assert!(
+            matches!(&error, TransformError::UnsupportedGeometry(message) if message.starts_with("402x2 MiniMax video frames")),
+            "{error:?}"
+        );
+        // A budget of 84 x 84 pixels makes a cap under the 112 the grid takes.
+        config.max_pixels = Some(84 * 84);
+        let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).unwrap();
+        let error = processor
+            .preprocess_video_rgb(&frames, &VideoClipOptions::sampled_at(1.0))
+            .unwrap_err();
+        assert!(matches!(error, TransformError::ShapeError(_)), "{error:?}");
+    }
+
     /// The combined HF processor disables a second resize after loader alignment.
     #[test]
     fn sglang_small_video_keeps_loader_grid() {
@@ -326,13 +368,10 @@ mod tests {
             };
             364
         ];
-        let err = processor
-            .preprocess_video_rgb(&rgb, &clip)
-            .unwrap_err()
-            .to_string();
+        let err = processor.preprocess_video_rgb(&rgb, &clip).unwrap_err();
         assert!(
-            err.contains("301056000"),
-            "expected video pixel budget refusal, got: {err}"
+            matches!(&err, TransformError::UnsupportedGeometry(message) if message.contains("301056000")),
+            "expected video pixel budget refusal, got: {err:?}"
         );
 
         // When `do_resize = true` and `min_pixels` enlarges staged frames beyond
@@ -364,11 +403,10 @@ mod tests {
         ];
         let enlarged_err = enlarging
             .preprocess_video_rgb(&small_rgb, &small_clip)
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
         assert!(
-            enlarged_err.contains("301056000"),
-            "expected enlarged video pixel budget refusal, got: {enlarged_err}"
+            matches!(&enlarged_err, TransformError::UnsupportedGeometry(message) if message.contains("301056000")),
+            "expected enlarged video pixel budget refusal, got: {enlarged_err:?}"
         );
 
         // When `do_resize = true` and an explicit `max_pixels` override

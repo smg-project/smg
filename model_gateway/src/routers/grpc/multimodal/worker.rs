@@ -1433,6 +1433,7 @@ fn classify(error: anyhow::Error) -> WorkerMediaError {
                 message,
             },
             TransformError::InvalidShape { .. }
+            | TransformError::UnsupportedGeometry(_)
             | TransformError::EmptyBatch
             | TransformError::InconsistentShapes
             | TransformError::ShapeError(_) => WorkerMediaError::Media {
@@ -1887,7 +1888,7 @@ mod tests {
             fault: WorkerMediaFault::Client,
             code: MediaErrorCode::InvalidRequest,
             message,
-        }) if message.contains("aspect ratio < 200:1")));
+        }) if message.contains("absolute aspect ratio must be smaller than 200")));
     }
 
     /// A blank 56x56 PNG as an image item.

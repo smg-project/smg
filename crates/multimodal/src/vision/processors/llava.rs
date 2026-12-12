@@ -401,7 +401,7 @@ impl LlavaProcessor {
                     if let Some((bytes, limit)) =
                         buffer_over_decoder_limit(square, square, pixel_bytes)
                     {
-                        return Err(TransformError::ShapeError(format!(
+                        return Err(TransformError::UnsupportedGeometry(format!(
                             "a {w}x{h} image pads a {side}x{side} square with a buffer of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image"
                         )));
                     }
@@ -446,9 +446,24 @@ impl LlavaProcessor {
                         buffer_over_decoder_limit(u64::from(new_w), u64::from(new_h), pixel_bytes)
                     {
                         let (w, h) = image.dimensions();
-                        return Err(TransformError::ShapeError(format!(
+                        let refusal = format!(
                             "a {w}x{h} image resizes to {new_w}x{new_h} with a buffer of {bytes} bytes, above the {limit} bytes the image decoder admits for one decoded image"
-                        )));
+                        );
+                        // A config that passes the limit for a 1x1 image too, by
+                        // its square resize or by the tensor it emits, admits no
+                        // image: its error, not the item's geometry.
+                        let over = |(w, h): (u32, u32), pixel_bytes| {
+                            buffer_over_decoder_limit(u64::from(w), u64::from(h), pixel_bytes)
+                                .is_some()
+                        };
+                        let admits_none =
+                            over(self.resized_size((target_size, target_size)), pixel_bytes)
+                                || over(self.emitted_size(1, 1), TENSOR_PIXEL_BYTES);
+                        return Err(if admits_none {
+                            TransformError::ShapeError(refusal)
+                        } else {
+                            TransformError::UnsupportedGeometry(refusal)
+                        });
                     }
                     if transforms.do_center_crop
                         && filter == FilterType::CatmullRom
@@ -1283,12 +1298,10 @@ mod tests {
         );
         // A gray strip takes the square path on every target.
         let gray = DynamicImage::new_luma8(13_378, 1);
-        let error = processor.preprocess(&[&gray]).unwrap_err().to_string();
+        let error = processor.preprocess(&[&gray]).unwrap_err();
         assert!(
-            error.contains(
-                "13378x1 image pads a 13378x13378 square with a buffer of 536912652 bytes"
-            ),
-            "{error}"
+            matches!(&error, TransformError::UnsupportedGeometry(message) if message.contains("13378x1 image pads a 13378x13378 square with a buffer of 536912652 bytes")),
+            "{error:?}"
         );
         // With the resize off the square becomes the float tensor: a strip
         // whose square fits at three bytes a pixel is refused at twelve.
@@ -1303,10 +1316,10 @@ mod tests {
         let mut unresized = LlavaProcessor::new_with_pad();
         unresized.transforms.do_resize = false;
         let strip = DynamicImage::new_luma8(6_689, 1);
-        let error = unresized.preprocess(&[&strip]).unwrap_err().to_string();
+        let error = unresized.preprocess(&[&strip]).unwrap_err();
         assert!(
-            error.contains("6689x1 image pads a 6689x6689 square with a buffer of 536912652 bytes"),
-            "{error}"
+            matches!(&error, TransformError::UnsupportedGeometry(message) if message.contains("6689x1 image pads a 6689x6689 square with a buffer of 536912652 bytes")),
+            "{error:?}"
         );
         // An RGB strip whose rows at the target width pass the limit too.
         assert!(buffer_over_decoder_limit(336, 532_611, RGB_PIXEL_BYTES).is_some());
@@ -1457,20 +1470,34 @@ mod tests {
         processor.transforms.do_center_crop = true;
         processor.transforms.filter = FilterType::CatmullRom;
         let thin = DynamicImage::new_rgb8(1, 1_586);
-        let error = processor.preprocess(&[&thin]).unwrap_err().to_string();
+        let error = processor.preprocess(&[&thin]).unwrap_err();
         assert!(
-            error.contains("1x1586 image resizes to 336x532896 with a buffer of 537159168 bytes"),
-            "{error}"
+            matches!(&error, TransformError::UnsupportedGeometry(message) if message.contains("1x1586 image resizes to 336x532896 with a buffer of 537159168 bytes")),
+            "{error:?}"
         );
         // The bicubic resize builds RGB from any source: a gray strip is
         // counted at three bytes a pixel, not at its own one.
         assert_eq!(buffer_over_decoder_limit(336, 532_896, 1), None);
         let gray = DynamicImage::new_luma8(1, 1_586);
-        let error = processor.preprocess(&[&gray]).unwrap_err().to_string();
+        let error = processor.preprocess(&[&gray]).unwrap_err();
         assert!(
-            error.contains("1x1586 image resizes to 336x532896 with a buffer of 537159168 bytes"),
-            "{error}"
+            matches!(&error, TransformError::UnsupportedGeometry(message) if message.contains("1x1586 image resizes to 336x532896 with a buffer of 537159168 bytes")),
+            "{error:?}"
         );
+        // A target past the limit for a square image, or a crop whose tensor
+        // passes it, admits no image: the config's error, whatever the
+        // image's aspect.
+        for (target, sizes) in [(13_378, [(1, 1), (2, 1)]), (6_700, [(2, 1), (4, 1)])] {
+            processor.transforms.target_size = Some((target, target));
+            processor.transforms.center_crop = Some((target, target));
+            for (width, height) in sizes {
+                let image = DynamicImage::new_rgb8(width, height);
+                assert!(matches!(
+                    processor.preprocess(&[&image]),
+                    Err(TransformError::ShapeError(_))
+                ));
+            }
+        }
     }
 
     /// A filter other than the bicubic one resizes in the pixel layout of
@@ -1494,10 +1521,10 @@ mod tests {
         processor.transforms.do_center_crop = true;
         processor.transforms.filter = FilterType::Triangle;
         let thin = DynamicImage::new_rgba8(1, 1_189);
-        let error = processor.preprocess(&[&thin]).unwrap_err().to_string();
+        let error = processor.preprocess(&[&thin]).unwrap_err();
         assert!(
-            error.contains("1x1189 image resizes to 336x399504 with a buffer of 536933376 bytes"),
-            "{error}"
+            matches!(&error, TransformError::UnsupportedGeometry(message) if message.contains("1x1189 image resizes to 336x399504 with a buffer of 536933376 bytes")),
+            "{error:?}"
         );
     }
 
@@ -1526,10 +1553,10 @@ mod tests {
         processor.transforms.do_center_crop = false;
         processor.transforms.filter = FilterType::CatmullRom;
         let thin = DynamicImage::new_rgb8(1, 397);
-        let error = processor.preprocess(&[&thin]).unwrap_err().to_string();
+        let error = processor.preprocess(&[&thin]).unwrap_err();
         assert!(
-            error.contains("1x397 image resizes to 336x133392 with a buffer of 537836544 bytes"),
-            "{error}"
+            matches!(&error, TransformError::UnsupportedGeometry(message) if message.contains("1x397 image resizes to 336x133392 with a buffer of 537836544 bytes")),
+            "{error:?}"
         );
     }
 

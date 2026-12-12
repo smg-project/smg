@@ -151,7 +151,7 @@ impl Phi3VisionProcessor {
             } else {
                 target
             };
-            return Err(TransformError::ShapeError(format!(
+            return Err(TransformError::UnsupportedGeometry(format!(
                 "a {width}x{height} image has no pixel on its shorter side after the HD transform \
                  (target {target_w}x{target_h}): an image whose longer side is more than {} times \
                  its shorter side is refused, as the reference's resize refuses it",
@@ -860,7 +860,7 @@ mod tests {
                 .preprocess(&[&image])
                 .expect_err("no pixel on the shorter side");
             assert!(
-                matches!(&error, TransformError::ShapeError(message)
+                matches!(&error, TransformError::UnsupportedGeometry(message)
                     if message.contains(target) && message.contains("shorter side")),
                 "{width}x{height}: {error}"
             );
