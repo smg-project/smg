@@ -790,11 +790,74 @@ async fn a_relayed_probe_reaches_its_target_and_brings_back_its_answer() {
     handler_c.shutdown();
 }
 
-/// A relay answers for the node it reached. A table holds C at an
-/// address X answers at now: B's relayed probe to that address brings
-/// back X's answer, which is not C's. It is refused, C's entry stays as
-/// held and nothing of X enters the table; C's own answer through B is
-/// recorded and C is `Alive` again.
+#[tokio::test]
+async fn a_relay_uses_the_new_socket_only_while_the_pod_is_ready() {
+    use gossip::gossip_server::Gossip;
+
+    let (addr_c, handler_c) = plain_node("C").await;
+    let addr_b = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+    let (server, handler_b) = MeshServerBuilder::new("B".into(), addr_b, addr_b, vec![]).build();
+    let relay = server.build_gossip_service();
+    let members = MemberTable::new(Arc::clone(&handler_b.state), "B");
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        ..node_state("C", SocketAddr::from((Ipv4Addr::LOCALHOST, 2)))
+    };
+    handler_b.state.write().insert("C".into(), leave.clone());
+    let caller: ClusterState = Arc::new(RwLock::new(BTreeMap::from([
+        (
+            "A".into(),
+            node_state("A", SocketAddr::from((Ipv4Addr::LOCALHOST, 3))),
+        ),
+        ("C".into(), leave.clone()),
+    ])));
+    MemberTable::new(Arc::clone(&caller), "A").pod_ready("C", addr_c.to_string());
+    let target = {
+        let table = caller.read();
+        let (held, socket) = restart_targets(&table, "A").next().expect("Ready socket");
+        NodeState {
+            address: socket.to_owned(),
+            ..held.clone()
+        }
+    };
+    let probe = Probe::start(&target, &caller.read());
+    let request = || {
+        Request::new(GossipMessage {
+            payload: Some(probe.relay_request()),
+        })
+    };
+    let refused = relay
+        .ping_server(request())
+        .await
+        .expect_err("unknown socket");
+    assert_eq!(refused.code(), tonic::Code::NotFound);
+
+    members.pod_ready("C", addr_c.to_string());
+    let answer = relay
+        .ping_server(request())
+        .await
+        .expect("known Ready socket");
+    assert!(GossipController::record_relayed_answer(
+        &caller,
+        "A",
+        &probe,
+        &addr_b.to_string(),
+        answer.get_ref(),
+    ));
+    assert_eq!(status_of(&caller.read()["C"]), NodeStatus::Alive);
+    assert_eq!(caller.read()["C"].address, addr_c.to_string());
+    assert_eq!(handler_b.state.read()["C"], leave);
+
+    members.pod_not_ready("C");
+    let refused = relay
+        .ping_server(request())
+        .await
+        .expect_err("withdrawn socket");
+    assert_eq!(refused.code(), tonic::Code::NotFound);
+    handler_c.shutdown();
+}
+
+/// B reaches X at C's old socket. Only C's own reply restores C.
 #[tokio::test]
 async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
     init();
@@ -817,13 +880,9 @@ async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
         .write()
         .insert("C".to_string(), stale.clone());
 
+    let probe = Probe::start(&stale, &table.read());
     let answer = dialer
-        .ping(
-            &node_state("B", addr_b),
-            Some(gossip_message::Payload::PingReq(PingReq {
-                node: Some(stale),
-            })),
-        )
+        .ping(&node_state("B", addr_b), Some(probe.relay_request()))
         .await
         .expect("B relayed the probe to the stale address");
     assert_eq!(
@@ -831,7 +890,7 @@ async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
         "the node at the stale address answers as itself"
     );
     assert!(
-        !GossipController::record_relayed_answer(&table, "A", "C", &addr_b.to_string(), &answer),
+        !GossipController::record_relayed_answer(&table, "A", &probe, &addr_b.to_string(), &answer),
         "X's answer was taken as C's"
     );
     {
@@ -845,41 +904,38 @@ async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
         assert!(!table.contains_key("X"), "X's answer entered the table");
     }
 
-    // B has learned C's own address.
+    let current = NodeState {
+        address: addr_c.to_string(),
+        ..stale
+    };
+    table.write().insert("C".to_string(), current.clone());
     handler_b
         .state
         .write()
-        .insert("C".to_string(), node_state("C", addr_c));
+        .insert("C".to_string(), current.clone());
+    let probe = Probe::start(&current, &table.read());
     let answer = dialer
-        .ping(
-            &node_state("B", addr_b),
-            Some(gossip_message::Payload::PingReq(PingReq {
-                node: Some(node_state("C", addr_c)),
-            })),
-        )
+        .ping(&node_state("B", addr_b), Some(probe.relay_request()))
         .await
         .expect("B relayed the probe to C");
     assert!(
-        GossipController::record_relayed_answer(&table, "A", "C", &addr_b.to_string(), &answer),
+        GossipController::record_relayed_answer(&table, "A", &probe, &addr_b.to_string(), &answer),
         "C's own answer was refused"
     );
     assert_eq!(
-        table.read().get("C").map(|c| c.status),
-        Some(NodeStatus::Alive as i32),
-        "C is not Alive after its own answer through B"
+        table.read()["C"],
+        NodeState {
+            status: NodeStatus::Alive as i32,
+            ..current
+        },
+        "C's answer through B should restore the probed entry"
     );
     handler_b.shutdown();
     handler_c.shutdown();
     handler_x.shutdown();
 }
 
-/// Two members that cannot reach each other stay `Alive` on each other
-/// through the member that reaches both. A's certificate comes from a
-/// CA that B trusts and C does not, and C's from the CA A and B trust:
-/// A's and C's dials to each other fail at the handshake, every dial to
-/// or from B passes, so each failed direct probe between A and C is
-/// relayed through B, and for fifteen seconds neither marks the other
-/// `Suspected`.
+/// A and C fail each other's TLS handshakes but both trust B, so B can relay their probes.
 #[tokio::test]
 async fn two_members_that_cannot_reach_each_other_stay_alive_through_the_one_that_reaches_both() {
     init();
@@ -956,21 +1012,13 @@ async fn two_members_that_cannot_reach_each_other_stay_alive_through_the_one_tha
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // A verdict from an earlier break: C's own answer, brought back by
-    // the relay through B, recorded as the loop records it over a
-    // `Suspected` entry for C one above what A holds, and A holds C
-    // `Alive` again. The relay is asked here and its answer recorded by
-    // hand, not waited for on the loop: the loop could carry the verdict
-    // to C through B first, and C would answer with it (the standoff the
-    // refutation addresses).
+    // Request the relay here so the loop cannot carry the suspicion through
+    // B to C before C answers. Record C's answer over the newer suspicion.
+    let peer = handler_a.state.read()["C"].clone();
+    let probe = Probe::start(&peer, &handler_a.state.read());
     let answer = handler_a
         .dialer
-        .ping(
-            &node_state("B", addr_b),
-            Some(gossip_message::Payload::PingReq(PingReq {
-                node: Some(node_state("C", addr_c)),
-            })),
-        )
+        .ping(&node_state("B", addr_b), Some(probe.relay_request()))
         .await
         .expect("B relayed the probe to C");
     assert_eq!(
@@ -984,7 +1032,7 @@ async fn two_members_that_cannot_reach_each_other_stay_alive_through_the_one_tha
         entry.status = NodeStatus::Suspected as i32;
         entry.version += 1;
     }
-    GossipController::record_in_table(&handler_a.state, "A", &answer);
+    GossipController::record_in_table(&handler_a.state, "A", &probe, &answer);
     assert_eq!(
         status_on(&handler_a, "C"),
         Some(NodeStatus::Alive as i32),
@@ -1193,4 +1241,34 @@ async fn a_listener_on_another_address_fails_the_preparation() {
         error.contains("mismatch"),
         "the error does not name the mismatch: {error}"
     );
+}
+
+/// Every lock that writes the membership table writes through the rule,
+/// `write_member`: no writer stands outside it.
+#[test]
+fn every_write_into_the_membership_table_goes_through_the_rule() {
+    let files = [
+        ("service.rs", include_str!("../../../src/service.rs")),
+        (
+            "gossip_service.rs",
+            include_str!("../../../src/gossip_service.rs"),
+        ),
+        (
+            "gossip_controller.rs",
+            include_str!("../../../src/gossip_controller.rs"),
+        ),
+    ];
+    let mut outside = Vec::new();
+    for (file, source) in files {
+        let code = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let locks = code.matches("state.write()").count();
+        let rules =
+            code.matches("write_member(").count() - code.matches("fn write_member(").count();
+        if locks != rules {
+            outside.push(format!(
+                "{file}: {locks} write locks, {rules} through the rule"
+            ));
+        }
+    }
+    assert!(outside.is_empty(), "{outside:?}");
 }

@@ -587,9 +587,9 @@ Under a controller, the controller pushes a changed spec, and no gateway restart
 
 Three things skew the `count-only` counts:
 
-- `share` is the part of a load limit's room that one gateway may use, and [Several gateways](#several-gateways) explains it.
+- `share` is the part of a load limit's room one gateway may use; [Several gateways](#several-gateways) explains it.
   At the whole `share`, requests that arrive together are checked against the same room, so `would-hold` reads low under a burst.
-  The default, `auto`, reads the whole in this build.
+  With no mesh, router selector or controller, `auto` reads the whole.
 - No request waits under `count-only`, so a request that fits counts as `passed`.
   Under `enforce` it would wait behind a request already held for its model.
 - Work that `enforce` would have held stays on the workers, and keeps the load limits crossed for longer.
@@ -645,8 +645,11 @@ That limit is off unless its flag is above zero, and it counts the requests in f
 
 With no controller, each gateway keeps its own hold and its own view of the workers.
 `share` is the part of a load limit's room that one gateway may use: a number above 0 and at most 1, or `auto`, the default.
-In this build a gateway states no count of gateways, so `auto` reads the whole.
-Set `share` to one over the number of gateways, or together they can pass that many times the room.
+
+Under `auto` a gateway with a mesh or a router selector under Kubernetes discovery (`--router-selector`) takes one part in as many as there are gateways.
+It counts the Ready pods under its selector, or without one its mesh's members once per address.
+Gateways outside the selector that share the workers are not counted: there, write `share` as a number.
+Any other gateway takes the whole: set its `share` to one over the number of gateways, or together they can pass that many times the room.
 The scheduler's cap then bounds each gateway, not all of them together.
 
 A gateway's part is `share` of what the workers' reports leave of the ceiling, and its requests that no report states yet count against it.

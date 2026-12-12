@@ -1,4 +1,7 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    num::NonZeroU32,
+};
 
 use http::HeaderMap;
 use serde_json::json;
@@ -150,6 +153,29 @@ async fn a_scrape_shows_the_spec_of_the_engine_it_was_started_with() {
 
     let classic = scraped(None).await;
     assert!(!classic.contains("smg_policy_spec_"), "{classic}");
+}
+
+/// `smg_policy_hosts` reads 0 until a count, then the last; none with no engine.
+#[tokio::test]
+async fn a_scrape_shows_the_count_of_gateways_stated_to_the_engine() {
+    let preset = PolicySpec::preset("round_robin").expect("a stock preset");
+    let plain = AppliedSpec::validate(&preset).expect("a valid policy document");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(plain)));
+    let mut state = || engine.set_hosts(NonZeroU32::new(3).expect("a count"));
+    let scrapes = scraped_around(Some(engine), &mut [&mut state]).await;
+    assert!(
+        scrapes[0].contains("smg_policy_hosts 0\n"),
+        "{}",
+        scrapes[0]
+    );
+    assert!(
+        scrapes[1].contains("smg_policy_hosts 3\n"),
+        "{}",
+        scrapes[1]
+    );
+
+    let classic = scraped(None).await;
+    assert!(!classic.contains("smg_policy_hosts"), "{classic}");
 }
 
 /// A scrape of a gateway that started Grand Central shows the size of

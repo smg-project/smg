@@ -16,7 +16,7 @@ What the table still lists is not built.
 | [A scheduler by band](#a-scheduler-by-band) | A queue's `limit_percent` replaces `reserved_share`, and `starvation_threshold_ms` keeps one job. |
 | The same section, on preemption | The engine puts an evicted request whose client received nothing back in its queue, but an SMG gateway still answers 503. |
 | [The order inside a band](#the-order-inside-a-band) | The five orders stand, and no order needs `starvation_threshold_ms`. |
-| [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here it does so under a pushed spec alone. |
+| [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here it does so under a pushed spec, and under its own spec only with `--router-selector` or a mesh. |
 | [The SMG gateway](#the-smg-gateway) | The prefill admission does not stay the gateway's. Under a spec the gateway's own prefill admission and decode admission do not apply. |
 | The same section, on its answers | A full queue and a wait that ran out answer 429 by default, and a block `refusal` may state another status. |
 | [The road for the gateway's flags](#the-road-for-the-gateways-flags) | Rows 42 and 43 are replaced: a load limit bounds one worker, the scheduler's queue is the one wait, and a gateway refuses the five flags beside a spec. |
@@ -1517,7 +1517,8 @@ A fleet of several gateways that each run the spec pays four things:
   A low band can take its turn at one gateway while a higher band waits at another.
 
 - No gateway sees another's sends before the workers' next reports.
-  Set `share` to one over the number of gateways, or together they can pass that many times the room.
+  Where each states its count, a `share` of `auto` divides the room among them.
+  Anywhere else, set `share` to one over the number of gateways, or together they can pass that many times the room.
 
 - Gateways whose shares sum to 1 can still exceed the room, by one request each.
   A request can be as large as the room, so at the worst that is as many rooms as there are gateways.
@@ -1550,7 +1551,15 @@ A number keeps its meaning.
 
 - **A controller takes `auto` as it takes a number**: it judges at the whole, as ever, and says no such line.
 
-- **Beneath a controller the count is the controller's.**
+- **An SMG gateway states its count under a router selector or a mesh.**
+  Its Kubernetes discovery names a selector by `--router-selector`, and its watch then counts the Ready pods under it that are not terminating, never under 1.
+  A selector whose pods are none of them Ready counts 1, with no warning.
+  Without a selector, `--enable-mesh` counts the mesh's live members once per address, itself among them; beside a selector the mesh is not read.
+  [Run several gateways](run-in-the-gateway.md#run-several-gateways) says how fast each notices a gateway that died.
+  Where an admission that a binding names follows the count, the gateway's `/readiness` answers 503 until a first count is in force.
+  Any other gateway states no count of its own, so it is one host alone under its own spec: one with neither, and one under a controller's address.
+
+- **Beneath a controller the count is the controller's**, for a spec that the controller pushes.
   Each frame of a session states how many gateways are present at the leader, the reader among them.
   The reader of the controller's pushes states that count to the gateway's engine, and says the catalog word for its host.
 
@@ -1570,22 +1579,23 @@ A number keeps its meaning.
 - **What such a gateway decides alone meanwhile**: a rate limit has room for no request, and where it refuses one, the retry hint is one second.
   A load limit has room for one request at a time, where the room holds it.
 
-- **Such a gateway is ready all the while**: a gateway's readiness asks nothing of the count in this build.
+- **Such a gateway reads not ready meanwhile**, where an admission that a binding names follows the count: its `/readiness` answers 503 until the first count is in force.
+  So a balancer that asks `/readiness` sends a fresh gateway no request for want of a count for those 12 seconds, while its session holds.
+  The answer's reason says that no count of gateways is in force yet.
 
 - **A controller that states no count leaves its gateway one host alone** from its `Welcome`: a build before the field writes none on any frame, and one that states its count writes a 0 too.
   The gateway then takes the whole, as it did before the field, whatever count it held, and its log says so in one line.
   A count that comes later takes its place, so a gateway and its controller upgrade in either order.
 
 - **A gateway whose controller left ahead of its first count is one host alone one grace period later**, where no controller welcomed it since.
-  So an outage of the controller keeps no request out for good.
+  So an outage of the controller keeps no request out for good, and the gateway's readiness waits for the count no longer.
 
 - **A gateway that started under its controller's own spec applies it once more** at its first push, where its start read `auto` as one host alone.
   The spec then follows the count, and the gateway shows one more applied generation.
   A spec with no `auto`, and each later push of the spec in force, is no change.
 
-- **Built: the engine's side, and the controller's count.**
-  An SMG gateway states no count of its own in this build, so it is one host alone under its own spec.
-  Beneath a controller a pushed spec's `auto` follows the controller's count; no gateway case proves that path yet.
+- **No gateway case measures the part beneath a controller yet.**
+  One case holds the readiness of a fresh gateway under a new leader: [What works where](what-works-where.md) has the row.
 
 ## The SMG gateway
 

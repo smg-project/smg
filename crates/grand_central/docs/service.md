@@ -621,6 +621,7 @@ The `client` feature turns on `follower` and `controller` together.
 - Its admin routes refuse a worker write with 409 `WORKER_CONTROLLER_OWNED`: add, change and remove workers at the service.
 
 - Its `/readiness` answers 503 until the service's first worker list has arrived.
+  It answers 503 too while a pushed spec follows the count of gateways and no count has come: 12 seconds behind a new leader's take while its session holds.
 
 - Its `/policy/explain/{id}` reads the decisions of the gateway's own engine alone.
   A request the service placed has no record there, and the 404 says so.

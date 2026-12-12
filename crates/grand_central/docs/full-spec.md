@@ -146,9 +146,11 @@ sessions:                          # a map of name to rule; a binding names one
 admissions:                        # at most 16
   batch:                           # example name
     share: auto                    # auto | a number above 0, at most 1: the part of the limits and budgets that one gateway uses,
-                                   # where several decide by themselves; auto = one part in as many as there are gateways;
-                                   # a gateway counts the gateway pods that its --router-selector finds, itself among them;
-                                   # a gateway that states no count is one gateway alone
+                                   # where several decide by themselves. With auto, the share is 1 divided by the gateway count.
+                                   # The controller supplies the count for the specs it pushes.
+                                   # For a local spec, the gateway counts Ready, non-terminating pods under --router-selector.
+                                   # Without a selector, it counts live mesh members once per address.
+                                   # The count is at least one. With neither source, the gateway takes the whole.
 
     # ----- rate limits: each a tenant's own budget for a minute, or one budget for all tenants -----
     rate_limits:                   # at most 4, default []
@@ -473,7 +475,7 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | The filter `not-overloaded` | Removed | `has-capacity` asks the question, and its two numbers stay built in: `load.queued` at 8, and KV usage at 800 thousandths. |
 | The filter `has-room`, with `used`, `capacity_per_worker` and `headroom` | Removed | `has-capacity` writes `limits` of its own. |
 | The filter `has-capacity`, with no setting | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |
-| `admissions.<name>.share`, `auto` by default: the whole in a gateway, which states no count of gateways | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
+| `admissions.<name>.share` defaults to `auto`. Pushed specs use the controller's count. Local specs count Ready, non-terminating pods under `--router-selector`, otherwise live mesh members by address. With neither, each takes the whole. | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
 | `rate_limits[].shared` or the deprecated `rate_limits[].by` | `rate_limits[].shared` | For one release, a limit can still use `by: tenant` for `shared: false` or `by: admission` for `shared: true`. |
 | No key | `rate_limits[].tenants` | New: amounts of their own for named tenants. |
 | `scheduler.mode` | Removed | A scheduler that is written holds requests. |

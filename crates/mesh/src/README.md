@@ -23,7 +23,7 @@ RPCs of the `Gossip` service in `proto/gossip.proto`:
 
 - **Membership** (`PingServer`, unary): SWIM-style probing. Every second a
   node probes one random member with a `Ping` that carries its whole
-  membership table; the answer is merged into the local table. A member
+  membership table. The answer is merged into the local table. A live member
   that answers neither a direct probe nor an indirect one (a `PingReq`
   relayed through up to three other live members) is marked `Suspected`, on
   the next failure `Down`, and the new status is broadcast.
@@ -87,7 +87,7 @@ file of its own.
 | `--mesh-host <ip>` | Bind address of the mesh listener; an IP literal, IPv6 with or without brackets. Default `0.0.0.0`. |
 | `--mesh-port <port>` | The listener's port, default `39527`; must differ from `--port`, `--prometheus-port`, `--health-check-port` and `--admin-port`, and cannot be `0`. |
 | `--mesh-advertise-host <ip>` | The address peers dial for this node; required when `--mesh-host` is unspecified (`0.0.0.0`, `::`). Advertised with `--mesh-port`. |
-| `--mesh-peer-urls <ip:port> ...` | Where to join, as separate values or one comma-separated list: while the node's membership table holds nobody else, the entries are dialed in turn, one per round, each under the retry backoff (1 s doubling to 60 s), until one answers; the rest of the mesh is learned from that member. A peer that is not up yet is dialed again, so the members may start in any order. |
+| `--mesh-peer-urls <ip:port> ...` | Give separate or comma-separated addresses. With no live peer, the node tries each in turn with independent retry delays doubling from 1 s to 60 s. |
 | `--mesh-tls-ca-cert`, `--mesh-tls-cert`, `--mesh-tls-key` | Mutual TLS between members: all three or none. The listener then serves TLS with the node certificate and requires a peer certificate from the CA; every dial presents this node's certificate. The node certificate carries the node's IP as a SAN. |
 
 A member whose mesh port is held by another process, or whose TLS material
@@ -135,7 +135,7 @@ The mesh reports, by level (source file in parentheses):
 
 | Level | Line | Meaning |
 |---|---|---|
-| info | `Member <name> is <Status> at version <n> (<how>)` | A member's status changed in this node's table, and `<how>` says what changed it: it joined the table; `a peer's table` (the table a probe carried) held a higher version, or a `Leaving` entry at the version of a held `Suspected` one; or `its own word`, the member's answer to this node's probe, differed from what was held; or a pod event the gateway's discovery watcher applied, `a ready pod at <addr>` (a join, a member back to ready, or a member's address moved: `; was <Status> at <addr>` names the address held before), `a pod not ready` or `a deleted pod` (`gossip_service.rs`, `gossip_controller.rs`, the gateway's `mesh/discovery/kubernetes.rs`). Nothing is written while nothing changes. |
+| info | `Member <name> is <Status> at version <n> (<how>)` | A member's status changed in this node's table, and `<how>` says what changed it: it joined the table; `a peer's table` (the table a probe carried) held a higher version, or a `Leaving` entry at the version of a held `Suspected` one; or `its own word`, the member's answer to this node's probe, differed from what was held; or a pod event the gateway's discovery watcher applied, `a ready pod at <addr>` (a join, a member back to ready, or a member's address moved: `; was <Status> at <addr>` names the address held before), `a pod not ready`, `a deleted pod`, or `answered as <name>` for a retired pod alias or the previous member at a reused socket (`gossip_service.rs`, `gossip_controller.rs`, the gateway's `mesh/discovery/kubernetes.rs`). Nothing is written while nothing changes. |
 | warn | `Failed to connect to peer <name> at <addr>: <error>, now try ping-req` | A direct probe failed; up to three live members are asked to probe the peer in turn (`gossip_controller.rs`). A pair that cannot talk while a third member reaches both shows up here and nowhere else. |
 | info | `Broadcasting node status to <n> alive nodes, new_state: ...` | This node's verdict on a member that answered neither a probe nor a relayed one (`gossip_controller.rs`). |
 | warn | `Error connecting to peer <name> (attempt <n>): <error>. Next retry in <delay>` | A failed probe and the backoff. |
@@ -206,9 +206,24 @@ leaves the same way, from the failure. A member that dies without that is
 noticed through the probes, `Suspected` after the first failed probe round
 and `Down` after the next.
 
+A failed probe applies only to the socket it tried.
+If a different member answers a direct probe with `Alive`, the previous
+member goes `Down` only if its live entry still matches the one probed.
+
+The watch can supply a Ready pod's socket before or after a peer records `Leaving`.
+Only the member's `Alive` reply to a probe started after its latest leave
+restores it. A newer leave or a move of the pod invalidates a pending probe
+of the old socket. This also holds for relayed probes and pod aliases.
+
+For a possible restart, the mesh tries the Ready pod's socket first.
+If the direct probe and its relays fail, the mesh drops that socket and can
+try a different address from gossip. A new report can supply a socket again.
+With no other live member, probes of possible restarts alternate with attempts
+to reach the configured join peers.
+
 Only the owner of a `worker:` key tombstones it. Without `--mesh-server-name`
 a restarted gateway comes back under a fresh random name, so the old name
-stays `Down` in the membership table and its keys are never tombstoned. The
+stays `Down` or `Leaving` and its keys are never tombstoned. The
 Helm chart avoids this: with `router.mesh.enabled` it runs the gateways as a
 StatefulSet and passes the Pod's name, which survives restarts, as
 `--mesh-server-name`. Once a key's owner has been `Down` or `Leaving` for

@@ -1,0 +1,186 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+
+use parking_lot::{Mutex, RwLock};
+use smg_mesh::{gossip::NodeState, MemberTable};
+
+use super::*;
+
+fn told_source() -> (GatewayCount, Arc<Mutex<Vec<u32>>>) {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let engine = Arc::clone(&told);
+    let count = GatewayCount::new("the mesh", move |hosts| engine.lock().push(hosts.get()));
+    (count, told)
+}
+
+fn member(name: &str, address: &str, status: NodeStatus) -> (String, NodeState) {
+    let node = NodeState {
+        name: name.to_string(),
+        address: address.to_string(),
+        status: status as i32,
+        version: 1,
+        metadata: HashMap::new(),
+    };
+    (name.to_string(), node)
+}
+
+fn table(members: &[(&str, NodeStatus)]) -> ClusterState {
+    let nodes = members
+        .iter()
+        .map(|&(name, status)| member(name, &format!("{name}:7000"), status));
+    Arc::new(RwLock::new(nodes.collect::<BTreeMap<_, _>>()))
+}
+
+fn count(n: u32) -> NonZeroU32 {
+    NonZeroU32::new(n).expect("a count above 0")
+}
+
+#[test]
+fn a_peer_that_leaves_the_mesh_tells_every_remaining_engine_one_fewer() {
+    let names = ["g1", "g2", "g3"];
+    let all_alive = names.map(|name| (name, NodeStatus::Alive));
+    let gateways = names.map(|name| (name, table(&all_alive), told_source()));
+    for (name, state, (source, _)) in &gateways {
+        source.counted(mesh_count(state, name, false).expect("peers heard"));
+    }
+    for (name, state, (source, told)) in &gateways[..2] {
+        if let Some(gone) = state.write().get_mut("g3") {
+            gone.status = NodeStatus::Down as i32;
+        }
+        source.counted(mesh_count(state, name, false).expect("peers heard"));
+        assert_eq!(*told.lock(), [3, 2], "{name}");
+    }
+}
+
+#[test]
+fn a_peer_that_joins_the_mesh_tells_the_engine_one_more() {
+    let state = table(&[("g1", NodeStatus::Alive), ("g2", NodeStatus::Alive)]);
+    let (source, told) = told_source();
+    source.counted(mesh_count(&state, "g1", false).expect("a peer heard"));
+    let joined = table(&[("g3", NodeStatus::Alive)]).read().clone();
+    state.write().extend(joined);
+    source.counted(mesh_count(&state, "g1", false).expect("peers heard"));
+    assert_eq!(*told.lock(), [2, 3]);
+}
+
+#[test]
+fn a_suspected_peer_keeps_its_share_until_it_is_down_or_leaving() {
+    let held = [("g2", NodeStatus::Suspected), ("g3", NodeStatus::Alive)];
+    assert_eq!(mesh_count(&table(&held), "g1", false), Some(count(3)));
+    let gone = [("g2", NodeStatus::Down), ("g3", NodeStatus::Leaving)];
+    assert_eq!(mesh_count(&table(&gone), "g1", true), Some(count(1)));
+}
+
+#[test]
+fn the_mesh_count_never_falls_to_0_while_this_gateway_runs() {
+    let with_self_down = [("g1", NodeStatus::Down), ("g2", NodeStatus::Leaving)];
+    assert_eq!(
+        mesh_count(&table(&with_self_down), "g1", true),
+        Some(count(1))
+    );
+    assert_eq!(mesh_count(&table(&[]), "g1", true), Some(count(1)));
+}
+
+#[test]
+fn two_names_at_one_address_count_as_one_gateway() {
+    let state = [
+        member("g1", "10.1.0.1:7000", NodeStatus::Alive),
+        member("g1-before", "10.1.0.1:7000", NodeStatus::Alive),
+        member("g2", "10.1.0.2:7000", NodeStatus::Alive),
+        member("g2-before", "10.1.0.2:7000", NodeStatus::Suspected),
+    ];
+    let state = Arc::new(RwLock::new(BTreeMap::from(state)));
+    assert_eq!(mesh_count(&state, "g1", false), Some(count(2)));
+}
+
+#[test]
+fn a_mesh_that_has_heard_of_no_peer_has_no_answer_until_it_has_sought_its_peers() {
+    let alone = table(&[("g1", NodeStatus::Alive)]);
+    assert_eq!(mesh_count(&alone, "g1", false), None);
+    assert_eq!(mesh_count(&alone, "g1", true), Some(count(1)));
+}
+
+/// A discovery's entry for a pod is no gateway of its own: beside members'
+/// own words it counts for nothing, and alone it holds the answer back until
+/// its member answers for it or it is down.
+#[test]
+fn a_discovered_entry_counts_only_by_its_members_own_word() {
+    let state = table(&[("g1", NodeStatus::Alive)]);
+    MemberTable::new(Arc::clone(&state), "g1").pod_ready("r2", "10.1.0.2:7000".to_string());
+    assert_eq!(
+        mesh_count(&state, "g1", true),
+        None,
+        "a discovery's entry alone"
+    );
+    let own = member("Mesh_ab", "10.9.0.2:7000", NodeStatus::Alive);
+    state.write().insert(own.0, own.1);
+    assert_eq!(
+        mesh_count(&state, "g1", true),
+        Some(count(2)),
+        "beside its own word"
+    );
+    state.write().remove("Mesh_ab");
+    if let Some(r2) = state.write().get_mut("r2") {
+        r2.status = NodeStatus::Down as i32;
+    }
+    assert_eq!(mesh_count(&state, "g1", true), Some(count(1)), "down");
+}
+
+#[test]
+fn a_source_with_no_answer_yet_tells_the_engine_nothing() {
+    let (_source, told) = told_source();
+    assert!(told.lock().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_mesh_task_answers_alone_once_it_has_sought_its_peers_and_follows_each_round() {
+    let state = table(&[("g1", NodeStatus::Alive)]);
+    let (source, told) = told_source();
+    let sought = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&sought);
+    let task = count_by_mesh(source, Arc::clone(&state), "g1".to_string(), move || {
+        flag.load(Ordering::Relaxed)
+    });
+    time::sleep(Duration::from_secs(600)).await;
+    assert!(
+        told.lock().is_empty(),
+        "no answer before the peers are sought"
+    );
+    sought.store(true, Ordering::Relaxed);
+    time::sleep(MESH_READ_PERIOD).await;
+    assert_eq!(*told.lock(), [1]);
+    state
+        .write()
+        .extend([member("g2", "g2:7000", NodeStatus::Alive)]);
+    time::sleep(MESH_READ_PERIOD).await;
+    assert_eq!(*told.lock(), [1, 2]);
+    task.abort();
+}
+
+#[test]
+fn one_source_states_the_count_and_a_controller_comes_first() {
+    let selecting = MeshDiscoveryConfig {
+        router_selector: [("role".to_owned(), "router".to_owned())].into(),
+        ..MeshDiscoveryConfig::default()
+    };
+    let unselected = MeshDiscoveryConfig::default();
+    let cases = [
+        (true, Some(&selecting), true, CountSource::Controller),
+        (true, None, false, CountSource::Controller),
+        (false, Some(&selecting), true, CountSource::Pods),
+        (false, Some(&selecting), false, CountSource::Pods),
+        (false, Some(&unselected), true, CountSource::Mesh),
+        (false, None, true, CountSource::Mesh),
+        (false, Some(&unselected), false, CountSource::Alone),
+        (false, None, false, CountSource::Alone),
+    ];
+    for (controller, watch, mesh, source) in cases {
+        let chosen = count_source(controller, watch, mesh);
+        assert_eq!(chosen, source, "{controller} {watch:?} {mesh}");
+    }
+}

@@ -1920,17 +1920,10 @@ impl Admitted {
         kept.charged.get(&key).map(Charged::cached)
     }
 
-    /// The limits' part of a lease's end: a side of the request `held`
-    /// lends ended with `outcome`, at `now` on the engine's clock in
-    /// microseconds, read only for a charge the end moves
-    /// ([`limits::true_up`]). Where that side states the request's tokens,
-    /// the charge kept under the request's key is taken, once: a good end
-    /// trues its limits up by the outcome's counts, and a failed one drops
-    /// the word untrued, its estimate's part moving to the uncached budget
-    /// ([`Self::untrued`]). A key that keeps no charge settles nothing. A
-    /// decode call's word is taken where it waits ([`Self::asked`]). The
-    /// key's lock is held for the take alone. Out of line: a document that
-    /// states no limit of tokens runs none of it.
+    /// A single request's end or a pair's decode settles its token charge
+    /// once by key ([`Self::settled_under`]). The lock covers only the take,
+    /// including a charge waiting on a decode call. Read the engine clock
+    /// in microseconds only for a charge that moves.
     #[inline(never)]
     pub(crate) fn settled(
         &self,
@@ -1941,10 +1934,9 @@ impl Admitted {
         if held.lease.side != Side::Single && outcome.side != Side::Decode {
             return;
         }
-        let Some(key) = key(held.decision, held.lease) else {
-            return;
-        };
-        self.settled_under(key, outcome, now);
+        if let Some(key) = key(held.decision, held.lease) {
+            self.settled_under(key, outcome, now);
+        }
     }
 
     /// [`Self::settled`] by the key that the word stands under, for the

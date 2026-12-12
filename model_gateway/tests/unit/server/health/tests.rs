@@ -1495,6 +1495,9 @@ async fn maintainer_exits_when_registry_dropped() {
     );
 }
 
+/// Readiness under a spec whose admission follows the count of gateways.
+mod under_a_share_of_auto;
+
 /// A gateway under a controller (`--grand-central-address`): readiness waits
 /// for the follower's first snapshot of the controller's worker list.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1502,11 +1505,12 @@ mod under_a_controller {
     use std::net::SocketAddr;
 
     use smg_grand_central::{
+        engine::{Role, WireModes},
         service::{
             controller::{Controller, Scope, State},
             worker_follower::WorkerFollowerSettings,
         },
-        store::MemoryStore,
+        store::{HealthPolicy, MemoryStore, Registrant, WorkerFacts},
         worker_host::Objects,
     };
     use smg_worker::test_support::RefusedAddress;
@@ -1519,6 +1523,8 @@ mod under_a_controller {
     };
 
     const WAIT: Duration = Duration::from_secs(10);
+
+    const SHARES_BY_THE_COUNT: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\nadmissions:\n  batch:\n    rate_limits:\n    - requests_per_minute: 600\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  admission: batch\n";
 
     /// A follower of the controller at `address` that writes `registry`, as
     /// the gateway's start makes one.
@@ -1696,6 +1702,115 @@ mod under_a_controller {
             }
         });
         turned.await.expect("a checkpoint reads the pushed words");
+    }
+
+    /// The leader states no count for one grace period behind its take.
+    #[tokio::test]
+    async fn a_fresh_gateway_under_a_new_leader_is_not_ready_until_its_first_count() {
+        let file = tempfile::NamedTempFile::new().expect("a spec file");
+        std::fs::write(file.path(), SHARES_BY_THE_COUNT).expect("the spec is written");
+        let mut controller = Controller::bind(controller_config()).await.expect("bind");
+        controller
+            .identity_as_told("gateway")
+            .expect("a listener of the configuration");
+        controller
+            .spec_file(file.path())
+            .await
+            .expect("the controller takes the file's spec");
+        let address = controller
+            .addresses()
+            .of(Scope::Gateway)
+            .expect("the gateway's listener");
+        let mut leads = controller.readiness();
+        let (store, holder) = (controller.store(), controller.workers());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let serve = controller.serve(async {
+            let _ = stopped.await;
+        });
+        // Nothing dials the worker: its row states no probe.
+        let unserved = RefusedAddress::reserve();
+        let url = format!("http://{}", unserved.addr());
+        let followed = async {
+            assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+            let router_config = RouterConfig {
+                grand_central: true,
+                grand_central_address: Some(address.to_string()),
+                ..RouterConfig::default()
+            };
+            let config = ServerConfig::minimal(router_config.clone());
+            let app = build_app_context(&config, Extensions::new())
+                .await
+                .expect("the gateway starts");
+            let state = start_observability(&config, &app, None)
+                .await
+                .expect("the probe state of the gateway's own server");
+            let engine = app
+                .policy_registry
+                .engine()
+                .expect("the gateway's own engine");
+
+            let stated = WorkerFacts {
+                key: url.clone(),
+                engine: url.clone(),
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: WireModes::HTTP,
+                models: vec!["followed-model".to_owned()],
+                dp_size: 1,
+                health: HealthPolicy {
+                    probes: false,
+                    ..HealthPolicy::default()
+                },
+                ..WorkerFacts::default()
+            };
+            let id = holder
+                .upsert(&store, stated, Registrant::Control)
+                .expect("the controller's store takes the row")
+                .id();
+            let revision = holder.read_row(id).expect("the row stands").revision;
+            holder.connect_row(&store, id, revision);
+            let healthy = || {
+                let workers = app.worker_registry.get_all();
+                workers.iter().any(|worker| worker.is_healthy())
+            };
+
+            tokio::time::timeout(WAIT, async {
+                while !(healthy() && engine.awaits_hosts()) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                while answer(&state).await.1["reason"] == NO_LIST_FROM_THE_CONTROLLER {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the worker and the pushed spec arrive ahead of a first count");
+            let (status, body) = answer(&state).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["reason"], NO_COUNT_OF_GATEWAYS, "{body}");
+
+            let ready = tokio::time::timeout(2 * WAIT, async {
+                loop {
+                    recompute(&state, &app.worker_registry, &router_config);
+                    if answer(&state).await.0 == StatusCode::OK {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
+            let (status, body) = answer(&state).await;
+            assert!(ready.is_ok(), "readiness stays at {status}: {body}");
+            assert!(!engine.awaits_hosts());
+            let mut page = String::new();
+            engine.render_series(&mut page);
+            assert!(
+                page.lines().any(|line| line == "smg_policy_hosts 1"),
+                "the engine holds the controller's count: {page}"
+            );
+            stop.send(()).expect("the controller serves");
+        };
+        let (served, ()) = tokio::join!(serve, followed);
+        served.expect("the controller stops");
     }
 }
 

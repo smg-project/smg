@@ -24,7 +24,7 @@
 //! [`Constraints::places`]: crate::engine::view::Constraints::places
 //! [`KeySourceSpec::target`]: crate::document::spec::KeySourceSpec::target
 
-use std::{cell::Cell, convert::Infallible, iter, slice, sync::Arc};
+use std::{convert::Infallible, iter, slice, sync::Arc};
 
 use smg_worker::identity::basic::Worker;
 
@@ -569,11 +569,26 @@ pub(super) fn a_side_reads(
 /// the lists' host masks. Both ascending.
 pub(crate) type SidePlaces<'a> = (Option<&'a [u32]>, &'a [u32]);
 
-/// Whether `found` takes a place of `list` whose worker can be sent to: one among
-/// `among` (every place for `None`) that `masked` (ascending) does not hold, whose
-/// worker passes `state` and then `admits` (every worker for `None`). Places go to
-/// `found` ascending until it takes one: no worker behind it is read, and the rule
-/// is asked only of a worker that passes `state` at an unmasked place.
+/// Visit the stated places in order, or every worker for `None`. Stop at the first match.
+fn any_place(
+    workers: &[Arc<dyn Worker>],
+    among: Option<&[u32]>,
+    mut visit: impl FnMut(u32, &dyn Worker) -> bool,
+) -> bool {
+    match among {
+        None => (0..)
+            .zip(workers)
+            .any(|(place, worker)| visit(place, worker.as_ref())),
+        // A place past the list's end names no worker.
+        Some(among) => among.iter().any(|&place| {
+            workers
+                .get(place as usize)
+                .is_some_and(|worker| visit(place, worker.as_ref()))
+        }),
+    }
+}
+
+/// Ask the route's rule only for an unmasked worker that passes `state`.
 fn any_taking(
     admits: Option<WorkerRule<'_>>,
     list: LentList<'_>,
@@ -581,22 +596,12 @@ fn any_taking(
     state: impl Fn(&dyn Worker) -> bool,
     mut found: impl FnMut(u32) -> bool,
 ) -> bool {
-    let mut ends = |place: u32, worker: &Arc<dyn Worker>| {
-        let worker = worker.as_ref();
-        let admitted = || admits.is_none_or(|admits| admits(worker));
-        let takes = masked.binary_search(&place).is_err() && state(worker) && admitted();
-        takes && found(place)
-    };
-    match among {
-        None => (0..)
-            .zip(&list.workers[..])
-            .any(|(place, worker)| ends(place, worker)),
-        // A place past the list's end names no worker.
-        Some(among) => among.iter().any(|&place| {
-            let worker = list.workers.get(place as usize);
-            worker.is_some_and(|worker| ends(place, worker))
-        }),
-    }
+    any_place(list.workers, among, |place, worker| {
+        masked.binary_search(&place).is_err()
+            && state(worker)
+            && admits.is_none_or(|admits| admits(worker))
+            && found(place)
+    })
 }
 
 /// The places of `list` whose worker a request can be sent to at this
@@ -617,26 +622,22 @@ fn taking(
     places
 }
 
-/// The places of `list` the rule takes, masked or not and in any state, then
-/// those of them unmasked whose worker is available, from one walk that asks
-/// the rule once a place.
+/// Keep every decode the rule takes for scoring, but count only available,
+/// unmasked decodes. Ask the rule once per place.
 fn taking_and_available(
     admits: Option<WorkerRule<'_>>,
-    list: LentList<'_>,
+    workers: &[Arc<dyn Worker>],
     (among, masked): SidePlaces<'_>,
 ) -> (Vec<u32>, Vec<u32>) {
-    let mut taken = Vec::with_capacity(among.map_or(list.workers.len(), <[u32]>::len));
+    let mut taken = Vec::with_capacity(among.map_or(workers.len(), <[u32]>::len));
     let mut available = Vec::new();
-    let read = Cell::new(false);
-    let state = |worker: &dyn Worker| {
-        read.set(worker.is_available());
-        true
-    };
-    any_taking(admits, list, (among, &[]), state, |place| {
-        let open = read.get() && masked.binary_search(&place).is_err();
-        taken.push(place);
-        if open {
-            available.push(place);
+    any_place(workers, among, |place, worker| {
+        let open = worker.is_available();
+        if admits.is_none_or(|admits| admits(worker)) {
+            taken.push(place);
+            if open && masked.binary_search(&place).is_err() {
+                available.push(place);
+            }
         }
         false
     });
@@ -1014,18 +1015,18 @@ pub(crate) enum PairPlaces {
     Prefill(u32, Vec<u32>),
 }
 
-impl PairPlaces {
+impl PairLists<'_> {
     /// A scorer may use every decode's load to estimate a missing report.
     /// Keep the decodes the route takes even when only the prefill was named.
-    pub(crate) fn held<'a>(&'a self, lists: &PairLists<'a>) -> PairLists<'a> {
-        let (prefill, decodes) = match self {
-            Self::Both(prefill, decode) => (prefill, slice::from_ref(decode)),
-            Self::Prefill(prefill, decodes) => (prefill, decodes.as_slice()),
+    pub(crate) fn held_to<'a>(&'a self, places: &'a PairPlaces) -> PairLists<'a> {
+        let (prefill, decodes) = match places {
+            PairPlaces::Both(prefill, decode) => (prefill, slice::from_ref(decode)),
+            PairPlaces::Prefill(prefill, decodes) => (prefill, decodes.as_slice()),
         };
         PairLists {
             prefill_places: Some(slice::from_ref(prefill)),
             decode_places: Some(decodes),
-            ..*lists
+            ..*self
         }
     }
 }
@@ -1055,7 +1056,7 @@ pub(crate) fn reached_pair(
     let (mut decodes, routed) = if decode_named {
         (taking(admits, lists.decode, decode_places, available), None)
     } else {
-        let (taken, available) = taking_and_available(admits, lists.decode, decode_places);
+        let (taken, available) = taking_and_available(admits, lists.decode.workers, decode_places);
         (available, Some(taken))
     };
     let lifted = decodes.is_empty() && steers();
@@ -1162,7 +1163,7 @@ fn held_pair<'a, B: Beside<'a>>(
         PairPlaces::Both(..) => super::Named::Both,
         PairPlaces::Prefill(..) => super::Named::Prefill,
     };
-    let placed = beside.asks(engine, request, places.held(lists), &mut call);
+    let placed = beside.asks(engine, request, lists.held_to(&places), &mut call);
     placed.map_err(|unplaced| beside.held(unplaced, &call))
 }
 
