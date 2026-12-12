@@ -744,6 +744,26 @@ def test_request_tracing_initializes_after_the_runtime_context_is_published(
     assert events == ["publish:tokenizer", "tracing", "launch"]
 
 
+def test_the_python_servicer_is_refused_under_the_tls_variables(monkeypatch, server_mod, caplog):
+    """The Python servicer does not read the servicer's TLS variables: a
+    launch that set them is one ERROR line and exit code 2 before the
+    schedulers start, not a listener without the rules they ask for."""
+    launched = []
+
+    async def launch(**_kwargs):
+        launched.append("launch")
+        raise RuntimeError("the schedulers must not start")
+
+    monkeypatch.setattr(server_mod, "_launch_scheduler_with_request_manager", launch)
+    monkeypatch.setenv("SMG_SGLANG_SERVICER_IMPL", "python")
+    monkeypatch.setenv("SMG_SERVICER_TLS_CALLERS", "spiffe://example/router=/pkg.S/Generate")
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(SystemExit) as raised:
+            asyncio.run(server_mod.serve_grpc(SimpleNamespace(disaggregation_mode="null")))
+    assert raised.value.code == 2 and launched == []
+    assert "SGLang's Python servicer serves no TLS" in caplog.text
+
+
 def test_the_python_servicer_turns_the_kv_event_publisher_on_by_default_too(
     monkeypatch, server_mod, caplog
 ):

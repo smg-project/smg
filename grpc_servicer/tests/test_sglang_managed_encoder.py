@@ -2019,6 +2019,24 @@ async def test_serve_uses_mm_dtype_mm_max_inflight_and_zmq_socket_dir(monkeypatc
         await epd_launcher.serve(dict(config, processor_options={"model_id": "m"}), args)
 
 
+def test_run_server_refuses_the_encoder_under_the_tls_variables(monkeypatch):
+    """The managed encoder's listeners are plain: a launch that set the
+    servicer's TLS variables is refused before the encoder starts."""
+    from smg_grpc_servicer.rust_lifecycle import ServicerConfigError
+    from smg_grpc_servicer.sglang import rust
+
+    started = []
+    monkeypatch.setattr(rust, "resolve_servicer_impl", lambda args: "rust")
+    monkeypatch.setattr(epd_launcher, "encoder_main", lambda args: started.append(args))
+    monkeypatch.setenv("SMG_SERVICER_TLS_CERT_PATH", "/tls/chain.pem")
+    with pytest.raises(ServicerConfigError, match="the managed encoder serves no TLS"):
+        epd_launcher.run_server(SimpleNamespace(encoder_only=True))
+    assert started == []
+    monkeypatch.delenv("SMG_SERVICER_TLS_CERT_PATH")
+    epd_launcher.run_server(SimpleNamespace(encoder_only=True))
+    assert len(started) == 1
+
+
 def test_run_server_uses_zmq_socket_dir_and_clears_stale_events_for_decode(monkeypatch, tmp_path):
     from smg_grpc_servicer.sglang import rust
 

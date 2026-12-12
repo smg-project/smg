@@ -2465,6 +2465,33 @@ def test_the_switch_refuses_a_host_with_no_free_publisher_port_as_the_rust_path_
     assert refusal in caplog.text and "--kv-events-config" in caplog.text
 
 
+def test_the_switch_refuses_the_python_servicer_under_the_tls_variables(monkeypatch, caplog):
+    """The launcher's own listener is plain. A launch that set the servicer's
+    TLS variables and selected the Python servicer is one ERROR line and exit
+    code 2 before the launcher's serve_grpc runs, not a plain listener."""
+    import logging
+
+    from smg_grpc_servicer.vllm import launcher_switch
+
+    served = []
+
+    async def serve_grpc(args):
+        served.append(args)
+
+    switched = launcher_switch.with_servicer_switch(serve_grpc)
+    monkeypatch.setenv(rust.SERVICER_IMPL_ENV, "python")
+    monkeypatch.setenv("SMG_SERVICER_TLS_CERT_PATH", "/tls/chain.pem")
+    caplog.set_level(logging.ERROR)
+    with pytest.raises(SystemExit) as raised:
+        asyncio.run(
+            switched(argparse.Namespace(servicer_impl=None, model="org/m", kv_events_config=None))
+        )
+    assert raised.value.code == 2 and served == []
+    assert (
+        "SMG_SERVICER_TLS_CERT_PATH is set, and vLLM's Python servicer serves no TLS" in caplog.text
+    )
+
+
 def test_the_switch_turns_the_kv_event_publisher_on_for_the_python_servicer_too(
     monkeypatch, caplog
 ):

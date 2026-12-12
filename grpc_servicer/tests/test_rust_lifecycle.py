@@ -779,6 +779,27 @@ def test_read_servicer_tls_reads_the_listeners_tls_or_none():
     assert (read["deny_list_path"], read["allow_list_path"]) == ("/tls/deny.txt", "/tls/allow.txt")
 
 
+def test_refuse_servicer_tls_refuses_a_server_that_reads_no_tls():
+    """A server that does not read the TLS variables would come up in plain
+    text. One variable set is enough to refuse it, in words that name the
+    variable and say what to do."""
+    refuse = rust_lifecycle.refuse_servicer_tls
+    refuse("the Python servicer", environ={})
+    refuse("the Python servicer", environ={"SMG_SERVICER_TLS_CERT_PATH": "  "})
+    for name in rust_lifecycle.TLS_ENVS:
+        with pytest.raises(
+            rust_lifecycle.ServicerConfigError,
+            match=f"{name} is set, and the Python servicer serves no TLS",
+        ) as refused:
+            refuse("the Python servicer", environ={name: "/tls/file"})
+        assert "--servicer-impl rust" in str(refused.value)
+    # A server with no Rust servicer to choose is not told to choose it.
+    with pytest.raises(rust_lifecycle.ServicerConfigError) as refused:
+        refuse("the MLX servicer", rust_serves=False, environ={"SMG_SERVICER_TLS_CALLERS": "a=/b"})
+    assert "--servicer-impl" not in str(refused.value)
+    assert "Unset the variable" in str(refused.value)
+
+
 def test_read_servicer_tls_refuses_a_set_that_would_leave_the_listener_plain():
     """A servicer meant for TLS does not come up plain over a variable that
     was left out: each set that lacks a part is refused by name."""

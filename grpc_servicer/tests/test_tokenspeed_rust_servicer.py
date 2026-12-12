@@ -312,6 +312,22 @@ def test_engine_metrics_flags_reach_both_servicer_implementations(launcher, monk
     assert calls["argv"] == argv
 
 
+def test_the_python_servicer_is_refused_under_the_tls_variables(launcher, monkeypatch, caplog):
+    """The Python servicer's listener is plain: a launch that set the
+    servicer's TLS variables is one ERROR line and exit code 2 before the
+    engine starts. The Rust servicer reads the variables itself."""
+    module, calls = launcher
+    monkeypatch.setenv("SMG_SERVICER_TLS_KEY_PATH", "/tls/key.pem")
+    calls["served"] = None
+    with pytest.raises(SystemExit) as raised:
+        module.main(["--servicer-impl=python", "--model", "org/m"])
+    assert raised.value.code == 2 and calls["served"] is None
+    assert "TokenSpeed's Python servicer serves no TLS" in caplog.text
+    with pytest.raises(SystemExit) as raised:
+        module.main(["--servicer-impl=rust", "--model", "org/m"])
+    assert raised.value.code == 3 and calls["served"][0] == "rust"
+
+
 def test_servicer_metrics_flags_override_only_the_servicer_environment(
     launcher, monkeypatch, caplog
 ):

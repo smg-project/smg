@@ -27,6 +27,7 @@ from smg_grpc_servicer.rust_lifecycle import (
     announce_servicer_impl,
     check_metrics_port_needs_rust,
     configuration_exit,
+    refuse_servicer_tls,
 )
 from smg_grpc_servicer.tokenspeed.rust import (
     METRICS_PORT_ENV,
@@ -90,6 +91,9 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(asyncio.run(serve_rust(server_args)))
         # A metrics port under the Python servicer is a port nobody serves.
         check_metrics_port_needs_rust(impl, ours, METRICS_PORT_ENV, flag=METRICS_PORT_FLAG)
+        # The Python servicer's listener is plain: a launch that set the
+        # servicer's TLS variables is refused before the engine starts.
+        refuse_servicer_tls("TokenSpeed's Python servicer")
     except ServicerConfigError as error:
         # A knob the servicer cannot use: one named ERROR line and exit code
         # 2, before any engine work, not a traceback.

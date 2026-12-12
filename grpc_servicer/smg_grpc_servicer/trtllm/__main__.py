@@ -28,6 +28,7 @@ from smg_grpc_servicer.rust_lifecycle import (
     ServicerConfigError,
     check_metrics_port_needs_rust,
     configuration_exit,
+    refuse_servicer_tls,
 )
 from smg_grpc_servicer.trtllm.rust import (
     METRICS_PORT_ENV,
@@ -125,6 +126,9 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(asyncio.run(serve_rust(args)))
         # A metrics port under the Python servicer is a port nobody serves.
         check_metrics_port_needs_rust(impl, args, METRICS_PORT_ENV)
+        # The engine's own server is plain: a launch that set the servicer's
+        # TLS variables is refused before the engine starts.
+        refuse_servicer_tls("TensorRT-LLM's Python servicer")
     except ServicerConfigError as error:
         raise configuration_exit(error, logger) from None
     serve_python(args)

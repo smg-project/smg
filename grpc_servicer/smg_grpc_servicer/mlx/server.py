@@ -26,6 +26,11 @@ from smg_grpc_proto import mlx_engine_pb2, mlx_engine_pb2_grpc
 from smg_grpc_servicer.hostport import host_port
 from smg_grpc_servicer.mlx.health_servicer import MlxHealthServicer
 from smg_grpc_servicer.mlx.servicer import MlxEngineServicer
+from smg_grpc_servicer.rust_lifecycle import (
+    ServicerConfigError,
+    configuration_exit,
+    refuse_servicer_tls,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +143,12 @@ def load_model(args):
 
 async def serve_grpc(args):
     """Start the MLX gRPC server."""
+    # This listener is plain, and MLX has no other servicer: a launch that
+    # set the servicer's TLS variables is refused before the model loads.
+    try:
+        refuse_servicer_tls("the MLX servicer", rust_serves=False)
+    except ServicerConfigError as error:
+        raise configuration_exit(error, logger) from None
     start_time = time.time()
 
     model, tokenizer, model_dir, model_config, eos_token_ids = load_model(args)

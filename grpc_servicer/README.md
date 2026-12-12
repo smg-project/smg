@@ -1860,6 +1860,12 @@ The first four variables go together. A set that lacks one is refused before
 the port is bound: a servicer meant for TLS does not come up plain. With none
 set the listener is plain, as before.
 
+Only the Rust request path reads the variables. A launch that sets one and
+serves by anything else is refused before its engine starts, with one error
+line that names the variable: the Python servicers (`--servicer-impl python`),
+the MLX servicer, TensorRT-LLM's own servicer and SGLang's managed encoder
+would come up in plain text.
+
 Under TLS:
 
 - The engine's wire stays on the servicer's host: an `ipc://` path or a

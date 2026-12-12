@@ -564,6 +564,29 @@ def read_servicer_tls(environ: Mapping[str, str] | None = None) -> dict[str, Any
     }
 
 
+def refuse_servicer_tls(
+    what: str, *, rust_serves: bool = True, environ: Mapping[str, str] | None = None
+) -> None:
+    """A variable of the servicer's TLS (:data:`TLS_ENVS`) set where ``what``
+    serves is a :class:`ServicerConfigError`. ``what`` is a server that does
+    not read the variables: it would come up in plain text, and the launch
+    that asked for TLS would not be told. Only the Rust servicer reads them
+    (:func:`read_servicer_tls`), and ``rust_serves`` says whether this launch
+    could have chosen it."""
+    source = os.environ if environ is None else environ
+    given = [name for name in TLS_ENVS if source.get(name, "").strip()]
+    if not given:
+        return
+    way_out = (
+        f"Use {SERVICER_IMPL_FLAG} rust, which serves TLS, or unset the variable"
+        if rust_serves
+        else "Unset the variable to serve in plain text"
+    )
+    raise ServicerConfigError(
+        f"{given[0]} is set, and {what} serves no TLS: it would come up in plain text. {way_out}"
+    )
+
+
 def read_warmup_setting(
     name: str,
     *,

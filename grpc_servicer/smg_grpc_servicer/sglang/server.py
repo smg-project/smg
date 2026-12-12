@@ -36,6 +36,7 @@ from smg_grpc_servicer.rust_lifecycle import (
     check_metrics_port_needs_rust,
     configuration_exit,
     guarded_exit,
+    refuse_servicer_tls,
 )
 from smg_grpc_servicer.sglang.compat import get_disaggregation_types
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
@@ -207,6 +208,10 @@ async def serve_grpc(
             raise SystemExit(await serve_rust(server_args))
         # A metrics port under the Python servicer is a port nobody serves.
         check_metrics_port_needs_rust(impl, server_args, METRICS_PORT_ENV)
+        # The Python servicer does not read the servicer's TLS variables (its
+        # listener has SGLang's own --ssl flags, with no rule for a client):
+        # a launch that set them is refused before the schedulers start.
+        refuse_servicer_tls("SGLang's Python servicer")
         # The Python servicer gets the Rust path's KV-events default too:
         # server args without --kv-events-config have SGLang's ZMQ publisher
         # on, at a port found free on this host, before the schedulers and the

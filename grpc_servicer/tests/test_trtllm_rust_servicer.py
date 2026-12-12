@@ -362,6 +362,22 @@ def test_the_cli_runs_the_engines_own_servicer_by_default(monkeypatch):
     }
 
 
+def test_the_engines_own_servicer_is_refused_under_the_tls_variables(monkeypatch):
+    """The engine's own server is plain: a launch that set the servicer's TLS
+    variables is refused before it starts."""
+    launched = []
+    _install(
+        monkeypatch,
+        "tensorrt_llm.grpc.smg.server",
+        launch_smg_server=lambda *args, **kwargs: launched.append(args),
+    )
+    monkeypatch.delenv(rust.SERVICER_IMPL_ENV, raising=False)
+    monkeypatch.setenv("SMG_SERVICER_TLS_CA_CERT_PATHS", "/tls/roots.pem")
+    with pytest.raises(SystemExit) as exited:
+        cli.main(["--model", "org/model"])
+    assert exited.value.code == 2 and launched == []
+
+
 def test_a_metrics_port_under_the_python_servicer_is_refused(monkeypatch):
     monkeypatch.delenv(rust.SERVICER_IMPL_ENV, raising=False)
     monkeypatch.setenv(rust.METRICS_PORT_ENV, "0")

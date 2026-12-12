@@ -15,6 +15,7 @@ from smg_grpc_servicer.rust_lifecycle import (
     env_float,
     prepare_socket_dir,
     read_warmup_setting,
+    refuse_servicer_tls,
 )
 
 from .epd_plugin import EVENTS_ENV, ROLE_ENV
@@ -320,6 +321,9 @@ def run_server(args):
     if resolve_servicer_impl(args) != "rust":
         raise ValueError("managed EPD requires the Rust servicer")
     if args.encoder_only:
+        # The encoder's listeners are plain: a launch that set the servicer's
+        # TLS variables is refused before the vision tower loads.
+        refuse_servicer_tls("the managed encoder", rust_serves=False)
         return encoder_main(args)
     config = complete(args, args.disaggregation_mode)
     if config["role"] not in ("prefill", "decode"):
