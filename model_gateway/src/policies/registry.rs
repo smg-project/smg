@@ -4,6 +4,7 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc, OnceLock, Weak,
     },
+    time::Duration,
 };
 
 use dashmap::DashMap;
@@ -44,6 +45,7 @@ use super::{
 use crate::{
     config::types::{
         ManualAssignmentMode, PdPairingMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig,
+        DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
     },
     mesh::adapters::TreeSyncAdapter,
     observability::{cache_trace, metrics::Metrics},
@@ -371,6 +373,7 @@ pub struct PolicyRegistry {
     /// leaves its controller. A request's ask of the controller goes
     /// through it. Never set, it costs a request the read of one word.
     controller: Arc<OnceLock<UnderControllerCell<ModelWorkerSnapshot>>>,
+    controller_answer_wait: Duration,
 
     /// The trees Grand Central is lent, in their cell: filled where a
     /// document put in force first reads sent prefixes, at the start
@@ -577,6 +580,8 @@ impl PolicyRegistry {
         } else {
             Self::with_override(policy, routing_key_override)
         };
+        registry.controller_answer_wait =
+            Duration::from_millis(config.grand_central_answer_wait_ms as u64);
         // Under a controller the spec that runs is the one it pushes.
         let under_controller = config.grand_central_address.is_some();
         let supplied = config.policy_spec.is_some() || under_controller;
@@ -639,6 +644,9 @@ impl PolicyRegistry {
             dp_rank_policy: Arc::new(OnceLock::new()),
             engine: Arc::new(OnceLock::new()),
             controller: Arc::new(OnceLock::new()),
+            controller_answer_wait: Duration::from_millis(
+                DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS as u64,
+            ),
             lent_trees: Arc::new(OnceLock::new()),
             routing_key_sticky,
             routing_key_override: routing_key_override.enabled,

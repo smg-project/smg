@@ -172,6 +172,34 @@ fn the_controllers_address_reaches_the_router_configuration() {
     );
 }
 
+#[test]
+fn the_controller_answer_wait_reaches_both_configurations() {
+    let flag = "--grand-central-answer-wait-ms";
+    for (line, expected) in [
+        (vec!["smg"], 5),
+        (vec!["smg", flag, "1"], 1),
+        (vec!["smg", "launch", flag, "50"], 50),
+    ] {
+        let argv: Vec<_> = line.into_iter().map(str::to_owned).collect();
+        let (args, prefill, encode) = parsed(&argv).expect("a valid wait");
+        let routing = args.routing_config(vec![], vec![]).expect("routing");
+        let server = args.configure(prefill, encode).expect("a valid start");
+        assert_eq!(routing.grand_central_answer_wait_ms, expected);
+        assert_eq!(server.router_config.grand_central_answer_wait_ms, expected);
+    }
+}
+
+#[test]
+fn the_controller_answer_wait_refusal_names_the_range() {
+    let flag = "--grand-central-answer-wait-ms";
+    for value in ["-1", "0", "51", "1.5"] {
+        let argv = ["smg", flag, value].map(str::to_owned);
+        let refusal = router_config(&argv).expect_err("the wait is out of range");
+        assert!(refusal.contains(flag), "{refusal}");
+        assert!(refusal.contains("1 to 50"), "{refusal}");
+    }
+}
+
 /// `--grand-central-ca-cert-path` reaches the router configuration as it
 /// was typed, and a line without it names no root: the dial to the
 /// controller stays plain. The binary reads no file here: the gateway's
@@ -656,6 +684,12 @@ const ROUTING_FLAGS: &[Row] = &[
         &["--grand-central", "on"],
         &["controller:30100"],
         "it names the controller that supplies the workers and moves none of the document",
+    ),
+    kept(
+        "grand-central-answer-wait-ms",
+        &[],
+        &["50"],
+        "the gateway sets the wait for an answer independently of the policy",
     ),
     kept(
         "grand-central-ca-cert-path",

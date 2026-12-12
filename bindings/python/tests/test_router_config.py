@@ -784,6 +784,7 @@ class TestKeywordOnlyParametersOfTheCliFlags:
         for name in (
             "engine_metrics",
             "grand_central",
+            "grand_central_answer_wait_ms",
             "grouped_dp_sticky",
             "pd_pairing_mode",
             "policy_spec",
@@ -793,6 +794,7 @@ class TestKeywordOnlyParametersOfTheCliFlags:
         ):
             assert params[name].kind is inspect.Parameter.KEYWORD_ONLY, name
         assert params["engine_metrics"].default is False
+        assert params["grand_central_answer_wait_ms"].default == 5
         assert params["policy_spec"].default is None
         assert params["runtime_worker_threads"].default is None
         assert params["webrtc_bind_addr"].default is None
@@ -809,6 +811,26 @@ class TestKeywordOnlyParametersOfTheCliFlags:
     def test_an_unknown_grand_central_value_is_refused(self):
         with pytest.raises(ValueError, match=r"grand_central.*other.*expected 'on' or 'off'"):
             _Router(worker_urls=["http://w:8000"], grand_central="other").start()
+
+    @pytest.mark.parametrize(("value", "expected"), [(None, 5), ("1", 1), ("50", 50)])
+    def test_the_controller_answer_wait_reaches_the_native_router(self, value, expected):
+        flags = [] if value is None else ["--grand-central-answer-wait-ms", value]
+        args = parse_router_args(flags)
+        with patch("smg.router._Router") as constructor:
+            Router.from_args(args)
+        assert constructor.call_args.kwargs["grand_central_answer_wait_ms"] == expected
+
+    @pytest.mark.parametrize("wait", [-1, 0, 51])
+    def test_the_controller_answer_wait_refusal_names_the_range(self, wait, capsys):
+        with pytest.raises(SystemExit):
+            parse_router_args(["--grand-central-answer-wait-ms", str(wait)])
+        assert "1 to 50" in capsys.readouterr().err
+        with pytest.raises(ValueError, match="grand_central_answer_wait_ms.*1 to 50"):
+            _Router(
+                worker_urls=["http://w:8000"],
+                grand_central_answer_wait_ms=wait,
+                retry_initial_backoff_ms=0,
+            ).start()
 
     def test_a_document_path_reaches_the_configuration(self, tmp_path):
         path = tmp_path / "routing.yaml"

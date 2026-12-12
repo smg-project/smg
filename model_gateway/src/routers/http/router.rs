@@ -630,10 +630,9 @@ impl Router {
     /// one release, and the gateway's own engine decides among the workers
     /// that advertise the label. That engine decides a set-up whose answer
     /// came behind the wait too. One that waits on a ticket is not decided
-    /// so: it keeps its ticket, or takes one of the gateway's own (the
-    /// placement's `CONTROLLER_WAIT`). A controller's shed is the set-up's
-    /// answer: the gateway's own engine is not asked. Its queue holds the
-    /// set-up: the route waits on the ticket and asks again.
+    /// so: it keeps its ticket or takes one of the gateway's own.
+    /// If the controller sheds the request, the gateway accepts the refusal.
+    /// If it queues the request, the route waits on the ticket and asks again.
     ///
     /// The placement writes no row of the selection metric, whoever
     /// decides it, as the set-up writes none with no engine
@@ -1246,7 +1245,7 @@ impl Router {
     /// the route's hold. It keeps the ticket of whoever holds the request:
     /// the controller's queue, the gateway's own engine where it decides
     /// for want of the controller's answer, and the ticket a request keeps
-    /// or takes where no answer comes (the placement's `CONTROLLER_WAIT`).
+    /// or takes where no answer comes.
     async fn ask_worker_for_attempt<T: TenantCharge>(
         &self,
         attempt: &TypedAttempt<'_, T>,

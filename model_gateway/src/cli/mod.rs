@@ -785,6 +785,18 @@ struct RoutingArgs {
     #[arg(long, value_name = "HOST:PORT", help_heading = "Routing Policy")]
     grand_central_address: Option<String>,
 
+    /// Milliseconds to wait for the controller's answer before placing a request locally.
+    /// Requests held on a ticket follow the ticket's deadline.
+    #[arg(
+        long,
+        value_name = "1 to 50",
+        default_value_t = 5,
+        allow_negative_numbers = true,
+        value_parser = clap::value_parser!(i64).range(1..=50),
+        help_heading = "Routing Policy"
+    )]
+    grand_central_answer_wait_ms: i64,
+
     /// Dial that controller under TLS: the PEM file of the root that proves
     /// the controller's certificate. The gateway trusts that root alone for
     /// the dial, holds the certificate to the address's host, and presents
@@ -2430,6 +2442,8 @@ mod tests {
             (&["--grand-central", "off"][..], false),
             (&["--policy-controller", "on"][..], true),
             (&["--policy-controller", "off"][..], false),
+    /// `--help` names the switch's earlier spelling beside it, so a launch
+    /// check that reads the help for the flags it passes finds it.
         ] {
             let config = cli_args_from(flags)
                 .to_router_config(vec![], vec![])
@@ -2442,8 +2456,6 @@ mod tests {
         assert!(refusal.to_string().contains("--grand-central"));
     }
 
-    /// `--help` names the switch's earlier spelling beside it, so a launch
-    /// check that reads the help for the flags it passes finds it.
     #[test]
     fn the_help_names_the_switchs_earlier_spelling() {
         use clap::CommandFactory;
@@ -2468,6 +2480,10 @@ mod tests {
         Ok((file, document))
     }
 
+    /// No document names an overload threshold. The two flags stand beside
+    /// a document, the document stays in force, and under a document whose
+    /// overload block is on the settings a worker object is built with hold
+    /// the two.
     #[test]
     fn the_plain_start_takes_the_document() {
         let (file, document) = policy_file("round_robin").expect("a policy document file");
@@ -2480,10 +2496,6 @@ mod tests {
         assert_eq!(config.policy_document_in_force(), Ok(document));
     }
 
-    /// No document names an overload threshold. The two flags stand beside
-    /// a document, the document stays in force, and under a document whose
-    /// overload block is on the settings a worker object is built with hold
-    /// the two.
     #[test]
     fn the_overload_thresholds_stand_beside_a_document() {
         let (file, document) = policy_file("round_robin").expect("a policy document file");
@@ -2511,6 +2523,7 @@ mod tests {
     const BESIDE_A_DOCUMENT: [&str; 11] = [
         "grand_central",
         "grand_central_address",
+        "grand_central_answer_wait_ms",
         "grand_central_ca_cert_path",
         "policy_spec",
         "print_policy_spec",

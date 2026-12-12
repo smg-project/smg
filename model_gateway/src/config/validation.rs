@@ -2164,6 +2164,13 @@ impl ConfigValidator {
     /// given. The validator holds a configuration to them, and so can a
     /// start that is handed a configuration it never validated.
     pub(crate) fn validate_grand_central_address(config: &RouterConfig) -> ConfigResult<()> {
+        if !(1..=50).contains(&config.grand_central_answer_wait_ms) {
+            return Err(ConfigError::invalid_value(
+                "grand_central_answer_wait_ms",
+                config.grand_central_answer_wait_ms,
+                "--grand-central-answer-wait-ms must be 1 to 50 milliseconds",
+            ));
+        }
         let Some(address) = &config.grand_central_address else {
             return match &config.grand_central_ca_cert_path {
                 Some(path) => Err(ConfigError::invalid_value(

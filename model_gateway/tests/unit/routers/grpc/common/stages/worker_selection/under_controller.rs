@@ -79,9 +79,9 @@ use super::{
 use crate::{
     app_context::{
         worker_follower_tests::{
-            controller_config, counted_in, each_side_is_shadowed, gateway_no_controller_answers,
-            proven_from_its_first_lead, shadowed_pair, shadows_in, side_shadows_in, tell_over,
-            until_one_waits, Refusal, SIDES,
+            after_answer_wait, controller_config, counted_in, each_side_is_shadowed,
+            gateway_no_controller_answers, proven_from_its_first_lead, shadowed_pair, shadows_in,
+            side_shadows_in, tell_over, until_one_waits, Refusal, SIDES,
         },
         AppContext,
     },
@@ -1474,30 +1474,24 @@ async fn a_controllers_shed_is_an_encode_requests_answer() {
     served.stopped().await;
 }
 
-/// A controller that hangs costs an encode request the wait and no more.
-/// The ask goes out over a session that stands, no answer comes, and at the
-/// wait's end the gateway's own engine decides the request. The case holds
-/// the controller's one thread still while it asks.
 #[tokio::test]
-async fn an_encode_request_waits_the_wait_for_a_controller_that_hangs_and_is_decided_here() {
+async fn an_encode_request_waits_for_the_configured_time_before_local_placement() {
     let served = served().await;
     for worker in fleet(8970) {
         served.tell(worker.as_ref());
     }
-    let (app, stage) = encode_gateway(Some(served.address)).await;
+    let mut config = encode_config(Some(served.address));
+    config.grand_central_answer_wait_ms = 23;
+    let (app, stage) = encode_gateway_of(config).await;
     following(&app, 3).await;
     let placed = the_controller_places(&stage).await;
     assert_eq!(placed.placed, (1, 0));
 
     let let_go = served.held().await;
     assert!(stands(&app));
-    let began = Instant::now();
-    let decided = select_one(&stage, one_image(None), None).await;
+    let decided = after_answer_wait(23, select_one(&stage, one_image(None), None)).await;
     let decided = decided.expect("the gateway's own engine places the request");
     assert_eq!(decided.placed, (0, 1));
-    assert!(began.elapsed() >= placement::CONTROLLER_WAIT);
-    // Decided here behind an ask over a session that stands: the request
-    // tells the controller its end.
     assert!(decided.tells_end);
 
     let_go.send(()).expect("the controller's thread waits");
@@ -1910,12 +1904,40 @@ async fn the_later_decode_of_a_request_with_no_item_is_asked_of_its_controller()
     served.stopped().await;
 }
 
-/// A decode's call its controller refuses sends an encode request's first
-/// decode. The controller takes a decode's call under a dispatched prefill
-/// alone, and this call reaches it ahead of the prefill's send. So the
-/// controller issues nothing by it, the second half takes no decode, and
-/// the first decision's decode stands. The prefill's send is said behind
-/// the call's first half, and the decode is booked at its own send.
+#[tokio::test]
+async fn a_later_decode_gets_the_full_answer_wait_then_keeps_the_first_pick() {
+    let served = served_under(picking_the_decode_later()).await;
+    for worker in fleet(9060) {
+        served.tell(worker.as_ref());
+    }
+    let mut config = encode_config(Some(served.address));
+    config.grand_central_answer_wait_ms = 29;
+    let (app, stage) = encode_gateway_of(config).await;
+    following_later(&app, 3).await;
+    let (_, held) = the_controller_places_held(&stage).await;
+    let (workers, prefill) = turn_of(held);
+    let first = chosen_decode(&workers);
+    let asking = asking(&stage);
+    let routing = routing_of("conversation-13_t1");
+    let ledger = AttemptLedger::default();
+    let request = request_again(&routing, &ledger, wire_of(&workers));
+
+    let _prefill = prefill.sent();
+    let ahead = first.ahead(None);
+    let let_go = served.held().await;
+    let asked = after_answer_wait(29, async {
+        let ask = stage.ask_decode(&asking, &request, first);
+        ask.expect("a decode call").await
+    })
+    .await;
+    let (moved, guard) = stage.decode_placed(&asking, &request, first, ahead, asked);
+    assert!(moved.is_none(), "the first decode stands");
+    assert!(stage.ask_decode(&asking, &request, first).is_none());
+    let _decode = first.sent(guard);
+    let_go.send(()).expect("the controller's thread waits");
+    served.stopped().await;
+}
+
 #[tokio::test]
 async fn a_decode_call_its_controller_refuses_sends_an_encode_requests_first_decode() {
     let served = served_under(picking_the_decode_later()).await;

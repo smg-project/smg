@@ -37,6 +37,7 @@ use crate::{
 /// compiles into (see `routers::grpc::regular::symphony`): the same
 /// name for `--tool-call-parser` and `--reasoning-parser`, as vLLM names it.
 pub const TEMPLATE_PARSER: &str = "hf";
+pub(crate) const DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS: i64 = 5;
 
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -966,6 +967,10 @@ pub struct TokenizerCacheConfig {
     pub enable_l1: bool,
     #[serde(default = "default_l1_max_memory")]
     pub l1_max_memory: usize,
+}
+
+fn default_grand_central_answer_wait_ms() -> i64 {
+    DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS
 }
 
 fn default_load_monitor_interval_secs() -> u64 {
@@ -2206,6 +2211,7 @@ impl Default for RouterConfig {
             policy_spec_path: None,
             policy_spec: None,
             grand_central_address: None,
+            grand_central_answer_wait_ms: default_grand_central_answer_wait_ms(),
             grand_central_ca_cert_path: None,
             #[cfg(feature = "gateway-api")]
             gateway_api: crate::gateway_api::GatewayApiConfig::default(),

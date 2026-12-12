@@ -48,7 +48,8 @@ use super::{
 use crate::{
     app_context::worker_follower_tests::{
         controller_config, each_side_is_shadowed, gateway_no_controller_answers,
-        proven_from_its_first_lead, shadowed_pair, side_shadows_in, until_one_waits, SIDES,
+        placed_without_controller, proven_from_its_first_lead, shadowed_pair, side_shadows_in,
+        until_one_waits, SIDES,
     },
     config::{RouterConfig, RoutingMode},
     middleware::request_id::OWN_REQUEST_ID,
@@ -554,22 +555,20 @@ async fn a_gateway_under_a_controller_asks_it_for_a_pairs_workers() {
         let (decode, decode_sent) = spawn_recording_stub("{}").await;
         tell_worker(&holder, &store, &prefill, Role::Prefill);
         tell_worker(&holder, &store, &decode, Role::Decode);
-        let (app, router) = gateway_following(address).await;
-        // The controller's own count of this gateway's leases.
+        let mut config = pair_config(Some(address));
+        config.grand_central_answer_wait_ms = 50;
+        let (app, router) = gateway_following_of(config).await;
         let filed_under = gateway_at(control).await;
         let booked = || store.live(filed_under);
         let (alone, alone_sent) = spawn_recording_stub("{}").await;
         hold_here(&router, &alone, WorkerType::Decode);
-        // A stub records every request it is sent: the chat requests alone
-        // are counted.
+        // Count only chats in the worker logs.
         let sent = || {
             let decodes = (chats(&decode_sent), chats(&alone_sent));
             (chats(&prefill_sent), decodes)
         };
 
-        // The controller decides once its own lists hold the pair. Each of
-        // four pairs it places names the decode it was told. A selection
-        // whose answer came late is the gateway's own, and is passed over.
+        // Only the controller's picks count towards the four selections.
         let decided = tokio::time::timeout(WITHIN, async {
             let mut placed = 0;
             while placed < 4 {
@@ -584,13 +583,13 @@ async fn a_gateway_under_a_controller_asks_it_for_a_pairs_workers() {
         });
         decided.await.expect("the controller places the pair");
         assert_eq!(sent(), (0, (0, 0)), "a selection alone sends nothing");
-        // Each pair was let go unsent: the controller hears a release a
-        // side, and its count of this gateway is back at none.
+        // The controller releases both sides of each unsent pair.
         until("the pairs let go to leave the controller's file", || {
             booked() == 0
         })
         .await;
         assert_eq!(one_chat(&router).await, StatusCode::OK);
+        assert_eq!(placed_without_controller(&app, &[]), 0);
         let (prefills, (told, held)) = sent();
         assert_eq!((prefills, told + held), (1, 1));
         // The request's two ends were told: none of its leases stays.
@@ -607,6 +606,7 @@ async fn a_gateway_under_a_controller_asks_it_for_a_pairs_workers() {
         for _ in 0..4 {
             assert_eq!(one_chat(&router).await, StatusCode::OK);
         }
+        assert_eq!(placed_without_controller(&app, &[]), 4);
         let (prefills, (told_after, held_after)) = sent();
         assert_eq!((prefills, told_after + held_after), (5, 5));
         assert!(
@@ -1773,7 +1773,9 @@ async fn a_controllers_pair_asks_its_controller_for_the_decode_again_behind_the_
         let (decode, _) = spawn_recording_stub("{}").await;
         tell_worker(&holder, &store, &prefill, Role::Prefill);
         let decode_row = tell(&holder, &store, facts(&decode, Role::Decode));
-        let (app, router) = gateway_following(address).await;
+        let mut config = pair_config(Some(address));
+        config.grand_central_answer_wait_ms = 50;
+        let (app, router) = gateway_following_of(config).await;
         later_in_force(&app).await;
         let record = ControllersRecord::of(&store, &holder, gateway_at(control).await);
         let read = || (record.on_file(), record.counts(decode_row));
@@ -1801,10 +1803,7 @@ async fn a_controllers_pair_asks_its_controller_for_the_decode_again_behind_the_
             )
         };
 
-        // Four pairs whose call the controller answered with a decode. A
-        // selection whose answer came late is the gateway's own, and a call
-        // that issued nothing leaves its decode as first decided: both are
-        // passed over.
+        // Count four pairs for which the controller answered both calls.
         let kept = tokio::time::timeout(WITHIN, async {
             let mut placed = 0;
             while placed < 4 {
@@ -1835,6 +1834,7 @@ async fn a_controllers_pair_asks_its_controller_for_the_decode_again_behind_the_
         })
         .await;
         assert_eq!(one_chat(&router).await, StatusCode::OK);
+        assert_eq!(placed_without_controller(&app, &[]), 0);
 
         stop.send(()).expect("the controller still serves");
     };

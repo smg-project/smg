@@ -1102,6 +1102,14 @@ class RouterArgs:
             ),
         )
         routing_group.add_argument(
+            f"--{prefix}grand-central-answer-wait-ms",
+            type=int,
+            choices=range(1, 51),
+            metavar="1 to 50",
+            default=RouterArgs.grand_central_answer_wait_ms,
+            help="Milliseconds to wait for the controller's answer before placing locally.",
+        )
+        routing_group.add_argument(
             f"--{prefix}grand-central-ca-cert-path",
             metavar="PATH",
             default=RouterArgs.grand_central_ca_cert_path,

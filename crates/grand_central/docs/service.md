@@ -628,10 +628,10 @@ The `client` feature turns on `follower` and `controller` together.
 - The service's `Explain` call reads a decision the service kept, by the request's ID and the gateway's ID: the name the gateway states.
   The gateway's 404 ends with that name.
 
-- Its regular HTTP router asks the service for a single request's worker: typed, streamed through, a multipart transcription or a realtime session's set-up.
-  Its gRPC routes ask for a first attempt.
-  Each waits 5 ms for the answer.
-  The request's dispatch and its end are reported on the session.
+- Regular HTTP asks for a worker for typed requests, streamed requests, multipart transcriptions and realtime session setup.
+  gRPC asks on the first attempt.
+  Each waits up to `--grand-central-answer-wait-ms` (5 ms by default).
+  The gateway reports dispatch and completion on the session.
 
 - An ask that states a ticket of the service waits for its answer as long as that ticket has left.
 

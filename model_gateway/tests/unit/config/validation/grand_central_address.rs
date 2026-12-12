@@ -217,6 +217,33 @@ mod followed_here {
     }
 }
 
+#[test]
+fn the_controller_answer_wait_reads_back_and_defaults_to_five_when_omitted() {
+    let key = "grand_central_answer_wait_ms";
+    let mut file = serde_json::to_value(under(ADDRESS)).expect("a configuration");
+    assert_eq!(file[key], 5);
+    file.as_object_mut().expect("a map").remove(key);
+    let old: RouterConfig = serde_json::from_value(file.clone()).expect("an older file");
+    assert_eq!(old.grand_central_answer_wait_ms, 5);
+    file[key] = 37.into();
+    let restored: RouterConfig = serde_json::from_value(file).expect("a custom wait");
+    assert_eq!(restored.grand_central_answer_wait_ms, 37);
+    assert_eq!(serde_json::to_value(restored).expect("a map")[key], 37);
+}
+
+#[test]
+fn a_controller_answer_wait_outside_the_range_refuses_startup_even_without_an_address() {
+    for wait in [-1, 0, 51] {
+        let config = RouterConfig {
+            grand_central_answer_wait_ms: wait,
+            ..RouterConfig::default()
+        };
+        let error = config.validate().expect_err("an invalid wait").to_string();
+        assert!(error.contains("grand_central_answer_wait_ms"), "{error}");
+        assert!(error.contains("1 to 50"), "{error}");
+    }
+}
+
 /// The root's path is written with the configuration where it is set and
 /// left out where it is not, and reads back as it was written.
 #[test]

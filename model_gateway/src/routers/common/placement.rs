@@ -1300,7 +1300,11 @@ impl OwnPlacer {
     pub(crate) fn decider(self, policies: &PolicyRegistry) -> Decider {
         if let Some(engine) = self.0 {
             if let Some(under) = policies.controller() {
-                return Decider::Controller(Asking { engine, under });
+                return Decider::Controller(Asking {
+                    engine,
+                    under,
+                    wait: policies.controller_answer_wait(),
+                });
             }
         }
         Decider::Here(self)
@@ -1446,21 +1450,6 @@ fn classic_single(
     classic_over(registry, policies, model_id, &snapshot, pool, wire, inputs)
 }
 
-/// How long a request waits for its controller's decision before the
-/// gateway's own engine decides it: a single request, a pair, and a pair's
-/// decode asked again behind its prefill. The round trip of one ask reads
-/// in tenths of a millisecond, so a controller that answers is heard, and
-/// one that hangs costs a request this much. One constant, and no option.
-///
-/// Two requests are exceptions, by the crate's asking call
-/// ([`InProcess::place_asked_overriding`]). The ask of a request that
-/// states its controller's ticket waits as long as the ticket has left,
-/// and with no answer the request keeps the ticket. A first ask of a band
-/// that the gateway's own spec holds takes a ticket of the gateway's own
-/// where no answer comes. The route of either waits on its ticket and
-/// asks again ([`turn`]).
-pub(crate) const CONTROLLER_WAIT: Duration = Duration::from_millis(5);
-
 /// Who decides a request a route is about to place, a single request or a
 /// pair ([`OwnPlacer::decider`]).
 pub(crate) enum Decider {
@@ -1486,14 +1475,14 @@ pub(crate) enum Decider {
 /// no answer comes, and the gateway's side of the controller. The route
 /// keeps it until the answer is placed: the ask borrows it. A request
 /// that waits on a ticket is not decided by that engine: with no answer
-/// it keeps its ticket, or takes one of the gateway's own
-/// ([`CONTROLLER_WAIT`]). The registry's
+/// it keeps its ticket or takes one of the gateway's own. The registry's
 /// cell is emptied at the gateway's leave
 /// ([`PolicyRegistry::controller`]), and a request that asks then
 /// still asks and reports over the link it holds here.
 pub(crate) struct Asking {
     engine: &'static InProcess,
     under: Arc<UnderController>,
+    wait: Duration,
 }
 
 impl Asking {
@@ -1536,10 +1525,7 @@ impl Asking {
         stated: Stated,
     ) -> Ask<'_> {
         let snapshot = registry.get_routing_snapshot(model_id);
-        let (engine, under) = (self.engine, &*self.under);
-        single_ask::<true>(
-            engine, under, model_id, &snapshot, pool, None, inputs, stated,
-        )
+        single_ask::<true>(self, model_id, &snapshot, pool, None, inputs, stated)
     }
 
     /// [`Self::ask`] over `pool` of a snapshot the caller read something
@@ -1555,10 +1541,7 @@ impl Asking {
         inputs: &PlacementInputs<'_>,
         stated: Stated,
     ) -> Ask<'_> {
-        let (engine, under) = (self.engine, &*self.under);
-        single_ask::<false>(
-            engine, under, model_id, snapshot, pool, wire, inputs, stated,
-        )
+        single_ask::<false>(self, model_id, snapshot, pool, wire, inputs, stated)
     }
 
     /// The gateway's own placer by the engine this asking holds: the
@@ -1634,13 +1617,8 @@ pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
 /// gateway's ring gives them. The document's word is one word, read with
 /// no counted reference of it ([`InProcess::needs_ring`]). No ring crosses
 /// in a frame, and the model's own is read where the answer is placed.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the placement's own arguments, the engine and the controller's side it asks through"
-)]
 fn single_ask<'k, const REALTIME: bool>(
-    engine: &'static InProcess,
-    under: &'k UnderController,
+    asking: &'k Asking,
     model_id: &str,
     snapshot: &ModelWorkerSnapshot,
     pool: RoutingPool,
@@ -1648,6 +1626,7 @@ fn single_ask<'k, const REALTIME: bool>(
     inputs: &PlacementInputs<'_>,
     stated: Stated,
 ) -> Ask<'k> {
+    let (engine, under) = (asking.engine, &*asking.under);
     let lent = snapshot.lent(pool);
     let named = named_profile(engine, inputs.headers);
     let keyed = engine.needs_ring(&[Phase::Single]);
@@ -1655,7 +1634,7 @@ fn single_ask<'k, const REALTIME: bool>(
     // model's first requests are lent: the ask reads places and no worker.
     let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
     let asks = |request: &mut PlaceRequest<'_>| {
-        engine.place_asked_overriding(&under.link, &under.objects, request, named, CONTROLLER_WAIT)
+        engine.place_asked_overriding(&under.link, &under.objects, request, named, asking.wait)
     };
     // The ask's frame states the issued id, and its answer is no placed
     // one yet: nothing is put on it here.
@@ -3192,9 +3171,8 @@ pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send 
 /// gateway's own engine decides over the same lists, inside the crate's
 /// one placing call ([`InProcess::place_by`]): no second fallback stands
 /// here. A pair that waits on a ticket is not decided so: with no answer
-/// it keeps its ticket, or takes one of the gateway's own
-/// ([`CONTROLLER_WAIT`]). A controller's pair is counted under the profile
-/// `controller` on both sides.
+/// it keeps its ticket or takes one of the gateway's own. Both sides of a
+/// controller's pair count under the profile `controller`.
 ///
 /// Under a document that picks the decode with its prefill, the decode
 /// of a controller's pair does not stand chosen, and a route's ask behind
@@ -3254,11 +3232,10 @@ impl Asking {
     /// The first half of a pair's placement for a route under a controller:
     /// the controller is asked for both workers at once, over `pairs` as
     /// the index stands now, and the wait that is answered holds nothing of
-    /// the request ([`InProcess::place_asked_overriding`]). The frame states
-    /// the profile the request names, where it names one
-    /// ([`named_profile`]). The route waits, [`CONTROLLER_WAIT`] at most,
-    /// and hands the answer to its own selection ([`select_pair`]). A pair
-    /// that states its ticket waits as long as the ticket has left.
+    /// the request ([`InProcess::place_asked_overriding`]). The frame includes
+    /// the profile if the request names one. The route waits up to the
+    /// configured time and passes the answer to `select_pair`. A pair
+    /// with a ticket waits for the time left on that ticket.
     ///
     /// It answers `None`, and nothing of the request is stated, for a pair
     /// the index cannot pair at all: the route's own placement refuses it
@@ -3320,7 +3297,7 @@ impl Asking {
             encode,
             |request| {
                 let (link, objects) = (&under.link, &under.objects);
-                engine.place_asked_overriding(link, objects, request, profile, CONTROLLER_WAIT)
+                engine.place_asked_overriding(link, objects, request, profile, self.wait)
             },
             // The ask's frame states the issued id: its answer is placed later.
             no_id,
@@ -4538,8 +4515,8 @@ impl Asking {
     /// controller calls where a gateway under none calls [`decode_again`].
     /// `decode` is the pair's decode as [`select_pair`] answered it, and
     /// `call` states the request again for the call's frame
-    /// ([`PlacementSide::decode_asked`]). The route waits for the answer,
-    /// [`CONTROLLER_WAIT`] at most, and hands it to the second half
+    /// ([`PlacementSide::decode_asked`]). The route waits up to the configured
+    /// time for the answer and hands it to the second half
     /// ([`Self::decode_placed`]).
     ///
     /// It answers `None`, and states nothing, for a decode that is owed no
@@ -4563,7 +4540,7 @@ impl Asking {
         let (engine, under) = (self.engine, &*self.under);
         let ask = decode.decode_asked(|side, stated| {
             call.stated_again(engine, None, stated, |request| {
-                side.decode_asked(&under.objects, request, CONTROLLER_WAIT)
+                side.decode_asked(&under.objects, request, self.wait)
             })
         })?;
         Some(Box::pin(async move { AskedDecode(ask.await) }))

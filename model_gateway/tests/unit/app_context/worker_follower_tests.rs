@@ -1872,6 +1872,27 @@ async fn the_controller_places(app: &AppContext) {
         .unwrap_or_else(|_| panic!("timed out waiting for a placement of the controller's"));
 }
 
+pub(crate) fn placed_without_controller(app: &AppContext, labels: &[&str]) -> u64 {
+    let mut page = String::new();
+    let engine = app.policy_registry.engine().expect("the gateway's engine");
+    engine.render_series(&mut page);
+    counted_in(&page, "smg_policy_placed_without_controller_total{", labels)
+}
+
+/// Awaits `ask` and asserts it took at least the `ms` answer wait. The
+/// clock cannot be paused here: the gateway's spec reader holds a blocking
+/// task for its whole life, and a paused clock never advances past one.
+pub(crate) async fn after_answer_wait<F: std::future::Future>(ms: u64, ask: F) -> F::Output {
+    let began = Instant::now();
+    let answer = ask.await;
+    let waited = began.elapsed();
+    assert!(
+        waited >= Duration::from_millis(ms),
+        "expected a {ms} ms answer wait, got {waited:?}"
+    );
+    answer
+}
+
 /// A gateway under a controller asks it for a single request's worker. The
 /// controller's decision places the request on the gateway's own object of
 /// the worker, and the request through the regular HTTP router is answered
@@ -1907,13 +1928,18 @@ async fn a_gateway_under_a_controller_asks_it_for_a_single_requests_worker() {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let (url, sent) = counting_worker().await;
         tell(&store, &holder, &url, Role::Single, MODEL);
-        let app = gateway_following(address, &url).await;
+        let config = RouterConfig {
+            grand_central_answer_wait_ms: 50,
+            ..RouterConfig::default()
+        };
+        let app = gateway_of(config, address, &url).await;
         let router = Router::new(&app).await.expect("the HTTP router");
 
         // The controller decides, and the worker it names answers.
         the_controller_places(&app).await;
         assert_eq!(generate(&router).await, StatusCode::OK);
         assert_eq!(sent.load(Ordering::SeqCst), 1);
+        assert_eq!(placed_without_controller(&app, &[]), 0);
 
         // The controller stops: the session ends, and the gateway decides
         // by itself over the list it followed. With no session it tells
@@ -1924,6 +1950,7 @@ async fn a_gateway_under_a_controller_asks_it_for_a_single_requests_worker() {
         assert!(!decided.by_controller && !decided.tells_end);
         assert_eq!(generate(&router).await, StatusCode::OK);
         assert_eq!(sent.load(Ordering::SeqCst), 2);
+        assert_eq!(placed_without_controller(&app, &[]), 1);
     };
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("the controller stops clean");
@@ -4763,108 +4790,44 @@ async fn a_routing_key_has_one_worker_under_a_controller_and_in_the_gateways_own
     served.expect("the controller stops clean");
 }
 
-/// A controller that hangs costs a request the wait and no more: the ask
-/// goes out over a session that stands, no answer comes, and at the wait's
-/// end the gateway's own engine decides. The controller is served on a
-/// thread of its own, which the case holds still while it asks.
-///
-/// A transcription waits the same wait, and is placed over the model's
-/// list as it stands behind it. Inside the wait the model's one worker
-/// leaves the gateway's registry: the request is answered as one of a
-/// model nobody serves, and the worker is sent nothing. A list read ahead
-/// of the wait would still hold the worker.
 #[tokio::test]
-async fn a_request_waits_the_wait_for_a_controller_that_hangs_and_is_decided_here() {
-    let file = tempfile::NamedTempFile::new().expect("a spec file");
-    std::fs::write(file.path(), PUSHED[1]).expect("the spec is written");
-    let path = file.path().to_owned();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the controller's runtime");
-    let its_thread = runtime.handle().clone();
-    let (bound, told) = oneshot::channel();
-    let (stop, stopped) = oneshot::channel::<()>();
-    let serving = std::thread::spawn(move || {
-        runtime.block_on(async {
-            let mut controller = Controller::bind(controller_config())
-                .await
-                .expect("the controller binds");
-            controller
-                .identity_as_told("gateway")
-                .expect("a listener of the configuration");
-            controller
-                .spec_file(path)
-                .await
-                .expect("the controller takes the file's spec");
-            let address = controller
-                .addresses()
-                .of(Scope::Gateway)
-                .expect("the gateway scope is mounted");
-            let parts = (
-                address,
-                controller.readiness(),
-                controller.store(),
-                controller.workers(),
-            );
-            assert!(
-                bound.send(parts).is_ok(),
-                "the case waits for the controller"
-            );
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
-            served.await.expect("the controller stops clean");
-        });
-    });
-    let (address, mut readiness, store, holder) = told.await.expect("the controller is bound");
-    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+async fn a_late_controller_answer_counts_once_when_the_gateway_sends_the_request() {
+    let served = Apart::serving(PUSHED[1].as_bytes().to_vec()).await;
     let (url, sent) = counting_worker().await;
-    tell(&store, &holder, &url, Role::Single, MODEL);
-    let app = gateway_following(address, &url).await;
+    tell(&served.store, &served.holder, &url, Role::Single, MODEL);
+    let config = RouterConfig {
+        grand_central_answer_wait_ms: 37,
+        ..RouterConfig::default()
+    };
+    let app = gateway_of(config, served.address, &url).await;
     let router = Router::new(&app).await.expect("the HTTP router");
     the_controller_places(&app).await;
 
-    // The controller's one thread is held still: its session stands, and
-    // it answers nothing until the case lets it go.
-    let (held, holding) = oneshot::channel::<()>();
-    let (let_go, gone) = mpsc::channel::<()>();
-    drop(its_thread.spawn(async move {
-        assert!(held.send(()).is_ok(), "the case waits for the hold");
-        let _ = gone.recv();
-    }));
-    holding.await.expect("the controller's thread is held");
+    let let_go = served.held().await;
     assert!(link(&app).stands());
-    let began = Instant::now();
-    let decided = placing(&app).await;
+    let decided = after_answer_wait(37, placing(&app)).await;
     assert!(!decided.by_controller);
-    assert!(began.elapsed() >= placement::CONTROLLER_WAIT);
-    // Decided here behind an ask over a session that stands: the request
-    // tells the controller its end.
     assert!(decided.tells_end);
+    assert_eq!(placed_without_controller(&app, &[]), 0, "no send yet");
     assert_eq!(generate(&router).await, StatusCode::OK);
     assert_eq!(sent.load(Ordering::SeqCst), 1);
+    assert_eq!(placed_without_controller(&app, &["reason=\"late\""]), 1);
 
-    // Held still yet: a transcription asks and waits. One poll takes its
-    // route to the wait, and the worker leaves the registry inside it. The
-    // time shows the order: a pool that is empty ahead of the ask is
-    // refused unasked, at once.
-    let began = Instant::now();
-    let mut transcription = Box::pin(transcribe(&router));
-    assert!(futures::poll!(transcription.as_mut()).is_pending());
-    let left = app.worker_registry.remove_by_url(&url);
-    assert!(left.is_some(), "the worker stood in the registry");
-    assert_eq!(transcription.await, StatusCode::NOT_FOUND);
-    assert!(began.elapsed() >= placement::CONTROLLER_WAIT);
+    // A transcription reads the worker list again after the wait.
+    let status = after_answer_wait(37, async {
+        let mut transcription = Box::pin(transcribe(&router));
+        assert!(futures::poll!(transcription.as_mut()).is_pending());
+        let left = app.worker_registry.remove_by_url(&url);
+        assert!(left.is_some(), "the worker stood in the registry");
+        transcription.await
+    })
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(sent.load(Ordering::SeqCst), 1);
+    assert_eq!(placed_without_controller(&app, &[]), 1);
 
     let_go.send(()).expect("the controller's thread waits");
-    stop.send(()).expect("the controller still serves");
-    // Joined off this thread: the gateway's side of the session's end runs
-    // here.
-    let joined = tokio::task::spawn_blocking(move || serving.join());
-    let ended = joined.await.expect("the join is waited for");
-    ended.expect("the controller's thread ends");
+    served.stopped().await;
 }
 
 /// The settings of a gateway of round robin that pairs by `pairing`: of

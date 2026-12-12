@@ -2,8 +2,48 @@ package smg
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 )
+
+func TestGrandCentralAnswerWaitRejectsOutOfRangeValues(t *testing.T) {
+	for _, wait := range []int{-1, 0, 51} {
+		config := ClientConfig{
+			Endpoint:                 "grpc://localhost:20000",
+			TokenizerPath:            "/path/to/tokenizer",
+			GrandCentralAnswerWaitMs: &wait,
+		}
+		if _, err := NewClient(config); err == nil || !strings.Contains(err.Error(), "1 to 50") {
+			t.Errorf("wait %d: expected the allowed range, got %v", wait, err)
+		}
+	}
+}
+
+func TestGrandCentralAnswerWaitIsOmittedUnlessSet(t *testing.T) {
+	zero, low, high := 0, 1, 50
+	for _, tc := range []struct {
+		wait *int
+		want string
+	}{
+		{nil, ""},
+		{&zero, "0"},
+		{&low, "1"},
+		{&high, "50"},
+	} {
+		data, err := json.Marshal(ClientConfig{GrandCentralAnswerWaitMs: tc.wait})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(fields["grand_central_answer_wait_ms"]); got != tc.want {
+			t.Errorf("grand_central_answer_wait_ms = %q, want %q", got, tc.want)
+		}
+	}
+}
 
 // TestClientConfig tests ClientConfig validation
 func TestClientConfig(t *testing.T) {

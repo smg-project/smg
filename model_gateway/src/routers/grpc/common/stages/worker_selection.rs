@@ -274,9 +274,8 @@ impl WorkerSelectionStage {
     /// which can outlast the bound, and after a regular request's wait for
     /// its controller's answer, which is cut at the bound
     /// ([`Self::admit_within_budget`]) and can land right at it. An encode
-    /// request's wait for its controller's answer, `CONTROLLER_WAIT` at
-    /// most, stands inside the prefill admission: under its budget, and
-    /// ahead of this second check. An ask that states its controller's
+    /// request waits for its controller within the prefill admission budget,
+    /// before this second check. An ask that states its controller's
     /// ticket waits as long as the ticket has left, and that wait is held
     /// to the bound as any ask's is: a ticket's time on its turn alone is
     /// no part of it ([`held_turn`]). Terminal for the retry layer, like
@@ -4028,10 +4027,9 @@ impl WorkerSelectionStage {
     /// holds. A controller's shed is the request's answer: no classic line
     /// names a gap behind it and no ask goes out once more. Its queue holds
     /// the request, as a ticket does that the request keeps or takes where
-    /// no answer came (the placement's `CONTROLLER_WAIT`): the stage waits
-    /// for the turn and asks the controller again with the ticket. The ask
-    /// the classic lines make once more is the gateway's own engine's
-    /// always: a controller is asked once at each round of a request.
+    /// no answer came. The stage waits for the turn and asks the controller
+    /// again with the ticket. The controller is asked once per round.
+    /// The gateway's own engine handles any further pick in that round.
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
@@ -7090,7 +7088,8 @@ mod tests {
             let apart = Apart::serving(PUSHED[1].as_bytes().to_vec()).await;
             tell(&apart.holder, &apart.store);
             let app = gateway_following(apart.address, url).await;
-            let stage = stage_of(&app).with_queue_timeout(placement::CONTROLLER_WAIT / 2);
+            let wait = app.policy_registry.controller_answer_wait();
+            let stage = stage_of(&app).with_queue_timeout(wait / 2);
 
             // The controller's one thread is held still: its session
             // stands, and it answers nothing until the case lets it go.
@@ -7109,7 +7108,7 @@ mod tests {
                         .await
                         .expect_err("a request held past the queue bound is refused");
                     assert!(ctx.state.workers.is_none());
-                    if began.elapsed() >= placement::CONTROLLER_WAIT / 4 {
+                    if began.elapsed() >= wait / 4 {
                         break refused;
                     }
                 }
@@ -7831,14 +7830,8 @@ mod tests {
         /// up, so that engine judges the pair no time: not as the pair
         /// arrives, and not at the queue's head.
         ///
-        /// The gateway waits [`placement::CONTROLLER_WAIT`] for an answer,
-        /// and no case holds a served controller to that. An answer that
-        /// comes behind the wait leaves its pair to the gateway's own
-        /// engine from the start, which judges it once: the case below
-        /// holds that. On the gateway only this count tells such a round,
-        /// and it is no fault here, as it is none for the first pair. The
-        /// case takes rounds until one answer came in time, and it holds
-        /// that round: it fails where no round reads no judgment.
+        /// A late answer leaves the pair to the gateway's engine. Repeat
+        /// until the controller answers in time and the engine makes no decision.
         #[tokio::test]
         async fn a_controllers_answer_for_a_grpc_pair_behind_a_full_prefill_is_given_up() {
             const PAIR: [&str; 2] = ["grpc://127.0.0.1:8407", "grpc://127.0.0.1:8408"];
@@ -8257,12 +8250,13 @@ mod tests {
             tell_pair(&store, &holder, PAIR);
             let app = gateway_following_a_pair(address, PAIR).await;
             pair_spec_in_force(&app).await;
+            let wait = app.policy_registry.controller_answer_wait();
             let stage = pd_stage(
                 Arc::clone(&app.worker_registry),
                 Arc::clone(&app.policy_registry),
                 Arc::new(PrefillAdmission::new(1, 0, Duration::from_secs(1))),
             )
-            .with_queue_timeout(placement::CONTROLLER_WAIT / 2);
+            .with_queue_timeout(wait / 2);
             let pool = app
                 .worker_registry
                 .get_routing_pool(MODEL, RoutingPool::GrpcPrefill);
@@ -8293,7 +8287,7 @@ mod tests {
                     assert!(ctx.state.workers.is_none());
                     assert!(ctx.state.pd_prefill_guard.is_none());
                     assert_eq!(prefill.load(), 0);
-                    if began.elapsed() >= placement::CONTROLLER_WAIT / 4 {
+                    if began.elapsed() >= wait / 4 {
                         break refused;
                     }
                 }

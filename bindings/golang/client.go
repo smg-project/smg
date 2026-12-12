@@ -67,6 +67,9 @@ type ClientConfig struct {
 	// Timeouts configures timeout values for various operations.
 	// If nil, default values will be used.
 	Timeouts *Timeouts
+
+	// GrandCentralAnswerWaitMs is the gateway wait in JSON (1 to 50 ms). Nil omits the setting.
+	GrandCentralAnswerWaitMs *int `json:"grand_central_answer_wait_ms,omitempty"`
 }
 
 // ChannelBufferSizes configures buffer sizes for internal channels.
@@ -111,6 +114,9 @@ func NewClient(config ClientConfig) (*Client, error) {
 	}
 	if config.TokenizerPath == "" {
 		return nil, errors.New("tokenizer path is required")
+	}
+	if wait := config.GrandCentralAnswerWaitMs; wait != nil && (*wait < 1 || *wait > 50) {
+		return nil, fmt.Errorf("grand_central_answer_wait_ms must be 1 to 50 milliseconds, got %d", *wait)
 	}
 
 	bufferSizes := defaultChannelBufferSizes()
