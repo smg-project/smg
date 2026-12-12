@@ -2,6 +2,7 @@
 //! that yields, the key's mark, a claim followed, and a pin at the rule's cap.
 
 use super::*;
+use crate::engine::view::LoadRow;
 
 /// A profile that places by the session key keeps a keyed request on
 /// its key's worker over the veto, where the binding steers: the owner
@@ -318,6 +319,30 @@ fn a_pin_over_its_thresholds_yields_and_the_rings_worker_takes_the_key() {
         ring[0],
         "the pin yields and the ring's worker takes the key"
     );
+}
+
+/// A pin's busy test is the overload bit, not the report: a fresh report
+/// of 9 queued and KV at 0.9 moves no session while the bit is clear.
+#[test]
+fn a_pin_stays_on_a_worker_whose_report_is_over_the_thresholds() {
+    let engine = ring_under_a_rule(Assignment::Delegate);
+    let mut pool = [free(0, 4), free(1, 4), free(2, 4), free(3, 4)];
+    let ring = ring_order(&engine_of("consistent_hashing", false), &keyed("k1"), &pool);
+    let (owner, next) = (ring[0] as usize, ring[1] as usize);
+    pool[owner].health.healthy = false;
+    assert_eq!(dispatched(&engine, &pool, 1_000), ring[1], "the pin");
+    pool[owner].health.healthy = true;
+    pool[next].load = Some(LoadRow {
+        running: 1,
+        queued: 9,
+        kv_usage_permille: 900,
+        active_kv_permille: 900,
+        ..LoadRow::default()
+    });
+    pool[next].load_sampled_at_micros = 2_000;
+    assert_eq!(dispatched(&engine, &pool, 2_000), ring[1], "the report");
+    pool[next].health.overloaded = true;
+    assert_eq!(dispatched(&engine, &pool, 2_500), ring[0], "the bit");
 }
 
 /// A pool over on every worker keeps no pin standing: the pin's test
