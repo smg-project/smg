@@ -3907,7 +3907,8 @@ impl MemoryStore {
     /// # Panics
     ///
     /// Where a lease is on file: its file would go with it, and the count
-    /// it books would stay booked for good.
+    /// it books would stay booked for good. In a debug build, where
+    /// `deciders` is over [`crate::engine::DecisionSlot::COUNT`].
     #[must_use]
     pub fn with_decision_slots(mut self, deciders: usize) -> Self {
         // Every file is read under its own turn.

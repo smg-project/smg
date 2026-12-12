@@ -397,6 +397,30 @@ impl Follow {
         }
     }
 
+    /// In a debug build, stops where [`Self::under`] or [`Self::stated`] is not the count of
+    /// the held workers by id or by the model each stated when taken ([`Held::first`]).
+    fn debug_assert_counts(&self) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let mut under = FxHashMap::default();
+        let mut stated = FxHashMap::default();
+        for held in self.workers.values() {
+            *under.entry(held.id).or_insert(0) += 1;
+            if let Some(model) = &held.first {
+                *stated.entry(model.clone()).or_insert(0) += 1;
+            }
+        }
+        debug_assert_eq!(
+            self.under, under,
+            "the count under each id is the held workers with that id"
+        );
+        debug_assert_eq!(
+            self.stated, stated,
+            "the count of each model is the held workers that stated it"
+        );
+    }
+
     /// How many events wait on the subscription, the dropped ones counted.
     fn waiting(&self) -> usize {
         self.events.as_ref().map_or(0, Receiver::len)
@@ -721,6 +745,7 @@ impl InProcess {
             Err(RecvError::Closed) => return false,
         }
         self.names_left(follow);
+        follow.debug_assert_counts();
         // A host that states ids may have stated one of the event's worker
         // and taken it back before the ask: the read owed here ends with
         // the current ids.
@@ -891,6 +916,7 @@ impl InProcess {
             self.stands(follow, object, &worker, id, false);
         }
         self.names_left(follow);
+        follow.debug_assert_counts();
         let standing: Vec<WorkerId> = follow.under.keys().copied().collect();
         self.tell(&Membership::Snapshot(&standing));
     }

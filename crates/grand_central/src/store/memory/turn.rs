@@ -615,6 +615,11 @@ impl Files {
     /// One file per decider, each over the leases `leases` makes: a host
     /// names [`DecisionSlot::COUNT`] deciders at most. The fault count carries over.
     pub(super) fn of(deciders: usize, before: &Self, leases: impl Fn() -> Leases) -> Self {
+        debug_assert!(
+            deciders <= DecisionSlot::COUNT,
+            "a host names {} deciders at most, not {deciders}",
+            DecisionSlot::COUNT
+        );
         let names = 0..=u8::MAX;
         let files = names
             .take(deciders.max(1))
