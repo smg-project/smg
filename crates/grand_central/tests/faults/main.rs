@@ -22,3 +22,4 @@ mod replicas;
 mod bed;
 mod leader_killed;
 mod load;
+mod worker_churn;

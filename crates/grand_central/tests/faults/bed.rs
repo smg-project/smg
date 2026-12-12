@@ -1,28 +1,48 @@
 //! The processes of a fault case, each ended when it is dropped.
 
 use std::{
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     fs::File,
     future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use axum::{
+    body::Bytes,
+    http::{header::CONTENT_TYPE, HeaderMap, StatusCode, Uri},
+    routing::{get, post},
+    Router,
+};
 use openai_protocol::worker::RuntimeType;
-use smg_grand_central::service::{
-    elector::ElectionSettings,
-    proto::{
-        self, grand_central_client::GrandCentralClient, register_worker_request::Mode,
-        worker_event::Event,
+use parking_lot::Mutex;
+use prost_types::Timestamp;
+use serde_json::{json, Value};
+use smg_grand_central::{
+    engine::fingerprint,
+    service::{
+        elector::ElectionSettings,
+        proto::{
+            self, explain_request::Key, grand_central_client::GrandCentralClient,
+            register_worker_request::Mode, snapshot_request::Slice,
+            worker_event::Event as WorkerEvent,
+        },
     },
 };
+use smg_worker::connection::client_factory::worker_client_builder;
+use tokio::{net::TcpListener as Listener, sync::oneshot, task::JoinSet};
 use tonic::{metadata::AsciiMetadataValue, transport::Channel, Request};
 
 use crate::{
     load::MODEL,
-    net::http_get,
+    net::{http_get, loopback},
     pair,
     replicas::{lease_dir, Lease, Record, Replica, ROOM},
 };
@@ -123,7 +143,7 @@ impl Process {
         &mut self,
         addr: SocketAddr,
         path: &str,
-        ready: impl Fn(u16, &str) -> bool,
+        mut ready: impl FnMut(u16, &str) -> bool,
     ) -> Result<(), String> {
         let started = Instant::now();
         loop {
@@ -180,6 +200,7 @@ where
 
 /// An HTTP worker that holds each request for a fixed time.
 pub struct MockWorker {
+    addr: SocketAddr,
     url: String,
     admin: SocketAddr,
     name_on_admin: String,
@@ -192,53 +213,80 @@ impl MockWorker {
     /// only once bound: a process on a taken port is not taken for it.
     pub async fn start(programs: &Programs, hold: Duration, log: &Path) -> Result<Self, String> {
         on_free_ports(|| async {
-            let (port, admin_port) = (free_port()?, free_port()?);
-            let mut command = Command::new(&programs.mock_worker);
-            command
-                .args(["--host", "127.0.0.1"])
-                .args(["--http-base-port", &port.to_string(), "--http-count", "1"])
-                .args(["--admin-port", &admin_port.to_string()])
-                .args(["--gen-ms", &hold.as_millis().to_string()]);
-            let mut process = Process::spawn(command, log)?;
-            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            let admin = SocketAddr::from((Ipv4Addr::LOCALHOST, admin_port));
-            let name_on_admin = format!("http:{port}");
-            let named = format!("\"{name_on_admin}\"");
-            process
-                .until(admin, "/admin/fleet", |status, body| {
-                    status == 200 && body.contains(&named)
-                })
-                .await?;
-            process
-                .until(addr, "/health", |status, _| status == 200)
-                .await?;
-            Ok(Self {
-                url: format!("http://{addr}"),
-                admin,
-                name_on_admin,
-                hold,
-                _process: process,
-            })
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()?));
+            let admin = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()?));
+            Self::start_at(programs, hold, addr, admin, log).await
         })
         .await
+    }
+
+    async fn start_at(
+        programs: &Programs,
+        hold: Duration,
+        addr: SocketAddr,
+        admin: SocketAddr,
+        log: &Path,
+    ) -> Result<Self, String> {
+        let mut command = Command::new(&programs.mock_worker);
+        command
+            .args(["--host", "127.0.0.1"])
+            .args([
+                "--http-base-port",
+                &addr.port().to_string(),
+                "--http-count",
+                "1",
+            ])
+            .args(["--admin-port", &admin.port().to_string()])
+            .args(["--gen-ms", &hold.as_millis().to_string()]);
+        let mut process = Process::spawn(command, log)?;
+        let name_on_admin = format!("http:{}", addr.port());
+        let named = format!("\"{name_on_admin}\"");
+        process
+            .until(admin, "/admin/fleet", |status, body| {
+                status == 200 && body.contains(&named)
+            })
+            .await?;
+        process
+            .until(addr, "/health", |status, _| status == 200)
+            .await?;
+        Ok(Self {
+            addr,
+            url: format!("http://{addr}"),
+            admin,
+            name_on_admin,
+            hold,
+            _process: process,
+        })
     }
 
     pub fn url(&self) -> &str {
         &self.url
     }
 
-    /// When each request reached the worker, by its receipts.
-    pub async fn arrivals(&self) -> Result<Arrivals, String> {
+    async fn records(&self) -> Result<Vec<Value>, String> {
         let path = format!("/admin/received/{}", self.name_on_admin);
         let (status, body) = http_get(self.admin, &path).await?;
         if status != 200 {
             return Err(format!("{path} answered {status}: {body}"));
         }
-        let page: serde_json::Value =
-            serde_json::from_str(&body).map_err(|error| format!("{path}: {error}"))?;
-        let at = page["records"]
-            .as_array()
-            .ok_or_else(|| format!("{path} lists no records: {body}"))?
+        #[derive(serde::Deserialize)]
+        struct Page {
+            records: Vec<Value>,
+        }
+        serde_json::from_str::<Page>(&body)
+            .map(|page| page.records)
+            .map_err(|error| format!("{path}: {error}"))
+    }
+
+    async fn receipts(&self, registered_micros: Option<i64>) -> Result<Vec<usize>, String> {
+        let registered = registered_micros.ok_or("worker has no registration")?;
+        request_ids(&self.records().await?, registered)
+    }
+
+    /// When each request reached the worker, by its receipts.
+    pub async fn arrivals(&self) -> Result<Arrivals, String> {
+        let records = self.records().await?;
+        let at = records
             .iter()
             .map(|receipt| {
                 receipt["arrived_unix_ns"]
@@ -252,6 +300,26 @@ impl MockWorker {
             hold: self.hold,
         })
     }
+}
+
+fn request_ids(records: &[Value], registered_micros: i64) -> Result<Vec<usize>, String> {
+    records
+        .iter()
+        .map(|receipt| {
+            let arrived = receipt["arrived_unix_ns"]
+                .as_i64()
+                .ok_or_else(|| format!("an undated request: {receipt}"))?;
+            if arrived / 1_000 < registered_micros {
+                return Err(format!(
+                    "request before registration at {registered_micros}: {receipt}"
+                ));
+            }
+            receipt["x_request_id"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| format!("an unnumbered request: {receipt}"))
+        })
+        .collect()
 }
 
 /// The requests that reached one worker, each held there for `hold`.
@@ -288,6 +356,481 @@ impl Arrivals {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Event {
+    Arrive(usize),
+    Answer(usize),
+    Failed(usize, String),
+    Overload,
+    Change,
+    Listed(usize),
+    Left(usize),
+}
+
+#[derive(Clone, Copy)]
+pub enum Receipt {
+    FirstSince(usize),
+    Held(usize),
+}
+
+pub trait LoadClient {
+    fn gateway(&self, request: usize) -> &str;
+    fn received(&self, request: usize, worker: &str) -> bool;
+}
+
+#[derive(Default)]
+pub struct History {
+    events: Vec<Event>,
+    paused: Option<HashMap<usize, oneshot::Sender<()>>>,
+}
+
+impl History {
+    pub fn request_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.events.iter().filter_map(|event| match event {
+            Event::Arrive(id) => Some(*id),
+            _ => None,
+        })
+    }
+
+    fn running(&self) -> usize {
+        self.events.iter().fold(0, |count, event| match event {
+            Event::Arrive(_) => count + 1,
+            Event::Answer(_) | Event::Failed(..) => count - 1,
+            _ => count,
+        })
+    }
+
+    fn pending(&self) -> Result<usize, String> {
+        for event in &self.events {
+            if let Event::Failed(id, cause) = event {
+                return Err(format!("request {id} failed: {cause}"));
+            }
+        }
+        Ok(self.running())
+    }
+
+    // Returning a body frees the worker slot. Only the client can confirm delivery.
+    fn settled(
+        &self,
+        held: Option<usize>,
+        received: impl Fn(usize) -> bool,
+    ) -> Result<bool, String> {
+        let missing = self.request_ids().filter(|&id| !received(id));
+        Ok(self.pending()? == usize::from(held.is_some()) && missing.eq(held))
+    }
+
+    fn arrive(&mut self, id: usize) -> Option<oneshot::Receiver<()>> {
+        self.events.push(Event::Arrive(id));
+        let paused = self.paused.as_mut()?;
+        let (release, wait) = oneshot::channel();
+        paused.insert(id, release);
+        Some(wait)
+    }
+
+    fn pause(&mut self) {
+        self.paused = Some(HashMap::new());
+    }
+
+    fn accepts(&self, id: usize, receipt: Receipt) -> bool {
+        match receipt {
+            Receipt::FirstSince(first) => id >= first,
+            Receipt::Held(_) => self
+                .paused
+                .as_ref()
+                .is_some_and(|held| held.contains_key(&id)),
+        }
+    }
+
+    fn take_held(&mut self, id: usize) -> Result<oneshot::Sender<()>, String> {
+        self.pending()?;
+        self.paused
+            .as_mut()
+            .and_then(|held| held.remove(&id))
+            .ok_or_else(|| format!("no answer held for request {id}"))
+    }
+
+    fn release(&mut self, id: usize) -> Result<(), String> {
+        self.take_held(id)?
+            .send(())
+            .map_err(|()| format!("request {id} ended while its answer was held"))
+    }
+
+    fn release_except(&mut self, last: usize) -> Result<oneshot::Sender<()>, String> {
+        let last = self.take_held(last)?;
+        for (id, release) in self.paused.take().expect("answers held across departure") {
+            release
+                .send(())
+                .map_err(|()| format!("request {id} ended while its answer was held"))?;
+        }
+        Ok(last)
+    }
+
+    // The controller limit holds from the first request to the last answer.
+    // Only the overload before we pause replies can prove the load filled a worker.
+    pub fn peaks(&self, local: &HashSet<usize>) -> Result<(usize, usize), String> {
+        let mut held = HashSet::new();
+        let mut departed = false;
+        let mut needs_pick = None;
+        let mut measuring = false;
+        let mut peaks = (0, 0);
+        for event in &self.events {
+            match *event {
+                Event::Overload => {
+                    measuring = true;
+                    peaks.0 = held.difference(local).count();
+                }
+                Event::Change => measuring = false,
+                Event::Listed(next) => needs_pick = Some(next),
+                Event::Left(request) => {
+                    if !held.contains(&request) || local.contains(&request) {
+                        return Err(format!(
+                            "controller request {request} did not span deregistration"
+                        ));
+                    }
+                    departed = true;
+                }
+                Event::Arrive(id) => {
+                    let controller = !local.contains(&id);
+                    if departed && held.is_empty() {
+                        return Err(format!("request {id} arrived after the worker emptied"));
+                    }
+                    if departed && controller {
+                        return Err(format!(
+                            "controller request {id} arrived after deregistration"
+                        ));
+                    }
+                    if controller && needs_pick.is_some_and(|next| id >= next) {
+                        needs_pick = None;
+                    }
+                    held.insert(id);
+                    let running = held.difference(local).count();
+                    if measuring {
+                        peaks.0 = peaks.0.max(running);
+                    }
+                    peaks.1 = peaks.1.max(running);
+                }
+                Event::Answer(id) => {
+                    if !held.remove(&id) {
+                        return Err(format!("answer for an absent request {id}"));
+                    }
+                }
+                Event::Failed(id, ref cause) => {
+                    return Err(format!("request {id} failed: {cause}"));
+                }
+            }
+        }
+        if let Some(next) = needs_pick {
+            return Err(format!(
+                "no controller request since registration at {next}"
+            ));
+        }
+        if !held.is_empty() {
+            return Err(format!("requests without answers: {held:?}"));
+        }
+        Ok(peaks)
+    }
+}
+
+// A cancelled handler leaves through Drop too. Its receipt must stop counting
+// toward /v1/loads even if no gateway is left to read the error.
+struct Forward<'a> {
+    history: &'a Mutex<History>,
+    id: usize,
+    failure: Option<String>,
+}
+
+impl Forward<'_> {
+    fn failed(&mut self, cause: String) -> StatusCode {
+        self.failure = Some(cause);
+        StatusCode::BAD_GATEWAY
+    }
+}
+
+impl Drop for Forward<'_> {
+    fn drop(&mut self) {
+        let mut history = self.history.lock();
+        if let Some(paused) = &mut history.paused {
+            paused.remove(&self.id);
+        }
+        history.events.push(match self.failure.take() {
+            Some(cause) => Event::Failed(self.id, cause),
+            None => Event::Answer(self.id),
+        });
+    }
+}
+
+/// The mock records arrivals only. Its registered endpoint counts a request
+/// until it releases the mock's answer to the gateway.
+pub struct CountedWorker {
+    worker: MockWorker,
+    address: SocketAddr,
+    url: String,
+    registered_micros: Option<i64>,
+    history: Arc<Mutex<History>>,
+    stop: oneshot::Sender<()>,
+    serving: JoinSet<std::io::Result<()>>,
+}
+
+fn counted_routes(addr: SocketAddr, history: &Arc<Mutex<History>>) -> Result<Router, String> {
+    let client = worker_client_builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let requests = Arc::clone(history);
+    let chat = move |headers: HeaderMap, body: Bytes| {
+        let client = client.clone();
+        let requests = Arc::clone(&requests);
+        async move {
+            let id = headers
+                .get("x-request-id")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|id| id.parse::<usize>().ok())
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            let release = requests.lock().arrive(id);
+            let mut forward = Forward {
+                history: &requests,
+                id,
+                failure: Some("cancelled".to_owned()),
+            };
+            let answer = client
+                .post(format!("http://{addr}/v1/chat/completions"))
+                .header("x-request-id", id.to_string())
+                .header(CONTENT_TYPE, "application/json")
+                .body(body)
+                .send()
+                .await
+                .map_err(|error| forward.failed(format!("send: {error}")))?;
+            let status = answer.status();
+            let body = answer
+                .bytes()
+                .await
+                .map_err(|error| forward.failed(format!("body: {error}")))?;
+            if let Some(wait) = release {
+                wait.await
+                    .map_err(|error| forward.failed(format!("held answer: {error}")))?;
+            }
+            forward.failure = None;
+            Ok::<_, StatusCode>((status, [(CONTENT_TYPE, "application/json")], body))
+        }
+    };
+    let reports = Arc::clone(history);
+    let report = move |uri: Uri| {
+        let reports = Arc::clone(&reports);
+        async move {
+            let (code, mut body) = http_get(addr, &uri.to_string())
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let status = StatusCode::from_u16(code).map_err(|_| StatusCode::BAD_GATEWAY)?;
+            if uri.path() == "/v1/loads" && status == StatusCode::OK {
+                let mut page: Value =
+                    serde_json::from_str(&body).map_err(|_| StatusCode::BAD_GATEWAY)?;
+                let held = reports.lock().running();
+                page["loads"][0]["num_running_reqs"] = json!(held);
+                page["loads"][0]["num_total_reqs"] = json!(held);
+                body = page.to_string();
+            }
+            Ok::<_, StatusCode>((status, [(CONTENT_TYPE, "application/json")], body))
+        }
+    };
+    Ok(Router::new()
+        .route("/v1/chat/completions", post(chat))
+        .fallback_service(get(report)))
+}
+
+impl CountedWorker {
+    pub async fn start(programs: &Programs, hold: Duration, log: &Path) -> Result<Self, String> {
+        let worker = MockWorker::start(programs, hold, log).await?;
+        Self::listen(worker, loopback()).await
+    }
+
+    async fn listen(worker: MockWorker, address: SocketAddr) -> Result<Self, String> {
+        let listener = Listener::bind(address).await.map_err(|e| e.to_string())?;
+        let address = listener.local_addr().map_err(|e| e.to_string())?;
+        let history = Arc::new(Mutex::new(History::default()));
+        let app = counted_routes(worker.addr, &history)?;
+        let (stop, stopped) = oneshot::channel();
+        let mut serving = JoinSet::new();
+        serving.spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                })
+                .await
+        });
+        Ok(Self {
+            worker,
+            address,
+            url: format!("http://{address}"),
+            registered_micros: None,
+            history,
+            stop,
+            serving,
+        })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn begin_overload(&self) {
+        self.history.lock().events.push(Event::Overload);
+    }
+
+    pub fn begin_change(&self) {
+        self.history.lock().events.push(Event::Change);
+    }
+
+    pub fn listed(&self, next: &AtomicUsize) -> usize {
+        let mut history = self.history.lock();
+        let first = next.load(Ordering::SeqCst);
+        history.events.push(Event::Listed(first));
+        first
+    }
+
+    fn settled(&self, client: &impl LoadClient, held: Option<usize>) -> Result<bool, String> {
+        self.history
+            .lock()
+            .settled(held, |id| client.received(id, self.url()))
+    }
+
+    pub async fn restart(
+        self,
+        programs: &Programs,
+        log: &Path,
+        client: &impl LoadClient,
+    ) -> Result<(Self, History), String> {
+        let (addr, admin, hold) = (self.worker.addr, self.worker.admin, self.worker.hold);
+        let address = self.address;
+        let old = self.finish(client).await?;
+        let new = MockWorker::start_at(programs, hold, addr, admin, log).await?;
+        Ok((Self::listen(new, address).await?, old))
+    }
+
+    pub async fn finish(mut self, client: &impl LoadClient) -> Result<History, String> {
+        // Stopping the listener drains open connections. It must never do the drain's job.
+        if !self.settled(client, None)? {
+            return Err(format!(
+                "{} still had outstanding replies at shutdown",
+                self.url
+            ));
+        }
+        let _ = self.stop.send(());
+        self.serving
+            .join_next()
+            .await
+            .expect("a worker listener")
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let history = std::mem::take(&mut *self.history.lock());
+        let mut ids: Vec<_> = history.request_ids().collect();
+        let mut receipts = self.worker.receipts(self.registered_micros).await?;
+        receipts.sort_unstable();
+        ids.sort_unstable();
+        if receipts != ids {
+            return Err(format!(
+                "{} receipts {receipts:?} differ from requests {ids:?}",
+                self.url
+            ));
+        }
+        let path = format!("/admin/ops/{}", self.worker.name_on_admin);
+        let (status, body) = http_get(self.worker.admin, &path).await?;
+        let page: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        if status != 200 || page["aborts"]["count"] != 0 {
+            return Err(format!("expected zero aborts at {path}: {status} {body}"));
+        }
+        Ok(history)
+    }
+
+    pub async fn until_placed(
+        &self,
+        receipt: Receipt,
+        by_controller: impl AsyncFn(usize) -> Result<bool, String>,
+    ) -> Result<usize, String> {
+        let mut needed = match receipt {
+            Receipt::FirstSince(_) => 1,
+            Receipt::Held(limit) => {
+                self.history.lock().pause();
+                limit
+            }
+        };
+        let mut checked = 0;
+        let what = format!("a matching controller receipt on {}", self.url);
+        wait_for(&what, async || {
+            self.history.lock().pending()?;
+            let receipts = self.worker.receipts(self.registered_micros).await?;
+            for &id in receipts[checked..].iter().rev() {
+                if !self.history.lock().accepts(id, receipt) {
+                    continue;
+                }
+                if !by_controller(id).await? {
+                    if let Receipt::Held(_) = receipt {
+                        self.history.lock().release(id)?;
+                    }
+                    continue;
+                }
+                needed -= 1;
+                if needed == 0 {
+                    return Ok(Some(id));
+                }
+            }
+            checked = receipts.len();
+            Ok(None)
+        })
+        .await
+    }
+}
+
+pub fn gateway_for(id: usize, count: usize) -> usize {
+    id % count
+}
+
+pub struct Explanations {
+    controller: GrandCentralClient<Channel>,
+    gateways: Vec<(SocketAddr, String)>,
+}
+
+impl Explanations {
+    pub fn gateway(&self, id: usize) -> &str {
+        &self.gateways[gateway_for(id, self.gateways.len())].1
+    }
+
+    pub async fn local(&self, id: usize) -> Result<(u16, Value), String> {
+        let (address, _) = self.gateways[gateway_for(id, self.gateways.len())];
+        let path = format!("/policy/explain/{id}");
+        let (status, body) = http_get(address, &path).await?;
+        let page = serde_json::from_str(&body).map_err(|error| format!("{path}: {error}"))?;
+        Ok((status, page))
+    }
+
+    pub async fn controller(&self, id: usize) -> Result<Option<proto::DecisionRecord>, String> {
+        let name = self.gateway(id);
+        let mut ask = proto::ExplainRequest::default();
+        name.clone_into(&mut ask.gateway_id);
+        ask.key = Some(Key::RequestId(id.to_string().into_bytes()));
+        match self.controller.clone().explain(stating(ask)).await {
+            Ok(answer) => Ok(Some(answer.into_inner())),
+            Err(status) if status.code() == tonic::Code::NotFound => Ok(None),
+            Err(status) => Err(format!("Explain {name} request {id}: {status}")),
+        }
+    }
+}
+
+async fn wait_for<T>(
+    state: &str,
+    mut read: impl AsyncFnMut() -> Result<Option<T>, String>,
+) -> Result<T, String> {
+    tokio::time::timeout(ROOM, async {
+        loop {
+            if let Some(value) = read().await? {
+                return Ok(value);
+            }
+            tokio::time::sleep(PACE).await;
+        }
+    })
+    .await
+    .map_err(|_| format!("waited {ROOM:?} for {state}"))?
+}
+
 /// A gateway's placements by who decided them: `smg_worker_selection_total`
 /// under `policy="controller"`, and under every other name.
 #[derive(Clone, Copy, Debug, Default)]
@@ -314,11 +857,34 @@ impl Decisions {
     }
 }
 
+/// Whether a gateway sends a failed request again, to another worker.
+#[derive(Clone, Copy, Debug)]
+pub enum Retries {
+    On,
+    Off,
+}
+
 /// One real gateway under a controller.
 pub struct Gateway {
     address: SocketAddr,
     metrics: SocketAddr,
-    _process: Process,
+    process: Process,
+}
+
+fn lists_workers(body: &str, workers: &[&str]) -> bool {
+    let Ok(page) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    page["workers"].as_array().is_some_and(|rows| {
+        rows.len() == workers.len()
+            && workers
+                .iter()
+                .all(|url| rows.iter().any(|row| row["url"] == *url))
+    })
+}
+
+pub fn decision_not_kept(status: u16, page: &Value) -> bool {
+    status == 404 && page["code"] == "DECISION_NOT_KEPT"
 }
 
 impl Gateway {
@@ -329,6 +895,7 @@ impl Gateway {
         programs: &Programs,
         controller: SocketAddr,
         workers: &[&str],
+        retries: Retries,
         log: &Path,
     ) -> Result<Self, String> {
         on_free_ports(|| async {
@@ -343,27 +910,55 @@ impl Gateway {
                 .args(["--grand-central-address", &controller.to_string()])
                 .arg("--debug-headers")
                 .env("TOKIO_WORKER_THREADS", "4");
+            if let Retries::Off = retries {
+                command.arg("--disable-retries");
+            }
             let mut process = Process::spawn(command, log)?;
             let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             process
                 .until(address, "/readiness", |status, _| status == 200)
                 .await?;
-            process
-                .until(address, "/workers", |status, body| {
-                    status == 200 && workers.iter().all(|url| body.contains(url))
-                })
-                .await?;
-            Ok(Self {
+            let mut gateway = Self {
                 address,
                 metrics: SocketAddr::from((Ipv4Addr::LOCALHOST, metrics_port)),
-                _process: process,
-            })
+                process,
+            };
+            gateway.until_workers(workers).await?;
+            Ok(gateway)
         })
         .await
     }
 
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    pub async fn until_workers(&mut self, workers: &[&str]) -> Result<(), String> {
+        self.process
+            .until(self.address, "/workers", |status, body| {
+                status == 200 && lists_workers(body, workers)
+            })
+            .await
+    }
+
+    async fn sampling_name(&mut self) -> Result<String, String> {
+        let mut name = None;
+        self.process
+            .until(self.address, "/policy/explain/unused", |status, body| {
+                let Ok(page) = serde_json::from_str::<Value>(body) else {
+                    return false;
+                };
+                if decision_not_kept(status, &page) {
+                    // The gateway's 404 ends with the name it states to the leader.
+                    name = page["error"]
+                        .as_str()
+                        .and_then(|s| s.rsplit_once("gateway_id ").map(|(_, name)| name))
+                        .map(str::to_owned);
+                }
+                name.is_some()
+            })
+            .await?;
+        name.ok_or_else(|| "no gateway name on the explanation".to_owned())
     }
 
     pub async fn decisions(&self) -> Result<Decisions, String> {
@@ -410,6 +1005,101 @@ pub struct Controllers {
     election: ElectionSettings,
     lease_file: PathBuf,
     _lease: tempfile::TempDir,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Departure {
+    Drain,
+    Remove,
+    RemoveDrained,
+}
+
+impl Departure {
+    fn request(self, row: &proto::WorkerRow) -> Result<proto::DeregisterWorkerRequest, String> {
+        let expected = match self {
+            Self::RemoveDrained => proto::WorkerStatus::Draining,
+            Self::Drain | Self::Remove => proto::WorkerStatus::Ready,
+        };
+        if row.status() != expected {
+            return Err(format!(
+                "{self:?} expected worker {} to be {expected:?}, found {:?}",
+                row.id,
+                row.status()
+            ));
+        }
+        let mut ask = proto::DeregisterWorkerRequest::default();
+        ask.worker_id = row.id;
+        ask.revision = row.revision;
+        ask.drain = self == Self::Drain;
+        Ok(ask)
+    }
+
+    fn confirm(self, id: u64, event: Option<&WorkerEvent>) -> Result<(), String> {
+        match (self, event) {
+            (Self::Drain, Some(WorkerEvent::Status(change)))
+                if change.worker_id == id
+                    && change.old == i32::from(proto::WorkerStatus::Ready)
+                    && change.new == i32::from(proto::WorkerStatus::Draining) =>
+            {
+                Ok(())
+            }
+            (Self::Remove | Self::RemoveDrained, Some(WorkerEvent::Removed(row)))
+                if row.worker_id == id && row.draining == (self == Self::RemoveDrained) =>
+            {
+                Ok(())
+            }
+            _ => Err(format!("{self:?} of worker {id} answered {event:?}")),
+        }
+    }
+}
+
+// Use the leader's membership writes and Explain dates. A request id dates only its submission.
+fn membership_micros(
+    log: &str,
+    term: u64,
+    seq: u64,
+    call: &str,
+    worker: u64,
+) -> Result<Option<i64>, String> {
+    let worker = format!("{worker:016x}");
+    for line in log.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let fields = &entry["fields"];
+        if fields["message"] == "membership write"
+            && fields["call"] == call
+            && fields["worker"] == worker
+            && fields["term"] == term
+            && fields["seq"] == seq
+        {
+            let time = entry["timestamp"]
+                .as_str()
+                .ok_or_else(|| format!("undated {call}: {line}"))?
+                .parse::<Timestamp>()
+                .map_err(|error| format!("{call} time: {error}"))?;
+            return Ok(Some(
+                time.seconds * 1_000_000 + i64::from(time.nanos) / 1_000,
+            ));
+        }
+    }
+    Ok(None)
+}
+
+// A full row could be skipped for its load alone, even if the drain had no effect.
+fn draining_with_room(view: &proto::Snapshot, worker: u64, held: usize, gateway: &str) -> bool {
+    let mut leases = view.leases.iter().filter(|lease| lease.worker_id == worker);
+    !view.truncated
+        && view
+            .workers
+            .iter()
+            .any(|row| row.id == worker && row.status() == proto::WorkerStatus::Draining)
+        && leases.next().is_some_and(|lease| {
+            lease.dispatched
+                && lease.gateway_id == gateway
+                && lease.request_id == fingerprint(held.to_string().as_bytes()).to_be_bytes()
+        })
+        && leases.next().is_none()
 }
 
 /// Where a kill lands in the leader's renew cycle.
@@ -508,45 +1198,194 @@ impl Controllers {
         self.replicas[1].gateway
     }
 
+    pub async fn explanations(&self, gateways: &mut [Gateway]) -> Result<Explanations, String> {
+        let mut sources = Vec::new();
+        for gateway in gateways {
+            sources.push((gateway.address(), gateway.sampling_name().await?));
+        }
+        Ok(Explanations {
+            controller: self.door().await?,
+            gateways: sources,
+        })
+    }
+
     /// Registers each of `urls` at the replica that leads as a worker of
     /// the load's model, its checks off so it is ready at its registration,
     /// and returns the ids.
     pub async fn register(&self, urls: &[&str]) -> Result<Vec<u64>, String> {
+        let mut door = self.door().await?;
+        let mut ids = Vec::with_capacity(urls.len());
+        for url in urls {
+            let (id, _, _) = Self::register_on(&mut door, url).await?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    async fn register_on(
+        door: &mut GrandCentralClient<Channel>,
+        url: &str,
+    ) -> Result<(u64, u64, u64), String> {
+        let mut ask = proto::RegisterWorkerRequest::default();
+        ask.spec = Some({
+            let mut spec = proto::WorkerSpec::default();
+            url.clone_into(&mut spec.url);
+            spec.wire = proto::WireMode::Http.into();
+            spec.role = proto::Role::Single.into();
+            RuntimeType::Sglang.as_str().clone_into(&mut spec.runtime);
+            spec.models = vec![MODEL.to_owned()];
+            spec.health_policy = Some({
+                let mut health = proto::HealthPolicy::default();
+                health.disabled = true;
+                health
+            });
+            spec
+        });
+        ask.mode = Mode::Add.into();
+        let answer = door
+            .register_worker(stating(ask))
+            .await
+            .map_err(|status| format!("the door took no registration of {url}: {status}"))?
+            .into_inner();
+        match answer.event {
+            Some(WorkerEvent::Registered(row)) if row.url == url => {
+                Ok((row.id, answer.term, answer.seq))
+            }
+            other => Err(format!("a registration of {url} answered {other:?}")),
+        }
+    }
+
+    async fn published(&self, call: &str, id: u64, term: u64, seq: u64) -> Result<i64, String> {
+        let leader = &self.replicas[self.leads];
+        wait_for(&format!("{call} of {id} at ({term}, {seq})"), async || {
+            membership_micros(&leader.log(), term, seq, call, id)
+        })
+        .await
+    }
+
+    pub async fn register_counted(&self, worker: &mut CountedWorker) -> Result<(u64, i64), String> {
+        let mut door = self.door().await?;
+        let (id, term, seq) = Self::register_on(&mut door, worker.url()).await?;
+        let at = self.published("RegisterWorker", id, term, seq).await?;
+        worker.registered_micros = Some(at);
+        Ok((id, at))
+    }
+
+    pub async fn leave_under_load(
+        &self,
+        worker: &CountedWorker,
+        id: u64,
+        drain: bool,
+        active: usize,
+        client: &impl LoadClient,
+        while_leaving: impl AsyncFnOnce(i64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let door = self.door().await?;
+        let deregister = async |step: Departure, ask: proto::DeregisterWorkerRequest| {
+            let answer = door
+                .clone()
+                .deregister_worker(stating(ask))
+                .await
+                .map_err(|status| format!("the door took no deregistration: {status}"))?
+                .into_inner();
+            step.confirm(id, answer.event.as_ref())?;
+            Ok::<_, String>((answer.term, answer.seq))
+        };
+        let step = if drain {
+            Departure::Drain
+        } else {
+            Departure::Remove
+        };
+        let request = self.deregistration(id, step).await?;
+        let (term, seq) = deregister(step, request).await?;
+        let last = {
+            let mut history = worker.history.lock();
+            history.events.push(Event::Left(active));
+            history.release_except(active)?
+        };
+        let at = self.published("DeregisterWorker", id, term, seq).await?;
+        let gateway = client.gateway(active);
+        let until_settled = async |held: Option<usize>| {
+            let what = format!(
+                "{} replies read after {step:?}, held {held:?} on {gateway}",
+                worker.url()
+            );
+            wait_for(&what, async || {
+                if !worker.settled(client, held)? {
+                    return Ok(None);
+                }
+                if drain && held.is_some() {
+                    let mut ask = proto::SnapshotRequest::default();
+                    ask.slices = vec![Slice::Workers.into(), Slice::Leases.into()];
+                    let view = door
+                        .clone()
+                        .get_snapshot(stating(ask))
+                        .await
+                        .map_err(|e| format!("reading the drain: {e}"))?
+                        .into_inner();
+                    if !draining_with_room(&view, id, active, gateway) {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(()))
+            })
+            .await
+        };
+        until_settled(Some(active)).await?;
+        while_leaving(at).await?;
+        until_settled(Some(active)).await?;
+        if last.send(()).is_err() {
+            worker.history.lock().pending()?;
+            return Err(format!("request {active} cancelled during departure"));
+        }
+        until_settled(None).await?;
+        if drain {
+            // A drain needs a later removal (`docs/service.md`).
+            let request = self.deregistration(id, Departure::RemoveDrained).await?;
+            deregister(Departure::RemoveDrained, request).await?;
+        }
+        self.gone(id).await
+    }
+
+    async fn deregistration(
+        &self,
+        worker: u64,
+        step: Departure,
+    ) -> Result<proto::DeregisterWorkerRequest, String> {
+        let leader = &self.replicas[self.leads];
+        let row = rows_at(leader)
+            .await?
+            .into_iter()
+            .find(|row| row.id == worker)
+            .ok_or_else(|| format!("the leader holds no worker {worker:016x}"))?;
+        step.request(&row)
+    }
+
+    /// Waits until the replica that leads no longer holds `worker`.
+    async fn gone(&self, worker: u64) -> Result<(), String> {
+        let started = Instant::now();
+        while rows_at(&self.replicas[self.leads])
+            .await?
+            .iter()
+            .any(|row| row.id == worker)
+        {
+            if started.elapsed() > ROOM {
+                return Err(format!("worker {worker:016x} still held after {ROOM:?}"));
+            }
+            tokio::time::sleep(PACE).await;
+        }
+        Ok(())
+    }
+
+    /// A client of the control listener of the replica that leads.
+    async fn door(&self) -> Result<GrandCentralClient<Channel>, String> {
         let control = self.replicas[self.leads].control;
         let channel = Channel::from_shared(format!("http://{control}"))
             .map_err(|error| error.to_string())?
             .connect()
             .await
             .map_err(|error| format!("the control listener: {error}"))?;
-        let mut door = GrandCentralClient::new(channel);
-        let mut ids = Vec::with_capacity(urls.len());
-        for url in urls {
-            let mut ask = proto::RegisterWorkerRequest::default();
-            ask.spec = Some({
-                let mut spec = proto::WorkerSpec::default();
-                (*url).clone_into(&mut spec.url);
-                spec.wire = proto::WireMode::Http.into();
-                spec.role = proto::Role::Single.into();
-                RuntimeType::Sglang.as_str().clone_into(&mut spec.runtime);
-                spec.models = vec![MODEL.to_owned()];
-                spec.health_policy = Some({
-                    let mut health = proto::HealthPolicy::default();
-                    health.disabled = true;
-                    health
-                });
-                spec
-            });
-            ask.mode = Mode::Add.into();
-            let answer = door
-                .register_worker(stating(ask))
-                .await
-                .map_err(|status| format!("the door took no registration of {url}: {status}"))?;
-            match answer.into_inner().event {
-                Some(Event::Registered(row)) => ids.push(row.id),
-                other => return Err(format!("a registration answered {other:?}")),
-            }
-        }
-        Ok(ids)
+        Ok(GrandCentralClient::new(channel))
     }
 
     /// Waits until the standby holds every one of `workers`: a watch it
@@ -555,8 +1394,14 @@ impl Controllers {
     pub async fn caught_up(&self, workers: &[u64]) -> Result<(), String> {
         let started = Instant::now();
         loop {
-            match snapshot_at(&self.replicas[1]).await {
-                Ok(held) if workers.iter().all(|id| held.contains(id)) => return Ok(()),
+            match rows_at(&self.replicas[1]).await {
+                Ok(held)
+                    if workers
+                        .iter()
+                        .all(|id| held.iter().any(|row| row.id == *id)) =>
+                {
+                    return Ok(())
+                }
                 Ok(_) | Err(_) if started.elapsed() < ROOM => tokio::time::sleep(PACE).await,
                 other => {
                     return Err(format!(
@@ -651,8 +1496,8 @@ fn stating<T>(message: T) -> Request<T> {
     call
 }
 
-/// The worker ids of the first snapshot a watch at `replica` tells.
-async fn snapshot_at(replica: &Replica) -> Result<Vec<u64>, String> {
+/// The first snapshot of a watch at `replica`.
+async fn rows_at(replica: &Replica) -> Result<Vec<proto::WorkerRow>, String> {
     let channel = Channel::from_shared(format!("http://{}", replica.gateway))
         .map_err(|error| error.to_string())?
         .connect()
@@ -668,7 +1513,9 @@ async fn snapshot_at(replica: &Replica) -> Result<Vec<u64>, String> {
         .map_err(|_| "no event".to_owned())?
         .map_err(|status| status.to_string())?;
     match first.and_then(|event| event.event) {
-        Some(Event::Snapshot(rows)) => Ok(rows.workers.iter().map(|row| row.id).collect()),
+        Some(WorkerEvent::Snapshot(rows)) => Ok(rows.workers),
         other => Err(format!("a watch opened with {other:?}")),
     }
 }
+
+mod tests;
