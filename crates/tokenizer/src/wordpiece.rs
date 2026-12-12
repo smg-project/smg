@@ -7,7 +7,8 @@
 //! its model builds a `String` for every candidate piece it looks up. This
 //! encoder reads the text once. A byte of ASCII is answered by one table; a
 //! character beyond ASCII runs the same rules in the same order on its own
-//! run of characters; a finished word is matched greedily, longest piece
+//! run of characters, unless the fixed table of `known` already says what
+//! they make of it; a finished word is matched greedily, longest piece
 //! first, in the model's own vocabulary. An added token is cut in the same
 //! pass: a byte that starts one is a class of the table, and the tokens are
 //! tried where it stands. The encoder builds no matcher; at load it copies
@@ -24,7 +25,10 @@
 //! the library calls.
 
 mod classes;
+mod known;
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::cmp::Ordering;
 
 use serde_json::Value;
@@ -34,7 +38,7 @@ use tokenizers::{
     pre_tokenizers::PreTokenizerWrapper,
     tokenizer::{Encoding, Model, Token},
 };
-use unicode_normalization_alignments::UnicodeNormalization;
+use unicode_normalization_alignments::{char::decompose_canonical, UnicodeNormalization};
 
 use crate::{
     encode_path::Declined,
@@ -71,8 +75,37 @@ enum Ascii {
     Added,
 }
 
+/// The work of the encodes of one thread, counted in test builds: the
+/// reads of the table of `known`, the runs the general path normalizes, and
+/// the searches of a character class.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Work {
+    table_reads: usize,
+    general_runs: usize,
+    class_searches: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static WORK: Cell<Work> = const { Cell::new(Work { table_reads: 0, general_runs: 0, class_searches: 0 }) };
+}
+
+/// Counts one piece of the work of `Work` in test builds; nothing in others.
+macro_rules! count {
+    ($field:ident) => {
+        #[cfg(test)]
+        WORK.with(|work| {
+            let mut counted = work.get();
+            counted.$field += 1;
+            work.set(counted);
+        });
+    };
+}
+
 /// Whether `c` is in `class`, a sorted list of inclusive ranges.
 fn in_class(class: &[(u32, u32)], c: char) -> bool {
+    count!(class_searches);
     let c = u32::from(c);
     class
         .binary_search_by(|&(first, last)| {
@@ -109,9 +142,18 @@ fn is_cjk(c: char) -> bool {
     )
 }
 
-/// What the pre-tokenizer sets apart as a word of its own.
+/// What the pre-tokenizer sets apart as a word of its own, as the table of
+/// `known` holds it.
 fn is_punctuation(c: char) -> bool {
-    in_class(classes::PUNCTUATION, c)
+    // A character the table does not hold is no punctuation.
+    known::classes_of(c).is_some_and(|classes| classes & known::PUNCTUATION != 0)
+}
+
+/// What `strip_accents` drops after the decomposition, as the table of
+/// `known` holds it.
+fn is_mark(c: char) -> bool {
+    // A character the table does not hold is no mark.
+    known::classes_of(c).is_some_and(|classes| classes & known::MARK != 0)
 }
 
 /// What `rules` make of one byte of ASCII: the rules a character beyond
@@ -153,6 +195,19 @@ fn ascii_table(rules: Rules, added: &[(Box<str>, u32)]) -> [Ascii; 128] {
         }
     }
     table
+}
+
+/// The Hangul syllables, which decompose by rule.
+const HANGUL: std::ops::RangeInclusive<u32> = 0xAC00..=0xD7A3;
+
+/// What a character beyond ASCII does to a run the general path reads.
+enum InRun {
+    /// `clean_text` removes it: the run goes on past it.
+    Removed,
+    /// It ends the run: a whitespace or an ideograph set apart.
+    Ends,
+    /// It joins the run.
+    Joins,
 }
 
 /// The most added tokens the encoder takes. They are tried in turn where a
@@ -476,7 +531,10 @@ impl WordPieceEncoder {
     /// rules read as one: a removed character, a whitespace, an ideograph,
     /// or a run of other characters, which the decomposition must see whole
     /// (it sorts the marks behind a letter; a removed character between two
-    /// marks does not part them, a kept ASCII byte does). Returns where the
+    /// marks does not part them, a kept ASCII byte does). The table of
+    /// `known` answers the first two under every rule set, a character it
+    /// does not hold (itself, or by rule), and for the rules its entries are
+    /// for, what the rules make of a character it holds. Returns where the
     /// next read starts.
     fn beyond_ascii(
         &self,
@@ -489,21 +547,126 @@ impl WordPieceEncoder {
             return text.len();
         };
         let next = at + c.len_utf8();
-        if self.rules.clean_text {
-            if removed(c) {
-                return next;
+        count!(table_reads);
+        let Some(entry) = known::entry(c) else {
+            // Itself under every rule, but an ideograph or a syllable.
+            if is_cjk(c) || HANGUL.contains(&u32::from(c)) {
+                self.by_rule(c, run);
+            } else {
+                run.word.push(c);
             }
-            if c.is_whitespace() {
-                self.end_word(run);
-                return next;
+            return next;
+        };
+        if entry & !known::CHAR_MASK == known::REMOVED {
+            if !self.rules.clean_text {
+                // Kept: a starter with no decomposition and no case, and
+                // no punctuation, which the cut takes as it stands.
+                if c.is_whitespace() {
+                    self.end_word(run);
+                } else {
+                    run.word.push(c);
+                }
             }
+            return next;
         }
-        if self.rules.handle_chinese_chars && is_cjk(c) {
-            self.end_word(run);
-            let mut utf8 = [0; 4];
-            self.normalized(c.encode_utf8(&mut utf8), run);
+        // The entries are for these rules when the strip and the
+        // lowercase hold (`clean_text` changes only the removed
+        // characters, read above).
+        if entry != known::GENERAL
+            && entry != known::ALONE_IN_RUN
+            && entry != known::STARTERS
+            && self.rules.strip_accents
+            && self.rules.lowercase
+        {
+            self.leave(entry, run);
+            return next;
+        }
+        if entry == known::SPACE {
             self.end_word(run);
             return next;
+        }
+        if !self.rules.strip_accents {
+            // Without the decomposition each character stands alone.
+            self.unstripped(c, run);
+            return next;
+        }
+        self.unknown(text, at, c, entry, segment, run)
+    }
+
+    /// A character beyond ASCII under rules without the strip, which the
+    /// table did not answer: itself lowercased where the rules say so, and
+    /// cut. No decomposition joins it to its neighbors.
+    #[inline(never)]
+    fn unstripped(&self, c: char, run: &mut Run<'_>) {
+        self.lowercased(c, run);
+    }
+
+    /// An ideograph or a Hangul syllable, which the table leaves out: an
+    /// ideograph `handle_chinese_chars` sets apart; else under the strip
+    /// the decomposition (a compatibility ideograph is one ideograph, a
+    /// syllable its jamo, starters all); else itself. They have no case.
+    #[inline(never)]
+    fn by_rule(&self, c: char, run: &mut Run<'_>) {
+        if is_cjk(c) && self.rules.handle_chinese_chars {
+            self.ideograph(c, run);
+        } else if HANGUL.contains(&u32::from(c)) {
+            self.syllable(c, run);
+        } else if self.rules.strip_accents {
+            decompose_canonical(c, |part| run.word.push(part));
+        } else {
+            run.word.push(c);
+        }
+    }
+
+    /// The parts of the decomposition of `c` the strip keeps, each
+    /// lowercased where the rules say so, and cut: what the rules make of a
+    /// character whose decomposition holds starters alone, wherever it
+    /// stands.
+    fn decomposed(&self, c: char, run: &mut Run<'_>) {
+        decompose_canonical(c, |part| {
+            if !is_mark(part) {
+                self.lowercased(part, run);
+            }
+        });
+    }
+
+    /// Under the strip, what the table of `known` does not answer for `c`,
+    /// the character at `at`, of the entry `entry`: one of
+    /// `known::ALONE_IN_RUN` alone in its run, one of `known::STARTERS`, one
+    /// that leaves one character where the lowercase is off, or a run. Kept
+    /// out of the pass, so that the pass reads ASCII as it does without the
+    /// table. Returns where the next read starts.
+    #[inline(never)]
+    fn unknown(
+        &self,
+        text: &str,
+        at: usize,
+        c: char,
+        entry: u32,
+        segment: &mut String,
+        run: &mut Run<'_>,
+    ) -> usize {
+        let next = at + c.len_utf8();
+        match entry {
+            known::ALONE_IN_RUN => {
+                // Alone in its run (the text ends, or a byte of ASCII the
+                // normalizer keeps stands next), it leaves its
+                // decomposition; it has no case.
+                let alone = text.as_bytes().get(next).is_none_or(|&byte| {
+                    byte < 0x80 && self.ascii[usize::from(byte)] != Ascii::Removed
+                });
+                if alone {
+                    decompose_canonical(c, |part| run.word.push(part));
+                    return next;
+                }
+            }
+            known::GENERAL => {}
+            // `known::STARTERS`, or an entry that leaves one character under
+            // the strip and the lowercase: here the lowercase is off.
+            _ => {
+                self.decomposed(c, run);
+                return next;
+            }
         }
         segment.clear();
         segment.push(c);
@@ -520,14 +683,13 @@ impl WordPieceEncoder {
             let Some(c) = text[end..].chars().next() else {
                 break;
             };
-            if self.rules.clean_text && removed(c) {
-                end += c.len_utf8();
-                continue;
-            }
-            if (self.rules.clean_text && c.is_whitespace())
-                || (self.rules.handle_chinese_chars && is_cjk(c))
-            {
-                break;
+            match self.in_run(c) {
+                InRun::Removed => {
+                    end += c.len_utf8();
+                    continue;
+                }
+                InRun::Ends => break,
+                InRun::Joins => {}
             }
             segment.push(c);
             end += c.len_utf8();
@@ -536,12 +698,83 @@ impl WordPieceEncoder {
         end
     }
 
+    /// What a character beyond ASCII does to a run the general path reads:
+    /// under `clean_text`, the table of `known` says whether it is removed
+    /// or a whitespace, and that it is no ideograph.
+    fn in_run(&self, c: char) -> InRun {
+        if self.rules.clean_text {
+            count!(table_reads);
+            match known::entry(c) {
+                Some(entry) if entry & !known::CHAR_MASK == known::REMOVED => {
+                    return InRun::Removed
+                }
+                Some(known::SPACE) => return InRun::Ends,
+                Some(_) => return InRun::Joins,
+                None => {}
+            }
+        }
+        if self.rules.handle_chinese_chars && is_cjk(c) {
+            InRun::Ends
+        } else {
+            InRun::Joins
+        }
+    }
+
+    /// What an entry of the table of `known` says a character leaves.
+    fn leave(&self, entry: u32, run: &mut Run<'_>) {
+        let left = char::from_u32(entry & known::CHAR_MASK).filter(|&c| c != '\0');
+        if entry & !known::CHAR_MASK == known::ALONE {
+            self.end_word(run);
+            if let Some(left) = left {
+                run.word.push(left);
+                self.end_word(run);
+            }
+        } else if let Some(left) = left {
+            run.word.push(left);
+        }
+    }
+
+    /// An ideograph `handle_chinese_chars` sets apart: a word of its own.
+    /// It has no case and is no punctuation; under the strip a
+    /// compatibility ideograph is its decomposition, one ideograph that
+    /// does not decompose.
+    fn ideograph(&self, c: char, run: &mut Run<'_>) {
+        self.end_word(run);
+        if self.rules.strip_accents && matches!(u32::from(c), 0xF900..=0xFAFF | 0x2F800..=0x2FA1F) {
+            decompose_canonical(c, |part| run.word.push(part));
+        } else {
+            run.word.push(c);
+        }
+        self.end_word(run);
+    }
+
+    /// A Hangul syllable: under the strip, its decomposition, the jamo of
+    /// its parts (starters all, so their place holds whatever stands
+    /// around them); else itself. It has no case and is no punctuation.
+    fn syllable(&self, c: char, run: &mut Run<'_>) {
+        if !self.rules.strip_accents {
+            run.word.push(c);
+            return;
+        }
+        let index = u32::from(c) - HANGUL.start();
+        let jamo = [
+            0x1100 + index / (21 * 28),
+            0x1161 + index % (21 * 28) / 28,
+            0x11A7 + index % 28,
+        ];
+        let parts = if index.is_multiple_of(28) { 2 } else { 3 };
+        for part in jamo.into_iter().take(parts).filter_map(char::from_u32) {
+            run.word.push(part);
+        }
+    }
+
     /// The rest of the normalizer on a cleaned run (decomposition and mark
     /// strip, then lowercase), each character it leaves handed to the cut.
     fn normalized(&self, segment: &str, run: &mut Run<'_>) {
+        count!(general_runs);
         if self.rules.strip_accents {
             for (c, _) in segment.nfd() {
-                if !in_class(classes::NONSPACING_MARK, c) {
+                if !is_mark(c) {
                     self.lowercased(c, run);
                 }
             }

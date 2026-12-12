@@ -8,8 +8,11 @@ use tokenizers::{
     normalizers::bert::BertNormalizer, pre_tokenizers::bert::BertPreTokenizer, NormalizedString,
     Normalizer, OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer, Tokenizer,
 };
+use unicode_normalization_alignments::char::{canonical_combining_class, decompose_canonical};
 
-use super::{WordPieceEncoder, MAX_ADDED};
+use super::{
+    classes, in_class, is_cjk, known, removed, WordPieceEncoder, Work, HANGUL, MAX_ADDED, WORK,
+};
 use crate::{
     encode_path::EncodePath,
     huggingface::HuggingFaceTokenizer,
@@ -78,6 +81,9 @@ const WORDS: &[&str] = &[
     "\u{1f600}",
     "\u{1100}",
     "##\u{1161}",
+    "##\u{302e}",
+    "##\u{1d165}",
+    "##\u{1d16d}",
 ];
 
 /// Each of these is a piece both as the start of a word and inside one.
@@ -128,6 +134,13 @@ const TEXTS: &[&str] = &[
     "\u{3400}\u{20000}\u{f900}",
     // A syllable that decomposes to two pieces of the vocabulary.
     "\u{ac00}",
+    // Marks the strip keeps, which the decomposition sorts by their class:
+    // two of them in both orders, beside a mark it strips, and after a
+    // letter whose own mark it strips.
+    "x\u{1d16d}\u{1d165} x\u{1d165}\u{1d16d}",
+    "x\u{302e}\u{302a}\u{1d165} x\u{1d165}\u{302e}",
+    "x\u{e9}\u{1d16d}\u{301}\u{1d165}",
+    "\u{1d15f}\u{1d16d}\u{e9} \u{e9}\u{1d16d}\u{1d15f}",
     // Spacing and nonspacing marks of one script.
     "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}",
     "\u{bf}qu\u{e9}?",
@@ -325,27 +338,389 @@ fn every_flag_set_encodes_as_the_library_does() {
 /// with the code point.
 #[test]
 fn every_code_point_encodes_as_the_library_does() {
-    const CHUNK: u32 = 256;
-    for flags in [UNCASED, CASED] {
-        let (library, ours) = pair(&definition(flags));
-        for first in (0..=0x10_FFFF).step_by(CHUNK as usize) {
-            let chunk: Vec<char> = (first..first + CHUNK).filter_map(char::from_u32).collect();
-            let text: String = chunk.iter().flat_map(|&c| ['x', c, 'y', ' ']).collect();
-            if direct_ids(&ours, &text, false) == library_ids(&library, &text, false) {
-                continue;
+    every_code_point_under(UNCASED);
+    every_code_point_under(CASED);
+}
+
+/// The same walk under all 16 rule sets a tokenizer file can ask for.
+#[test]
+#[ignore = "walks every code point under all 16 rule sets, about 45 s in a debug build; run with --ignored"]
+fn every_code_point_encodes_as_the_library_does_under_every_rule_set() {
+    for clean_text in [false, true] {
+        for handle_chinese_chars in [false, true] {
+            for strip_accents in [false, true] {
+                for lowercase in [false, true] {
+                    every_code_point_under(Flags {
+                        clean_text,
+                        handle_chinese_chars,
+                        strip_accents: Some(strip_accents),
+                        lowercase,
+                    });
+                }
             }
-            for &c in &chunk {
-                let one = format!("x{c}y");
-                assert_eq!(
-                    direct_ids(&ours, &one, false),
-                    library_ids(&library, &one, false),
-                    "U+{:04X} under {flags:?}",
-                    u32::from(c)
-                );
-            }
-            panic!("the code points from U+{first:04X} differ only together under {flags:?}");
         }
     }
+}
+
+/// Every code point between two letters under `flags`, 256 to a text,
+/// and one at a time where a text differs.
+fn every_code_point_under(flags: Flags) {
+    const CHUNK: u32 = 256;
+    let (library, ours) = pair(&definition(flags));
+    for first in (0..=0x10_FFFF).step_by(CHUNK as usize) {
+        let chunk: Vec<char> = (first..first + CHUNK).filter_map(char::from_u32).collect();
+        let text: String = chunk.iter().flat_map(|&c| ['x', c, 'y', ' ']).collect();
+        if direct_ids(&ours, &text, false) == library_ids(&library, &text, false) {
+            continue;
+        }
+        for &c in &chunk {
+            let one = format!("x{c}y");
+            assert_eq!(
+                direct_ids(&ours, &one, false),
+                library_ids(&library, &one, false),
+                "U+{:04X} under {flags:?}",
+                u32::from(c)
+            );
+        }
+        panic!("the code points from U+{first:04X} differ only together under {flags:?}");
+    }
+}
+
+/// Under every flag set, the texts of `TEXTS` and every code point of the
+/// scripts the table of `known` holds, in one text: the flag sets its
+/// entries are for read them from the table, the others by the rules.
+#[test]
+fn every_flag_set_encodes_the_scripts_of_the_table_as_the_library_does() {
+    let mut text = TEXTS.join(" ");
+    text.extend(
+        (0x80..0x3100)
+            .filter_map(char::from_u32)
+            .flat_map(|c| [c, 'x', c, ' ']),
+    );
+    for clean_text in [false, true] {
+        for handle_chinese_chars in [false, true] {
+            for strip_accents in [None, Some(false), Some(true)] {
+                for lowercase in [false, true] {
+                    let flags = Flags {
+                        clean_text,
+                        handle_chinese_chars,
+                        strip_accents,
+                        lowercase,
+                    };
+                    let (library, ours) = pair(&definition(flags));
+                    assert_eq!(
+                        direct_ids(&ours, &text, false),
+                        library_ids(&library, &text, false),
+                        "under {flags:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// What an uncased normalizer and the pre-tokenizer make of `c` alone, as
+/// an entry of the table of `known`, read off the library.
+fn known_entry_of(c: char) -> u32 {
+    if removed(c) {
+        return known::REMOVED;
+    }
+    if c.is_whitespace() {
+        return known::SPACE;
+    }
+    let mut in_place = true;
+    let mut parts = Vec::new();
+    decompose_canonical(c, |part| {
+        in_place &=
+            canonical_combining_class(part) == 0 || in_class(classes::NONSPACING_MARK, part);
+        parts.push(part);
+    });
+    let uncased = BertNormalizer::new(false, false, Some(true), true);
+    let left: Vec<char> = normalized(uncased, c.encode_utf8(&mut [0; 4]))
+        .chars()
+        .collect();
+    let general = match left[..] {
+        [one] if in_place && one.is_whitespace() => known::GENERAL,
+        [one] if in_place && punctuation(one) => return known::ALONE | u32::from(one),
+        [one] if in_place => return known::JOINS | u32::from(one),
+        [] if in_place => return known::JOINS,
+        _ => known::GENERAL,
+    };
+    // Alone in its run, it leaves its decomposition where the library does
+    // and every part joins the word; without the strip it leaves itself, so
+    // it must have no case either.
+    let starters = canonical_combining_class(c) == 0
+        && parts
+            .iter()
+            .all(|&part| canonical_combining_class(part) == 0);
+    let joins = |part: &char| !part.is_whitespace() && !punctuation(*part);
+    if starters {
+        known::STARTERS
+    } else if left == parts && left.iter().all(joins) && joins(&c) && c.to_lowercase().eq([c]) {
+        known::ALONE_IN_RUN
+    } else {
+        general
+    }
+}
+
+/// Whether the library leaves `c` as itself under every rule set: no
+/// class, a starter with no decomposition and no case. A character
+/// `clean_text` removes or a whitespace is not, and neither is an ideograph
+/// or a Hangul syllable, which the encoder answers by rule.
+fn plain(c: char) -> bool {
+    let mut parts = Vec::new();
+    decompose_canonical(c, |part| parts.push(part));
+    !removed(c)
+        && !c.is_whitespace()
+        && !punctuation(c)
+        && !in_class(classes::NONSPACING_MARK, c)
+        && canonical_combining_class(c) == 0
+        && parts == [c]
+        && c.to_lowercase().eq([c])
+}
+
+/// A character the encoder answers by rule when the table does not hold it.
+fn by_rule(c: char) -> bool {
+    is_cjk(c) || HANGUL.contains(&u32::from(c))
+}
+
+/// Whether the class says the pre-tokenizer sets `c` apart (the encoder
+/// asks the table of `known` first).
+fn punctuation(c: char) -> bool {
+    in_class(classes::PUNCTUATION, c)
+}
+
+/// The entry the classes alone give `c`, which the lists of `known` amend.
+fn known_default_of(c: char) -> u32 {
+    if removed(c) {
+        known::REMOVED
+    } else if c.is_whitespace() {
+        known::SPACE
+    } else if in_class(classes::NONSPACING_MARK, c) {
+        known::JOINS
+    } else if punctuation(c) {
+        known::ALONE | u32::from(c)
+    } else {
+        known::JOINS | u32::from(c)
+    }
+}
+
+/// The characters beyond ASCII the table of `known` holds.
+fn held() -> impl Iterator<Item = char> {
+    (0x80..=0x10_FFFF)
+        .filter_map(char::from_u32)
+        .filter(|&c| known::entry(c).is_some())
+}
+
+#[test]
+fn the_known_table_is_what_the_library_makes() {
+    for c in held() {
+        let mut classes = 0;
+        if in_class(classes::NONSPACING_MARK, c) {
+            classes |= known::MARK;
+        }
+        if punctuation(c) {
+            classes |= known::PUNCTUATION;
+        }
+        assert_eq!(
+            known::classes_of(c),
+            Some(classes),
+            "U+{:04X}",
+            u32::from(c)
+        );
+        assert_eq!(
+            known::entry(c),
+            Some(known_entry_of(c)),
+            "U+{:04X}",
+            u32::from(c)
+        );
+    }
+}
+
+/// The table is what lets the encoder skip the class searches under
+/// `clean_text`: every removed character and every whitespace is in a block
+/// it holds, and no ideograph `handle_chinese_chars` sets apart is. Without
+/// `clean_text` the encoder takes a character `clean_text` would remove as
+/// it stands (a whitespace ends the word) and a whitespace as the end of
+/// the word, under every other flag: each is so under every normalizer
+/// without `clean_text`, alone.
+#[test]
+fn the_table_holds_every_removed_character_and_whitespace() {
+    let normalizers: Vec<BertNormalizer> =
+        [(false, false), (false, true), (true, false), (true, true)]
+            .into_iter()
+            .map(|(strip, lowercase)| BertNormalizer::new(false, false, Some(strip), lowercase))
+            .collect();
+    for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
+        if removed(c) || c.is_whitespace() {
+            assert!(known::entry(c).is_some(), "U+{:04X}", u32::from(c));
+            assert_eq!(canonical_combining_class(c), 0, "U+{:04X}", u32::from(c));
+            for &normalizer in &normalizers {
+                let left = normalized(normalizer, c.encode_utf8(&mut [0; 4]));
+                if c.is_whitespace() {
+                    assert!(
+                        !left.is_empty() && left.chars().all(char::is_whitespace),
+                        "U+{:04X}",
+                        u32::from(c)
+                    );
+                } else {
+                    assert_eq!(left, c.to_string(), "U+{:04X}", u32::from(c));
+                    assert!(!punctuation(c), "U+{:04X}", u32::from(c));
+                }
+            }
+        }
+        if is_cjk(c) {
+            assert!(known::entry(c).is_none(), "U+{:04X}", u32::from(c));
+        }
+    }
+}
+
+/// A character of a block the table does not hold is itself under every
+/// rule set, unless the encoder answers it by rule: what lets a miss of the
+/// table push the character as it stands.
+#[test]
+fn a_character_the_table_does_not_hold_is_itself() {
+    for c in (0x80..=0x10_FFFF).filter_map(char::from_u32) {
+        if known::entry(c).is_none() && !by_rule(c) {
+            assert!(plain(c), "U+{:04X}", u32::from(c));
+        }
+    }
+}
+
+/// The ideographs and the syllables the encoder answers by rule: an
+/// ideograph outside the compatibility blocks has no decomposition, no case
+/// and is no punctuation; a syllable decomposes to the jamo of the rule.
+#[test]
+fn ideographs_and_syllables_are_what_the_rules_make_of_them() {
+    for c in (0..=0x10_FFFF)
+        .filter_map(char::from_u32)
+        .filter(|&c| is_cjk(c))
+    {
+        if matches!(u32::from(c), 0xF900..=0xFAFF | 0x2F800..=0x2FA1F) {
+            let mut parts = Vec::new();
+            decompose_canonical(c, |part| parts.push(part));
+            assert!(
+                parts.len() == 1 && (parts[0] == c || is_cjk(parts[0])),
+                "U+{:04X}",
+                u32::from(c)
+            );
+            continue;
+        }
+        let mut parts = Vec::new();
+        decompose_canonical(c, |part| parts.push(part));
+        assert_eq!(parts, [c]);
+        assert!(c.to_lowercase().eq([c]) && !punctuation(c) && !c.is_whitespace());
+    }
+    let uncased = BertNormalizer::new(false, false, Some(true), true);
+    let cased = BertNormalizer::new(false, false, Some(false), false);
+    for c in HANGUL.filter_map(char::from_u32) {
+        let index = u32::from(c) - HANGUL.start();
+        let mut jamo: String = [0x1100 + index / 588, 0x1161 + index % 588 / 28]
+            .into_iter()
+            .filter_map(char::from_u32)
+            .collect();
+        if !index.is_multiple_of(28) {
+            jamo.extend(char::from_u32(0x11A7 + index % 28));
+        }
+        let mut utf8 = [0; 4];
+        assert_eq!(normalized(uncased, c.encode_utf8(&mut utf8)), jamo);
+        assert_eq!(normalized(cased, c.encode_utf8(&mut utf8)), c.to_string());
+    }
+}
+
+/// The work of one encode on this thread.
+fn work_of(ours: &HuggingFaceTokenizer, text: &str) -> Work {
+    WORK.with(|work| work.set(Work::default()));
+    direct_ids(ours, text, false);
+    WORK.with(|work| work.get())
+}
+
+/// The work the encoder spends, counted: text of ASCII reads no table and
+/// runs no general path; a removed character or a whitespace, alone, in a
+/// run or inside a word, is answered by the table without a class search
+/// (the rules did one, and a whitespace in a run one more); a character
+/// whose entry says what it leaves (one of `known::ALONE_IN_RUN` alone in
+/// its run), a syllable and an ideograph run no general path; and in a
+/// general run the table answers the classes of the characters it holds.
+/// A change that brings back such work fails here. It counts work, not
+/// time: what a read of the table costs is the instruction counts' to show.
+#[test]
+fn the_counted_work_is_what_each_kind_of_character_needs() {
+    let (_, uncased) = pair(&definition(UNCASED));
+    let (_, cased) = pair(&definition(CASED));
+    let (_, kept) = pair(&definition(Flags {
+        clean_text: false,
+        ..UNCASED
+    }));
+    let english = "The quick brown fox, it said, jumps over 13 lazy dogs!\n";
+    for text in ["", "a", "sixteen bytes ab", english] {
+        assert_eq!(work_of(&kept, text), Work::default(), "{text:?}");
+    }
+    // Without `clean_text`, a lone whitespace or a character it would
+    // remove is answered by the table too.
+    for text in ["\u{85}", "\u{a0}", "\u{200b}", "\u{3000}", "x\u{ad}y"] {
+        let work = work_of(&kept, text);
+        assert_eq!((work.general_runs, work.class_searches), (0, 0), "{text:?}");
+    }
+    for ours in [&uncased, &cased] {
+        for text in ["", "a", "sixteen bytes ab", english] {
+            assert_eq!(work_of(ours, text), Work::default(), "{text:?}");
+        }
+        for (text, chars) in [
+            ("\u{200b}".repeat(65), 65),
+            ("\u{ad}".to_owned(), 1),
+            ("\u{85}".to_owned(), 1),
+            ("\u{a0}".to_owned(), 1),
+            ("\u{3000}\u{2003}\u{feff}".to_owned(), 3),
+            ("ab\u{200b}cd\u{a0}ef\u{ad}gh".to_owned(), 3),
+        ] {
+            let work = work_of(ours, &text);
+            assert_eq!(
+                work,
+                Work {
+                    table_reads: chars,
+                    general_runs: 0,
+                    class_searches: 0,
+                },
+                "{text:?}"
+            );
+        }
+    }
+    for c in held().filter(|&c| known::entry(c) != Some(known::GENERAL)) {
+        let work = work_of(&uncased, &format!("x{c}y"));
+        assert_eq!(
+            (work.general_runs, work.class_searches),
+            (0, 0),
+            "U+{:04X}",
+            u32::from(c)
+        );
+    }
+    for text in ["\u{d55c}\u{ad6d}\u{c5b4}", "\u{4e2d}\u{6587}", "x\u{ac00}y"] {
+        let work = work_of(&uncased, text);
+        assert_eq!((work.general_runs, work.class_searches), (0, 0), "{text:?}");
+    }
+    // A character of a block the table does not hold is itself under every
+    // rule set: no general run and no class search, for it nor for a removed
+    // character between two of them.
+    for ours in [&uncased, &cased, &kept] {
+        for text in [
+            "\u{1230}\u{120b}\u{121d}",
+            "\u{1230}\u{200b}\u{120b}\u{ad}\u{121d}",
+        ] {
+            let work = work_of(ours, text);
+            assert_eq!((work.general_runs, work.class_searches), (0, 0), "{text:?}");
+        }
+    }
+    // A sign the table holds that leaves one letter (the angstrom sign), and
+    // one whose decomposition holds starters alone: no general run.
+    for text in ["\u{212b}a", "x\u{9cb}\u{9cb}y"] {
+        let work = work_of(&uncased, text);
+        assert_eq!((work.general_runs, work.class_searches), (0, 0), "{text:?}");
+    }
+    // A character that decomposes to a mark the strip keeps takes the
+    // general run; in it the table answers every class.
+    let work = work_of(&uncased, "\u{1d15e}\u{200b}\u{e9}\u{301}");
+    assert_eq!((work.general_runs, work.class_searches), (1, 0));
 }
 
 #[test]
@@ -739,6 +1114,94 @@ fn print_the_class_tables() {
         println!("pub(super) const {name}: &[(u32, u32)] = &[");
         for (first, last) in ranges {
             println!("    (0x{first:04X}, 0x{last:04X}),");
+        }
+        println!("];");
+        println!();
+    }
+    println!("// END");
+}
+
+/// Prints the lists of `known.rs`: where the library leaves of a character
+/// the table holds another entry than the classes give it.
+///
+/// Run: `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_exceptions -- --ignored --nocapture`
+/// and replace the lists below the file's marker with the output.
+#[test]
+#[ignore = "prints the lists of wordpiece/known.rs"]
+#[expect(clippy::print_stdout)]
+fn print_the_known_exceptions() {
+    let (mut joins, mut alone) = (Vec::new(), Vec::new());
+    let (mut general, mut alone_in_run, mut starters) = (Vec::new(), Vec::new(), Vec::new());
+    for c in held() {
+        let entry = known_entry_of(c);
+        if entry == known_default_of(c) {
+            continue;
+        }
+        let (kind, to) = (entry & !known::CHAR_MASK, entry & known::CHAR_MASK);
+        let code = u32::from(c);
+        match kind {
+            known::JOINS => joins.push(format!("(0x{code:04X}, 0x{to:04X}),")),
+            known::ALONE => alone.push(format!("(0x{code:04X}, 0x{to:04X}),")),
+            known::ALONE_IN_RUN => alone_in_run.push(format!("0x{code:04X},")),
+            known::STARTERS => starters.push(format!("0x{code:04X},")),
+            _ => general.push(format!("0x{code:04X},")),
+        }
+    }
+    let mut blocks: Vec<u32> = (0x80..=0x10_FFFF)
+        .filter_map(char::from_u32)
+        .filter(|&c| !removed(c) && !c.is_whitespace() && !by_rule(c) && !plain(c))
+        .map(|c| u32::from(c) >> 8)
+        .collect();
+    blocks.dedup();
+    let blocks: Vec<String> = blocks
+        .iter()
+        .map(|block| format!("0x{block:02X},"))
+        .collect();
+    let lists = [
+        (
+            "JOINS_AS: &[(u32, u32)]",
+            "The characters that leave one other character, which joins the word.",
+            joins,
+            5,
+        ),
+        (
+            "ALONE_AS: &[(u32, u32)]",
+            "The characters that leave one other character, a word of its own.",
+            alone,
+            5,
+        ),
+        (
+            "TO_GENERAL: &[u32]",
+            "The characters that take the general path.",
+            general,
+            10,
+        ),
+        (
+            "ALONE_IN_RUN_AS: &[u32]",
+            "The characters of the entry `ALONE_IN_RUN`.",
+            alone_in_run,
+            10,
+        ),
+        (
+            "STARTERS_AS: &[u32]",
+            "The characters of the entry `STARTERS`.",
+            starters,
+            10,
+        ),
+        (
+            "MORE_BLOCKS: &[u32]",
+            "The blocks the table holds beyond those with a removed character or a\n/// whitespace.",
+            blocks,
+            12,
+        ),
+    ];
+    println!("\n// BEGIN");
+    for (name, doc, items, per_line) in lists {
+        println!("/// {doc}");
+        println!("#[rustfmt::skip]");
+        println!("const {name} = &[");
+        for line in items.chunks(per_line) {
+            println!("    {}", line.join(" "));
         }
         println!("];");
         println!();
