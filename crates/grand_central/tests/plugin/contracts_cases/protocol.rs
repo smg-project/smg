@@ -764,6 +764,12 @@ fn the_demands_fields_are_pinned() {
         ("output_window", 5, Type::Uint32),
         ("decoding", 6, Type::Uint32),
         ("realtime", 7, Type::Bool),
+        ("cache_salt", 8, Type::Bool),
+        ("extra_key", 9, Type::Bool),
+        ("prefill_vision_only", 10, Type::Bool),
+        ("stripped_decode", 11, Type::Bool),
+        ("media_hints", 12, Type::Bool),
+        ("media_detail", 13, Type::Bool),
     ];
     let parts: Vec<(String, i32, Type)> = parts
         .iter()

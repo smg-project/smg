@@ -225,6 +225,12 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
         output_window,
         decoding,
         realtime,
+        cache_salt,
+        extra_key,
+        prefill_vision_only,
+        stripped_decode,
+        media_hints,
+        media_detail,
     } = *stated;
     let references = match proto::demands::References::try_from(references) {
         Ok(proto::demands::References::None) => References::None,
@@ -244,5 +250,11 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
         output_window,
         decoding,
         realtime,
+        cache_salt,
+        extra_key,
+        prefill_vision_only,
+        stripped_decode,
+        media_hints,
+        media_detail,
     })
 }

@@ -39,6 +39,8 @@ use smg_worker::{
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
     worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
 };
+#[cfg(feature = "in-process")]
+use smg_worker::{labels, worker::WorkerType};
 #[cfg(feature = "controller")]
 use smg_worker::{registry::worker_model_ids, UNKNOWN_MODEL_ID};
 use tracing::warn;
@@ -72,7 +74,8 @@ use crate::document::spec::ViewLists;
 use crate::{
     document::spec::Pairing,
     engine::{
-        DemandFacts, EncodeClasses, EncodeMember, FixedFacts, LentList, PartnerClasses, Role,
+        demands::RouteSupport, DemandFacts, EncodeClasses, EncodeMember, FixedFacts, LentList,
+        PartnerClasses, Role,
     },
     store::{
         encoding::EncodeOffer,
@@ -1790,12 +1793,30 @@ impl Objects<Members> {
     /// What `row` states for a request's hard demands, as a lent list
     /// carries it. A controller's holder states its own number for the
     /// runtime of a row that states none ([`Self::numbering_wires`]).
-    fn demands_of(&self, row: &RowRemainder) -> DemandFacts {
-        let mut demands = row.demand_facts;
-        if self.numbers_wires && demands.runtime == 0 {
-            demands.runtime = wire_number(&row.engine_kind, row.wire_modes);
+    fn demands_of(&self, row: &RowRemainder, worker: &dyn Worker) -> DemandFacts {
+        let stated = row.demand_facts;
+        let runtime = if self.numbers_wires && stated.runtime == 0 {
+            wire_number(&row.engine_kind, row.wire_modes)
+        } else {
+            stated.runtime
+        };
+        let (cache_salt, extra_key) = labels::cache_partition_support(worker);
+        DemandFacts {
+            runtime,
+            references: stated.references,
+            host_pipeline: stated.host_pipeline,
+            window: stated.window,
+            decoding: stated.decoding,
+            realtime: worker.is_realtime_capable(),
+            support: RouteSupport {
+                cache_salt,
+                extra_key,
+                stripped_decode: *worker.worker_type() == WorkerType::Decode
+                    && labels::worker_takes_stripped_refs_side(worker),
+                media_hints: labels::worker_applies_hints(worker),
+                media_detail: labels::worker_takes_item_detail(worker),
+            },
         }
-        demands
     }
 
     /// What the holder's rows say of each of `members`, in order; `None`,
@@ -1823,12 +1844,7 @@ impl Objects<Members> {
                         laid.remainder.vision,
                     ),
                     id: Some(laid.remainder.standing.row),
-                    // As the row states (`demands_of`), but realtime, which
-                    // no registration's block states, is the object's own.
-                    demands: DemandFacts {
-                        realtime: member.is_realtime_capable(),
-                        ..self.demands_of(&laid.remainder)
-                    },
+                    demands: self.demands_of(&laid.remainder, member.as_ref()),
                 },
                 reach: Reach::of(&laid.remainder),
             })

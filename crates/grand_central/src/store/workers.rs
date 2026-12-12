@@ -179,7 +179,7 @@ pub struct WorkerFacts {
     pub drain_settle_secs: Option<u32>,
     /// The worker's facts for hard demands beside vision, in its host's
     /// numbers; [`DemandFacts`] says what the default meets.
-    pub demand_facts: DemandFacts,
+    pub demand_facts: DemandFacts<()>,
     /// The HTTP version a clear-text URL answered, if the writing registration
     /// probed (a controller's does); none on another wire or under `https://`.
     pub http_version: HttpVersion,

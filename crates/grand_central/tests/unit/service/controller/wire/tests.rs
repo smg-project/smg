@@ -644,6 +644,12 @@ fn demanded() -> (proto::Demands, Demands) {
         output_window: 512,
         decoding: 3,
         realtime: true,
+        cache_salt: true,
+        extra_key: true,
+        prefill_vision_only: true,
+        stripped_decode: true,
+        media_hints: true,
+        media_detail: true,
     };
     let read = Demands {
         runtime: 7,
@@ -653,6 +659,12 @@ fn demanded() -> (proto::Demands, Demands) {
         output_window: 512,
         decoding: 3,
         realtime: true,
+        cache_salt: true,
+        extra_key: true,
+        prefill_vision_only: true,
+        stripped_decode: true,
+        media_hints: true,
+        media_detail: true,
     };
     (stated, read)
 }

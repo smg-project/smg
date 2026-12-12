@@ -165,6 +165,16 @@ fn a_pairs_frame_that_demands_vision_is_answered_workers_that_take_images_on_eac
             meeting,
             "prefill {ahead}, decode {behind}"
         );
+        let prefill_only = proto::Demands {
+            prefill_vision_only: true,
+            ..vision
+        };
+        let meeting = if ahead {
+            Ok(every(&prefills[1..], &decodes))
+        } else {
+            Err(Some(unmet("vision")))
+        };
+        assert_eq!(answered(prefill_only), meeting);
     }
 }
 
@@ -179,6 +189,8 @@ fn a_pairs_frame_that_demands_vision_is_answered_workers_that_take_images_on_eac
 /// demand is answered any decode.
 #[test]
 fn a_decode_call_that_states_a_demand_is_answered_a_decode_that_meets_it() {
+    use proto::demands::References;
+
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     store
@@ -231,6 +243,16 @@ fn a_decode_call_that_states_a_demand_is_answered_a_decode_that_meets_it() {
         ..none
     };
     assert_eq!(answered(other), Err(Some(unmet("decoding"))));
+    let references = proto::Demands {
+        references: References::Any.into(),
+        ..none
+    };
+    assert_eq!(answered(references), Err(Some(unmet("references"))));
+    let partition = proto::Demands {
+        cache_salt: true,
+        ..none
+    };
+    assert_eq!(answered(partition), Err(Some(unmet("cache-partition"))));
 }
 
 /// A frame that stands alone at a side's phase and states a hard demand is

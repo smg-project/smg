@@ -110,7 +110,7 @@ pub(crate) struct RowRemainder {
     /// How the worker's signals reach the store.
     pub signals: Signals,
     /// What the worker states for a request's hard demands.
-    pub demand_facts: DemandFacts,
+    pub demand_facts: DemandFacts<()>,
     /// The HTTP version the worker answered its registration.
     pub http_version: HttpVersion,
     /// The number the row's controller told of its runtime and transport,

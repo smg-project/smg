@@ -1654,22 +1654,22 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 **Demands.**
 
-- A request states its hard demands in `Constraints::demands`, and a worker's registration states what it offers (`WorkerFacts::demand_facts`).
-
-- The door keeps the workers that meet them before any stage runs.
-
-- A registration that changes what a worker states is made in place.
-  The worker keeps its id, and the first decision behind the registration's answer reads the new statement.
-
-- The stock controller's `Decide` request states a request's demands on every frame (`DecideRequest.demands`).
-
-- A registration states whether its worker takes images (`WorkerSpec.vision`), so a demand for vision crosses too.
-  The stock controller holds a decode to that word on one runtime alone, the one whose encoders push their output.
-
-- A demand for a realtime session crosses as one boolean (`Demands.realtime`), and no field of a registration's block answers it.
-  The stock controller asks the worker's object, which reads the registration's label `realtime` at the value `true`.
-
-- A controller built before the demand reads none of it, so a host that asks one checks the worker it is answered.
+- Each frame carries `Constraints::demands` in `DecideRequest.demands`.
+  Before any stage runs, the controller checks them against each registration, including `WorkerFacts::demand_facts` and labels.
+- A worker keeps its id when its registration changes.
+  The next decision after the registration succeeds sees the change.
+- `WorkerSpec.vision` says whether a worker takes images.
+  Only the runtime whose encoders push their output checks this on decode.
+  A gRPC request can require vision on the prefill alone or let a compatible decode use the prefill's media identity.
+- Workers processing references must support the requested pipeline, hints and image detail.
+- The input and completion budget must each fit the worker's stated window.
+  A worker that states no window remains eligible.
+  A prefill checks only the input.
+- `Demands.cache_salt` and `Demands.extra_key` say which fields the worker and its wire must support.
+  The values stay at the gateway.
+- `Demands.realtime` requires the worker's registration to carry the label `realtime=true`.
+- Older controllers ignore fields they do not know.
+  The host checks the workers they return.
 
 **The body's size.**
 
@@ -1725,7 +1725,7 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 - Candidate positions stay with the controller.
 
-- A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window`, `decoding` or `realtime`.
+- A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `cache-partition`, `context-window`, `decoding` or `realtime`.
   Any other stage reads `controller`, but for six names of the engine's own.
 
 - A shed keeps those six names too.
@@ -1920,8 +1920,8 @@ let placement = asked.place(&request)?;
 - A host that keeps the answers a load guard is made from asks by the decode's answer: `Placed::decode_asked`, then `Placed::decode_placed`.
   Each lends the answer's side to the host's call and holds its lock for that call alone, so no lock crosses the wait.
 
-- One call asks the controller once.
-  The route's own rule crosses in no frame.
+- Each call sends the controller one request with its hard demands.
+  The gateway checks the answer against its local rules.
 
 - The call asks for a single request, for a pair and for an encode request.
   The host's engine decides an encode request that names its worker.

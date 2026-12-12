@@ -164,6 +164,12 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
         output_window,
         decoding,
         realtime,
+        cache_salt,
+        extra_key,
+        prefill_vision_only,
+        stripped_decode,
+        media_hints,
+        media_detail,
     } = demands;
     (!demands.is_none()).then(|| proto::Demands {
         runtime,
@@ -179,6 +185,12 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
         output_window,
         decoding: u32::from(decoding),
         realtime,
+        cache_salt,
+        extra_key,
+        prefill_vision_only,
+        stripped_decode,
+        media_hints,
+        media_detail,
     })
 }
 
@@ -317,7 +329,8 @@ const fn behind(demand: UnmetDemand) -> Option<UnmetDemand> {
         UnmetDemand::Runtime => Some(UnmetDemand::Vision),
         UnmetDemand::Vision => Some(UnmetDemand::References),
         UnmetDemand::References => Some(UnmetDemand::Pipeline),
-        UnmetDemand::Pipeline => Some(UnmetDemand::Window),
+        UnmetDemand::Pipeline => Some(UnmetDemand::CachePartition),
+        UnmetDemand::CachePartition => Some(UnmetDemand::Window),
         UnmetDemand::Window => Some(UnmetDemand::Decoding),
         UnmetDemand::Decoding => Some(UnmetDemand::Realtime),
         UnmetDemand::Realtime => None,

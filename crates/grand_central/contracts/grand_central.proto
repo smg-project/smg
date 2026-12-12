@@ -884,7 +884,7 @@ message DecideRequest {
   // it was.
   //
   // A stated demand is read on every frame. A worker is held by its role:
-  // - a single worker, a decode and a decode call's decode: to every part
+  // - a single worker and a decode: to every part its side receives
   // - a prefill, in a pair or alone: to every part but output_window and
   //   decoding
   // - an encoder that takes an encode request's items: to runtime, vision
@@ -948,17 +948,9 @@ message DecideRequest {
   bool holds_requests = 13;
 }
 
-// What a request demands of the worker that takes it. A worker meets a
-// demand by what its registration states (DemandFacts). The two numbers
-// are the asking party's own: the controller compares each with a worker's
-// and reads no more of it. A runtime number of 16,777,216 or above is no
-// party's own: it is the number a controller gave a row
-// (WorkerRow.wire_number), which no build writes yet.
-//
-// Whether a worker takes images is its row's own bit, which its
-// registration states (WorkerSpec.vision), read for a decode as that field
-// says. A list the demands leave nobody is shed with no endpoint, under
-// the stage of the demand that took its last worker.
+// The controller checks the request against each worker's registration.
+// WorkerSpec.vision describes how each runtime handles images on decode.
+// A list left empty is shed under the demand that removed its last worker.
 message Demands {
   // Where a request's media by reference may be processed.
   enum References {
@@ -991,14 +983,19 @@ message Demands {
   // out of range above, by this field. Only a worker that states the same
   // number takes it. 0 demands none.
   uint32 decoding = 6;
-  // The request is a realtime session's set-up: only a worker that takes
-  // such a session takes it. No field of DemandFacts states that of a
-  // worker. Its registration's labels do (WorkerSpec.labels): the label
-  // `realtime` with the value `true`. False demands none. A controller
-  // built before the field reads none of it, and may answer a worker that
-  // takes no such session: the asking party checks the worker it is
-  // answered.
+  // Realtime set-up requires a worker with the label `realtime=true`.
+  // The caller checks the answer when an older controller skips a field.
   bool realtime = 7;
+  // Each required field must reach the engine. Values stay with the caller.
+  bool cache_salt = 8;
+  bool extra_key = 9;
+  // The prefill alone needs vision. A stripped decode takes the prefill's
+  // media identity where the worker supports that handoff.
+  bool prefill_vision_only = 10;
+  bool stripped_decode = 11;
+  // Options the worker must apply to media by reference.
+  bool media_hints = 12;
+  bool media_detail = 13;
 }
 
 // The encode items of a request and what it asks for them.

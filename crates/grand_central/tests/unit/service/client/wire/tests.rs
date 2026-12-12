@@ -563,6 +563,12 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         output_window: 512,
         decoding: 255,
         realtime: true,
+        cache_salt: true,
+        extra_key: true,
+        prefill_vision_only: true,
+        stripped_decode: true,
+        media_hints: true,
+        media_detail: true,
     };
     let stated = proto::Demands {
         runtime: 7,
@@ -572,6 +578,12 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         output_window: 512,
         decoding: 255,
         realtime: true,
+        cache_salt: true,
+        extra_key: true,
+        prefill_vision_only: true,
+        stripped_decode: true,
+        media_hints: true,
+        media_detail: true,
     };
     assert_eq!(read(whole), (Some(stated), whole));
     // One part alone is a demand: it is stated, and comes back alone.
@@ -583,7 +595,27 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
             ..none
         },
         Demands {
+            vision: true,
+            prefill_vision_only: true,
+            ..none
+        },
+        Demands {
             references: References::Any,
+            ..none
+        },
+        Demands {
+            references: References::Any,
+            stripped_decode: true,
+            ..none
+        },
+        Demands {
+            references: References::Any,
+            media_hints: true,
+            ..none
+        },
+        Demands {
+            references: References::Any,
+            media_detail: true,
             ..none
         },
         Demands {
@@ -604,6 +636,14 @@ fn a_requests_demands_cross_the_wire_part_by_part() {
         },
         Demands {
             realtime: true,
+            ..none
+        },
+        Demands {
+            cache_salt: true,
+            ..none
+        },
+        Demands {
+            extra_key: true,
             ..none
         },
     ];
@@ -881,6 +921,7 @@ fn a_shed_keeps_a_demands_stage_and_reads_a_documents_stage_as_the_controllers()
         UnmetDemand::Vision,
         UnmetDemand::References,
         UnmetDemand::Pipeline,
+        UnmetDemand::CachePartition,
         UnmetDemand::Window,
         UnmetDemand::Decoding,
         UnmetDemand::Realtime,

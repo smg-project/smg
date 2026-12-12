@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use axum::response::Response;
 use openai_protocol::common::GenerationRequest;
+use smg_grand_central::engine::Demands;
 use smg_worker::identity::basic::{ConnectionMode, Worker, WorkerType};
 use tracing::debug;
 
@@ -119,6 +120,14 @@ impl ContextRequirements {
     /// captured (the encode-prefill-decode mode's default).
     pub(crate) fn output_tokens(self) -> Option<u32> {
         self.output_tokens
+    }
+
+    pub(crate) fn require_windows(self, demands: &mut Demands) {
+        let input = self
+            .input_tokens
+            .saturating_add(usize::from(self.scoring_position));
+        demands.input_window = u32::try_from(input).unwrap_or(u32::MAX);
+        demands.output_window = self.output_tokens.unwrap_or(0);
     }
 
     /// Unknown windows remain eligible; no character estimate or token sum is used.

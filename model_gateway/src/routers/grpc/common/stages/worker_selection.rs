@@ -14,7 +14,7 @@ use axum::{
 use futures::{future::Either, FutureExt};
 use parking_lot::Mutex;
 use smg_grand_central::{
-    engine::{EncodeItems, Identity, InProcess, MediaCounts, References},
+    engine::{Demands, EncodeItems, Identity, InProcess, MediaCounts, References},
     store,
 };
 use smg_worker::{
@@ -803,16 +803,12 @@ impl WorkerSelectionStage {
                         None,
                     )
                 } else {
-                    let decider = own.decider(&self.policy_registry);
+                    let decider = own.decider(&self.policy_registry).requiring(|| {
+                        inputs
+                            .media
+                            .demands(inputs.context_requirements, inputs.partition)
+                    });
                     let mut answer = match &decider {
-                        // Under a controller the request is asked, by its
-                        // plain facts and no rule of this stage: no rule
-                        // crosses in a frame. A request its route pins to a
-                        // wire states that wire (`select_regular` says how
-                        // a controller reads it). The ask states the
-                        // request's caller, as the selection behind the
-                        // wait does. The `let` ends every borrow the ask
-                        // took of the request ahead of the wait.
                         placement::Decider::Controller(asking) => {
                             let ask = asking.ask(
                                 &self.worker_registry,
@@ -1256,13 +1252,11 @@ impl WorkerSelectionStage {
                 // controller: it reads nothing of who decides.
                 let own = placement::OwnPlacer(self.policy_registry.engine());
                 let rid = ctx.routing.rid.as_deref();
-                let decider = own.0.is_some().then(|| own.decider(&self.policy_registry));
+                let decider = own.0.is_some().then(|| {
+                    own.decider(&self.policy_registry)
+                        .requiring(|| media.demands(context_requirements, partition))
+                });
                 let answer = match &decider {
-                    // Under a controller a retry is asked as a first
-                    // attempt is, by its plain facts: the wire of its
-                    // retained plan and the workers it tried, and no
-                    // rule of this stage. The `let` ends every borrow
-                    // the ask took of the request ahead of the wait.
                     Some(placement::Decider::Controller(asking)) => {
                         let asked = PlacementInputs {
                             text,
@@ -1494,20 +1488,8 @@ impl WorkerSelectionStage {
         self.mode != WorkerSelectionMode::Regular && self.policy_registry.engine().is_some()
     }
 
-    /// The first half of a pair's decode asked of the gateway's controller
-    /// behind its prefill's answer ([`placement::Asking::ask_decode`]):
-    /// what the dispatch calls where the controller decides
-    /// ([`Self::decode_decider`]). The stage states the request again
-    /// ([`Self::decode_call`]), pinned to no wire. The frame so states no
-    /// runtime and no transport, where the pair's own ask states the wire
-    /// its pair is pinned to ([`Self::ask_pd_pair`]): the controller
-    /// knows a worker's runtime by its registration alone. The second
-    /// half holds each decode the answer names to the retained plan's
-    /// wire.
-    ///
-    /// No rule of the stage is asked here: no gate is tried ahead of the
-    /// wait, and no claim crosses it. `None` for a decode that is owed no
-    /// call: the dispatch sends the decode it has.
+    /// The built request may move only to a decode with at least the first
+    /// worker's window. The route checks the retained wire after the wait.
     pub(crate) fn ask_decode<'k>(
         &self,
         asking: &'k placement::Asking,
@@ -1516,7 +1498,20 @@ impl WorkerSelectionStage {
     ) -> Option<placement::AskDecode<'k>> {
         let (wait, _) = self.decode_call(request, first, |call| {
             let call = placement::DecodeCall { wire: None, ..call };
-            asking.ask_decode(call, first)
+            let stripped = self.refs_stripped_decode(
+                request.wire.requires_media_refs,
+                request.routing.language_model_reads_grids,
+            );
+            let media = MediaDemands::NONE
+                .with_wire(Some(request.wire))
+                .with_refs_stripped_decode(stripped);
+            let mut demands = media.demands(
+                ContextRequirements::default(),
+                request.routing.cache_partition,
+            );
+            demands.vision = request.routing.decode_needs_vision && vision_capable(&**first);
+            demands.input_window = first.context_length(request.model_id).unwrap_or(u32::MAX);
+            asking.ask_decode(call, first, demands)
         });
         wait
     }
@@ -1747,11 +1742,21 @@ impl WorkerSelectionStage {
     ) -> Result<(AdmittedPdPair, PrefillAhead), Response> {
         // Who decides is read ahead of the admission and held to its end:
         // an answer borrows its asking.
-        let decider = self.pair_decider();
+        let mut decider = self.pair_decider();
         let mut ran = placement::Runs::default();
-        let asked = if let Some(placement::Decider::Controller(asking)) = &decider {
+        let asked = if let Some(placement::Decider::Controller(asking)) = &mut decider {
             let stated = demand.stated(restated);
-            match self.ask_pd_pair(asking, model_id, inputs().at_ask(&ran), wire, stated) {
+            let inputs = inputs().at_ask(&ran);
+            let ask = self.ask_pd_pair(asking, model_id, inputs, wire, stated, |pairs| {
+                let mut demands = media.demands(demand.context, demand.partition);
+                demands.vision = demand.prefill;
+                demands.prefill_vision_only = demand.prefill
+                    && !demand
+                        .decode_vision(model_id, pairs, wire, inputs.candidate_filter)
+                        .required;
+                demands
+            });
+            match ask {
                 Some(ask) => Some((ask.await, stated)),
                 None => None,
             }
@@ -1823,19 +1828,8 @@ impl WorkerSelectionStage {
         self.policy_registry.engine().is_some()
     }
 
-    /// The ask of a pair's two workers where a controller decides
-    /// ([`placement::Asking::ask_pair`]): over the pair index of the
-    /// model's snapshot as it stands now, by the request's plain facts.
-    /// `wire` is the wire the pair is pinned to, a retry's retained
-    /// plan's or the one its route pins a first attempt to: the ask
-    /// states it as the request's hold, and the engine's call turns it
-    /// into the one number the controller reads the held workers of both
-    /// lists by. Where no one number names them nobody is asked, and the
-    /// answer leaves the pair to the gateway's own engine. No rule of this
-    /// stage crosses in a frame, and the ask goes out ahead of the
-    /// selection's own narrowing: the admission's selection holds the
-    /// answer to each, over the lists as they stand behind the wait.
-    /// `None` where the index pairs nothing.
+    /// Ask for the pair before admission. If the index pairs nothing or
+    /// the pinned workers share no wire number, the gateway decides.
     ///
     /// The encode stage makes this ask for a request that carries no item
     /// ([`Self::admit_encode_prefill_decode_workers`]): such a request is
@@ -1847,14 +1841,16 @@ impl WorkerSelectionStage {
     #[inline(never)]
     fn ask_pd_pair<'k>(
         &self,
-        asking: &'k placement::Asking,
+        asking: &'k mut placement::Asking,
         model_id: &str,
         inputs: PlacementInputs<'_>,
         wire: Option<WireConstraint>,
         stated: placement::Stated,
+        demands: impl FnOnce(&PdPairIndex) -> Demands,
     ) -> Option<placement::AskPair<'k>> {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+        asking.require(demands(&pairs));
         asking.ask_pair(
             &self.worker_registry,
             &self.policy_registry,
@@ -1899,19 +1895,28 @@ impl WorkerSelectionStage {
     ) -> Result<(AdmittedEpdSelection, PrefillAhead), Response> {
         // The route keeps its controller's side until the answer is placed:
         // the ask borrows it.
-        let decider;
+        let mut decider;
         let mut answer = None;
         // The ask and each pass through admission share the first miss.
         let mut ran = placement::Runs::default();
         let own = placement::OwnPlacer(self.policy_registry.engine());
         if demand.wire.is_none() || own.0.is_some() {
             decider = own.decider(&self.policy_registry);
-            if let placement::Decider::Controller(asking) = &decider {
+            if let placement::Decider::Controller(asking) = &mut decider {
                 let asked = inputs().at_ask(&ran);
                 let ask = if encode_item_hashes.is_empty() {
                     let stated = stated().stated;
-                    self.ask_pd_pair(asking, model_id, asked, demand.wire, stated)
+                    self.ask_pd_pair(asking, model_id, asked, demand.wire, stated, |_| {
+                        demand.partition.demands()
+                    })
                 } else {
+                    let mut demands = demand.partition.demands();
+                    if demand.encode.hints || demand.encode.detail {
+                        demands.references = References::Any;
+                        demands.media_hints = demand.encode.hints;
+                        demands.media_detail = demand.encode.detail;
+                    }
+                    asking.require(demands);
                     let items = encode_item_hashes;
                     self.ask_encode(asking, model_id, asked, items, demand, stated())
                 };
@@ -1991,13 +1996,7 @@ impl WorkerSelectionStage {
     /// Asks the controller this gateway is under for an encode request's
     /// pair and its items' encoders: the first half of the asked placement
     /// ([`placement::Asking::ask_pair`]), over the generation as it stands
-    /// now. What the request adds for its items is stated as the engine's
-    /// own arm states it ([`Self::encode_ask`]), and the wait that is
-    /// answered holds nothing of it: the arm states it again where the
-    /// answer is placed ([`Self::encode_by_engine`]). The three rules of
-    /// this route, the encoders' places and the gateway's vetoes cross in
-    /// no frame of the ask: each is read at that placing, and none is
-    /// stated here.
+    /// now. The route states the items again when it checks the answer.
     /// Out of line and cold: a gateway under no controller holds none of it.
     #[cold]
     #[inline(never)]
@@ -2155,10 +2154,8 @@ fn reads_the_request_alike(first: &dyn Worker, worker: &dyn Worker) -> bool {
         && !is_moriio_worker(worker)
 }
 
-/// Whether `worker`'s context window for `model` holds every request that
-/// `first`'s holds. The request's sizes were checked against the first
-/// decode alone, where the pair was placed with no window demand stated. A
-/// worker that states no window binds nothing, as at that check.
+/// The new decode must hold every request the first could hold.
+/// A worker that states no window binds nothing.
 fn holds_what_the_first_holds(first: &dyn Worker, worker: &dyn Worker, model: &str) -> bool {
     match (first.context_length(model), worker.context_length(model)) {
         (_, None) => true,
@@ -2345,13 +2342,65 @@ impl PairDemands {
         Self { partition, ..self }
     }
 
-    /// The demand on the side `worker` serves.
-    fn on(self, worker: &dyn Worker) -> bool {
-        match worker.worker_type() {
+    fn vision_met_by(self, worker: &dyn Worker) -> bool {
+        let needs_vision = match worker.worker_type() {
             WorkerType::Prefill => self.prefill,
             _ => self.decode,
+        };
+        !needs_vision || vision_capable(worker)
+    }
+
+    fn admits(self, worker: &dyn Worker, caller: Option<CandidateFilter<'_>>) -> bool {
+        caller.is_none_or(|accepts| accepts(worker)) && self.partition.met_by(worker)
+    }
+
+    /// A ready pair that can use the prefill's media identity need not wait
+    /// for a vision decode. Otherwise membership decides the preference.
+    fn decode_vision(
+        self,
+        model_id: &str,
+        pairs: &PdPairIndex,
+        wire: Option<WireConstraint>,
+        caller: Option<CandidateFilter<'_>>,
+    ) -> DecodeVision {
+        let fallback_side = |worker: &dyn Worker| {
+            self.takes_refs(worker)
+                && self.partition.met_by(worker)
+                && match worker.worker_type() {
+                    WorkerType::Prefill => {
+                        vision_capable(worker) && multimodal::prefill_returns_media_identity(worker)
+                    }
+                    _ => {
+                        multimodal::decode_takes_media_identity(worker) && !is_moriio_worker(worker)
+                    }
+                }
+        };
+        // A tried pair still counts when judging the request's window.
+        let fallback_paired =
+            self.refs_stripped_decode && pair_admitted_by(pairs, wire, &fallback_side);
+        let ready = |worker: &dyn Worker| {
+            worker.routing_state().eligible_ignoring_overload()
+                && self.context.admits(worker, model_id)
+        };
+        let fallback_ready = fallback_paired
+            && pair_admitted_by(pairs, wire, &|worker| {
+                fallback_side(worker) && self.admits(worker, caller) && ready(worker)
+            });
+        let preferred = |worker: &dyn Worker| {
+            self.vision_met_by(worker)
+                && self.admits(worker, caller)
+                && (!fallback_ready || ready(worker))
+        };
+        DecodeVision {
+            required: self.decode && pair_admitted_by(pairs, wire, &preferred),
+            fallback_paired,
         }
     }
+}
+
+struct DecodeVision {
+    required: bool,
+    fallback_paired: bool,
 }
 
 /// The predicate of a request whose prefill side needs a vision encoder, on
@@ -2515,6 +2564,23 @@ impl MediaDemands {
         hints: false,
         detail: false,
     };
+
+    fn demands(self, context: ContextRequirements, partition: CachePartitionDemand) -> Demands {
+        let mut demands = partition.demands();
+        context.require_windows(&mut demands);
+        demands.vision = self.vision;
+        if self.media_refs {
+            demands.media_hints = self.hints;
+            demands.media_detail = self.detail;
+            demands.stripped_decode = self.refs_stripped_decode;
+            demands.references = match self.pipeline {
+                PipelinePin::Any => References::Any,
+                PipelinePin::Only => References::Caller,
+                PipelinePin::Never => References::Worker,
+            };
+        }
+        demands
+    }
 
     /// These demands plus the retained plan's pins on a retry.
     fn with_wire(self, wire: Option<WireConstraint>) -> Self {
@@ -3764,24 +3830,15 @@ impl WorkerSelectionStage {
             return Err(PdSelectionFailure::CachePartitionUnsupported(partition));
         }
         let caller = inputs.candidate_filter;
-        let admitted = move |worker: &dyn Worker| {
-            caller.is_none_or(|accepts| accepts(worker)) && partition.met_by(worker)
-        };
-        let with_vision = move |worker: &dyn Worker| {
-            (!demand.on(worker) || vision_capable(worker)) && admitted(worker)
-        };
+        let admitted = move |worker: &dyn Worker| demand.admits(worker, caller);
+        let with_vision =
+            move |worker: &dyn Worker| demand.vision_met_by(worker) && admitted(worker);
         let prefill_with_vision =
             move |worker: &dyn Worker| prefill_vision_capable(worker) && admitted(worker);
-        // A stripped references side may fall back to a decode without the
-        // encoder that takes the references (`takes_refs`), whose side is
-        // made of the prefill's media identity
-        // (`multimodal::decode_takes_media_identity`): only a prefill the
-        // dispatch asks for it returns it (NIXL, or Mooncake with an engine
-        // id), and lenient pairing also pairs such a decode with a prefill
-        // on no connector, whose dispatch refuses the request. The
-        // fallback's pairs are those of such a decode with a prefill that
-        // returns it.
-        let stripped = demand.refs_stripped_decode;
+        let DecodeVision {
+            required: require_decode_vision,
+            fallback_paired,
+        } = demand.decode_vision(model_id, pairs, wire, caller);
         let returns_identity = |worker: &dyn Worker| {
             !matches!(worker.worker_type(), WorkerType::Prefill)
                 || multimodal::prefill_returns_media_identity(worker)
@@ -3795,46 +3852,6 @@ impl WorkerSelectionStage {
                     _ => !is_moriio_worker(worker),
                 }
         };
-        // Membership's answer and the media demand's, never the attempt's
-        // exclusions (the ledger): a tried fallback pair still counts, as the
-        // context refusal judges by it too. A MoRI-IO decode is no fallback:
-        // the dispatch refuses it. A side that does not give the request's
-        // cache partition fields to its engine is no fallback either.
-        let fallback_side = |worker: &dyn Worker| {
-            takes_refs(worker)
-                && partition.met_by(worker)
-                && match worker.worker_type() {
-                    WorkerType::Prefill => {
-                        prefill_vision_capable(worker) && returns_identity(worker)
-                    }
-                    _ => {
-                        multimodal::decode_takes_media_identity(worker) && !is_moriio_worker(worker)
-                    }
-                }
-        };
-        let fallback_paired = stripped && pair_admitted_by(pairs, wire, &fallback_side);
-        // A worker that could take the request now: ready (one over the
-        // overload thresholds alone still counts, as the placement steers
-        // such a pool by load), in a window that holds the request.
-        let takes_it_now = |worker: &dyn Worker| {
-            worker.routing_state().eligible_ignoring_overload()
-                && demand.context.admits(worker, model_id)
-        };
-        // While a fallback pair could take the request now (admitted for
-        // this attempt too), the preference counts only the pairs with the
-        // encoder that could as well; a decode with the encoder that is
-        // down or too narrow leaves the request to the fallback. With no
-        // such fallback the preference is membership's, as for every other
-        // request: the request waits for such a decode, is placed on a
-        // stalled one by the placement's liveness fallback, or is refused by
-        // its window.
-        let fallback_ready = fallback_paired
-            && pair_admitted_by(pairs, wire, &|worker: &dyn Worker| {
-                fallback_side(worker) && admitted(worker) && takes_it_now(worker)
-            });
-        let preferred =
-            |worker: &dyn Worker| with_vision(worker) && (!fallback_ready || takes_it_now(worker));
-        let require_decode_vision = demand.decode && pair_admitted_by(pairs, wire, &preferred);
         // On the fallback, the prefills that return no identity are kept
         // out; with no fallback paired the pool is used as it is, and the
         // dispatch names the gap.
@@ -3859,10 +3876,7 @@ impl WorkerSelectionStage {
             takes_refs(worker)
                 && partition.met_by(worker)
                 && (!demand.prefill || prefill_vision_capable(worker))
-                && (fallback_paired
-                    || !require_decode_vision
-                    || !demand.on(worker)
-                    || vision_capable(worker))
+                && (fallback_paired || !require_decode_vision || demand.vision_met_by(worker))
         };
         // With a fallback pair a member, a pair holds the request for the
         // refusal by what it is, whatever its readiness or the ledger: a
@@ -4025,8 +4039,8 @@ impl WorkerSelectionStage {
     /// first ask in the engine's place: the controller's pair and encoders
     /// on the gateway's own objects of them, and the gateway's own engine
     /// where the controller gave no answer in time or none of its targets
-    /// holds. A controller's shed is the request's answer: no classic line
-    /// names a gap behind it and no ask goes out once more. Its queue holds
+    /// holds. Membership can explain a controller's refusal to the client
+    /// without another decision. A queue holds
     /// the request, as a ticket does that the request keeps or takes where
     /// no answer came (the placement's `CONTROLLER_WAIT`): the stage waits
     /// for the turn and asks the controller again with the ticket. The ask
@@ -4141,9 +4155,7 @@ impl WorkerSelectionStage {
             false,
         ) {
             Ok(placed) => Ok(placed),
-            // The placement's own four answers are the request's, and so is
-            // its controller's refusal.
-            Err(failure) if refused || placement_answers(&failure) => {
+            Err(failure) if placement_answers(&failure) => {
                 Err(EpdSelectionFailure::Placement(failure))
             }
             // So is the miss of a request that an admission holds: the stage
@@ -4152,7 +4164,7 @@ impl WorkerSelectionStage {
             Err(failure) if inputs.hold.is_some_and(placement::RequestHold::waits) => {
                 Err(EpdSelectionFailure::Placement(failure))
             }
-            Err(_) => self.encode_selection_over(
+            Err(failure) => self.encode_selection_over(
                 Arc::clone(&snapshot),
                 model_id,
                 inputs,
@@ -4160,7 +4172,7 @@ impl WorkerSelectionStage {
                 demand,
                 prefill_capacity,
                 || stated,
-                Some(&ask),
+                Some(if refused { Err(failure) } else { Ok(&ask) }),
                 None,
             ),
         }
@@ -4227,23 +4239,9 @@ impl WorkerSelectionStage {
     /// items are spread over distinct encoders, a chunk of items each
     /// ([`assign_prepared_encode_workers`]).
     ///
-    /// `again` is lent where Grand Central was asked and placed nobody for
-    /// the request: its arm calls these lines with its own ask
-    /// ([`AskedAgain`]). They run as far as their pair and assign no
-    /// encoder. They name the gap as they name it for a classic request.
-    /// Where they name none, the engine is asked the request once more with
-    /// their filter of the pair in the place of the arm's three rules, and
-    /// what it places is the answer. The placement's own answers are that
-    /// ask's too, as they are the first's ([`placement_answers`]), but for
-    /// the wait at the prefills' limit: that wait is a fact of the lists,
-    /// and the pair alone says it again. Any other failure of the ask is
-    /// dropped, and they ask for the pair alone, as they ask for a classic
-    /// request's ahead of its encoders: the engine places that pair, by one
-    /// more call ([`placement::select_pair`]). A failure of the pair is
-    /// said again by that call, under the same filter, and it is the
-    /// answer. A pair that is placed is let go, which the engine hears as a
-    /// release. The answer is then no role's own: the stage judges each
-    /// role.
+    /// After a miss, membership can explain the refusal to the client.
+    /// Only a local miss can try another filter. A controller's refusal
+    /// ends the request before another placement.
     ///
     /// `answer` is the gateway's controller's, where the route waited for
     /// one ([`Self::ask_encode`]): it is handed to the engine's
@@ -4271,7 +4269,7 @@ impl WorkerSelectionStage {
         demand: EpdDemands,
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         stated: impl FnOnce() -> EncodeStated,
-        again: Option<AskedAgain<'_>>,
+        again: Option<Result<AskedAgain<'_>, Box<PairFailure>>>,
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let needs_encode = !encode_item_hashes.is_empty();
@@ -4466,6 +4464,7 @@ impl WorkerSelectionStage {
         if demand.decode_vision && ec_pair_exists && !vision_pair_exists {
             return Err(EpdSelectionFailure::DecodeVisionUnsupported);
         }
+        let again = again.transpose().map_err(EpdSelectionFailure::Placement)?;
         // Unknown reference identities may be grid-free. Prefer a vision D
         // when registered, but retain the stripped-hash path otherwise; the
         // post-encode dispatch check rejects actual grids before sending P/D.
@@ -8583,17 +8582,9 @@ mod tests {
             served.expect("the controller stops clean");
         }
 
-        /// An answer none of whose decodes takes the built request is given
-        /// up. A controller's pair under a spec that picks the decode
-        /// behind its prefill, its prefill's send said: the first half of
-        /// the call is awaited, and the controller counts the request on
-        /// the decode it issued by it. The dispatch here states a wire that
-        /// forwards media references, which no decode of the pair takes.
-        /// So the second half takes no decode: the controller's count on
-        /// the decode is back at none, while its prefill stays booked. The
-        /// first decision's decode stands at the gateway.
+        /// The gateway alone knows which workers already answered this request.
         #[tokio::test]
-        async fn a_decode_calls_answer_that_takes_no_built_request_is_given_up() {
+        async fn a_decode_the_attempt_ledger_excludes_is_given_back_to_the_controller() {
             const PAIR: [&str; 2] = ["grpc://127.0.0.1:8417", "grpc://127.0.0.1:8418"];
             let (controller, _spec) = controller_picking_the_decode_later().await;
             let address = controller
@@ -8617,11 +8608,7 @@ mod tests {
                 later_in_force(&app).await;
                 let stage = pair_stage_of(&app);
                 let asking = asking(&stage);
-                let forwards_refs = WireConstraint {
-                    requires_media_refs: true,
-                    ..followed_wire(&app)
-                };
-                let ledger = AttemptLedger::default();
+                let wire = followed_wire(&app);
                 let read = || rows.map(|row| counted_on(&holder, row));
 
                 let released = async {
@@ -8638,7 +8625,11 @@ mod tests {
                         let decode = workers.decode().expect("a pair's decode");
                         let _sent = prefill.sent();
                         let mut guards = LoadGuards::behind_prefill(&workers, None, 1);
-                        let request = request_again(&routing, &ledger, forwards_refs);
+                        let ledger = AttemptLedger::default();
+                        let mut failure = error::internal_error("engine_failure", "engine failure");
+                        mark_upstream_answer(&mut failure);
+                        ledger.settle(&mut failure, [decode.worker()], []);
+                        let request = request_again(&routing, &ledger, wire);
                         let Some(wait) = stage.ask_decode(&asking, &request, decode) else {
                             continue;
                         };
@@ -17904,9 +17895,7 @@ mod tests {
         urls
     }
 
-    /// The prefill side needs the encoder for any image or video, processed
-    /// or referenced, and whenever the decode side does; the decode side's
-    /// demand is `decode_needs_vision`'s alone.
+    /// A single image can leave the decode side with text alone.
     #[test]
     fn vision_demand_follows_the_request_s_media() {
         use llm_multimodal::MediaContentPart;
@@ -17979,21 +17968,17 @@ mod tests {
         assert!(!stage(WorkerSelectionMode::PrefillDecode).prefill_side_needs_vision(false));
 
         let prefill = labeled_worker("grpc://127.0.0.1:9000", "m", WorkerType::Prefill, UNLABELED);
-        let decode = labeled_worker("grpc://127.0.0.1:9001", "m", WorkerType::Decode, UNLABELED);
+        let text_only = |url, role| labeled_worker(url, "m", role, NO_VISION_ENCODER);
+        let decode = text_only("grpc://127.0.0.1:9001", WorkerType::Decode);
+        let text_prefill = text_only("grpc://127.0.0.1:9002", WorkerType::Prefill);
         let image = PairDemands::new(true, false);
-        assert!(image.on(prefill.as_ref()));
-        assert!(!image.on(decode.as_ref()));
+        assert!(image.vision_met_by(prefill.as_ref()));
+        assert!(!image.vision_met_by(text_prefill.as_ref()));
+        assert!(image.vision_met_by(decode.as_ref()));
+        assert!(!PairDemands::new(true, true).vision_met_by(decode.as_ref()));
         assert!(prefill_vision_capable(decode.as_ref()));
         assert!(prefill_vision_capable(prefill.as_ref()));
-        assert!(!prefill_vision_capable(
-            labeled_worker(
-                "grpc://127.0.0.1:9002",
-                "m",
-                WorkerType::Prefill,
-                NO_VISION_ENCODER
-            )
-            .as_ref()
-        ));
+        assert!(!prefill_vision_capable(text_prefill.as_ref()));
     }
 
     /// An image request's prefill side pairs with a prefill worker that has
@@ -18754,7 +18739,7 @@ mod tests {
 
     /// [`labeled_worker_on`] with the context window `window` for
     /// `model_id`, none stated when `None`.
-    fn windowed_worker_on(
+    pub(super) fn windowed_worker_on(
         url: &str,
         model_id: &str,
         worker_type: WorkerType,
@@ -18983,7 +18968,7 @@ mod tests {
 
     /// A one-image media-references plan whose model's language model reads
     /// the grid tensors (`reads_grids`) or reads none of them.
-    fn refs_plan(reads_grids: bool) -> multimodal::MediaPlan {
+    pub(super) fn refs_plan(reads_grids: bool) -> multimodal::MediaPlan {
         let mut plan = multimodal::MediaPlan::new([llm_multimodal::MediaContentPart::ImageUrl {
             url: "https://a/1.png".to_string().into(),
             detail: None,
