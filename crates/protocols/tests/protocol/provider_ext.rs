@@ -1625,6 +1625,341 @@ fn non_k3_models_ignore_thinking_effort_values() {
 }
 
 #[expect(clippy::expect_used, reason = "test helper")]
+fn strict_tool_request(model: &str, strict: bool, parameters: &Value) -> ChatCompletionRequest {
+    serde_json::from_value(json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {
+            "name": "plan", "strict": strict, "parameters": parameters}}]
+    }))
+    .expect("request deserializes")
+}
+
+/// An object whose required property is the object again: no finite value.
+fn endless_link() -> Value {
+    json!({"type": "object", "properties": {"tail": {"$ref": "#/$defs/Link"}},
+           "required": ["tail"]})
+}
+
+/// Strict tool schemas no finite value satisfies, each by its shape.
+fn endless_schemas() -> [(&'static str, Value); 19] {
+    let link = endless_link();
+    [
+        (
+            "a required self cycle behind an optional property",
+            json!({"type": "object", "properties": {"head": {"$ref": "#/$defs/Link"}},
+                   "$defs": {"Link": link}}),
+        ),
+        (
+            "a required cycle of two objects",
+            json!({"type": "object", "properties": {"start": {"$ref": "#/$defs/Even"}},
+                   "required": ["start"], "$defs": {
+                       "Even": {"type": "object", "properties": {"odd": {"$ref": "#/$defs/Odd"}},
+                                "required": ["odd"]},
+                       "Odd": {"type": "object", "properties": {"even": {"$ref": "#/$defs/Even"}},
+                               "required": ["even"]}}}),
+        ),
+        (
+            "a required cycle through an array of minItems 1",
+            json!({"type": "object", "properties": {"tree": {"$ref": "#/$defs/Tree"}},
+                   "required": ["tree"], "$defs": {
+                       "Tree": {"type": "object", "properties": {"kids": {"$ref": "#/$defs/Kids"}},
+                                "required": ["kids"]},
+                       "Kids": {"type": "array", "minItems": 1,
+                                "items": {"$ref": "#/$defs/Tree"}}}}),
+        ),
+        (
+            "a required self cycle beside a string",
+            json!({"type": "object",
+                   "properties": {"name": {"type": "string"}, "chain": {"$ref": "#/$defs/Link"}},
+                   "required": ["name", "chain"], "$defs": {"Link": link}}),
+        ),
+        (
+            "a required self cycle of an object without a type",
+            json!({"type": "object", "properties": {"head": {"$ref": "#/$defs/Link"}},
+                   "required": ["head"], "$defs": {"Link": {
+                       "properties": {"tail": {"$ref": "#/$defs/Link"}}, "required": ["tail"]}}}),
+        ),
+        (
+            "an array without a type, of minItems 1, of itself",
+            json!({"type": "object", "properties": {"nest": {"$ref": "#/$defs/Nest"}},
+                   "required": ["nest"], "$defs": {"Nest": {
+                       "minItems": 1, "items": {"$ref": "#/$defs/Nest"}}}}),
+        ),
+        (
+            "an object whose one alternative cycles",
+            json!({"type": "object", "properties": {"wrap": {"$ref": "#/$defs/Wrap"}},
+                   "required": ["wrap"], "$defs": {"Link": link, "Wrap": {
+                       "type": "object", "properties": {"note": {"type": "string"}},
+                       "anyOf": [{"$ref": "#/$defs/Link"}]}}}),
+        ),
+        (
+            "an object without a type whose one alternative cycles",
+            json!({"type": "object", "properties": {"wrap": {"$ref": "#/$defs/Wrap"}},
+                   "required": ["wrap"], "$defs": {"Link": link, "Wrap": {
+                       "properties": {"note": {"type": "string"}},
+                       "anyOf": [{"$ref": "#/$defs/Link"}]}}}),
+        ),
+        (
+            "an array of minItems 1 of a cycle beside an array alternative",
+            json!({"type": "object", "properties": {"list": {"$ref": "#/$defs/List"}},
+                   "required": ["list"], "$defs": {"Link": link, "List": {
+                       "type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Link"},
+                       "anyOf": [{"type": "array"}]}}}),
+        ),
+        (
+            "a required self cycle behind additionalProperties written first",
+            json!({"type": "object", "additionalProperties": {"type": "string"},
+                   "properties": {"head": {"$ref": "#/$defs/Link"}}, "required": ["head"],
+                   "$defs": {"Link": link}}),
+        ),
+        (
+            "a self cycle an allOf branch requires",
+            json!({"type": "object", "properties": {"next": {"$ref": "#"}},
+                   "allOf": [{"required": ["next"]}]}),
+        ),
+        (
+            "a required self cycle an allOf branch gives",
+            json!({"type": "object", "required": ["next"],
+                   "allOf": [{"properties": {"next": {"$ref": "#"}}}]}),
+        ),
+        (
+            "a required type list of object and array, each kind needing a cycle",
+            json!({"type": "object", "properties": {"node": {
+                       "type": ["object", "array"], "required": ["link"], "minItems": 1,
+                       "properties": {"link": {"$ref": "#/$defs/Link"}},
+                       "items": {"$ref": "#/$defs/Link"}}},
+                   "required": ["node"], "$defs": {"Link": link}}),
+        ),
+        (
+            "a self cycle split over the allOf branches of a schema with no type",
+            json!({"allOf": [{"type": "object", "properties": {"next": {"$ref": "#"}}},
+                             {"required": ["next"]}]}),
+        ),
+        (
+            "the same split where the branch names the object type as a list of one",
+            json!({"allOf": [{"type": ["object"], "properties": {"next": {"$ref": "#"}}},
+                             {"required": ["next"]}]}),
+        ),
+        (
+            "an array whose minItems reaches past its prefix, of items that cycle",
+            json!({"type": "object", "properties": {"expr": {"$ref": "#/$defs/Expr"}},
+                   "required": ["expr"], "$defs": {"Expr": {
+                       "type": "array", "prefixItems": [{"type": "string"}],
+                       "items": {"$ref": "#/$defs/Expr"}, "minItems": 2}}}),
+        ),
+        (
+            "an array of minItems 1 whose first prefix entry is the array again",
+            json!({"type": "object", "properties": {"expr": {"$ref": "#/$defs/Expr"}},
+                   "required": ["expr"], "$defs": {"Expr": {
+                       "type": "array", "prefixItems": [{"$ref": "#/$defs/Expr"}],
+                       "items": {"$ref": "#/$defs/Expr"}, "minItems": 1}}}),
+        ),
+        (
+            "an optional array whose one prefix entry recurses without end",
+            json!({"type": "object", "properties": {"xs": {
+                       "type": "array", "prefixItems": [{"$ref": "#/$defs/Link"}]}},
+                   "$defs": {"Link": link}}),
+        ),
+        (
+            "a type list of object and array whose array needs its prefix entry",
+            json!({"type": "object", "properties": {"node": {
+                       "type": ["object", "array"], "required": ["link"], "minItems": 1,
+                       "properties": {"link": {"$ref": "#/$defs/Link"}},
+                       "prefixItems": [{"$ref": "#/$defs/Link"}]}},
+                   "required": ["node"], "$defs": {"Link": link}}),
+        ),
+    ]
+}
+
+#[test]
+fn k3_refuses_a_strict_tool_schema_no_finite_value_satisfies() {
+    let served: Vec<&str> = endless_schemas()
+        .iter()
+        .filter(|(_, parameters)| {
+            error_codes(&strict_tool_request("kimi-k3", true, parameters))
+                != ["invalid_function_parameters"]
+        })
+        .map(|(shape, _)| *shape)
+        .collect();
+    assert!(
+        served.is_empty(),
+        "served though no finite value satisfies them: {served:?}"
+    );
+    let [(_, parameters), ..] = endless_schemas();
+    let refusal = strict_tool_request("kimi-k3", true, &parameters).validate();
+    let message = refusal.err().map(|errors| errors.to_string());
+    assert!(
+        message
+            .as_deref()
+            .is_some_and(|message| message.contains("tools[0].function.parameters")),
+        "{message:?}"
+    );
+}
+
+#[test]
+fn k3_serves_strict_tool_schemas_whose_recursion_ends() {
+    let link = endless_link();
+    for (shape, parameters) in [
+        (
+            "an optional self reference",
+            json!({"type": "object", "properties": {"head": {"$ref": "#/$defs/Node"}},
+                   "$defs": {"Node": {"type": "object",
+                                      "properties": {"tail": {"$ref": "#/$defs/Node"}}}}}),
+        ),
+        (
+            "a required array of the root that may be empty",
+            json!({"type": "object",
+                   "properties": {"kids": {"type": "array", "items": {"$ref": "#"}}},
+                   "required": ["kids"]}),
+        ),
+        (
+            "a required cycle through an array that may be empty",
+            json!({"type": "object", "properties": {"tree": {"$ref": "#/$defs/Tree"}},
+                   "required": ["tree"], "$defs": {
+                       "Tree": {"type": "object", "properties": {"kids": {"$ref": "#/$defs/Kids"}},
+                                "required": ["kids"]},
+                       "Kids": {"type": "array", "items": {"$ref": "#/$defs/Tree"}}}}),
+        ),
+        (
+            "an optional self reference of an object without a type",
+            json!({"type": "object", "properties": {"head": {"$ref": "#/$defs/Node"}},
+                   "required": ["head"], "$defs": {"Node": {
+                       "properties": {"tail": {"$ref": "#/$defs/Node"}}}}}),
+        ),
+        (
+            "an array without a type of itself that may be empty",
+            json!({"type": "object", "properties": {"nest": {"$ref": "#/$defs/Nest"}},
+                   "required": ["nest"], "$defs": {"Nest": {"items": {"$ref": "#/$defs/Nest"}}}}),
+        ),
+        (
+            "an alternative that ends beside one that cycles",
+            json!({"type": "object", "properties": {"wrap": {"$ref": "#/$defs/Wrap"}},
+                   "required": ["wrap"], "$defs": {"Link": link, "Wrap": {
+                       "type": "object", "properties": {"note": {"type": "string"}},
+                       "anyOf": [{"$ref": "#/$defs/Link"}, {"required": ["note"]}]}}}),
+        ),
+        (
+            "an alternative and a reference to the same string",
+            json!({"type": "object", "properties": {"word": {"$ref": "#/$defs/Word"}},
+                   "required": ["word"], "$defs": {
+                       "Text": {"type": "string"},
+                       "Word": {"anyOf": [{"$ref": "#/$defs/Text"}], "$ref": "#/$defs/Text"}}}),
+        ),
+        (
+            "alternatives that conflict with the type, which is not judged",
+            json!({"type": "object", "properties": {"value": {
+                "type": "string", "anyOf": [{"type": "integer"}, {"type": "boolean"}]}}}),
+        ),
+        (
+            "a type list whose object holds an endless property, where null may stand",
+            json!({"type": "object", "properties": {"node": {"type": ["object", "null"],
+                   "properties": {"link": {"$ref": "#/$defs/Link"}}}},
+                   "$defs": {"Link": link}}),
+        ),
+        (
+            "the same choice written as anyOf",
+            json!({"type": "object", "properties": {"node": {"anyOf": [
+                       {"type": "object", "properties": {"link": {"$ref": "#/$defs/Link"}}},
+                       {"type": "null"}]}},
+                   "$defs": {"Link": link}}),
+        ),
+        (
+            "a cycle split over allOf branches none of which names the object type",
+            json!({"type": "object", "properties": {
+                       "maybe": {"allOf": [
+                           {"type": ["object", "null"],
+                            "properties": {"next": {"$ref": "#/properties/maybe"}}},
+                           {"required": ["next"]}]},
+                       "loose": {"allOf": [
+                           {"properties": {"next": {"$ref": "#/properties/loose"}}},
+                           {"required": ["next"]}]}}}),
+        ),
+        (
+            "a self cycle split over allOf branches whose type list also names null",
+            json!({"allOf": [{"type": ["object", "null"], "properties": {"next": {"$ref": "#"}}},
+                             {"required": ["next"]}]}),
+        ),
+        (
+            "a required type list of object and array whose array may be empty",
+            json!({"type": "object", "properties": {"node": {
+                       "type": ["object", "array"], "required": ["link"],
+                       "properties": {"link": {"$ref": "#/$defs/Link"}},
+                       "items": {"$ref": "#/$defs/Link"}}},
+                   "required": ["node"], "$defs": {"Link": link}}),
+        ),
+        (
+            "an array whose prefix reaches its minItems, of items that cycle",
+            json!({"type": "object", "properties": {"expr": {"$ref": "#/$defs/Expr"}},
+                   "required": ["expr"], "$defs": {"Expr": {
+                       "type": "array", "prefixItems": [{"type": "string"}],
+                       "items": {"$ref": "#/$defs/Expr"}, "minItems": 1}}}),
+        ),
+        (
+            "an array of minItems 1 of itself first, where an allOf branch allows null",
+            json!({"type": "object", "properties": {"node": {
+                       "minItems": 1, "prefixItems": [{"$ref": "#/properties/node"}],
+                       "allOf": [{"type": ["array", "null"]}]}},
+                   "required": ["node"]}),
+        ),
+        (
+            "the same through items, where the $ref target allows null",
+            json!({"type": "object", "properties": {"node": {
+                       "minItems": 1, "items": {"$ref": "#/properties/node"},
+                       "$ref": "#/$defs/Maybe"}},
+                   "required": ["node"], "$defs": {"Maybe": {"type": ["array", "null"]}}}),
+        ),
+        (
+            "a required self cycle of an object, where an allOf branch allows null",
+            json!({"type": "object", "properties": {"node": {
+                       "properties": {"next": {"$ref": "#/properties/node"}}, "required": ["next"],
+                       "allOf": [{"type": ["object", "null"]}]}},
+                   "required": ["node"]}),
+        ),
+    ] {
+        let codes = error_codes(&strict_tool_request("kimi-k3", true, &parameters));
+        assert!(codes.is_empty(), "{shape}: {codes:?}");
+    }
+}
+
+#[test]
+fn only_a_strict_tool_of_k3_has_its_schema_judged_for_recursion() {
+    for (shape, parameters) in endless_schemas() {
+        let loose = error_codes(&strict_tool_request("kimi-k3", false, &parameters));
+        assert!(loose.is_empty(), "{shape}, not strict: {loose:?}");
+        for model in ["kimi-k2.5", "moonshot-v1-8k"] {
+            let codes = error_codes(&strict_tool_request(model, true, &parameters));
+            assert!(codes.is_empty(), "{shape} on {model}: {codes:?}");
+        }
+    }
+}
+
+#[test]
+fn k3_judges_the_strict_tools_of_system_and_developer_messages_alike() {
+    let [(_, parameters), ..] = endless_schemas();
+    for role in ["system", "developer"] {
+        let request = serde_json::from_value::<ChatCompletionRequest>(json!({
+            "model": "kimi-k3",
+            "messages": [
+                {"role": role, "content": "", "tools": [{"type": "function", "function": {
+                    "name": "plan", "strict": true, "parameters": parameters}}]},
+                {"role": "user", "content": "hi"}
+            ]
+        }));
+        let message = request
+            .ok()
+            .and_then(|request| request.validate().err())
+            .map(|errors| errors.to_string());
+        assert!(
+            message.as_deref().is_some_and(|message| {
+                message.contains("messages[0].tools[0].function.parameters")
+            }),
+            "{role}: {message:?}"
+        );
+    }
+}
+
+#[expect(clippy::expect_used, reason = "test helper")]
 fn effective_tool_names(value: Value) -> Vec<String> {
     let req: ChatCompletionRequest = serde_json::from_value(value).expect("request deserializes");
     req.effective_tools()
