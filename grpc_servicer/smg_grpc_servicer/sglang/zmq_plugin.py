@@ -30,6 +30,12 @@ servicers raise the constraint-failure status on that name only. They
 register under the handshake too, and under
 :data:`~smg_grpc_servicer.sglang.GRAMMAR_ATTRIBUTION_ENV` for the Python
 servicer's scheduler ranks.
+
+Every rank a servicer spawned closes the scheduler's metrics socket, which
+has no reader behind either servicer and can stall the rank that sends on it
+(:func:`close_unread_metrics`): under the handshake, and under
+:data:`~smg_grpc_servicer.sglang.SERVICER_RANK_ENV`, which the launchers
+write for the ranks they spawn without it.
 """
 
 from __future__ import annotations
@@ -46,6 +52,7 @@ from smg_grpc_servicer.sglang import (
     GRAMMAR_REJECTED_ERR_TYPE,
     GRAMMAR_REJECTED_MESSAGE,
     HANDSHAKE_ENV,
+    SERVICER_RANK_ENV,
 )
 from smg_grpc_servicer.sglang.zmq_msgpack import (
     MAX_ENGINE_INDEX,
@@ -109,11 +116,21 @@ def attributes_grammar_aborts() -> bool:
     return active() or os.environ.get(GRAMMAR_ATTRIBUTION_ENV, "").strip() not in ("", "0")
 
 
+def spawned_by_servicer() -> bool:
+    """Whether a launcher of this package spawned this rank: under the
+    handshake, or with the marker the launchers write for the ranks they spawn
+    without it (:data:`SERVICER_RANK_ENV`). Unlike the grammar attribution's
+    switch, nothing a user exports turns it off."""
+    return active() or os.environ.get(SERVICER_RANK_ENV, "").strip() != ""
+
+
 def register() -> None:
     """The ``sglang.srt.plugins`` entry point."""
     if attributes_grammar_aborts():
         register_grammar_attribution()
     if not active():
+        if spawned_by_servicer():
+            register_unread_metrics_close()
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -140,19 +157,73 @@ def register() -> None:
 def create_channels(original, cls, *args, **kwargs):
     """AROUND ``SchedulerIpcChannels.create``: the rank that owns request I/O
     gets no tokenizer-manager sockets and one deferred sender in both sender
-    slots; the other ranks are unchanged. The deferred sender keeps its
-    identity across the handshake because components bind its
-    ``send_output`` during init."""
+    slots; the other ranks keep the engine's own. The deferred sender keeps
+    its identity across the handshake because components bind its
+    ``send_output`` during init. Every rank loses the metrics socket nothing
+    reads (:func:`close_unread_metrics`)."""
     if not kwargs.get("is_rank_zero"):
-        return original(cls, *args, **kwargs)
+        return close_unread_metrics(original(cls, *args, **kwargs))
     import zmq
 
-    channels = original(cls, *args, **{**kwargs, "is_rank_zero": False})
+    channels = close_unread_metrics(original(cls, *args, **{**kwargs, "is_rank_zero": False}))
     _state.context = zmq.Context(2)
     _state.sender = MsgpackSendSocket()
     return dataclasses.replace(
         channels, send_to_tokenizer=_state.sender, send_to_detokenizer=_state.sender
     )
+
+
+def close_unread_metrics(channels):
+    """Close the scheduler's metrics socket, which nothing behind SMG reads.
+
+    Under ``--enable-metrics`` a scheduler rank opens a PUSH socket that
+    connects to ``PortArgs.metrics_ipc_name``, and with ``--kv-events-config``
+    it sends a ``KvMetrics`` object there after each stats report
+    (``SchedulerKvEventsPublisher.emit_kv_metrics``). SGLang itself binds no
+    reader for that address: it is a feed for an external consumer, and
+    neither servicer is one (the load record and the KV-event relay carry the
+    same facts). An open socket keeps retrying its connect, several times a
+    second. Under attention DP the address is a TCP port derived from the
+    serving port; where that port lies in the kernel's ephemeral range, a
+    retry is eventually handed the port itself as its source port. The socket
+    is then connected to itself, reads its own handshake (a PUSH socket
+    meeting a PUSH socket) and libzmq ends the session without reconnecting.
+    The rank's next send waits forever, and the other ranks wait for it in
+    their collectives. On an ``ipc://`` address the sends queue without bound
+    instead.
+
+    The engine skips the send when the socket is closed (``if not
+    self.send_metrics_from_scheduler.closed``, on every release this package
+    admits), so closing it is the whole remedy: no retry, no queue, no send.
+    A channels object without the field, or with none in it, is returned as
+    it came."""
+    socket = getattr(channels, "send_metrics_from_scheduler", None)
+    if socket is not None:
+        socket.close(linger=0)
+        logger.info("SMG plugin: closed the scheduler's metrics socket (no reader behind SMG)")
+    return channels
+
+
+def register_unread_metrics_close() -> None:
+    """Hook channel creation in a rank that runs without the handshake (the
+    Python servicer's ranks, a follower's ranks that own no request I/O): the
+    engine's own channels, minus the metrics socket nothing reads. These ranks
+    need nothing else of the channels, so a release without the path keeps its
+    socket; it is logged, not an error."""
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    target = f"{_CHANNELS}.create"
+    if not _resolves(target):
+        logger.info("SMG plugin: %s is not on this release; its metrics socket stays open", target)
+        return
+    HookRegistry.register(target, create_engine_channels, HookType.AROUND)
+
+
+def create_engine_channels(original, cls, *args, **kwargs):
+    """AROUND ``SchedulerIpcChannels.create`` without the handshake: what the
+    engine builds, with its unread metrics socket closed
+    (:func:`close_unread_metrics`)."""
+    return close_unread_metrics(original(cls, *args, **kwargs))
 
 
 def init_idle_sleeper(original, scheduler, *args, **kwargs):

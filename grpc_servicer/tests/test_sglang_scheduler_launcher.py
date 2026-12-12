@@ -2,6 +2,7 @@
 
 import importlib.util
 import inspect
+import os
 import sys
 from contextlib import nullcontext
 from pathlib import Path
@@ -85,6 +86,25 @@ def scheduler_launcher_mod(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_the_launch_marks_its_ranks_as_a_servicers(monkeypatch, scheduler_launcher_mod):
+    """The ranks the Python servicer spawns inherit the marker of a servicer's
+    rank, under which the plugin closes their unread metrics socket. It is
+    written whatever the user exported: grammar attribution turned off does
+    not take it away."""
+    launcher = scheduler_launcher_mod
+    monkeypatch.setattr(launcher.mp, "set_start_method", lambda *_args, **_kw: None)
+    monkeypatch.setattr(launcher, "_start_scheduler_processes", lambda *_args: {"model": "m"})
+    monkeypatch.setenv(launcher.GRAMMAR_ATTRIBUTION_ENV, "0")
+    assert launcher.SERVICER_RANK_ENV not in os.environ
+    server_args = SimpleNamespace(resolve_once=lambda: None, check_server_args=lambda: None)
+
+    launched = launcher.launch_scheduler_process_only(server_args, port_args="ports")
+
+    assert launched == ({"model": "m"}, "ports", [])
+    assert os.environ[launcher.GRAMMAR_ATTRIBUTION_ENV] == "0"
+    assert os.environ[launcher.SERVICER_RANK_ENV] == "1"
 
 
 def test_ready_failure_terminates_every_started_scheduler(monkeypatch, scheduler_launcher_mod):

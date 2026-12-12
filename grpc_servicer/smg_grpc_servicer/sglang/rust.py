@@ -105,7 +105,12 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     shutdown_signal_handler,
     terminate_engine,
 )
-from smg_grpc_servicer.sglang import GRAMMAR_ATTRIBUTION_ENV, METRICS_HOST_ENV, METRICS_PORT_ENV
+from smg_grpc_servicer.sglang import (
+    GRAMMAR_ATTRIBUTION_ENV,
+    METRICS_HOST_ENV,
+    METRICS_PORT_ENV,
+    SERVICER_RANK_ENV,
+)
 from smg_grpc_servicer.sglang.compat import (
     kv_events_supports_bind,
     parse_kv_bind,
@@ -954,6 +959,7 @@ def launch_scheduler_ranks(
     if target_address is None:
         os.environ.pop(HANDSHAKE_ENV, None)
         os.environ.setdefault(GRAMMAR_ATTRIBUTION_ENV, "1")
+        os.environ[SERVICER_RANK_ENV] = "1"
     else:
         os.environ[HANDSHAKE_ENV] = target_address
         os.environ[ENGINE_INDEX_ENV] = "0"
