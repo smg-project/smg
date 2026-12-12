@@ -1342,11 +1342,16 @@ Each id of a canary's `tenants` is held to the first two rules, under the path `
 
 The gateway matches `tenant_policies` in the `--priority-scheduler-config` file by exact tenant key and accepts `header:` keys only with `--trust-tenant-header`.
 The key `"*"` matches no caller, so use `--priority-scheduler-default-max-class` for unlisted tenants.
-Startup requires valid settings with `--priority-scheduler-enabled` or when a binding uses `match.priority` or names an admission with load limits, even under `count-only`.
-The refusal names the field, the setting, the file if any and the reason.
+With `--priority-scheduler-enabled`, the gateway requires valid settings at startup.
 
-On optional loads and rereads, the gateway warns and skips unreachable keys, keeping valid caps and the default even for later specs.
-If the settings fail to load, the gateway warns that every request stays in band 0 until restart.
+Startup and [edits to a watched `--policy-spec` file](run-in-the-gateway.md#edit-the-file-while-the-gateway-runs) require valid settings if a binding uses `match.priority` or names an admission with load limits.
+This includes admissions under `count-only`.
+A refusal names the field, the setting, the file if any and the reason.
+A rejected edit leaves the previous spec in force.
+
+When building admission and placement, the gateway warns and skips unreachable keys.
+Valid caps and the default still apply, including under later specs pushed by a controller.
+If placement cannot load the settings, the gateway warns that every request stays in band 0 until restart.
 
 Four limits stand.
 
