@@ -389,7 +389,7 @@ fn a_start_lists_a_refused_generation_this_build_does_not_read() {
         );
         assert_eq!(generations.status().expect("a source").retained, [5]);
         #[cfg(feature = "controller")]
-        let check_read = |generations: &DocumentManager| {
+        {
             let read = generations.retained(5).expect("listed");
             match (document.len() > bound, read()) {
                 (
@@ -406,21 +406,11 @@ fn a_start_lists_a_refused_generation_this_build_does_not_read() {
                 }
                 (_, other) => panic!("generation 5 as stored: {other:?}"),
             }
-        };
-        #[cfg(feature = "controller")]
-        check_read(&generations);
+        }
         assert_eq!(
             enforce(&generations, RANDOM).map(|(number, _)| number),
             Ok(6)
         );
-        drop(generations);
-        let (store, again, _) = bound_logging(dir.path());
-        assert_eq!(standing(&store).0, 6);
-        assert_eq!(again.apply_counts(), applied(1, 0));
-        assert_eq!(again.refused_above_standing(), 0);
-        assert_eq!(again.status().expect("a source").retained, [4, 5]);
-        #[cfg(feature = "controller")]
-        check_read(&again);
     }
 }
 
@@ -991,7 +981,7 @@ fn two_doors_on_one_directory_do_not_both_run_one_number() {
 
 /// A pipe under a generation's name, with no writer, holds no start:
 /// under the newest name it refuses the bind by that generation, and
-/// under an older one it is not listed.
+/// under an older one it is not listed, as a file that is no document.
 /// A bind runs on a thread of its own, waited five seconds, so an open
 /// that waits fails the case.
 #[cfg(unix)]

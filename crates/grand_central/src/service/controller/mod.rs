@@ -1258,7 +1258,9 @@ impl Controller {
             teller.await;
             Ok(())
         });
-        // Take both readers before their tasks start. Each scrape reads both counts.
+        // The load monitor's counts are read where they are rendered: the
+        // reader is taken ahead of the monitor's task. The prober's count
+        // of its probes joins the same read, taken ahead of its task.
         let loads = {
             let (loads, probes) = (monitor.counts(), prober.counts());
             Arc::new(move || {
@@ -1293,14 +1295,18 @@ impl Controller {
                 kv_feed.run(kv_stop).await;
                 Ok(())
             });
-            // Only the elected leader probes health or polls load, even on a single replica.
+            // The probes run under the role's word on every replica: one
+            // that leads alone hears it from its own election, and one
+            // that does not lead dials no engine for its health.
             let (probes_stop, led) = (stop.subscribe(), shared.role.clone());
             tasks.spawn(async move {
                 prober.run(probes_stop, led).await;
                 Ok(())
             });
-            // Stopping the monitor clears the decision snapshot. One poll loop
-            // can still publish after the stop, as `LoadMonitor::run` explains.
+            // The load monitor runs under the same word: a replica that
+            // does not lead polls no engine for its load either. Its stop
+            // publishes the snapshot empty for the deciding threads, but
+            // for the one loop `LoadMonitor::run` names.
             let (loads_stop, led) = (stop.subscribe(), shared.role.clone());
             tasks.spawn(async move {
                 monitor.run(loads_stop, led).await;
