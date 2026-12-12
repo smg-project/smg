@@ -156,6 +156,7 @@ impl Shared {
                 cut: 0,
                 session: 0,
                 welcome: Arc::default(),
+                previous_term: 0,
                 stopped,
                 line: VecDeque::new(),
                 dropped: 0,
@@ -498,7 +499,7 @@ impl Shared {
     /// keys read under their own lock, after it is released.
     pub(super) fn hello(&self, gateway_id: &str, floor: u64, offered: u32) -> Vec<GatewayFrame> {
         let now = Instant::now();
-        let (generation, vetoes, (held, mut pins, states_all)) = {
+        let (generation, term_seen, vetoes, (held, mut pins, states_all)) = {
             let mut state = self.state.lock();
             state.vetoes.retain(|_, end| *end > now);
             let vetoes = state
@@ -510,10 +511,16 @@ impl Shared {
                     remaining_micros: micros(end.duration_since(now)),
                 })
                 .collect();
-            (state.generation, vetoes, state.listed(offered, now))
+            (
+                state.generation,
+                state.previous_term,
+                vetoes,
+                state.listed(offered, now),
+            )
         };
         let mut first = hello(gateway_id, floor, generation, vetoes);
         if let Some(gateway_frame::Frame::Hello(said)) = &mut first.frame {
+            said.term_seen = term_seen;
             said.lease_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
             said.pin_count = u32::try_from(pins.len()).unwrap_or(u32::MAX);
             said.resume = states_all;

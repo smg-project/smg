@@ -51,7 +51,7 @@ use std::{
 
 use prost::Message as _;
 use smg_worker::load::state::LoadReceiver;
-use tokio::sync::watch;
+use tokio::{sync::watch, time::timeout};
 use tonic::{
     codegen::http,
     server::NamedService,
@@ -66,7 +66,7 @@ use super::{
     config::{self, Scope},
     decide::{self, Streams},
     decision_slots::{self, DecisionSlots, Reads},
-    floor::Floors,
+    floor::{Floors, Told},
     gateways::{Gateways, Presence, Refused, SessionPlace},
     hello_pages::{self, Asserted, KeysRead, Pages, Pinned},
     lifecycle::{self, OwnFailed},
@@ -817,6 +817,41 @@ impl Shared {
         now: Instant,
     ) -> Result<SessionPlace, Refused> {
         self.gateways.welcome(gateway, subject, term, now)
+    }
+
+    /// Wait for a higher term if this gateway may hold leases from a previous run of this term.
+    pub(crate) async fn welcome_term(
+        &self,
+        gateway: GatewayId,
+        term: u64,
+        now: Instant,
+        may_hold_leases: bool,
+    ) -> Result<(u64, Instant), Status> {
+        if !may_hold_leases || !self.log.alone() || self.gateways.presence(gateway, now).is_some() {
+            return Ok((term, now));
+        }
+        let refused = || {
+            Status::failed_precondition(format!(
+                "the gateway may hold leases from term {term}. Say Hello again under a later term"
+            ))
+        };
+        match self.floors.say(term, term) {
+            Told::Said | Told::Kept => {}
+            Told::Spent { .. } | Told::Past { .. } => return Err(refused()),
+        }
+        let later = async {
+            let mut steps = self.steps();
+            loop {
+                let now = Instant::now();
+                if let Some(next) = self.leading(now).filter(|&next| next > term) {
+                    break Ok((next, now));
+                }
+                steps.changed().await.map_err(|_| refused())?;
+            }
+        };
+        timeout(self.hello_deadline, later)
+            .await
+            .map_err(|_| refused())?
     }
 
     /// The seat of the session of a `Hello` that speaks `protocol` and

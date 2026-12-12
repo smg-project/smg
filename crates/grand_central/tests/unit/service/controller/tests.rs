@@ -223,6 +223,79 @@ async fn a_serve_whose_election_thread_is_gone_ends_with_an_error() {
     }
 }
 
+#[cfg(feature = "follower")]
+#[tokio::test]
+async fn a_restarted_lone_controller_never_reissues_a_lease_id_either_gateway_holds() {
+    use std::collections::BTreeSet;
+
+    use tonic::transport::Endpoint;
+
+    use crate::service::client::Link;
+
+    const PICKS: u8 = 4;
+    for (deciders, workers_first) in [(1, true), (2, false)] {
+        let gateways = [("gateway-a", Link::idle()), ("gateway-b", Link::idle())];
+        let mut held = BTreeSet::new();
+        for run in 0..2 {
+            let previous = run * PICKS;
+            let mut config = valid();
+            config.decide_shards = deciders;
+            let mut controller = Controller::bind(config).await.expect("the listeners bind");
+            controller.identity_as_told("gateway").expect("a listener");
+            let addr = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("a gateway");
+            let endpoint = Endpoint::from_shared(format!("http://{addr}")).expect("a URI");
+            let mut readiness = controller.readiness();
+            let (store, workers) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel();
+            let serve = controller.serve(async {
+                let _ = stopped.await;
+            });
+            let case = Box::pin(async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                if workers_first {
+                    bed::fleet(&store, &workers);
+                }
+                let restored = if workers_first {
+                    u32::from(previous)
+                } else {
+                    0
+                };
+                for (name, link) in &gateways {
+                    link.redial(endpoint.clone(), name)
+                        .await
+                        .expect("a welcome");
+                    assert_eq!(link.welcome().leases_restored, restored);
+                }
+                if !workers_first {
+                    bed::fleet(&store, &workers);
+                }
+                store.apply(bed::preset("random", 1)).expect("a first spec");
+                for (name, link) in &gateways {
+                    for id in previous..previous + PICKS {
+                        let request = bed::frame(id, 1);
+                        let (pick, _) = link.ask(request, bed::BUDGET).await.expect("a pick");
+                        let [lease] = pick.leases.as_slice() else {
+                            panic!("one lease per pick: {pick:?}");
+                        };
+                        assert!(held.insert(lease.id), "{name} repeated lease {}", lease.id);
+                    }
+                    link.redial(endpoint.clone(), name).await.expect("a redial");
+                    assert_eq!(link.term_floor(), u64::from(run) + 1);
+                    assert_eq!(link.welcome().leases_restored, u32::from(previous + PICKS));
+                }
+                stop.send(()).expect("the controller waits for its stop");
+            });
+            let (served, ()) = timeout(bed::PATIENCE, async { tokio::join!(serve, case) })
+                .await
+                .expect("the controller serves both gateways and stops");
+            served.expect("a clean stop");
+        }
+    }
+}
+
 /// The serve hands its deciders the planned hand-over: a controller
 /// alone over its lease leaves at its term's mark, takes its next term
 /// at the election's next step and decides under it.

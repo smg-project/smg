@@ -521,13 +521,17 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A row is restored by its id alone where it states no key, or one the controller lists no worker under.
   So is a row whose key's fingerprint two of the controller's workers share.
 
-- A controller that runs alone leads the same term at each start.
-  Where it decides on several threads, it counts its lease ids on behind the highest one it restored.
+- When a gateway first returns after a lone controller restarts, the controller checks the terms of its leases.
+  If any match the current term, the controller takes a higher term before `Welcome`.
+  New lease ids carry that term even if no lease was restored.
 
-- So one listed id can bring that count to the last quarter of a term's ids, where a leader hands its term over once.
+- The link reports the highest term from its last session in `Hello.term_seen`, or zero on its first connection.
+  The controller checks that term when the link omits its pages and leaves `Hello.resume` unset.
 
-- A controller started anew that restored no lease counts its lease ids from the first again, and so does one that decides on one thread.
-  So it can hand a gateway an id that the gateway still holds from the run before, and that it did not restore.
+- If the controller needs a higher term and cannot take one within the `Hello` deadline, it refuses the session with `FAILED_PRECONDITION`.
+
+- A leader asks once for a handover when it issues a lease id in the last quarter of its term's ids.
+  This rule does not apply to the last term the election can grant.
 
 - A replica that does not lead reads no page.
   It answers `NotLeader` where a page is owed.
@@ -746,8 +750,6 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - At such a controller, a row that states no key.
   A gateway of an earlier build states none, and neither does a link with no keeper.
-
-- At a controller started anew that decides on several threads, a lease of the term it leads whose id is in the last quarter of that term's ids.
 
 - A session's pin where its gateway lists none: a key its link no longer keeps.
   Behind a change of leader such a session is placed anew at its next request.

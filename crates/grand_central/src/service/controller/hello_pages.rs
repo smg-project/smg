@@ -176,6 +176,12 @@ impl Pages {
         self.listed.0
     }
 
+    pub(crate) fn lists_lease_from(&self, term: u64) -> bool {
+        self.sides
+            .binary_search_by_key(&term, |side| side.term)
+            .is_ok()
+    }
+
     /// How many pins the pages listed, restored or not.
     pub(crate) const fn pins(&self) -> u32 {
         self.listed.1
