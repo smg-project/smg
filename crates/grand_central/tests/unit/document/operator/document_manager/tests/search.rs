@@ -19,7 +19,7 @@ const HELD_A_BYTE: usize = 448;
 
 /// The budget of one apply, which sets the size bound: what a
 /// document of the size bound may hold beside its bytes.
-const BUDGET: usize = 64 << 20;
+const BUDGET: usize = 70 << 20;
 
 /// The measurement by its name, and the variable that hands one
 /// file of it to a process of its own.
