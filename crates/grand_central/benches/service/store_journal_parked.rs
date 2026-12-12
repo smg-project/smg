@@ -112,6 +112,7 @@ mod parked {
                     id,
                     facts,
                     status: WorkerStatus::Pending,
+                    overloaded: false,
                     revision: 1,
                     admitted_at: now,
                     maker: Registrant::Control,
@@ -135,7 +136,12 @@ mod parked {
     }
 
     fn moved(store: &MemoryStore, epoch: u64, id: WorkerId, from: WorkerStatus, to: WorkerStatus) {
-        let change = MembershipChange::StatusChanged { id, from, to };
+        let change = MembershipChange::StatusChanged {
+            id,
+            from,
+            to,
+            overloaded: false,
+        };
         store.follow(Position::default(), epoch, change, None);
     }
 

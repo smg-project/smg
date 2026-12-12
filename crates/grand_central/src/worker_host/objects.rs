@@ -1181,15 +1181,12 @@ impl<G: Generation> Objects<G> {
         })
     }
 
-    /// The status the table holds for the row an object was built from,
-    /// where the row is still at that revision
-    /// ([`MemoryStore::told_status`]); no row is copied. Read under the
-    /// object's mutation lock, so of two such reads the later one's status
-    /// stays on the object.
-    fn table_status(store: &MemoryStore, standing: RowRevision) -> Option<ObjectStatus> {
+    /// Read both values under the object's mutation lock. Another write
+    /// can land between applying a watch event and taking that lock.
+    fn table_health(store: &MemoryStore, standing: RowRevision) -> Option<(ObjectStatus, bool)> {
         store
-            .told_status(standing.row, standing.revision)
-            .map(status)
+            .told_health(standing.row, standing.revision)
+            .map(|(state, overloaded)| (status(state), overloaded))
     }
 
     /// Copy the row's told status onto its object under the lock the
@@ -1197,14 +1194,20 @@ impl<G: Generation> Objects<G> {
     /// that row at its current revision. The registry writes the status and
     /// tells it. Dated as a move ([`Since::follow`]).
     fn copy_status(&self, store: &MemoryStore, row: WorkerId) {
-        self.copy_status_dated(store, row, Since::follow);
+        self.copy_status_dated(store, row, Since::follow, false);
     }
 
     /// [`Self::copy_status`], with how the status is dated after the
     /// write: [`Since::follow`] for one told status, [`Since::anew`] for a
-    /// row of a cut laid whole.
+    /// row of a cut laid whole. Only a follower copies the published veto.
     #[inline(never)]
-    fn copy_status_dated(&self, store: &MemoryStore, row: WorkerId, dating: Dating) {
+    fn copy_status_dated(
+        &self,
+        store: &MemoryStore,
+        row: WorkerId,
+        dating: Dating,
+        follow_overload: bool,
+    ) {
         let Some(id) = self.object(row) else {
             return;
         };
@@ -1215,10 +1218,13 @@ impl<G: Generation> Objects<G> {
         let write = |object: &Arc<dyn Worker>| {
             let next = self
                 .standing_of(&id, object)
-                .and_then(|standing| Self::table_status(store, standing));
-            // The registry writes it, as it writes the adapter's: one
-            // status event to its subscribers, and what goes with a
-            // promotion. A status that stands writes nothing.
+                .and_then(|standing| Self::table_health(store, standing))
+                .map(|(state, overloaded)| {
+                    if follow_overload {
+                        self.registry.set_worker_overloaded(object, overloaded);
+                    }
+                    state
+                });
             ((), next)
         };
         let revision = object.revision();

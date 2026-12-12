@@ -734,8 +734,15 @@ A start refuses a document whose bindings differ on an overload word, and one wh
 A push holds neither refusal: such a document goes in force.
 Where its bindings differ on the shed word the routes steer, and one warning line a push names the first binding that differs.
 The engine still sheds by each binding's own word, so no request is refused against its binding: a binding that sheds loses the routes' re-check of the chosen worker alone.
-The shed word reaches no request today.
-Under a controller the gateway polls no load and builds a followed worker with no overload threshold, so it judges none overloaded, and the block's `enabled` has no reader there.
+
+Under a controller the gateway polls no load and sets no overload thresholds on workers it follows.
+When its own engine places a request, it uses the last overload verdict it read for each worker.
+Snapshots and status events carry the verdict in the worker's health bits.
+A missing bit gives no veto.
+The controller publishes a veto at once and lifts it after two consecutive clear readings.
+
+The controller can pick a worker after the first clear reading.
+If every binding enables `overload.shed_when_all_vetoed`, the gateway's dispatch check can still refuse that worker until the watch lifts the veto.
 
 A pushed document is not made from the gateway's own settings, and it is checked over the start's table.
 If the gateway refuses a push, its engine keeps the document it ran.

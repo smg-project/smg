@@ -48,6 +48,7 @@ fn the_rows_maker_passes_and_any_other_caller_is_told_who_made_it() -> Result<()
             id: WorkerId(1),
             facts: WorkerFacts::default(),
             status: WorkerStatus::Pending,
+            overloaded: false,
             revision: 1,
             admitted_at: Instant::now(),
         };
@@ -416,6 +417,7 @@ fn standing(status: WorkerStatus, admitted_at: Instant) -> Result<WorkerRow, Pro
             ..stated()
         },
         status,
+        overloaded: false,
         revision: 4,
         admitted_at,
         maker: Registrant::provider("pool", "first")?,
@@ -437,6 +439,7 @@ fn facts_laid_over_no_row_register_a_pending_row_by_their_maker() -> Result<(), 
         id,
         facts,
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision: 1,
         admitted_at: now,
         maker,
@@ -525,6 +528,7 @@ fn facts_laid_over_another_incarnation_are_the_keys_next_life() -> Result<(), Pr
                 } else {
                     WorkerStatus::Pending
                 },
+                overloaded: false,
                 revision: 1,
                 admitted_at: now,
                 maker: standing.maker.clone(),

@@ -48,16 +48,8 @@ impl<G: Generation> ClassicLoadSink<G> {
         }
     }
 
-    /// The absolute overload verdict of one load report (`None`: a poll that
-    /// brought none, which clears the veto; absent means no opinion),
-    /// applied to `worker` under its effective thresholds (resolved at
-    /// registration; nothing happens while they are off). An edge is an
-    /// INFO line with the report's figures, the thresholds and `source`:
-    /// a worker vetoed by overload reads as "unavailable" in a refusal line
-    /// exactly like one with an open breaker, and the breaker and the
-    /// liveness veto log their edges already. Re-asserting the verdict the
-    /// worker carries writes nothing; the counters and the gauge move once
-    /// per edge, in the registry.
+    /// A missing report clears the default sink's veto. A host that writes
+    /// its own verdicts needs a reading to change one.
     fn apply_overload_verdict(
         &self,
         worker: &Arc<dyn Worker>,
@@ -69,7 +61,11 @@ impl<G: Generation> ClassicLoadSink<G> {
             return;
         }
         let verdict = load.is_some_and(|load| overload.is_overloaded(load));
-        if !self.worker_registry.set_worker_overloaded(worker, verdict) {
+        let changed = match self.load_consumer.overload_writer() {
+            Some(write) => load.is_some() && write(worker, verdict),
+            None => self.worker_registry.set_worker_overloaded(worker, verdict),
+        };
+        if !changed {
             return;
         }
         let reading = OverloadReading {
@@ -238,7 +234,7 @@ impl<G: Generation> ClassicLoadSink<G> {
 
     /// One polled member of an engine's answer: rows are merged, an answer
     /// without a row retracts unless it counts ranks, and either that or a
-    /// failed fetch clears the overload veto, since absent means no opinion.
+    /// failed fetch clears the default sink's overload veto.
     fn member(&self, member: &PolledMember<'_>, polled_at: Instant, ranks: &mut PolledRanks) {
         let worker = member.worker;
         let url = worker.url();
@@ -269,7 +265,6 @@ impl<G: Generation> ClassicLoadSink<G> {
                     self.worker_load_manager.remove_worker(url);
                 }
             }
-            // A failed fetch means no fresh signal, which clears the flag.
             None => self.apply_overload_verdict(worker, None, "poll"),
         }
     }
@@ -335,9 +330,9 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
 
     fn forget(&self, worker: &Arc<dyn Worker>) {
         let url = worker.url();
-        // No load feed, no verdict: a flag left set would strand the worker
-        // out of routing with nothing to ever clear it.
-        self.worker_registry.set_worker_overloaded(worker, false);
+        if self.load_consumer.overload_writer().is_none() {
+            self.worker_registry.set_worker_overloaded(worker, false);
+        }
         self.worker_load_manager.remove_worker(url);
         // The receipts go with the worker: a replacement is polled until
         // its own stream pushes.
@@ -346,6 +341,9 @@ impl<G: Generation> LoadSink for ClassicLoadSink<G> {
 
     fn reset(&self) {
         self.worker_load_manager.clear();
+        if self.load_consumer.overload_writer().is_some() {
+            return;
+        }
         // The feed that would clear the vetoes is being torn down: fail open,
         // but say so — a wiped gauge is otherwise indistinguishable from a
         // genuine recovery. With no thresholds anywhere no flag was ever

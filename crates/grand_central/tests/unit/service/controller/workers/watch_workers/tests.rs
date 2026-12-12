@@ -524,6 +524,7 @@ fn a_page_is_cut_at_its_bytes_as_well_as_at_its_rows() {
                 ..WorkerFacts::default()
             },
             status: WorkerStatus::Ready,
+            overloaded: false,
             revision: 1,
             admitted_at: Instant::now(),
             maker: Default::default(),

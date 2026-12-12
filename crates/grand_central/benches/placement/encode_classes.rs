@@ -116,6 +116,7 @@ fn row_of(facts: WorkerFacts, revision: u64, admitted_at: Instant) -> WorkerRow 
         id: identity(&facts.key, facts.incarnation),
         facts,
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision,
         admitted_at,
         maker: Registrant::Control,

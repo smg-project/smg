@@ -42,6 +42,7 @@ fn row(facts: WorkerFacts) -> WorkerRow {
         id: WorkerId(1),
         facts,
         status: WorkerStatus::Ready,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Registrant::Control,

@@ -178,9 +178,11 @@ impl store::Journal for BehindAMembershipWrite {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        overloaded: bool,
         models: Arc<[String]>,
     ) -> bool {
-        self.log.status(at, term, epoch, id, from, to, models)
+        self.log
+            .status(at, term, epoch, id, from, to, overloaded, models)
     }
 
     fn generation(&self, at: Option<Position>, generation: u64) {
@@ -398,9 +400,12 @@ impl store::Journal for LosesTheLead {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        overloaded: bool,
         models: Arc<[String]>,
     ) -> bool {
-        let goes_on = self.log.status(at, term, epoch, id, from, to, models);
+        let goes_on = self
+            .log
+            .status(at, term, epoch, id, from, to, overloaded, models);
         self.told();
         goes_on
     }
@@ -599,12 +604,14 @@ impl store::Journal for LeavesAtATelling {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        overloaded: bool,
         models: Arc<[String]>,
     ) -> bool {
         if !self.at_a_row.load(Ordering::Relaxed) {
             self.leave();
         }
-        self.log.status(at, term, epoch, id, from, to, models)
+        self.log
+            .status(at, term, epoch, id, from, to, overloaded, models)
     }
 
     fn generation(&self, at: Option<Position>, generation: u64) {

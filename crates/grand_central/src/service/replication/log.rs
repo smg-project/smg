@@ -33,14 +33,14 @@ pub enum Event {
         /// incarnation.
         left: Option<Arc<WorkerRow>>,
     },
-    /// A status write: the row `id` left `from` and took `to`. It holds no
-    /// row.
+    /// The worker's status and overload veto, without a copy of the row.
     Status {
         /// The membership epoch the write made.
         epoch: u64,
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        overloaded: bool,
         /// The models the row serves at the write: the one fact of its row
         /// a reader of a status reads, a watch that asked for some.
         models: Arc<[String]>,
@@ -892,6 +892,7 @@ impl Journal for Log {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        overloaded: bool,
         models: Arc<[String]>,
     ) -> bool {
         // The list is shared as it was handed: no row is copied here.
@@ -903,6 +904,7 @@ impl Journal for Log {
                 id,
                 from,
                 to,
+                overloaded,
                 models,
             },
         )
