@@ -60,6 +60,7 @@ use self::election::LeasePlace;
 use super::{
     floor::{unbelieved, Floors, Told, FLOORS_SPENT_MAX, FLOOR_REACH},
     policy::generations::Generations,
+    principal::ReplicaIdentity,
     service::{names_successor, not_leader},
     workers::{watch_workers, worker_wire},
 };
@@ -318,11 +319,11 @@ impl Replication {
     /// is `FAILED_PRECONDITION`; a frame of no kind is `INVALID_ARGUMENT`.
     /// A hello that states a term above `term` is refused, and its term is
     /// said to the election through `floors` ([`said`]).
-    pub(crate) async fn replicate(
+    pub(super) async fn replicate(
         &self,
         floors: &Floors,
         term: u64,
-        standby: &str,
+        standby: &ReplicaIdentity,
         mut inbound: Streaming<proto::ReplicaFrame>,
     ) -> Result<Batches, Status> {
         self.serves(term)?;
@@ -361,15 +362,16 @@ impl Replication {
         &self,
         floors: &Floors,
         term: u64,
-        standby: &str,
+        standby: &ReplicaIdentity,
         hello: &proto::ReplicaHello,
         now: Instant,
     ) -> Result<Feed, Status> {
-        if hello.replica_id != standby {
+        if !standby.matches(&hello.replica_id) {
             return Err(Status::unauthenticated(
                 "the hello's replica_id is not the principal the call is from",
             ));
         }
+        let standby = hello.replica_id.as_str();
         // The call was admitted before its hello was awaited: a replica
         // deposed inside that wait joins no feed and restores no standby.
         let take = leads(&self.fence, term, now)?;
