@@ -524,6 +524,7 @@ fn a_page_is_cut_at_its_bytes_as_well_as_at_its_rows() {
                 ..WorkerFacts::default()
             },
             status: WorkerStatus::Ready,
+            overloaded: false,
             revision: 1,
             admitted_at: Instant::now(),
             maker: Default::default(),
@@ -796,6 +797,45 @@ fn clock() -> Instant {
 /// writes and reads at quarters, so that none of its instants is one of
 /// that task's looks.
 const QUARTER: Duration = Duration::from_millis(250);
+
+#[tokio::test(start_paused = true)]
+async fn veto_changes_replicate_without_restarting_the_list_settle_time() {
+    use crate::store::LeadWord;
+
+    let run = fresh(9_000);
+    let id = run.register(0, 1, "model-a");
+    stand(&run.objects, &run.store, id, WorkerStatus::Ready);
+    let start = clock();
+    assert!(run.store.holds_watch(start));
+    let mut looks = Looks::default();
+    looks.look(&run.store, start);
+    let proof = run.store.list_proof().expect("one ready worker");
+    let at = run.head();
+    let epoch = run.store.epoch();
+    let models = || Arc::from(["model-a".to_owned()]);
+    for step in 1..=5_u64 {
+        let veto = step % 2 == 1;
+        let report = |value| run.store.overload_told(id, 1, Some(value), LeadWord::FREE, models);
+        if !veto {
+            assert!(report(false));
+        }
+        assert!(report(veto));
+        time::advance(LOOK).await;
+        let now = clock();
+        assert_eq!(run.head().seq, at.seq + step);
+        assert_eq!(run.store.epoch(), epoch + step);
+        assert_eq!(run.store.list_proof(), Some(proof));
+        looks.look(&run.store, now);
+        assert_eq!(run.store.decides_nothing(now), now < start + SETTLE);
+    }
+    stand(&run.objects, &run.store, id, WorkerStatus::NotReady);
+    let changed = run.store.list_proof().expect("a non-pending status");
+    assert_ne!(changed, proof);
+    run.objects
+        .patch(&run.store, id, WorkerPatch::default(), 1)
+        .expect("a relabel");
+    assert_ne!(run.store.list_proof(), Some(changed));
+}
 
 #[test]
 fn a_watchs_models_are_held_to_a_rows_bounds() {

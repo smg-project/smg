@@ -11,14 +11,13 @@ use smg_worker::{
     identity::basic::Worker,
     kv_events::PushedLoadSink,
     load::{monitor::WorkerMonitor, state::LoadReceiver},
-    registry::WorkerRegistry,
 };
 use tokio::sync::watch;
 
 use super::WorkerObjects;
 use crate::{
     service::controller::metrics::LoadTotals,
-    worker_host::{load_monitor, KvFeed, Members},
+    worker_host::{monitor_with_writer, KvFeed, Lead, Members},
 };
 
 /// The load reports of the replica's workers while it leads: the worker
@@ -30,20 +29,17 @@ use crate::{
 /// replica dials and publishes the reports as one snapshot. It takes the
 /// load records on the workers' streams as polls ([`PushedRecords`]): a
 /// worker's cache-event stream carries them, and a gRPC worker that is not
-/// indexed streams them alone ([`Self::fed_by`]). Its own sink writes the
-/// overload verdict on each object by the thresholds the object states. It
-/// writes no row: a report is read where the monitor publishes it. A row
-/// that one gateway alone reaches is asked for no load, and has no stream
-/// for its load records.
+/// indexed streams them alone ([`Self::fed_by`]). The object takes each
+/// verdict at once. The log carries a raise at once and a clear after
+/// two clear readings. A row that one gateway alone reaches is asked for
+/// no load and has no stream for its load records.
 ///
 /// The serve runs this task, and every deciding thread holds the monitor's
 /// channel from the bind. A single request's decision is given the newest
 /// snapshot on it, where its document reads reports and keeps none.
 pub(crate) struct LoadMonitor {
     monitor: Arc<WorkerMonitor<Members>>,
-    /// The holder's registry, which writes the monitor's overload verdicts
-    /// on the objects and counts each one that changes.
-    registry: Arc<WorkerRegistry<Members>>,
+    workers: Arc<WorkerObjects>,
     /// Where the load records on the workers' streams go: the serve's feed
     /// of those streams takes it ([`Self::fed_by`]).
     pushed: Arc<PushedRecords>,
@@ -90,16 +86,23 @@ impl LoadMonitor {
     /// The monitor of `workers`, which polls each worker once an `every`
     /// while this replica leads. It is built stopped: [`Self::run`] starts
     /// it.
-    pub(crate) fn new(workers: &WorkerObjects, every: Duration) -> Self {
+    pub(crate) fn new(workers: &Arc<WorkerObjects>, every: Duration, lead: Arc<dyn Lead>) -> Self {
         let holder = workers.holder();
-        let monitor = load_monitor(&holder, every);
+        let store = workers.store();
+        let monitor = monitor_with_writer(
+            &workers.holder(),
+            every,
+            Some(Box::new(move |worker, overloaded| {
+                holder.judge_overload(&store, lead.as_ref(), worker, overloaded)
+            })),
+        );
         Self {
             pushed: Arc::new(PushedRecords {
                 monitor: Arc::clone(&monitor),
                 runs: RwLock::new(false),
             }),
             monitor,
-            registry: Arc::clone(holder.registry()),
+            workers: Arc::clone(workers),
         }
     }
 
@@ -132,11 +135,11 @@ impl LoadMonitor {
     /// The reader of what the monitor's polls did and of how often an
     /// overload verdict of a worker changed, for the metrics render. It
     /// reads the worker crate's own counts at each call. The counts are the
-    /// replica's: they stand through every stop and start of the monitor,
-    /// and a lead's end, which takes every verdict off, counts each one it
-    /// takes. The probes' count is the prober's, and the serve joins it.
+    /// replica's and include flags changed on losing or taking the lead.
+    /// The probes' count is the prober's, and the serve joins it.
     pub(crate) fn counts(&self) -> impl Fn() -> LoadTotals + Send + Sync + 'static {
-        let (monitor, registry) = (Arc::clone(&self.monitor), Arc::clone(&self.registry));
+        let monitor = Arc::clone(&self.monitor);
+        let registry = Arc::clone(self.workers.holder().registry());
         move || LoadTotals {
             polls: monitor.poll_totals(),
             overload_flips: registry.overload_edges(),
@@ -156,8 +159,7 @@ impl LoadMonitor {
     /// here it shuts them out, then stops the monitor and waits for the
     /// stop's end ([`WorkerMonitor::stop`]). Every task of the monitor
     /// that stands has ended then, a poll in flight with its task. The
-    /// snapshot is published empty and every overload verdict is off the
-    /// objects. The monitor keeps nothing that a stream's records filed,
+    /// snapshot is published empty. The monitor keeps no stream records,
     /// no rank of a report and no publish that waited for its window. No
     /// object stays marked as a worker whose stream pushes. The next lead
     /// starts each worker from no report. So a replica that does not lead
@@ -167,16 +169,10 @@ impl LoadMonitor {
     ///
     /// One loop is not awaited: that of a group which a registration, a
     /// removal or a change of its interval ended just ahead of the stop. A
-    /// tick of it that is past its fetch can still publish a report and
-    /// write a verdict behind the stop. They stand until the next start,
-    /// which clears the snapshot and takes every verdict off ahead of its
-    /// first poll. So a lead starts from no report, and a decision reads
-    /// one of the lead before only in the instant between a take and that
-    /// start.
-    ///
-    /// A word that goes from one term to the next leaves the monitor
-    /// running. It writes nothing under a term, so a term's end needs no
-    /// end of its own: an engine's report stands whoever leads.
+    /// tick past its fetch can still publish a report behind the stop.
+    /// A start empties the snapshot and restores the log's verdicts before
+    /// the first poll. A word that goes straight from one term to the next
+    /// leaves the monitor running.
     ///
     /// The task ends at the stop alone, behind the same stop of its
     /// monitor. Once the word's teller is gone nothing leads here: the
@@ -202,6 +198,9 @@ impl LoadMonitor {
             if !leads {
                 break;
             }
+            let holder = self.workers.holder();
+            let store = self.workers.store();
+            holder.reset_overload(&store, true);
             self.monitor.start_event_loop();
             *self.pushed.runs.write() = true;
             // `None` at the stop, else whether the word still has its
@@ -215,6 +214,7 @@ impl LoadMonitor {
             // report and start a task the stop no longer ends.
             *self.pushed.runs.write() = false;
             self.monitor.stop().await;
+            holder.reset_overload(&store, false);
             match told {
                 None => return,
                 Some(true) => {}

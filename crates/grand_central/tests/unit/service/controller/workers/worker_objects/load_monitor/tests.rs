@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering::SeqCst},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
 
 use async_trait::async_trait;
@@ -10,12 +10,21 @@ use smg_worker::{
     health::overload::OverloadThresholds,
     worker::{ProfileOptions, RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse},
 };
-use tokio::{task::JoinSet, time};
+use tokio::{sync::Notify, task::JoinSet, time};
 
 use super::*;
 use crate::{
     engine::view::WireModes,
-    service::controller::{frame_loads::FrameLoads, workers::worker_objects::FoundDial, Config},
+    service::{
+        controller::{
+            frame_loads::FrameLoads,
+            principal::tests::told,
+            workers::{membership::MembershipCalls, worker_objects::FoundDial, worker_wire},
+            Config,
+        },
+        proto::{worker_event::Event, DeregisterWorkerRequest, HealthFlag},
+        replication::Log,
+    },
     store::{GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts},
 };
 
@@ -32,6 +41,8 @@ const EVERY: Duration = Duration::from_secs(2);
 #[derive(Debug, Default)]
 struct Engine {
     polls: AtomicUsize,
+    asked: Notify,
+    fail: AtomicBool,
     waiting: AtomicI32,
     /// How long a poll's answer takes, in milliseconds.
     late: AtomicU64,
@@ -88,12 +99,16 @@ impl EngineConnection for Engine {
 
     async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
         self.polls.fetch_add(1, SeqCst);
+        self.asked.notify_one();
         let mut poll = InFlight {
             engine: self,
             answered: false,
         };
         time::sleep(Duration::from_millis(self.late.load(SeqCst))).await;
         poll.answered = true;
+        if self.fail.load(SeqCst) {
+            return Err(tonic::Status::unavailable("no load report"));
+        }
         Ok(WorkerLoadResponse {
             dp_rank_count: 1,
             loads: vec![SchedulerLoadSnapshot {
@@ -188,6 +203,7 @@ fn serving(key: &str, model: &str) -> WorkerFacts {
 /// monitor's task. No socket: the engine answers in process.
 struct Replica {
     store: Arc<MemoryStore>,
+    log: Arc<Log>,
     workers: Arc<WorkerObjects>,
     engine: Arc<Engine>,
     /// The monitor's channel, taken once ahead of the task's start.
@@ -201,6 +217,14 @@ struct Replica {
     task: JoinSet<()>,
 }
 
+struct Role(watch::Receiver<Option<u64>>);
+
+impl Lead for Role {
+    fn term(&self) -> Option<u64> {
+        *self.0.borrow()
+    }
+}
+
 impl Replica {
     /// A replica that does not lead yet, its monitor's task started.
     fn new() -> Self {
@@ -209,7 +233,9 @@ impl Replica {
 
     /// [`Self::new`] of a start that states `overload`.
     fn stating(overload: OverloadThresholds) -> Self {
-        let store = Arc::new(MemoryStore::new());
+        let log = Arc::new(Log::new(64));
+        let store = Arc::new(MemoryStore::journaled(log.clone()));
+        store.set_term(1);
         let engine = Arc::new(Engine::default());
         let dials: Arc<dyn EngineConnector> = Arc::new(Dials(Arc::clone(&engine)));
         let workers = Arc::new(WorkerObjects::with_connector(
@@ -218,16 +244,17 @@ impl Replica {
             overload,
             FoundDial::default(),
         ));
-        let monitor = LoadMonitor::new(&workers, EVERY);
+        let (role, led) = watch::channel(None);
+        let monitor = LoadMonitor::new(&workers, EVERY, Arc::new(Role(led.clone())));
         let loads = monitor.loads();
         let counts = Box::new(monitor.counts());
         let pushed = Arc::clone(&monitor.pushed);
-        let (role, led) = watch::channel(None);
         let (stop, stopped) = watch::channel(false);
         let mut task = JoinSet::new();
         task.spawn(async move { monitor.run(stopped, led).await });
         Self {
             store,
+            log,
             workers,
             engine,
             loads,
@@ -252,6 +279,20 @@ impl Replica {
     /// How many load polls the engine answered.
     fn polls(&self) -> usize {
         self.engine.polls.load(SeqCst)
+    }
+
+    async fn poll_queue(&mut self, waiting: Option<i32>) {
+        self.engine.fail.store(waiting.is_none(), SeqCst);
+        if let Some(count) = waiting {
+            self.engine.waiting.store(count, SeqCst);
+        }
+        let published = self.loads.wait_for(|loads| {
+            loads.get(A).map(WorkerLoadResponse::total_waiting_reqs) == waiting.map(i64::from)
+        });
+        time::timeout(EVERY * 2, published)
+            .await
+            .expect("the poll finished")
+            .expect("the monitor is running");
     }
 
     /// The queue the monitor's snapshot states for the worker at
@@ -314,6 +355,310 @@ impl Replica {
         self.stop.send_replace(true);
         matches!(self.task.join_next().await, Some(Ok(())))
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_poll_tells_a_veto_and_only_two_clear_readings_lift_it() {
+    let mut replica = Replica::new();
+    replica.register(facts(A));
+    let start = replica.log.head();
+    replica.role.send_replace(Some(1));
+    replica.poll_queue(Some(9)).await;
+    assert!(replica.overloaded(A));
+    assert_eq!(replica.log.head().seq, start.seq + 1);
+
+    replica.poll_queue(None).await;
+    assert!(replica.overloaded(A), "a failed poll gives no reading");
+    for _ in 0..100 {
+        replica.poll_queue(Some(0)).await;
+        assert!(!replica.overloaded(A), "the leader can use the worker");
+        replica.poll_queue(Some(9)).await;
+    }
+    replica.poll_queue(Some(0)).await;
+    assert_eq!(replica.log.head().seq, start.seq + 1, "one raise");
+    let cut = replica.workers.holder().checkpoint(&replica.store);
+    let row = worker_wire::row(&cut.rows[0]);
+    let veto = HealthFlag::Overloaded as u32;
+    assert_ne!(row.health & veto, 0, "a reconnect still sees the veto");
+
+    replica.poll_queue(Some(1)).await;
+    let mut changes = Vec::new();
+    replica.log.read(start, 64, &mut changes).expect("the tail");
+    assert_eq!(changes.len(), 2);
+    for (entry, bit) in changes.iter().zip([veto, 0]) {
+        let event = worker_wire::member(entry).expect("a watch event");
+        let Some(Event::Status(status)) = event.event else {
+            panic!("a verdict travels as a status");
+        };
+        assert_eq!(
+            (status.worker_id, status.old, status.new),
+            (row.id, row.status, row.status)
+        );
+        assert_eq!(status.health, HealthFlag::Healthy as u32 | bit);
+    }
+    let clear = replica.workers.holder().checkpoint(&replica.store);
+    assert_eq!(clear.rows[0].revision, row.revision);
+    assert_eq!(worker_wire::row(&clear.rows[0]).health & veto, 0);
+    assert!(replica.stopped().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_counts_only_if_a_polled_rank_survives_the_push() {
+    for (rank, waiting, local, published) in [
+        (0, 9, false, true),
+        (0, 0, false, true),
+        (1, 9, true, true),
+        (1, 0, false, false),
+    ] {
+        let mut replica = Replica::new();
+        replica.register(facts(A));
+        replica.engine.waiting.store(waiting, SeqCst);
+        replica.engine.late.store(100, SeqCst);
+        replica.role.send_replace(Some(1));
+        time::timeout(EVERY, replica.engine.asked.notified())
+            .await
+            .expect("rank zero's poll started");
+        replica.push_rank(A, rank, 9);
+        assert!(replica.overloaded(A));
+        replica.push_rank(A, rank, 0);
+        assert!(!replica.overloaded(A));
+        let raised = replica.log.head();
+        let poll = replica.loads.wait_for(|_| (replica.counts)().polls.rows > 0);
+        time::timeout(EVERY, poll)
+            .await
+            .expect("the poll published its reconciled report")
+            .expect("the monitor is running");
+        let holder = replica.workers.holder();
+        let veto = holder.checkpoint(&replica.store).rows[0].overloaded;
+        assert_eq!(
+            (replica.overloaded(A), veto),
+            (local, published),
+            "rank {rank} pushed during a poll reporting {waiting} waiting"
+        );
+        if rank == 0 {
+            assert_eq!(replica.log.head(), raised);
+            replica.push(A, 0);
+            assert!(!holder.checkpoint(&replica.store).rows[0].overloaded);
+        }
+        assert!(replica.stopped().await);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relabel_is_no_clear_reading_and_disabling_the_last_threshold_lifts_the_veto() {
+    let mut replica = Replica::new();
+    replica.register(facts(A));
+    replica.role.send_replace(Some(1));
+    replica.poll_queue(Some(9)).await;
+    let holder = replica.workers.holder();
+    let published = || holder.checkpoint(&replica.store).rows[0].overloaded;
+    assert!(published());
+
+    let mut again = facts(A);
+    again.priority = 1;
+    replica.push(A, 0);
+    replica.register(again);
+    assert!(published(), "only one clear reading");
+    replica.push(A, 0);
+    assert!(!published(), "the same worker has two clear readings");
+    replica.push(A, 9);
+    assert!(published());
+    assert_eq!(
+        holder.state_overload_switch(&replica.store, false, &|| true),
+        1
+    );
+    assert!(!published(), "no later poll could lift the veto");
+    assert!(replica.stopped().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_leader_keeps_vetoes_only_for_workers_it_can_judge() {
+    let any = Reachability::Any;
+    let local = Reachability::Gateway(GatewayId(1));
+    let on = Config::DEFAULT_WORKER_OVERLOAD;
+    let off = OverloadThresholds::default();
+    for (reach, defaults, next_defaults, keep, inherit) in [
+        (any, on, on, true, true),
+        (any, on, off, true, false),
+        (any, off, off, false, false),
+        (local, on, on, false, false),
+        (local, off, off, false, false),
+    ] {
+        let mut leader = Replica::stating(defaults);
+        let mut standby = Replica::stating(next_defaults);
+        leader.store.set_term(2);
+        let mut worker = facts(A);
+        worker.overload.waiting_requests = Some(8);
+        leader.register(worker);
+        leader.register(facts(B));
+        leader.role.send_replace(Some(2));
+        leader.poll_queue(Some(0)).await;
+        leader.push(A, 9);
+        let holder = leader.workers.holder();
+        let cut = holder.checkpoint(&leader.store);
+        assert!(cut.rows[0].overloaded);
+        let start = cut.at;
+        let follower = standby.workers.holder();
+        assert!(follower.restore_from(&standby.store, cut));
+
+        leader.register(WorkerFacts {
+            reachable_from: reach,
+            priority: 1,
+            ..facts(A)
+        });
+        let row = &holder.checkpoint(&leader.store).rows[0];
+        assert_eq!((leader.overloaded(A), row.overloaded), (keep, keep));
+
+        // Take over between the relabel and any clear the old leader wrote.
+        let mut tail = Vec::new();
+        leader.log.read(start, 1, &mut tail).expect("the relabel");
+        let entry = &tail[0];
+        let event = worker_wire::member(entry).expect("the watch event");
+        let now = time::Instant::now().into_std();
+        let (epoch, change, row) = worker_wire::told_change(&event, now).expect("the row");
+        let guard = standby.log.adopt(entry.at).expect("the relabel's place");
+        assert!(follower.follow_at(&standby.store, entry.at, epoch, change, row));
+        assert!(guard.landed());
+        drop(guard);
+        assert!(standby.overloaded(A), "the standby follows the first entry");
+
+        standby.engine.late.store(100, SeqCst);
+        standby.store.set_term(3);
+        let taken = standby.log.head();
+        standby.role.send_replace(Some(3));
+        time::timeout(EVERY, standby.engine.asked.notified())
+            .await
+            .expect("the new leader started polling");
+        let promoted = follower.checkpoint(&standby.store);
+        assert_eq!(
+            (standby.overloaded(A), promoted.rows[0].overloaded),
+            (inherit, inherit),
+            "{reach:?} with defaults {defaults:?} then {next_defaults:?}"
+        );
+        assert_eq!(promoted.at.seq, taken.seq + u64::from(!inherit));
+        if !inherit {
+            let mut changes = Vec::new();
+            standby.log.read(taken, 2, &mut changes).expect("the clear");
+            let cleared = worker_wire::member(&changes[0]).expect("the clear event");
+            assert_eq!(cleared.term, 3);
+            let Some(Event::Status(status)) = cleared.event else {
+                panic!("a status event");
+            };
+            assert_eq!(status.worker_id, promoted.rows[0].id.0);
+            assert_eq!(status.health, HealthFlag::Healthy as u32);
+        }
+        assert!(standby.stopped().await);
+        assert!(leader.stopped().await);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_term_needs_its_own_two_clear_readings() {
+    let mut replica = Replica::new();
+    replica.register(facts(A));
+    replica.role.send_replace(Some(1));
+    replica.poll_queue(Some(9)).await;
+    replica.push(A, 0);
+    replica.store.set_term(2);
+    replica.role.send_replace(Some(2));
+    let start = replica.log.head();
+    replica.push(A, 0);
+    assert_eq!(replica.log.head(), start);
+    assert!(replica.workers.holder().checkpoint(&replica.store).rows[0].overloaded);
+    replica.push(A, 0);
+    assert_eq!(replica.log.head().seq, start.seq + 1);
+    assert!(replica.stopped().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drain_keeps_the_published_veto_after_one_clear_reading() {
+    let mut replica = Replica::new();
+    replica.register(facts(A));
+    replica.role.send_replace(Some(1));
+    replica.poll_queue(Some(9)).await;
+    replica.push(A, 0);
+    let holder = replica.workers.holder();
+    let worker = holder.read_row_under(A).expect("the worker");
+    assert!(!worker.overloaded);
+    let start = replica.log.head();
+    let door = MembershipCalls::new(Arc::clone(&replica.store), Arc::clone(&replica.log), holder);
+    let drain = DeregisterWorkerRequest {
+        worker_id: worker.id.0,
+        revision: worker.revision,
+        drain: true,
+    };
+    let reply = door
+        .deregister(&told("operator"), || Ok(1), &drain)
+        .expect("drained");
+    let mut tail = Vec::new();
+    replica.log.read(start, 2, &mut tail).expect("the tail");
+    assert_eq!(tail.len(), 1);
+    let event = worker_wire::member(&tail[0]).expect("a drain");
+    assert_eq!(reply, event);
+    let Some(Event::Status(status)) = event.event else {
+        panic!("a status");
+    };
+    assert_eq!(
+        status.health,
+        HealthFlag::Draining as u32 | HealthFlag::Overloaded as u32
+    );
+    let again = door
+        .deregister(&told("operator"), || Ok(1), &drain)
+        .expect("already draining");
+    let Some(Event::Relabelled(row)) = again.event else {
+        panic!("the unchanged row");
+    };
+    assert_eq!((again.seq, row.health), (reply.seq, status.health));
+    assert!(replica.stopped().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_standby_keeps_a_followed_veto_until_its_own_first_report() {
+    let (mut leader, mut standby) = (Replica::new(), Replica::new());
+    leader.store.set_term(2);
+    leader.register(facts(A));
+    let cut = leader.workers.holder().checkpoint(&leader.store);
+    let start = cut.at;
+    let holder = standby.workers.holder();
+    assert!(holder.restore_from(&standby.store, cut));
+    leader.role.send_replace(Some(2));
+    leader.poll_queue(Some(9)).await;
+
+    let mut tail = Vec::new();
+    leader.log.read(start, 2, &mut tail).expect("the tail");
+    let [entry] = tail.as_slice() else {
+        panic!("one overload event");
+    };
+    let event = worker_wire::member(entry).expect("a status");
+    let now = time::Instant::now().into_std();
+    let (epoch, change, row) = worker_wire::told_change(&event, now).expect("the status");
+    let guard = standby.log.adopt(entry.at).expect("the next position");
+    assert!(holder.follow_at(&standby.store, entry.at, epoch, change, row));
+    assert!(guard.landed());
+    drop(guard);
+    assert!(standby.overloaded(A));
+    assert_eq!(standby.polls(), 0);
+    let mut replay = Vec::new();
+    standby
+        .log
+        .read(start, 2, &mut replay)
+        .expect("the standby's tail");
+    assert_eq!(replay, tail);
+
+    standby.engine.late.store(100, SeqCst);
+    standby.store.set_term(3);
+    standby.role.send_replace(Some(3));
+    time::timeout(EVERY, standby.engine.asked.notified())
+        .await
+        .expect("the first poll started");
+    assert!(standby.overloaded(A), "the first poll has not answered");
+    standby.poll_queue(Some(0)).await;
+    assert!(!standby.overloaded(A), "the new leader can use the worker");
+    assert!(holder.checkpoint(&standby.store).rows[0].overloaded);
+    standby.push(A, 0);
+    assert!(!holder.checkpoint(&standby.store).rows[0].overloaded);
+    assert!(standby.stopped().await);
+    assert!(leader.stopped().await);
 }
 
 /// Lets the replica's tasks run until `holds`, a millisecond of the

@@ -39,7 +39,16 @@ fn status_at(log: &Log, at: Position, epoch: u32) {
 fn drains(log: &Log, at: Option<Position>, term: Option<u64>, epoch: u32) -> bool {
     let id = WorkerId(u64::from(epoch));
     let (from, to) = (WorkerStatus::Ready, WorkerStatus::Draining);
-    log.status(at, term, u64::from(epoch), id, from, to, Arc::default())
+    log.status(
+        at,
+        term,
+        u64::from(epoch),
+        id,
+        from,
+        to,
+        false,
+        Arc::default(),
+    )
 }
 
 /// A membership write of the store's own, marked by its epoch above
@@ -148,10 +157,20 @@ fn applies(follower: &Log, led: &[Entry]) {
                 id,
                 from,
                 to,
+                overloaded,
                 models,
             } => {
                 let models = Arc::clone(models);
-                assert!(follower.status(Some(entry.at), None, *epoch, *id, *from, *to, models));
+                assert!(follower.status(
+                    Some(entry.at),
+                    None,
+                    *epoch,
+                    *id,
+                    *from,
+                    *to,
+                    *overloaded,
+                    models
+                ));
             }
         }
         assert!(adopting.landed());
@@ -1651,11 +1670,17 @@ fn a_status_told_as_a_membership_change_is_refused_and_keeps_no_entry() {
     log.term_rose(3);
     log.released();
     let (id, from, to) = (WorkerId(7), WorkerStatus::Ready, WorkerStatus::Draining);
-    let change = MembershipChange::StatusChanged { id, from, to };
+    let change = MembershipChange::StatusChanged {
+        id,
+        from,
+        to,
+        overloaded: false,
+    };
     let record = WorkerRow {
         id,
         facts: WorkerFacts::default(),
         status: to,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Registrant::default(),
@@ -1720,7 +1745,12 @@ fn a_status_refused_at_the_membership_call_tells_nothing_inside_it() {
     log.term_rose(3);
     assert_eq!(told.load(Ordering::Relaxed), 0, "told at the term's start");
     let (id, from, to) = (WorkerId(7), WorkerStatus::Ready, WorkerStatus::Draining);
-    let change = MembershipChange::StatusChanged { id, from, to };
+    let change = MembershipChange::StatusChanged {
+        id,
+        from,
+        to,
+        overloaded: false,
+    };
     assert!(!log.member(None, Some(3), 1, change, None, None));
     assert_eq!(told.load(Ordering::Relaxed), 0, "told inside the call");
     log.released();
@@ -1734,7 +1764,16 @@ fn a_status_entry_shares_the_list_of_models_it_was_handed() {
     let log = Log::new(4);
     let handed: Arc<[String]> = ["m".to_owned(), "n".to_owned()].into();
     let (from, to) = (WorkerStatus::Ready, WorkerStatus::Draining);
-    assert!(log.status(None, None, 1, WorkerId(1), from, to, Arc::clone(&handed)));
+    assert!(log.status(
+        None,
+        None,
+        1,
+        WorkerId(1),
+        from,
+        to,
+        false,
+        Arc::clone(&handed)
+    ));
     let told = all(&log);
     let [Entry {
         event: Event::Status { models, .. },

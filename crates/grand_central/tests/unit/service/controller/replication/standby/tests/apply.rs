@@ -36,6 +36,7 @@ fn told(log: &Log) -> Vec<(Position, String)> {
                     from,
                     to,
                     models,
+                    ..
                 } => format!("{epoch} {id:?} {from:?} to {to:?} serving {models:?}"),
                 Event::Term => "term".to_owned(),
                 Event::Generation { generation } => format!("generation {generation}"),

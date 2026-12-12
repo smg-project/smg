@@ -591,8 +591,12 @@ impl MembershipCalls {
             if !self.drain_row(standing.id, standing.revision, admitted) {
                 return Err(self.unwritten(admitted));
             }
-            let event =
-                worker_wire::status_changed(standing.id, standing.status, WorkerStatus::Draining);
+            let event = worker_wire::status_changed(
+                standing.id,
+                standing.status,
+                WorkerStatus::Draining,
+                standing.overloaded,
+            );
             (event, true)
         };
         let epoch = self.store.epoch();

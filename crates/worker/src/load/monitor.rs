@@ -511,6 +511,9 @@ impl NativeLoadsFile {
     }
 }
 
+/// Takes a report's verdict and returns whether the worker's flag changed.
+pub type OverloadWriter = dyn Fn(&Arc<dyn Worker>, bool) -> bool + Send + Sync;
+
 /// The routing side as the load monitor sees it: whoever reads the loads the
 /// monitor publishes and books requests on workers. The gateway's policy
 /// registry implements it; the monitor names no policy.
@@ -522,19 +525,16 @@ pub trait LoadConsumer: Send + Sync {
     /// still holds there.
     fn reconcile_in_flight(&self, worker: &dyn Worker);
 
-    /// Whether the monitor asks `worker` for its load. A worker the routing
-    /// side says no of is no member of a tick: no poll goes to it, no load
-    /// stream is wanted for it, and a tick judges and trims nothing on it.
-    /// Yes by default. A host that cannot dial every worker of its registry
-    /// says which it can. A record pushed for a worker it says no of is
-    /// still taken and judged: the push asks nothing here.
-    ///
-    /// The answer is read at each tick. A worker whose answer turns from
-    /// yes to no keeps its last published report and its last verdict: a
-    /// tick prunes and judges its members alone. Both stand until the
-    /// monitor evicts the worker's loads, as at its removal, or resets. A
-    /// host that answers by a fact of the worker's life leaves neither
-    /// behind.
+    /// A host that owns its verdicts takes each reading, including repeats.
+    /// Missing reports, evictions and resets leave those verdicts alone.
+    fn overload_writer(&self) -> Option<&OverloadWriter> {
+        None
+    }
+
+    /// A worker excluded at a tick is neither polled nor trimmed, and
+    /// wants no load stream. Pushed records are still taken and judged.
+    /// A change to false keeps the last report and the monitor's verdict
+    /// until eviction or reset.
     fn polls(&self, _worker: &dyn Worker) -> bool {
         true
     }
@@ -883,9 +883,8 @@ impl<G: Generation> WorkerMonitor<G> {
     /// workers have been registered. Until then, `worker_load_manager`
     /// is still safe to read; it just stays empty.
     ///
-    /// The sink this builds writes its overload vetoes on the registry's
-    /// workers. The monitor's drop says no reset, so a host that drops the
-    /// monitor and keeps the registry takes the vetoes off with
+    /// By default the sink writes overload vetoes on the registry's workers.
+    /// Drop skips reset. A host keeping the registry clears them with
     /// [`WorkerRegistry::clear_all_overload_flags`].
     pub fn new(
         worker_registry: Arc<WorkerRegistry<G>>,
@@ -1729,8 +1728,8 @@ impl<G: Generation> WorkerMonitor<G> {
     /// stream that pushes goes off every registered worker. Last the
     /// monitor resets as its rebuild from the registry does: the shared
     /// snapshot is published empty, the probe memo goes, and the sink is
-    /// told the reset ([`LoadSink::reset`]). The monitor's own sink takes
-    /// every overload veto off the registry's workers there.
+    /// told the reset ([`LoadSink::reset`]). By default this clears the
+    /// registry's overload vetoes.
     ///
     /// The monitor then runs no task: its snapshot is empty, its probe memo
     /// is gone and its sink was told the reset. No pusher has a report on

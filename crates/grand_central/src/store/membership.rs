@@ -125,6 +125,7 @@ impl WorkerRow {
                 id,
                 facts,
                 status: WorkerStatus::Pending,
+                overloaded: false,
                 revision: 1,
                 admitted_at: now,
                 maker,
@@ -142,6 +143,7 @@ impl WorkerRow {
                 id,
                 facts,
                 status: standing.status,
+                overloaded: standing.overloaded,
                 revision: standing.revision + 1,
                 admitted_at: standing.admitted_at,
                 maker: standing.maker.clone(),
@@ -152,6 +154,7 @@ impl WorkerRow {
         let row = Self {
             id: new,
             status: standing.hands_on(&facts),
+            overloaded: false,
             facts,
             revision: 1,
             admitted_at: now,

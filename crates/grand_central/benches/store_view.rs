@@ -100,6 +100,7 @@ fn row_of(
         id: identity(&facts.key, facts.incarnation),
         facts,
         status,
+        overloaded: false,
         revision,
         admitted_at,
         maker: Registrant::Control,
@@ -118,6 +119,7 @@ fn ready_member(store: &MemoryStore, facts: WorkerFacts) -> WorkerId {
         id,
         from: WorkerStatus::Pending,
         to: WorkerStatus::Ready,
+        overloaded: false,
     };
     store.follow(Position::default(), epoch + 1, ready, None);
     landed(store, epoch + 1);

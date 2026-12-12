@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use smg_worker::{
     identity::basic::Worker,
-    load::monitor::{LoadConsumer, WorkerMonitor, LEAST_POLL_INTERVAL},
+    load::monitor::{LoadConsumer, OverloadWriter, WorkerMonitor, LEAST_POLL_INTERVAL},
     registry::Generation,
 };
 
@@ -15,7 +15,10 @@ use super::Objects;
 /// over the host's lists, which read the snapshot the monitor publishes.
 /// They hold the holder of the objects, which says the workers its host
 /// dials.
-struct SnapshotReaders<G>(Arc<Objects<G>>);
+struct SnapshotReaders<G> {
+    objects: Arc<Objects<G>>,
+    write: Option<Box<OverloadWriter>>,
+}
 
 impl<G: Generation> LoadConsumer for SnapshotReaders<G> {
     /// Always. The host runs the monitor only while a decision reads its
@@ -30,12 +33,16 @@ impl<G: Generation> LoadConsumer for SnapshotReaders<G> {
     /// the monitor.
     fn reconcile_in_flight(&self, _worker: &dyn Worker) {}
 
+    fn overload_writer(&self) -> Option<&OverloadWriter> {
+        self.write.as_deref()
+    }
+
     /// Whether the host dials the worker ([`Objects::dials`]): a host
     /// that is no gateway asks a worker one gateway alone reaches for no
     /// load. The answer stands for the object's life, so a worker left
     /// out leaves no report and no verdict of the monitor behind.
     fn polls(&self, worker: &dyn Worker) -> bool {
-        self.0.dials(worker)
+        self.objects.dials(worker)
     }
 }
 
@@ -83,9 +90,20 @@ pub fn load_monitor<G: Generation>(
     objects: &Arc<Objects<G>>,
     every: Duration,
 ) -> Arc<WorkerMonitor<G>> {
+    monitor_with_writer(objects, every, None)
+}
+
+pub(crate) fn monitor_with_writer<G: Generation>(
+    objects: &Arc<Objects<G>>,
+    every: Duration,
+    write: Option<Box<OverloadWriter>>,
+) -> Arc<WorkerMonitor<G>> {
     let monitor = WorkerMonitor::new(
         Arc::clone(objects.registry()),
-        Arc::new(SnapshotReaders(Arc::clone(objects))),
+        Arc::new(SnapshotReaders {
+            objects: Arc::clone(objects),
+            write,
+        }),
         every.as_secs(),
         // No poll is forced for the gauges' sake and none is left out by
         // need: every group is polled.
