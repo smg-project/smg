@@ -8768,3 +8768,7 @@ pub(crate) mod tests {
 #[cfg(test)]
 #[expect(clippy::print_stdout, reason = "a recorder says where its sheet went")]
 mod classic_sticky_rank_rows;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/request_execution/plain_generate_rank.rs"]
+mod plain_generate_rank;
