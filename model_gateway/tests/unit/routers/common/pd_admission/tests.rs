@@ -363,7 +363,8 @@ async fn the_running_window_follows_registration_and_loads_on_every_wire() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
-async fn a_registered_workers_running_window_bounds_a_burst_at_the_gateway() {
+async fn a_called_registration_bounds_the_gateway_as_it_joins_changes_its_limit_leaves_and_returns()
+{
     for (initial, ranks) in [(2, 1), (0, 1), (4, 2), (0, 2)] {
         Box::pin(register_and_dispatch(initial, ranks)).await;
     }
@@ -485,14 +486,20 @@ async fn register_and_dispatch(initial: u16, ranks: u16) {
         spec.role = proto::Role::Decode as i32;
         spec.models = vec![MODEL.to_owned()];
         spec.health_policy = Some(policy);
-        let mut add = Request::new(proto::RegisterWorkerRequest::default());
-        add.get_mut().spec = Some(spec);
-        add.metadata_mut().insert(
-            "x-smg-principal",
-            AsciiMetadataValue::from_static("operator"),
-        );
+        fn as_operator<T>(mut request: Request<T>) -> Request<T> {
+            request.metadata_mut().insert(
+                "x-smg-principal",
+                AsciiMetadataValue::from_static("operator"),
+            );
+            request
+        }
+        let register = |spec| {
+            let mut add = proto::RegisterWorkerRequest::default();
+            add.spec = Some(spec);
+            as_operator(Request::new(add))
+        };
         client
-            .register_worker(add)
+            .register_worker(register(spec.clone()))
             .await
             .expect("the worker registers");
 
@@ -556,6 +563,56 @@ async fn register_and_dispatch(initial: u16, ranks: u16) {
         assert_eq!(decode.pd_waiting_rooms(), 0);
         drop((second, last));
         assert_eq!(decode.pd_admitted(), 0);
+        // It leaves and returns: first with a smaller limit of its own, then with the engine's.
+        let mut updates = capacity.watch();
+        report.send(3).expect("the engine still serves");
+        let returns: &[(Option<&str>, u16)] = if ranks == 1 {
+            &[(Some("1"), 1), (None, 3)]
+        } else {
+            &[]
+        };
+        for &(label, window) in returns {
+            let row = workers.read_row_under(&url).expect("registered row");
+            let mut leave = proto::DeregisterWorkerRequest::default();
+            leave.worker_id = row.id.0;
+            leave.revision = row.revision;
+            client
+                .deregister_worker(as_operator(Request::new(leave)))
+                .await
+                .expect("the worker leaves");
+            while registry.get_by_url(&url).is_some()
+                || capacity.source() == CapacitySource::WorkerReported
+            {
+                events.recv().await.expect("a worker event");
+            }
+            let mut again = spec.clone();
+            if let Some(label) = label {
+                again
+                    .labels
+                    .insert("max_running_requests".into(), label.into());
+            }
+            client
+                .register_worker(register(again))
+                .await
+                .expect("the worker registers again");
+            updates
+                .wait_for(|n| *n == window)
+                .await
+                .expect("the new capacity");
+            let decode = loop {
+                if let Some(worker) = registry.get_by_url(&url).filter(|w| w.is_healthy()) {
+                    break worker;
+                }
+                events.recv().await.expect("a worker event");
+            };
+            assert_eq!(decode.running_window().count(), Some(u32::from(window)));
+            let mut held = Vec::new();
+            for _ in 0..window {
+                let claim = admit_decode(&decode, MODEL, 1).await.expect("request");
+                held.push(claim.expect("a room"));
+            }
+            assert!(matches!(try_admit_decode(&decode, 1), Tried::Full));
+        }
         stop.send(()).expect("the controller still serves");
     };
     let (served, followed) = tokio::select! {

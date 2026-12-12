@@ -275,9 +275,9 @@ fn a_rows_card_carries_the_parsers_its_labels_name() {
     assert_eq!(card.reasoning_parser, None);
 }
 
-/// A row that states the window by its fact alone states none until a report of the worker does.
+/// The window a row's labels name, or else the one its fact holds from the engine.
 #[test]
-fn an_object_states_the_running_window_that_its_rows_labels_name() {
+fn an_object_states_the_running_window_of_its_rows_labels_or_its_fact() {
     let window = ("max_running_requests".to_string(), "4".to_string());
     let labelled = object(&row(WorkerFacts {
         labels: BTreeMap::from([window]),
@@ -288,7 +288,7 @@ fn an_object_states_the_running_window_that_its_rows_labels_name() {
         max_running: Some(4),
         ..at(URL)
     }));
-    assert_eq!(by_its_fact.max_running_requests(), None);
+    assert_eq!(by_its_fact.max_running_requests(), Some(4));
 }
 
 /// What a row's cards cost is held to a number, whatever its labels say. A
