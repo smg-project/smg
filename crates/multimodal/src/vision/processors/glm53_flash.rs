@@ -784,28 +784,56 @@ fn canvas_elements(params: Params, geometry: Geometry) -> Result<usize, Transfor
 }
 
 /// A batch of images' outputs around their encoder input, the same for
-/// both of its forms: every image's grid, patch count, token count and size.
-fn image_outputs(
-    images: &[&DynamicImage],
-    encoder_input: EncoderInput,
-    grids: Vec<i64>,
+/// both of its forms, in request order: every image's grid, patch count and
+/// token count.
+struct ImageOutputs {
+    grids: Vec<[i64; 3]>,
     counts: Vec<i64>,
     tokens: Vec<usize>,
-) -> PreprocessedEncoderInputs {
-    PreprocessedEncoderInputs::new(
-        encoder_input,
-        tokens,
-        images
-            .iter()
-            .copied()
-            .map(GenericImageView::dimensions)
-            .collect(),
-    )
-    .with_extra(
-        "image_grid_thw",
-        ModelSpecificValue::int_2d(grids, images.len(), 3),
-    )
-    .with_extra("patches_per_image", ModelSpecificValue::int_1d(counts))
+}
+
+impl ImageOutputs {
+    fn with_capacity(images: usize) -> Self {
+        Self {
+            grids: Vec::with_capacity(images),
+            counts: Vec::with_capacity(images),
+            tokens: Vec::with_capacity(images),
+        }
+    }
+
+    fn push(
+        &mut self,
+        (grid_t, grid_h, grid_w): (usize, usize, usize),
+        count: usize,
+        tokens: usize,
+    ) {
+        self.grids
+            .push([grid_t as i64, grid_h as i64, grid_w as i64]);
+        self.counts.push(count as i64);
+        self.tokens.push(tokens);
+    }
+
+    /// The outputs around `encoder_input`, with every image's size.
+    fn into_inputs(
+        self,
+        images: &[&DynamicImage],
+        encoder_input: EncoderInput,
+    ) -> PreprocessedEncoderInputs {
+        PreprocessedEncoderInputs::new(
+            encoder_input,
+            self.tokens,
+            images
+                .iter()
+                .copied()
+                .map(GenericImageView::dimensions)
+                .collect(),
+        )
+        .with_extra(
+            "image_grid_thw",
+            ModelSpecificValue::int_2d(self.grids.into_flattened(), images.len(), 3),
+        )
+        .with_extra("patches_per_image", ModelSpecificValue::int_1d(self.counts))
+    }
 }
 
 fn rgb_len(width: usize, height: usize) -> Result<usize, TransformError> {
@@ -942,9 +970,7 @@ impl Glm53FlashProcessor {
         let mut wire = buffer_pool::try_take(len).map_err(|error| {
             TransformError::ReserveRefused(format!("cannot reserve GLM image wire: {error}"))
         })?;
-        let mut grids = Vec::with_capacity(images.len() * 3);
-        let mut counts = Vec::with_capacity(images.len());
-        let mut tokens = Vec::with_capacity(images.len());
+        let mut outputs = ImageOutputs::with_capacity(images.len());
         let mut patches = 0;
         let mut rest = wire.as_mut_slice();
         for ((image, &geometry), elements) in images.iter().zip(&geometries).zip(elements) {
@@ -959,16 +985,18 @@ impl Glm53FlashProcessor {
             );
             let count = grid_h * grid_w;
             patches += count;
-            grids.extend([1, grid_h as i64, grid_w as i64]);
-            counts.push(count as i64);
-            tokens.push(count / (params.merge * params.merge));
+            outputs.push(
+                (1, grid_h, grid_w),
+                count,
+                count / (params.merge * params.merge),
+            );
         }
         debug_assert!(rest.is_empty(), "the image bands cover the wire");
         let features = 3 * params.temporal * params.patch * params.patch;
         let encoder_input =
             EncoderInput::wire(wire, dtype, vec![patches, features], self.pixels.norm)
                 .map_err(shape)?;
-        Ok(image_outputs(images, encoder_input, grids, counts, tokens))
+        Ok(outputs.into_inputs(images, encoder_input))
     }
 
     /// The budgets for a call of `modality`: this processor's own, or the
@@ -1034,9 +1062,7 @@ impl VisionPreProcessor for Glm53FlashProcessor {
         let mut values = buffer_pool::take_empty(expected).map_err(|error| {
             TransformError::ReserveRefused(format!("cannot reserve GLM image batch: {error}"))
         })?;
-        let mut grids = Vec::with_capacity(images.len() * 3);
-        let mut counts = Vec::with_capacity(images.len());
-        let mut tokens = Vec::with_capacity(images.len());
+        let mut outputs = ImageOutputs::with_capacity(images.len());
         for image in images {
             let patches = encode(
                 std::slice::from_ref(*image),
@@ -1046,25 +1072,13 @@ impl VisionPreProcessor for Glm53FlashProcessor {
                 &mut values,
                 false,
             )?;
-            grids.extend([
-                patches.grid.0 as i64,
-                patches.grid.1 as i64,
-                patches.grid.2 as i64,
-            ]);
-            counts.push(patches.count as i64);
-            tokens.push(patches.tokens);
+            outputs.push(patches.grid, patches.count, patches.tokens);
         }
         let features = 3 * params.temporal * params.patch * params.patch;
         let total = values.len() / features;
         let tensor = Array2::from_shape_vec((total, features), values)
             .map_err(|error| shape(format!("failed to build GLM image patches: {error}")))?;
-        Ok(image_outputs(
-            images,
-            EncoderInput::bytes(tensor, norm),
-            grids,
-            counts,
-            tokens,
-        ))
+        Ok(outputs.into_inputs(images, EncoderInput::bytes(tensor, norm)))
     }
 
     /// The batch written once in `dtype` (a float dtype) through the crate's
