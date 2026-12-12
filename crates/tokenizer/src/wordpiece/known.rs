@@ -37,10 +37,11 @@
 //! library of the toolchain `rust-toolchain.toml` pins. Print them again
 //! with
 //! `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_lists -- --ignored --nocapture`
-//! and replace everything below the marker with the output. Two tests hold
-//! the table to the library: `the_lists_of_known_are_what_the_library_makes`
-//! fails when the lists below the marker are not what that prints, byte for
-//! byte, and `every_code_point_leaves_the_words_of_the_library_under_every_rule_set`
+//! and replace everything below the marker line with the lines the output
+//! holds between the lines `// BEGIN` and `// END`, not those two (blank
+//! lines at either end do not matter). Two tests hold the table to the
+//! library: `the_lists_of_known_are_what_the_library_makes` fails when the
+//! lists below the marker are not what that prints, line for line, and `every_code_point_leaves_the_words_of_the_library_under_every_rule_set`
 //! fails with the code point and the rule set where the encoder and the
 //! library part ways.
 //!

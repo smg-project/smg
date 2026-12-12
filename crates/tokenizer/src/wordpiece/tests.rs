@@ -1642,8 +1642,8 @@ fn the_lists_of_known_compare_line_for_line() {
 /// lists that amend what the classes give, read off the library.
 ///
 /// Run: `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_lists -- --ignored --nocapture`
-/// and replace everything below the file's marker with the output between
-/// the lines `// BEGIN` and `// END`.
+/// and replace everything below the file's marker line with the lines the
+/// output holds between the lines `// BEGIN` and `// END`, not those two.
 #[test]
 #[ignore = "prints the lists of wordpiece/known.rs"]
 #[expect(clippy::print_stdout)]
