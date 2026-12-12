@@ -1643,10 +1643,12 @@ fn the_lists_of_known_are_what_the_library_makes() {
 
 /// The comparison of the lists reads lines: `known.rs` with CRLF endings
 /// holds them, with or without a blank line after the marker; with one
-/// entry changed, or without its marker, it does not.
+/// entry changed, or without its marker, it does not. The file is read
+/// with LF endings whichever this checkout has, so that the CRLF text made
+/// of it here is one.
 #[test]
 fn the_lists_of_known_compare_line_for_line() {
-    let file = include_str!("known.rs");
+    let file = include_str!("known.rs").replace("\r\n", "\n");
     let lists = known_lists();
     let crlf = file.replace('\n', "\r\n");
     assert!(holds_the_lists(&crlf, &lists));
