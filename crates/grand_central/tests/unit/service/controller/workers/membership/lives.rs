@@ -6,10 +6,10 @@
 
 use super::*;
 
-/// The bound of a base and of an epoch by its number, 2^39: a case reads
+/// The bound of a base and of an epoch by its number, 2^32: a case reads
 /// it here and not through the door's constant, so that constant's value
 /// stands on a case.
-const BOUND: u64 = 1 << 39;
+const BOUND: u64 = 1 << 32;
 
 #[test]
 fn a_providers_registration_numbers_its_life_under_the_term_the_log_leads() {
@@ -103,17 +103,17 @@ fn a_providers_registration_numbers_its_life_under_the_term_the_log_leads() {
 
 #[test]
 fn a_life_is_numbered_by_the_term_above_the_stores_epoch() {
-    assert_eq!(life(7, 0), (7 << 40) | 1);
-    assert_eq!(life(7, 12), (7 << 40) | 13);
+    assert_eq!(life(7, 0), (7 << 33) | 1);
+    assert_eq!(life(7, 12), (7 << 33) | 13);
     assert_eq!(
         super::super::life(7, 5, 12),
-        (7 << 40) | 18,
+        (7 << 33) | 18,
         "from its base"
     );
     // The highest base with the highest epoch fills the low bits and
     // carries nothing into the term's.
     let highest = super::super::life(7, BOUND - 1, BOUND - 1);
-    assert_eq!(highest, (7 << 40) | ((1 << 40) - 1));
+    assert_eq!(highest, (7 << 33) | ((1 << 33) - 1));
     assert!(
         highest < life(8, 0),
         "a later term stands above every count of an earlier one"
@@ -194,21 +194,21 @@ fn a_life_is_minted_only_under_a_term_its_log_leads() {
 
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "a term past its 24 bits")]
+#[should_panic(expected = "a term past its 31 bits")]
 fn a_term_past_its_bits_is_asserted_in_a_debug_build() {
-    let _ = life(1 << 24, 0);
+    let _ = life(1 << 31, 0);
 }
 
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "an epoch past its 39 bits")]
+#[should_panic(expected = "an epoch past its 32 bits")]
 fn an_epoch_past_its_bits_is_asserted_in_a_debug_build() {
     let _ = life(7, BOUND);
 }
 
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "a base past its 39 bits")]
+#[should_panic(expected = "a base past its 32 bits")]
 fn a_base_past_its_bits_is_asserted_in_a_debug_build() {
     let _ = super::super::life(7, BOUND, 0);
 }

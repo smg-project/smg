@@ -77,7 +77,7 @@ fn an_id_no_metadata_entry_carries_is_refused_before_the_dial() {
 }
 
 #[test]
-fn a_first_hello_states_the_floor_but_has_no_previous_term() {
+fn the_hello_is_the_first_frame_and_states_the_floor_twice() {
     let standing = vec![VetoAssertion {
         worker_id: 9,
         kind: 1,
@@ -91,7 +91,7 @@ fn a_first_hello_states_the_floor_but_has_no_previous_term() {
     }
     .expect("the first frame is a hello");
     assert_eq!(hello.gateway_id, "gateway-1");
-    assert_eq!(hello.term_seen, 0);
+    assert_eq!(hello.term_seen, 7);
     assert_eq!(hello.generation, 3);
     assert_eq!(
         (hello.protocol_min, hello.protocol_max),

@@ -173,6 +173,8 @@ pub use kubernetes::{KubernetesLease, TERM_ANNOTATION};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::tracking::LeaseId;
+
 /// The election's timing, shared by every backend (`docs/service.md`, "Leader
 /// election"). The default is that page's: a duration of 3 s, a renew period
 /// of 1 s and a renew deadline of 2 s.
@@ -344,14 +346,14 @@ pub trait LeaseBackend: Send {
     fn place(&self) -> String;
 }
 
-/// The ceiling of a term: every term a record carries is below it. Two
-/// readers keep a term in a narrower field than the record's, a membership
-/// life's number in twenty-four bits and a lease's id in thirty-one, and the
-/// narrower is the ceiling: a term a second lasts half a year under it. A
+/// The ceiling of a term: every term a record carries is below it. A
+/// membership life's number and a lease's id keep a term in
+/// [`LeaseId::TERM_BITS`]: a term
+/// a second lasts 68 years under it. A
 /// word may not spend the last term: a term said whose next is not below
 /// the ceiling is refused ([`term_said`]), by the elector and by every door
 /// in front of it. A take that would reach the ceiling is an error.
-pub const TERM_CEILING: u64 = 1 << 24;
+pub const TERM_CEILING: u64 = 1 << LeaseId::TERM_BITS;
 
 /// Why an election step failed.
 #[derive(Debug, thiserror::Error)]
@@ -987,6 +989,16 @@ impl Elector {
     /// under which term, for `Leader`.
     pub fn observed(&self) -> Option<&LeaseRecord> {
         self.observed.as_ref().map(|o| &o.record)
+    }
+
+    /// This run takes no term below `term`, the term its process starts at.
+    /// A `term` the ceiling leaves no room for is refused.
+    #[cfg(feature = "controller")]
+    pub(crate) fn starts_at(&mut self, term: u64) -> Result<(), ElectError> {
+        let below = term.saturating_sub(1);
+        term_said(Some(below))?;
+        self.highest_term = self.highest_term.max(below);
+        Ok(())
     }
 
     /// The highest term this run saw in a record or was told: its next take

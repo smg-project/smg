@@ -48,7 +48,7 @@
 // floor more than 65,536 above the term, or one that leaves no term to
 // take, is not believed: INVALID_ARGUMENT by the field's name, and the
 // lease stands; one controller process moves the lease 1,048,576 terms on
-// such floors at most and no floor moves it past term 8,388,608, and past
+// such floors at most and no floor moves it past term 1,073,741,824, and past
 // either a floor above the term is refused the same and moves nothing); a
 // leader past its renew deadline sends NotLeader with an empty address and
 // releases nothing.
@@ -1221,8 +1221,8 @@ message StatusChanged {
 message WorkerRow {
   fixed64 id = 1;
   string registration_key = 2;
-  // The number of this life of the key. Its high 24 bits are the term of
-  // the leader that registered it. Its low 40 count the store's membership
+  // The number of this life of the key. Its high 31 bits are the term of
+  // the leader that registered it. Its low 33 count the store's membership
   // writes from a base a controller run draws once, so another run under
   // the same term counts from elsewhere. Within one run and one term a later
   // life has the higher number. A caller reads the number from the answer

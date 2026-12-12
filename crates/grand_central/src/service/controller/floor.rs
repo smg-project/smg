@@ -1,4 +1,4 @@
-//! A gateway's term floor that calls for a higher term.
+//! A gateway's term floor above the term this replica leads under.
 //! Gateways learn terms from every replica's `Leader` answer and raise
 //! their floor. A leader shown a floor above its own term has not
 //! noticed that it lost, or leads under a lease that was wiped beside a
@@ -31,11 +31,12 @@ use parking_lot::Mutex;
 use super::replication::election::ElectionNotifier;
 use crate::service::elector::{term_said, TERM_CEILING};
 
-/// How far above the term a gateway's floor is believed. A floor counts the
-/// hand-overs a fleet lived through and stays far under it. One further
-/// above is a fault's (a flipped bit, a gateway moved from another fleet)
-/// and costs its own gateway alone. A fleet that lived through more
-/// hand-overs and is redeployed whole restarts its gateways.
+/// How far above the term a gateway's floor is believed. A process starts
+/// at a term of the clock's seconds, so a floor more than 65,536 seconds
+/// (about 18 hours) above a process's own term is not believed: a fault's
+/// (a flipped bit, a gateway moved from another fleet), or the floor of a
+/// leader that started that much later than this one, whose fence ends this
+/// one anyway. Either costs its own gateway alone.
 pub(crate) const FLOOR_BELIEVED: u64 = 1 << 16;
 
 /// Why a floor above `term` is not believed, in the refusal's words; `None`
@@ -73,7 +74,7 @@ pub(crate) const FLOOR_REACH: u64 = TERM_CEILING / 2;
 // refuses no word the floors say.
 const _: () = assert!(FLOOR_REACH < TERM_CEILING - 1);
 
-/// What became of a believed floor ([`Floors::say`]).
+/// What became of a believed floor above the term ([`Floors::say`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Told {
     /// Said to the election.
@@ -109,7 +110,8 @@ pub(crate) struct Floors {
     /// The election's door, set once the election runs. A floor that comes
     /// before it is remembered nowhere: the gateway's next frame says it.
     door: OnceLock<ElectionNotifier>,
-    /// Only a floor that calls for a higher term takes this lock.
+    /// What was said. Locked by a floor above the term alone: a frame at
+    /// or under the term never comes here.
     words: Mutex<Words>,
 }
 
@@ -120,8 +122,9 @@ impl Floors {
         let _ = self.door.set(door);
     }
 
-    /// Says a believed floor at or above `term` once, within the budget
-    /// and reach, while the election runs.
+    /// Says `floor`, a believed floor above `term`, unless one as high was
+    /// said, the election does not run yet, its take would land past the
+    /// reach or the budget cannot hold it.
     /// The lease moves up from the higher of the term and the floor last
     /// said to the next take's term, one above the floor: that many terms
     /// are spent.
@@ -147,12 +150,8 @@ impl Floors {
         }
         words.spent += moved;
         words.said = floor;
-        if floor == term {
-            // The election ignores a report of its own term.
-            door.hand_over(term);
-        } else {
-            let _ = door.saw(floor);
-        }
+        // Under the reach the door refuses no term.
+        let _ = door.saw(floor);
         Told::Said
     }
 }

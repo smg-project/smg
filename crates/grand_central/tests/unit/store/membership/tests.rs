@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{base, NotRegistrant, WorkerFactsChange, HALF};
+use super::{base, life, NotRegistrant, WorkerFactsChange, EPOCH_BITS, HALF};
 use crate::{
     engine::{
         demands::DemandFacts,
@@ -198,6 +198,19 @@ fn a_changed_vision_changes_the_row_in_place() {
         seeing(true).compare_to_standing(&seeing(true)),
         WorkerFactsChange::Unmoved
     );
+}
+
+#[test]
+fn a_life_number_holds_31_bits_of_term_over_33_of_count_at_the_top_of_both() {
+    use crate::tracking::LeaseId;
+
+    assert_eq!((LeaseId::TERM_BITS, EPOCH_BITS), (31, 33));
+    let last = (1 << LeaseId::TERM_BITS) - 1;
+    let number = life(last, HALF - 1, HALF - 1);
+    assert_eq!(number >> EPOCH_BITS, last);
+    assert_eq!(number & ((1 << EPOCH_BITS) - 1), (1 << EPOCH_BITS) - 1);
+    assert_eq!(life(last, 0, 0), (last << EPOCH_BITS) | 1);
+    assert!(life(last - 1, HALF - 1, HALF - 1) < life(last, 0, 0));
 }
 
 #[test]

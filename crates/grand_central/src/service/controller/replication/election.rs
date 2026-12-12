@@ -85,7 +85,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Weak},
     thread,
-    time::Instant,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::sync::{oneshot, watch};
@@ -97,7 +97,7 @@ use crate::{
     service::{
         elector::{
             term_said, ElectError, ElectionSettings, Elector, Fence, FileLease, LeaseBackend, Take,
-            TickOutcome,
+            TickOutcome, TERM_CEILING,
         },
         replication::{Log, NotLeading},
     },
@@ -213,6 +213,51 @@ pub enum LeaseError {
     /// The elector refused its settings or its identity.
     #[error(transparent)]
     Elector(#[from] ElectError),
+    /// The wall clock reads before the date terms count from.
+    #[error("the wall clock reads before {TERMS_FROM_DATE}, the date controller terms count from")]
+    ClockBeforeTerms,
+    /// The wall clock gives a start term no lease id can hold.
+    #[error(
+        "the wall clock gives start term {0}, past the last term a lease id holds ({last}): this build cannot start",
+        last = TERM_CEILING - 1
+    )]
+    ClockPastLastTerm(u64),
+}
+
+/// The date a controller's start term counts its seconds from.
+const TERMS_FROM_DATE: &str = "2026-01-01T00:00:00Z";
+/// [`TERMS_FROM_DATE`] as seconds since the Unix epoch.
+const TERMS_FROM: Duration = Duration::from_secs(1_767_225_600);
+
+/// The term a controller process starts at: the whole seconds `wall` reads
+/// since [`TERMS_FROM`]. It returns once `wall` has passed into the next
+/// second, so the run issues no lease in the second it read, and a later
+/// start reads a higher term. A term no lease id holds refuses the start.
+pub(crate) async fn start_term(wall: impl Fn() -> SystemTime) -> Result<u64, LeaseError> {
+    let term = clock_term(wall())?;
+    loop {
+        let since = since_terms_from(wall())?;
+        if since.as_secs() > term {
+            return Ok(term);
+        }
+        tokio::time::sleep(
+            Duration::from_secs(1) - Duration::from_nanos(since.subsec_nanos().into()),
+        )
+        .await;
+    }
+}
+
+fn since_terms_from(at: SystemTime) -> Result<Duration, LeaseError> {
+    at.duration_since(UNIX_EPOCH + TERMS_FROM)
+        .map_err(|_| LeaseError::ClockBeforeTerms)
+}
+
+fn clock_term(at: SystemTime) -> Result<u64, LeaseError> {
+    let term = since_terms_from(at)?.as_secs();
+    if term >= TERM_CEILING {
+        return Err(LeaseError::ClockPastLastTerm(term));
+    }
+    Ok(term)
 }
 
 /// The elector of `election` under `identity`. The lease's place is opened
@@ -222,6 +267,14 @@ pub(crate) async fn elector(
     election: &ElectionConfig,
     identity: String,
 ) -> Result<Elector, LeaseError> {
+    let start = start_term(SystemTime::now).await?;
+    let mut elector = opened(election, identity).await?;
+    elector.starts_at(start)?;
+    Ok(elector)
+}
+
+/// [`elector`] before its start term.
+async fn opened(election: &ElectionConfig, identity: String) -> Result<Elector, LeaseError> {
     let backend: Box<dyn LeaseBackend> = match &election.lease {
         // The elector makes this place's store itself and hands it to
         // nobody: no other holder can be, and its take leads at once.
@@ -267,7 +320,7 @@ fn kubernetes_lease(
     inferred: kube::Config,
     namespace: Option<&str>,
     name: &str,
-    deadline: std::time::Duration,
+    deadline: Duration,
 ) -> Result<KubernetesLease, LeaseError> {
     let namespace = namespace.map_or_else(|| inferred.default_namespace.clone(), str::to_owned);
     let client = kube::Client::try_from(lease_config(inferred, deadline))
@@ -289,7 +342,7 @@ fn kubernetes_lease(
 /// later (429, 503, 504) would hold one call past that bound, so it is off:
 /// the thread's next step is the retry.
 #[cfg(feature = "kubernetes")]
-fn lease_config(mut inferred: kube::Config, deadline: std::time::Duration) -> kube::Config {
+fn lease_config(mut inferred: kube::Config, deadline: Duration) -> kube::Config {
     inferred.connect_timeout = Some(deadline);
     inferred.read_timeout = Some(deadline);
     inferred.write_timeout = Some(deadline);

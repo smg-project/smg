@@ -19,7 +19,21 @@ fn a_floor_is_believed_up_to_its_range_above_the_term_and_under_the_last_term() 
     let term = TERM_CEILING - 3;
     assert_eq!(unbelieved(TERM_CEILING - 2, term), None);
     let last = unbelieved(TERM_CEILING - 1, term).expect("the last term");
-    assert!(last.starts_with("term_floor is 16777215: "), "{last}");
+    assert!(last.starts_with("term_floor is 2147483647: "), "{last}");
+}
+
+#[test]
+fn a_floor_above_a_clock_term_is_taken_inside_the_range_and_refused_past_it() {
+    // A start in December 2026: about thirty million seconds past the date.
+    let term = 30_000_000;
+    let floors = Floors::default();
+    let (door, said) = Said::door();
+    floors.open(door);
+    assert_eq!(unbelieved(term + FLOOR_BELIEVED, term), None);
+    assert_eq!(floors.say(term + 7, term), Told::Said);
+    assert_eq!(said.terms(), [term + 7]);
+    let far = unbelieved(term + FLOOR_BELIEVED + 1, term).expect("past the range");
+    assert!(far.starts_with("term_floor is 30065537: "), "{far}");
 }
 
 #[test]
@@ -42,17 +56,6 @@ fn a_floor_is_said_once_and_only_a_higher_one_after_it() {
     assert_eq!(floors.say(10, 1), Told::Said);
     assert_eq!(said.terms(), [10]);
     assert!(unheard.terms().is_empty());
-}
-
-#[test]
-fn a_returning_gateway_at_the_current_term_costs_one_hand_over() {
-    let floors = Floors::default();
-    let (door, said) = Said::door();
-    floors.open(door);
-    assert_eq!(floors.say(1, 1), Told::Said);
-    assert_eq!(floors.say(1, 1), Told::Kept);
-    assert_eq!(floors.spent(), 1);
-    assert_eq!(said.hand_overs(), [(1, false)]);
 }
 
 #[test]
@@ -92,7 +95,7 @@ fn a_floor_whose_take_would_pass_the_reach_is_refused_its_word() {
     let (door, said) = Said::door();
     floors.open(door);
     // The contract says the reach by its number.
-    assert_eq!(FLOOR_REACH, 8_388_608);
+    assert_eq!(FLOOR_REACH, 1_073_741_824);
     // The take after a floor is one above it: the floor under the reach
     // is the last a word moves the lease for.
     let term = FLOOR_REACH - 2;

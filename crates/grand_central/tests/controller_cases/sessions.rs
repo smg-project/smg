@@ -10,7 +10,7 @@ use smg_grand_central::{
         controller::{Controller, Scope, State},
         proto::{
             controller_frame, gateway_frame, grand_central_client::GrandCentralClient,
-            GatewayFrame, Hello,
+            GatewayFrame, Hello, LeaderRequest,
         },
     },
     store::{GatewayId, LeaseRecord, LeaseState, PickRecord},
@@ -77,7 +77,7 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
             .expect("a Welcome within the case's patience")
             .expect("a frame, not a status")
             .expect("a frame, not the stream's end");
-        assert_eq!(answer.term, 1, "the first take's term: {answer:?}");
+        let leading = answer.term;
         let grace = match answer.frame {
             Some(controller_frame::Frame::Welcome(welcome)) => {
                 Duration::from_millis(u64::from(welcome.grace_period_ms))
@@ -100,7 +100,7 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
                 picked: PickRecord::default(),
                 decode: None,
                 untold: false,
-                term: 1,
+                term: leading,
                 issued_at: now,
                 dispatch_deadline: now + Duration::from_secs(600),
                 state: LeaseState::ISSUED,
@@ -142,7 +142,6 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
 #[tokio::test]
 async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() {
     const GATEWAY: &str = "gateway-a";
-    const FLOOR: u64 = 7;
     let mut controller = Controller::bind(config()).await.expect("bind");
     controller
         .identity_as_told("gateway")
@@ -159,9 +158,16 @@ async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() 
         let addr = addresses
             .of(Scope::Gateway)
             .expect("every scope is mounted");
-        let client = GrandCentralClient::connect(format!("http://{addr}"))
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
             .await
             .expect("the listener accepts");
+        let start = client
+            .leader(LeaderRequest::default())
+            .await
+            .expect("Leader is served")
+            .into_inner()
+            .term;
+        let floor = start + 7;
         // One `Hello` under the floor on a stream of its own: the term of
         // the Welcome that answers it, `None` for another frame or the
         // stream's end, or the status that ended the stream.
@@ -177,7 +183,7 @@ async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() 
                     .send({
                         let mut built = GatewayFrame::default();
                         built.seq = 0;
-                        built.term_floor = FLOOR;
+                        built.term_floor = floor;
                         built.frame = Some(gateway_frame::Frame::Hello({
                             let mut hello = Hello::default();
                             hello.gateway_id = GATEWAY.to_owned();
@@ -203,7 +209,7 @@ async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() 
         assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
         assert_eq!(
             refused.message(),
-            "the gateway's term floor 7 is above this controller's term 1"
+            format!("the gateway's term floor {floor} is above this controller's term {start}")
         );
 
         // Until the retake a Hello is refused again or told NotLeader.
@@ -219,7 +225,7 @@ async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() 
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        assert_eq!(term, FLOOR + 1, "the take after the floor's word");
+        assert_eq!(term, floor + 1, "the take after the floor's word");
 
         stop.send(()).expect("the serve is listening for the stop");
     };

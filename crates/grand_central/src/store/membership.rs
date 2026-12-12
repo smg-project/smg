@@ -16,6 +16,7 @@ pub use super::workers::WorkerFactsChange;
 #[cfg(any(test, feature = "worker-host"))]
 use super::workers::{identity, same_worker, MembershipChange, WorkerPatch};
 use super::workers::{Registrant, WorkerFacts, WorkerRow, WorkerStatus};
+use crate::tracking::LeaseId;
 
 /// A write of a row by a caller that did not register it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,8 +366,9 @@ pub(crate) fn blank(name: &str) -> bool {
 }
 
 /// The low bits of a life's number hold the store's epoch, counted from the
-/// door's base; the leader's term stands above them.
-pub(crate) const EPOCH_BITS: u32 = 40;
+/// door's base; the leader's term stands above them, in
+/// [`LeaseId::TERM_BITS`].
+pub(crate) const EPOCH_BITS: u32 = u64::BITS - LeaseId::TERM_BITS;
 
 /// The bound of a base and of an epoch, each: their sum and one stay inside
 /// the low bits.
@@ -380,21 +382,30 @@ pub const HALF: u64 = 1 << (EPOCH_BITS - 1);
 /// lives share a number, the later of two lives of one run under one term
 /// has the higher one, and the id of a URL's next life is one no life of it
 /// had. Another run under the same term counts from another base. A term
-/// past 2^24, or a base or an epoch past 2^39, would carry into the other's
+/// past 2^31, or a base or an epoch past 2^32, would carry into the other's
 /// bits, and a number that wraps repeats: a debug build asserts the three
-/// bounds (a term a second for half a year, a thousand writes a second for
-/// seventeen years).
+/// bounds (a term a second for 68 years, ten writes a second for thirteen
+/// years).
 pub fn life(term: u64, base: u64, epoch: u64) -> u64 {
     debug_assert!(
         term >> (u64::BITS - EPOCH_BITS) == 0,
-        "a term past its 24 bits: {term}"
+        "a term past its {} bits: {term}",
+        u64::BITS - EPOCH_BITS
     );
-    debug_assert!(base < HALF, "a base past its 39 bits: {base}");
-    debug_assert!(epoch < HALF, "an epoch past its 39 bits: {epoch}");
+    debug_assert!(
+        base < HALF,
+        "a base past its {} bits: {base}",
+        EPOCH_BITS - 1
+    );
+    debug_assert!(
+        epoch < HALF,
+        "an epoch past its {} bits: {epoch}",
+        EPOCH_BITS - 1
+    );
     (term << EPOCH_BITS) | (base.wrapping_add(epoch).wrapping_add(1) & ((1 << EPOCH_BITS) - 1))
 }
 
-/// A draw of where a run's count starts, below [`HALF`]: 39 bits of a hash
+/// A draw of where a run's count starts, below [`HALF`]: 32 bits of a hash
 /// under the keys the standard library draws for a process's maps, so the
 /// crate gains no generator for one number. Each call draws anew. A run
 /// calls it once for its count of lives, and hands that value to every

@@ -52,7 +52,11 @@ async fn the_process_place_makes_an_elector_alone_that_leads_at_its_take() {
     .expect("the process place needs nothing");
     let now = Instant::now();
     alone.tick(now).expect("the take");
-    assert_eq!(alone.fence().leader_term(now), Some(1));
+    let term = alone
+        .fence()
+        .leader_term(now)
+        .expect("it leads at its take");
+    assert_eq!(term, alone.highest_term());
 }
 
 /// What the client library gives a client by itself is read first, so a

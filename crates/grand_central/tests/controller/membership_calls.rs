@@ -51,6 +51,7 @@ use smg_grand_central::{
         },
     },
     store::{WorkerRow, WorkerStatus},
+    tracking::LeaseId,
 };
 use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
 use tonic::{metadata::AsciiMetadataValue, transport::Channel, Code, Request};
@@ -280,7 +281,7 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         // The count starts at the process's draw: the first answer says
         // where, under the leader's term.
         let first = *counted_from.get_or_insert(row.incarnation);
-        assert_eq!(first >> 40, term);
+        assert_eq!(first >> (u64::BITS - LeaseId::TERM_BITS), term);
         assert_eq!(
             (row.url.as_str(), row.incarnation, row.revision, row.status),
             (

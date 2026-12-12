@@ -14,8 +14,9 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use super::{
-    elector, give_up, identity, publish_end, run_loop, split_identity, start, ElectionConfig,
-    ElectionNotifier, ElectionObservation, LeaseError, LeasePlace, Running, Word,
+    elector, give_up, identity, publish_end, run_loop, split_identity, start, start_term,
+    ElectionConfig, ElectionNotifier, ElectionObservation, LeaseError, LeasePlace, Running, Word,
+    TERMS_FROM,
 };
 use crate::{
     service::{
@@ -34,6 +35,7 @@ mod log_lines;
 mod named_successor;
 mod slow_store;
 mod standing;
+mod start_term;
 mod stop;
 mod take_step;
 mod unproven_list;
