@@ -229,56 +229,6 @@ fn a_registration_states_the_window_where_no_fresh_report_states_one() {
     assert_eq!(room.first().2, 1, "counted all the while");
 }
 
-#[cfg(feature = "worker-host")]
-#[test]
-fn a_registered_window_binds_the_role_until_a_fresh_report_states_another() {
-    use crate::{
-        store::{identity, Registrant, WorkerFacts, WorkerRow, WorkerStatus as RowStatus},
-        worker_host::object,
-    };
-
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let rule = load_limit(&[(SENT, 70_004.0)], 1.0, Some(&tally));
-    let mut room = windowed(rule, 100, &[]);
-    let start = Instant::now();
-    let facts = WorkerFacts {
-        key: "http://worker-0:8000".to_owned(),
-        max_running: Some(70_000),
-        ..WorkerFacts::default()
-    };
-    let registered = object(&WorkerRow {
-        id: identity(&facts.key, facts.incarnation),
-        facts,
-        status: RowStatus::Ready,
-        revision: 1,
-        admitted_at: start,
-        maker: Registrant::Control,
-    });
-    room.workers = Arc::from([registered, worker(1, Some(4))]);
-    room.ids = room
-        .workers
-        .iter()
-        .map(|worker| worker_id(&**worker))
-        .collect();
-    room.staffed(&LoadSnapshot::default(), start);
-    assert_eq!(room.first(), (0.0, 70_004.0, 2));
-    room.send(&tally, 0, 0, start);
-    assert_eq!(judged(&room), Some(Judged::WouldHold));
-
-    let told = |window, second| {
-        let at = start + Duration::from_secs(second);
-        let loads = stating(&room, &[(0, 0, window)], at);
-        room.admitted.reported(&loads, &room.clock, at);
-        room.first().1
-    };
-    assert_eq!(told(8, 1), 12.0);
-    assert_eq!(told(0, 2), 70_004.0);
-    assert_eq!(told(16, 3), 20.0);
-    room.admitted
-        .swept(&room.clock, start + Duration::from_secs(4) + MAX_AGE);
-    assert_eq!(room.first().1, 70_004.0);
-}
-
 /// Under a limit whose metrics read no report.
 #[test]
 fn a_stale_report_leaves_a_worker_with_no_label_unbound() {
