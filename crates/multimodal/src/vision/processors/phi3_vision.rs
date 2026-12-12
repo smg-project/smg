@@ -61,6 +61,10 @@ pub struct Phi3VisionProcessor {
     mean: [f64; 3],
     /// Normalization std.
     std: [f64; 3],
+    /// Every byte through `ToTensor` then `Normalize(mean, std)`, per
+    /// channel: the values of both paths, built once when the processor is
+    /// made.
+    table: [[f32; 256]; 3],
 }
 
 impl Default for Phi3VisionProcessor {
@@ -72,37 +76,40 @@ impl Default for Phi3VisionProcessor {
 impl Phi3VisionProcessor {
     /// Create a new Phi3-Vision processor with default settings.
     pub(crate) fn new() -> Self {
-        Self {
-            num_crops: DEFAULT_NUM_CROPS,
-            mean: CLIP_MEAN,
-            std: CLIP_STD,
-        }
+        Self::with_norm(DEFAULT_NUM_CROPS, CLIP_MEAN, CLIP_STD)
     }
 
     /// Create a processor with custom settings.
     #[cfg(test)]
     fn with_config(num_crops: usize) -> Self {
-        Self {
-            num_crops,
-            mean: CLIP_MEAN,
-            std: CLIP_STD,
-        }
+        Self::with_norm(num_crops, CLIP_MEAN, CLIP_STD)
     }
 
     /// Create a processor from preprocessor config.
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
-        Self {
-            num_crops: config.num_crops.unwrap_or(DEFAULT_NUM_CROPS),
-            mean: config
+        Self::with_norm(
+            config.num_crops.unwrap_or(DEFAULT_NUM_CROPS),
+            config
                 .image_mean
                 .as_ref()
                 .map(|v| [v[0], v[1], v[2]])
                 .unwrap_or(CLIP_MEAN),
-            std: config
+            config
                 .image_std
                 .as_ref()
                 .map(|v| [v[0], v[1], v[2]])
                 .unwrap_or(CLIP_STD),
+        )
+    }
+
+    /// A processor of `num_crops` crops normalized by `mean` and `std`,
+    /// its table built from them.
+    fn with_norm(num_crops: usize, mean: [f64; 3], std: [f64; 3]) -> Self {
+        Self {
+            num_crops,
+            mean,
+            std,
+            table: transforms::to_tensor_then_normalize_table(&mean, &std),
         }
     }
 
@@ -314,7 +321,7 @@ impl Phi3VisionProcessor {
 
         // 3. To tensor [0, 1] and normalize, in torchvision's steps (the
         //    reference composes `ToTensor` and `Normalize`: three roundings)
-        let tensor = transforms::to_tensor_then_normalize(&hd_image, &self.mean, &self.std);
+        let tensor = transforms::to_tensor_by_table(&hd_image, &self.table);
         // The HD image has been read for the last time: its buffer is offered
         // to the pool, which keeps a padding's canvas for the next request
         // (`padding_336` says what the buffer of an unpadded image is).
@@ -368,23 +375,6 @@ impl Phi3VisionProcessor {
         }
     }
 
-    /// How the tiles reach the wire in `dtype`: `float16` through the
-    /// crate's writer of the float path's table, from the HD image's bytes
-    /// (a byte's word costs a lookup where a float's costs a rounding of many
-    /// steps); `bfloat16` and `float32` from the float path's own values,
-    /// through the conversion its write runs (a float's word costs less than
-    /// a lookup there). `None` for `uint8`.
-    fn tile_writer(&self, dtype: EncoderDtype) -> Option<Option<WireWriter>> {
-        match dtype {
-            EncoderDtype::Uint8 => None,
-            EncoderDtype::Float16 => {
-                let table = transforms::to_tensor_then_normalize_table(&self.mean, &self.std);
-                WireWriter::of_table(&table, dtype).map(Some)
-            }
-            EncoderDtype::BFloat16 | EncoderDtype::Float32 => Some(None),
-        }
-    }
-
     /// [`Self::process_single_image`] written once through `writer` into
     /// `slot`, the image's `[num_crops + 1, 3, 336, 336]` words: the global
     /// image's floats, the HD image's tiles in tile order (from its floats,
@@ -409,7 +399,7 @@ impl Phi3VisionProcessor {
 
         // The global image is interpolated from the normalized floats, which
         // no byte table gives: its 336x336 floats are written as words.
-        let tensor = transforms::to_tensor_then_normalize(&hd_image, &self.mean, &self.std);
+        let tensor = transforms::to_tensor_by_table(&hd_image, &self.table);
         let (global, _) = self.create_global_image(&tensor).into_raw_vec_and_offset();
         let (global_slot, rest) = slot.split_at_mut(crop_bytes);
         write_floats(global_slot, &global, dtype);
@@ -612,7 +602,16 @@ impl VisionPreProcessor for Phi3VisionProcessor {
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        let writer = self.tile_writer(dtype)?;
+        // The tiles of a `float16` wire go from the HD image's bytes through
+        // the writer of the kept table (a byte's word costs a lookup where a
+        // float's costs a rounding of many steps); those of `bfloat16` and
+        // `float32` from the floats, through `write_floats` (a float's word
+        // costs less than a lookup there).
+        let writer = match dtype {
+            EncoderDtype::Uint8 => return None,
+            EncoderDtype::Float16 => WireWriter::of_table(&self.table, dtype),
+            EncoderDtype::BFloat16 | EncoderDtype::Float32 => None,
+        };
         Some(self.preprocess_into_wire(images, dtype, writer.as_ref()))
     }
 
@@ -985,6 +984,11 @@ mod tests {
         assert_eq!(processor.num_crops, 8);
         assert_eq!(processor.mean, [0.5, 0.5, 0.5]);
         assert_eq!(processor.std, [0.5, 0.5, 0.5]);
+        // The kept table is the config's mean and std, not the default's.
+        assert_eq!(
+            processor.table,
+            transforms::to_tensor_then_normalize_table(&[0.5; 3], &[0.5; 3])
+        );
     }
 
     #[test]
