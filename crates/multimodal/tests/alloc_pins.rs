@@ -1718,7 +1718,8 @@ impl Tokenizer for NoTokenizer {
 /// tile is refused before the patch reservation and the resize allocate
 /// anything large: on the float path, and on the one-pass wire path in each
 /// float dtype, which answers with the refusal before its pooled wire is
-/// taken.
+/// taken. Each call is counted with nothing idle in the pool, so a take ahead
+/// of the refusal would be an allocation the count sees.
 #[test]
 fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
     let _window = window();
@@ -1737,6 +1738,9 @@ fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
     // Split in 1 x 10 tiles, with a thumbnail of 14,308 patches.
     let long = DynamicImage::ImageRgb8(RgbImage::new(2, 100_000));
     for image in [&narrow, &long] {
+        // Nothing idle in the byte pool or on the float shelf: a buffer another
+        // test left there would serve a take without an allocation to count.
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         let (result, count) = counted(|| processor.preprocess(&[image]).map(drop));
         assert!(result.is_err());
         assert_eq!(count.large, 0, "{count:?}");
@@ -1745,6 +1749,7 @@ fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
             EncoderDtype::Float16,
             EncoderDtype::Float32,
         ] {
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
             let (result, count) = counted(|| {
                 processor
                     .preprocess_wire(&[image], dtype)
