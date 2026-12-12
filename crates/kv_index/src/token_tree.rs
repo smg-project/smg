@@ -211,7 +211,8 @@ impl MatchResult for PrefixMatchResult {
 }
 
 /// Global timestamp counter for LRU ordering
-static GLOBAL_TIMESTAMP: AtomicU64 = AtomicU64::new(0);
+// Zero is reserved for memberships learned from repair, not local access.
+static GLOBAL_TIMESTAMP: AtomicU64 = AtomicU64::new(1);
 
 fn next_timestamp() -> u64 {
     GLOBAL_TIMESTAMP.fetch_add(1, Ordering::Relaxed)
@@ -742,7 +743,7 @@ impl TokenTree {
             Arc::clone(&self.root),
             tokens,
             Arc::clone(&tenant_id),
-            next_timestamp(),
+            (!matches!(naming, Naming::UnlessNamed(_))).then(next_timestamp),
             track_lfu,
             page_size,
         );
@@ -776,10 +777,22 @@ impl TokenTree {
         mut current: NodeRef,
         mut remaining: &[TokenId],
         tenant_id: TenantId,
-        ts: u64,
+        access_ts: Option<u64>,
         track_lfu: bool,
         page_size: usize,
     ) -> (usize, Option<NodeRef>) {
+        // A repair advertises membership, not use. At every edge (including
+        // split prefixes), preserve existing age and admit missing tenants cold.
+        let attach = |node: &Node| match access_ts {
+            Some(ts) => node.touch_tenant(&tenant_id, ts, track_lfu),
+            None => match node.tenant_last_access_time.entry(Arc::clone(&tenant_id)) {
+                Entry::Occupied(_) => false,
+                Entry::Vacant(entry) => {
+                    entry.insert(0);
+                    true
+                }
+            },
+        };
         let mut tokens_added = 0usize;
         // The node the sequence ends at: the one a `Done` step names, else the
         // last node a full match descended into.
@@ -805,7 +818,7 @@ impl TokenTree {
                     // No child with this page key - create new node
                     let new_node = Arc::new(Node::new(remaining.to_vec()));
                     new_node.set_parent(&current, page_key);
-                    new_node.touch_tenant(&tenant_id, ts, track_lfu);
+                    attach(&new_node);
                     entry.insert(Arc::clone(&new_node));
                     InsertStep::Done(remaining.len(), Some(new_node))
                 }
@@ -827,7 +840,7 @@ impl TokenTree {
                         // touch_tenant), or repeat traffic inflates
                         // `tenant_token_count`.
                         drop(child_tokens);
-                        let newly_attached = child.touch_tenant(&tenant_id, ts, track_lfu);
+                        let newly_attached = attach(&child);
                         InsertStep::Continue {
                             next: child,
                             advance: common_len,
@@ -851,8 +864,7 @@ impl TokenTree {
                         // the return is authoritative and the prefix is credited
                         // exactly once even against a concurrent same-tenant
                         // replay that raced the clone in `split_child`.
-                        let newly_attached =
-                            intermediate_node.touch_tenant(&tenant_id, ts, track_lfu);
+                        let newly_attached = attach(&intermediate_node);
 
                         // Replace entry with intermediate node; the input ends at it.
                         entry.insert(Arc::clone(&intermediate_node));
@@ -879,7 +891,7 @@ impl TokenTree {
                             let new_node = Arc::new(Node::new(new_remaining.to_vec()));
                             let new_page_key = page_key_of(new_remaining, page_size);
                             new_node.set_parent(&intermediate_node, new_page_key);
-                            new_node.touch_tenant(&tenant_id, ts, track_lfu);
+                            attach(&new_node);
                             intermediate_node
                                 .children
                                 .insert(new_page_key, Arc::clone(&new_node));
@@ -890,8 +902,7 @@ impl TokenTree {
                         };
 
                         // Attach before publication (see the prefix-split arm).
-                        let newly_attached =
-                            intermediate_node.touch_tenant(&tenant_id, ts, track_lfu);
+                        let newly_attached = attach(&intermediate_node);
 
                         // Replace entry with intermediate node
                         entry.insert(intermediate_node);
@@ -1476,7 +1487,7 @@ impl TokenTree {
                 Arc::clone(&self.root),
                 tokens,
                 Arc::clone(&tenant_id),
-                ts,
+                Some(ts),
                 track_lfu,
                 page_size,
             );
@@ -1501,7 +1512,7 @@ impl TokenTree {
                 fall_off,
                 remaining,
                 Arc::clone(&tenant_id),
-                ts,
+                Some(ts),
                 track_lfu,
                 page_size,
             );

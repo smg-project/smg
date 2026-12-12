@@ -21,6 +21,39 @@ fn get_maintained_counts(tree: &Tree) -> HashMap<String, usize> {
 }
 
 #[test]
+fn string_repair_preserves_local_age_and_attaches_missing_tenants_cold() {
+    let tree = Tree::new();
+    let age = |path: &str, tenant: &str| {
+        tree.iter_entries()
+            .find(|(p, _)| p == path)
+            .unwrap()
+            .1
+            .into_iter()
+            .find(|(t, _)| t.as_ref() == tenant)
+            .unwrap()
+            .1
+    };
+    tree.insert_text_with_hash("abc", "local", 1);
+    let old = age("abc", "local");
+    assert!(old > 0);
+    tree.insert_text_with_hash_unless_named("abd", "remote", 2); // Split at "ab".
+    tree.insert_text_with_hash_unless_named("abc", "local", 3);
+    tree.insert_text_with_hash_unless_named("abc", "remote", 3);
+    tree.insert_text_with_hash_unless_named("abc", "remote", 3);
+    assert_eq!(age("ab", "local"), old);
+    assert_eq!(age("abc", "local"), old);
+    for path in ["ab", "abc", "abd"] {
+        assert_eq!(age(path, "remote"), 0);
+    }
+    let counts = get_maintained_counts(&tree);
+    assert_eq!(counts["remote"], 4 + 3 * NODE_WEIGHT);
+    assert_eq!(counts["local"], 3 + 2 * NODE_WEIGHT);
+    tree.insert_text("abc", "remote");
+    assert!(age("abc", "remote") > old);
+    assert_eq!(get_maintained_counts(&tree), counts);
+}
+
+#[test]
 fn test_matched_tenants_all_holders_of_deepest_node() {
     let tree = Tree::new();
     tree.insert_text("hello world", "tenant1");
