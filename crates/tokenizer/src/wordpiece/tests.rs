@@ -327,38 +327,30 @@ fn every_flag_set_encodes_as_the_library_does() {
         "x".repeat(101),
         format!("{} hello", "\u{e9}".repeat(101)),
     ];
-    for clean_text in [false, true] {
-        for handle_chinese_chars in [false, true] {
-            for strip_accents in [None, Some(false), Some(true)] {
-                for lowercase in [false, true] {
-                    let flags = Flags {
-                        clean_text,
-                        handle_chinese_chars,
-                        strip_accents,
-                        lowercase,
-                    };
-                    let (library, ours) = pair(&definition(flags));
-                    assert_eq!(ours.encode_path(), EncodePath::Native, "{flags:?}");
-                    let texts = TEXTS.iter().copied().chain(long.iter().map(String::as_str));
-                    for text in texts {
-                        for special in [false, true] {
-                            assert_eq!(
-                                direct_ids(&ours, text, special),
-                                library_ids(&library, text, special),
-                                "{text:?} under {flags:?}, special tokens {special}"
-                            );
-                        }
-                    }
-                }
+    for flags in every_flag_set() {
+        let (library, ours) = pair(&definition(flags));
+        assert_eq!(ours.encode_path(), EncodePath::Native, "{flags:?}");
+        let texts = TEXTS.iter().copied().chain(long.iter().map(String::as_str));
+        for text in texts {
+            for special in [false, true] {
+                assert_eq!(
+                    direct_ids(&ours, text, special),
+                    library_ids(&library, text, special),
+                    "{text:?} under {flags:?}, special tokens {special}"
+                );
             }
         }
     }
 }
 
-/// Every code point between two letters: the three class tables, the
-/// whitespace and ideograph tests, the decomposition and the lowercase of
-/// each character. A table that moved away from the library's fails here
-/// with the code point.
+/// Every code point between two letters under the uncased and the cased
+/// rule sets, through the whole encode, the pieces included, against the
+/// library's ids. Ids show a difference only where it changes a cut or a
+/// piece of the small vocabulary: a word that leaves the vocabulary is the
+/// unknown token whatever character it holds, so a character that comes
+/// out as another letter outside the vocabulary passes here
+/// (`every_code_point_leaves_the_words_of_the_library_under_every_rule_set`
+/// compares the words).
 #[test]
 fn every_code_point_encodes_as_the_library_does() {
     every_code_point_under(UNCASED);
@@ -369,20 +361,7 @@ fn every_code_point_encodes_as_the_library_does() {
 #[test]
 #[ignore = "walks every code point under all 16 rule sets, about 45 s in a debug build; run with --ignored"]
 fn every_code_point_encodes_as_the_library_does_under_every_rule_set() {
-    for clean_text in [false, true] {
-        for handle_chinese_chars in [false, true] {
-            for strip_accents in [false, true] {
-                for lowercase in [false, true] {
-                    every_code_point_under(Flags {
-                        clean_text,
-                        handle_chinese_chars,
-                        strip_accents: Some(strip_accents),
-                        lowercase,
-                    });
-                }
-            }
-        }
-    }
+    every_rule_set().for_each(every_code_point_under);
 }
 
 /// Every code point between two letters under `flags`, 256 to a text,
@@ -412,11 +391,17 @@ fn every_code_point_under(flags: Flags) {
 /// The 16 rule sets a tokenizer file can ask for (an unset `strip_accents`
 /// takes the lowercase's value, so it is one of these).
 fn every_rule_set() -> impl Iterator<Item = Flags> {
-    (0..16u8).map(|bits| Flags {
-        clean_text: bits & 8 != 0,
-        handle_chinese_chars: bits & 4 != 0,
-        strip_accents: Some(bits & 2 != 0),
-        lowercase: bits & 1 != 0,
+    every_flag_set().filter(|flags| flags.strip_accents.is_some())
+}
+
+/// The 24 flag sets a tokenizer file can write: the 16 rule sets, and the
+/// eight that leave `strip_accents` unset.
+fn every_flag_set() -> impl Iterator<Item = Flags> {
+    (0..24u8).map(|bits| Flags {
+        clean_text: bits & 1 != 0,
+        handle_chinese_chars: bits & 2 != 0,
+        lowercase: bits & 4 != 0,
+        strip_accents: [None, Some(false), Some(true)][usize::from(bits >> 3)],
     })
 }
 
@@ -600,9 +585,10 @@ fn the_pre_tokenizer_cuts_as_the_class_says(punctuation: &[bool]) {
     }
 }
 
-/// Under every flag set, the texts of `TEXTS` and every code point of the
-/// scripts the table of `known` holds, in one text: the flag sets its
-/// entries are for read them from the table, the others by the rules.
+/// Under every flag set, the texts of `TEXTS` and every code point from
+/// U+0080 to U+30FF, where most blocks the table of `known` holds stand,
+/// in one text, as ids: the flag sets its entries are for read them from
+/// the table, the others by the rules.
 #[test]
 fn every_flag_set_encodes_the_scripts_of_the_table_as_the_library_does() {
     let mut text = TEXTS.join(" ");
@@ -611,25 +597,13 @@ fn every_flag_set_encodes_the_scripts_of_the_table_as_the_library_does() {
             .filter_map(char::from_u32)
             .flat_map(|c| [c, 'x', c, ' ']),
     );
-    for clean_text in [false, true] {
-        for handle_chinese_chars in [false, true] {
-            for strip_accents in [None, Some(false), Some(true)] {
-                for lowercase in [false, true] {
-                    let flags = Flags {
-                        clean_text,
-                        handle_chinese_chars,
-                        strip_accents,
-                        lowercase,
-                    };
-                    let (library, ours) = pair(&definition(flags));
-                    assert_eq!(
-                        direct_ids(&ours, &text, false),
-                        library_ids(&library, &text, false),
-                        "under {flags:?}"
-                    );
-                }
-            }
-        }
+    for flags in every_flag_set() {
+        let (library, ours) = pair(&definition(flags));
+        assert_eq!(
+            direct_ids(&ours, &text, false),
+            library_ids(&library, &text, false),
+            "under {flags:?}"
+        );
     }
 }
 
@@ -677,10 +651,11 @@ fn known_entry_of(c: char) -> u32 {
     }
 }
 
-/// Whether the library leaves `c` as itself under every rule set: no
-/// class, a starter with no decomposition and no case. A character
-/// `clean_text` removes or a whitespace is not, and neither is an ideograph
-/// or a Hangul syllable, which the encoder answers by rule.
+/// Whether `c` has none of the properties a rule reads: no class, a
+/// starter with no decomposition and no case, so that every rule set leaves
+/// it as itself. A character `clean_text` removes or a whitespace has one,
+/// and an ideograph or a Hangul syllable, which the encoder answers by
+/// rule, is not counted here.
 fn plain(c: char) -> bool {
     let mut parts = Vec::new();
     decompose_canonical(c, |part| parts.push(part));
@@ -789,9 +764,12 @@ fn the_table_holds_every_removed_character_and_whitespace() {
     }
 }
 
-/// A character of a block the table does not hold is itself under every
-/// rule set, unless the encoder answers it by rule: what lets a miss of the
-/// table push the character as it stands.
+/// A character of a block the table does not hold has none of the
+/// properties a rule reads (`plain`), unless the encoder answers it by
+/// rule: what lets a miss of the table push the character as it stands.
+/// The properties come from the crates the library calls, not from the
+/// library; `every_code_point_leaves_the_words_of_the_library_under_every_rule_set`
+/// holds the misses to the library itself.
 #[test]
 fn a_character_the_table_does_not_hold_is_itself() {
     for c in (0x80..=0x10_FFFF).filter_map(char::from_u32) {
