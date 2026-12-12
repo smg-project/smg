@@ -762,6 +762,38 @@ impl Fronted {
         }
     }
 
+    /// Whether the back passes the rules for its engine's certificate, once
+    /// it was dialled again where it stands refused: `Err` while this side
+    /// still refuses it.
+    ///
+    /// The requests go through the back, and the worker runtime's health
+    /// call is the one call that dials for a worker out of service. The
+    /// front's own answer says nothing of the back's channel: without this
+    /// dial a refusal of the back never cleared, and the worker read as
+    /// healthy with no way for a request to reach its engine.
+    ///
+    /// A back's health call dials its channel, and a handshake that passes
+    /// clears the refusal whatever the engine then answers. The call has
+    /// the bound of the back's first ask.
+    async fn back_passes(&self) -> Result<(), tonic::Status> {
+        let Some(back) = self.standing().flatten() else {
+            return Ok(());
+        };
+        if back.peer_refusal().is_none() {
+            return Ok(());
+        }
+        let answer = tokio::time::timeout(ASK_BOUND, back.health_check()).await;
+        let Some(refusal) = back.peer_refusal() else {
+            return Ok(());
+        };
+        match answer {
+            Ok(Err(status)) => Err(status),
+            Ok(Ok(_)) | Err(_) => Err(tonic::Status::unavailable(format!(
+                "the engine's certificate is refused: {refusal}"
+            ))),
+        }
+    }
+
     /// The back, made where it is not: the gateway's client connected to
     /// the engine's address and asked its health once ([`asked`]). An
     /// engine that speaks the wire keeps the client. One that does not is
@@ -862,7 +894,8 @@ async fn asked<T>(ask: impl Future<Output = Result<T, tonic::Status>>) -> Asked 
 }
 
 // Every call of the worker runtime goes to the front, the two provided
-// ones too: a front's own answer always stands.
+// ones too: a front's own answer always stands. The two health calls first
+// dial a back that stands refused (`Fronted::back_passes`).
 #[async_trait]
 impl EngineConnection for Fronted {
     fn carries_admin_calls(&self) -> bool {
@@ -895,10 +928,12 @@ impl EngineConnection for Fronted {
     }
 
     async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+        self.back_passes().await?;
         self.front.health_answer().await
     }
 
     async fn health_check(&self) -> Result<bool, tonic::Status> {
+        self.back_passes().await?;
         self.front.health_check().await
     }
 

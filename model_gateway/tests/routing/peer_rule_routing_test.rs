@@ -22,6 +22,7 @@ use std::{
     time::Duration,
 };
 
+use async_trait::async_trait;
 use axum::{body::to_bytes, response::Response};
 use openai_protocol::{
     completion::CompletionRequest,
@@ -32,8 +33,9 @@ use smg::{
     config::{RouterConfig, RoutingMode},
     middleware::TenantRequestMeta,
     routers::{
-        common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder, RouterFactory,
-        RouterTrait,
+        common::snapshot::WorkerRegistry,
+        grpc::backend_client::{BackendConnector, BasicWorkerBuilder, Fronted},
+        RouterFactory, RouterTrait,
     },
     tenant::TenantKey,
     worker_peer_tls,
@@ -44,8 +46,10 @@ use smg_peer_tls::{
     Acceptor, Names, PeerTrust,
 };
 use smg_worker::{
+    connection::engine::{EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
     health::manager::{WorkerManager, WorkerManagerConfig},
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
+    test_support::ScriptedAnswers,
 };
 use tokio::net::{TcpListener, TcpStream};
 
@@ -206,22 +210,64 @@ impl Engine {
     /// [`Self::worker`], with its health checks on or off. A worker with
     /// them off is ready from the start and is never probed.
     fn worker_with_health_checks(&self, checked: bool) -> Arc<dyn Worker> {
+        Arc::new(self.builder(checked).build())
+    }
+
+    /// [`Self::worker_with_health_checks`] for a worker whose connection an
+    /// embedding host makes ([`Hosts`]).
+    fn hosted_worker(&self, checked: bool) -> Arc<dyn Worker> {
         Arc::new(
-            BasicWorkerBuilder::new(format!("grpcs://127.0.0.1:{}", self.port))
-                .worker_type(WorkerType::Regular)
-                .connection_mode(ConnectionMode::Grpc)
-                .runtime_type(RuntimeType::TokenSpeed)
-                .model(ModelCard::new(MODEL))
-                .health_config(HealthCheckConfig {
-                    timeout_secs: PROBE.as_secs(),
-                    check_interval_secs: PROBE.as_secs(),
-                    success_threshold: 1,
-                    failure_threshold: 1,
-                    disable_health_check: !checked,
-                    drain_settle_secs: 0,
-                })
+            self.builder(checked)
+                .engine_connector(Arc::new(Hosts))
                 .build(),
         )
+    }
+
+    fn builder(&self, checked: bool) -> BasicWorkerBuilder {
+        BasicWorkerBuilder::new(format!("grpcs://127.0.0.1:{}", self.port))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .health_config(HealthCheckConfig {
+                timeout_secs: PROBE.as_secs(),
+                check_interval_secs: PROBE.as_secs(),
+                success_threshold: 1,
+                failure_threshold: 1,
+                disable_health_check: !checked,
+                drain_settle_secs: 0,
+            })
+    }
+}
+
+/// An embedding host's connector. The host answers the worker runtime on a
+/// connection of its own, which reads healthy whatever the rules say, and
+/// hands over the gateway's client it holds as the back the requests go
+/// through. The back alone is under the rules of `grpcs://` workers.
+#[derive(Debug)]
+struct Hosts;
+
+#[async_trait]
+impl EngineConnector for Hosts {
+    async fn connect_grpc(
+        &self,
+        base_url: &str,
+        runtime: RuntimeType,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        let back = BackendConnector.connect_grpc(base_url, runtime).await?;
+        let front = ScriptedAnswers::answering_health(Ok(HealthAnswer {
+            healthy: true,
+            message: String::new(),
+        }));
+        Fronted::over(Arc::new(front), back)
+    }
+
+    async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        BackendConnector.connect_zmq(link).await
+    }
+
+    async fn dial_grpc(&self, base_url: &str, timeout: Duration) -> Result<(), String> {
+        BackendConnector.dial_grpc(base_url, timeout).await
     }
 }
 
@@ -483,6 +529,49 @@ async fn a_worker_without_health_checks_is_chosen_again_after_a_handshake_that_p
     promoted(&worker).await;
     assert_eq!(worker.peer_refusal(), None);
     assert_eq!(status_of(router.as_ref()).await, 200);
+}
+
+/// A worker behind an embedding host's connection has two channels: the
+/// host's own, which answers the health calls, and the gateway's client
+/// behind it, which the requests go through. The deny list takes the
+/// engine, and the gateway's client is refused: the worker is out for as
+/// long, though the host's connection reads healthy all the while. Off the
+/// list, the worker's health call dials the gateway's client again, the
+/// handshake passes, and the worker is chosen again. So it is with the
+/// worker's health checks on, by its probes, and off, by the rules'
+/// follower.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_behind_a_hosts_connection_is_chosen_again_once_its_back_passes() {
+    for checked in [true, false] {
+        let engine = Engine::start(MODEL).await;
+        let worker = engine.hosted_worker(checked);
+        let (router, _registry, _probes) = router_over(&[Arc::clone(&worker)]).await;
+        promoted(&worker).await;
+        assert_eq!(status_of(router.as_ref()).await, 200, "checked: {checked}");
+
+        rules().deny(&engine);
+        assert_eq!(
+            worker.status(),
+            WorkerStatus::NotReady,
+            "checked: {checked}"
+        );
+        let watched = tokio::time::Instant::now();
+        while watched.elapsed() < WATCHED {
+            assert_ne!(
+                worker.status(),
+                WorkerStatus::Ready,
+                "checked: {checked}: a worker whose back is refused was put back"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(worker.peer_refusal(), Some("denied"), "checked: {checked}");
+        assert_eq!(status_of(router.as_ref()).await, 503, "checked: {checked}");
+
+        rules().deny_no_more(&engine);
+        promoted(&worker).await;
+        assert_eq!(worker.peer_refusal(), None, "checked: {checked}");
+        assert_eq!(status_of(router.as_ref()).await, 200, "checked: {checked}");
+    }
 }
 
 /// An engine's certificate runs out of date with the gateway connected to
