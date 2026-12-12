@@ -12,10 +12,9 @@
 //! already gone.
 //!
 //! The gate below is the gateway's half of the fix — never post more rooms to
-//! a pair than its decode can take. A request that arrives with the window
-//! full waits for a room rather than joining the engine's queue, and sheds if
-//! none frees in time, with the same 503 selection already answers when every
-//! worker is vetoed.
+//! a pair than its decode can take. A plan that fits the window waits here
+//! for enough rooms to free up. If that wait expires, it gets the same 503
+//! selection returns when every worker is vetoed.
 //!
 //! Admission is a *claim*, not a look: it reserves its rooms on the worker
 //! atomically ([`Worker::try_admit_pd`]) and hands back a guard that releases
@@ -60,10 +59,7 @@ use smg_worker::identity::basic::{Worker, WorkerType};
 use tokio::{sync::Notify, time::Instant};
 use tracing::{debug, warn};
 
-use crate::{
-    observability::metrics::Metrics,
-    routers::common::{overload, pair_index::PdPairIndex},
-};
+use crate::{observability::metrics::Metrics, routers::common::overload};
 
 /// Default seconds a PD dispatch may wait for decode rooms. Well under the
 /// engines' bootstrap deadline (120 s on one engine), so a request that does
@@ -97,7 +93,7 @@ pub(crate) fn configure(wait_secs: u64, disabled: bool) {
     PD_ADMISSION_DISABLED.store(disabled, Ordering::Relaxed);
 }
 
-fn admission_window(worker: &dyn Worker) -> Option<u16> {
+pub(crate) fn admission_window(worker: &dyn Worker) -> Option<u16> {
     if PD_ADMISSION_DISABLED.load(Ordering::Relaxed) {
         None
     } else {
@@ -228,13 +224,14 @@ async fn claim_within(
     }
 }
 
-/// Claim `rooms` on the selected decode's window, waiting up to the admission wait.
-/// A plan wider than every decode window `pairs` hands out is a 400.
-/// One wider than the selected window alone, or one that times out, is a shed.
-/// The guard holds the claim. `Ok(None)` leaves admission to the engine.
+/// Claim `rooms` on the selected decode's window, waiting up to the admission
+/// wait. `Ok(Some(guard))` holds the claim until it drops; `Ok(None)` leaves
+/// admission to the engine. A plan wider than the window is a 400 when
+/// `never_fits` names the widest window the request could ever reach, else a
+/// shed, as is a wait that runs out.
 pub(crate) async fn admit_decode(
     decode: &Arc<dyn Worker>,
-    pairs: impl FnOnce() -> Arc<PdPairIndex>,
+    never_fits: impl FnOnce() -> Option<usize>,
     model_id: &str,
     rooms: usize,
 ) -> Result<Option<PdAdmissionGuard>, Response> {
@@ -242,25 +239,22 @@ pub(crate) async fn admit_decode(
     let Some(window) = admission_window(decode.as_ref()).map(usize::from) else {
         return Ok(None);
     };
-    // A plan always posts at least one room, whatever its sub-request count
-    // claims.
+    // Even a plan with no counted sub-requests posts one room.
     let rooms = rooms.max(1);
 
     if rooms > window {
-        let widest = widest_decode_window(&pairs(), decode.as_ref(), window);
+        let limit = never_fits();
         debug!(
             worker = decode.redacted_url(),
             model_id,
             window,
-            widest,
+            ?limit,
             rooms,
-            "PD admission refused: more rooms than the decode window holds"
+            "PD plan exceeds the selected decode window"
         );
-        return Err(match widest {
-            Some(widest) if rooms > widest => {
-                overload::refuse_wider_than_decode_window(model_id, widest, rooms)
-            }
-            _ => overload::shed_pd_admission(decode.redacted_url(), model_id, window, rooms),
+        return Err(match limit {
+            Some(widest) => overload::refuse_wider_than_decode_window(model_id, widest, rooms),
+            None => overload::shed_pd_admission(decode.redacted_url(), model_id, window, rooms),
         });
     }
 
@@ -312,27 +306,6 @@ pub(crate) async fn admit_decode(
             ))
         }
     }
-}
-
-/// The widest window among the decodes `pairs` hands out, `window` being
-/// the selected one's. `None` where one could hold any plan: it reports no
-/// window, or runs another runtime, whose plan may claim fewer rooms.
-fn widest_decode_window(
-    pairs: &PdPairIndex,
-    selected: &dyn Worker,
-    window: usize,
-) -> Option<usize> {
-    let runtime = selected.metadata().spec.runtime_type;
-    pairs
-        .partners
-        .iter()
-        .flat_map(|decodes| decodes.iter())
-        .try_fold(window, |widest, decode| {
-            if decode.metadata().spec.runtime_type != runtime {
-                return None;
-            }
-            admission_window(decode.as_ref()).map(|own| widest.max(usize::from(own)))
-        })
 }
 
 /// What one try at a decode's gate came to ([`try_admit_decode`]).

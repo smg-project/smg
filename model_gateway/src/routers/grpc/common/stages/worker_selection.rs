@@ -241,10 +241,48 @@ impl WorkerSelectionStage {
         }
     }
 
-    /// The pairs a PD selection for `model_id` draws from.
-    pub(crate) fn pd_pairs(&self, model_id: &str) -> Arc<PdPairIndex> {
+    /// The widest decode window among the pairs a selection of `model_id`
+    /// under `pin` could place a request on, when each of those decodes is
+    /// narrower than `rooms_on` its runtime: the request can never be held.
+    /// `None` where one of them holds it or reports no window, where the
+    /// model has an HTTP pair (that router claims no rooms), and where no
+    /// pair exists. Membership decides, not health.
+    pub(crate) fn widest_decode_short_of(
+        &self,
+        model_id: &str,
+        pin: Option<WireConstraint>,
+        rooms_on: impl Fn(RuntimeType) -> usize,
+    ) -> Option<usize> {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
-        snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode())
+        let mode = self.policy_registry.pd_pairing_mode();
+        if !snapshot.pd_pairs(PdWire::Http, mode).prefill.is_empty() {
+            return None;
+        }
+        let pairs = snapshot.pd_pairs(PdWire::Grpc, mode);
+        let mut read: Vec<&Arc<[Arc<dyn Worker>]>> = Vec::new();
+        let mut widest = None;
+        for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
+            // Prefills with equal descriptors share one list.
+            if !WireConstraint::admits(pin, prefill.as_ref())
+                || read.iter().any(|list| Arc::ptr_eq(list, partners))
+            {
+                continue;
+            }
+            read.push(partners);
+            let runtime = prefill.metadata().spec.runtime_type;
+            let rooms = rooms_on(runtime);
+            for decode in partners.iter().filter(|decode| {
+                WireConstraint::admits(pin, decode.as_ref())
+                    && decode.metadata().spec.runtime_type == runtime
+            }) {
+                let window = usize::from(pd_admission::admission_window(decode.as_ref())?);
+                if rooms <= window {
+                    return None;
+                }
+                widest = widest.max(Some(window));
+            }
+        }
+        widest
     }
 
     /// Refuse a request that reaches selection more than `timeout` after the
@@ -667,6 +705,7 @@ impl<'a> SelectionInputs<'a> {
             decode_needs_vision: self.demand.decode,
             language_model_reads_grids: self.language_model_reads_grids,
             cache_partition: self.partition,
+            runtime_pin: self.wire,
         }
     }
 
@@ -1859,7 +1898,8 @@ impl WorkerSelectionStage {
         wire: Option<WireConstraint>,
         stated: placement::Stated,
     ) -> Option<placement::AskPair<'k>> {
-        let pairs = self.pd_pairs(model_id);
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
         asking.ask_pair(
             &self.worker_registry,
             &self.policy_registry,
@@ -9459,6 +9499,7 @@ mod tests {
                 decode_needs_vision: false,
                 language_model_reads_grids: true,
                 cache_partition: CachePartitionDemand::default(),
+                runtime_pin: None,
             },
             wire,
             constraint_decided_on: None,

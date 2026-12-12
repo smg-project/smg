@@ -102,9 +102,17 @@ enum PdDispatchOutcome {
 /// This is both the load-guard scale and the number of PD bootstrap rooms the
 /// plan will post, which is why admission and the guards read the same count.
 fn plan_sub_requests(plan: &ExecutionPlan, workers: Option<&WorkerSelection>) -> usize {
-    let protocol = workers
-        .and_then(WorkerSelection::disaggregated_runtime_type)
-        .and_then(|runtime| PdProtocol::for_runtime(*runtime));
+    plan_sub_requests_on(
+        plan,
+        workers
+            .and_then(WorkerSelection::disaggregated_runtime_type)
+            .copied(),
+    )
+}
+
+/// [`plan_sub_requests`] for a pair of `runtime`, whichever pair was picked.
+fn plan_sub_requests_on(plan: &ExecutionPlan, runtime: Option<RuntimeType>) -> usize {
+    let protocol = runtime.and_then(PdProtocol::for_runtime);
     let width = |request: &ProtoGenerateRequest| {
         protocol
             .and_then(|protocol| pd_fanout_width(request, protocol))
@@ -325,8 +333,14 @@ pub(crate) fn execute_plan<'a>(
             .and_then(WorkerSelection::decode_worker)
         {
             Some(decode) => {
-                let pairs = || selection.pd_pairs(&ctx.model_id);
-                pd_admission::admit_decode(decode, pairs, &ctx.model_id, sub_requests).await?
+                let never_fits = || {
+                    selection.widest_decode_short_of(
+                        &ctx.model_id,
+                        ctx.routing.runtime_pin,
+                        |runtime| plan_sub_requests_on(&execution_plan, Some(runtime)),
+                    )
+                };
+                pd_admission::admit_decode(decode, never_fits, &ctx.model_id, sub_requests).await?
             }
             None => None,
         };
