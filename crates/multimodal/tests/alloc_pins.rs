@@ -1798,6 +1798,11 @@ fn one_pixtral_image_takes_its_planes_behind_its_resize() {
 #[test]
 fn a_glm53_flash_plan_past_the_decoder_limit_is_refused_before_a_buffer_is_taken() {
     let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
     let config = serde_json::json!({ "model_type": "glm53_flash" });
     let metadata = ModelMetadata {
         model_id: "glm-5.3-flash",
@@ -1840,9 +1845,10 @@ fn a_glm53_flash_plan_past_the_decoder_limit_is_refused_before_a_buffer_is_taken
 /// With the glm53_flash band scratch refused (three planes of a 512 x 512 patch, a size
 /// no other request of the call has), the one-pass wire answers `ReserveRefused` naming
 /// the planes, in each float dtype; with the refusal lifted the same call gives the
-/// two-pass bytes. The image is four patches, which the writer takes as one band on the
-/// calling thread, where the refusal applies; several bands reserve their scratch on
-/// that thread too, before dispatch, through the same closure. A scratch taken by an
+/// two-pass bytes. The test owns the process's mode as `Inline`, under which the writer
+/// takes one band on the calling thread, where the refusal applies, whatever the patch
+/// count; the path of several bands reserves its scratch on that thread too, before
+/// dispatch, through the same closure, and is not run here. A scratch taken by an
 /// infallible allocation again would meet the refusal in the allocation error handler,
 /// which aborts this test binary: that is how such a return shows.
 #[test]
@@ -1850,6 +1856,11 @@ fn a_refused_glm53_flash_band_scratch_is_reserve_refused() {
     use common::counting_alloc::{record, recorded, refuse};
 
     let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
     let config = serde_json::json!({ "model_type": "glm53_flash" });
     let metadata = ModelMetadata {
         model_id: "glm-5.3-flash",
