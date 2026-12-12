@@ -73,7 +73,9 @@ def launch_router(args: argparse.Namespace | RouterArgs) -> None:
             mode = "PD Disaggregated"
         else:
             mode = "Regular"
-        print_banner(router_args.host, router_args.port, mode)
+        # A policy spec switch answers on stdout and starts nothing: no banner.
+        if not (router_args.print_policy_spec or router_args.check_policy_spec):
+            print_banner(router_args.host, router_args.port, mode)
 
         router = Router.from_args(router_args)
         router.start()
@@ -135,7 +137,19 @@ Examples:
     )
 
     RouterArgs.add_cli_args(parser, use_router_prefix=False)
-    return RouterArgs.from_cli_args(parser.parse_args(args), use_router_prefix=False)
+    parsed = parser.parse_args(args)
+    # The lines that the Rust CLI's parser refuses of the two policy spec
+    # switches, refused here as a usage error too (exit 2).
+    if parsed.print_policy_spec and parsed.check_policy_spec:
+        parser.error("--print-policy-spec cannot be used with --check-policy-spec")
+    if parsed.print_policy_spec and parsed.policy_spec is not None:
+        parser.error(
+            "--print-policy-spec cannot be used with --policy-spec:"
+            " it prints the document that the routing options mean"
+        )
+    if parsed.check_policy_spec and parsed.policy_spec is None:
+        parser.error("--check-policy-spec needs --policy-spec FILE")
+    return RouterArgs.from_cli_args(parsed, use_router_prefix=False)
 
 
 def main() -> None:

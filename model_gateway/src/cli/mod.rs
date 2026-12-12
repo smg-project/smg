@@ -15,6 +15,7 @@ use openai_protocol::worker::{MmProcessingMode, TransportMode};
 use tracing_subscriber::fmt::{format::Writer, writer::BoxMakeWriter};
 
 use self::{
+    configure::PolicySpecPrint,
     secrets::process_env,
     url_port::CommandLine,
     value::{
@@ -26,8 +27,8 @@ use self::{
 };
 use crate::{
     config::{
-        AccessLogField, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
-        DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+        validation::ConfigValidator, AccessLogField, ConfigError, GroupedDpSticky,
+        PowerOfTwoLoadMetric, TurboJpegPolicy, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
     observability::log_format::TextFields,
     secrets::SecretFiles,
@@ -2227,16 +2228,46 @@ fn serve(
     server::run_with(&runtime, server_config, extensions)
 }
 
-/// Says the refusal of a `--print-policy-spec` on stderr, as its type writes
-/// the sentence, and answers with the failing exit. `main`'s own error
-/// return would print the type's debug form.
-#[expect(
-    clippy::print_stderr,
-    reason = "the refusal of --print-policy-spec, said before any logger is up"
-)]
-fn refused_print(refusal: &str) -> ExitCode {
-    eprintln!("error: {refusal}");
-    ExitCode::FAILURE
+/// A host may exit as soon as the document is printed. Success requires
+/// both a flushed document and a passing check.
+pub(super) fn print_policy_spec(answer: &PolicySpecPrint) -> bool {
+    use std::io::{self, Write as _};
+
+    if let Err(error) = answer.write_document(io::stdout().lock()) {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "error: failed to write policy spec: {error}"
+        );
+        return false;
+    }
+    if let Some(refusal) = answer.refusal() {
+        let _ = writeln!(io::stderr().lock(), "error: {refusal}");
+        return false;
+    }
+    true
+}
+
+/// Check a supplied document as a start does ([`server::policy_spec_checked`]).
+/// A pass goes to stdout, warnings to stderr, and a refusal returns the start's error.
+#[expect(clippy::print_stdout, reason = "the answer of --check-policy-spec")]
+pub(super) fn check_policy_spec(
+    config: &ServerConfig,
+    extensions: Extensions,
+) -> Result<(), String> {
+    let router = &config.router_config;
+    ConfigValidator::validate_policy_document(router).map_err(|refusal| refusal.to_string())?;
+    if router.policy_spec.is_none() {
+        return Err(ConfigError::MissingRequired {
+            field: "policy_spec".to_owned(),
+        }
+        .to_string());
+    }
+    let rows = warning_rows(BoxMakeWriter::new(std::io::stderr));
+    let _rows_until_the_answer = tracing::subscriber::set_default(rows);
+    server::policy_spec_checked(config, extensions)?;
+    let file = router.policy_spec_path.as_deref().unwrap_or("(inline)");
+    println!("Grand Central: the policy spec {file} passes this gateway's checks");
+    Ok(())
 }
 
 /// The subscriber of `--check-policy-spec`'s own run. No logger is up at the
@@ -2271,15 +2302,9 @@ fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
 /// `--check-policy-spec` is answered behind the secrets' sources and ahead
 /// of the banner. The configuration is built as a start builds it, which
 /// reads the spec's file, and the spec is checked as a start checks it
-/// ([`server::policy_spec_checked`]). A spec that passes is one line on
-/// stdout. A refusal is the error return, so its line is a start's own.
-/// A warning that a start logs in that check is a `WARNING:` row on
-/// stderr ([`warning_rows`]): its subscriber stands from that call to the
-/// answer, and the configuration's build runs ahead of it.
-#[expect(
-    clippy::print_stdout,
-    reason = "the answers of the version flags and of the two policy spec switches"
-)]
+/// ([`check_policy_spec`]). A refusal is the error return, so its line is a
+/// start's own. The configuration's build runs ahead of the warnings' rows.
+#[expect(clippy::print_stdout, reason = "the answer of the version flags")]
 pub(super) fn main_from_args(
     extensions: Extensions,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
@@ -2293,22 +2318,16 @@ pub(super) fn main_from_args(
     if cli_args.routing.print_policy_spec {
         let (prefill, encode) = (command_line.prefill_urls, command_line.encode_urls);
         let answer = cli_args.policy_spec_print(prefill, encode);
-        if let Some(document) = answer.document() {
-            print!("{document}");
-        }
-        return Ok(match answer.refusal() {
-            Some(refusal) => refused_print(refusal),
-            None => ExitCode::SUCCESS,
+        return Ok(if print_policy_spec(&answer) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
         });
     }
     cli_args.resolve_secret_sources(&process_env)?;
     if cli_args.routing.check_policy_spec {
         let config = cli_args.configure(command_line.prefill_urls, command_line.encode_urls)?;
-        let rows = warning_rows(BoxMakeWriter::new(std::io::stderr));
-        let _rows_until_the_answer = tracing::subscriber::set_default(rows);
-        server::policy_spec_checked(&config, extensions)?;
-        let file = cli_args.routing.policy_spec.as_deref().unwrap_or_default();
-        println!("Grand Central: the policy spec {file} passes this gateway's checks");
+        check_policy_spec(&config, extensions)?;
         return Ok(ExitCode::SUCCESS);
     }
     cli_args.announce(
@@ -6425,3 +6444,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/unit/cli/warning_rows_tests.rs"]
 mod warning_rows_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/cli/check_policy_spec_tests.rs"]
+mod check_policy_spec_tests;

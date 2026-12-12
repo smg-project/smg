@@ -55,6 +55,12 @@ The command line refuses it together with `--policy-spec`.
 `--check-policy-spec` needs `--policy-spec`, and the command line refuses it together with `--print-policy-spec`.
 [Check the file before a start](#check-the-file-before-a-start) shows it.
 
+The Python launcher takes both switches too: `smg launch` after `pip install smg`, and the image's start command.
+It gives the binary's own answers and exit codes, with one difference.
+A refusal keeps the launcher's frame: a usage error in its parser's words, and a start's refusal behind a Python traceback that ends in the start's sentence.
+Its print reads the routing part of the line alone: no secret, no store setting and no `--schema-config` file.
+As with the binary, `--worker-urls` beside a discovery provider register first, and the discovered workers join them.
+
 A gateway that only forwards to an outside provider (`--backend openai`, `anthropic` or `gemini`, without `--enable-igw`) starts no Grand Central even with `on`, and says so in one log line.
 Add `--policy-spec`, and such a gateway refuses to start: no routing policy places its requests, so the spec would go unused.
 `--enable-igw` turns on IGW (Inference Gateway) mode, the gateway's mode for several models.
