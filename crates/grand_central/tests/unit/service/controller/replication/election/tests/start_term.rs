@@ -127,3 +127,50 @@ fn a_standby_that_starts_later_follows_the_holder_under_its_lower_term() -> Resu
     assert_eq!(standby.highest_term(), 1);
     Ok(())
 }
+
+/// A shared place's record carries the term, so a successor whose clock runs
+/// far behind the last taker's takes the lease over without waiting for its
+/// clock to pass the record's term.
+#[test]
+fn a_successor_whose_clock_is_behind_takes_a_shared_lease_at_once() -> Result<(), ElectError> {
+    let now = Instant::now();
+    let lease = MemoryLease::new();
+    let settings = ElectionSettings::default();
+    let mut leader = Elector::new(Box::new(lease.clone()), "a@host:1", settings)?;
+    leader.starts_at(1_000, set_wall(1_001_000).1)?;
+    assert_eq!(taken(leader.tick(now)?), Some(1_000));
+    leader.release()?;
+    let mut successor = Elector::new(Box::new(lease), "b@host:2", settings)?;
+    successor.starts_at(40, set_wall(41_000).1)?;
+    let _ = successor.tick(now)?;
+    assert_eq!(
+        taken(successor.tick(now + Duration::from_secs(3_600))?),
+        Some(1_001)
+    );
+    Ok(())
+}
+
+/// A record past the ceiling is the term error at once, not a wait for a
+/// second that never comes.
+#[test]
+fn a_record_past_the_ceiling_is_refused_before_any_wait_for_the_clock() -> Result<(), ElectError> {
+    let mut lease = MemoryLease::new();
+    let free = LeaseRecord {
+        holder: String::new(),
+        term: u64::MAX,
+        acquired_at_micros: 1,
+        renewed_at_micros: 1,
+        duration_ms: 0,
+    };
+    assert_eq!(
+        lease.write(None, &free).expect("a write"),
+        ConditionalWriteOutcome::Done
+    );
+    let mut elector = Elector::new(Box::new(lease), "b@host:2", ElectionSettings::default())?;
+    elector.starts_at(40, set_wall(41_000).1)?;
+    let refused = elector
+        .tick(Instant::now() + Duration::from_secs(3_600))
+        .expect_err("no term is left to take");
+    assert!(matches!(refused, ElectError::Term(u64::MAX)), "{refused}");
+    Ok(())
+}

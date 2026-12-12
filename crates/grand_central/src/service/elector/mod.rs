@@ -656,19 +656,25 @@ pub struct Elector {
     pace: Option<Pace>,
 }
 
-/// A run's takes by the clock: none under a term below `start`, and none
-/// under a term the wall clock has not passed, counted in whole seconds
-/// since [`TERMS_FROM`]. A later process reads a later second, so it starts
-/// above every term an earlier one led under, as long as the clock does not
-/// go back across the restart.
+/// A run's takes by the clock: none under a term below `start`, and, for an
+/// elector alone, none under a term the wall clock has not passed, counted
+/// in whole seconds since [`TERMS_FROM`]. Its store ends with its process, so
+/// a later process reads a later second and starts above every term an
+/// earlier one led under, as long as the clock does not go back across the
+/// restart. A shared place's record carries the term across restarts, and a
+/// take there waits for no clock: a successor whose clock runs behind the
+/// last taker's takes over within its failover bound.
 struct Pace {
     start: u64,
-    wall: Box<dyn Fn() -> SystemTime + Send>,
+    /// The wall clock, for an elector alone; `None` over a shared place.
+    wall: Option<Box<dyn Fn() -> SystemTime + Send>>,
 }
 
 impl Pace {
     fn passed(&self, term: u64) -> bool {
-        clock_term((self.wall)()).is_some_and(|now| now > term)
+        self.wall
+            .as_ref()
+            .is_none_or(|wall| clock_term(wall()).is_some_and(|now| now > term))
     }
 }
 
@@ -1021,7 +1027,7 @@ impl Elector {
     }
 
     /// This run takes no term below `term`, the term its process starts at,
-    /// and none `wall` has not passed ([`Pace`]). The terms it saw stay as
+    /// and, alone, none `wall` has not passed ([`Pace`]). The terms it saw stay as
     /// read, so a holder under a lower term is followed. A `term` the ceiling
     /// leaves no room for is refused.
     #[cfg(feature = "controller")]
@@ -1031,9 +1037,10 @@ impl Elector {
         wall: impl Fn() -> SystemTime + Send + 'static,
     ) -> Result<(), ElectError> {
         term_said(Some(term.saturating_sub(1)))?;
+        let wall: Box<dyn Fn() -> SystemTime + Send> = Box::new(wall);
         self.pace = Some(Pace {
             start: term,
-            wall: Box::new(wall),
+            wall: self.alone.then_some(wall),
         });
         Ok(())
     }
@@ -1702,13 +1709,15 @@ impl Elector {
                 term: self.highest_term,
             });
         }
+        // A term past the ceiling is refused before any wait for the clock:
+        // no second ever passes it.
+        if term >= TERM_CEILING {
+            return Err(ElectError::Term(term));
+        }
         if !landed && self.pace.as_ref().is_some_and(|pace| !pace.passed(term)) {
             return Ok(TickOutcome::Waiting {
                 term: self.highest_term,
             });
-        }
-        if term >= TERM_CEILING {
-            return Err(ElectError::Term(term));
         }
         let wall = next_wall_micros(self.highest_stamp)?;
         let record = LeaseRecord {
