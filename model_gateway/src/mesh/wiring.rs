@@ -7,7 +7,7 @@
 //! mesh server's gossip starts so every remote op merges through its
 //! registered engine.
 
-use std::{fmt, sync::Arc};
+use std::{collections::HashMap, fmt, sync::Arc};
 
 use smg_mesh::{
     gossip::NodeStatus, ClusterState, MergeStrategy, MeshKV, StreamConfig, StreamRouting,
@@ -22,7 +22,9 @@ use super::adapters::{
     WorkerSyncAdapter,
 };
 use crate::{
-    policies::{as_cache_aware, CacheAwarePolicy, PolicyRegistry, TreeHandle, TreeKind},
+    policies::{
+        as_cache_aware, CacheAwarePolicy, LoadBalancingPolicy, PolicyRegistry, TreeHandle, TreeKind,
+    },
     routers::common::snapshot::WorkerRegistry,
 };
 
@@ -105,14 +107,16 @@ impl MeshAdapters {
         );
         let worker = WorkerSyncAdapter::new(
             worker_ns,
-            worker_registry,
+            worker_registry.clone(),
             node_name.clone(),
             cluster_state.clone(),
         );
         let peers: Arc<dyn PeerList> =
             Arc::new(ClusterStatePeerList::new(cluster_state, node_name.clone()));
-        let tree_handle: Arc<dyn TreeHandle> =
-            Arc::new(PolicyRegistryTreeHandle::new(policy_registry.clone()));
+        let tree_handle: Arc<dyn TreeHandle> = Arc::new(PolicyRegistryTreeHandle::new(
+            policy_registry.clone(),
+            worker_registry,
+        ));
         let tree = TreeSyncAdapter::new(
             td_ns,
             repair_req_ns,
@@ -180,11 +184,19 @@ impl PeerList for ClusterStatePeerList {
 /// defaults so the adapter can request repair or skip the update.
 struct PolicyRegistryTreeHandle {
     registry: Arc<PolicyRegistry>,
+    workers: Arc<WorkerRegistry>,
 }
 
 impl PolicyRegistryTreeHandle {
-    fn new(registry: Arc<PolicyRegistry>) -> Self {
-        Self { registry }
+    fn new(registry: Arc<PolicyRegistry>, workers: Arc<WorkerRegistry>) -> Self {
+        Self { registry, workers }
+    }
+
+    fn worker_policy(&self, model_id: &str, url: &str) -> Option<Arc<dyn LoadBalancingPolicy>> {
+        self.workers.get_by_url(url).map(|worker| {
+            self.registry
+                .policy_for_role(model_id, *worker.worker_type())
+        })
     }
 
     /// Visit every distinct [`CacheAwarePolicy`] the registry could
@@ -233,17 +245,16 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         node_hash: u64,
         worker_url: &str,
     ) -> bool {
-        // First cache-aware policy in the chain that knows this
-        // hash wins; further policies are skipped because the delta
-        // has already been applied where it belongs.
+        if let Some(owner) = self.worker_policy(model_id, worker_url) {
+            return as_cache_aware(owner.as_ref()).is_some_and(|policy| {
+                policy.apply_known_remote_insert(model_id, tree_kind, node_hash, worker_url)
+            });
+        }
+        // Worker discovery and tree updates arrive independently.
         let mut applied = false;
         self.for_each_cache_aware(model_id, |policy| {
-            if applied {
-                return;
-            }
-            if policy.apply_known_remote_insert(model_id, tree_kind, node_hash, worker_url) {
-                applied = true;
-            }
+            applied = applied
+                || policy.apply_known_remote_insert(model_id, tree_kind, node_hash, worker_url);
         });
         applied
     }
@@ -253,29 +264,30 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         model_id: &str,
         tree_kind: TreeKind,
     ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
-        // Return the first non-empty stream in the chain: the
-        // returned iterator is self-contained (underlying tree is
-        // Arc-shared) so the policy borrow can end when the closure
-        // returns.
-        let mut stream: Option<Box<dyn Iterator<Item = RepairEntry> + Send>> = None;
+        // Each PD side records its own dispatches. Stream their paths in registry order.
+        let mut streams = Vec::new();
         self.for_each_cache_aware(model_id, |policy| {
-            if stream.is_some() {
-                return;
+            if let Some(stream) = policy.open_repair_stream(model_id, tree_kind) {
+                streams.push(stream);
             }
-            stream = policy.open_repair_stream(model_id, tree_kind);
         });
-        stream
+        (!streams.is_empty()).then(|| Box::new(streams.into_iter().flatten()) as _)
     }
 
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize {
-        // Seed every cache-aware policy in the chain from the same
-        // page: in PD/EPD deployments both the prefill role and the
-        // decode role maintain their own routing tree and each needs
-        // the peer's state; delivering the page once per role is
-        // cheap (per-entry `insert_text` / `insert_tokens`).
-        let mut total: usize = 0;
+        // The wire identifies each holder by URL. Keep a known worker's prefixes
+        // in the same policy that routes to it, even when a page covers both PD sides.
+        let mut owners = HashMap::new();
+        let mut total = 0usize;
         self.for_each_cache_aware(&page.model_id, |policy| {
-            total = total.saturating_add(policy.apply_repair_page(page));
+            total += policy.apply_repair_page_for(page, |tenant| {
+                let owner = owners
+                    .entry(tenant.as_ref())
+                    .or_insert_with(|| self.worker_policy(&page.model_id, tenant));
+                owner.as_ref().is_none_or(|owner| {
+                    as_cache_aware(owner.as_ref()).is_some_and(|p| std::ptr::eq(p, policy))
+                })
+            });
         });
         total
     }

@@ -939,6 +939,16 @@ impl TreeHandle for CacheAwarePolicy {
     }
 
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize {
+        self.apply_repair_page_for(page, |_| true)
+    }
+}
+
+impl CacheAwarePolicy {
+    pub(crate) fn apply_repair_page_for<'a>(
+        &self,
+        page: &'a TreeRepairPage,
+        mut owns: impl FnMut(&'a TenantId) -> bool,
+    ) -> usize {
         let model_id = normalize_model_key(&page.model_id);
         let mut applied: usize = 0;
         match page.tree_kind {
@@ -954,8 +964,13 @@ impl TreeHandle for CacheAwarePolicy {
                             // that names it resolves to this node; a node this
                             // gateway named from its own request keeps that hash
                             // (a repair fills, it never displaces).
+                            let mut owned =
+                                tenants.iter().filter(|(tenant, _)| owns(tenant)).peekable();
+                            if owned.peek().is_none() {
+                                continue;
+                            }
                             let path_hash = kv_index::hash_node_path(path);
-                            for (tenant, _epoch) in tenants {
+                            for (tenant, _) in owned {
                                 tree.insert_text_with_hash_unless_named(path, tenant, path_hash);
                             }
                             applied += 1;
@@ -980,8 +995,13 @@ impl TreeHandle for CacheAwarePolicy {
                             // the page-aligned path the tree holds: the node
                             // keeps the hash this gateway recorded itself and the
                             // repair fills the rest.
+                            let mut owned =
+                                tenants.iter().filter(|(tenant, _)| owns(tenant)).peekable();
+                            if owned.peek().is_none() {
+                                continue;
+                            }
                             let path_hash = kv_index::hash_token_path(tokens);
-                            for (tenant, _epoch) in tenants {
+                            for (tenant, _) in owned {
                                 tree.insert_tokens_with_hash_unless_named(
                                     tokens, tenant, path_hash,
                                 );

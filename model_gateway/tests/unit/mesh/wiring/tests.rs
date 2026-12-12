@@ -285,7 +285,7 @@ async fn bridge_returns_fallbacks_when_no_cache_aware_policy() {
     use crate::mesh::adapters::tree_sync::TreeRepairPage;
 
     let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
-    let handle = PolicyRegistryTreeHandle::new(policy_registry);
+    let handle = PolicyRegistryTreeHandle::new(policy_registry, Arc::new(WorkerRegistry::new()));
 
     assert!(
         !handle.apply_known_remote_insert("no-such-model", TreeKind::String, 42, "http://w"),
@@ -347,7 +347,7 @@ async fn bridge_dispatches_through_default_policy() {
     };
     assert_eq!(cache_aware.apply_repair_page(&seed), 1);
 
-    let handle = PolicyRegistryTreeHandle::new(policy_registry);
+    let handle = PolicyRegistryTreeHandle::new(policy_registry, Arc::new(WorkerRegistry::new()));
     assert!(
         handle.apply_known_remote_insert(
             UNKNOWN_MODEL_ID,
@@ -372,4 +372,155 @@ async fn bridge_dispatches_through_default_policy() {
         is_last: true,
     };
     assert_eq!(handle.apply_repair_page(&page), 0);
+}
+
+#[tokio::test]
+async fn repair_includes_paths_from_both_pd_sides() {
+    use crate::{policies::Side, routers::common::snapshot::test_support::worker_of};
+
+    let make_registry = || {
+        let config = cache_aware_policy_config();
+        let registry = Arc::new(PolicyRegistry::new(config.clone()));
+        registry.set_side_policy(Side::Prefill, &config);
+        registry.set_side_policy(Side::Decode, &config);
+        registry
+    };
+    let registry = make_registry();
+    let prefill = worker_of("http://prefill", WorkerType::Prefill);
+    let decode = worker_of("http://decode", WorkerType::Decode);
+    as_cache_aware(registry.get_default_policy().as_ref())
+        .unwrap()
+        .init_workers(&[prefill.clone(), decode.clone()]);
+
+    // Only the side policies see the dispatches; the default tree stays at its root.
+    for (policy, worker, token) in [
+        (registry.get_prefill_policy(), &prefill, 1),
+        (registry.get_decode_policy(), &decode, 2),
+    ] {
+        let tokens = [token; 32];
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        assert_eq!(
+            policy.select_worker(std::slice::from_ref(worker), &info),
+            Some(0)
+        );
+    }
+
+    let workers = Arc::new(WorkerRegistry::new());
+    assert!(workers.register(prefill.clone()).is_some());
+    assert!(workers.register(decode.clone()).is_some());
+    let handle = PolicyRegistryTreeHandle::new(registry, workers.clone());
+    let entries: Vec<_> = handle
+        .open_repair_stream(UNKNOWN_MODEL_ID, TreeKind::Token)
+        .unwrap()
+        .collect();
+    let page = TreeRepairPage {
+        session_id: uuid::Uuid::nil(),
+        model_id: UNKNOWN_MODEL_ID.into(),
+        tree_kind: TreeKind::Token,
+        page_index: 0,
+        entries,
+        next_cursor: None,
+        is_last: true,
+    };
+    let peer = make_registry();
+    let receiver = PolicyRegistryTreeHandle::new(peer.clone(), workers);
+    receiver.apply_repair_page(&page);
+    for (policy, token, worker, other) in [
+        (peer.get_prefill_policy(), 1, &prefill, &decode),
+        (peer.get_decode_policy(), 2, &decode, &prefill),
+    ] {
+        let tree = as_cache_aware(policy.as_ref()).unwrap();
+        let mut entries = tree
+            .open_repair_stream(UNKNOWN_MODEL_ID, TreeKind::Token)
+            .unwrap();
+        let tenants = entries
+            .find_map(|entry| match entry {
+                RepairEntry::Token { tokens, tenants } if tokens == [token; 32] => Some(tenants),
+                _ => None,
+            })
+            .expect("peer must learn each side's prefix");
+        assert!(tenants.iter().any(|(url, _)| url.as_ref() == worker.url()));
+
+        let hash = kv_index::hash_token_path(&[token; 32]);
+        let apply =
+            |url| receiver.apply_known_remote_insert(UNKNOWN_MODEL_ID, TreeKind::Token, hash, url);
+        assert!(apply(worker.url()));
+        assert!(!apply(other.url()));
+        assert!(apply("http://undiscovered"));
+    }
+}
+
+#[tokio::test]
+async fn pd_count_tokens_does_not_advertise_a_cached_prefix() {
+    use openai_protocol::messages::CountMessageTokensRequest;
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::RouterConfig,
+        middleware::TenantRequestMeta,
+        policies::Side,
+        routers::{
+            common::snapshot::test_support::worker_of, http::pd_router::PDRouter, RouterTrait,
+        },
+        tenant::TenantKey,
+        workflow::steps::local::test_support::serve_router,
+    };
+
+    let config = cache_aware_policy_config();
+    let workers = Arc::new(WorkerRegistry::new());
+    let ctx = app_context_for_tests(
+        RouterConfig {
+            policy: config.clone(),
+            ..Default::default()
+        },
+        workers.clone(),
+    );
+    ctx.policy_registry.set_side_policy(Side::Prefill, &config);
+    let url = serve_router(axum::Router::new().route(
+        "/v1/messages/count_tokens",
+        axum::routing::post(|| async { r#"{"input_tokens":2}"# }),
+    ))
+    .await;
+    let prefill = worker_of(&url, WorkerType::Prefill);
+    workers.register_or_replace(prefill.clone());
+    let count: CountMessageTokensRequest = serde_json::from_value(serde_json::json!({
+        "model": "m", "messages": [{"role": "user", "content": "count this prefix"}]
+    }))
+    .unwrap();
+    let response = PDRouter::new(&ctx)
+        .await
+        .unwrap()
+        .route_messages_count_tokens(
+            None,
+            &TenantRequestMeta::new(TenantKey::new("tenant")),
+            count,
+            UNKNOWN_MODEL_ID,
+        )
+        .await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let handle = PolicyRegistryTreeHandle::new(ctx.policy_registry.clone(), workers);
+    let advertises_prompt = || {
+        handle
+            .open_repair_stream(UNKNOWN_MODEL_ID, TreeKind::String)
+            .into_iter()
+            .flatten()
+            .any(|entry| matches!(entry, RepairEntry::String { path, .. } if path == "count this prefix"))
+    };
+    assert!(!advertises_prompt(), "counting tokens cannot warm a prefix");
+
+    assert_eq!(
+        ctx.policy_registry.get_prefill_policy().select_worker(
+            &[prefill],
+            &SelectWorkerInfo {
+                role: crate::policies::WorkerRole::Prefill,
+                request_text: Some("count this prefix"),
+                ..Default::default()
+            }
+        ),
+        Some(0)
+    );
+    assert!(advertises_prompt(), "prefill must publish the same prefix");
 }
