@@ -921,15 +921,15 @@ mod tests {
 
     /// The one-pass wire against the float path written out, byte for byte,
     /// in `bfloat16`, `float16` and `float32`: odd sizes, a wide and a tall
-    /// (transposed) image, one that fills every crop, one already whole tiles,
-    /// a grey and a translucent image, a batch whose images fill different
-    /// crop counts (the zero crops), fewer crops, and the config's own mean
-    /// and std.
+    /// (transposed) image, one that fills every crop, one whose sides are
+    /// whole tiles, a gray and a translucent image, a batch whose images fill
+    /// different crop counts (the zero crops), fewer crops, and the config's
+    /// own mean and std.
     #[test]
     fn the_one_pass_wire_is_the_float_tensor_written_in_every_dtype() {
         use crate::test_support::lcg_rgb_image;
 
-        let grey = DynamicImage::ImageLuma8(
+        let gray = DynamicImage::ImageLuma8(
             image::GrayImage::from_raw(99, 101, lcg_bytes(99 * 101, 7)).unwrap(),
         );
         let translucent = DynamicImage::ImageRgba8(
@@ -948,7 +948,7 @@ mod tests {
             ("90x700", vec![&tall]),
             ("672x336", vec![&whole]),
             ("1920x1080", vec![&large]),
-            ("grey 99x101", vec![&grey]),
+            ("gray 99x101", vec![&gray]),
             ("rgba 121x90", vec![&translucent]),
             ("a batch of three crop counts", vec![&odd, &tall, &whole]),
         ] {
