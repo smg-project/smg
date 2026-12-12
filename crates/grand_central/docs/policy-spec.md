@@ -567,6 +567,7 @@ admissions:                          # at most 16
         uncached_tokens_per_minute:
         cached_tokens_per_minute:
         output_tokens_per_minute:
+        input_tokens_per_minute:
         burst_s: 60                  # 1 to 60; the seconds of each amount that a counter holds
         mode: count-only             # count-only | enforce
         refusal:                     # how the limit's refusal is answered
@@ -631,6 +632,7 @@ A limit is a budget for a minute:
 | `uncached_tokens_per_minute` | The budget in uncached input tokens, from 1 to 4294967295. | No budget of its own |
 | `cached_tokens_per_minute` | The budget in cached input tokens, from 1 to 4294967295. | No budget of its own |
 | `output_tokens_per_minute` | The budget in output tokens, from 1 to 4294967295. | No budget of its own |
+| `input_tokens_per_minute` | The budget in input tokens, cached or not, from 1 to 4294967295. | No budget of its own |
 | `burst_s` | The seconds of each amount that a limit's counter holds, from 1 to 60. | `60` |
 | `mode` | `count-only` judges and counts. `enforce` also refuses. | `count-only` |
 | `refusal` | The answer to a request that the limit refuses: a `status`, and `headers` added as written. | Status 429, no header |
@@ -855,10 +857,10 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - Under `sent.uncached_tokens` an end frees the request's real remainder, which can be less than its booked estimate: the room is then owed.
 
-- A limit states one amount at least, of the five.
+- A limit states one amount at least, of the six.
   A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.
 
-- A budget of one kind of token runs in a host's own process and under a controller: [the rate limit](rate-limit.md#three-kinds-of-tokens) says what each kind is.
+- A budget of one kind of token runs in a host's own process and under a controller: [the rate limit](rate-limit.md#kinds-of-tokens) says what each kind is.
 
 - A binding names an admission of the section: `admission: NAME`.
 
@@ -1064,9 +1066,9 @@ tenants:
 - The gateway's own bound stays.
   The band it states is the request's class under its tenant's `max_class`, so the lower of the two bounds holds.
 
-- The section alone does not stop a start where the priority scheduler's settings are at fault.
-  Such a gateway says one warning and states band 0 for every request, so the section cuts from 0.
-  [The tenant and the priority band](#the-tenant-and-the-priority-band) names the settings.
+- This section alone does not require valid [priority settings](#the-tenant-and-the-priority-band) at startup.
+  When the gateway warns about unreachable `tenant_policies` keys, valid caps and the configured default still apply.
+  If the settings fail to load, the gateway warns and states band 0 before applying this section.
 
 The engine counts each request whose stated band stood above its tenant's highest.
 [A tenant's highest band](metrics.md#a-tenants-highest-band) has the counter.
@@ -1371,13 +1373,18 @@ Each refusal names the field's path, its value and the reason.
 
 Each id of a canary's `tenants` is held to the first two rules, under the path `canary.tenants`.
 
-The gateway reads a band's class by the priority scheduler's settings: `--priority-scheduler-default-max-class`, and the file that `--priority-scheduler-config` names.
-Where one of the two is at fault, as a file that cannot be read, its start refuses a spec that judges or matches by a band.
-Such a spec has an admission that is on and states a load limit, under `count-only` too, or a binding with a `match.priority`.
-The refusal names that field, the setting, its file and the reason.
+The gateway matches `tenant_policies` in the `--priority-scheduler-config` file by exact tenant key and accepts `header:` keys only with `--trust-tenant-header`.
+The key `"*"` matches no caller, so use `--priority-scheduler-default-max-class` for unlisted tenants.
+With `--priority-scheduler-enabled`, the gateway requires valid settings at startup.
 
-Under any other spec the gateway starts and says one warning.
-A spec its controller pushes later is not held to the refusal: every request is in band 0 under it.
+Startup and [edits to a watched `--policy-spec` file](run-in-the-gateway.md#edit-the-file-while-the-gateway-runs) require valid settings if a binding uses `match.priority` or names an admission with load limits.
+This includes admissions under `count-only`.
+A refusal names the field, the setting, the file if any and the reason.
+A rejected edit leaves the previous spec in force.
+
+When building admission and placement, the gateway warns and skips unreachable keys.
+Valid caps and the default still apply, including under later specs pushed by a controller.
+If placement cannot load the settings, the gateway warns that every request stays in band 0 until restart.
 
 Four limits stand.
 

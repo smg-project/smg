@@ -54,7 +54,7 @@ use crate::{
 use crate::{
     engine::{
         decision::{ShedReason, Target, ADMISSION_PREEMPTED},
-        decision_engine::HeldDecision,
+        decision_engine::{DecideOutcome, HeldDecision},
         framework::admission::{put_out::Listed, LoadLimits, Part},
         lease_events,
     },
@@ -226,19 +226,19 @@ impl Listings {
         taken
     }
 
-    /// The listing of the lease that `held` holds, where one stands, was
-    /// sent on `side` to the target at `index`: a count took the send
-    /// ([`LoadLimits::sent_listed`]).
-    fn sent(&self, held: &HeldDecision<'_>, side: Side, index: u8) {
+    /// The listing of `lease`, where one stands, was sent on `side`: `tokens` states the
+    /// send's tokens and what its worker holds of them ([`LoadLimits::sent_listed`]).
+    fn counted(&self, lease: u64, side: Side, tokens: impl FnOnce() -> (u32, u32)) {
         if self.kept.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let Some(shard) = self.of(held.lease.id.0) else {
+        let Some(shard) = self.of(lease) else {
             return;
         };
-        if let Some(listing) = shard.lock().get(&held.lease.id.0) {
-            let holds = lease_events::held_at_send(held, side, index);
-            listing.room.sent_listed(&listing.listed, side, Some(holds));
+        if let Some(listing) = shard.lock().get(&lease) {
+            listing
+                .room
+                .sent_listed(&listing.listed, side, Some(tokens()));
         }
     }
 
@@ -344,6 +344,7 @@ pub(crate) fn take_offered() -> Option<OfLease> {
         part,
         pools,
         band,
+        ended: None,
     })
 }
 
@@ -426,22 +427,29 @@ impl Loaded<'_, '_> {
                     part,
                     pools,
                     band,
+                    ended,
                 },
                 Said::Dispatched(dispatch, _),
             ) => {
                 let waker = Waker::from(Arc::new(Names { gateway, lease }));
-                let listed = admitted.list_named(&room, (part, pools, band), &went(), waker);
-                if let Some(listed) = listed {
+                let placed = went();
+                let first = |listed: &Listed| {
+                    if let Some(ended) = ended {
+                        room.sent_listed(listed, ended, None);
+                    }
                     let (side, held) = sent(*dispatch);
-                    room.sent_listed(&listed, side, held);
+                    room.sent_listed(listed, side, held);
+                };
+                let listed = admitted.list_named(&room, (part, pools, band), &placed, waker, first);
+                if let Some(listed) = listed {
                     admitted.keep_out(lease, OfLease::Listed { room, listed });
                 }
             }
             // An end ahead of the send: the request stood on no list.
             (OfLease::Offered { .. }, _) => {}
             (OfLease::Listed { room, listed }, Said::Dispatched(dispatch, _)) => {
-                let (side, held) = sent(*dispatch);
-                room.sent_listed(&listed, side, held);
+                let (side, counted) = sent(*dispatch);
+                room.sent_listed(&listed, side, counted);
                 admitted.keep_out(lease, OfLease::Listed { room, listed });
             }
             (OfLease::Listed { room, listed }, _) => {
@@ -661,6 +669,17 @@ impl InProcess {
         wait
     }
 
+    /// A decode its stages hear is counted at its answer, by the prompt it was issued for.
+    pub(super) fn decode_listed(&self, answer: &DecideOutcome) {
+        if let Some(issued) = answer.lease {
+            if lease_events::stages_hear(&answer.decision, Side::Decode) {
+                self.listings.counted(issued.lease.id.0, Side::Decode, || {
+                    (issued.lease.prompt_size(), 0)
+                });
+            }
+        }
+    }
+
     /// One word of the lease that `held` holds was told, under a spec that
     /// lists placed requests, or of a lease an earlier spec issued. A send
     /// ends nothing; any other word ends the listing of the lease's request.
@@ -673,12 +692,16 @@ impl InProcess {
     /// whose room no ticket took keeps its listing for its next word, which
     /// offers the room again. One load where the engine keeps no listing.
     pub(super) fn lease_said(&self, held: &HeldDecision<'_>, said: Said) {
+        let lease = held.lease.id.0;
         if let Said::Dispatched(dispatch, _) = said {
-            self.listings
-                .sent(held, dispatch.side, dispatch.target_index);
+            let side = dispatch.side;
+            if side != Side::Decode || !lease_events::stages_hear(held.decision, side) {
+                self.listings.counted(lease, side, || {
+                    lease_events::held_at_send(held, side, dispatch.target_index)
+                });
+            }
             return;
         }
-        let lease = held.lease.id.0;
         let Some(mut listing) = self.listings.take(lease) else {
             return;
         };

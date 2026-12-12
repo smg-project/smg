@@ -280,9 +280,7 @@ pub struct WorkerRegistry<G> {
     /// Only held during the in-memory model index diff (no I/O, microseconds).
     worker_mutation_locks: Arc<DashMap<WorkerId, Arc<parking_lot::Mutex<()>>>>,
 
-    /// Count of workers currently flagged overloaded, per model-index key.
-    /// Moved only on flag transitions and on registry membership changes, so
-    /// reading it costs one map probe and no worker walk.
+    /// Overloaded workers per advertised model, updated on flag and model changes.
     model_overloaded: Arc<DashMap<String, AtomicUsize, FxBuildHasher>>,
 
     /// Count of workers in each pool group, which the pool-size gauge reads.
@@ -295,12 +293,8 @@ pub struct WorkerRegistry<G> {
     /// one. Read by every router at its overload decision points.
     overload_shed: Arc<AtomicBool>,
 
-    /// Serializes overload *edges* so a flag flip and its counter adjustment
-    /// land as one step. Two group loops flipping the same worker in opposite
-    /// directions would otherwise be free to apply their deltas in the reverse
-    /// order and leave the counter disagreeing with the flag. A poll takes it
-    /// only where its verdict changes, a replacement or a removal until the
-    /// worker leaves `workers`, and no request path takes it.
+    /// Orders flag changes, model refreshes and departures with their counts
+    /// and gauge writes. No request path takes this lock.
     overload_transitions: Arc<parking_lot::Mutex<()>>,
 
     /// How many overload edges the registry applied ([`Self::overload_edges`]):
@@ -743,58 +737,56 @@ impl<G: Generation> WorkerRegistry<G> {
         if worker.is_overloaded() == overloaded {
             return false;
         }
-        // Allocate the keys before taking the edge lock; only the flag flip,
-        // the counter deltas and the gauge publish go inside it. The publish
-        // must share the critical section: published after release, two edges
-        // on one model can land their gauge writes in the reverse order and
-        // pin a stale value until the next transition. Counter GC re-locks a
-        // `model_overloaded` shard, so it stays outside.
-        let model_ids = worker_model_ids(worker);
-        let counts = {
+        let emptied = {
             let edge = self.hold_overload_edge();
             if !self.is_current_handle(worker) {
                 return false;
             }
-            self.apply_overload_edge(&edge, worker, overloaded, model_ids)
+            self.apply_overload_edge(&edge, worker, overloaded)
         };
-        let flipped = counts.is_some();
-        self.forget_emptied_overload_counts(counts);
+        let flipped = emptied.is_some();
+        self.forget_emptied_overload_counts(emptied);
         flipped
     }
 
-    /// Flip `worker`'s flag to `overloaded` and move the count and gauge of
-    /// each of `model_ids`, answering each model's count, or `None` where the
-    /// flag already read so. `worker` must be the current handle.
+    /// Read the current handle's models under the same lock as the flip.
     fn apply_overload_edge(
         &self,
-        _edge: &EdgeHeld<'_>,
+        edge: &EdgeHeld<'_>,
         worker: &Arc<dyn Worker>,
         overloaded: bool,
-        model_ids: Vec<String>,
-    ) -> Option<Vec<(String, usize)>> {
+    ) -> Option<Vec<String>> {
         if !worker.set_overloaded(overloaded) {
             return None;
         }
         self.overload_edges.fetch_add(1, Ordering::Relaxed);
-        let counts = model_ids
+        let changes = worker_model_ids(worker)
             .into_iter()
-            .map(|model_id| {
-                let updated = self.adjust_model_overloaded(&model_id, overloaded);
-                Metrics::set_workers_overloaded(&model_id, updated);
-                (model_id, updated)
-            })
-            .collect();
-        Some(counts)
+            .map(|id| (id, overloaded));
+        Some(self.update_overload_counts(edge, changes))
     }
 
-    /// Drop the count of each model an edge left at zero, after the edge
-    /// lock is let go.
-    fn forget_emptied_overload_counts(&self, counts: Option<Vec<(String, usize)>>) {
-        for (model_id, updated) in counts.into_iter().flatten() {
-            if updated == 0 {
-                self.model_overloaded
-                    .remove_if(&model_id, |_, count| count.load(Ordering::Acquire) == 0);
+    /// Keep the gauge writes in the same order as the counts they publish.
+    fn update_overload_counts(
+        &self,
+        _edge: &EdgeHeld<'_>,
+        changes: impl Iterator<Item = (String, bool)>,
+    ) -> Vec<String> {
+        let mut emptied = Vec::new();
+        for (id, added) in changes {
+            let count = self.adjust_model_overloaded(&id, added);
+            Metrics::set_workers_overloaded(&id, count);
+            if count == 0 {
+                emptied.push(id);
             }
+        }
+        emptied
+    }
+
+    fn forget_emptied_overload_counts(&self, emptied: Option<Vec<String>>) {
+        for id in emptied.into_iter().flatten() {
+            self.model_overloaded
+                .remove_if(&id, |_, count| count.load(Ordering::Acquire) == 0);
         }
     }
 
@@ -2225,24 +2217,29 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// Write the model cards a refresh read for `worker`, on the same handle.
     ///
-    /// The cards the worker holds already write nothing and publish nothing:
-    /// a refresh that repeats them leaves every answer a snapshot keeps as
-    /// it is. Other cards are stored in place, so rotations and tables keyed
-    /// by the handle stand, and each model snapshot that holds the worker is
-    /// published again over the same list, with the global one: what a host's
-    /// value of a generation keeps from its workers' cards is read again by
-    /// the next request.
-    /// The model index stays as the registration wrote it, so the worker is
-    /// found by its handle, not by its cards.
+    /// Changed cards move the worker's overload counts and republish the
+    /// snapshots that hold it. The model index keeps its registered keys.
     ///
     /// Returns whether the cards changed. Emits no events.
     pub fn refresh_models(&self, worker: &Arc<dyn Worker>, models: Vec<ModelCard>) -> bool {
-        if worker.models() == models {
-            return false;
-        }
-        // Stored before the publish: a snapshot published from here on reads
-        // the new cards.
-        worker.set_models(models);
+        let emptied = {
+            let edge = self.hold_overload_edge();
+            if worker.models() == models {
+                return false;
+            }
+            let before = (worker.is_overloaded() && self.is_current_handle(worker))
+                .then(|| worker_model_ids(worker));
+            worker.set_models(models);
+            before.map(|ids| {
+                let mut lost: HashSet<_> = ids.into_iter().collect();
+                let mut gained = worker_model_ids(worker);
+                gained.retain(|id| !lost.remove(id));
+                let removed = lost.into_iter().map(|id| (id, false));
+                let added = gained.into_iter().map(|id| (id, true));
+                self.update_overload_counts(&edge, removed.chain(added))
+            })
+        };
+        self.forget_emptied_overload_counts(emptied);
         let holding = self.indexed_under(worker);
         // As in add_worker_to_model_index: a replaced snapshot drops after
         // its shard guard, not under it.
@@ -3734,7 +3731,7 @@ pub struct WorkerRegistryStats {
 mod overload_edge {
     use std::sync::Arc;
 
-    use super::{worker_model_ids, Generation, Worker, WorkerId, WorkerRegistry};
+    use super::{Generation, Worker, WorkerId, WorkerRegistry};
 
     /// A hold of the overload edge lock, and of no other lock.
     pub(super) struct EdgeHeld<'a> {
@@ -3760,10 +3757,8 @@ mod overload_edge {
             entering: Option<Arc<dyn Worker>>,
             prepare: impl FnOnce(),
         ) -> Option<Arc<dyn Worker>> {
-            let model_ids = leaving.map(worker_model_ids).unwrap_or_default();
             let edge = self.hold_overload_edge();
-            let lowered = leaving
-                .and_then(|worker| self.apply_overload_edge(&edge, worker, false, model_ids));
+            let lowered = leaving.and_then(|worker| self.apply_overload_edge(&edge, worker, false));
             prepare();
             let left = self.write_worker_entry(&edge, worker_id, entering);
             drop(edge);

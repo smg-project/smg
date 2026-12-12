@@ -130,6 +130,57 @@ fn a_limit_by_kind_charges_corrects_and_names_its_kinds() {
     assert_eq!(page.matches("# TYPE ").count(), 8, "{page}");
 }
 
+#[test]
+fn an_input_budget_refuses_what_its_parts_pass_and_its_end_moves_it_by_the_prompt() {
+    let limits = json!([{
+        "by": "admission",
+        "uncached_tokens_per_minute": 1000,
+        "cached_tokens_per_minute": 1000,
+        "input_tokens_per_minute": 100,
+        "mode": "enforce"
+    }]);
+    let engine = hosted(&limiting(stock("round_robin"), 1, limits));
+    let admission = engine.standing_spec().engine().admitted().expect("batch");
+    admission.limits_of(0)[0].freeze_refill();
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut first = engine.place(&sized(&members, 60)).expect("room");
+    // Forty input tokens are left: sixty lack twenty, a fifth of a minute.
+    let over = sized(&members, 60);
+    assert_eq!(lacking(engine, &over), Some(LimitAmount::InputTokens));
+    let refusal = engine
+        .place(&over)
+        .map(drop)
+        .expect_err("no room")
+        .refusal();
+    let retry_after = std::num::NonZeroU16::new(12);
+    assert_eq!(refusal, Some(Refusal::Limit { retry_after }));
+    // The prompt was forty tokens, thirty of them cached, and the answer
+    // five hundred: the input gets twenty back, and takes no answer.
+    first.sent(Side::Single);
+    first.ended(Side::Single, good(40, 30, 500));
+    drop(first);
+    drop(
+        engine
+            .place(&sized(&members, 60))
+            .expect("room at exactly the amount"),
+    );
+    assert_eq!(
+        lacking(engine, &sized(&members, 1)),
+        Some(LimitAmount::InputTokens)
+    );
+
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let row = r#"smg_policy_admission_rate_limit_requests_total{admission="batch",rate_limit="0",result="refused",amount="input_tokens"} 3"#;
+    assert_eq!(
+        page.lines().filter(|line| *line == row).count(),
+        1,
+        "{page}"
+    );
+    assert!(!page.contains(r#"amount="tokens""#), "{page}");
+}
+
 /// A limit that states no kind shows no row of the tokens by kind, though
 /// its ends state a cached part: it counts none.
 #[test]

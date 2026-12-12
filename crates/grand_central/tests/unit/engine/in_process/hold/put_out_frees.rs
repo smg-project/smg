@@ -3,6 +3,76 @@
 
 use super::{put_out::putting_out, *};
 
+#[tokio::test]
+async fn a_listed_pair_frees_the_tokens_of_its_decode_call_as_soon_as_they_count() {
+    for (kept, dispatched) in [(false, false), (false, true), (true, true)] {
+        let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+        let limits = json!({
+            "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 256, "metrics": [{ "name": "sent.tokens" }] }],
+        });
+        let mut document = putting_out(holding(presets, 1, limits, 8));
+        document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        if kept {
+            document.view.headers = vec!["x-talk".to_owned()];
+            let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+            document.set_rule(0, Some(rule.expect("a sessions rule")));
+        }
+        let engine = hosted(&document);
+        let sides = Sides::two();
+        // One decode: a load limit judges each worker by itself.
+        sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
+        let headers = [("x-talk", "talk-1")];
+        let initial = PlaceRequest {
+            headers: &headers,
+            ..sides.request(true)
+        };
+        let _first = kept.then(|| {
+            let mut first = engine.place(&initial).expect("room to establish the pins");
+            first.sent(Side::Prefill);
+            assert_eq!(first.decode_again(&initial), Ok(()));
+            first.sent(Side::Decode);
+            first
+        });
+        let (pair, wait) = engine.preemptible(|| engine.place(&initial));
+        let mut pair = pair.expect("room for a pair with no tokens");
+        let wait = wait.expect("a listed pair");
+        pair.sent(Side::Prefill);
+        let call = PlaceRequest {
+            headers: &headers,
+            prompt: Prompt {
+                tokens: Some(&[7; 512]),
+                ..Prompt::NONE
+            },
+            ..sides.request(true)
+        };
+        assert_eq!(pair.decode_again(&call), Ok(()));
+        assert_eq!(held(engine).0[1], if kept { 0.0 } else { 512.0 });
+        if dispatched {
+            pair.sent(Side::Decode);
+        }
+        assert_eq!(held(engine).0[1], 512.0);
+        let arrival = PlaceRequest {
+            priority: -5,
+            prompt: Prompt {
+                tokens: Some(&[1]),
+                ..Prompt::NONE
+            },
+            ..sides.request(true)
+        };
+        let Err(Unplaced::Held(ticket)) = engine.place(&arrival) else {
+            panic!("the decode pool is full");
+        };
+        assert!(
+            put_out::put_out(&wait).is_some(),
+            "kept {kept}, dispatched {dispatched}"
+        );
+        drop((pair, wait));
+        assert_eq!(engine.turn(ticket).await, Turn::Now);
+        assert_eq!(held(engine).0[1], 0.0, "a turn puts nothing on the worker");
+    }
+}
+
 /// One worker under one load limit of `metric` at `limit`, which has room again under the
 /// limit itself. A listed request of the band -100 with `victim` tokens, sent or not, and an
 /// unlisted one with `filler` tokens stand on it. An arrival of the band -5 takes a ticket.

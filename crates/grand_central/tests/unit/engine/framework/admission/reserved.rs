@@ -34,6 +34,34 @@ fn passes(load_limits: &LoadLimits, band: i32) -> bool {
 }
 
 #[test]
+fn a_report_over_the_smallest_reserved_ceiling_keeps_the_lower_band_closed() {
+    let entry = BandTerms {
+        bands: (-10, -1),
+        reserved_share: 1.0_f64.next_down(),
+        ..BandTerms::default()
+    };
+    let hold = Hold {
+        entries: BandEntries::of([entry]),
+        ..COUNT_ONLY
+    };
+    let rule = LoadLimitRule {
+        reopen: 90,
+        ..load_limit(&[(QUEUED, 1.15e-30)], percent_of(1e-12, 1), None)
+    };
+    let room = room_holding(hold, |_| vec![rule], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 2)], start), start);
+    let open = || [-5, -100].map(|band| passes(&room.load_limits, band));
+    assert_eq!(open(), [true, false]);
+    for (second, queued, lower) in [(1, 1, false), (2, 0, true)] {
+        let at = start + Duration::from_secs(second);
+        room.admitted
+            .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
+        assert_eq!(open(), [true, lower], "queued {queued}");
+    }
+}
+
+#[test]
 fn a_worker_is_overloaded_and_has_room_again_for_a_band_by_the_bands_own_mark() {
     let room = reserving();
     let start = Instant::now();

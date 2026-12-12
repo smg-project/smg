@@ -401,6 +401,7 @@ fn decision(d: &Decision, l: &Lease, exposure: &Exposure) -> proto::Decision {
                         proto::LimitAmount::UncachedTokens
                     }
                     Some(decision::LimitAmount::CachedTokens) => proto::LimitAmount::CachedTokens,
+                    Some(decision::LimitAmount::InputTokens) => proto::LimitAmount::InputTokens,
                 }) as i32,
             }),
             &shed.trace,

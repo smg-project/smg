@@ -495,7 +495,7 @@ fn a_decode_calls_pick_is_issued_under_its_pairs_lease_and_told_dated_at_the_cal
     assert_eq!(deadline(), call + DISPATCH_TTL);
     assert_ne!(deadline(), pairs);
 
-    assert!(store.unissue_decode(GATEWAY, prefill.id, issue));
+    assert!(store.unissue_decode(GATEWAY, prefill.id, issue, ReleaseReason::Abandoned));
     assert_eq!((side_on_file(), booked()), (chosen, [1, 0]));
     assert_eq!(deadline(), pairs, "the deadline the call found");
 }
@@ -589,7 +589,7 @@ fn a_stage_that_panics_at_a_decode_calls_issue_is_held_and_the_side_stands_issue
     let on_file = sides.decode.map(|side| (side.state, side.target));
     assert_eq!(on_file, Some((LeaseState::ISSUED, d)));
     // The next call's issue is told and returns: the streak ends.
-    assert!(store.unissue_decode(GATEWAY, prefill.id, issue));
+    assert!(store.unissue_decode(GATEWAY, prefill.id, issue, ReleaseReason::Abandoned));
     called(3, 1);
     assert_eq!(store.lifecycle_faults(), 1);
     assert!(store.call_faulted(), "the first fault of a new streak");

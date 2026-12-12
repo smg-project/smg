@@ -213,9 +213,8 @@ pub(crate) struct Listed {
     /// Each side starts at the ticket estimate. Its dispatch replaces both counts together.
     parts: [AtomicU64; 2],
     pools: u8,
-    /// The pools of `pools` on which the request stands booked or its
-    /// send is counted: a dispatch that sends nothing clears its pool, and
-    /// a later one that is counted sets it again ([`LoadLimits::sent_listed`]).
+    /// The pools of `pools` on which the request stands booked or its side
+    /// is counted. A side's end clears its pool independently of the other side.
     holding: AtomicU8,
     /// A listing must not keep a departed membership alive.
     on: [Option<Weak<WorkerLoad>>; 2],
@@ -331,6 +330,7 @@ pub(crate) enum OfLease {
         part: Part,
         pools: u8,
         band: i32,
+        ended: Option<Side>,
     },
     /// From the word of its send to the lease's end: the request's entry
     /// on the list of those load limits.
@@ -441,6 +441,7 @@ impl List {
         on: [Option<Weak<WorkerLoad>>; 2],
         mark: Mark,
         named: Option<AtomicI32>,
+        sent: impl FnOnce(&Listed),
     ) -> Option<Arc<Listed>> {
         if !self.holds(band) {
             return None;
@@ -462,6 +463,8 @@ impl List {
             turn,
             named,
         });
+        // An arrival must see the first send's counts as soon as it can name the lease.
+        sent(&listed);
         let mut classes = shard.listed.lock();
         let of_class = classes.get_mut(class)?;
         let stand = usize::try_from(live.load(Relaxed)).unwrap_or(usize::MAX);
@@ -812,7 +815,7 @@ impl Admitted {
     ) -> Option<Arc<Listed>> {
         let list = room.put_out_list()?;
         let on = self.members_of(room, pools, placed);
-        list.list_as((part, pools, band), on, Mark::new(), None)
+        list.list_as((part, pools, band), on, Mark::new(), None, |_| {})
     }
 
     /// [`Self::list_placed`] for the lease of a request that a controller
@@ -820,7 +823,8 @@ impl Admitted {
     /// workers as the lease's file states them there. No host waits on
     /// such an entry: `waker` is woken where an arrival names the lease,
     /// and tells the gateway that holds it. The request is counted as put
-    /// out by nobody there ([`Listed::named_by`]).
+    /// out by nobody there ([`Listed::named_by`]). `sent` states the first
+    /// send's counts before an arrival can see the entry.
     #[cfg(feature = "controller")]
     pub(crate) fn list_named(
         &self,
@@ -828,11 +832,12 @@ impl Admitted {
         (part, pools, band): (Part, u8, i32),
         placed: &Target,
         waker: Waker,
+        sent: impl FnOnce(&Listed),
     ) -> Option<Arc<Listed>> {
         let list = room.put_out_list()?;
         let on = self.members_of(room, pools, placed);
         let named = Some(AtomicI32::new(UNNAMED));
-        list.list_as((part, pools, band), on, Mark::waking(waker), named)
+        list.list_as((part, pools, band), on, Mark::waking(waker), named, sent)
     }
 }
 

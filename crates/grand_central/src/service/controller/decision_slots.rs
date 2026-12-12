@@ -24,7 +24,7 @@
 //! - An answer leaves under the term it was made under, or it does not leave: the fence is
 //!   read before anything is built and again at the hand-over ([`Deciding::decide`]).
 //! - A lease whose answer fails the last read is given up at once ([`MemoryStore::give_up`]),
-//!   or for a decode call its one issue is taken back ([`take_back`]).
+//!   or for a decode call its one issue is taken back ([`MemoryStore::unissue_decode`]).
 //! - What this build has no decision for is `Busy` with no reason, counted by cause but for an
 //!   unproven list ([`DecideStats`]), for its gateway to decide: no policy's word leaves here.
 //! - A decision that panics costs its own request alone. A thread that unwinds elsewhere is
@@ -52,7 +52,6 @@ use tracing::{error, info, warn};
 use super::{
     frame_decision::{self, DecodeUnissued, FrameBuffers},
     frame_loads::FrameLoads,
-    lease_words::issuing,
     lifecycle,
     replication::election::Leadership,
     wire::{self, Checked},
@@ -63,7 +62,7 @@ use crate::{
         decision_engine::{DecisionRefused, DecodeRefused},
         decision_slot::DecisionSlot,
         explain::{DecisionRecord, SampleCount, Samples},
-        framework::{release, Engine, Issuing},
+        framework::{release, Engine},
         in_process::{self, Asker},
         view::{fingerprint, Phase},
     },
@@ -1173,23 +1172,20 @@ impl Deciding {
                     Err(_) => Err(Reason::NotLeader),
                 };
             };
-            // The answer does not leave, and the lease filed for it goes
-            // with it.
+            // An unsent answer gives up its lease or just the decode it issued.
             if let Ok(Some(lease)) = filed {
                 let gateway = taken.gateway;
                 match beside {
-                    // The file tells of the sides it held: a decode filed
-                    // chosen leaves with its prefill.
+                    // A decode filed chosen leaves with its prefill.
                     FiledBeside::Alone | FiledBeside::Decode(_) => {
                         store.give_up(world, gateway, lease.id, ended);
                     }
                     FiledBeside::Issue(issue) => {
-                        take_back(store, world, gateway, &lease, issue, ended);
+                        store.unissue_decode(gateway, lease.id, issue, ended);
                     }
                 }
             }
-            // So does a ticket it minted: its gateway never hears the
-            // number.
+            // The gateway never hears the number of a ticket minted here.
             if let Some(ticket) = wire::minted(&decision, taken.request.ticket()) {
                 world.front().given_up_by(taken.gateway, ticket);
             }
@@ -1492,34 +1488,6 @@ const fn busy_of(refused: DecodeRefused) -> Reason {
         DecodeRefused::NotChosen => Reason::DecodeNotChosen,
         DecodeRefused::PrefillNotHeld => Reason::DecodePrefillNotHeld,
         DecodeRefused::DecodeStands => Reason::DecodeStands,
-    }
-}
-
-/// Takes back the issue of a decode call whose answer does not leave
-/// ([`MemoryStore::unissue_decode`]) and tells the engine that heard it of the side's release,
-/// once ([`issuing`]), but nothing of a side that moved since. Under an admission the decodes'
-/// part of the pair's booking ends first ([`frame_decision::decode_taken`]): an issue its sessions
-/// rule kept from the profile left it booked, and no later word ends it once the lease leaves.
-fn take_back(
-    store: &MemoryStore,
-    world: &StoreSnapshot,
-    gateway: GatewayId,
-    lease: &Lease,
-    issue: DecodeIssue,
-    reason: ReleaseReason,
-) {
-    if store.unissue_decode(gateway, lease.id, issue) {
-        let stages = world.spec().engine();
-        if stages.admitted().is_some() {
-            frame_decision::decode_taken(stages, lease.id);
-            // The side stands chosen again, and the word of its pair's
-            // charge with it, under a document that states a limit of
-            // tokens: no word of the file says this take-back.
-            frame_decision::decode_unasked(stages, lease.id);
-        }
-        if let Some(engine) = issuing(world, lease) {
-            engine.released(lease, reason);
-        }
     }
 }
 

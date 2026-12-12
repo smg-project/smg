@@ -1,5 +1,5 @@
 //! The estimate at the decision, in a host's own process: a made single
-//! request under a limit that states an input kind is charged inside its
+//! request under a limit that states a part of the input is charged inside its
 //! decision, the part of its body that its deepest holder holds as cached
 //! and the rest as uncached. The limits stand ahead of the hold, a held
 //! request is charged once, and the end of its turn corrects each input
@@ -134,7 +134,7 @@ fn lent(document: &PolicySpec) -> &'static InProcess {
 }
 
 /// What the first limit of the admission `batch` has spent of its two
-/// input kinds under the document `engine` runs, as its counter stands:
+/// parts of the input under the document `engine` runs, as its counter stands:
 /// the uncached input's tokens, then the cached input's.
 fn inputs(engine: &InProcess) -> [f64; 2] {
     let document = engine.in_force();
@@ -237,34 +237,52 @@ fn a_decision_charges_its_holders_part_as_cached_and_its_end_corrects_by_it() {
     stand(engine, 2.0 * whole, whole);
 }
 
-/// A request that the count of requests keeps out takes no estimate: its
-/// decision's naming is never asked for its prompt, and it is refused
-/// under that amount, as ever. The request ahead of it passed the look,
-/// and was named.
 #[test]
-fn a_request_that_the_count_of_requests_refuses_is_never_named() {
-    let limits = json!([{
-        "by": "admission",
-        "requests_per_minute": 1,
-        "uncached_tokens_per_minute": 100_000,
-        "mode": "enforce"
-    }]);
-    let engine = lent(&limiting(stock("cache_aware"), limits));
-    let list = pool(2);
-    let members = PublishedList::new(Arc::clone(&list));
+fn a_refusal_skips_the_cache_lookup_only_if_both_parts_can_take_the_whole_body() {
+    use LimitAmount::{InputTokens, Requests, UncachedTokens};
+
     let (seen, other) = (prompt(0), prompt(1_000_000));
-    let (first, second) = (Entry::of(&seen), Entry::of(&other));
-    let placed = engine.place(&stating(0, None, &members, &first));
-    let placed = placed.expect("the minute's one request");
-    assert!(first.asked() > 0, "a request that passes the look is named");
-    let (secs, amount) = refused(engine, &stating(0, None, &members, &second));
-    assert_eq!(amount, Some(LimitAmount::Requests));
-    assert!((55..=60).contains(&secs), "{secs} seconds");
-    assert_eq!(second.asked(), 0, "kept out ahead of its naming");
-    drop(placed);
+    let requests = ("requests_per_minute", 1);
+    let input = ("input_tokens_per_minute", 60);
+    for ((key, budget), uncached, cached, amount, seconds, named) in [
+        (requests, 100, 100, Requests, 60, false),
+        (requests, 100, 20, Requests, 60, true),
+        (requests, 20, 100, Requests, 0, true),
+        (requests, 20, 20, Requests, 0, true),
+        (input, 100, 100, InputTokens, 10, false),
+        (input, 100, 20, InputTokens, 10, true),
+        (input, 20, 100, UncachedTokens, 0, true),
+    ] {
+        let limits = json!([{
+            "by": "admission", "mode": "enforce", key: budget,
+            "uncached_tokens_per_minute": uncached, "cached_tokens_per_minute": cached
+        }]);
+        let engine = lent(&limiting(stock("cache_aware"), limits));
+        let admission = engine.standing_spec().engine().admitted().expect("batch");
+        admission.limits_of(0)[0].freeze_refill();
+        let members = PublishedList::new(pool(2));
+        let (first, second) = (Entry::of(&seen), Entry::of(&other));
+        let request = PlaceRequest {
+            body_tokens: 10,
+            ..stating(0, None, &members, &first)
+        };
+        let placed = engine.place(&request).expect("room for the first request");
+        assert!(first.asked() > 0, "a request that passes the look is named");
+        let next = PlaceRequest {
+            body_tokens: 60,
+            ..stating(0, None, &members, &second)
+        };
+        assert_eq!(refused(engine, &next), (seconds, Some(amount)), "{key}");
+        assert_eq!(
+            second.asked() > 0,
+            named,
+            "{key}, parts {uncached}/{cached}"
+        );
+        drop(placed);
+    }
 }
 
-/// A limit under `count-only` that states an input kind refuses nothing.
+/// A limit under `count-only` that states a part of the input refuses nothing.
 /// A request that it has no room for is placed, and its host reads the
 /// amount in the cell it lends ([`PlaceRequest::would_refuse_kept`]): the
 /// charge inside the decision tells it, as the step ahead of one does.
@@ -303,11 +321,7 @@ fn a_counted_limit_of_a_kind_tells_the_host_the_amount_it_lacks() {
     drop((placed, counted));
 }
 
-/// A request that passes the look may still be refused inside its
-/// decision: the look asks no kind for a part of the body, and the charge
-/// is the real test. The request is named. Nobody holds its prompt, the
-/// uncached budget has no room for its whole body, and it is shed under
-/// that amount: it takes no pick, and no limit takes anything.
+/// Without a cached prefix the whole body exceeds the remaining uncached budget.
 #[test]
 fn a_request_that_passes_the_look_is_refused_inside_its_decision() {
     let engine = lent(&limiting(stock("cache_aware"), by_kind(6_000)));
@@ -686,8 +700,8 @@ fn a_profile_that_names_no_holders_and_a_pair_charge_the_whole_body() {
     drop(placed);
 }
 
-/// A limit that states no input kind charges a request's whole body as it
-/// did, though a worker holds its prompt: a limit of tokens with no kind,
+/// A limit that states no part of the input charges a request's whole body as
+/// it did, though a worker holds its prompt: a limit of tokens with no kind,
 /// and one that states the output's budget alone, which asks the whole
 /// body of the uncached input and nothing of the cached one.
 #[test]
@@ -720,7 +734,7 @@ fn a_limit_with_no_input_kind_charges_the_whole_body_as_it_did() {
             "{spent} tokens are spent, not about two whole bodies"
         );
         if by_kind {
-            // The second request's own ask of each input kind: no budget
+            // The second request's own ask of each part of the input: no budget
             // is stated for either, so nothing of an earlier ask stands.
             assert_eq!(inputs(engine), [whole, 0.0], "no part as cached");
         }

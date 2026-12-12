@@ -141,10 +141,12 @@ impl InProcess {
                 }
             }
             let held = (lease, counted);
-            match named {
+            let answer = match named {
                 None => door.decode_decided(&door.in_force(), &made, held, now),
                 Some(named) => door.decode_named(named, request, &made, held, now),
-            }
+            }?;
+            door.decode_listed(&answer);
+            Ok(answer)
         };
         let walk = |target: &Target| {
             let place = target.pair.map(|pair| pair.decode_position);

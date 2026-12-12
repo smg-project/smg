@@ -134,7 +134,8 @@ fn a_snapshot_keeps_its_ids_only_and_the_indices_stay_dense() {
 fn stands_in_order(ring: &Ring, standing: &[u64]) {
     let mut ids: Vec<WorkerId> = standing.iter().map(|&id| WorkerId(id)).collect();
     ids.sort();
-    assert_eq!(ring.members, ids);
+    let members: &[WorkerId] = ring.members();
+    assert_eq!(members, ids.as_slice());
     for (at, &id) in ids.iter().enumerate() {
         assert_eq!(ring.member_index(id), Some(at as u32), "{id:?}");
     }

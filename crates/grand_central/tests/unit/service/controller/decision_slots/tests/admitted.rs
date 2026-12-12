@@ -204,12 +204,7 @@ fn limiting_pairs() -> AppliedSpec {
         .expect("a controller's catalog takes a rate limit")
 }
 
-/// A decode call's answer that does not leave takes its own issue back,
-/// and no word of the file says so. Under a document that states a limit
-/// of tokens the word of the pair's charge waited behind that call for the
-/// pair's next word. It stands with the decode again, chosen as the side
-/// is: the prefill's last word still ends the word of a pair whose decode
-/// never went.
+/// The release of a withdrawn decode leaves the pair's charge with the chosen side.
 #[tokio::test]
 async fn a_decode_calls_issue_taken_back_leaves_its_pairs_word_chosen_again() {
     let mut bed = bed(Some(limiting_pairs()), true, (1, 8), []);

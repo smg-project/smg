@@ -34,7 +34,7 @@ impl List {
     /// Lists a request that stands on no member: the list's own rules
     /// read none.
     fn list(&self, part: Part, pools: u8, band: i32) -> Option<Arc<Listed>> {
-        self.list_as((part, pools, band), [None, None], Mark::new(), None)
+        self.list_as((part, pools, band), [None, None], Mark::new(), None, |_| {})
     }
 }
 
@@ -269,9 +269,21 @@ fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {
     let woken = Arc::new(Woken::default());
     let waker = Waker::from(Arc::clone(&woken));
     let named = Some(AtomicI32::new(UNNAMED));
+    let sent = Cell::new(false);
+    let before = |_: &Listed| {
+        assert!(!list.any_under(100));
+        sent.set(true);
+    };
     let listed = list
-        .list_as((PART, 1, -50), [None, None], Mark::waking(waker), named)
+        .list_as(
+            (PART, 1, -50),
+            [None, None],
+            Mark::waking(waker),
+            named,
+            before,
+        )
         .expect("listed");
+    assert!(sent.get());
     assert_eq!(listed.named_by(), None, "nobody named it yet");
     // The first arrival took the entry's band, and not its mark yet.
     let named = listed.named.as_ref().expect("a lease's entry");

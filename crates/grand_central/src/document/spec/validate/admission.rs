@@ -198,7 +198,7 @@ const LIMIT_AMOUNT: &str = "a whole number from 1 to 4294967295";
 /// What a limit's seconds of burst are held to.
 const LIMIT_BURST: &str = "a whole number of seconds from 1 to 60";
 
-/// What a limit is held to: one of its five amounts is written.
+/// What a limit is held to: one of its six amounts is written.
 const NO_AMOUNT: &str =
     "a rate limit that states `requests_per_minute`, `tokens_per_minute` or a kind's `_tokens_per_minute`";
 

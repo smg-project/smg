@@ -31,13 +31,23 @@ fn pool_load_limits(capacity: u32) -> serde_json::Value {
 /// A store under `document` that mints its leases under term 1, with two
 /// prefills and two decodes of [`PAIRED`] that every gateway dials.
 fn pair_bed(document: AppliedSpec) -> Bed {
+    bed_of(document, (&["p0", "p1"], &["d0", "d1"]))
+}
+
+/// [`pair_bed`] with one prefill and one decode: under a load limit that
+/// judges each worker by itself, that one worker's load is the role's.
+fn one_each_bed(document: AppliedSpec) -> Bed {
+    bed_of(document, (&["p0"], &["d0"]))
+}
+
+fn bed_of(document: AppliedSpec, (prefills, decodes): (&[&str], &[&str])) -> Bed {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     store.apply(document).expect("above the unbound start");
-    for name in ["p0", "p1"] {
+    for name in prefills {
         side_member(&store, &objects, name, Role::Prefill, None);
     }
-    for name in ["d0", "d1"] {
+    for name in decodes {
         side_member(&store, &objects, name, Role::Decode, None);
     }
     MemoryStore::set_term(&store, 1);

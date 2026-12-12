@@ -32,6 +32,16 @@ fn full_at_two_decodes() -> Bed {
 /// The store of [`full_at_two_pairs`] under load limits that count
 /// `sends[0]` sends a prefill and `sends[1]` a decode.
 fn full_at(sends: [u32; 2]) -> Bed {
+    pair_bed(full_document(sends))
+}
+
+/// The document of [`full_at`] on [`one_each_bed`], each limit doubled: the
+/// one worker of a role holds what the two of [`full_at`] hold.
+fn one_each_full_at(sends: [u32; 2]) -> Bed {
+    one_each_bed(full_document(sends.map(|sends| sends * 2)))
+}
+
+fn full_document(sends: [u32; 2]) -> AppliedSpec {
     let presets = PolicySpec::pair_presets(TURNS, TURNS);
     let load_limits = serde_json::json!({
         "prefill": [{
@@ -45,12 +55,12 @@ fn full_at(sends: [u32; 2]) -> Bed {
         }],
     });
     let document = presets.expect("presets of this build");
-    pair_bed(granting(document, load_limits, true))
+    granting(document, load_limits, true)
 }
 
 /// The frame of the pair `n` at its prefill in the band -5: an arrival of
 /// a band that the first queue of [`full_at_two_pairs`] holds.
-fn arrival(n: u8) -> proto::DecideRequest {
+pub(super) fn arrival(n: u8) -> proto::DecideRequest {
     let mut frame = pair_frame(n, false);
     frame.facts.as_mut().expect("the frame's facts").priority = -5;
     frame
@@ -118,7 +128,7 @@ fn an_arrival_names_a_pair_once_by_the_send_heard_of_it() {
 
 /// A pair that its host gives up between its two sends says two words:
 /// its prefill ends cancelled, and its decode is released as abandoned.
-/// The first leaves the decode issued, and moves nothing. The second is
+/// The first leaves only the decode counted on the list. The second is
 /// the pair's last word. The pair is counted as put out there, once, and
 /// its room goes to the arrival's ticket in that call. The prefill's send
 /// ended a word before, and stood in its worker's sums since: the last
@@ -245,48 +255,156 @@ fn a_pair_given_up_a_side_at_a_time_hands_its_room_on_at_its_last_word() {
     );
 }
 
-/// A chosen decode whose first dispatch names no target sends nothing, and its booking ends.
-/// Its next dispatch names one: the counts take that send, and the pair holds a decode's room
-/// again. Two pairs of chosen decodes fill the decodes, the newer sent so. The arrival names it.
-#[test]
-fn a_chosen_decode_sent_behind_a_dispatch_that_named_no_target_is_credited_its_send() {
-    let bed = full_at_two_decodes();
-    let store = &bed.0;
-    let hand = open(store, GATEWAY);
-    let session = session_of(store, GATEWAY);
-    let [(older, _), (newer, _)] = two_sent(&bed, &hand, true);
-    send(&bed, &hand, &older, proto::Side::Decode);
-    let nowhere = sent(&newer, proto::Side::Decode, 5);
-    lifecycle::dispatched(store, &hand, &nowhere, Instant::now()).expect("the frame reads");
-    send(&bed, &hand, &newer, proto::Side::Decode);
-
-    let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
-    assert_eq!(
-        session.take_named(),
-        [newer.id.0],
-        "the counts hold its decode"
-    );
+fn call_decode((store, objects): &Bed, lease: LeaseId, tokens: u32) -> DecodeIssue {
+    let mut call = at_call(2, lease, WireModes::NONE, None);
+    let facts = call.facts.as_mut().expect("the frame's facts");
+    facts.priority = -100;
+    facts.prompt_tokens = tokens;
+    call.holds_requests = true;
+    let (_, issued) = leased_call(store, objects, call, Instant::now());
+    let (side, issue) = issued.expect("the call issues the side");
+    assert_eq!(side.tokens, tokens);
+    issue
 }
 
-/// A decode issued with its prefill is counted at that issue. Its dispatch that names no target
-/// counts nothing more and leaves that count: the pair still holds a decode's room. Two pairs
-/// fill the decodes by their issues, the newer sent so. The arrival names it.
-#[test]
-fn an_issued_decode_whose_dispatch_named_no_target_is_credited_its_issue() {
-    let bed = full_at_two_decodes();
-    let store = &bed.0;
-    let hand = open(store, GATEWAY);
-    let session = session_of(store, GATEWAY);
-    let [_, (newer, _)] = two_sent(&bed, &hand, false);
-    let nowhere = sent(&newer, proto::Side::Decode, 5);
-    lifecycle::dispatched(store, &hand, &nowhere, Instant::now()).expect("the frame reads");
+/// A word or a call of a pair's decode side.
+#[derive(Clone, Copy, Debug)]
+enum Decodes {
+    /// A dispatch under an index its pick holds no target at.
+    Nowhere,
+    /// A dispatch to the pick's first target.
+    Sent,
+    /// A decode call that issues the side.
+    Called,
+    TakenBack,
+    Late,
+}
 
-    let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
-    assert_eq!(
-        session.take_named(),
-        [newer.id.0],
-        "the counts hold its issue"
-    );
+#[test]
+fn a_listed_pair_holds_the_decodes_while_the_counts_hold_its_decode() {
+    use Decodes::{Called, Late, Nowhere, Sent, TakenBack};
+    // Whether the decode is issued with its prefill, its side's words, whether the counts hold it.
+    let rows: [(bool, &[Decodes], bool); 16] = [
+        (true, &[], true),
+        (true, &[Sent], true),
+        (true, &[Nowhere], true),
+        (false, &[], true),
+        (false, &[Sent], true),
+        (false, &[Nowhere], false),
+        (false, &[Nowhere, Sent], true),
+        (false, &[Nowhere, Called], true),
+        (false, &[Called], true),
+        (false, &[Called, Sent], true),
+        (false, &[Called, Nowhere], true),
+        (false, &[Called, TakenBack], false),
+        (false, &[Nowhere, Called, TakenBack], false),
+        (false, &[Nowhere, Called, Late], false),
+        (false, &[Called, TakenBack, Sent], true),
+        (false, &[Called, Late, Called], true),
+    ];
+    for (issued, words, held) in rows {
+        let bed = one_each_full_at([4, 1]);
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+        let [(older, _), (newer, _)] = two_sent(&bed, &hand, !issued);
+        send(&bed, &hand, &older, proto::Side::Decode);
+        let mut issue = None;
+        for word in words {
+            match word {
+                Nowhere => {
+                    let frame = sent(&newer, proto::Side::Decode, 5);
+                    let read = lifecycle::dispatched(store, &hand, &frame, Instant::now());
+                    read.expect("the frame reads");
+                }
+                Sent => send(&bed, &hand, &newer, proto::Side::Decode),
+                Called => issue = Some(call_decode(&bed, newer.id, newer.tokens)),
+                TakenBack => {
+                    assert!(store.take_back_decode(GATEWAY, newer.id, ReleaseReason::Abandoned));
+                    pass(store);
+                }
+                Late => {
+                    let issue = issue.take().expect("a call to undo");
+                    assert!(store.unissue_decode(
+                        GATEWAY,
+                        newer.id,
+                        issue,
+                        ReleaseReason::LateDecision
+                    ));
+                    pass(store);
+                }
+            }
+        }
+
+        let decodes = if held { 2.0 } else { 1.0 };
+        assert_eq!(booked_on(store).0, [2.0, decodes], "{issued} {words:?}");
+        let (next, victim) = if held {
+            (3, newer)
+        } else {
+            let _unsent = pair_of(&bed, 3, false);
+            (4, older)
+        };
+        let _ticket = ticket_of(&pair_answered(&bed, arrival(next), false));
+        assert_eq!(session.take_named(), [victim.id.0], "{issued} {words:?}");
+    }
+}
+
+#[test]
+fn a_counted_decode_frees_the_tokens_of_its_call_before_and_after_dispatch() {
+    for dispatched in [false, true] {
+        let document = PolicySpec::pair_presets(TURNS, TURNS).expect("the pair");
+        let limits = serde_json::json!({
+            "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 256, "metrics": [{ "name": "sent.tokens" }] }],
+        });
+        let bed = one_each_bed(granting(document, limits, true));
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+        let (pair, _) = pair_of(&bed, 1, true);
+        assert_eq!(pair.tokens, 0);
+        send(&bed, &hand, &pair, proto::Side::Prefill);
+        let _issue = call_decode(&bed, pair.id, 512);
+        if dispatched {
+            send(&bed, &hand, &pair, proto::Side::Decode);
+        }
+        pass(store);
+        assert_eq!(booked_on(store).0, [1.0, 512.0]);
+        let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+        assert_eq!(session.take_named(), [pair.id.0], "dispatched {dispatched}");
+    }
+}
+
+#[test]
+fn a_pair_whose_prefill_ended_can_free_only_decode_room() {
+    for (prefills, sent_first) in [(true, true), (false, true), (true, false), (false, false)] {
+        let bed = full_at(if prefills { [1, 4] } else { [4, 1] });
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+        let (older, _) = pair_of(&bed, 1, false);
+        send(&bed, &hand, &older, proto::Side::Prefill);
+        let (newer, _) = pair_of(&bed, 2, false);
+        if sent_first {
+            send(&bed, &hand, &newer, proto::Side::Prefill);
+        }
+        completed(store, &hand, &prefill_ended(&newer)).expect("the prefill ends");
+        if !sent_first {
+            send(&bed, &hand, &newer, proto::Side::Decode);
+        }
+        pass(store);
+        assert_eq!(booked_on(store).0, [1.0, 2.0]);
+        let answer = pair_answered(&bed, arrival(3), false);
+        let case = format!("prefills {prefills}, sent first {sent_first}");
+        if prefills {
+            // The ended prefill's worker has room again: nobody is put out.
+            assert!(matches!(answer, Decision::Pick(_)), "{case}: {answer:?}");
+            assert!(session.take_named().is_empty(), "{case}");
+        } else {
+            let _ticket = ticket_of(&answer);
+            assert_eq!(session.take_named(), [newer.id.0], "{case}");
+        }
+    }
 }
 
 /// The last word of a pair that was put out restates its decode's worker
