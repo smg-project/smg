@@ -20,12 +20,15 @@
 use std::fmt;
 
 use super::{profile_index, Binding, Engine, Marks, PairSide, Plan, Profile};
-#[cfg(feature = "in-process")]
-use crate::engine::view::{Session, WorkerId};
 use crate::{
     document::spec::{Assignment, Needs},
     engine::view::Phase,
     stages::filters::RowTests,
+};
+#[cfg(feature = "in-process")]
+use crate::{
+    engine::view::{Session, WorkerId},
+    tracking::lease::EventSet,
 };
 
 /// A profile whose whole decision is one pick of its picker
@@ -362,17 +365,18 @@ impl Engine {
             return None;
         };
         let by = self.own_picker(place.index)?;
-        let at = self.mask_place(self.labels_at(place.at));
+        let (mask, charged) = self.labelled_mask(place.at, way)?;
+        Some((AloneProfile(place.index), mask, by, charged))
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(super) fn labelled_mask(&self, at: u32, way: InTheWay) -> Option<(u8, bool)> {
+        let mask = self.mask_place(self.labels_at(at));
         let charged = matches!(way, InTheWay::Admission);
-        if charged && self.trues_at(place.at) {
+        if charged && self.trues_at(at) {
             return None;
         }
-        Some((
-            AloneProfile(place.index),
-            u8::try_from(at).ok()?,
-            by,
-            charged,
-        ))
+        Some((u8::try_from(mask).ok()?, charged))
     }
 
     /// The profile of the place of `model` and `phase` where nothing but
@@ -573,6 +577,40 @@ impl Engine {
             | OnePick::Unread(_) => false,
         });
         fits && alone
+    }
+
+    /// Counting sends excludes `Place` and `Key`, and a place decided by one pick excludes `Drawn`.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn asks_owing_first(&self, names_target: bool) -> bool {
+        !names_target && self.owes_sends_unadmitted() && self.singles_alone_or_made()
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn leases_or_samples(&self) -> bool {
+        self.hears_untrued().intersects(EventSet::LEASE) || self.explain_sample() != 0
+    }
+
+    /// Neither shortcut hashes a prompt for an estimate, builds a header list or names a routing key.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn pick_or_draw_by_request(&self, headers: bool, key_source: bool) -> (bool, bool) {
+        if headers || key_source || self.matches_by_estimate() {
+            return (false, false);
+        }
+        let pick = !self.leases_or_samples() && self.singles_alone_by_request();
+        let draw = self.owes_sends_alone()
+            && self.singles_drawn_by_request()
+            && !self.needs_for_phase(Phase::Single).affinity;
+        (pick, draw)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn asks_draw_first(
+        &self,
+        owes_sends_alone: bool,
+        key_source: bool,
+        by_request: bool,
+    ) -> bool {
+        owes_sends_alone && !key_source && (self.singles_drawn() || by_request)
     }
 
     /// Whether one pick decides a single place the document names among
@@ -1106,7 +1144,7 @@ impl Engine {
     /// by the binding's word ([`Self::shadow_at`]), a pair's by the side of
     /// the place's phase ([`Self::shadows_side`]). One read under a
     /// document that names no shadow.
-    fn shadowed(&self, place: Named<'_>) -> bool {
+    pub(super) fn shadowed(&self, place: Named<'_>) -> bool {
         match (place.binding.plan, place.phase) {
             (Plan::Single, _) => self.shadow_at(place.at).is_some(),
             (_, Phase::Prefill) => self.shadows_side(place.at, PairSide::Prefill),

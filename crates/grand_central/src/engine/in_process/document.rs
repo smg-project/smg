@@ -467,7 +467,7 @@ impl InForce {
             && !any_shadow
             && !samples
             && !hears.contains(EventKind::Issued);
-        let leases_or_samples = hears.intersects(EventSet::LEASE) || samples;
+        let leases_or_samples = engine.leases_or_samples();
         let owes_sends_alone = engine.owes_sends_alone();
         // One row a profile: its label, and what a leased placement it
         // decided is told. The document's word on an end is every row's.

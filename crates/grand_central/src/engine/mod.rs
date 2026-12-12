@@ -119,3 +119,16 @@ pub use view::{
     TEXT_BYTES_PER_TOKEN,
 };
 pub use warm_up::{WarmUpRule, WarmUpState};
+
+#[cfg(feature = "in-process")]
+impl crate::document::AppliedSpec {
+    /// [`Engine::worker_reads`] with this gateway spec's headers and routing key sources.
+    #[must_use]
+    pub fn worker_reads(&self) -> WorkerReads {
+        self.engine().worker_reads_for_view(
+            self.view_headers().next().is_some(),
+            self.names_key_source(),
+            self.names_target(),
+        )
+    }
+}

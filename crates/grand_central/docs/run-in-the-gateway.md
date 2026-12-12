@@ -127,9 +127,16 @@ The first line and exit 0 mean that a start of the same command line would take 
 Where a start would refuse the spec, the check prints the start's own `Error:` line, and the exit is 1.
 A line that the command line itself refuses exits 2, as at a start.
 
-The rows behind the first line say what a request reads of its workers: one row for each profile at each place that a binding names it for.
-Over a long list a request that reads every worker costs the most.
-A row that says `every worker` names the stage that causes the pass, the method that the stage answers by, and what would spare the pass.
+The rows after the first line say what a request reads under each profile at each place a binding names it for.
+A row describes an unpinned request on the host's lists and leaves out the admission check.
+For example, a binding may let a request without a session key draw two workers and require every worker for a new key.
+
+Only a single request can skip the pass by walking a hash ring.
+A pair needs both sides to draw, and a shadow anywhere in the spec rules that out.
+Under `epd`, a request with encode items reads all three lists, even when a request without items can draw.
+Prepared input can group items into chunks and place each chunk by its first item.
+
+When a stage requires a pass over every worker, the row names the stage, its method and what would spare the pass.
 [What a stage costs](extending.md#what-a-stage-costs) explains those methods and counts a pass.
 
 Two things have no row: a profile that a binding names as its shadow or its canary alone, and a request of another phase that a `single` binding decides.

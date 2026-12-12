@@ -533,9 +533,16 @@ One stage that keeps the default gives up, for its whole profile, what the table
 | `Filter::row_wise` | It keeps or drops a row by that row alone, and answers the same however often it is asked. | That pass, and the pass under a hash ring that places a keyed request by itself. |
 | `Picker::takes_best` | It compares every row it is handed and takes the best scores among them, in their order. It draws between equal scores alone. | The pass where `consistent-hash` is the profile's one scorer. Under any other scorer its profile reads every worker. |
 
-The engine says which stage costs a profile its pass: `Engine::worker_reads` prints one row for each profile at each place that a binding names it for.
+`Engine::worker_reads` returns a row for each profile at each place a binding names it for.
+The engine alone assumes no view headers or routing key sources.
+With the `in-process` feature, call `AppliedSpec::worker_reads` to include them.
+They can change which picks the gateway tries first.
+
 A gateway prints those rows under [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start).
-A row that says `every worker` names the stage, the method that it answers by, and what would spare the pass.
+When a stage requires a pass over every worker, the row names the stage, its method and what would spare the pass.
+A binding can also require the pass.
+Only a single binding without labels or a shadow can walk the hash ring to skip that pass.
+
 A row of a draw says where a scorer that reads who holds a request's prefix scores the workers drawn alone.
 A plugin's stage keeps each default.
 

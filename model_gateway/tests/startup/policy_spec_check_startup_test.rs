@@ -104,9 +104,7 @@ fn held_port() -> io::Result<(TcpListener, String)> {
     Ok((held, port.to_string()))
 }
 
-/// The rows behind the first line of a check that passed, which says so of
-/// the spec at `path`: the heading of what a request reads of its workers,
-/// then one row for each profile at each place.
+/// The pass line stays first so its existing readers can still use it.
 fn rows_behind_the_pass<'a>(stdout: &'a str, path: &str) -> Vec<&'a str> {
     let passes = format!("Grand Central: the policy spec {path} passes this gateway's checks");
     let mut lines = stdout.lines();
@@ -125,10 +123,6 @@ fn is_the_starts_refusal(stderr: &str) -> bool {
     one_line && stderr.starts_with("Error: ") && stderr.contains("Grand Central:")
 }
 
-/// A spec that passes is one line, then what a request reads of its
-/// workers under each profile, as the engine words it: one pick under the
-/// preset's rotation, and every worker under `best`, with the stage that
-/// causes the pass and what would spare it.
 #[test]
 fn a_spec_that_a_start_would_take_is_its_line_its_rows_and_a_zero_exit() {
     const TURNS: &str = "- round_robin, single: one pick of the picker `round-robin`, with no \
@@ -158,6 +152,58 @@ fn a_spec_that_a_start_would_take_is_its_line_its_rows_and_a_zero_exit() {
         assert_eq!(text(&answer.stderr), "");
         let said = text(&answer.stdout);
         assert_eq!(rows_behind_the_pass(&said, path), [row]);
+    }
+}
+
+#[test]
+fn the_check_uses_the_specs_target_source_for_a_charged_pick() {
+    let turns = PolicySpec::preset("round_robin").expect("a preset");
+    let profile = &turns.profiles["round_robin"];
+    let target = PolicySpec::preset("consistent_hashing").expect("a preset");
+    let (_held, port) = held_port().expect("a held port");
+    for (view, expected) in [
+        (
+            turns.view,
+            "the workers that the picker `round-robin` draws",
+        ),
+        (target.view, "one pick of the picker `round-robin`"),
+    ] {
+        let spec = serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "view": view,
+            "profiles": { "free": profile, "limited": profile },
+            "admissions": {
+                "capped": { "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }] },
+                "busy": {
+                    "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }],
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 2 },
+                        "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }]
+                    }
+                }
+            },
+            "bindings": [
+                { "match": { "model": "free" }, "profile": "free" },
+                { "match": { "model": "plain" }, "profile": "limited", "admission": "capped" },
+                { "match": { "model": "*" }, "profile": "free", "admission": "busy" }
+            ]
+        });
+        let file = file_of(&spec.to_string()).expect("a spec file");
+        let path = file.path().to_str().expect("a UTF-8 path");
+        let more = ["--port", &port, "--check-policy-spec"];
+        let answer = run(&line(path, &more)).expect("the binary runs");
+        assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
+        let stdout = text(&answer.stdout);
+        let rows = rows_behind_the_pass(&stdout, path);
+        let mut charged = rows
+            .iter()
+            .filter_map(|row| row.strip_prefix("- limited, single: "));
+        assert!(
+            charged.next().is_some_and(|row| row.starts_with(expected)),
+            "{stdout}"
+        );
+        assert!(charged.next().is_none(), "{stdout}");
     }
 }
 

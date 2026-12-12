@@ -1468,13 +1468,6 @@ impl Profile {
             .chain(self.picker.scope())
     }
 
-    /// Whether any stage may refuse a request by a report of leases
-    /// ([`Filter::refuses_by_reports`]): the first that may is named where
-    /// the engine says what its profiles read ([`Self::by_reports`]).
-    fn refuses_by_reports(&self) -> bool {
-        self.by_reports().is_some()
-    }
-
     /// Whether a scorer of this profile places a request by the routing
     /// value's own text on a ring ([`Scorer::places_by_key_text`]): the
     /// hash ring keyed by no prefix. The spec's target source holds a
@@ -5556,14 +5549,8 @@ fn open_held(
     false
 }
 
-/// Whether a profile's single-plan decision may draw first ([`run_drawn`]):
-/// its picker draws first and every other stage answers row by row. A
-/// scorer that weighs every holder ([`Scorer::weighs_every_holder`]) is
-/// handed them behind a draw the rows named join
-/// ([`Picker::joined_by_named`]) and behind no other: under any other
-/// picker its profile does not draw. The first stage that keeps such a
-/// picker off its draw is named where the engine says what its profiles
-/// read ([`Profile::off_the_draw`]): this word is that there is none.
+/// A draw needs row-wise filters and scorers. Only a draw that the host's
+/// list joins can serve a scorer that weighs every holder.
 fn draws_first(profile: &Profile) -> bool {
     profile.picker.draws_first() && profile.off_the_draw().is_none()
 }
@@ -8543,16 +8530,13 @@ impl Marks {
             [stage] => stage.weight > 0.0 && stage.sole_share().is_finite() && stage.scorer.owns(),
             _ => false,
         };
-        // Every filter answers row by row and the picker takes the best
-        // scores: no stage keeps the scorer from placing alone
-        // ([`Profile::off_the_ring`]).
-        let unkept = profile.off_the_ring().is_none();
-        let owns = if (scoped | by_assignment) == 0 && alone && unkept {
+        let ring_allowed = profile.off_the_ring().is_none();
+        let owns = if (scoped | by_assignment) == 0 && alone && ring_allowed {
             Self::OWNS
         } else {
             0
         };
-        let by_reports = if profile.refuses_by_reports() {
+        let by_reports = if profile.by_reports().is_some() {
             Self::BY_REPORTS
         } else {
             0
@@ -13443,7 +13427,7 @@ impl Engine {
         if !drawn.claims && self.set_turns[at] {
             return RetryDraw::Turns(drawn);
         }
-        let sized = rows >= self.written_from.get(at).copied().unwrap_or(usize::MAX);
+        let sized = rows >= self.draw_from(at);
         RetryDraw::Draws(sized.then_some(drawn))
     }
 
@@ -13473,6 +13457,21 @@ impl Engine {
         turn_at_rest(self, drawn.index, facts, pool, fixed, unread)
     }
 
+    #[cfg(feature = "in-process")]
+    #[inline]
+    fn draw_from(&self, at: usize) -> usize {
+        self.written_from.get(at).copied().unwrap_or(usize::MAX)
+    }
+
+    // A delegated turn can claim a new key if the folded filters agree with the whole pass.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    fn draws_new_key(&self, entry: &Entry, at: usize) -> bool {
+        self.marks[at].turns()
+            && entry.placing == Assignment::Delegate
+            && self.row_tests[at].is_some()
+    }
+
     /// The body of [`Self::drawn_for`], and of [`Self::drawn_by_request`]
     /// under `ASKED`: there the canary of the binding this lookup finds is
     /// asked of the request, last, and a request it takes is no draw. The
@@ -13491,7 +13490,7 @@ impl Engine {
         }
         let (entry, index, _) = self.resolve_lent(facts)?;
         let at = usize::from(index);
-        if rows < self.written_from.get(at).copied().unwrap_or(usize::MAX) {
+        if rows < self.draw_from(at) {
             return None;
         }
         let marks = self.marks[at];
@@ -13516,17 +13515,8 @@ impl Engine {
         if !draws {
             return None;
         }
-        // Under a rule that leaves a key with no pin to the profile, the
-        // whole decision places such a key by the list's own turn behind
-        // its pass ([`Self::pool_turn`]): that turn is this draw. Held to
-        // a profile whose filters fold into one test of a row, which says
-        // of a row what the pass says of it. The key is asked about last:
-        // a request with none pays the tests it paid before.
-        if keyed
-            && !(marks.turns()
-                && entry.placing == Assignment::Delegate
-                && self.row_tests[at].is_some())
-        {
+        // Ask last so a keyless request pays only the ordinary draw tests.
+        if keyed && !self.draws_new_key(entry, at) {
             return None;
         }
         // The draw is the binding's own profile's: a request its canary

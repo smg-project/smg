@@ -2269,14 +2269,11 @@ fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
 /// reads no secret, and nothing is started. A refusal of it is a failing
 /// exit with its sentence on stderr; every other failure is the error return.
 ///
-/// `--check-policy-spec` is answered behind the secrets' sources and ahead
-/// of the banner. The configuration is built as a start builds it, which
-/// reads the spec's file, and the spec is checked as a start checks it
-/// ([`server::policy_spec_checked`]). A spec that passes is one line on
-/// stdout and its answer's rows. A refusal is the error return, a start's own.
-/// A warning that a start logs in that check is a `WARNING:` row on
-/// stderr ([`warning_rows`]): its subscriber stands from that call to the
-/// answer, and the configuration's build runs ahead of it.
+/// `--check-policy-spec` uses the same configuration and spec checks as a
+/// start, after resolving secrets and before the banner. A refusal returns
+/// the same error. On success the pass line precedes the worker rows on
+/// stdout. Install [`warning_rows`] after configuration so only warnings
+/// from the spec check appear as `WARNING:` rows on stderr.
 #[expect(
     clippy::print_stdout,
     reason = "the answers of the version flags and of the two policy spec switches"

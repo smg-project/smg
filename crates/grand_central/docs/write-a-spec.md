@@ -235,7 +235,7 @@ Check a spec in the program that will run it, because each program supports a di
   The gateway accepts that print unchanged as a spec file.
 
 The gateway's check also says what a request reads of its workers under each profile of a spec that passes.
-Where a profile reads every worker for each request, its row names the stage that causes it.
+If a request reads every worker, look for the stage, binding or request condition that requires the pass.
 
 A refusal gives the reason, and usually the place of the fault.
 The place is a field's path, a binding's number or a profile's name.
