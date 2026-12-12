@@ -60,6 +60,8 @@ use crate::{
 
 /// RFC 5280 `id-ce-subjectAltName` (`2.5.29.17`) DER OID value bytes.
 const SAN_OID_BYTES: &[u8] = &[0x55, 0x1D, 0x11];
+const DNS_NAME: u8 = 0x82;
+const URI: u8 = 0x86;
 
 /// One Gateway API `BackendTLSPolicy` `SubjectAltName` requirement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -562,7 +564,7 @@ pub(crate) fn validate_pem_framing(pem: &[u8]) -> Result<(), &'static str> {
 /// raw DER contents of the `[3] EXPLICIT` extensions SEQUENCE when present.
 ///
 /// Shared by intermediate client-chain validation (which checks TBSCertificate
-/// shape without webpki's end-entity extension restrictions) and URI SAN
+/// shape without webpki's end-entity extension restrictions) and SAN
 /// extraction so both enforce identical version/tag ordering rules:
 /// - outer Certificate SEQUENCE containing TBS SEQUENCE, signatureAlgorithm
 ///   SEQUENCE, and non-empty signatureValue BIT STRING with no trailing bytes;
@@ -873,18 +875,16 @@ impl ServerCertVerifier for BackendServerCertVerifier {
             // Pre-extract URI SANs whenever any URI entry is configured so a
             // malformed SAN extension always fails closed identically,
             // regardless of the order of entries in `subject_alt_names`.
-            let extracted_uris =
-                if self
-                    .subject_alt_names
-                    .iter()
-                    .any(|san| matches!(san, CompiledSan::Uri(_)))
-                {
-                    Some(extract_uri_sans(end_entity.as_ref()).map_err(|()| {
-                        RustlsError::InvalidCertificate(CertificateError::BadEncoding)
-                    })?)
-                } else {
-                    None
-                };
+            let uris = if self
+                .subject_alt_names
+                .iter()
+                .any(|san| matches!(san, CompiledSan::Uri(_)))
+            {
+                text_sans(end_entity, URI)
+                    .map_err(|()| RustlsError::InvalidCertificate(CertificateError::BadEncoding))?
+            } else {
+                Vec::new()
+            };
 
             for san in &self.subject_alt_names {
                 match san {
@@ -894,9 +894,7 @@ impl ServerCertVerifier for BackendServerCertVerifier {
                         }
                     }
                     CompiledSan::Uri(expected_uri) => {
-                        if extracted_uris.as_deref().is_some_and(|uris| {
-                            uris.iter().any(|candidate| *candidate == expected_uri)
-                        }) {
+                        if uris.contains(&expected_uri.as_str()) {
                             return Ok(ServerCertVerified::assertion());
                         }
                     }
@@ -942,15 +940,17 @@ impl ServerCertVerifier for BackendServerCertVerifier {
     }
 }
 
-/// Extract RFC 5280 `uniformResourceIdentifier` (`[6] IMPLICIT IA5String`)
-/// entries from the `SubjectAlternativeName` extension (OID `2.5.29.17`) of a
-/// DER-encoded X.509 certificate.
-fn extract_uri_sans(cert_der: &[u8]) -> Result<Vec<&str>, ()> {
+/// Checks a verified certificate for a byte-for-byte `dNSName` subject alternative name.
+pub fn has_exact_dns_name(cert: &CertificateDer<'_>, name: &str) -> bool {
+    text_sans(cert, DNS_NAME).is_ok_and(|names| names.contains(&name))
+}
+
+fn text_sans(cert_der: &[u8], kind: u8) -> Result<Vec<&str>, ()> {
     let Some(mut exts) = tbs_extensions(cert_der)? else {
         return Ok(Vec::new());
     };
 
-    let mut uris = Vec::new();
+    let mut entries = Vec::new();
     let mut saw_san_ext = false;
     while !exts.is_empty() {
         let (ext_body, rest) = expect_der_tag(exts, 0x30)?;
@@ -981,16 +981,15 @@ fn extract_uri_sans(cert_der: &[u8]) -> Result<Vec<&str>, ()> {
         while !names.is_empty() {
             let (tag, body, rest) = parse_der_tlv(names)?;
             names = rest;
-            if tag == 0x86 {
+            if tag == kind {
                 if !body.is_ascii() || body.contains(&0) {
                     return Err(());
                 }
-                let uri = std::str::from_utf8(body).map_err(|_| ())?;
-                uris.push(uri);
+                entries.push(std::str::from_utf8(body).map_err(|_| ())?);
             }
         }
     }
-    Ok(uris)
+    Ok(entries)
 }
 
 fn expect_der_tag(input: &[u8], expected: u8) -> Result<(&[u8], &[u8]), ()> {
@@ -2211,7 +2210,7 @@ mod tests {
     fn san_allowlist_order_does_not_change_malformed_uri_san_outcome() {
         let pki = TestPki::new("order-ca");
         // Issue a chain-valid leaf with a matching DNS SAN and a non-ASCII URI
-        // SAN (which violates IA5String and makes `extract_uri_sans` fail).
+        // SAN (which violates IA5String and makes `text_sans` fail).
         let (chain, _key) = pki.issue_server_cert(
             "llm.internal",
             &["llm.internal"],
