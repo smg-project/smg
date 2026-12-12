@@ -293,7 +293,7 @@ impl Room for Pool {
         self.sought.get()
     }
 
-    fn took_turn(&self, _: Part, _: u8, band: i32, _: u64) {
+    fn took_turn(&self, _: Part, _: u8, band: i32, _: Carried) {
         self.turns.borrow_mut().push(band);
     }
 

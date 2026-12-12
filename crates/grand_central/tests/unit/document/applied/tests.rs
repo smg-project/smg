@@ -1564,7 +1564,7 @@ fn a_generation_stores_its_limits_word_where_it_is_made() {
 fn the_applied_document_says_its_bindings_overload_switch_as_one_word() {
     let said = |first: &str, second: &str| {
         AppliedSpec::validate(&doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"filter":["not-overloaded"],"pick":"best"}}}},"bindings":[
                 {{"match":{{"model":"chat/*"}},"profile":"p"{first}}},
                 {{"profile":"p"{second}}}]}}"#
         )))
@@ -1614,7 +1614,7 @@ fn the_first_binding_that_differs_on_the_overload_switch_is_handed_by_its_place(
         });
         let bindings: Vec<_> = bindings.collect();
         doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},"bindings":[{}]}}"#,
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"filter":["not-overloaded"],"pick":"best"}}}},"bindings":[{}]}}"#,
             bindings.join(",")
         ))
     };

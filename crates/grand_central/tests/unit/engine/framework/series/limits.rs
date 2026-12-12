@@ -25,7 +25,7 @@ fn counted(
     counters: usize,
 ) -> Counts {
     let sum = |by_amount: [u64; 2]| by_amount.iter().sum();
-    let wide = |[requests, tokens]: [u64; 2]| [requests, tokens, 0, 0, 0];
+    let wide = |[requests, tokens]: [u64; 2]| [requests, tokens, 0, 0, 0, 0];
     let [no_tenant, past_bound] = uncounted;
     let [of_requests, of_tokens] = states;
     Counts {
@@ -38,7 +38,7 @@ fn counted(
         ],
         refused: wide(refused),
         would_refuse: wide(would_refuse),
-        states: [of_requests, of_tokens, false, false, false],
+        states: [of_requests, of_tokens, false, false, false, false],
         counters,
         told: None,
     }
@@ -108,10 +108,10 @@ smg_policy_admission_rate_limit_counters{admission="batch",rate_limit="1"} 65536
 #[test]
 fn a_limit_by_kind_has_a_row_for_each_amount_and_a_row_of_tokens_for_each_kind() {
     let by_kind = Counts {
-        results: [7, 6, 0, 0, 0],
-        refused: [1, 0, 2, 3, 0],
-        would_refuse: [0; 5],
-        states: [true, false, true, true, false],
+        results: [7, 10, 0, 0, 0],
+        refused: [1, 0, 2, 3, 0, 4],
+        would_refuse: [0; 6],
+        states: [true, false, true, true, false, true],
         counters: 1,
         told: Some([300, 5_000, 20]),
     };
@@ -123,9 +123,11 @@ smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",r
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="refused",amount="requests"} 1
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="refused",amount="output_tokens"} 2
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="refused",amount="uncached_tokens"} 3
+smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="refused",amount="input_tokens"} 4
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="would-refuse",amount="requests"} 0
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="would-refuse",amount="output_tokens"} 0
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="would-refuse",amount="uncached_tokens"} 0
+smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="would-refuse",amount="input_tokens"} 0
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="no-tenant"} 0
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="0",result="past-bound"} 0
 smg_policy_admission_rate_limit_requests_total{admission="chat",rate_limit="1",result="passed"} 4

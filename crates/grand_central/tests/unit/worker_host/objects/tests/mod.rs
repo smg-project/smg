@@ -645,6 +645,81 @@ fn a_lent_worker_says_its_rows_revision_while_its_object_stands_for_the_row() {
     }
 }
 
+/// The holder keeps the ring it laid last under a model's name, the
+/// latest lay first, for [`RINGS_KEPT`] names: one name more, and the
+/// earliest lay falls out. An ask that finds a ring laid keeps nothing
+/// again. A name's next generation lays its ring over the kept one, and
+/// that ring takes the kept one's place.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_holder_keeps_the_last_ring_of_a_few_models() {
+    use std::ptr;
+
+    let replica = Replica::new();
+    let serving = |name: &str, url: &str| WorkerFacts {
+        models: vec![name.to_string()],
+        ..facts(url, 1)
+    };
+    let ring_of = |name: &str| {
+        let generation = replica.objects.registry().model_generation(name);
+        let generation = generation.expect("the model's generation");
+        let ring: *const MembersRing = replica.objects.ring(&generation, name);
+        let again: *const MembersRing = replica.objects.ring(&generation, name);
+        assert!(ptr::eq(ring, again), "{name}: laid once a generation");
+        ring
+    };
+    let kept = || -> Vec<(String, *const MembersRing)> {
+        let rings = replica.objects.rings.lock();
+        let kept = rings.iter();
+        kept.map(|(name, ring)| (name.to_string(), Arc::as_ptr(ring)))
+            .collect()
+    };
+    let names: Vec<String> = (0..=RINGS_KEPT).map(|at| format!("m{at}")).collect();
+    for (at, name) in names.iter().enumerate() {
+        replica.write(serving(name, &format!("http://w{at}:8000")));
+        let ring = ring_of(name);
+        let kept = kept();
+        assert_eq!(kept.len(), (at + 1).min(RINGS_KEPT), "{name}");
+        assert_eq!(kept.first(), Some(&(name.clone(), ring)), "{name}");
+    }
+    let (first, last) = (&names[0], &names[RINGS_KEPT]);
+    assert!(kept().iter().all(|(name, _)| name != first));
+
+    replica.write(serving(last, "http://joined:8000"));
+    let next = ring_of(last);
+    let kept = kept();
+    assert_eq!(kept.len(), RINGS_KEPT);
+    assert_eq!(kept.first(), Some(&(last.clone(), next)));
+    assert_eq!(kept.iter().filter(|(name, _)| name == last).count(), 1);
+}
+
+/// An alias and its model keep one ring: the holder keeps a ring under the
+/// name the registry finds the generation by, whichever name a request
+/// states.
+#[cfg(feature = "in-process")]
+#[test]
+fn an_alias_and_its_model_keep_one_ring() {
+    use smg_worker::{test_support::worker_with_model_aliases, worker::WorkerType};
+
+    let replica = Replica::new();
+    let registry = replica.objects.registry();
+    let kept = || -> Vec<String> {
+        let rings = replica.objects.rings.lock();
+        rings.iter().map(|(name, _)| name.to_string()).collect()
+    };
+    let lay = |stated: &str| {
+        let generation = registry.model_generation(stated);
+        let generation = generation.expect("the model's generation");
+        replica.objects.ring(&generation, stated);
+    };
+    for (url, stated) in [("http://w0:8000", "alias"), ("http://w1:8000", "m")] {
+        let worker = worker_with_model_aliases(url, "m", &["alias"], WorkerType::Regular);
+        registry.register(worker);
+        lay(stated);
+        assert_eq!(kept(), ["m"], "{stated}: one ring, under the model's name");
+    }
+}
+
 /// One batch of `sequence` that stores a chain of blocks from the root,
 /// one for each of `contents`, written through `row`'s lane at rank 0
 /// as the body of an admitted batch writes it. A block is named by its

@@ -45,6 +45,29 @@ fn the_committed_schema_matches_the_spec_types() {
     );
 }
 
+/// A load limit's `limit` takes `load.max_running` and a number from 1e-12 to 1e12; the capacity of
+/// `has-room` takes no `load.max_running`.
+#[test]
+fn the_committed_schema_admits_the_running_window_as_a_load_limits_limit() {
+    let committed = fs::read_to_string(schema_path()).expect("the committed schema");
+    let schema: Value = serde_json::from_str(&committed).expect("a JSON schema");
+    let defs = &schema["$defs"];
+    let load_limit = &defs["AdmissionLoadLimit"];
+    assert_eq!(
+        load_limit["properties"]["limit"]["anyOf"],
+        serde_json::json!([
+            { "$ref": "#/$defs/Capacity", "minimum": 1e-12, "maximum": 1e12 },
+            { "const": "load.max_running" }
+        ])
+    );
+    assert_eq!(
+        load_limit["required"],
+        serde_json::json!(["limit", "metrics"])
+    );
+    let capacity = defs["Capacity"].to_string();
+    assert!(!capacity.contains("load.max_running"), "{capacity}");
+}
+
 #[test]
 fn the_committed_schema_admits_least_cost_with_terms_and_a_margin() {
     let committed = fs::read_to_string(schema_path()).expect("the committed schema");
@@ -457,19 +480,33 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     assert_eq!(defs["AdmissionScheduler"].get("required"), None);
     assert_eq!(defs["AdmissionQueue"].get("required"), None);
     assert_eq!(defs["AdmissionRateLimit"].get("required"), None);
-    assert_eq!(field("Admission", "load_limits")["maxItems"], 4);
+    // A role that is written lists one load limit at least, and four at the most.
+    let load_limits = field("Admission", "load_limits");
+    let roles = serde_json::json!(["single", "prefill", "decode", "encode"]);
+    assert_eq!(load_limits["propertyNames"]["enum"], roles);
+    assert_eq!(load_limits["additionalProperties"]["minItems"], 1);
+    assert_eq!(load_limits["additionalProperties"]["maxItems"], 4);
     assert_eq!(field("Admission", "rate_limits")["maxItems"], 4);
+    let limit = &defs["AdmissionRateLimit"];
+    let fields = &limit["properties"];
+    assert_eq!(fields["shared"]["type"], "boolean");
+    assert_eq!(fields["shared"]["default"], false);
+    assert_eq!(fields["by"]["$ref"], "#/$defs/RateLimitBy");
+    assert_eq!(fields["by"]["deprecated"], true);
     assert_eq!(
-        field("AdmissionRateLimit", "requests_per_minute")["minimum"],
-        1
+        limit["not"],
+        serde_json::json!({ "required": ["shared", "by"] })
     );
-    assert_eq!(
-        field("AdmissionRateLimit", "tokens_per_minute")["minimum"],
-        1
-    );
-    for kind in ["uncached", "cached", "output"] {
+    let amount = &defs["RateLimitAmount"];
+    assert_eq!(amount["type"], serde_json::json!(["integer", "null"]));
+    assert_eq!(amount["format"], "uint32");
+    assert_eq!(amount["minimum"], 1);
+    let count = "#/$defs/RateLimitAmount";
+    assert_eq!(fields["requests_per_minute"]["$ref"], count);
+    assert_eq!(fields["tokens_per_minute"]["$ref"], count);
+    for kind in ["uncached", "cached", "output", "input"] {
         let word = format!("{kind}_tokens_per_minute");
-        assert_eq!(field("AdmissionRateLimit", &word)["minimum"], 1, "{word}");
+        assert_eq!(fields[&word]["$ref"], count, "{word}");
     }
     assert_eq!(field("AdmissionQueue", "timeout_ms")["minimum"], 1);
     assert_eq!(field("AdmissionQueue", "timeout_ms")["maximum"], 3_599_999);
@@ -494,7 +531,6 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     for word in left {
         assert_eq!(field("Admission", word)["type"], "null", "{word}");
     }
-    assert_eq!(field("AdmissionLoadLimit", "capacity")["type"], "null");
     // A share is a number above 0, at most 1, or the word `auto`.
     let share = field("Admission", "share");
     let share = share["anyOf"].as_array().expect("a share's two forms");
@@ -502,14 +538,19 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     assert_eq!(share[0]["exclusiveMinimum"], 0);
     assert_eq!(share[0]["maximum"], 1);
     assert_eq!(share[1]["const"], "auto");
-    assert_eq!(field("AdmissionLoadLimit", "used")["minProperties"], 1);
-    assert_eq!(field("AdmissionLoadLimit", "headroom")["minimum"], 0);
-    assert_eq!(
-        field("AdmissionLoadLimit", "headroom")["exclusiveMaximum"],
-        1
-    );
-    assert_eq!(field("AdmissionLoadLimit", "reopen")["exclusiveMinimum"], 0);
-    assert_eq!(field("AdmissionLoadLimit", "reopen")["maximum"], 1);
+    assert_eq!(field("AdmissionLoadLimit", "metrics")["minItems"], 1);
+    let multiplier = field("LoadLimitMetric", "multiplier");
+    assert_eq!(multiplier["exclusiveMinimum"], 0);
+    assert_eq!(multiplier["maximum"], 1e15);
+    // A percent is a whole number: its bounds, and a multiple of 1.
+    let headroom = field("AdmissionLoadLimit", "headroom_percent");
+    assert_eq!(headroom["minimum"], 0);
+    assert_eq!(headroom["maximum"], 99);
+    assert_eq!(headroom["multipleOf"], 1);
+    let reopen = field("AdmissionLoadLimit", "reopen_at_percent");
+    assert_eq!(reopen["minimum"], 1);
+    assert_eq!(reopen["maximum"], 100);
+    assert_eq!(reopen["multipleOf"], 1);
     assert_eq!(
         field("BindingSpec", "admission")["type"],
         serde_json::json!(["string", "null"])

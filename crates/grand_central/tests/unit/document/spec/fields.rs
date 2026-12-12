@@ -101,6 +101,13 @@ fn every_refusal_names_its_field() {
             "bindings[2].match.model",
         ),
         (
+            SpecError::OverloadWithoutFilter {
+                index: 2,
+                profile: word(),
+            },
+            "bindings[2].overload",
+        ),
+        (
             SpecError::BadSessions {
                 index: 2,
                 rule: "sticky".into(),

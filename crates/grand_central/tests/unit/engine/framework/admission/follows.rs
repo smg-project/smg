@@ -49,7 +49,7 @@ fn of_a_thousand(start: Instant) -> Room {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let terms = [(QUEUED, 1.0), (CostTerm::SentTokens, 1.0)];
     let rule = LoadLimitRule {
-        reopen: 0.9,
+        reopen: 90,
         ..load_limit(&terms, 1000.0, Some(&tally))
     };
     let room = room_holding(FOLLOWING, |_| vec![rule], 1);

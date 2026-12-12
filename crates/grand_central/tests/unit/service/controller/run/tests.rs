@@ -1141,6 +1141,22 @@ fn the_spec_files_help_says_how_yaml_reads() {
     assert!(words.contains("a key with no value is null"), "{help}");
 }
 
+/// The store flag's long help states the start's rule: a newer file that
+/// does not run is passed over, as the bind passes it over.
+#[test]
+fn the_spec_stores_help_says_a_start_runs_the_newest_file_that_runs() {
+    let help = <Cli as clap::CommandFactory>::command()
+        .render_long_help()
+        .to_string();
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rule = "The newest generation on file that runs is applied at the start";
+    assert!(words.contains(rule), "{help}");
+    assert!(
+        !words.contains("one that does not run refuses the start"),
+        "{help}"
+    );
+}
+
 #[test]
 fn the_spec_file_is_a_flag_with_no_default() {
     assert_eq!(parse(&with_identity(&[])).spec_file, None);

@@ -32,7 +32,7 @@
 //! its seed's digits: past the list's untimed first requests each is its
 //! session's first. `--key-body 1` has each request of that call state the
 //! size of its body, as a gateway does under a limit of tokens: a limit
-//! that states an input kind then charges it by an estimate, which reads
+//! that states a part of the input then charges it by an estimate, which reads
 //! the naming that a key's pin spares a request of no stated size.
 //! `--unready N` takes the list's last `N` workers out of
 //! service: the list then holds a worker that publishes a veto, so it does
@@ -117,14 +117,15 @@
 //! its side's sends in the place of their number, and `--line uncached` the
 //! tokens left to prefill: a held request is then sized by its estimate,
 //! inside its decision (a single request's cell, a pair's or an encode
-//! request's).
+//! request's). `--window 1` has each load limit of that admission take
+//! `limit: load.max_running`.
 //! `--limit admission` has the cell's binding name an admission that is on
 //! and states one limit by admission, of amounts no counted run reaches:
 //! each request is charged in its one counter and placed, and trued up at
 //! its end by the tokens that end states. `--limit-tokens 0` has each limit
 //! state its requests alone: no request is trued up. `--limit-kinds 1` has
 //! each limit state a budget for each kind of token too, of an amount no
-//! counted run reaches: a request is charged in a counter of five numbers,
+//! counted run reaches: a request is charged in a counter of six numbers,
 //! and its end corrects each kind's. `--end-tokens N` has each end state
 //! `N` tokens of its prompt, where it states 1,024. Under `--end-tokens 0`
 //! an end states no count: a request under a limit of tokens is charged,
@@ -670,7 +671,7 @@ const CELLS: &[Cell] = &[
     // The `cache_aware_sessions` cell on a host that lends a token tree. A
     // pinned key's request is kept from the profile there too, and named
     // no holder. By the keyed call with `--key-body 1`, under a limit that
-    // states an input kind (`--limit admission --limit-kinds 1`), it is
+    // states a part of the input (`--limit admission --limit-kinds 1`), it is
     // charged by the estimate of its cached part: that reads the tree's
     // match of its prompt, the naming its pin spares it otherwise.
     Cell {
@@ -727,6 +728,30 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "encode_least_load",
         document: || encode::of("least_load"),
+        request: encode::request,
+        words: encode::words,
+        ..Cell::PLAIN
+    },
+    // Three presets more on the three sides of an encode request. Asked
+    // with a route's rule (`--entry place_ruled`, `--entry place_held`),
+    // each counts what its pair's hold costs, or that none stands.
+    Cell {
+        name: "encode_bucket",
+        document: || encode::of("bucket"),
+        request: encode::request,
+        words: encode::words,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "encode_power_of_two",
+        document: || encode::of("power_of_two"),
+        request: encode::request,
+        words: encode::words,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "encode_prefix_hash",
+        document: || encode::of("prefix_hash"),
         request: encode::request,
         words: encode::words,
         ..Cell::PLAIN
@@ -1049,8 +1074,8 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
-    // Two presets more on both sides of a pair, each with a pair's plain
-    // request: the bucket rule and `passthrough`.
+    // Three presets more on both sides of a pair, each with a pair's plain
+    // request: the bucket rule, `passthrough` and the prefix's hash ring.
     Cell {
         name: "pair_bucket",
         document: || pair::of("bucket"),
@@ -1060,6 +1085,12 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "pair_passthrough",
         document: || pair::of("passthrough"),
+        request: pair::request,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "pair_prefix_hash",
+        document: || pair::of("prefix_hash"),
         request: pair::request,
         ..Cell::PLAIN
     },
@@ -2466,7 +2497,7 @@ struct Run {
     /// of the cell's admission write one. The bench's `admitted` file
     /// reads it.
     block: admitted::Block,
-    /// The term that each load limit of the cell's admission reads of its
+    /// The metric that each load limit of the cell's admission reads of its
     /// side's sends: the bench's `admitted` file reads it.
     line: admitted::Term,
     /// How many lists of the cell's workers a caller asks by turns: one, or
@@ -2515,6 +2546,8 @@ struct Run {
     /// Whether a thread of its own turns the engine's task behind its first
     /// step.
     upkeep_thread: bool,
+    /// `--window`: the bench's `admitted` file reads it.
+    window: bool,
     workers: usize,
 }
 
@@ -2576,6 +2609,7 @@ fn run() -> Run {
         tenants: 0,
         unready: 0,
         upkeep_thread: true,
+        window: false,
         workers: 64,
     };
     let mut switches = env::args().skip(1);
@@ -2688,6 +2722,7 @@ fn run() -> Run {
             }
             "--unready" => run.unready = number() as usize,
             "--upkeep-thread" => run.upkeep_thread = number() != 0,
+            "--window" => run.window = number() != 0,
             "--workers" => run.workers = number() as usize,
             other => panic!("no switch {other}"),
         }
@@ -2995,7 +3030,8 @@ fn main() {
     );
     let workers: Arc<[Arc<dyn Worker>]> = (0..run.workers)
         .map(|at| match run.labels {
-            every if every != 0 && at % every == 0 => labelled::worker(at),
+            every if every != 0 && at % every == 0 => labelled::worker(at, labelled::LABEL),
+            _ if run.window => labelled::worker(at, admitted::WINDOW),
             _ => ready_worker(&address(at), MODEL),
         })
         .collect();

@@ -10,9 +10,10 @@
 //!   room is judged under the word, and its host takes no wait: it is
 //!   listed nowhere. A request that takes a ticket has the right and finds
 //!   nobody listed: it reads the list's counts, and no listing.
-//! - `2`: that queue, and each request is of the band under it, placed
-//!   through the call that takes the wait: it is listed where it is
-//!   placed, and leaves the list at its end.
+//! - `2`: that queue, and each request is of the band under it, whose own
+//!   queue lets its requests be put out (`preemptible`), placed through
+//!   the call that takes the wait: it is listed where it is placed, and
+//!   leaves the list at its end.
 //! - `3`: no queue says the word, and each request is placed through the
 //!   call that takes the wait: what that call costs a spec that never
 //!   asked for it.
@@ -82,8 +83,9 @@ pub(super) fn stated(run: &Run) -> Option<bool> {
 
 /// One request by the one call, through the call that takes its host's
 /// wait: the request of [`place::one`], and its words. Under `LISTED` it
-/// is of the band under the queue that says the word ([`BELOW`]), so it is
-/// listed where it is placed. The placement ends first, and the wait is
+/// is of the band under the queue that says the word ([`BELOW`]), whose
+/// own queue lets its requests be put out, so it is listed where it is
+/// placed. The placement ends first, and the wait is
 /// let go behind it: a request that nobody put out leaves the list there.
 pub(super) fn one<const LISTED: bool>(
     host: &Host,
@@ -132,8 +134,9 @@ fn asked<'h>(
 /// listed. An arrival of the queue's band finds the load limit full: it
 /// puts that request out, and takes a ticket. The host ends the request
 /// put out and lets its wait go, which hands the room to the ticket: its
-/// turn comes, and the arrival is placed with it. That placement is given
-/// up ahead of its send, so the next turn finds the load limit free.
+/// turn comes, and the arrival is placed with it. The host asks its wait
+/// for nothing, so no ticket of a put-back is filed. That placement is
+/// given up ahead of its send, so the next turn finds the load limit free.
 fn out(host: &Host) {
     let (filled, wait) = host.engine.preemptible(|| asked(host, None, BELOW));
     let filled = filled.expect("the load limit is free where a turn starts");

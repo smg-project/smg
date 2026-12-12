@@ -3,7 +3,7 @@
 
 use std::{sync::atomic::Ordering::SeqCst, time::Instant};
 
-use super::{Hand, LeaseId, MemoryStore, Said, Turn, Word};
+use super::{Entry, Hand, LeaseId, MemoryStore, Said, Turn};
 
 impl MemoryStore {
     /// A hand whose read of the watch flag missed the clear of a rest
@@ -17,7 +17,7 @@ impl MemoryStore {
         said: Said,
     ) {
         let at = self.file_of(lease);
-        let frame = (hand.gateway, lease, Word::Said(said));
+        let frame = (hand.gateway, lease, Entry::Said(said));
         let written = self.files[at].shown.hands.write(frame);
         assert!(written.is_ok(), "the case's ring has room");
         hand.mark(at);
