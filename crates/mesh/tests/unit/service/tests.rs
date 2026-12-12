@@ -820,7 +820,7 @@ async fn a_relay_uses_the_new_socket_only_while_the_pod_is_ready() {
             ..held.clone()
         }
     };
-    let probe = Probe::start(&target, &caller.read());
+    let probe = Probe::start(&target, &caller.read(), "A");
     let request = || {
         Request::new(GossipMessage {
             payload: Some(probe.relay_request()),
@@ -880,7 +880,7 @@ async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
         .write()
         .insert("C".to_string(), stale.clone());
 
-    let probe = Probe::start(&stale, &table.read());
+    let probe = Probe::start(&stale, &table.read(), "A");
     let answer = dialer
         .ping(&node_state("B", addr_b), Some(probe.relay_request()))
         .await
@@ -913,7 +913,7 @@ async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
         .state
         .write()
         .insert("C".to_string(), current.clone());
-    let probe = Probe::start(&current, &table.read());
+    let probe = Probe::start(&current, &table.read(), "A");
     let answer = dialer
         .ping(&node_state("B", addr_b), Some(probe.relay_request()))
         .await
@@ -1015,7 +1015,7 @@ async fn two_members_that_cannot_reach_each_other_stay_alive_through_the_one_tha
     // Request the relay here so the loop cannot carry the suspicion through
     // B to C before C answers. Record C's answer over the newer suspicion.
     let peer = handler_a.state.read()["C"].clone();
-    let probe = Probe::start(&peer, &handler_a.state.read());
+    let probe = Probe::start(&peer, &handler_a.state.read(), "A");
     let answer = handler_a
         .dialer
         .ping(&node_state("B", addr_b), Some(probe.relay_request()))

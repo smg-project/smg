@@ -77,34 +77,34 @@ impl GatewayCount {
         );
         (self.tell)(count);
     }
-}
 
-/// This gateway and one per other address a member's own word holds `Alive`
-/// or `Suspected`: a gateway that restarts on its socket under a new name is
-/// one gateway, and a discovery's entry for a pod counts once the member's
-/// word replaces it. `None` while the only live others are a discovery's, or
-/// none is live and the mesh has not `sought` its peers.
-pub(crate) fn mesh_count(
-    state: &ClusterState,
-    self_name: &str,
-    sought: bool,
-) -> Option<NonZeroU32> {
-    let state = state.read();
-    let own = state.get(self_name).map(|node| node.address.as_str());
-    let live: Vec<_> = state
-        .values()
-        .filter(|node| node.name != self_name && Some(node.address.as_str()) != own)
-        .filter(|node| {
-            let status = node.status;
-            status == NodeStatus::Alive as i32 || status == NodeStatus::Suspected as i32
-        })
-        .collect();
-    let words = live.iter().filter(|node| !is_discovered(node));
-    let addresses: HashSet<&str> = words.map(|node| node.address.as_str()).collect();
-    if addresses.is_empty() && (!live.is_empty() || !sought) {
-        return None;
+    /// Only the first count waits for a confirmed peer or a completed search.
+    /// Later rounds count this gateway even while discoveries are pending.
+    fn mesh_count(&self, state: &ClusterState, self_name: &str, sought: bool) {
+        let state = state.read();
+        let own = state.get(self_name).map(|node| node.address.as_str());
+        let mut addresses = HashSet::new();
+        let mut pending = false;
+        for node in state.values() {
+            if node.name == self_name
+                || Some(node.address.as_str()) == own
+                || !matches!(node.status(), NodeStatus::Alive | NodeStatus::Suspected)
+            {
+                continue;
+            }
+            if is_discovered(node) {
+                pending = true;
+            } else {
+                addresses.insert(node.address.as_str());
+            }
+        }
+        if self.told.get().is_none() && addresses.is_empty() && (pending || !sought) {
+            return;
+        }
+        let others = u32::try_from(addresses.len()).unwrap_or(u32::MAX);
+        drop(state);
+        self.counted(NonZeroU32::MIN.saturating_add(others));
     }
-    Some(NonZeroU32::MIN.saturating_add(u32::try_from(addresses.len()).unwrap_or(u32::MAX)))
 }
 
 pub(crate) fn count_by_mesh(
@@ -122,9 +122,7 @@ pub(crate) fn count_by_mesh(
         let mut rounds = time::interval(MESH_READ_PERIOD);
         loop {
             rounds.tick().await;
-            if let Some(members) = mesh_count(&state, &self_name, sought()) {
-                count.counted(members);
-            }
+            count.mesh_count(&state, &self_name, sought());
         }
     })
 }

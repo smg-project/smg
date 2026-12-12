@@ -52,7 +52,7 @@ use super::{
             gossip_client::GossipClient, gossip_message, NodeState, NodeStatus, NodeUpdate, Ping,
             StreamMessage,
         },
-        is_discovered, is_live, member_transition_line, restart_targets, status_of, write_member,
+        is_confirmed, is_live, member_transition_line, restart_targets, status_of, write_member,
         ClusterState, Probe, Write,
     },
 };
@@ -67,10 +67,7 @@ use crate::{
     },
 };
 
-/// The name the first configured join peer (`--mesh-peer-urls`) goes by
-/// until its answer names it: in the dial's log lines and in the retry
-/// table. The entries after it carry their position: `init_peer_1`,
-/// `init_peer_2`, so each has a retry state of its own.
+/// Join peers have log names until they answer. Members can have the same names.
 const INIT_PEER_NAME: &str = "init_peer";
 
 /// The placeholder name of the join peer at `index` of the configured list.
@@ -82,9 +79,31 @@ fn join_peer_name(index: usize) -> String {
     }
 }
 
-/// Whether `name` is a join peer's placeholder, not a member's name.
-fn is_join_peer(name: &str) -> bool {
-    name == INIT_PEER_NAME || name.starts_with(&format!("{INIT_PEER_NAME}_"))
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum PeerKey {
+    Join(usize),
+    Member(String),
+}
+
+struct DialTarget {
+    key: PeerKey,
+    node: NodeState,
+}
+
+impl DialTarget {
+    fn member(node: NodeState) -> Self {
+        Self {
+            key: PeerKey::Member(node.name.clone()),
+            node,
+        }
+    }
+
+    fn probe(&self, table: &BTreeMap<String, NodeState>, self_name: &str) -> Probe<'_> {
+        match self.key {
+            PeerKey::Join(_) => Probe::join(&self.node, table),
+            PeerKey::Member(_) => Probe::start(&self.node, table, self_name),
+        }
+    }
 }
 
 /// The period of the node's tick: one round is one probe of one random
@@ -160,9 +179,8 @@ impl GossipController {
     #[instrument(fields(name = %self.self_name), skip(self, signal))]
     pub async fn event_loop(self, mut signal: watch::Receiver<bool>) -> Result<()> {
         let mut round: u64 = 0;
-        let mut retry_managers: HashMap<String, RetryManager> = HashMap::new();
-        let mut unprobed: HashSet<String> =
-            (0..self.init_peers.len()).map(join_peer_name).collect();
+        let mut retry_managers = HashMap::new();
+        let mut unprobed: HashSet<usize> = (0..self.init_peers.len()).collect();
 
         loop {
             log::trace!("Round {} Status:{:?}", round, self.state.read());
@@ -182,18 +200,19 @@ impl GossipController {
                     // Pick the peer after the round wait so a member marked
                     // Down or Leaving during the sleep is not treated as live.
                     let targets = self.probe_targets();
-                    let Some(peer) = self.peer_to_dial(&targets, probe_round) else {
+                    let Some(target) = self.peer_to_dial(&targets, probe_round) else {
                         log::debug!("No peer address available to connect");
                         continue;
                     };
                     let outcome = Self::dial_with_backoff(
                         &mut retry_managers,
-                        &peer,
-                        |peer| self.connect_to_peer(peer),
+                        &target.key,
+                        || self.connect_to_peer(&target),
                         || self.has_another_member(),
                     )
                     .await;
-                    self.seek(&mut unprobed, &peer.name, &outcome);
+                    self.seek(&mut unprobed, &target.key, &outcome);
+                    let peer = &target.node;
                     match outcome {
                         DialOutcome::Connected => {
                             log::debug!("Successfully connected to peer {}", peer.name);
@@ -234,9 +253,11 @@ impl GossipController {
     // ---- The round's phases ----
 
     /// One live member can supply the whole table even before the last join peer answers.
-    fn seek(&self, unprobed: &mut HashSet<String>, peer: &str, outcome: &DialOutcome) {
-        if !matches!(outcome, DialOutcome::BackingOff { .. }) {
-            unprobed.remove(peer);
+    fn seek(&self, unprobed: &mut HashSet<usize>, peer: &PeerKey, outcome: &DialOutcome) {
+        if let PeerKey::Join(index) = peer {
+            if !matches!(outcome, DialOutcome::BackingOff { .. }) {
+                unprobed.remove(index);
+            }
         }
         if unprobed.is_empty() || self.has_another_member() {
             self.peers_sought.store(true, Ordering::Release);
@@ -260,17 +281,25 @@ impl GossipController {
         });
     }
 
-    fn probe_targets(&self) -> BTreeMap<String, NodeState> {
-        let state = self.state.read();
-        let mut targets: BTreeMap<_, _> = state
+    fn probe_sockets<'a>(
+        &'a self,
+        state: &'a BTreeMap<String, NodeState>,
+    ) -> impl Iterator<Item = (&'a NodeState, &'a str)> {
+        let live = state
             .iter()
-            .filter(|(name, node)| self.is_live_peer(name, node))
-            .map(|(name, node)| (name.clone(), node.clone()))
-            .collect();
-        for (held, address) in restart_targets(&state, &self.self_name) {
+            .filter(move |(name, node)| self.is_live_peer(name, node))
+            .map(|(_, node)| (node, node.address.as_str()));
+        restart_targets(state, &self.self_name).chain(live)
+    }
+
+    fn probe_targets(&self) -> BTreeMap<String, NodeState> {
+        let mut targets = BTreeMap::new();
+        for (held, address) in self.probe_sockets(&self.state.read()) {
             targets.entry(held.name.clone()).or_insert_with(|| {
                 let mut target = held.clone();
-                address.clone_into(&mut target.address);
+                if address != target.address {
+                    address.clone_into(&mut target.address);
+                }
                 target
             });
         }
@@ -278,7 +307,11 @@ impl GossipController {
     }
 
     /// Alternate with join peers so a stalled restart cannot prevent joining.
-    fn peer_to_dial(&self, targets: &BTreeMap<String, NodeState>, round: u64) -> Option<NodeState> {
+    fn peer_to_dial(
+        &self,
+        targets: &BTreeMap<String, NodeState>,
+        round: u64,
+    ) -> Option<DialTarget> {
         let alternate = !targets.is_empty()
             && !self.init_peers.is_empty()
             && targets
@@ -288,45 +321,50 @@ impl GossipController {
             let round = if alternate { round / 2 } else { round };
             let count = u64::try_from(self.init_peers.len()).ok()?;
             let index = usize::try_from(round.checked_rem(count)?).ok()?;
-            return self.init_peers.get(index).map(|init_peer| NodeState {
-                name: join_peer_name(index),
-                address: init_peer.to_string(),
-                status: NodeStatus::Suspected as i32,
-                version: 1,
-                metadata: HashMap::new(),
+            return self.init_peers.get(index).map(|init_peer| DialTarget {
+                key: PeerKey::Join(index),
+                node: NodeState {
+                    name: join_peer_name(index),
+                    address: init_peer.to_string(),
+                    status: NodeStatus::Suspected as i32,
+                    version: 1,
+                    metadata: HashMap::new(),
+                },
             });
         }
         let random_nodes = get_random_values_refs(targets, 1);
-        random_nodes.first().map(|&node| node.clone())
+        random_nodes
+            .first()
+            .map(|&node| DialTarget::member(node.clone()))
     }
 
     /// The sender retries expired partial assemblies with a fresh generation.
     /// Keep channels and retry timers for join peers and possible restarts
     /// even when their dial addresses are absent from the membership table.
     /// Otherwise their backoff would reset every minute.
-    fn periodic_gc(&self, round: u64, retry_managers: &mut HashMap<String, RetryManager>) {
+    fn periodic_gc(&self, round: u64, retry_managers: &mut HashMap<PeerKey, RetryManager>) {
         if round.is_multiple_of(5) {
             if let Some(mesh_kv) = &self.mesh_kv {
                 mesh_kv.chunk_assembler().gc(Duration::from_secs(30));
             }
         }
         if round.is_multiple_of(60) {
-            let targets = self.probe_targets();
-            retry_managers
-                .retain(|peer_name, _| targets.contains_key(peer_name) || is_join_peer(peer_name));
-            let members: Vec<SocketAddr> = self
-                .state
-                .read()
-                .values()
-                .chain(
-                    targets
-                        .values()
-                        .filter(|node| !self.is_live_peer(&node.name, node)),
-                )
-                .filter_map(|node| node.address.parse().ok())
-                .chain(self.init_peers.iter().copied())
-                .collect();
-            self.dialer.retain(|addr| members.contains(addr));
+            let mut sockets = HashSet::from([self.self_addr]);
+            sockets.extend(&self.init_peers);
+            let state = self.state.read();
+            let mut names = HashSet::new();
+            for (member, address) in self.probe_sockets(&state) {
+                names.insert(member.name.as_str());
+                if let Ok(socket) = address.parse::<SocketAddr>() {
+                    sockets.insert(socket);
+                }
+            }
+            retry_managers.retain(|peer, _| match peer {
+                PeerKey::Join(_) => true,
+                PeerKey::Member(name) => names.contains(name.as_str()),
+            });
+            drop(state);
+            self.dialer.retain(|addr| sockets.contains(addr));
         }
     }
 
@@ -346,23 +384,23 @@ impl GossipController {
     /// node alone. The peer may be this node itself or a departing member,
     /// so count the attempt to avoid dialling it every round.
     async fn dial_with_backoff<F, Fut>(
-        retry_managers: &mut HashMap<String, RetryManager>,
-        peer: &NodeState,
+        retry_managers: &mut HashMap<PeerKey, RetryManager>,
+        peer: &PeerKey,
         connect: F,
         has_another_member: impl FnOnce() -> bool,
     ) -> DialOutcome
     where
-        F: FnOnce(NodeState) -> Fut,
+        F: FnOnce() -> Fut,
         Fut: Future<Output = Result<()>>,
     {
-        let retry_manager = retry_managers.entry(peer.name.clone()).or_default();
+        let retry_manager = retry_managers.entry(peer.clone()).or_default();
         if !retry_manager.should_retry() {
             return DialOutcome::BackingOff {
                 next_delay: retry_manager.next_delay(),
             };
         }
-        match connect(peer.clone()).await {
-            Ok(()) if is_join_peer(&peer.name) && !has_another_member() => {
+        match connect().await {
+            Ok(()) if matches!(peer, PeerKey::Join(_)) && !has_another_member() => {
                 retry_manager.record_attempt();
                 DialOutcome::JoinPeerAlone {
                     next_delay: retry_manager.next_delay(),
@@ -384,9 +422,9 @@ impl GossipController {
     }
 
     /// Records a direct or relayed `Alive` or `Leaving` reply and its advertised
-    /// address, logging status changes. `probe` holds the target and the leaves
-    /// seen before the dial. A held leave accepts only an `Alive` answer to a
-    /// probe that saw it and whose socket is still current.
+    /// address, logging status changes. Returns `None` for other statuses, this
+    /// node, a stale socket or a stale reply under the answering name. Only an
+    /// `Alive` reply to a probe that saw the latest departure can restore a member.
     pub(crate) fn record_in_table(
         state: &ClusterState,
         self_name: &str,
@@ -399,10 +437,11 @@ impl GossipController {
             answer: node_update,
             probe,
         });
-        let probed = probe.target();
         let answered = node_update.name.as_str();
         if node_update.status() == NodeStatus::Alive
-            && probed.name != answered
+            && probe
+                .member_target()
+                .is_some_and(|target| target.name != answered)
             && (recorded.is_some() || answered == self_name)
         {
             if let Some((Some(held), entry)) = write(Write::Retire {
@@ -443,15 +482,15 @@ impl GossipController {
         relay_address: &str,
         node_update: &NodeUpdate,
     ) -> bool {
-        let probed = probe.target();
-        let peer_name = &probed.name;
-        let expect_same_name = !is_discovered(probed) && status_of(probed) != NodeStatus::Leaving;
-        if expect_same_name && node_update.name != *peer_name {
+        if let Some(probed) = probe
+            .live_target()
+            .filter(|target| is_confirmed(target) && node_update.name != target.name)
+        {
             log::warn!(
                 "The relay through {} answered for {}, not {}: a stale address, next relay",
                 relay_address,
                 node_update.name,
-                peer_name
+                probed.name
             );
             return false;
         }
@@ -503,7 +542,8 @@ impl GossipController {
         Some(verdict)
     }
 
-    async fn connect_to_peer(&self, peer: NodeState) -> Result<()> {
+    async fn connect_to_peer(&self, target: &DialTarget) -> Result<()> {
+        let peer = &target.node;
         log::debug!("Connecting to peer {} at {}", peer.name, peer.address);
 
         let read_state = self.state.clone();
@@ -511,16 +551,16 @@ impl GossipController {
         let (probe, state_sync) = {
             let table = read_state.read();
             (
-                Probe::start(&peer, &table),
+                target.probe(&table, &self.self_name),
                 Probe::state_sync(&table, &self.self_name),
             )
         };
         let peer_addr = &peer.address;
-        let peer_name = peer.name.clone();
+        let peer_name = &peer.name;
         match self
             .dialer
             .ping(
-                &peer,
+                peer,
                 Some(gossip_message::Payload::Ping(Ping {
                     state_sync: Some(state_sync),
                 })),
@@ -540,7 +580,7 @@ impl GossipController {
                 let mut map = read_state.read().clone();
                 map.retain(|k, v| {
                     k.ne(&self.self_name)
-                        && k.ne(&peer_name)
+                        && probe.member_target().is_none_or(|member| k != &member.name)
                         && v.status == NodeStatus::Alive as i32
                 });
                 let random_nodes = get_random_values_refs(&map, 3);
@@ -551,13 +591,16 @@ impl GossipController {
                         node.address,
                         peer_addr
                     );
-                    let probe = Probe::start(&peer, &read_state.read());
-                    let relayed = self.dialer.ping(node, Some(probe.relay_request())).await;
+                    let relay_probe = target.probe(&read_state.read(), &self.self_name);
+                    let relayed = self
+                        .dialer
+                        .ping(node, Some(relay_probe.relay_request()))
+                        .await;
                     if let Ok(node_update) = relayed {
                         if !Self::record_relayed_answer(
                             &self.state,
                             &self.self_name,
-                            &probe,
+                            &relay_probe,
                             &node.address,
                             &node_update,
                         ) {
@@ -571,7 +614,7 @@ impl GossipController {
                     let failed = anyhow::anyhow!(
                         "Failed to connect to peer {peer_name}: direct ping and ping-req both failed"
                     );
-                    if !is_live(&peer) {
+                    let Some(probed) = probe.live_target() else {
                         write_member(
                             &mut read_state.write(),
                             &self.self_name,
@@ -581,18 +624,18 @@ impl GossipController {
                             },
                         );
                         return Err(failed);
-                    }
-                    let mut target = read_state.read().clone();
+                    };
+                    let mut members = read_state.read().clone();
 
                     // Broadcast only the unreachable node's status is enough.
-                    match target.remove(&peer_name) {
-                        Some(entry) => match Self::probe_verdict(&entry, &peer) {
+                    match members.remove(peer_name) {
+                        Some(entry) => match Self::probe_verdict(&entry, probed) {
                             Some(unreachable_node) => {
                                 // Broadcast target nodes should include self.
-                                let target_nodes: Vec<NodeState> = target
+                                let target_nodes: Vec<NodeState> = members
                                     .values()
                                     .filter(|v| {
-                                        v.name.ne(&peer_name)
+                                        v.name.ne(peer_name)
                                             && v.status == NodeStatus::Alive as i32
                                             && v.status != NodeStatus::Leaving as i32
                                     })
@@ -625,7 +668,7 @@ impl GossipController {
                                     peer_name,
                                     status_of(&entry),
                                     entry.version,
-                                    status_of(&peer),
+                                    status_of(peer),
                                     peer.version,
                                 );
                             }
@@ -974,7 +1017,7 @@ impl Default for ExponentialBackoff {
 }
 
 /// Per-peer reconnect state tracker with exponential backoff. Owned
-/// by the controller's `HashMap<peer_name, RetryManager>` and only
+/// by the controller's `HashMap<PeerKey, RetryManager>` and only
 /// touched on the controller's task, so plain `&mut self` mutation
 /// is sufficient — no interior mutability needed.
 #[derive(Debug, Default)]

@@ -1,13 +1,11 @@
 //! Kubernetes watcher for SMG router Pods.
 //!
-//! Router peers are applied straight to the mesh's membership table: the mesh
-//! SWIM/CRDT layer owns convergence, so this is edge-triggered off the watch
-//! stream and keeps no store of its own for the mesh; it keeps the Ready
-//! pods for the count of gateways.
+//! Membership follows pod names, the gateway count follows Ready pod UIDs.
+//! Only a completed list can tell the mesh which pods disappeared between watches.
 
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     num::NonZeroU32,
 };
 
@@ -23,7 +21,7 @@ use kube::{
 use rustls::crypto::ring;
 use smg_mesh::{
     gossip::{NodeState, NodeStatus},
-    member_transition_line, status_of, MemberTable,
+    member_transition_line, status_of, MemberTable, Written,
 };
 use smg_service_discovery::{
     build_watcher_config, matches_selector, pod_ip, pod_is_ready, selector_string, watch_client,
@@ -84,59 +82,45 @@ impl MeshDiscoveryConfig {
     }
 }
 
-/// The router Pod fields the mesh cares about.
-struct RouterPodInfo {
-    name: String,
-    ip: IpAddr,
-    phase: String,
-    is_ready: bool,
-    mesh_port: Option<u16>,
+fn ready_address(
+    pod: &Pod,
+    name: &str,
+    config: &MeshDiscoveryConfig,
+    default_mesh_port: u16,
+) -> Option<SocketAddr> {
+    let status = pod.status.as_ref()?;
+    if status.phase.as_deref() != Some("Running") || !pod_is_ready(status.conditions.as_deref()) {
+        return None;
+    }
+    let ip = pod_ip(name, status.pod_ip.as_deref()?)?;
+    let port = pod
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get(&config.router_mesh_port_annotation))
+        .and_then(|raw| match raw.trim().parse::<u16>() {
+            Ok(port) if port != 0 => Some(port),
+            _ => {
+                warn!(
+                    "Router pod {}: invalid {} annotation '{}', falling back to the \
+                     gateway's own mesh port",
+                    name, config.router_mesh_port_annotation, raw
+                );
+                None
+            }
+        })
+        .unwrap_or(default_mesh_port);
+    Some(SocketAddr::new(ip, port))
 }
 
-impl RouterPodInfo {
-    fn from_pod(pod: &Pod, config: &MeshDiscoveryConfig) -> Option<Self> {
-        let name = pod.metadata.name.clone()?;
-        if pod.metadata.uid.is_none() {
-            warn!("Router pod {} has no UID, skipping", name);
-            return None;
-        }
-        let status = pod.status.clone()?;
-        let ip = pod_ip(&name, &status.pod_ip?)?;
-        let is_ready = pod_is_ready(status.conditions.as_deref());
-
-        let mesh_port = pod
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|annotations| annotations.get(&config.router_mesh_port_annotation))
-            .and_then(|raw| match raw.trim().parse::<u16>() {
-                Ok(port) if port != 0 => Some(port),
-                _ => {
-                    warn!(
-                        "Router pod {}: invalid {} annotation '{}', falling back to the \
-                         gateway's own mesh port",
-                        name, config.router_mesh_port_annotation, raw
-                    );
-                    None
-                }
-            });
-
-        Some(RouterPodInfo {
-            name,
-            ip,
-            phase: status.phase.unwrap_or_else(|| "Unknown".to_string()),
-            is_ready,
-            mesh_port,
-        })
-    }
-
-    fn is_healthy(&self) -> bool {
-        self.is_ready && self.phase == "Running"
-    }
+struct WatchedPod {
+    uid: String,
+    listed: bool,
 }
 
 #[derive(Default)]
 struct RouterPods {
+    by_name: HashMap<String, WatchedPod>,
     ready: HashSet<String>,
     listed: bool,
     stated: Option<NonZeroU32>,
@@ -181,51 +165,72 @@ impl RouterPods {
         let count = NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN);
         (self.stated.replace(count) != Some(count)).then_some(count)
     }
+
+    /// A relist can be interrupted. Keep every name until a complete list omits it.
+    fn apply_router_event(
+        &mut self,
+        event: &Event<Pod>,
+        config: &MeshDiscoveryConfig,
+        members: &MemberTable,
+        default_mesh_port: u16,
+    ) {
+        let pod = match event {
+            Event::Init => {
+                for pod in self.by_name.values_mut() {
+                    pod.listed = false;
+                }
+                return;
+            }
+            Event::InitDone => {
+                self.by_name.retain(|name, pod| {
+                    if !pod.listed {
+                        log_pod_change(name, members.pod_deleted(name));
+                    }
+                    pod.listed
+                });
+                return;
+            }
+            Event::Apply(pod) | Event::InitApply(pod) | Event::Delete(pod) => pod,
+        };
+        if !matches_selector(pod, &config.router_selector) {
+            return;
+        }
+        let Some(name) = pod.metadata.name.as_deref() else {
+            return;
+        };
+        let Some(uid) = pod.metadata.uid.as_ref() else {
+            warn!("Router pod {name} has no UID, skipping");
+            return;
+        };
+        let replaced = self.by_name.get(name).is_some_and(|old| old.uid != *uid);
+        if matches!(event, Event::Delete(_)) || pod.metadata.deletion_timestamp.is_some() {
+            if !replaced {
+                self.by_name.remove(name);
+                log_pod_change(name, members.pod_deleted(name));
+            }
+            return;
+        }
+        self.by_name.insert(
+            name.to_owned(),
+            WatchedPod {
+                uid: uid.clone(),
+                listed: true,
+            },
+        );
+        let written = match ready_address(pod, name, config, default_mesh_port) {
+            Some(address) => members.pod_ready(name, address.to_string()),
+            None => members.pod_not_ready(name),
+        };
+        log_pod_change(name, written);
+    }
 }
 
-/// Apply one router-watcher event to the mesh's membership table: a ready
-/// pod is written `Alive` at its address, a pod not ready `Suspected` and a
-/// deleted or terminating pod `Down`, each where the mesh's rule lets it
-/// ([`MemberTable`]). A status change
-/// writes the membership's transition line, as the gossip loop and the
-/// probe handler do; an event that changes no status writes nothing at info.
-fn apply_router_event(
-    event: &Event<Pod>,
-    config: &MeshDiscoveryConfig,
-    members: &MemberTable,
-    default_mesh_port: u16,
-) {
-    let (pod, is_delete) = match event {
-        Event::Apply(pod) | Event::InitApply(pod) => (pod, false),
-        Event::Delete(pod) => (pod, true),
-        Event::Init | Event::InitDone => return,
-    };
-
-    if !matches_selector(pod, &config.router_selector) {
-        return;
-    }
-    let Some(pod_info) = RouterPodInfo::from_pod(pod, config) else {
-        return;
-    };
-
-    let name = &pod_info.name;
-    let written = if is_delete || pod.metadata.deletion_timestamp.is_some() {
-        members.pod_deleted(name)
-    } else if pod_info.is_healthy() {
-        let mesh_port = pod_info.mesh_port.unwrap_or(default_mesh_port);
-        members.pod_ready(name, SocketAddr::new(pod_info.ip, mesh_port).to_string())
-    } else {
-        members.pod_not_ready(name)
-    };
+fn log_pod_change(name: &str, written: Option<Written>) {
     let Some((held, node)) = written else {
         debug!("Router pod {name}: the entry held stands");
         return;
     };
-    // A ready pod seen again at its address changes nothing. One at another
-    // address while the table held it `Alive` is a change the peers dial
-    // (a pod replaced while the watch was away: the relist brings the new
-    // pod and no delete of the old), so it is written, naming the address
-    // held before.
+    // A relist may change the address without changing the status.
     let unchanged = held
         .as_ref()
         .is_some_and(|held| held.status == node.status && held.address == node.address);
@@ -330,7 +335,7 @@ pub fn start_mesh_discovery_on(
             match item {
                 Ok(event) => {
                     if let Some(members) = &members {
-                        apply_router_event(&event, &config, members, default_mesh_port);
+                        routers.apply_router_event(&event, &config, members, default_mesh_port);
                     }
                     if let Some(state) = &hosts {
                         if let Some(count) = routers.heard(&event, &config) {

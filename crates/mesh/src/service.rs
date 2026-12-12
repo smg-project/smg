@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -431,6 +431,10 @@ pub fn is_discovered(entry: &NodeState) -> bool {
     entry.metadata.contains_key(DISCOVERED)
 }
 
+pub(crate) fn is_confirmed(entry: &NodeState) -> bool {
+    is_live(entry) && !is_discovered(entry)
+}
+
 fn is_ready_pod(entry: &NodeState) -> bool {
     is_discovered(entry) && status_of(entry) == NodeStatus::Alive
 }
@@ -439,6 +443,59 @@ fn is_ready_pod(entry: &NodeState) -> bool {
 const POD_PROBE: &str = "probe-pod:";
 const PEER_PROBE: &str = "probe-peer:";
 const PROBE_SOURCES: [&str; 2] = [POD_PROBE, PEER_PROBE];
+
+// A repeated report keeps the socket valid for an answer, but earns a new try on failure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SocketReports {
+    first: u64,
+    latest: u64,
+    check_while_live: bool,
+}
+
+impl SocketReports {
+    fn record(own: &mut NodeState, key: String, address: &str, check_while_live: bool) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let latest = NEXT.fetch_add(1, Ordering::Relaxed);
+        let (first, check_while_live) = own
+            .metadata
+            .get(&key)
+            .and_then(|value| Self::read(value))
+            .filter(|(_, old)| *old == address)
+            .map_or((latest, check_while_live), |(reports, _)| {
+                (reports.first, reports.check_while_live)
+            });
+        let value = [
+            [u8::from(check_while_live)].as_slice(),
+            first.to_le_bytes().as_slice(),
+            latest.to_le_bytes().as_slice(),
+            address.as_bytes(),
+        ]
+        .concat();
+        own.metadata.insert(key, value);
+    }
+
+    fn read(value: &[u8]) -> Option<(Self, &str)> {
+        let (&check, rest) = value.split_first()?;
+        let (first, rest) = rest.split_first_chunk()?;
+        let (latest, address) = rest.split_first_chunk()?;
+        let reports = Self {
+            first: u64::from_le_bytes(*first),
+            latest: u64::from_le_bytes(*latest),
+            check_while_live: check != 0,
+        };
+        Some((reports, std::str::from_utf8(address).ok()?))
+    }
+
+    fn checked(own: &mut NodeState, key: &str) {
+        if let Some(check) = own
+            .metadata
+            .get_mut(key)
+            .and_then(|value| value.first_mut())
+        {
+            *check = 0;
+        }
+    }
+}
 
 fn forget_probe_address(own: &mut NodeState, name: &str) {
     if !own.metadata.is_empty() {
@@ -451,33 +508,42 @@ fn forget_probe_address(own: &mut NodeState, name: &str) {
 fn note_probe_address(
     table: &mut BTreeMap<String, NodeState>,
     self_name: &str,
-    held: Option<(NodeStatus, u64)>,
     write: &Write<'_>,
+    accepted: Option<&NodeState>,
 ) {
     let name = write.name(self_name);
     if name == self_name {
         return;
     }
+    let held = table.get(name);
+    let unconfirmed = held.is_some_and(|held| !is_confirmed(held));
+    let check_while_live = matches!(write, Write::Ready { address, .. }
+        if held.is_some_and(|member| is_confirmed(member) && member.address != *address));
     let Some(own) = table
         .get_mut(self_name)
         .filter(|own| status_of(own) == NodeStatus::Alive)
     else {
         return;
     };
+    if unconfirmed && accepted.is_some_and(is_confirmed) {
+        own.metadata.remove(&format!("{PEER_PROBE}{name}"));
+    }
     match write {
         Write::Ready { address, .. } if *address != own.address => {
-            own.metadata
-                .insert(format!("{POD_PROBE}{name}"), address.as_bytes().to_vec());
+            SocketReports::record(own, format!("{POD_PROBE}{name}"), address, check_while_live);
         }
         Write::Peer(member)
-            if matches!(held, Some((NodeStatus::Leaving, _)))
+            if unconfirmed
+                && accepted.is_none()
                 && status_of(member) == NodeStatus::Alive
                 && member.address != own.address =>
         {
-            own.metadata.insert(
-                format!("{PEER_PROBE}{name}"),
-                member.address.as_bytes().to_vec(),
-            );
+            SocketReports::record(own, format!("{PEER_PROBE}{name}"), &member.address, false);
+        }
+        Write::Answer { probe, .. } if accepted.is_some() && probe.target.name == name => {
+            if let ProbeSource::Restart { key, .. } = &probe.source {
+                SocketReports::checked(own, key);
+            }
         }
         Write::Ready { .. } | Write::NotReady(_) | Write::Deleted(_) => {
             forget_probe_address(own, name);
@@ -498,21 +564,55 @@ fn member_behind<'a>(
     }
 }
 
+struct RestartHint<'a> {
+    held: &'a NodeState,
+    address: &'a str,
+    key: &'a str,
+    reports: SocketReports,
+}
+
 /// In dial order for each name. A relay can use either socket.
-pub(crate) fn restart_targets<'a>(
+fn restart_hints<'a>(
     table: &'a BTreeMap<String, NodeState>,
     self_name: &str,
-) -> impl Iterator<Item = (&'a NodeState, &'a str)> {
+) -> impl Iterator<Item = RestartHint<'a>> {
     let own = table.get(self_name);
     PROBE_SOURCES.into_iter().flat_map(move |prefix| {
         own.into_iter()
             .flat_map(|own| &own.metadata)
             .filter_map(move |(key, value)| {
                 let held = table.get(key.strip_prefix(prefix)?)?;
-                (status_of(member_behind(table, held)?) == NodeStatus::Leaving)
-                    .then_some((held, std::str::from_utf8(value).ok()?))
+                let (reports, address) = SocketReports::read(value)?;
+                let checking =
+                    reports.check_while_live && is_confirmed(held) && held.address != address;
+                if !checking && is_live(member_behind(table, held).unwrap_or(held)) {
+                    return None;
+                }
+                Some(RestartHint {
+                    held,
+                    address,
+                    key,
+                    reports,
+                })
             })
     })
+}
+
+pub(crate) fn restart_targets<'a>(
+    table: &'a BTreeMap<String, NodeState>,
+    self_name: &str,
+) -> impl Iterator<Item = (&'a NodeState, &'a str)> {
+    restart_hints(table, self_name).map(|hint| (hint.held, hint.address))
+}
+
+fn current_restart<'a>(
+    table: &'a BTreeMap<String, NodeState>,
+    self_name: &str,
+    target: &NodeState,
+) -> Option<RestartHint<'a>> {
+    restart_hints(table, self_name)
+        .find(|hint| hint.held.name == target.name)
+        .filter(|hint| hint.address == target.address)
 }
 
 fn advertised(mut entry: NodeState) -> NodeState {
@@ -522,72 +622,178 @@ fn advertised(mut entry: NodeState) -> NodeState {
     entry
 }
 
-/// The answer may name a different member, so capture all leaves before the dial.
+enum ProbeSource {
+    Join,
+    Member,
+    Restart { key: String, reports: SocketReports },
+}
+
+struct MemberAtDial {
+    address: String,
+    status: i32,
+    version: u64,
+    discovered: bool,
+}
+
+/// The responder's name is unknown until the socket answers.
 pub(crate) struct Probe<'a> {
     target: &'a NodeState,
-    leaves: HashMap<String, u64>,
+    source: ProbeSource,
+    members: HashMap<String, MemberAtDial>,
 }
 
 impl<'a> Probe<'a> {
-    pub(crate) fn start(target: &'a NodeState, table: &BTreeMap<String, NodeState>) -> Self {
-        let leaves = table
+    pub(crate) fn start(
+        target: &'a NodeState,
+        table: &BTreeMap<String, NodeState>,
+        self_name: &str,
+    ) -> Self {
+        let source = if is_live(target) && table.get(&target.name) == Some(target) {
+            ProbeSource::Member
+        } else {
+            current_restart(table, self_name, target).map_or(ProbeSource::Member, |hint| {
+                ProbeSource::Restart {
+                    key: hint.key.to_owned(),
+                    reports: hint.reports,
+                }
+            })
+        };
+        Self::new(target, table, source)
+    }
+
+    pub(crate) fn join(target: &'a NodeState, table: &BTreeMap<String, NodeState>) -> Self {
+        Self::new(target, table, ProbeSource::Join)
+    }
+
+    fn new(
+        target: &'a NodeState,
+        table: &BTreeMap<String, NodeState>,
+        source: ProbeSource,
+    ) -> Self {
+        let members = table
             .values()
-            .filter(|member| status_of(member) == NodeStatus::Leaving)
-            .map(|member| (member.name.clone(), member.version))
+            .map(|member| {
+                let seen = MemberAtDial {
+                    address: member.address.clone(),
+                    status: member.status,
+                    version: member.version,
+                    discovered: is_discovered(member),
+                };
+                (member.name.clone(), seen)
+            })
             .collect();
-        Self { target, leaves }
+        Self {
+            target,
+            source,
+            members,
+        }
     }
 
-    pub(crate) fn target(&self) -> &NodeState {
-        self.target
+    pub(crate) fn member_target(&self) -> Option<&NodeState> {
+        (!matches!(self.source, ProbeSource::Join)).then_some(self.target)
     }
 
-    fn restores(
+    pub(crate) fn live_target(&self) -> Option<&NodeState> {
+        (matches!(self.source, ProbeSource::Member) && is_live(self.target)).then_some(self.target)
+    }
+
+    fn unchanged(&self, member: &NodeState) -> bool {
+        self.members.get(&member.name).is_some_and(|seen| {
+            seen.address == member.address
+                && seen.status == member.status
+                && seen.version == member.version
+                && seen.discovered == is_discovered(member)
+        })
+    }
+
+    fn unchanged_target(&self, table: &BTreeMap<String, NodeState>, held: &NodeState) -> bool {
+        self.unchanged(held)
+            && member_behind(table, held).is_none_or(|member| self.unchanged(member))
+    }
+
+    fn accepts(
         &self,
         table: &BTreeMap<String, NodeState>,
         self_name: &str,
         answer: &NodeUpdate,
-        version: u64,
     ) -> bool {
-        if answer.status() != NodeStatus::Alive || self.leaves.get(&answer.name) != Some(&version) {
-            return false;
-        }
         let target = self.target;
-        if is_live(target) && !self.leaves.contains_key(&target.name) {
-            return !is_discovered(target) || table.get(&target.name) == Some(target);
+        if let Some(held) = table.get(&answer.name).filter(|held| !self.unchanged(held)) {
+            // A member's own answer can clear a newer suspicion at the same socket.
+            return self.live_target().is_some_and(is_confirmed)
+                && self.unchanged(target)
+                && target.name == answer.name
+                && target.address == held.address
+                && held.version == target.version.saturating_add(1)
+                && answer.address == held.address
+                && answer.status() == NodeStatus::Alive
+                && !is_discovered(held)
+                && status_of(held) == NodeStatus::Suspected;
         }
-        restart_targets(table, self_name)
-            .find(|(held, _)| held.name == target.name)
-            .is_some_and(|(_, address)| address == target.address)
+        match &self.source {
+            ProbeSource::Join => true,
+            ProbeSource::Member => is_live(target) && table.get(&target.name) == Some(target),
+            ProbeSource::Restart { key, reports } => current_restart(table, self_name, target)
+                .is_some_and(|hint| {
+                    hint.key == key
+                        && hint.reports.first == reports.first
+                        && self.unchanged_target(table, hint.held)
+                }),
+        }
     }
 
-    /// A failed probe or another name at this socket consumes only the hint it used.
+    fn answer(
+        &self,
+        table: &BTreeMap<String, NodeState>,
+        self_name: &str,
+        answer: &NodeUpdate,
+    ) -> Option<NodeState> {
+        if answer.name == self_name
+            || !matches!(answer.status(), NodeStatus::Alive | NodeStatus::Leaving)
+            || !self.accepts(table, self_name, answer)
+        {
+            return None;
+        }
+        let held = table.get(&answer.name);
+        let mut entry = member_word(held, answer);
+        if let Some(held) = held {
+            if status_of(held) == NodeStatus::Leaving && answer.status() != NodeStatus::Alive {
+                return None;
+            }
+            let moved = is_confirmed(held) && held.address != answer.address;
+            if answer.status() == NodeStatus::Alive && (!is_live(held) || moved) {
+                entry.version = held.version.saturating_add(1);
+            }
+        }
+        Some(entry)
+    }
+
+    /// A failure or another name consumes only the observation used for this dial.
     fn discard_restart(&self, table: &mut BTreeMap<String, NodeState>, self_name: &str) {
+        let ProbeSource::Restart { key, reports } = &self.source else {
+            return;
+        };
         let target = self.target;
         let Some(held) = table.get(&target.name) else {
             return;
         };
-        if held.status != target.status || held.version != target.version {
+        if !self.unchanged_target(table, held) {
             return;
         }
-        if let Some(member) = member_behind(table, held) {
-            if status_of(member) == NodeStatus::Leaving
-                && self.leaves.get(&member.name) != Some(&member.version)
-            {
-                return;
-            }
-        }
+        let live = is_confirmed(held);
         let Some(own) = table.get_mut(self_name) else {
             return;
         };
-        for prefix in PROBE_SOURCES {
-            let key = format!("{prefix}{}", target.name);
-            if own
-                .metadata
-                .get(&key)
-                .is_some_and(|address| address.as_slice() == target.address.as_bytes())
-            {
-                own.metadata.remove(&key);
+        if own
+            .metadata
+            .get(key)
+            .and_then(|value| SocketReports::read(value))
+            .is_some_and(|(current, _)| current == *reports)
+        {
+            if live {
+                SocketReports::checked(own, key);
+            } else {
+                own.metadata.remove(key);
             }
         }
     }
@@ -627,12 +833,12 @@ impl<'a> Probe<'a> {
     }
 }
 
-/// Only a member's `Alive` reply to a probe started after its latest leave
-/// restores it. A new leave or a withdrawn socket invalidates a pending reply,
-/// including one through a relay or a pod alias.
+/// A reply needs both the dialled socket and the answering member to stay
+/// current. Only an `Alive` reply after the latest departure restores a member,
+/// and a failed probe consumes only its own report.
 ///
 /// Only this node writes under its name. A Ready pod cannot claim this
-/// node's address. A failure applies only to the socket the probe tried.
+/// node's address.
 pub(crate) enum Write<'a> {
     Leave,
     /// At equal versions a member's word beats a discovery and a leave
@@ -682,44 +888,14 @@ pub(crate) fn write_member(
     write: Write<'_>,
 ) -> Option<Written> {
     if let Write::Retire { probe, .. } = &write {
-        if !is_live(probe.target) {
+        if probe.live_target().is_none() {
             probe.discard_restart(table, self_name);
             return None;
         }
     }
-    let name = write.name(self_name);
-    let held = table
-        .get(name)
-        .map(|entry| (status_of(entry), entry.version));
-    note_probe_address(table, self_name, held, &write);
-    let confirmed = matches!(write, Write::Answer { .. } | Write::Retire { .. });
-    let entry = if let Some((NodeStatus::Leaving, version)) = held {
-        if name == self_name {
-            return None;
-        }
-        match write {
-            Write::Peer(leave)
-                if status_of(&leave) == NodeStatus::Leaving && leave.version > version =>
-            {
-                leave
-            }
-            Write::Answer { answer, probe }
-                if probe.restores(table, self_name, answer, version) =>
-            {
-                let mut entry = member_word(table.get(&answer.name), answer);
-                entry.version = version.saturating_add(1);
-                entry
-            }
-            _ => return None,
-        }
-    } else {
-        ruled(table, self_name, write)?
-    };
-    if confirmed && status_of(&entry) != NodeStatus::Leaving {
-        if let Some(own) = table.get_mut(self_name) {
-            forget_probe_address(own, &entry.name);
-        }
-    }
+    let entry = ruled(table, self_name, &write);
+    note_probe_address(table, self_name, &write, entry.as_ref());
+    let entry = entry?;
     let held = table.insert(entry.name.clone(), entry.clone());
     Some((held, entry))
 }
@@ -727,9 +903,23 @@ pub(crate) fn write_member(
 fn ruled(
     table: &BTreeMap<String, NodeState>,
     self_name: &str,
-    write: Write<'_>,
+    write: &Write<'_>,
 ) -> Option<NodeState> {
     let own = table.get(self_name);
+    let held = table.get(write.name(self_name));
+    if let Some(leave) = held.filter(|entry| status_of(entry) == NodeStatus::Leaving) {
+        match write {
+            Write::Answer { .. } => {}
+            Write::Peer(next)
+                if next.name != self_name
+                    && status_of(next) == NodeStatus::Leaving
+                    && next.version > leave.version =>
+            {
+                return Some(next.clone());
+            }
+            _ => return None,
+        }
+    }
     let entry = match write {
         Write::Leave => {
             let own = own?;
@@ -747,20 +937,12 @@ fn ruled(
                 ..own.clone()
             });
         }
-        Write::Peer(entry) => newer(table, entry)?,
-        Write::Answer { answer, probe } => {
-            let held = table.get(&answer.name);
-            let moved = probe.target.name == answer.name
-                && held.is_some_and(|held| probe.target.address != held.address);
-            if moved || !matches!(answer.status(), NodeStatus::Alive | NodeStatus::Leaving) {
-                return None;
-            }
-            member_word(held, answer)
-        }
+        Write::Peer(entry) => newer(table, own, entry)?,
+        Write::Answer { answer, probe } => return probe.answer(table, self_name, answer),
         Write::Retire { probe, answered } => {
-            let answered = answered?;
+            let answered = (*answered)?;
             let probed = probe.target;
-            let held = table.get(&probed.name)?;
+            let held = held?;
             if held != probed || answered == probed.name {
                 return None;
             }
@@ -776,21 +958,18 @@ fn ruled(
             entry
         }
         Write::Ready { name, address } => {
-            let version = table
-                .get(name)
-                .map_or(1, |held| held.version.saturating_add(1));
+            let version = held.map_or(1, |held| held.version.saturating_add(1));
             let entry = NodeState {
-                name: name.to_owned(),
-                address,
+                name: (*name).to_owned(),
+                address: address.clone(),
                 status: NodeStatus::Alive as i32,
                 version,
                 metadata: HashMap::from([(DISCOVERED.to_owned(), Vec::new())]),
             };
-            newer(table, entry)?
+            newer(table, own, &entry)?
         }
-        Write::NotReady(name) => {
-            let held = table
-                .get(name)
+        Write::NotReady(_) => {
+            let held = held
                 .filter(|held| matches!(status_of(held), NodeStatus::Init | NodeStatus::Alive))?;
             NodeState {
                 status: NodeStatus::Suspected as i32,
@@ -798,10 +977,8 @@ fn ruled(
                 ..held.clone()
             }
         }
-        Write::Deleted(name) => {
-            let held = table
-                .get(name)
-                .filter(|held| status_of(held) != NodeStatus::Down)?;
+        Write::Deleted(_) => {
+            let held = held.filter(|held| status_of(held) != NodeStatus::Down)?;
             NodeState {
                 status: NodeStatus::Down as i32,
                 version: held.version.saturating_add(1),
@@ -826,30 +1003,53 @@ fn member_word(held: Option<&NodeState>, answer: &NodeUpdate) -> NodeState {
 }
 
 /// `entry`, where it replaces the entry held under its name or none is held.
-fn newer(table: &BTreeMap<String, NodeState>, mut entry: NodeState) -> Option<NodeState> {
+fn newer(
+    table: &BTreeMap<String, NodeState>,
+    own: Option<&NodeState>,
+    entry: &NodeState,
+) -> Option<NodeState> {
     let Some(held) = table.get(&entry.name) else {
-        return Some(entry);
+        return Some(entry.clone());
     };
-    if !replaces(table, held, &entry) {
+    if !replaces(table, own, held, entry) {
         return None;
     }
-    if matches!(status_of(&entry), NodeStatus::Suspected | NodeStatus::Down) {
+    if matches!(status_of(entry), NodeStatus::Suspected | NodeStatus::Down) {
         if entry.address != held.address {
             return None;
         }
         // A missed pod probe cannot turn a confirmed member back into a discovery.
         if !is_discovered(held) && entry.metadata.get(DISCOVERED).is_some_and(Vec::is_empty) {
-            entry.metadata.clone_from(&held.metadata);
+            return Some(NodeState {
+                metadata: held.metadata.clone(),
+                ..entry.clone()
+            });
         }
     }
-    Some(entry)
+    Some(entry.clone())
 }
 
-fn replaces(table: &BTreeMap<String, NodeState>, held: &NodeState, incoming: &NodeState) -> bool {
+fn replaces(
+    table: &BTreeMap<String, NodeState>,
+    own: Option<&NodeState>,
+    held: &NodeState,
+    incoming: &NodeState,
+) -> bool {
     let later = incoming.version > held.version;
     if is_ready_pod(incoming) {
+        if is_confirmed(held) {
+            return false;
+        }
+        let same_pod = own
+            .and_then(|own| own.metadata.get(&format!("{POD_PROBE}{}", held.name)))
+            .and_then(|value| SocketReports::read(value))
+            .is_some_and(|(_, address)| address == incoming.address);
+        let changed = held.address != incoming.address;
+        if same_pod && !changed && is_ready_pod(held) {
+            return false;
+        }
         let replaceable = member_behind(table, held).is_none_or(|member| !is_live(member));
-        return later && (held.address != incoming.address || replaceable);
+        return later && (replaceable || (!same_pod && changed));
     }
     let same = incoming.version == held.version;
     let leave =

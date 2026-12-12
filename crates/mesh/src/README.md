@@ -210,16 +210,22 @@ A failed probe applies only to the socket it tried.
 If a different member answers a direct probe with `Alive`, the previous
 member goes `Down` only if its live entry still matches the one probed.
 
-The watch can supply a Ready pod's socket before or after a peer records `Leaving`.
-Only the member's `Alive` reply to a probe started after its latest leave
-restores it. A newer leave or a move of the pod invalidates a pending probe
-of the old socket. This also holds for relayed probes and pod aliases.
+A restarted member starts at version 1. If a peer holds a newer `Down` or
+`Leaving`, that report gives the peer a socket to probe. An `Alive` reply
+to a probe started after the departure restores the member one version
+above it. A newer departure, a move or a withdrawal invalidates a pending
+reply, even through a relay or a pod alias.
 
-For a possible restart, the mesh tries the Ready pod's socket first.
-If the direct probe and its relays fail, the mesh drops that socket and can
-try a different address from gossip. A new report can supply a socket again.
+The mesh remembers a Ready pod's socket separately from the address the
+member advertises. An ordinary reply keeps the pod socket available for a
+restart, and a relist of the same pod leaves the advertised address intact.
+The mesh tries the pod first. If the direct probe and its relays fail, it
+drops only the report it used. A new report survives even at the same address.
+
 With no other live member, probes of possible restarts alternate with attempts
-to reach the configured join peers.
+to reach the configured join peers. Each join peer has its own retry state
+by position in `--mesh-peer-urls`. A member named `init_peer` can rejoin at
+a configured address even without a pod or gossip report.
 
 Only the owner of a `worker:` key tombstones it. Without `--mesh-server-name`
 a restarted gateway comes back under a fresh random name, so the old name

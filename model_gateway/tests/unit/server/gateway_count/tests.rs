@@ -36,8 +36,11 @@ fn table(members: &[(&str, NodeStatus)]) -> ClusterState {
     Arc::new(RwLock::new(nodes.collect::<BTreeMap<_, _>>()))
 }
 
-fn count(n: u32) -> NonZeroU32 {
-    NonZeroU32::new(n).expect("a count above 0")
+fn first_count(state: &ClusterState, sought: bool) -> Option<u32> {
+    let (source, told) = told_source();
+    source.mesh_count(state, "g1", sought);
+    let counts = told.lock();
+    counts.first().copied()
 }
 
 #[test]
@@ -46,13 +49,13 @@ fn a_peer_that_leaves_the_mesh_tells_every_remaining_engine_one_fewer() {
     let all_alive = names.map(|name| (name, NodeStatus::Alive));
     let gateways = names.map(|name| (name, table(&all_alive), told_source()));
     for (name, state, (source, _)) in &gateways {
-        source.counted(mesh_count(state, name, false).expect("peers heard"));
+        source.mesh_count(state, name, false);
     }
     for (name, state, (source, told)) in &gateways[..2] {
         if let Some(gone) = state.write().get_mut("g3") {
             gone.status = NodeStatus::Down as i32;
         }
-        source.counted(mesh_count(state, name, false).expect("peers heard"));
+        source.mesh_count(state, name, false);
         assert_eq!(*told.lock(), [3, 2], "{name}");
     }
 }
@@ -61,29 +64,26 @@ fn a_peer_that_leaves_the_mesh_tells_every_remaining_engine_one_fewer() {
 fn a_peer_that_joins_the_mesh_tells_the_engine_one_more() {
     let state = table(&[("g1", NodeStatus::Alive), ("g2", NodeStatus::Alive)]);
     let (source, told) = told_source();
-    source.counted(mesh_count(&state, "g1", false).expect("a peer heard"));
+    source.mesh_count(&state, "g1", false);
     let joined = table(&[("g3", NodeStatus::Alive)]).read().clone();
     state.write().extend(joined);
-    source.counted(mesh_count(&state, "g1", false).expect("peers heard"));
+    source.mesh_count(&state, "g1", false);
     assert_eq!(*told.lock(), [2, 3]);
 }
 
 #[test]
 fn a_suspected_peer_keeps_its_share_until_it_is_down_or_leaving() {
     let held = [("g2", NodeStatus::Suspected), ("g3", NodeStatus::Alive)];
-    assert_eq!(mesh_count(&table(&held), "g1", false), Some(count(3)));
+    assert_eq!(first_count(&table(&held), false), Some(3));
     let gone = [("g2", NodeStatus::Down), ("g3", NodeStatus::Leaving)];
-    assert_eq!(mesh_count(&table(&gone), "g1", true), Some(count(1)));
+    assert_eq!(first_count(&table(&gone), true), Some(1));
 }
 
 #[test]
 fn the_mesh_count_never_falls_to_0_while_this_gateway_runs() {
     let with_self_down = [("g1", NodeStatus::Down), ("g2", NodeStatus::Leaving)];
-    assert_eq!(
-        mesh_count(&table(&with_self_down), "g1", true),
-        Some(count(1))
-    );
-    assert_eq!(mesh_count(&table(&[]), "g1", true), Some(count(1)));
+    assert_eq!(first_count(&table(&with_self_down), true), Some(1));
+    assert_eq!(first_count(&table(&[]), true), Some(1));
 }
 
 #[test]
@@ -95,46 +95,71 @@ fn two_names_at_one_address_count_as_one_gateway() {
         member("g2-before", "10.1.0.2:7000", NodeStatus::Suspected),
     ];
     let state = Arc::new(RwLock::new(BTreeMap::from(state)));
-    assert_eq!(mesh_count(&state, "g1", false), Some(count(2)));
+    assert_eq!(first_count(&state, false), Some(2));
 }
 
 #[test]
 fn a_mesh_that_has_heard_of_no_peer_has_no_answer_until_it_has_sought_its_peers() {
     let alone = table(&[("g1", NodeStatus::Alive)]);
-    assert_eq!(mesh_count(&alone, "g1", false), None);
-    assert_eq!(mesh_count(&alone, "g1", true), Some(count(1)));
+    assert_eq!(first_count(&alone, false), None);
+    assert_eq!(first_count(&alone, true), Some(1));
 }
 
-/// A discovery's entry for a pod is no gateway of its own: beside members'
-/// own words it counts for nothing, and alone it holds the answer back until
-/// its member answers for it or it is down.
+/// A discovery alone delays the first count until its member answers or the pod goes down.
 #[test]
 fn a_discovered_entry_counts_only_by_its_members_own_word() {
     let state = table(&[("g1", NodeStatus::Alive)]);
     MemberTable::new(Arc::clone(&state), "g1").pod_ready("r2", "10.1.0.2:7000".to_string());
-    assert_eq!(
-        mesh_count(&state, "g1", true),
-        None,
-        "a discovery's entry alone"
-    );
+    assert_eq!(first_count(&state, true), None, "a discovery's entry alone");
     let own = member("Mesh_ab", "10.9.0.2:7000", NodeStatus::Alive);
     state.write().insert(own.0, own.1);
-    assert_eq!(
-        mesh_count(&state, "g1", true),
-        Some(count(2)),
-        "beside its own word"
-    );
+    assert_eq!(first_count(&state, true), Some(2), "beside its own word");
     state.write().remove("Mesh_ab");
     if let Some(r2) = state.write().get_mut("r2") {
         r2.status = NodeStatus::Down as i32;
     }
-    assert_eq!(mesh_count(&state, "g1", true), Some(count(1)), "down");
+    assert_eq!(first_count(&state, true), Some(1), "down");
 }
 
 #[test]
 fn a_source_with_no_answer_yet_tells_the_engine_nothing() {
     let (_source, told) = told_source();
     assert!(told.lock().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_pod_can_delay_only_the_first_mesh_count() {
+    use tokio::sync::mpsc;
+    use NodeStatus::{Alive, Down, Leaving, Suspected};
+
+    for sought in [true, false] {
+        let state = table(&[("g1", Alive)]);
+        MemberTable::new(Arc::clone(&state), "g1").pod_ready("pod", "10.1.0.2:7000".into());
+        let (source, told) = told_source();
+        let (tick, mut rounds) = mpsc::unbounded_channel();
+        let task = count_by_mesh(source, Arc::clone(&state), "g1".into(), move || {
+            tick.send(()).expect("round observed");
+            sought
+        });
+        rounds.recv().await.expect("first round");
+        assert!(told.lock().is_empty());
+
+        for (statuses, expected) in [
+            ([Alive, Suspected, Alive], &[4][..]),
+            ([Leaving, Down, Leaving], &[4, 1]),
+            ([Down, Down, Leaving], &[4, 1]),
+            ([Alive, Down, Leaving], &[4, 1, 2]),
+        ] {
+            let peers = ["g2", "g3", "g4"]
+                .into_iter()
+                .zip(statuses)
+                .map(|(name, status)| member(name, name, status));
+            state.write().extend(peers);
+            rounds.recv().await.expect("next round");
+            assert_eq!(*told.lock(), expected, "{statuses:?}, sought={sought}");
+        }
+        task.abort();
+    }
 }
 
 #[tokio::test(start_paused = true)]
