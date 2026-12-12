@@ -1298,6 +1298,7 @@ const REPLICA_FIELDS: &[(&str, &[ReplicaField])] = &[
             ("term_seen", 3, Type::Uint64),
             ("max_backlog", 4, Type::Uint32),
             ("last_applied_term", 5, Type::Uint64),
+            ("rate_limit_copies", 6, Type::Bool),
         ],
     ),
     (
@@ -1307,6 +1308,11 @@ const REPLICA_FIELDS: &[(&str, &[ReplicaField])] = &[
             ("term", 2, Type::Uint64),
             ("events", 3, Type::Message),
             ("resync_required", 4, Type::Bool),
+            ("snapshot", 5, Type::Message),
+            ("head_seq", 6, Type::Uint64),
+            ("acquired_at_micros", 7, Type::Uint64),
+            ("acquired_by", 8, Type::String),
+            ("acquired_term", 9, Type::Uint64),
         ],
     ),
     (
@@ -1327,21 +1333,84 @@ fn the_replica_rejoin_fields_are_pinned() {
     for (message_name, expected) in REPLICA_FIELDS {
         let compiled = message(controller, message_name)
             .unwrap_or_else(|| panic!("{message_name} is missing from {CONTROLLER_PROTO}"));
-        let found: Vec<(String, i32, Type)> = fields(compiled)
+        let found: Vec<_> = fields(compiled)
             .into_iter()
             .filter(|(name, _, _, _, _)| {
                 expected
                     .iter()
                     .any(|(pinned, _, _)| *pinned == name.as_str())
             })
-            .map(|(name, number, kind, _, _)| (name, number, kind))
             .collect();
-        let expected: Vec<(String, i32, Type)> = expected
+        let expected: Vec<_> = expected
             .iter()
-            .map(|(name, number, kind)| ((*name).to_owned(), *number, *kind))
+            .map(|&(name, number, kind)| (name.to_owned(), number, kind, name == "events", false))
             .collect();
         assert_eq!(found, expected, "{message_name}: a rejoin field moved");
     }
+    for (owner, number) in [("ReplicationEvent", 10), ("ReplicationSnapshot", 7)] {
+        let field = message(controller, owner)
+            .and_then(|m| m.field.iter().find(|field| field.name() == "rate_limits"))
+            .unwrap_or_else(|| panic!("{owner}.rate_limits is missing"));
+        assert_eq!(field.number(), number, "{owner}.rate_limits");
+        assert_eq!(field.r#type(), Type::Message);
+        assert_eq!(field.type_name(), ".smg.policy.v1.RateLimitCopy");
+        assert_eq!(field.label(), Label::Optional);
+    }
+}
+
+#[test]
+fn a_rate_limit_copy_pins_each_amount_and_its_number() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    assert_eq!(
+        enum_values(controller, "RateLimitCopy.By"),
+        Some(proto_enum("BY", &["Tenant", "Admission"]))
+    );
+    let copy = message(controller, "RateLimitCopy").expect("RateLimitCopy is a message");
+    let expected = [
+        ("generation", 1, Type::Uint64),
+        ("digest", 2, Type::String),
+        ("admission", 3, Type::String),
+        ("limit_index", 4, Type::Uint32),
+        ("by", 5, Type::Enum),
+        ("source_seq", 6, Type::Uint64),
+        ("age_micros", 7, Type::Uint64),
+        ("amount_mask", 8, Type::Uint32),
+        ("refund_mask", 9, Type::Uint32),
+        ("page", 10, Type::Uint32),
+        ("last_page", 11, Type::Bool),
+        ("replacement_seq", 12, Type::Uint64),
+        ("tenant_fingerprints", 13, Type::Fixed64),
+        ("spent", 14, Type::Double),
+    ]
+    .map(|(name, number, kind)| {
+        let repeated = matches!(name, "tenant_fingerprints" | "spent");
+        (name.to_owned(), number, kind, repeated, false)
+    });
+    assert_eq!(fields(copy), expected, "the rate limit copy layout moved");
+    for field in &copy.field {
+        if field.label() == Label::Repeated {
+            let packed = field.options.as_ref().and_then(|options| options.packed);
+            assert_eq!(packed, Some(true), "{} must be packed", field.name());
+        }
+        if field.name() == "by" {
+            assert_eq!(field.type_name(), ".smg.policy.v1.RateLimitCopy.By");
+        }
+    }
+    let plugin = file(&set, PLUGIN_PROTO).expect("the plugin file is in the descriptor set");
+    let amounts = [
+        "Requests",
+        "Tokens",
+        "OutputTokens",
+        "UncachedTokens",
+        "CachedTokens",
+        "InputTokens",
+    ];
+    assert_eq!(
+        enum_values(plugin, "LimitAmount"),
+        Some(proto_enum("LIMIT_AMOUNT", &amounts))
+    );
 }
 
 /// The session's value is stated once, beside `Identity` in the plugin

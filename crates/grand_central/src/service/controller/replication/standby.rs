@@ -314,11 +314,9 @@ impl Staged {
     /// snapshot's next part, staged, and at the last part the snapshot
     /// whole, as [`Follower::restore`] takes it: the cut the store is
     /// restored from, and the leader's standing generation where the first
-    /// part stated one. A part is its snapshot's next where its
-    /// batch carries no event and says the place and the epoch the first
-    /// part said, under the next number. The first part alone states a
-    /// generation. Anything else is refused by its
-    /// path, and the stream is left with nothing restored.
+    /// part stated one. Parts must arrive in order at one position and epoch,
+    /// without events or rate-limit copies. Only the first may state a
+    /// generation. A refusal names the field and leaves the store intact.
     pub(crate) fn take(
         &mut self,
         batch: &proto::ReplicationBatch,
@@ -333,6 +331,12 @@ impl Staged {
         };
         if !batch.events.is_empty() {
             return refused("batch.events", "events in a part of a snapshot");
+        }
+        if part.rate_limits.is_some() {
+            return refused(
+                "batch.snapshot.rate_limits",
+                "a rate-limit copy the standby did not request",
+            );
         }
         // A part says its snapshot's place as a heartbeat says the head.
         let Some(seq) = batch.first_seq.checked_sub(1) else {
@@ -641,20 +645,10 @@ impl StreamSync<'_> {
             self.since = since;
             return Ok(term);
         }
-        let takes = self.writer.lag.takes.lock();
-        let first = match &takes.stream {
-            Some(first) if takes.withdrawn == self.since => first,
-            // The election withdrew the stream while a batch was in flight.
-            _ => return Err(withdrawn),
-        };
-        let same = stated
-            .as_ref()
-            .map_or(first.0.stamp == 0, |take| take == first);
-        if !same {
-            drop(takes);
-            return Err(self.unread(CHANGED_TAKE, landed));
-        }
-        Ok(first.1)
+        self.writer
+            .continued_term(stated.as_ref(), self.since)
+            .map_err(|refused| self.unread(refused, landed))?
+            .ok_or(withdrawn)
     }
 
     /// An unread value of the stream shows the standby behind its leader.
@@ -757,6 +751,24 @@ impl LagWriter {
             self.lag.clear_frame()
         });
         started
+    }
+
+    fn continued_term(
+        &self,
+        stated: Option<&(Take, u64)>,
+        since: u64,
+    ) -> Result<Option<u64>, Refused> {
+        let takes = self.lag.takes.lock();
+        let first = match &takes.stream {
+            Some(first) if takes.withdrawn == since => first,
+            // The election withdrew the stream while a batch was in flight.
+            _ => return Ok(None),
+        };
+        if stated.map_or(first.0.stamp == 0, |take| take == first) {
+            Ok(Some(first.1))
+        } else {
+            Err(CHANGED_TAKE)
+        }
     }
 
     /// Stores the frame's instant, and returns what the frame before left.
@@ -1275,6 +1287,7 @@ impl Standby {
             term_seen: leader.term.max(self.shared.store_term()),
             max_backlog: 0,
             last_applied_term: place.term,
+            rate_limit_copies: false,
         };
         let (frames, sent) = mpsc::channel(FRAMES);
         // The hello is in the channel before the call opens.

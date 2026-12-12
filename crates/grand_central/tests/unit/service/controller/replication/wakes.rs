@@ -40,6 +40,7 @@ impl Driven {
                 term_seen: leader.term,
                 max_backlog: 0,
                 last_applied_term: place.term,
+                rate_limit_copies: false,
             })),
         };
         let size = u32::try_from(hello.encoded_len()).expect("a small frame");
