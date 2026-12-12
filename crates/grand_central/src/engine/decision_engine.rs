@@ -655,9 +655,6 @@ pub enum DecisionRefused {
     /// The request is a decode or encode side sent on its own: a pair is asked at its prefill,
     /// and that one request decides both sides.
     PairSide,
-    /// The store filed no lease for the pick.
-    #[deprecated(note = "the engine no longer returns this refusal")]
-    Unleased,
     /// The decision panicked. It cost this request alone: the next one decides on new buffers.
     Faulted,
     /// The store takes no decode side under the lease a decode call named, for the reason it

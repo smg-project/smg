@@ -5,7 +5,7 @@
 use std::thread;
 
 use super::*;
-use crate::test_support::{ready_worker, render_with_recorder, sorted_series, WorkerRegistry};
+use crate::test_support::{ready_worker, WorkerRegistry};
 
 /// Runs `step` on another thread and stops it on `worker`'s publish lock
 /// once `reached` reads true. There the worker is set overloaded as the
@@ -49,63 +49,6 @@ fn set_overloaded_mid_step(
 enum Leaving {
     Replaced,
     Removed,
-}
-
-#[test]
-fn lowering_overload_after_a_refresh_releases_only_the_models_charged() {
-    for leaving in [None, Some(Leaving::Replaced), Some(Leaving::Removed)] {
-        let registry = WorkerRegistry::new();
-        let url = "http://127.0.0.1:9721";
-        let worker = ready_worker(url, "old");
-        let other = ready_worker("http://127.0.0.1:9722", "new");
-        let id = registry.register(Arc::clone(&worker)).expect("registers");
-        registry.register(Arc::clone(&other)).expect("registers");
-        let rendered = render_with_recorder(|| {
-            assert!(registry.set_worker_overloaded(&other, true));
-            assert!(registry.set_worker_overloaded(&worker, true));
-            assert!(registry.refresh_models(&worker, vec![ModelCard::new("new")]));
-            assert!(!registry.set_worker_overloaded(&worker, true));
-
-            match leaving {
-                None => assert!(registry.set_worker_overloaded(&worker, false)),
-                Some(Leaving::Replaced) => assert!(registry.replace(&id, ready_worker(url, "new"))),
-                Some(Leaving::Removed) => assert!(registry.remove(&id).is_some()),
-            }
-        });
-        let series = sorted_series(&rendered);
-        assert!(
-            series.contains(&r#"smg_workers_overloaded{model="old"} 0"#),
-            "{rendered}"
-        );
-        assert!(
-            series.contains(&r#"smg_workers_overloaded{model="new"} 1"#),
-            "{rendered}"
-        );
-        assert_eq!(registry.overloaded_worker_count("old"), 0, "{leaving:?}");
-        assert_eq!(registry.overloaded_worker_count("new"), 1, "{leaving:?}");
-        assert_eq!(registry.overload_edges(), 3);
-        assert_eq!(registry.clear_all_overload_flags(), 1);
-        assert_eq!(registry.overloaded_worker_count("new"), 0);
-    }
-}
-
-#[test]
-fn each_new_overload_charges_the_cards_read_at_that_transition() {
-    let registry = WorkerRegistry::new();
-    let worker = ready_worker("http://127.0.0.1:9723", "old");
-    registry.register(Arc::clone(&worker)).expect("registers");
-    assert!(registry.set_worker_overloaded(&worker, true));
-    let cards = vec![ModelCard::new("first"), ModelCard::new("second")];
-    assert!(registry.refresh_models(&worker, cards));
-    assert!(registry.set_worker_overloaded(&worker, false));
-    assert!(registry.set_worker_overloaded(&worker, true));
-    assert_eq!(registry.overloaded_worker_count("old"), 0);
-    assert_eq!(registry.overloaded_worker_count("first"), 1);
-    assert_eq!(registry.overloaded_worker_count("second"), 1);
-    assert!(registry.refresh_models(&worker, vec![ModelCard::new("old")]));
-    assert_eq!(registry.clear_all_overload_flags(), 1);
-    assert_eq!(registry.overloaded_worker_count("first"), 0);
-    assert_eq!(registry.overloaded_worker_count("second"), 0);
 }
 
 #[derive(Clone, Copy, Debug)]

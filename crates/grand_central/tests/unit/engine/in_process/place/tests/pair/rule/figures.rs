@@ -110,34 +110,6 @@ async fn a_silent_worker_of_a_pair_is_costed_over_the_workers_a_routes_rule_take
     }
 }
 
-#[test]
-fn a_refused_worker_cannot_change_the_weighted_winner_on_either_side() {
-    for (list, side) in ["prefill", "decode"].into_iter().enumerate() {
-        let mut document = PolicySpec::pair_presets("random", "random").expect("presets");
-        document.generation = 1;
-        let profile = document.profiles.get_mut(side).expect("the side's profile");
-        profile.score = serde_json::from_value(serde_json::json!([
-            { "least-requests": { "weight": 2 } }, "fewest-sessions"
-        ]))
-        .expect("the two scorers");
-        profile.pick = "best".into();
-        let engine = hosted(engine_of(&document));
-        let lists = Lists::of(3, 3);
-        let workers = [&lists.prefills, &lists.decodes][list];
-        for (worker, requests) in workers.iter().zip([1, 2, 6]) {
-            for _ in 0..requests {
-                worker.increment_load();
-            }
-        }
-        workers[0].increment_routing_key_load("one");
-        workers[2].increment_routing_key_load("two");
-        let refused = id_at(&lists, list, 2);
-        let admits = |worker: &dyn Worker| worker_id(worker) != refused;
-        assert_eq!(placed_by(engine, &lists, None)[list], 1, "{side}");
-        assert_eq!(placed_by(engine, &lists, Some(&admits))[list], 0, "{side}");
-    }
-}
-
 /// Under `bucket` a pair's balance test reads the prefills the rule takes.
 #[test]
 fn the_bucket_weighs_the_prefills_a_routes_rule_takes() {

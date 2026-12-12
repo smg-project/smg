@@ -1159,12 +1159,7 @@ fn made<T>(decided: Result<T, DecisionRefused>, caught: &mut bool) -> Result<T, 
             *caught = true;
             Err(Reason::Unspecified)
         }
-        #[expect(deprecated, reason = "match every public refusal, including Unleased")]
-        Err(
-            refused @ (DecisionRefused::PairSide
-            | DecisionRefused::Unleased
-            | DecisionRefused::Decode(_)),
-        ) => {
+        Err(refused @ (DecisionRefused::PairSide | DecisionRefused::Decode(_))) => {
             debug_assert!(false, "a decision over worker lists refused: {refused:?}");
             Err(Reason::Unspecified)
         }

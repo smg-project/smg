@@ -465,11 +465,10 @@ pub trait Scorer: Lifecycle + Debug {
     /// decision refuses it by its own word. A router that narrows its
     /// candidates by the rule ahead of its policy places the request so.
     ///
-    /// Where several scorers order the same phase, their weighted sum
-    /// can turn on a third row even if each says no. The rule then applies
-    /// ahead of scoring too. Under a picker that keeps no order, only the
-    /// targets are checked if no scorer orders the phase or just one
-    /// orders it and says no.
+    /// Under a profile whose scorers all say no and whose picker keeps
+    /// no order, the rule is asked of a decision's targets. The scorers
+    /// are then handed every row the filters keep, the workers the rule
+    /// refuses among them.
     ///
     /// The word holds where the scorer orders a request's rows
     /// ([`Self::orders_at`]): a single request's, or a prefill's or a
@@ -9697,33 +9696,36 @@ impl Engine {
             .collect();
         #[cfg(feature = "in-process")]
         let some_take_turns = takes_turns.contains(&true);
-        // Normalizing over another row can change the gaps between scores
-        // and so the weighted winner, even when each scorer keeps its order.
-        #[cfg(feature = "in-process")]
-        let by_rows = |profile: &Profile, phase| {
-            let mut active = profile.scorers.iter().filter(|stage| {
-                stage.weight != 0.0
-                    && stage.scorer.orders_at(phase)
-                    && stage.scorer.spread() != ScoreSpread::Alike
-            });
-            active
-                .next()
-                .is_some_and(|first| first.scorer.orders_by_its_rows() || active.next().is_some())
-        };
+        // A scorer that orders no single request's rows holds none by a
+        // figure over them, whatever it says of its order.
         #[cfg(feature = "in-process")]
         let orders_by_rows: Box<[bool]> = profiles
             .iter()
-            .map(|profile| by_rows(profile, Phase::Single))
+            .map(|profile| {
+                let by_rows = |stage: &WeightedScorer| {
+                    stage.scorer.orders_by_its_rows() && stage.scorer.orders_at(Phase::Single)
+                };
+                profile.scorers.iter().any(by_rows)
+            })
             .collect();
         #[cfg(feature = "in-process")]
         let some_hold_ahead = some_take_turns || orders_by_rows.contains(&true);
-        // A pair's two-row picker scores only the two rows it draws.
+        // A side of a pair is read by its own phase: a scorer that orders
+        // no prefill's rows holds no pair by a figure over them. Nor does
+        // one under a picker that draws two rows: the scorers are handed
+        // the two rows drawn and no other, and holding such a pair would
+        // ask the rule of every worker where its draws ask it of the pick.
         #[cfg(feature = "in-process")]
         let sides_by_rows: Box<[[bool; 2]]> = profiles
             .iter()
             .map(|profile| {
                 let draws_two = DRAWS_TWO.contains(&profile.picker.name());
-                [Phase::Prefill, Phase::Decode].map(|side| !draws_two && by_rows(profile, side))
+                [Phase::Prefill, Phase::Decode].map(|side| {
+                    let by_rows = |stage: &WeightedScorer| {
+                        stage.scorer.orders_by_its_rows() && stage.scorer.orders_at(side)
+                    };
+                    !draws_two && profile.scorers.iter().any(by_rows)
+                })
             })
             .collect();
         #[cfg(feature = "in-process")]

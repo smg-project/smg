@@ -131,17 +131,6 @@ async fn on_a_bed<F: Future<Output = ()>>(
         };
         let settings = RouterConfig::default();
         let (app, stage) = stage_at(address, settings, pushed, sides, mode).await;
-        // The digest can change before the gateway starts reading priority headers.
-        let policies = &stage.policy_registry;
-        let engine = policies.engine().expect("the gateway's own engine");
-        let callers = policies.callers();
-        let caller = TenantRequestMeta::new(TenantKey::new(OWN_TENANT));
-        let bulk = headers_asking("bulk");
-        let stated = |headers| callers.states(placement::Stated::nothing(), headers, Some(&caller));
-        until("preemption and the bulk priority band", || {
-            engine.can_preempt() && stated(Some(&bulk)) != stated(None)
-        })
-        .await;
         let bed = Bed {
             app,
             stage,

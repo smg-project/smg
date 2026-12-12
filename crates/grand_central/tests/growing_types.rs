@@ -37,9 +37,9 @@ use smg_grand_central::engine::{GivenUp, Refusal, TextKey, TokenKey};
 use smg_grand_central::{
     document::Needs,
     engine::{
-        DecisionRefused, Demands, DrawUnit, EncodeMember, HashSeeds, Health, LoadRow, Phase, Plain,
-        PoolWord, Profile, Request, RequestFacts, ScoreFront, ScoreSpread, Shortlist,
-        WeightedScorer, WireModes, WorkerId,
+        Demands, DrawUnit, EncodeMember, HashSeeds, Health, LoadRow, Phase, Plain, PoolWord,
+        Profile, Request, RequestFacts, ScoreFront, ScoreSpread, Shortlist, WeightedScorer,
+        WireModes, WorkerId,
     },
     load::SignalCell,
     policies::prefix_hash::HeadRule,
@@ -160,19 +160,6 @@ fn a_match_on_a_stages_answer_keeps_an_arm_for_the_rest() {
         _ => ANOTHER,
     };
     assert_eq!(unit(DrawUnit::default()), "row");
-}
-
-#[test]
-#[expect(deprecated, reason = "callers can still match the Unleased refusal")]
-fn a_caller_can_match_an_unleased_decision() {
-    let word = |refusal: DecisionRefused| match refusal {
-        DecisionRefused::PairSide => "pair-side",
-        DecisionRefused::Unleased => "unleased",
-        DecisionRefused::Faulted => "faulted",
-        DecisionRefused::Decode(_) => "decode",
-        _ => ANOTHER,
-    };
-    assert_eq!(word(DecisionRefused::Unleased), "unleased");
 }
 
 /// The word a placing call says of a controller's answer it gave up is

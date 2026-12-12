@@ -76,8 +76,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # A manual base build needs origin/main while checkout still has access.
-          fetch-depth: ${{ (github.event_name == 'pull_request' || matrix.side == 'head') && 100 || 0 }}
+          fetch-depth: 100
           persist-credentials: false
 
       - name: Setup Rust
@@ -90,7 +89,7 @@ jobs:
       # The harness in the dev profile: it starts processes and reads /proc, and its
       # speed is none of the figures. The base: on a pull_request event the checkout
       # is the merge ref, whose first parent is the base branch's tip; on a dispatch
-      # it is the branch's tip itself, so the base is origin/main.
+      # it is the branch's tip itself, so the base is origin/main, fetched.
       - name: Build the side
         timeout-minutes: 40
         run: |
@@ -104,7 +103,7 @@ jobs:
             if [ "${{ github.event_name }}" = "pull_request" ]; then
               base=$(git rev-parse HEAD^1)
             else
-              base=$(git rev-parse refs/remotes/origin/main)
+              git fetch --quiet --depth=1 origin main; base=$(git rev-parse FETCH_HEAD)
             fi
             target/debug/grand-central-perf base "$base" --out "$out" --target "$GITHUB_WORKSPACE/target"
           fi

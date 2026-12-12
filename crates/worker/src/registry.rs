@@ -19,10 +19,11 @@ use std::{
 
 use arc_swap::ArcSwap;
 use dashmap::{mapref::entry::Entry, DashMap};
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxBuildHasher;
 use tokio::sync::{broadcast, mpsc, Notify};
 use uuid::Uuid;
 
+use self::overload_edge::EdgeHeld;
 use crate::{
     connection::engine::EngineConnector,
     health::circuit_breaker::CircuitState,
@@ -153,9 +154,6 @@ struct GlobalRoutingSnapshot<G> {
 /// instructions with the map lookups on top. The kv index hashes its tenant
 /// and node maps the same way.
 type ModelIndex<G> = Arc<DashMap<String, Arc<G>, FxBuildHasher>>;
-
-type ChargedModels = FxHashMap<String, Vec<String>>;
-type EdgeHeld<'a> = parking_lot::MutexGuard<'a, ChargedModels>;
 
 /// Shards of the maps that hold one entry a model: the model index, which
 /// [`WorkerRegistry::get_models`] iterates on request paths, on any host,
@@ -297,10 +295,13 @@ pub struct WorkerRegistry<G> {
     /// one. Read by every router at its overload decision points.
     overload_shed: Arc<AtomicBool>,
 
-    /// Serializes flag flips, counter changes and gauge writes. A worker's
-    /// cards can change while its flag is up, so each URL keeps the model
-    /// IDs charged when the flag rose. Only transitions and departures lock it.
-    overload_transitions: Arc<parking_lot::Mutex<ChargedModels>>,
+    /// Serializes overload *edges* so a flag flip and its counter adjustment
+    /// land as one step. Two group loops flipping the same worker in opposite
+    /// directions would otherwise be free to apply their deltas in the reverse
+    /// order and leave the counter disagreeing with the flag. A poll takes it
+    /// only where its verdict changes, a replacement or a removal until the
+    /// worker leaves `workers`, and no request path takes it.
+    overload_transitions: Arc<parking_lot::Mutex<()>>,
 
     /// How many overload edges the registry applied ([`Self::overload_edges`]):
     /// one add an edge, made under the lock above.
@@ -420,7 +421,7 @@ impl<G: Generation> WorkerRegistry<G> {
             )),
             pool_sizes: pool::PoolSizes::default(),
             overload_shed: Arc::new(AtomicBool::new(false)),
-            overload_transitions: Arc::default(),
+            overload_transitions: Arc::new(parking_lot::Mutex::new(())),
             overload_edges: Arc::new(AtomicU64::new(0)),
             model_imports: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
@@ -742,55 +743,58 @@ impl<G: Generation> WorkerRegistry<G> {
         if worker.is_overloaded() == overloaded {
             return false;
         }
-        let charge = overloaded.then(|| worker_model_ids(worker));
-        let emptied = {
-            let mut edge = self.overload_transitions.lock();
+        // Allocate the keys before taking the edge lock; only the flag flip,
+        // the counter deltas and the gauge publish go inside it. The publish
+        // must share the critical section: published after release, two edges
+        // on one model can land their gauge writes in the reverse order and
+        // pin a stale value until the next transition. Counter GC re-locks a
+        // `model_overloaded` shard, so it stays outside.
+        let model_ids = worker_model_ids(worker);
+        let counts = {
+            let edge = self.hold_overload_edge();
             if !self.is_current_handle(worker) {
                 return false;
             }
-            self.apply_overload_edge(&mut edge, worker, charge)
+            self.apply_overload_edge(&edge, worker, overloaded, model_ids)
         };
-        let flipped = emptied.is_some();
-        self.forget_emptied_overload_counts(emptied);
+        let flipped = counts.is_some();
+        self.forget_emptied_overload_counts(counts);
         flipped
     }
 
-    /// Charge the current handle or release its previous charge. Returns
-    /// the models left at zero, or `None` if the flag did not change.
+    /// Flip `worker`'s flag to `overloaded` and move the count and gauge of
+    /// each of `model_ids`, answering each model's count, or `None` where the
+    /// flag already read so. `worker` must be the current handle.
     fn apply_overload_edge(
         &self,
-        edge: &mut EdgeHeld<'_>,
+        _edge: &EdgeHeld<'_>,
         worker: &Arc<dyn Worker>,
-        charge: Option<Vec<String>>,
-    ) -> Option<Vec<String>> {
-        let overloaded = charge.is_some();
+        overloaded: bool,
+        model_ids: Vec<String>,
+    ) -> Option<Vec<(String, usize)>> {
         if !worker.set_overloaded(overloaded) {
             return None;
         }
         self.overload_edges.fetch_add(1, Ordering::Relaxed);
-        let adjust = |model_id: &str| {
-            let updated = self.adjust_model_overloaded(model_id, overloaded);
-            Metrics::set_workers_overloaded(model_id, updated);
-            updated
-        };
-        if let Some(models) = charge {
-            for model in &models {
-                adjust(model);
-            }
-            edge.insert(worker.url().to_owned(), models);
-            return Some(Vec::new());
-        }
-        let mut models = edge.remove(worker.url()).unwrap_or_default();
-        models.retain(|model| adjust(model) == 0);
-        Some(models)
+        let counts = model_ids
+            .into_iter()
+            .map(|model_id| {
+                let updated = self.adjust_model_overloaded(&model_id, overloaded);
+                Metrics::set_workers_overloaded(&model_id, updated);
+                (model_id, updated)
+            })
+            .collect();
+        Some(counts)
     }
 
     /// Drop the count of each model an edge left at zero, after the edge
     /// lock is let go.
-    fn forget_emptied_overload_counts(&self, emptied: Option<Vec<String>>) {
-        for model_id in emptied.into_iter().flatten() {
-            self.model_overloaded
-                .remove_if(&model_id, |_, count| count.load(Ordering::Acquire) == 0);
+    fn forget_emptied_overload_counts(&self, counts: Option<Vec<(String, usize)>>) {
+        for (model_id, updated) in counts.into_iter().flatten() {
+            if updated == 0 {
+                self.model_overloaded
+                    .remove_if(&model_id, |_, count| count.load(Ordering::Acquire) == 0);
+            }
         }
     }
 
@@ -3730,9 +3734,20 @@ pub struct WorkerRegistryStats {
 mod overload_edge {
     use std::sync::Arc;
 
-    use super::{EdgeHeld, Generation, Worker, WorkerId, WorkerRegistry};
+    use super::{worker_model_ids, Generation, Worker, WorkerId, WorkerRegistry};
+
+    /// A hold of the overload edge lock, and of no other lock.
+    pub(super) struct EdgeHeld<'a> {
+        _hold: parking_lot::MutexGuard<'a, ()>,
+    }
 
     impl<G: Generation> WorkerRegistry<G> {
+        pub(super) fn hold_overload_edge(&self) -> EdgeHeld<'_> {
+            EdgeHeld {
+                _hold: self.overload_transitions.lock(),
+            }
+        }
+
         /// Lower `leaving`'s flag, run `prepare`, then put `entering` in
         /// `worker_id`'s entry, or take the entry out where it is `None`, all
         /// under one hold. Answers the worker the entry held. A verdict for
@@ -3745,9 +3760,10 @@ mod overload_edge {
             entering: Option<Arc<dyn Worker>>,
             prepare: impl FnOnce(),
         ) -> Option<Arc<dyn Worker>> {
-            let mut edge = self.overload_transitions.lock();
-            let lowered =
-                leaving.and_then(|worker| self.apply_overload_edge(&mut edge, worker, None));
+            let model_ids = leaving.map(worker_model_ids).unwrap_or_default();
+            let edge = self.hold_overload_edge();
+            let lowered = leaving
+                .and_then(|worker| self.apply_overload_edge(&edge, worker, false, model_ids));
             prepare();
             let left = self.write_worker_entry(&edge, worker_id, entering);
             drop(edge);

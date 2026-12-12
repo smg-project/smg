@@ -124,7 +124,8 @@ pub enum WalkStep<T> {
 /// [`RETIRED_WORKER_TTL`]: crate::stages::RETIRED_WORKER_TTL
 #[derive(Debug, Default)]
 pub struct Ring {
-    /// In id order, so a single pool's row positions are its member indices.
+    /// The members in id order, by the index the entries name them by; a pool's
+    /// rows stand in that order too, so a one-pool ring names a member by its row's position.
     members: Vec<WorkerId>,
     index: FxHashMap<WorkerId, u32>,
     /// `(position, member index)`, sorted by position.
@@ -167,11 +168,6 @@ impl Ring {
         self.index.contains_key(&id)
     }
 
-    /// Member ids in ascending order. [`Self::walk`] passes indices into this slice.
-    pub fn members(&self) -> &[WorkerId] {
-        &self.members
-    }
-
     /// Whether `ids` are the members, one for one in member order.
     fn members_are(&self, ids: impl ExactSizeIterator<Item = WorkerId>) -> bool {
         ids.len() == self.members.len() && ids.zip(&self.members).all(|(id, &member)| id == member)
@@ -189,8 +185,6 @@ impl Ring {
     ///
     /// let mut ring = Ring::new();
     /// ring.add(WorkerId(7), 7);
-    /// let members: &[WorkerId] = ring.members();
-    /// assert_eq!(members, &[WorkerId(7)]);
     /// let owner = ring.walk(1, |member| WalkStep::Take(ring.member_id(member)));
     /// assert_eq!(owner, Some(Some(WorkerId(7))));
     /// ```
