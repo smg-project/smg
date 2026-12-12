@@ -53,8 +53,12 @@ fn token_stage(wait_ms: u32, tickets: u32) -> (WorkerSelectionStage, Arc<WorkerR
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "admissions":{{"batch":{{
-                "load_limits":[{{"pool":"prefill","used":{{"sent.uncached_tokens":1}},
-                    "capacity_per_worker":{ROOM}}}],
+                "load_limits":{{
+                    "prefill":[{{
+                        "limit":{ROOM},
+                        "metrics":[{{"name":"sent.uncached_tokens"}}]
+                    }}]
+                }},
                 "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":0,"size":{tickets},
                         "timeout_ms":{wait_ms}}}]}}}}}},
