@@ -722,20 +722,28 @@ fn images_in_prompt_and_plan(
     let mut tokenizer =
         llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
     tokenizer.set_chat_template(template.to_string()).unwrap();
+    images_of(&tokenizer, "<IMG>", messages)
+}
+
+fn images_of(
+    tokenizer: &dyn Tokenizer,
+    placeholder: &str,
+    messages: Value,
+) -> (Vec<String>, Result<Vec<String>, String>) {
     let request: openai_protocol::chat::ChatCompletionRequest =
         serde_json::from_value(serde_json::json!({"model": "m", "messages": messages})).unwrap();
-    let prompt = process_chat_messages(&request, &tokenizer, Some("<IMG>"))
+    let prompt = process_chat_messages(&request, tokenizer, Some(placeholder))
         .unwrap()
         .text;
     let in_prompt = prompt
-        .split("<IMG>")
+        .split(placeholder)
         .skip(1)
         .map(|behind| {
             let name = behind.split("about-").nth(1).unwrap();
-            name.split('<').next().unwrap().to_string()
+            name.split(['<', '\n']).next().unwrap().to_string()
         })
         .collect();
-    let plan = media_plan_chat_as_rendered(&request.messages, &request.other, &tokenizer, None);
+    let plan = media_plan_chat_as_rendered(&request.messages, &request.other, tokenizer, None);
     let in_plan = plan.map(|plan| {
         plan.parts()
             .iter()
@@ -779,6 +787,34 @@ fn a_plan_follows_the_system_messages_a_string_template_merges() {
         assert_eq!(in_prompt, order);
         assert_eq!(in_plan.unwrap(), order);
     }
+}
+
+#[test]
+fn a_plan_follows_the_tool_results_the_deepseek_v41_renderer_writes_in_call_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(
+        &path,
+        r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"model_type":"deepseek_v41"}"#,
+    )
+    .unwrap();
+    let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap();
+    let call = |id: &str| serde_json::json!({"id": id, "type": "function", "function": {"name": "shot", "arguments": "{}"}});
+    let messages = serde_json::json!([
+        {"role": "user", "content": "take two screenshots"},
+        {"role": "assistant", "content": "", "tool_calls": [call("a"), call("b")]},
+        {"role": "tool", "tool_call_id": "b", "content": image("B")},
+        {"role": "user", "content": image("C")},
+        {"role": "tool", "tool_call_id": "a", "content": image("A")}
+    ]);
+    let (in_prompt, in_plan) = images_of(&tokenizer, "<｜deepseek_image｜>", messages);
+    assert_eq!(in_prompt, ["A", "C", "B"]);
+    assert_eq!(in_plan.unwrap(), in_prompt);
 }
 
 /// A template that takes a parts list gets the texts of the merged system

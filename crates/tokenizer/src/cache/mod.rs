@@ -41,7 +41,7 @@ use crate::{
     python_chat::PythonChatRenderer,
     traits::{
         AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, Encoder, Encoding,
-        IncrementalDecoder, RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer,
+        IncrementalDecoder, RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer, ToolTurn,
     },
 };
 
@@ -599,6 +599,10 @@ impl Tokenizer for CachedTokenizer {
 
     fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
         self.inner.rendered_message_order(roles, tools)
+    }
+
+    fn rendered_tool_result_order(&self, turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
+        self.inner.rendered_tool_result_order(turns)
     }
 
     fn thinking_toggle(&self) -> ThinkingToggle {

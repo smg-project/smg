@@ -7,7 +7,7 @@
 use std::{num::NonZeroU16, sync::Arc};
 
 use llm_multimodal::{ImageDetail, MediaContentPart};
-use llm_tokenizer::traits::Tokenizer;
+use llm_tokenizer::traits::{Tokenizer, ToolTurn};
 use openai_protocol::{
     chat::{ChatMessage, MessageContent},
     common::ContentPart,
@@ -191,7 +191,8 @@ fn role(message: &ChatMessage) -> &'static str {
 /// [`media_plan_chat`] with the media in the order the prompt `tokenizer`
 /// renders holds them, the order a plan must list them in: the k-th
 /// placeholder of the prompt takes the k-th item of the plan. The order is
-/// read from the role rewrites of the renderer and their merge
+/// read from the role rewrites of the renderer and their merge, or from the
+/// order of the calls a renderer writes tool results in
 /// ([`media_parts_as_rendered`]), which are what is played: where they move
 /// nothing, and under a renderer that moves messages another way (it is not
 /// played), the media stand in request order. A request without media asks
@@ -221,25 +222,30 @@ pub(crate) fn media_plan_chat_as_rendered(
 }
 
 /// The media parts of `messages` in the order the prompt holds them, where
-/// the role rewrites of the renderer and their merge move messages; `None`
-/// where they leave the request order. The tokenizer says which messages'
+/// the role rewrites of the renderer and their merge move messages, or where
+/// the renderer writes tool results in the order of their calls; `None`
+/// where both leave the request order. The tokenizer says which messages'
 /// media the prompt holds and in what order
 /// ([`Tokenizer::rendered_message_order`], by `tools`, how many tools the
 /// request declares), so no rule of a template is kept here; that answer
-/// plays the rewrites and their merge alone, and a renderer that moves messages
-/// another way is not played. A message that answer leaves out reaches the
-/// prompt as text alone (the merge under a parts-list template keeps the
-/// text parts of the messages it merges), so a media part in one is answered
-/// as an `Err` with the sentence of the refusal: no check behind this one
-/// sees it on every road (a road whose workers process the media holds the
-/// prompt to no anchor count).
+/// plays the rewrites and their merge alone, and where it is `None`,
+/// [`Tokenizer::rendered_tool_result_order`] plays the order of the calls,
+/// asked for a request with two tool messages or more (fewer hold nothing to
+/// move). A renderer that moves messages another way is not played. A
+/// message the answer leaves out reaches the prompt as text alone (the merge
+/// under a parts-list template keeps the text parts of the messages it
+/// merges), so a media part in one is answered as an `Err` with the sentence
+/// of the refusal: no check behind this one sees it on every road (a road
+/// whose workers process the media holds the prompt to no anchor count).
 fn media_parts_as_rendered(
     messages: &[ChatMessage],
     tokenizer: &dyn Tokenizer,
     tools: Option<usize>,
 ) -> Option<Result<Vec<MediaContentPart>, String>> {
     let roles: Vec<&str> = messages.iter().map(role).collect();
-    let order = tokenizer.rendered_message_order(&roles, tools)?;
+    let order = tokenizer
+        .rendered_message_order(&roles, tools)
+        .or_else(|| tool_result_order(messages, tokenizer))?;
     let mut rendered = vec![false; messages.len()];
     for &place in &order {
         if let Some(seen) = rendered.get_mut(place) {
@@ -260,6 +266,26 @@ fn media_parts_as_rendered(
     Some(Ok(extract_media_parts(
         order.iter().filter_map(|&place| messages.get(place)),
     )))
+}
+
+fn tool_result_order(messages: &[ChatMessage], tokenizer: &dyn Tokenizer) -> Option<Vec<usize>> {
+    messages
+        .iter()
+        .filter(|message| matches!(message, ChatMessage::Tool { .. }))
+        .nth(1)?;
+    let turns: Vec<ToolTurn<'_>> = messages
+        .iter()
+        .map(|message| match message {
+            ChatMessage::User { .. } => ToolTurn::User,
+            ChatMessage::Tool { tool_call_id, .. } => ToolTurn::Result(tool_call_id),
+            ChatMessage::Assistant {
+                tool_calls: Some(calls),
+                ..
+            } => ToolTurn::Calls(calls.iter().map(|call| call.id.as_str()).collect()),
+            _ => ToolTurn::Other,
+        })
+        .collect();
+    tokenizer.rendered_tool_result_order(&turns)
 }
 
 /// Parse an OpenAI or MiniMax detail string (`auto`, `default`, `low`, `high`)

@@ -24,6 +24,8 @@ pub mod kimi_k25_tools;
 pub mod kimi_k3_xtml;
 pub(crate) mod marks;
 
+pub(crate) use deepseek_common::tool_results_in_call_order;
+
 /// One piece of a rendered prompt, tagged with how special-token strings in
 /// it must be encoded (the Kimi reference's `EncodeSegment { text,
 /// allow_special }`; the DeepSeek reference's special ranges). Each backend
