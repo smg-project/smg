@@ -593,10 +593,10 @@ async fn oversized_streamed_body_is_rejected_with_413() {
 }
 
 /// A chat request with a key its types do not model in each nested object
-/// that #10949 names: an image's `min_pixels`, a video's `max_frames`, an
+/// the issue names: an image's `min_pixels`, a video's `max_frames`, an
 /// audio's `sample_rate`, and a vendor key on a message, a part, a tool and a
 /// tool choice. Only the buffered path writes it back from its types. A
-/// streamed body reaches the worker as it came.
+/// streamed body reaches the worker as it came (#10949).
 fn chat_with_nested_extensions() -> Value {
     json!({
         "model": "mock-model",
