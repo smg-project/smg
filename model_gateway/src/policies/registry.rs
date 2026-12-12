@@ -738,6 +738,25 @@ impl PolicyRegistry {
         }
     }
 
+    /// Whether `model`'s active prefill placement weighs load against cache
+    /// affinity (and therefore lifts the overload veto alongside available
+    /// prefills when steering).
+    ///
+    /// When Grand Central is active, reads the live profile in force via
+    /// `InProcess::lifts_prefills`; returns `None` if this registry is
+    /// configured for Grand Central before its engine is attached so the
+    /// caller can fall back to startup configuration. Under Classic, reads
+    /// `get_prefill_policy().balances_load_against_affinity()`.
+    pub(crate) fn prefill_weighs_load(&self, model: &str) -> Option<bool> {
+        if let Some(engine) = self.engine() {
+            return Some(engine.lifts_prefills(model));
+        }
+        if !self.classic {
+            return None;
+        }
+        Some(self.get_prefill_policy().balances_load_against_affinity())
+    }
+
     /// Derive the session key from a request id: trailing `_r<n>` retry and
     /// `_t<n>` turn suffixes are stripped so every turn of a conversation
     /// shares one key. `None` when the override is disabled, there is no rid,

@@ -3834,3 +3834,63 @@ async fn a_canary_by_percent_of_its_controllers_spec_takes_a_sessions_encode_req
     let (mode, by) = (WorkerSelectionMode::EncodePrefillDecode, Draw::Share);
     Box::pin(a_canary_takes_its_own_pairs_whole(mode, by, 8466)).await;
 }
+
+/// Under a controller, plain-text requests on an EPD gateway ask for a PD pair
+/// and place cleanly on `(prefill, decode)` with zero encode workers
+/// registered as well as when the encode worker is `NotReady`, while
+/// multimodal requests fail cleanly with `503 Service Unavailable`.
+#[tokio::test]
+async fn under_a_controller_plain_text_places_on_pd_and_multimodal_returns_503_without_encode() {
+    // Case 1: 0 encode workers registered at the controller.
+    let served_no_encode = served().await;
+    let prefill = fit(8471, WorkerType::Prefill);
+    let decode = fit(8472, WorkerType::Decode);
+    served_no_encode.tell(prefill.as_ref());
+    served_no_encode.tell(decode.as_ref());
+    let (app, stage) = encode_gateway(Some(served_no_encode.address)).await;
+    following(&app, 2).await;
+    let expected_pair = (prefill.url().to_owned(), decode.url().to_owned());
+
+    let (selected, _) = the_controller_places_of(&stage, &[], no_item(), None).await;
+    assert_eq!(selected.placed, (1, 0), "controller places plain-text pair");
+    assert!(
+        selected.encoder.is_empty(),
+        "plain-text selection carries no encoder"
+    );
+    assert_eq!(selected.pair, expected_pair);
+
+    let mm_refusal = select_one(&stage, one_image(None), None).await.err();
+    assert_eq!(
+        mm_refusal,
+        Some(StatusCode::SERVICE_UNAVAILABLE),
+        "multimodal without registered encode must fail with 503"
+    );
+    served_no_encode.stopped().await;
+
+    // Case 2: encode worker registered, then marked NotReady on the gateway.
+    let served_unhealthy = served().await;
+    let told = fleet(8475);
+    for worker in &told {
+        served_unhealthy.tell(worker.as_ref());
+    }
+    let (app, stage) = encode_gateway(Some(served_unhealthy.address)).await;
+    following(&app, 3).await;
+    let [encoder_url, prefill_url, decode_url] = told.map(|worker| worker.url().to_owned());
+    app.worker_registry
+        .get_by_url(&encoder_url)
+        .expect("followed encode worker")
+        .set_status(WorkerStatus::NotReady);
+
+    let (selected, _) = the_controller_places_of(&stage, &[], no_item(), None).await;
+    assert_eq!(selected.placed, (1, 0), "controller places plain-text pair");
+    assert!(selected.encoder.is_empty());
+    assert_eq!(selected.pair, (prefill_url, decode_url));
+
+    let mm_refusal = select_one(&stage, one_image(None), None).await.err();
+    assert_eq!(
+        mm_refusal,
+        Some(StatusCode::SERVICE_UNAVAILABLE),
+        "multimodal with NotReady encode must fail with 503"
+    );
+    served_unhealthy.stopped().await;
+}

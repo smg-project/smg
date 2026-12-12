@@ -501,3 +501,373 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
          more request of the prefill and of the decode worker"
     );
 }
+
+/// Parse an SSE text-chat response and assert that it ends with `data: [DONE]`,
+/// contains no error event, emits non-empty assistant content and a finish
+/// reason, and reports `OUTPUT_TOKENS` completion tokens in its usage chunk.
+fn assert_text_stream_succeeded(stream: &str, context: &str) {
+    let events: Vec<&str> = stream
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .collect();
+    assert!(
+        !events.is_empty(),
+        "{context}: expected at least one SSE event: {stream}"
+    );
+    let (end, events) = events.split_last().expect("non-empty SSE events");
+    assert_eq!(
+        *end, "[DONE]",
+        "{context}: stream must end on [DONE]: {stream}"
+    );
+    assert!(
+        !events.is_empty(),
+        "{context}: stream must contain completion chunks before [DONE]: {stream}"
+    );
+    let chunks: Vec<Value> = events
+        .iter()
+        .map(|event| {
+            let parsed = serde_json::from_str::<Value>(event);
+            assert!(
+                parsed.is_ok(),
+                "{context}: invalid SSE JSON chunk {event:?}: {parsed:?}"
+            );
+            parsed.expect("validated SSE JSON chunk")
+        })
+        .collect();
+    assert!(
+        chunks.iter().all(|chunk| chunk.get("error").is_none()),
+        "{context}: stream must not contain an SSE error event: {stream}"
+    );
+    let text: String = chunks
+        .iter()
+        .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert!(
+        !text.is_empty(),
+        "{context}: stream must emit assistant content: {stream}"
+    );
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| !chunk["choices"][0]["finish_reason"].is_null()),
+        "{context}: stream must emit a finish_reason chunk: {stream}"
+    );
+    let usage = chunks
+        .iter()
+        .rev()
+        .find_map(|chunk| chunk.get("usage").filter(|u| !u.is_null()));
+    assert_eq!(
+        usage.map(|u| &u["completion_tokens"]),
+        Some(&json!(OUTPUT_TOKENS)),
+        "{context}: stream must report completion_tokens == {OUTPUT_TOKENS}: {stream}"
+    );
+}
+
+/// An SGLang prepared-input EPD gateway started with zero encode workers serves
+/// plain-text chat (string, multipart text-only, streaming, and `n > 1`) and
+/// plain-text completions on prefill and decode while refusing multimodal chat
+/// with `503`. When an encode worker registers, turns `NotReady`, and recovers,
+/// plain-text remains `200 OK` throughout while multimodal fails cleanly with
+/// `503` during the outage and recovers to `200 OK` once the encode worker
+/// returns.
+#[tokio::test]
+async fn a_prepared_input_epd_gateway_serves_plain_text_without_encode_and_recovers_multimodal() {
+    use smg::server::health::ProbeState;
+    use smg_worker::worker::WorkerStatus;
+
+    let bootstrap_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the bootstrap port");
+    let bootstrap = bootstrap_listener
+        .local_addr()
+        .expect("the bootstrap listener's address")
+        .port();
+    let prefill = worker(Role::Prefill, "prefill", Some(bootstrap_listener)).await;
+    let decode = worker(Role::Decode, "decode", None).await;
+    let url = |port: u16| format!("grpc://127.0.0.1:{port}");
+
+    let config = grpc_router_config()
+        .mode(RoutingMode::EncodePrefillDecode {
+            encode_urls: vec![],
+            prefill_urls: vec![(url(prefill), Some(bootstrap))],
+            decode_urls: vec![url(decode)],
+            encode_policy: None,
+            prefill_policy: None,
+            decode_policy: None,
+        })
+        .round_robin_policy()
+        .startup_worker_runtime_type(Some(RuntimeType::Sglang))
+        .worker_startup_timeout_secs(60)
+        .worker_startup_check_interval_secs(1)
+        .build_unchecked();
+
+    let source = tempfile::tempdir().expect("a directory for the model's configuration");
+    std::fs::write(source.path().join("config.json"), "{}")
+        .expect("write the model's configuration");
+    let tokenizers = Arc::new(TokenizerRegistry::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(
+        MockTokenizer::new()
+            .with_content_format(ChatTemplateContentFormat::OpenAI)
+            .with_chat_template(CHAT_TEMPLATE)
+            .expect("the chat template"),
+    );
+    tokenizers
+        .load(
+            "prepared-input-no-encode-tokenizer",
+            MODEL,
+            &source.path().to_string_lossy(),
+            || async move { Ok(tokenizer) },
+        )
+        .await
+        .expect("load the mock tokenizer");
+
+    let mut context_config = config.clone();
+    context_config.health_check.disable_health_check = true;
+    let app_context =
+        common::create_test_context_with_tokenizer_registry(context_config.clone(), tokenizers)
+            .await;
+    app_context
+        .worker_job_queue
+        .get()
+        .expect("the job queue")
+        .submit(Job::InitializeWorkersFromConfig {
+            router_config: Box::new(config),
+        })
+        .await
+        .expect("submit the startup registration");
+    let registry = app_context.worker_registry.clone();
+    let started = Instant::now();
+    while registry
+        .get_all()
+        .iter()
+        .filter(|worker| worker.is_healthy())
+        .count()
+        < 2
+    {
+        assert!(
+            started.elapsed() < REGISTRATION_BOUND,
+            "prefill and decode did not register within {REGISTRATION_BOUND:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Readiness reports 200 OK degraded `text_only` with 0 encode workers.
+    let probe = ProbeState::new(app_context.inflight_tracker.clone());
+    probe.recompute(
+        &app_context.worker_registry,
+        &app_context.tokenizer_registry,
+        &context_config,
+    );
+    let readiness = probe.readiness_response();
+    assert_eq!(readiness.status(), http::StatusCode::OK);
+    let readiness_bytes = axum::body::to_bytes(readiness.into_body(), 1 << 20)
+        .await
+        .expect("readiness body");
+    let readiness_body: Value =
+        serde_json::from_slice(&readiness_bytes).expect("readiness JSON body");
+    assert_eq!(readiness_body["degraded"], true);
+    assert_eq!(readiness_body["degraded_mode"], "text_only");
+
+    let router = grpc_router(&app_context, Vec::new()).await;
+
+    // 1. Plain-text string chat succeeds.
+    let (status, body) = chat(router.as_ref(), json!("Say hello without encode.")).await;
+    assert_eq!(status, http::StatusCode::OK, "plain-text chat: {body}");
+    assert_eq!(body["usage"]["completion_tokens"], OUTPUT_TOKENS);
+
+    // 2. Multipart text-only chat succeeds.
+    let (status, body) = chat(
+        router.as_ref(),
+        json!([{"type": "text", "text": "Multipart text without media."}]),
+    )
+    .await;
+    assert_eq!(
+        status,
+        http::StatusCode::OK,
+        "multipart text-only chat: {body}"
+    );
+
+    // 3. Streaming plain-text chat succeeds.
+    let (status, stream) =
+        streamed_chat(router.as_ref(), json!("Stream plain text without encode.")).await;
+    assert_eq!(
+        status,
+        http::StatusCode::OK,
+        "streamed plain-text chat: {stream}"
+    );
+    assert_text_stream_succeeded(&stream, "0-E startup streamed plain-text chat");
+
+    // 4. Plain-text chat with n = 2 succeeds.
+    let tenant = TenantRequestMeta::new(TenantKey::new("pd-prepared-input-test-tenant"));
+    let multi_n_req = serde_json::from_value(json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Generate two choices."}],
+        "max_completion_tokens": 8,
+        "n": 2,
+        "stream": false,
+    }))
+    .expect("n=2 chat request");
+    let multi_n_resp = router
+        .route_chat(None, &tenant, Arc::new(multi_n_req), MODEL)
+        .await;
+    assert_eq!(multi_n_resp.status(), http::StatusCode::OK);
+    let multi_n_bytes = axum::body::to_bytes(multi_n_resp.into_body(), 1 << 20)
+        .await
+        .expect("n=2 body");
+    let multi_n_body: Value = serde_json::from_slice(&multi_n_bytes).expect("n=2 JSON");
+    assert_eq!(
+        multi_n_body["choices"].as_array().map(Vec::len),
+        Some(2),
+        "n=2 must return two choices: {multi_n_body}"
+    );
+
+    // 5. Plain-text /v1/completions succeeds.
+    let completion_req = serde_json::from_value(json!({
+        "model": MODEL,
+        "prompt": "Complete this plain text.",
+        "max_tokens": 8,
+        "stream": false,
+    }))
+    .expect("completion request");
+    let completion_resp = router
+        .route_completion(None, &tenant, completion_req, MODEL)
+        .await;
+    assert_eq!(completion_resp.status(), http::StatusCode::OK);
+
+    // 6. Multimodal chat fails cleanly with 503 when 0 encode workers exist.
+    let image_content = json!([
+        {"type": "text", "text": "Describe this image."},
+        {"type": "image_url", "image_url": {"url": IMAGE}},
+    ]);
+    let (status, body) = chat(router.as_ref(), image_content.clone()).await;
+    assert_eq!(
+        status,
+        http::StatusCode::SERVICE_UNAVAILABLE,
+        "multimodal without encode must return 503: {body}"
+    );
+
+    // 7. Register an encode worker dynamically -> multimodal succeeds and
+    // readiness leaves degraded mode.
+    let encode_port = worker(Role::Encode, "encoder", None).await;
+    let encode_url = url(encode_port);
+    let encode_config = grpc_router_config()
+        .mode(RoutingMode::EncodePrefillDecode {
+            encode_urls: vec![(encode_url.clone(), None)],
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            encode_policy: None,
+            prefill_policy: None,
+            decode_policy: None,
+        })
+        .round_robin_policy()
+        .startup_worker_runtime_type(Some(RuntimeType::Sglang))
+        .worker_startup_timeout_secs(60)
+        .worker_startup_check_interval_secs(1)
+        .build_unchecked();
+    app_context
+        .worker_job_queue
+        .get()
+        .expect("the job queue")
+        .submit(Job::InitializeWorkersFromConfig {
+            router_config: Box::new(encode_config),
+        })
+        .await
+        .expect("submit encode worker registration");
+    let started = Instant::now();
+    while registry
+        .get_by_url(&encode_url)
+        .is_none_or(|w| !w.is_healthy())
+    {
+        assert!(
+            started.elapsed() < REGISTRATION_BOUND,
+            "encode worker did not register within {REGISTRATION_BOUND:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    probe.recompute(
+        &app_context.worker_registry,
+        &app_context.tokenizer_registry,
+        &context_config,
+    );
+    let readiness = probe.readiness_response();
+    assert_eq!(readiness.status(), http::StatusCode::OK);
+    let readiness_bytes = axum::body::to_bytes(readiness.into_body(), 1 << 20)
+        .await
+        .expect("readiness body");
+    let readiness_body: Value =
+        serde_json::from_slice(&readiness_bytes).expect("readiness JSON body");
+    assert!(readiness_body.get("degraded").is_none());
+    assert!(readiness_body.get("degraded_mode").is_none());
+    assert_eq!(probe.readiness().degraded_mode, None);
+    let before_encode = counted(encode_port);
+    let (status, body) = chat(router.as_ref(), image_content.clone()).await;
+    assert_eq!(
+        status,
+        http::StatusCode::OK,
+        "multimodal after encode joins: {body}"
+    );
+    assert_eq!(
+        counted(encode_port)[1] - before_encode[1],
+        1,
+        "encode worker must process one encode request"
+    );
+
+    // 8. Encode worker goes NotReady -> plain-text continues 200 OK, multimodal
+    // returns 503, readiness degrades to `text_only`.
+    let encode_worker = registry
+        .get_by_url(&encode_url)
+        .expect("registered encode worker");
+    encode_worker.set_status(WorkerStatus::NotReady);
+    probe.recompute(
+        &app_context.worker_registry,
+        &app_context.tokenizer_registry,
+        &context_config,
+    );
+    assert_eq!(probe.readiness().degraded_mode, Some("text_only"));
+
+    let (status, body) = chat(router.as_ref(), json!("Plain text while encode is down.")).await;
+    assert_eq!(
+        status,
+        http::StatusCode::OK,
+        "plain-text while encode is NotReady: {body}"
+    );
+    let (status, stream) =
+        streamed_chat(router.as_ref(), json!("Stream while encode is down.")).await;
+    assert_eq!(
+        status,
+        http::StatusCode::OK,
+        "streamed plain-text while encode is NotReady: {stream}"
+    );
+    assert_text_stream_succeeded(&stream, "E-outage streamed plain-text chat");
+    let (status, body) = chat(router.as_ref(), image_content.clone()).await;
+    assert_eq!(
+        status,
+        http::StatusCode::SERVICE_UNAVAILABLE,
+        "multimodal while encode is NotReady must return 503: {body}"
+    );
+
+    // 9. Encode worker recovers -> multimodal succeeds 200 OK again.
+    encode_worker.set_status(WorkerStatus::Ready);
+    probe.recompute(
+        &app_context.worker_registry,
+        &app_context.tokenizer_registry,
+        &context_config,
+    );
+    let readiness = probe.readiness_response();
+    assert_eq!(readiness.status(), http::StatusCode::OK);
+    let readiness_bytes = axum::body::to_bytes(readiness.into_body(), 1 << 20)
+        .await
+        .expect("readiness body");
+    let readiness_body: Value =
+        serde_json::from_slice(&readiness_bytes).expect("readiness JSON body");
+    assert!(readiness_body.get("degraded").is_none());
+    assert!(readiness_body.get("degraded_mode").is_none());
+    assert_eq!(probe.readiness().degraded_mode, None);
+    let (status, body) = chat(router.as_ref(), image_content).await;
+    assert_eq!(
+        status,
+        http::StatusCode::OK,
+        "multimodal after encode recovers: {body}"
+    );
+}

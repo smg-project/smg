@@ -99,6 +99,22 @@ impl PreparedInputCapability {
         Self::parse(labels.get(CAPABILITY_LABEL)?)
     }
 
+    /// Whether this capability and `other` share the common prepared-input
+    /// contracts: contract [`VERSION`], [`LAYOUT`], a known topology on each
+    /// side, one model revision, one processor contract, and one embedding
+    /// element type.
+    pub fn contracts_align(&self, other: &Self) -> bool {
+        self.version == VERSION
+            && other.version == VERSION
+            && is_valid_topology(self.tp_size, &self.topology_contract)
+            && is_valid_topology(other.tp_size, &other.topology_contract)
+            && self.model_revision == other.model_revision
+            && self.processor_contract == other.processor_contract
+            && self.layout_contract == LAYOUT
+            && other.layout_contract == LAYOUT
+            && self.embedding_dtype == other.embedding_dtype
+    }
+
     /// Whether this capability, an encoder's, and that of a `worker` on the
     /// side `expected_worker_role` (`prefill` or `decode`) agree: the
     /// version and the layout this crate pairs, a known topology and the
@@ -106,18 +122,21 @@ impl PreparedInputCapability {
     /// and one embedding type, and one embedding backend unless the worker
     /// is a decode.
     pub fn serves(&self, worker: &Self, expected_worker_role: &str) -> bool {
-        self.version == VERSION
-            && worker.version == VERSION
-            && is_valid_topology(self.tp_size, &self.topology_contract)
-            && is_valid_topology(worker.tp_size, &worker.topology_contract)
-            && self.role == "encoder"
+        self.role == "encoder"
             && worker.role == expected_worker_role
-            && self.model_revision == worker.model_revision
-            && self.processor_contract == worker.processor_contract
-            && self.layout_contract == LAYOUT
-            && worker.layout_contract == LAYOUT
-            && self.embedding_dtype == worker.embedding_dtype
+            && self.contracts_align(worker)
             && (worker.role == "decode" || self.embedding_backend == worker.embedding_backend)
+    }
+
+    /// Whether this capability, a prefill's, and a `decode` capability form a
+    /// compatible prepared-input prefill/decode pair: the `prefill` and
+    /// `decode` roles, aligned contracts ([`Self::contracts_align`]), and one
+    /// cache backend.
+    pub fn pairs_pd(&self, decode: &Self) -> bool {
+        self.role == "prefill"
+            && decode.role == "decode"
+            && self.contracts_align(decode)
+            && self.kv_backend == decode.kv_backend
     }
 }
 
@@ -163,6 +182,20 @@ pub fn pipeline_fits(encoder: &dyn Worker, prefill: &dyn Worker, decode: &dyn Wo
         return false;
     };
     serves(encoder, e, prefill, p) && serves(encoder, e, decode, d) && p.kv_backend == d.kv_backend
+}
+
+/// Whether a prefill and a decode worker form one compatible prepared-input
+/// pair: both carry a capability, have the prefill and decode roles, run one
+/// runtime, and their capabilities pair ([`PreparedInputCapability::pairs_pd`]).
+#[cfg(feature = "runtime")]
+pub fn pd_pair_fits(prefill: &dyn Worker, decode: &dyn Worker) -> bool {
+    let (Some(p), Some(d)) = (prefill.prepared_input(), decode.prepared_input()) else {
+        return false;
+    };
+    *prefill.worker_type() == WorkerType::Prefill
+        && *decode.worker_type() == WorkerType::Decode
+        && prefill.metadata().spec.runtime_type == decode.metadata().spec.runtime_type
+        && p.pairs_pd(d)
 }
 
 /// Whether the given encoders, prefills and decodes hold one pipeline: an
@@ -327,6 +360,66 @@ mod tests {
             ..capability("prefill")
         };
         assert!(encoder.serves(&own, "prefill"));
+    }
+
+    #[test]
+    fn pairs_pd_requires_roles_aligned_contracts_and_matching_kv_backend() {
+        type Change = fn(&mut PreparedInputCapability);
+        let prefill = capability("prefill");
+        let decode = capability("decode");
+        assert!(prefill.contracts_align(&decode));
+        assert!(prefill.pairs_pd(&decode));
+        assert!(!decode.pairs_pd(&prefill));
+        assert!(!capability("encoder").pairs_pd(&decode));
+        assert!(!prefill.pairs_pd(&capability("prefill")));
+
+        // Embedding backend only governs E->P transfer; plain-text PD pairs ignore it.
+        let different_embedding_backend = PreparedInputCapability {
+            embedding_backend: "embeddings-b".into(),
+            ..capability("decode")
+        };
+        assert!(prefill.pairs_pd(&different_embedding_backend));
+
+        let changes: [(&str, Change); 8] = [
+            ("version", |c| {
+                c.version = 2;
+            }),
+            ("topology word", |c| {
+                c.topology_contract = "single-host-tp2".into();
+            }),
+            ("rank count", |c| {
+                c.tp_size = 3;
+            }),
+            ("model revision", |c| {
+                c.model_revision = "revision-b".into();
+            }),
+            ("processor contract", |c| {
+                c.processor_contract = "processor-b".into();
+            }),
+            ("layout", |c| {
+                c.layout_contract = "another-layout".into();
+            }),
+            ("embedding type", |c| {
+                c.embedding_dtype = "float32".into();
+            }),
+            ("kv backend", |c| {
+                c.kv_backend = "backend-b".into();
+            }),
+        ];
+        for (fact, change) in changes {
+            let mut changed_decode = capability("decode");
+            change(&mut changed_decode);
+            assert!(
+                !prefill.pairs_pd(&changed_decode),
+                "mismatched {fact} on decode must reject PD pair"
+            );
+            let mut changed_prefill = capability("prefill");
+            change(&mut changed_prefill);
+            assert!(
+                !changed_prefill.pairs_pd(&decode),
+                "mismatched {fact} on prefill must reject PD pair"
+            );
+        }
     }
 
     #[cfg(feature = "runtime")]
@@ -494,6 +587,39 @@ mod tests {
                 &[other_key.as_ref()],
                 PdPairingMode::Off
             ));
+        }
+
+        #[test]
+        fn a_pd_pair_fits_without_an_encoder_when_contracts_and_kv_backend_match() {
+            let [encoder, prefill, decode] = fleet();
+            let (e, p, d) = (encoder.as_ref(), prefill.as_ref(), decode.as_ref());
+
+            assert!(pd_pair_fits(p, d));
+            assert!(!pd_pair_fits(e, d));
+            assert!(!pd_pair_fits(d, p));
+
+            let bare = worker("grpc://d:bare", WorkerType::Decode, None);
+            assert!(!pd_pair_fits(p, bare.as_ref()));
+
+            let other_runtime: Arc<dyn Worker> = Arc::new(
+                builder("grpc://d:vllm")
+                    .worker_type(WorkerType::Decode)
+                    .runtime_type(RuntimeType::Vllm)
+                    .label(PAIRING_KEY_LABEL, "key-a")
+                    .label(CAPABILITY_LABEL, label(&capability("decode")))
+                    .build(),
+            );
+            assert!(!pd_pair_fits(p, other_runtime.as_ref()));
+
+            let other_kv = worker(
+                "grpc://d:kv",
+                WorkerType::Decode,
+                Some(&PreparedInputCapability {
+                    kv_backend: "backend-b".into(),
+                    ..capability("decode")
+                }),
+            );
+            assert!(!pd_pair_fits(p, other_kv.as_ref()));
         }
     }
 }
