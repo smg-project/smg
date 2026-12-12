@@ -165,7 +165,7 @@ pub(in crate::engine) struct InForce {
     /// Whether an admission that is on states a limit: a request is then charged ahead of its
     /// judge and of its hold ([`super::admitted::charge`]). Read behind [`Self::admits`].
     pub(super) charges: bool,
-    /// Whether a limit of an admission that is on states the budget of an input kind.
+    /// Whether a limit of an admission that is on states the budget of a part of the input.
     pub(super) limits_estimate: bool,
     /// Whether a load limit of an admission that is on reads the tokens left to prefill. A pair's
     /// judge tests it once, in line ([`super::hold::pair_inside`]).

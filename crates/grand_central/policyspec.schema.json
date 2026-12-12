@@ -1726,6 +1726,15 @@
           "format": "uint32",
           "minimum": 1
         },
+        "input_tokens_per_minute": {
+          "description": "The budget in input tokens a minute, the whole prompt, cached or\nnot: from 1 to 4294967295. Left out, that kind has no budget of its\nown.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
         "burst_s": {
           "description": "The seconds of its rate that each budget's bucket holds: from 1 to\n60 (default 60, a whole minute's amount). A wave of requests behind\na quiet spell passes that part of a minute's amount and no more.\nA request that asks more than the bucket holds, and no more than a\nwhole minute's amount, passes a full bucket.",
           "type": "integer",

@@ -668,7 +668,8 @@ fn a_limits_seconds_of_burst_are_held_from_one_to_sixty_at_their_path() {
 }
 
 /// A limit may state a budget for each kind of token, alone or beside its
-/// two amounts: the uncached input's, the cached input's and the output's.
+/// two amounts: the uncached input's, the cached input's, the output's and
+/// the whole input's.
 /// Each is an amount: a limit of one kind alone states one, and the
 /// document writes the limit back as it was written. Each is held to the
 /// bounds of an amount, at its own path.
@@ -680,6 +681,7 @@ fn a_limit_states_a_budget_for_each_kind_of_token() {
             "uncached_tokens_per_minute": 3_000_000,
             "cached_tokens_per_minute": 30_000_000,
             "output_tokens_per_minute": 400_000,
+            "input_tokens_per_minute": 20_000_000,
             "mode": "enforce"
         },
         { "by": "admission", "output_tokens_per_minute": 9 }
@@ -691,6 +693,7 @@ fn a_limit_states_a_budget_for_each_kind_of_token() {
     assert_eq!(by_tenant.uncached_tokens_per_minute, Some(3_000_000));
     assert_eq!(by_tenant.cached_tokens_per_minute, Some(30_000_000));
     assert_eq!(by_tenant.output_tokens_per_minute, Some(400_000));
+    assert_eq!(by_tenant.input_tokens_per_minute, Some(20_000_000));
     assert_eq!(by_tenant.tokens_per_minute, None);
     assert_eq!(by_admission.output_tokens_per_minute, Some(9));
     assert!(by_tenant.counts_tokens() && by_admission.counts_tokens());
@@ -705,6 +708,7 @@ fn a_limit_states_a_budget_for_each_kind_of_token() {
         "uncached_tokens_per_minute",
         "cached_tokens_per_minute",
         "output_tokens_per_minute",
+        "input_tokens_per_minute",
     ] {
         let zero = limit(json!({ "by": "admission", amount: 0 }));
         let path = format!("admissions.held.rate_limits[0].{amount}");
