@@ -510,10 +510,7 @@ fn encode<F: RgbSource>(
     let (grid_h, grid_w) = params.patch_grid(geometry);
     let grid_t = frames.len().div_ceil(params.temporal);
     let count = product(&[grid_t, grid_h, grid_w], "GLM patch count")?;
-    let features = product(
-        &[3, params.temporal, params.patch, params.patch],
-        "GLM features",
-    )?;
+    let features = params.features();
     let expected = product(&[count, features], "GLM patch output size")?;
     if is_video {
         reserve_video_buffer(VideoBuffer::OutputElements(expected))?;
@@ -653,10 +650,7 @@ fn write_image_wire_in_bands(
         &[
             params.merge,
             params.merge,
-            3,
-            params.temporal,
-            params.patch,
-            params.patch,
+            params.features(),
             writer.element_size(),
         ],
         "GLM merged block bytes",
