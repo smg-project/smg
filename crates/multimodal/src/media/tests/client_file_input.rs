@@ -37,13 +37,13 @@ fn every_run_on_a_client_file_names_its_lists_ahead_of_the_input() {
     assert_lists_ahead_of(&input, input.len() - 2);
 
     for command in [
-        ffmpeg_decode_command(1, true),
-        ffmpeg_decode_command(1, false),
-        ffmpeg_seek_decode_command(1, "2.5"),
+        ffmpeg_decode_command(1, true, file),
+        ffmpeg_decode_command(1, false, file),
+        ffmpeg_seek_decode_command(1, "2.5", file),
     ] {
         let args = args_of(&command);
-        assert_eq!(args.last().map(String::as_str), Some("-i"));
-        assert_lists_ahead_of(&args, args.len() - 1);
+        assert!(args.ends_with(&["-i", "clip.mp4", "-map", "0:v:0"].map(String::from)));
+        assert_lists_ahead_of(&args, args.len() - 4);
     }
 }
 

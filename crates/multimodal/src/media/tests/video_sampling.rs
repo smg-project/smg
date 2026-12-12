@@ -1437,8 +1437,7 @@ async fn the_selection_picks_the_same_frames_through_ffmpeg() {
         String::from_utf8_lossy(&encoded.stderr)
     );
     // every frame, decoded the way the selected frames are decoded
-    let mut all = ffmpeg_decode_command(2, true);
-    all.arg(&path);
+    let mut all = ffmpeg_decode_command(2, true, &path);
     all.args([
         "-vf",
         RGB_CONVERSION,
@@ -1507,8 +1506,7 @@ async fn the_selection_picks_the_same_frames_through_ffmpeg() {
             extra_terms,
             "{label}: explicit terms beyond the spread: {filter}"
         );
-        let mut command = ffmpeg_decode_command(2, true);
-        command.arg(&path);
+        let mut command = ffmpeg_decode_command(2, true, &path);
         FfmpegFrameArgs::selected(&selection)
             .await
             .expect("described, under the list bound")
@@ -1777,6 +1775,120 @@ async fn a_container_size_mismatch_with_no_probe_ends_in_the_headed_png_runner()
     assert!(
         peak > pixels && peak <= limit,
         "charged {peak} bytes for {pixels} bytes of pixels"
+    );
+}
+
+/// A clip with two video tracks, the first a red 64x48 one and the second a
+/// blue 128x96 one marked default, written by ffmpeg into `dir`, or `None`
+/// where the tools are not installed. Without a stream map ffmpeg decodes
+/// the default track, while the probe reads `v:0`.
+fn two_track_clip(dir: &Path) -> Option<PathBuf> {
+    use std::process::Command as Sync;
+    if !video_tools_available() {
+        return None;
+    }
+    let path = dir.join("two_tracks.mp4");
+    let encoded = Sync::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:size=64x48:rate=24:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:size=128x96:rate=24:duration=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "mpeg4",
+            "-disposition:v:0",
+            "0",
+            "-disposition:v:1",
+            "default",
+        ])
+        .arg(&path)
+        .output()
+        .expect("ffmpeg runs");
+    assert!(
+        encoded.status.success(),
+        "ffmpeg wrote the clip: {}",
+        String::from_utf8_lossy(&encoded.stderr)
+    );
+    Some(path)
+}
+
+/// vLLM's OpenCV video loader decodes a clip's first video track. Every
+/// ffmpeg runner decodes that track too, the one the probe describes, even
+/// when another track is the container's default.
+#[tokio::test]
+async fn every_runner_decodes_the_first_video_track() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let Some(path) = two_track_clip(dir.path()) else {
+        return;
+    };
+    let metadata = probe_video_metadata(&path).await.expect("metadata");
+    assert_eq!(
+        (metadata.width, metadata.height),
+        (64, 48),
+        "the first track"
+    );
+    let config = up_to_cfg(4);
+    let selection =
+        FrameSelection::from_metadata(metadata, config).expect("frame rate and count are known");
+    let red = |frame: &[u8]| {
+        frame.len() == 64 * 48 * 3
+            && frame
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .all(|&[r, g, b]| r > 200 && g < 60 && b < 60)
+    };
+
+    let headed = decode_video_with_ffmpeg_ppm(&path, config, metadata, Some(&selection), None)
+        .await
+        .expect("the headed decode");
+    let raw = decode_video_with_ffmpeg_raw(&path, config, metadata, Some(&selection), None)
+        .await
+        .expect("the raw decode");
+    for (runner, video) in [("headed", headed), ("raw", raw)] {
+        let frames = video.frame_refs().expect("frame refs");
+        assert_eq!(frames.len(), selection.frame_indices.len(), "{runner}");
+        assert!(
+            frames.iter().all(|frame| red(frame.data)),
+            "{runner}: every frame is the first track's"
+        );
+    }
+
+    let (png, _) =
+        decode_video_with_ffmpeg_png(&path, config, Some(metadata), Some(&selection), None)
+            .await
+            .expect("the PNG decode");
+    assert_eq!(png.len(), selection.frame_indices.len(), "png");
+    assert!(
+        png.iter().all(|frame| red(&frame.to_rgb8().into_raw())),
+        "png: every frame is the first track's"
+    );
+
+    let input_bytes = std::fs::metadata(&path).expect("clip size").len() as usize;
+    let (frames, _) = frames_and_sampling(
+        decode_video_with_ffmpeg(&path, input_bytes, config, None)
+            .await
+            .expect("the decode"),
+    );
+    assert!(!frames.is_empty());
+    assert!(
+        frames.iter().all(|frame| red(frame)),
+        "the decode returns the first track's frames"
     );
 }
 
