@@ -80,6 +80,7 @@ tempfile = "3.27"
 [features]
 default = ["pyo3/extension-module"]
 opencv-video = ["smg/opencv-video"]
+heif = ["smg/heif"]
 vendored-openssl = ["smg/vendored-openssl"]
 jemalloc-profiling = ["smg/jemalloc-profiling", "tikv-jemallocator/profiling"]
 

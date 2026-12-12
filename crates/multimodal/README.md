@@ -95,8 +95,10 @@ checkpoints in the reference tensor layout, image and video through
   through libjpeg-turbo and a still WebP through libwebp where the host has the library;
   both are loaded at runtime and nothing links against them. Without them the pure-Rust
   decoders of the `image` crate take the file, and a JPEG's pixels then differ from
-  libjpeg-turbo's by a few levels. AVIF, OpenEXR, Radiance HDR and farbfeld have no
-  decoder here and are refused with a typed error.
+  libjpeg-turbo's by a few levels. HEIF, HEIC and AVIF decoding is opt-in via the `heif`
+  feature; without it (or without matching codec libraries at build time), those formats
+  are refused with a typed error. OpenEXR, Radiance HDR and farbfeld have no decoder
+  here and are refused with a typed error.
 - **Video.** A clip is decoded by the `ffmpeg` executable on the path; with the
   `opencv-video` feature OpenCV is tried first. `SMG_VIDEO_DECODE_BACKEND` (`auto`,
   `opencv`, `ffmpeg`) picks one. Frames are sampled by the family's own rule
@@ -150,6 +152,24 @@ The test run has two settings of its own (`SMG_REQUIRE_TURBOJPEG` and
   in-process decoder fails on does while `SMG_AUDIO_DECODE_BACKEND` is `auto`.
 - `opencv-video` – the OpenCV video backend; it needs OpenCV's headers and libraries at
   build time.
+- `heif` – optional HEIF, HEIC and AVIF image decoding via `libheif-rs`
+  (`embedded-libheif`). `libheif` is compiled from vendored source (requires `cmake`, a
+  C++ compiler (`g++` or `clang++`), and `pkg-config`; no system `libheif-dev` needed),
+  while codec decoding uses system libraries detected at build time. On Debian/Ubuntu:
+  - build time: `libde265-dev` (HEIF/HEIC/HEVC) and `libdav1d-dev` and/or `libaom-dev`
+    (AVIF/AV1)
+  - runtime (deployment hosts): matching shared libraries (`libde265-0`, `libdav1d7`
+    and/or `libaom3`, `libstdc++6`, plus any optional helper libraries detected by
+    `libheif`'s CMake at build time such as `libsharpyuv0` and `libjpeg8`)
+  If codec development libraries are absent at build time, the crate still compiles and
+  HEIF/HEIC/AVIF inputs return a typed error at runtime.
+  **Licensing:** `embedded-libheif` statically links vendored `libheif` (LGPL-3.0) and
+  enables CMake auto-detection for all known codecs (`WITH_X265=ON`, `WITH_X264=ON`,
+  `WITH_LIBDE265=ON`, `WITH_DAV1D=ON`, etc.), so the resulting binary's license depends on
+  which codec `-dev` packages are installed on the build host (for example, GPL-2.0 if
+  `libx265-dev` or `libx264-dev` are present, LGPL-3.0 for `libheif` and `libde265`). Keep
+  `heif` disabled (the default) for pure Apache-2.0 builds, and avoid installing GPL codec
+  `-dev` packages on build hosts when GPL linking is undesired.
 
 ## Testing
 

@@ -46,6 +46,7 @@ workspace = true
 [features]
 default = []
 opencv-video = ["smg/opencv-video"]
+heif = ["smg/heif"]
 vendored-openssl = ["smg/vendored-openssl"]
 jemalloc-profiling = ["smg/jemalloc-profiling", "tikv-jemallocator/profiling"]
 

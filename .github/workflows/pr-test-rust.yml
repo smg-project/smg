@@ -541,6 +541,14 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           bash scripts/ci_apt_install.sh $sudo -y --no-install-recommends libturbojpeg
 
+      # cmake, libde265-dev, and libdav1d-dev let the optional `heif` feature build and decode real HEIC/HEIF/AVIF fixtures.
+      - name: Install HEIF build and codec libraries
+        if: contains(matrix.needs, 'heif')
+        run: |
+          sudo=""; command -v sudo >/dev/null 2>&1 && sudo=sudo
+          export DEBIAN_FRONTEND=noninteractive
+          bash scripts/ci_apt_install.sh $sudo -y --no-install-recommends cmake libde265-dev libdav1d-dev
+
       - name: Build the Rust tests
         id: build-rust-tests
         timeout-minutes: 40
@@ -557,6 +565,9 @@ jobs:
           # Where libjpeg-turbo is installed, the TurboJPEG decode tests must
           # run: a library that does not load fails them instead of skipping them.
           SMG_REQUIRE_TURBOJPEG: ${{ contains(matrix.needs, 'turbojpeg') && '1' || '' }}
+          # Where HEIF codec libraries are installed, the `heif` decode tests must
+          # exercise both HEVC and AV1 decoders instead of taking the missing-codec fallback.
+          SMG_REQUIRE_HEIF_CODECS: ${{ contains(matrix.needs, 'heif') && '1' || '' }}
           # Where the example policy plugin is built, the tests that load it
           # must run: a missing component fails them instead of skipping them.
           SMG_REQUIRE_POLICY_GUEST: ${{ contains(matrix.needs, 'policy-guest') && '1' || '' }}
