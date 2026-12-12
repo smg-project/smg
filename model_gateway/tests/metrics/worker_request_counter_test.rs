@@ -206,3 +206,48 @@ async fn every_dispatch_moves_the_worker_request_counter() {
         "the HTTP worker's count is its own:\n{body}"
     );
 }
+
+#[tokio::test]
+async fn refused_chat_budget_counts_the_request_and_error() {
+    let metrics = recorder();
+    let upstream = start_grpc_upstream().await;
+    let router = grpc_router(&upstream).await;
+    let request = serde_json::from_value(json!({
+        "model": MODEL, "messages": [{"role": "user", "content": "hi"}],
+        "stream": true, "thinking_token_budget": 0
+    }))
+    .unwrap();
+    let tenant = TenantRequestMeta::new(TenantKey::new("test"));
+    let response = router
+        .route_chat(None, &tenant, Arc::new(request), MODEL)
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    assert_eq!(
+        response.headers()["x-smg-error-code"],
+        "unsupported_thinking_token_budget"
+    );
+
+    let model_label = format!(r#"model="{MODEL}""#);
+    let mut scrape = metrics.render();
+    smg_worker::metrics::series::render_into(&mut scrape);
+    for (family, label) in [
+        ("smg_router_requests_total{", r#"streaming="true""#),
+        (
+            "smg_router_request_errors_total{",
+            r#"error_type="validation_error""#,
+        ),
+    ] {
+        assert!(
+            scrape.lines().any(|line| {
+                line.starts_with(family)
+                    && line.contains(&model_label)
+                    && line.contains(r#"endpoint="chat""#)
+                    && line.contains(label)
+                    && line.ends_with(" 1")
+            }),
+            "expected one sample for {family} with {label} on {MODEL}"
+        );
+    }
+    assert_eq!(requests_total(&scrape, &upstream), Some(0));
+}
