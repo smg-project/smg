@@ -146,6 +146,7 @@ async fn stream_bytes(scenario: &MessagesScenario) -> Vec<u8> {
             forced_ids: utils::CallIdFamily::of(scenario.model).map(|family| (family, 0)),
             ..Assignment::plain()
         },
+        stop_rest: None,
         first_tool_call_only: false,
     };
     let (tx, mut rx) = sse_channel();

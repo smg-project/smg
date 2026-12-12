@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::response::Response;
 use openai_protocol::{
     chat::ChatCompletionRequest,
-    common::{Tool, ToolChoice, ToolChoiceValue},
+    common::{ResponseFormat, Tool, ToolChoice, ToolChoiceValue},
     profile::ProviderProfile,
 };
 use tracing::{error, warn};
@@ -278,6 +278,13 @@ pub(crate) async fn prepare_chat_like(
         // the history. Preparation chooses both their grammar and the format
         // that will read it on the response.
         let constraint_tools = request.callable_tools_for(provider);
+        let switch = utils::chat_reasoning_starts_in_rendered_prefill_for(
+            request,
+            provider,
+            processed_messages.generation_prompt,
+            processed_messages.continued_final_message,
+            tokenizer.as_ref(),
+        );
         let reading::Prepared {
             constraint: tool_call_constraint,
             json_schema: json_schema_constraint,
@@ -295,16 +302,29 @@ pub(crate) async fn prepare_chat_like(
                 &constraint_tools,
             ),
             &processed_messages.text,
-            utils::chat_reasoning_starts_in_rendered_prefill_for(
-                request,
-                provider,
-                processed_messages.generation_prompt,
-                processed_messages.continued_final_message,
-                tokenizer.as_ref(),
-            ),
+            switch,
             &tokenizer,
             "ChatPreparationStage::execute",
         )?;
+        let stop_rest = reading::stop_rest(
+            reading.as_ref(),
+            prompt_thought,
+            switch,
+            || {
+                utils::resolve_user_thinking(
+                    request.chat_template_kwargs.as_ref(),
+                    request.effective_reasoning_effort(),
+                    request.thinking_toggle(),
+                    tokenizer.as_ref(),
+                    provider,
+                ) == Some(false)
+            },
+            request.stream,
+            request.stop.as_ref(),
+            !matches!(tool_call_constraint, Ok(symphony::Prepared::None))
+                || own_format_constrains(request),
+            &tokenizer,
+        );
         ctx.state.parser_names = Some(parser_names);
         ctx.state.prompt_thought = Some(prompt_thought);
         ctx.state.reading = reading;
@@ -317,7 +337,7 @@ pub(crate) async fn prepare_chat_like(
         );
 
         // Step 5: Create stop sequence decoder (build once, reuse in non-stream)
-        let stop_decoder = utils::create_stop_decoder(
+        let mut stop_decoder = utils::create_stop_decoder(
             &tokenizer,
             request.stop.as_ref(),
             request.stop_token_ids.as_ref(),
@@ -325,6 +345,10 @@ pub(crate) async fn prepare_chat_like(
             request.no_stop_trim,
             request.ignore_eos,
         );
+        if let Some(rest) = stop_rest {
+            rest.rest(&mut stop_decoder);
+        }
+        ctx.state.response.stop_rest = stop_rest;
 
         // Store the intermediate + decoder + derived skip_special_tokens on
         // ctx (PreparationOutput is consumed by request_building before
@@ -368,6 +392,17 @@ fn skips_special_tokens(
     } else {
         request.skip_special_tokens
     }
+}
+
+/// Whether the body's own format fields hold the output to a grammar: a
+/// `json_object`, `json_schema` or `structural_tag` response format, a `regex`
+/// or an `ebnf`. A `text` format holds it to nothing, as request building
+/// reads it (`response_format_constraint`): its request reads as one with no
+/// format.
+fn own_format_constrains(request: &ChatCompletionRequest) -> bool {
+    !matches!(request.response_format, None | Some(ResponseFormat::Text))
+        || request.regex.is_some()
+        || request.ebnf.is_some()
 }
 
 /// What the prepared set of the tools the template rendered keeps for its

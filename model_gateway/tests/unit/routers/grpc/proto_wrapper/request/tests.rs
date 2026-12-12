@@ -492,3 +492,71 @@ fn attach_prepared_layout_lays_nothing_on_another_wire() {
     );
     assert!(sglang_of(&decode).prepared_input.is_empty());
 }
+
+/// One request of each wire that carries the request's stops: `stop` the
+/// string stops, and the stop id 7.
+fn stopping_wires(stop: &[&str]) -> [ProtoGenerateRequest; 5] {
+    let stop: Vec<String> = stop.iter().map(|stop| (*stop).to_string()).collect();
+    let stop_token_ids = vec![7];
+    [
+        ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
+            sampling_params: Some(sglang::SamplingParams {
+                stop: stop.clone(),
+                stop_token_ids: stop_token_ids.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+            sampling_params: Some(vllm::SamplingParams {
+                stop: stop.clone(),
+                stop_token_ids: stop_token_ids.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ProtoGenerateRequest::Trtllm(Box::new(trtllm::GenerateRequest {
+            stop: stop.clone(),
+            stop_token_ids: stop_token_ids.clone(),
+            ..Default::default()
+        })),
+        ProtoGenerateRequest::TokenSpeed(Box::new(tokenspeed::GenerateRequest {
+            sampling_params: Some(tokenspeed::SamplingParams {
+                stop,
+                stop_token_ids: stop_token_ids.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ProtoGenerateRequest::Mlx(Box::new(mlx::GenerateRequest {
+            sampling_params: Some(mlx::SamplingParams {
+                stop_token_ids,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    ]
+}
+
+/// Taking the string stops off a request hands back every one it carried and
+/// leaves the request as one built without them, byte for byte, on every
+/// wire: the stop ids stay. MLX's message carries no string stop and hands
+/// back none.
+#[test]
+fn taking_the_string_stops_leaves_the_request_as_one_built_without_them() {
+    let carried = ["STOP", "END"];
+    for (mut request, bare) in stopping_wires(&carried)
+        .into_iter()
+        .zip(stopping_wires(&[]))
+    {
+        let carries = !matches!(request, ProtoGenerateRequest::Mlx(_));
+        let expected: &[&str] = if carries { &carried } else { &[] };
+        assert_eq!(request.take_stop_strings(), expected, "every string stop");
+        assert_eq!(
+            wire_bytes(&request),
+            wire_bytes(&bare),
+            "the stop ids stay, the strings go"
+        );
+        assert!(request.take_stop_strings().is_empty(), "none is left");
+    }
+}

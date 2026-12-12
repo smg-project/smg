@@ -46,7 +46,10 @@ use super::{
         ProtoInputLogProbs, ProtoRequest, ProtoStream,
     },
     regular::{
-        stages::decisions::scoring::{DecisionPrompt, DecisionScoring},
+        stages::{
+            decisions::scoring::{DecisionPrompt, DecisionScoring},
+            reading::StopRest,
+        },
         symphony::{PromptReplay, Reading},
     },
     spec::{MessagesTools, ResponseSpec},
@@ -1310,6 +1313,12 @@ impl LoadGuards {
 pub(crate) struct ResponseState {
     /// Stop sequence decoder
     pub stop_decoder: Option<StopSequenceDecoder>,
+
+    /// Where the request's string stops rest, set in preparation where its
+    /// output can hold a thought (`reading::stop_rest`): request building
+    /// takes the string stops off the worker request, and every decoder of
+    /// the response lets them rest there.
+    pub stop_rest: Option<StopRest>,
 
     /// String stops the engine will never match, reported by
     /// `BackendClient::finalize_generate_request` during request building.

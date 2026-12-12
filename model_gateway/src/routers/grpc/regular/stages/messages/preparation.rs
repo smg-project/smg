@@ -172,6 +172,12 @@ impl MessagePreparationStage {
         // decoder keeps the special tokens the reader needs, is decided as for
         // a chat request (`reading::prepare`), over the tools the template
         // renders.
+        let switch = utils::messages_reasoning_starts_in_prefill_for(
+            request,
+            provider,
+            processed_messages.continued_final_message,
+            tokenizer.as_ref(),
+        );
         let reading::Prepared {
             constraint: tool_call_constraint,
             json_schema: json_schema_constraint,
@@ -191,15 +197,28 @@ impl MessagePreparationStage {
             // keeps for its forced calls is the constraint's to read.
             forced_calls.as_deref(),
             &processed_messages.text,
-            utils::messages_reasoning_starts_in_prefill_for(
-                request,
-                provider,
-                processed_messages.continued_final_message,
-                tokenizer.as_ref(),
-            ),
+            switch,
             &tokenizer,
             "MessagePreparationStage::execute",
         )?;
+        let stop_rest = reading::stop_rest(
+            reading.as_ref(),
+            prompt_thought,
+            switch,
+            || {
+                utils::resolve_user_thinking(
+                    None,
+                    request.reasoning_effort(),
+                    request.thinking_toggle(),
+                    tokenizer.as_ref(),
+                    provider,
+                ) == Some(false)
+            },
+            request.is_stream(),
+            spec.stop_sequences.as_ref(),
+            !matches!(tool_call_constraint, Ok(symphony::Prepared::None)),
+            &tokenizer,
+        );
         ctx.state.parser_names = Some(parser_names);
         ctx.state.prompt_thought = Some(prompt_thought);
         ctx.state.reading = reading;
@@ -222,7 +241,7 @@ impl MessagePreparationStage {
 
         // Step 5: the stop sequence decoder, over the stop sequences the spec
         // carries on to the stream's decoder.
-        let stop_decoder = utils::create_stop_decoder(
+        let mut stop_decoder = utils::create_stop_decoder(
             &tokenizer,
             spec.stop_sequences.as_ref(),
             None, // no stop_token_ids in Messages API
@@ -230,6 +249,10 @@ impl MessagePreparationStage {
             false, // no_stop_trim default
             false, // ignore_eos — not available in Messages API
         );
+        if let Some(rest) = stop_rest {
+            rest.rest(&mut stop_decoder);
+        }
+        ctx.state.response.stop_rest = stop_rest;
 
         // Store results in context.
         ctx.state.multimodal_intermediate = multimodal_intermediate;

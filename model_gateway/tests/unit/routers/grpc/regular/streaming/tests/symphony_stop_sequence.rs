@@ -3,7 +3,9 @@
 //! where the table says it does (a stop row, or the tagged syntax's close at the stop); the stop
 //! sequence leaves the call cut, its bytes as the model wrote them, on every driver. The client's
 //! finish reason is the same either way. Which word ends the call (`CallEnd`), which no client
-//! reads, is pinned by the reader's tests.
+//! reads, is pinned by the reader's tests. A stop sequence inside the thought rests there where
+//! the response's span says (`StopRest`, which a streamed request alone takes): the client reads
+//! the whole thought and the answer cut at the stop.
 
 use std::{sync::Arc, time::Instant};
 
@@ -17,20 +19,21 @@ use smg_grpc_client::{
     vllm_engine::proto::{self, generate_complete::MatchedStop},
 };
 use symphony::{
-    formats::{minimax_m3, minimax_m3::SEPARATOR, muse_spark},
-    Format,
+    formats::{minimax_m3, minimax_m3::SEPARATOR, muse_spark, qwen3},
+    CallSyntax, Format,
 };
 
 use super::{
     super::*,
     eof::{
-        chat_spec, chat_text, chunk, collect_events, complete, dispatch, processor,
+        chat_spec, chat_text, chunk, chunk_of_ids, collect_events, complete, dispatch, processor,
         scripted_stream, CharacterTokenizer,
     },
-    symphony_chat::{assigned, assigned_message, message_events},
+    symphony_chat::{assigned, assigned_message, message_blocks, message_events},
 };
 use crate::routers::grpc::{
-    proto_wrapper::ProtoGenerateComplete, regular::processor::ResponseProcessor,
+    proto_wrapper::ProtoGenerateComplete,
+    regular::{processor::ResponseProcessor, stages::reading::StopRest},
 };
 
 /// A `lookup` call as a table writes it, ended by a stop: what the model wrote up to there
@@ -560,5 +563,259 @@ async fn a_whole_message_call_a_stop_sequence_ended_keeps_its_complete_members_a
                 "{name} {end:?}: a stop for the call names no sequence"
             );
         }
+    }
+}
+
+/// The ids the test tokenizer gives the thought's two markers: past every character.
+const OPEN: u32 = 0x11_0000;
+const CLOSE: u32 = 0x11_0001;
+const MARKERS: [(&str, u32); 2] = [("<think>", OPEN), ("</think>", CLOSE)];
+
+/// The character tokenizer with the thought's two markers as one token each, so the thought's
+/// span stands in the output's ids, as it does for a model whose markers are one token each.
+#[derive(Default)]
+struct Marked(CharacterTokenizer);
+
+impl llm_tokenizer::traits::Encoder for Marked {
+    fn encode(
+        &self,
+        text: &str,
+        _add_special_tokens: bool,
+    ) -> anyhow::Result<llm_tokenizer::traits::Encoding> {
+        let mut ids = Vec::new();
+        let mut rest = text;
+        while let Some(character) = rest.chars().next() {
+            let marker = MARKERS.iter().find(|(marker, _)| rest.starts_with(marker));
+            let (id, len) = marker.map_or_else(
+                || (u32::from(character), character.len_utf8()),
+                |found| (found.1, found.0.len()),
+            );
+            ids.push(id);
+            rest = &rest[len..];
+        }
+        Ok(llm_tokenizer::traits::Encoding::Plain(ids))
+    }
+
+    fn encode_batch(
+        &self,
+        texts: &[&str],
+        add_special_tokens: bool,
+    ) -> anyhow::Result<Vec<llm_tokenizer::traits::Encoding>> {
+        texts
+            .iter()
+            .map(|text| self.encode(text, add_special_tokens))
+            .collect()
+    }
+}
+
+impl llm_tokenizer::traits::Decoder for Marked {
+    fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> anyhow::Result<String> {
+        ids.iter()
+            .map(|id| match MARKERS.iter().find(|(_, marker)| marker == id) {
+                Some((marker, _)) => Ok((*marker).to_string()),
+                None => self.0.decode(&[*id], skip_special_tokens),
+            })
+            .collect()
+    }
+}
+
+impl Tokenizer for Marked {
+    fn vocab_size(&self) -> usize {
+        self.0.vocab_size() + MARKERS.len()
+    }
+
+    fn get_special_tokens(&self) -> &llm_tokenizer::SpecialTokens {
+        self.0.get_special_tokens()
+    }
+
+    fn token_to_id(&self, token: &str) -> Option<u32> {
+        MARKERS
+            .iter()
+            .find(|(marker, _)| *marker == token)
+            .map(|(_, id)| *id)
+            .or_else(|| self.0.token_to_id(token))
+    }
+
+    fn id_to_token(&self, id: u32) -> Option<String> {
+        llm_tokenizer::traits::Decoder::decode(self, &[id], false).ok()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A Qwen3 prompt that opened the thought, and an output whose thought holds the request's stop
+/// sequence, as does its answer.
+const OPENED: &str = "<|im_start|>assistant\n<think>\n";
+const STOP: &str = "STOP";
+const THOUGHT: &str = "weigh the STOP sign";
+
+fn thought_output() -> Vec<u32> {
+    marked_ids(&format!("{THOUGHT}</think>Hello {STOP} and more"))
+}
+
+/// A second thought right behind the first, as a Qwen3 output may write: only whitespace stands
+/// between the first close and the second opener, and the second thought holds the stop too.
+const SECOND_THOUGHT: &str = "STOP again";
+
+fn two_thoughts_output() -> Vec<u32> {
+    marked_ids(&format!(
+        "{THOUGHT}</think>\n\n<think>\n{SECOND_THOUGHT}\n</think>Hello {STOP} and more"
+    ))
+}
+
+fn marked_ids(text: &str) -> Vec<u32> {
+    let ids = llm_tokenizer::traits::Encoder::encode(&Marked::default(), text, false)
+        .expect("ids")
+        .token_ids()
+        .to_vec();
+    assert!(ids.contains(&CLOSE), "the close is one token");
+    ids
+}
+
+/// The thought's span of the output under the prompt that opened it, where the request's string
+/// stops rest; `None` is the reading of a table whose markers are no single token.
+fn spans() -> [Option<StopRest>; 2] {
+    [
+        None,
+        Some(StopRest {
+            open: OPEN,
+            close: CLOSE,
+            inside: true,
+        }),
+    ]
+}
+
+fn chat_of_the_thought(span: Option<StopRest>) -> ChatResponseSpec {
+    let mut spec = assigned(chat_spec(false), qwen3(CallSyntax::Json), OPENED);
+    spec.stop_rest = span;
+    spec
+}
+
+/// What a client reads of the thought and the answer, and the finish reason, for `span`: where
+/// the stop rests in the thought, the whole `thought`, and the answer cut at the stop; where it
+/// does not, the stop ends the output inside the thought.
+fn expected_reading(span: Option<StopRest>, thought: &str) -> (&str, &'static str) {
+    match span {
+        Some(_) => (thought, "Hello"),
+        None => ("weigh the", ""),
+    }
+}
+
+/// A string stop of the request's inside the thought rests there where the thought's span is
+/// set, as a streamed request's is: every decoder of the stream lets the stop rest, so the client
+/// reads the whole thought and the answer cut at the stop, a second thought right behind the
+/// first alike. Without the span the stop ends the output inside the thought.
+#[tokio::test]
+async fn a_streamed_chat_reads_a_stop_inside_the_thought_as_thought_where_its_span_is_set() {
+    let outputs = [
+        (thought_output(), THOUGHT.to_string()),
+        (
+            two_thoughts_output(),
+            format!("{THOUGHT}\n{SECOND_THOUGHT}"),
+        ),
+    ];
+    for (span, (output, whole)) in spans()
+        .into_iter()
+        .flat_map(|span| outputs.iter().map(move |output| (span, output)))
+    {
+        let (head, tail) = output.split_at(4);
+        let frames = vec![
+            chunk_of_ids(0, head.to_vec()),
+            chunk_of_ids(0, tail.to_vec()),
+            complete(0, "stop"),
+        ];
+        let (stream, server) = scripted_stream(frames, "0").await;
+        let (tx, rx) = sse_channel();
+        let stop = Some(StringOrArray::String(STOP.to_string()));
+        let result = processor()
+            .process_streaming_chunks(
+                stream,
+                dispatch(),
+                Arc::new(Marked::default()),
+                (stop, None, false, false, false),
+                chat_of_the_thought(span),
+                &tx,
+                None,
+            )
+            .await;
+        drop(tx);
+        let events = collect_events(rx).await;
+        server.abort();
+        assert!(
+            result.is_ok(),
+            "{span:?}: the stream ends whole: {result:?}"
+        );
+        let (thought, answer) = expected_reading(span, whole);
+        assert_eq!(
+            chat_text(&events, 0, "reasoning_content").trim(),
+            thought,
+            "{span:?} {whole:?}: the thought"
+        );
+        assert_eq!(
+            chat_text(&events, 0, "content").trim(),
+            answer,
+            "{span:?} {whole:?}: the answer"
+        );
+        let finish = events
+            .iter()
+            .rev()
+            .find_map(|event| event["choices"][0]["finish_reason"].as_str());
+        assert_eq!(finish, Some("stop"), "{span:?}: {events:#?}");
+    }
+}
+
+/// The Messages twin of the chat case: a stop sequence inside the thought rests there where the
+/// thought's span is set, so the thinking block holds the whole thought and the text block the
+/// answer cut at the stop; without the span the stop ends the output inside the thought. Either
+/// way the message ends on the stop sequence and names it.
+#[tokio::test]
+async fn a_streamed_message_reads_a_stop_inside_the_thought_as_thought_where_its_span_is_set() {
+    for span in spans() {
+        let output = thought_output();
+        let (head, tail) = output.split_at(4);
+        let frames = vec![
+            chunk_of_ids(0, head.to_vec()),
+            chunk_of_ids(0, tail.to_vec()),
+            complete(0, "stop"),
+        ];
+        let (stream, server) = scripted_stream(frames, "0").await;
+        let (tx, rx) = sse_channel();
+        let mut spec = assigned_message(qwen3(CallSyntax::Json), OPENED, true);
+        spec.stop_rest = span;
+        let stop = Some(StringOrArray::String(STOP.to_string()));
+        let result = processor()
+            .process_messages_streaming_chunks(
+                stream,
+                dispatch(),
+                Arc::new(Marked::default()),
+                (stop, None, false, false, false),
+                spec,
+                &tx,
+                None,
+            )
+            .await;
+        drop(tx);
+        let events = collect_events(rx).await;
+        server.abort();
+        assert!(
+            result.is_ok(),
+            "{span:?}: the stream ends whole: {result:?}"
+        );
+        let blocks = message_blocks(&events);
+        let text_of = |kind: &str| -> String {
+            blocks
+                .iter()
+                .filter(|(block, _, _)| block == kind)
+                .filter_map(|(_, _, body)| body.as_str())
+                .collect()
+        };
+        let (thought, answer) = expected_reading(span, THOUGHT);
+        assert_eq!(text_of("thinking").trim(), thought, "{span:?}: the thought");
+        assert_eq!(text_of("text").trim(), answer, "{span:?}: the answer");
+        let (_, stop_reason, stop_sequence) = streamed_input(&events);
+        assert_eq!(stop_reason, "stop_sequence", "{span:?}: {events:#?}");
+        assert_eq!(stop_sequence, STOP, "{span:?}: the stop the message names");
     }
 }

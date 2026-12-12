@@ -1140,8 +1140,15 @@ pub(crate) fn finish_generate_request(
     function: &'static str,
 ) -> Result<(), Response> {
     let builder = builder_client(ctx.state.clients.as_ref(), function)?;
-    ctx.state.response.router_stop_obligations =
-        builder.finalize_generate_request(proto_request, ctx.tokenizer_arc().as_ref());
+    // Where the string stops rest around a thought, no engine sees them: the
+    // router alone matches them (`reading::stop_rest`).
+    let rested = if ctx.state.response.stop_rest.is_some() {
+        proto_request.take_stop_strings()
+    } else {
+        Vec::new()
+    };
+    let resolved = builder.finalize_generate_request(proto_request, ctx.tokenizer_arc().as_ref());
+    ctx.state.response.router_stop_obligations = if rested.is_empty() { resolved } else { rested };
 
     if inject_pd_metadata {
         if let Some(workers) = ctx.state.workers.as_ref() {

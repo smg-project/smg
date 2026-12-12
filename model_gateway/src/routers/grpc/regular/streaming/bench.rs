@@ -336,6 +336,7 @@ impl StreamBench {
             chat_tools: Vec::new().into(),
             stop_sequences: None,
             symphony: Assignment::plain(),
+            stop_rest: None,
             first_tool_call_only: false,
         };
         let mut messages_symphony = messages.clone();
