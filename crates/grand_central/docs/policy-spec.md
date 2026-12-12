@@ -520,7 +520,8 @@ Under `smallest-first` the smallest ticket in the queue that fits goes first.
 Under `tenant-fair` a queue's tenants take turns, each with its earliest ticket.
 
 A queue may say `can_preempt: true`.
-A request of its bands that would wait then puts one placed request of a lower band out, before that request's first data frame.
+A request of its bands that would wait then puts one placed request of a lower queue out, as far as that queue's `preemptible` reaches.
+A queue's `preemptible` is `never`, `before_first_byte` or `always`: how far a put-out reaches into its own requests.
 
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
@@ -586,7 +587,8 @@ admissions:                          # at most 16
           reserved_share: 0          # the share of every ceiling that the bands under the queue leave free
           starvation_threshold_ms:   # unset = no ageing
           order: fifo                # fifo | first-fit | best-fit | smallest-first | tenant-fair; each but fifo needs starvation_threshold_ms
-          can_preempt: false         # true only over another queue's band
+          can_preempt: false         # true only over a queue that writes preemptible: before_first_byte or always
+          preemptible: never         # never | before_first_byte | always: how far a put-out reaches into the queue's own requests
       refusal:                       # how a full queue's refusal and a wait that ran out are answered
         status: 503                  # 400 to 599
         headers: {}                  # at most 64, each added to the answer as written
@@ -649,6 +651,7 @@ refusal:
 The engine hands the block to the request's host beside the refusal, and the host answers by it.
 The host lends each placing call a cell that holds none, `PlaceRequest::refusal_block_kept`, and reads the block with `PlaceRequest::refusal_block`.
 It keeps the cell of the call that held a request, for the wait that runs out.
+A request that is put back reads no block yet: where its second wait runs out, its host answers by the scheduler's own status.
 
 A limit's refusal reads the block of the limit whose amount had no room.
 A request that the scheduler holds reads the scheduler's block with its ticket, for the refusal that its wait may end in.
@@ -670,7 +673,8 @@ A queue states what the scheduler keeps for the priorities it holds:
 | `reserved_share` | The share of every load limit that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` in a queue that ages. | `fifo` |
-| `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower band out, before its first data frame. `true` only over another queue's band. | `false` |
+| `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower queue out. `true` only over a queue that writes a `preemptible` other than `never`. | `false` |
+| `preemptible` | How far a put-out reaches into the queue's own placed requests: `never`, `before_first_byte` or `always`. | `never` |
 
 - `metrics` names no value of a request or of a candidate.
   Every multiplier is above zero, and a signal's value under zero counts as zero: a worker's load is a sum of parts that are not negative.
@@ -808,11 +812,34 @@ A queue states what the scheduler keeps for the priorities it holds:
   A request that arrives takes a ticket behind the waiting ones in its queue, and the order may then choose it.
 
 - `can_preempt` acts under `enforce` alone, and only on a request whose host waits for that word.
-  A request that was put out is refused with a retry hint of one second.
   An SMG gateway waits for it: the hold's guide says [which requests it never puts out](hold-low-priority-requests.md#which-requests-it-holds).
 
+- A queue's `preemptible` says how far a put-out reaches into its own requests: `never` where it writes none.
+  Under `before_first_byte` a request is put out while its client has received nothing.
+
+- The word has no effect where no queue over the queue writes `can_preempt: true`.
+  Such a spec loads, and the engine warns of the word at its start, by the word's path.
+
+- Under `always` a request is put out at any time, where its host keeps waiting for a put-out behind the first byte.
+  A request that is put out behind its first byte ends: its host ends the stream with an error.
+
+- An embedded host can put a request back if it is put out before its first byte.
+  It stands first among the waiting requests of its queue.
+  No ticket of its queue passes it, and it is not put out again.
+
+- The ticket of a put-back is filed over the queue's `size` and the scheduler's cap.
+  Its longest wait is the queue's `timeout_ms` under the spec in force, less what the request waited on a ticket before.
+
+- The standalone SMG gateway and the controller both read `always` as `before_first_byte` and never requeue.
+  On eviction the gateway returns 503 before sending headers or ends the body without a data frame if headers have gone out.
+
+- A host that stops watching at the first byte calls `Preemptible::commit` before sending it.
+  If the call succeeds, no later arrival can put the request out, even while the host still holds the wait.
+
 - An arrival puts one request out, and only where its ticket stands first in its order.
-  The room is not kept for it: the end of the request put out hands the room to the first waiting ticket.
+  It puts out a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
+
+- The room is not kept for the arrival: the end of the request put out hands the room to the first waiting ticket.
 
 - Under a load limit that reads a `load.` metric that room can come late: the worker's last report can still state the request put out.
   The room then goes on behind that worker's next report.

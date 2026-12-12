@@ -889,7 +889,7 @@ impl Metrics {
     }
 
     /// Set the count of workers a model currently has vetoed by the absolute
-    /// overload guard. Written only when a worker's flag transitions.
+    /// overload guard. A flag change or a model refresh can move the count.
     pub fn set_workers_overloaded(model_id: &str, count: usize) {
         let model = intern_model_label(model_id);
         gauge!("smg_workers_overloaded", "model" => model).set(count as f64);

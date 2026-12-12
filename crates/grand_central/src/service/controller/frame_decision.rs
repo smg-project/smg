@@ -1324,15 +1324,8 @@ fn decide_named_pair(
         }
     };
     match reached {
-        ReachedPair::Places(prefill, decode) => {
-            let (prefill, decode) = ([prefill], decode.map(|decode| [decode]));
-            let held_to = PairLists {
-                prefill_places: Some(&prefill),
-                decode_places: decode
-                    .as_ref()
-                    .map_or(pair.decode_places, |decode| Some(decode)),
-                ..pair
-            };
+        ReachedPair::Places(places) => {
+            let held_to = pair.held_at(&places);
             let lists = match &three {
                 Some(three) => WorkerLists::Encode(EncodeLists {
                     pair: held_to,

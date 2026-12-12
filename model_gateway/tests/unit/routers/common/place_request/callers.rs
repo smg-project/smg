@@ -500,7 +500,7 @@ fn queued_under(
     let queues = queues.iter().map(queue).collect::<Vec<_>>().join(",");
     let admission = |name: &&str| {
         format!(
-            r#""{name}":{{"load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":2}}],
+            r#""{name}":{{"load_limits":{{"single":[{{"limit":2,"metrics":[{{"name":"sent.requests"}}]}}]}},
                 "scheduler":{{"retry_after_s":{{"min":1,"max":2}},"queues":[{queues}]}}}}"#
         )
     };

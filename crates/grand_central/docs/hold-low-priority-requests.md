@@ -182,7 +182,7 @@ Under `enforce` it holds.
 A queue's `can_preempt` acts under `enforce`, in a program that also waits for the word that puts a placed request out.
 An SMG gateway waits for it, alone and under a controller.
 A program that links the library waits for it where it places through `InProcess::preemptible`.
-It also tells the engine each answer's first byte, and ends a request that is put out.
+It also tells the engine each answer's first byte, and stops a request that is put out at its worker.
 
 The *controller* is the standalone Grand Central service that several gateways ask: [Run the service](service.md) covers it.
 Under a controller, the controller keeps the hold: one order and one cap for all its gateways.
@@ -349,11 +349,18 @@ A starved request is the exception: it is tried against the load limit's whole c
 A queue reserves only where another queue's band lies under it: the example's second queue, `priority: -1`, runs to the lowest band, so it may not.
 
 A queue may also say `can_preempt: true`.
-A request of its bands that would wait then puts out one request of a lower band that is already placed and has sent no data frame of its answer.
-That request is refused with a retry hint of one second, and its room goes to the first waiting request.
+A request of its bands that would wait then puts out one placed request of a lower queue, as far as that queue's `preemptible` reaches.
+A queue's `preemptible` is `never` where it writes none, and nobody puts its requests out.
+Under `before_first_byte` a request is put out while it has sent no data frame of its answer, and under `always` at any time.
+
+The engine puts a request back where it is put out before its first data frame.
+Its host's wait ends with a ticket, first among the waiting requests of its queue.
+A program that links the library takes that ticket, and places the request again at its turn.
+An SMG gateway takes no such ticket yet: [What the client sees](#what-the-client-sees) has its answer.
 
 Only a request whose host waits for that word can be put out.
 An SMG gateway waits for it, alone and under a controller, until the first data frame of a request's answer: [What the client sees](#what-the-client-sees) has its answer.
+So it reads a queue's `always` as `before_first_byte`.
 No test of the gateway runs it under a controller yet: [What works where](what-works-where.md) lists where each feature runs.
 
 Some requests are never put out there.
@@ -366,14 +373,21 @@ Under a controller such a request can still be chosen to be put out: the control
 Nobody is put out then, and the request that chose it waits on.
 
 Two rules bind the word, and the validator checks the first.
-Another queue's bands lie under the queue: a scheduler's lowest queue that says `true` is refused.
+A queue under it writes `preemptible: before_first_byte` or `always`: where none does, `true` is refused.
 The scheduler's `mode` is `enforce`: under `count-only` every request is placed, and nobody is put out.
 
 A request puts one request out, and only where it is the next of its queue to go.
-The one put out is the lowest band's request that was placed last, among 32 looked at.
+Among 32 looked at, the one put out is a request that has sent nothing, then the lowest queue's, then the one placed last.
+Inside a queue the priority number plays no part.
 A request that waited its queue's `starvation_threshold_ms`, and so took its turn starved, is never put out.
 
-This admission gives its upper queue every word of a queue, `can_preempt` among them:
+A request that is put back waits first among the waiting requests of its queue.
+It keeps its queue's `timeout_ms` under the spec in force, less what it waited on a ticket before.
+No ticket of its queue passes it, it is filed over either cap, and it is not put out again.
+Under `always` a request put out behind its first byte ends: its host ends the stream with an error.
+Under a controller a queue's `never` holds, its `always` reads as `before_first_byte`, and no request is put back.
+
+This admission gives its upper queue `can_preempt` among its words, and its lower queue `preemptible`:
 
 <!-- a host that holds requests -->
 ```yaml
@@ -407,6 +421,7 @@ admissions:
         - priority: -1
           size: 100
           timeout_ms: 600000
+          preemptible: before_first_byte
 bindings:
   - match: { model: "*" }
     profile: default
@@ -419,6 +434,7 @@ bindings:
 | a queue's `starvation_threshold_ms` | 10000 | A request that has waited ten seconds is starved: it is tried ahead of every higher band. |
 | a queue's `order` | `first-fit` | Where the first waiting request does not fit, the earliest of the queue's first 32 that fits goes. |
 | a queue's `can_preempt` | `true` | A request of bands 0 to 100 that would wait puts out one placed request of a band below 0. |
+| a queue's `preemptible` | `before_first_byte` | A placed request of a band below 0 can be put out until its first byte. |
 
 The first queue holds bands 0 to 100, and the second every band below 0.
 So a request of the first may put out a placed request of the second.
@@ -678,7 +694,7 @@ The gateway's metrics endpoint shows these series, and a controller shows the sa
 | `smg_policy_admission_held{admission}` | The tickets that wait now. Under a controller, a gateway's own can read up to twice the scheduler's cap: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 | `smg_policy_admission_wait_seconds{admission}` | How long each held request waited. |
 | `smg_policy_admission_tickets_total{admission,band,end}` | Tickets that ended, by how the wait ended. |
-| `smg_policy_admission_preempted_total{admission,band,by_band}` | Placed requests put out before their first data frame, by their band and by the band that put them out. Written under `can_preempt`. |
+| `smg_policy_admission_preempted_total{admission,band,by_band}` | Placed requests put out, by their band and the band that put them out. No label tells one put back from one that ended. Written under `can_preempt`. |
 
 Under a queue's `reserved_share` the ratio is still the use over the whole ceiling: a band under the reserve is held from its own part of it, under 1.
 

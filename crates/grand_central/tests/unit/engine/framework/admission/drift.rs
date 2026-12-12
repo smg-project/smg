@@ -17,7 +17,7 @@ use crate::{
         decision::Target,
         framework::admission::{
             booked::{Booked, Left},
-            put_out::Listed,
+            put_out::{Carried, Listed},
         },
         records::{worker_id, DecisionClock},
         view::WorkerId,
@@ -298,7 +298,7 @@ impl Bed {
         assert!(self.load_limits.book(Left(part), pools), "the room is wide");
         let list = self.load_limits.put_out_list().expect("a right is stated");
         let listed = list
-            .list(part, pools, band)
+            .list(part, pools, band, Carried::default())
             .expect("a band under the right");
         let sides = [Some(Stands::Booked), pair.then_some(Stands::Booked)];
         self.requests.push(Request {

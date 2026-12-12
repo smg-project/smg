@@ -6,7 +6,7 @@ use super::*;
 use crate::engine::framework::admission::{
     booked::Measure,
     edges::{Edge, Said},
-    BandTerms,
+    put_out::Carried,
 };
 
 const RUNNING: CostTerm = CostTerm::Load(LoadField::Running);
@@ -382,14 +382,9 @@ fn a_share_bounds_nothing_under_a_ceiling_of_infinity() {
 fn an_open_load_limit_asks_no_victim_of_an_arrival() {
     let start = Instant::now();
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // Two entries, the higher first: its bands may put a request out.
-    let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
-        bands,
-        ..BandTerms::default()
-    });
     let hold = Hold {
-        entries: BandEntries::of(entries).putting_out([true, false]),
-        ..FOLLOWING
+        share: Hold::FOLLOWS,
+        ..look::putting_out()
     };
     let terms = [(RUNNING, 1.0), (SENT, 1.0)];
     let full = load_limit(&terms, 4.0, Some(&tally));
@@ -412,7 +407,10 @@ fn an_open_load_limit_asks_no_victim_of_an_arrival() {
 
     let part = Part::of(&request(-100));
     let list = room.load_limits.put_out_list().expect("a right is stated");
-    assert!(list.list(part, FIRST, -50).is_some(), "listed");
+    assert!(
+        list.list(part, FIRST, -50, Carried::default()).is_some(),
+        "listed"
+    );
     assert_eq!(room.load_limits.put_out(part, FIRST, 0), Some(-50));
     assert_eq!(list.held(), (1, 0));
 }

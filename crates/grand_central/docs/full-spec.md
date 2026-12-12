@@ -213,7 +213,8 @@ admissions:                        # at most 16
           order: fifo              # fifo | first-fit | best-fit | smallest-first | tenant-fair: which waiting request goes next;
                                    # a request that waited half of timeout_ms is passed no more;
                                    # first-fit and best-fit go as fifo where no load limit names a request. metric
-          can_preempt: false       # true: its request that would wait may evict a request of a lower queue
+          can_preempt: false       # true: its request that would wait may evict a request of a lower queue;
+                                   # true is refused where no queue under it writes preemptible: before_first_byte or always
           preemptible:             # never | before_first_byte | always: how far an eviction reaches into the queue's own requests;
                                    # unwritten: never
 

@@ -562,10 +562,11 @@ pub fn to_tensor(image: &DynamicImage) -> Array3<f32> {
 
 /// [`to_tensor`] and the normalization in one pass through a per-channel
 /// table of the 256 byte levels (`output[c][i] = table[c][raw[i*3 + c]]`,
-/// the planes [`to_tensor_then_normalize`] builds), for a processor that
-/// keeps the table of its reference's fused rescale-and-normalize
+/// the planes [`to_tensor_and_normalize`] builds), for a processor that
+/// keeps a table no single multiply-add reproduces in the last bit: its
+/// reference's fused rescale-and-normalize
 /// ([`PixelNorm::table_f32`](crate::encoder_inputs::PixelNorm::table_f32)),
-/// which no single multiply-add reproduces in the last bit.
+/// or the three roundings of [`to_tensor_then_normalize_table`].
 pub(crate) fn to_tensor_by_table(image: &DynamicImage, table: &[[f32; 256]; 3]) -> Array3<f32> {
     let (w, h, raw) = rgb_bytes(image);
     build_planar_tensor_by_table(&raw, w, h, table)
@@ -637,24 +638,13 @@ pub(crate) fn to_tensor_and_normalize_table(mean: &[f64; 3], std: &[f64; 3]) -> 
     })
 }
 
-/// Convert image to tensor and normalize in the steps of torchvision's
-/// `Compose([ToTensor(), Normalize(mean, std)])`: the byte divided by 255,
-/// the mean subtracted, the std divided, each rounded to `f32`. The fused
-/// [`to_tensor_and_normalize`] differs from these three roundings in the
-/// last bit on about half of the byte values; a reference that composes the
-/// two transforms takes this one.
-pub(crate) fn to_tensor_then_normalize(
-    image: &DynamicImage,
-    mean: &[f64; 3],
-    std: &[f64; 3],
-) -> Array3<f32> {
-    let (w, h, raw) = rgb_bytes(image);
-    build_planar_tensor_by_table(&raw, w, h, &to_tensor_then_normalize_table(mean, std))
-}
-
-/// The per-channel table of [`to_tensor_then_normalize`]: every byte through
-/// the three roundings of `ToTensor` then `Normalize(mean, std)`, for a
-/// processor that keeps the table and reads it per pixel itself.
+/// The per-channel table of torchvision's
+/// `Compose([ToTensor(), Normalize(mean, std)])`, for a processor that keeps
+/// it and builds its planes through [`to_tensor_by_table`]: every byte
+/// divided by 255, the mean subtracted, the std divided, each rounded to
+/// `f32`. The fused [`to_tensor_and_normalize`] differs from these three
+/// roundings in the last bit on about half of the byte values; a reference
+/// that composes the two transforms takes this one.
 pub(crate) fn to_tensor_then_normalize_table(mean: &[f64; 3], std: &[f64; 3]) -> [[f32; 256]; 3] {
     std::array::from_fn(|c| {
         let (mean, std) = (mean[c] as f32, std[c] as f32);
@@ -6096,7 +6086,7 @@ mod tests {
         }
     }
 
-    /// Every byte through `to_tensor_then_normalize` is the value of
+    /// Every byte through `to_tensor_then_normalize_table` is the value of
     /// torchvision's `ToTensor` then `Normalize` (the three roundings), the
     /// bits of six bytes per channel pinned from torchvision; the fused form
     /// differs from it on some bytes.
@@ -6106,7 +6096,7 @@ mod tests {
         let std = [0.26862954, 0.26130258, 0.27577711];
         let bytes: Vec<u8> = (0..=255u8).flat_map(|byte| [byte; 3]).collect();
         let image = DynamicImage::ImageRgb8(RgbImage::from_raw(16, 16, bytes).unwrap());
-        let stepwise = to_tensor_then_normalize(&image, &mean, &std);
+        let stepwise = to_tensor_by_table(&image, &to_tensor_then_normalize_table(&mean, &std));
         let fused = to_tensor_and_normalize(&image, &mean, &std);
         let pinned: [(usize, [u32; 3]); 6] = [
             (0, [0xbfe5_68dc, 0xbfe0_44b8, 0xbfbd_77d8]),

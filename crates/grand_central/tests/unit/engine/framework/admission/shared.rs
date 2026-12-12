@@ -15,7 +15,8 @@ use super::{
     LoadLimitRule, LoadLimits, Part, Room, BETWEEN, COUNT_ONLY, FIRST, QUEUED,
 };
 use crate::{
-    engine::framework::admission::{booked::Under, BandTerms},
+    document::spec::QueuePreemptible,
+    engine::framework::admission::{booked::Under, put_out::Carried, BandTerms},
     stages::cost_terms::CostTerm,
     tracking::{
         dispatch_credit::{DispatchCredit, SentSettings},
@@ -561,15 +562,20 @@ fn a_host_above_its_share_places_nothing_until_its_own_side_is_inside_it() {
 fn an_arrival_asks_a_victim_by_the_larger_of_the_bookings_two_lacks() {
     let start = Instant::now();
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // Two entries, the higher first: its bands may put a request out.
+    // Two entries, the higher first: its bands may put a request out, and
+    // the lower one lets its requests be put out ahead of their first byte.
     let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
         bands,
         ..BandTerms::default()
     });
+    let words = [
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ];
     let hold = Hold {
         enforce: true,
         share: 0.25,
-        entries: BandEntries::of(entries).putting_out([true, false]),
+        entries: BandEntries::of(entries).putting_out(words),
         ..COUNT_ONLY
     };
     let terms = [(QUEUED, 1.0), (CostTerm::SentTokens, 1.0)];
@@ -581,7 +587,11 @@ fn an_arrival_asks_a_victim_by_the_larger_of_the_bookings_two_lacks() {
     room.staffed(&room.loads(&[(0, 800)], start), start);
     let list = room.load_limits.put_out_list().expect("a right is stated");
     for _ in 0..2 {
-        assert!(list.list(sized(100), FIRST, -50).is_some(), "listed");
+        assert!(
+            list.list(sized(100), FIRST, -50, Carried::default())
+                .is_some(),
+            "listed"
+        );
     }
     let out = |tokens| room.load_limits.put_out(sized(tokens), FIRST, 0);
     assert_eq!(out(301), None, "101 of the room, and a request frees 100");
@@ -621,23 +631,16 @@ fn parts_that_fill_the_share_to_its_decimal_stand_inside_it() {
 fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_ceiling() {
     let start = Instant::now();
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // Two entries, the higher first: its bands may put a request out.
-    let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
-        bands,
-        ..BandTerms::default()
-    });
-    let hold = Hold {
-        enforce: true,
-        entries: BandEntries::of(entries).putting_out([true, false]),
-        ..COUNT_ONLY
-    };
     let rule = load_limit(&[(CostTerm::SentTokens, 2048.0)], 1.0, Some(&tally));
-    let room = room_holding(hold, |_| vec![rule], 1);
+    let room = room_holding(putting_out(), |_| vec![rule], 1);
     room.staffed(&room.loads(&[(0, 0)], start), start);
     let large = sized(1 << 30);
     assert!(room.load_limits.book(large, FIRST), "an empty load limit");
     let list = room.load_limits.put_out_list().expect("a right is stated");
-    assert!(list.list(large, FIRST, -50).is_some(), "listed");
+    assert!(
+        list.list(large, FIRST, -50, Carried::default()).is_some(),
+        "listed"
+    );
     let out = room.load_limits.put_out(large, FIRST, 0);
     assert_eq!(out, Some(-50), "its end empties the load limit");
     assert_eq!(list.held(), (1, 0));
@@ -663,7 +666,9 @@ fn an_arrival_puts_nobody_out_whose_end_leaves_it_no_room() {
             let large = sized(tokens);
             assert!(room.load_limits.book(large, FIRST), "an empty load limit");
             let list = room.load_limits.put_out_list().expect("a right is stated");
-            let listed = list.list(large, FIRST, -50).expect("listed");
+            let listed = list
+                .list(large, FIRST, -50, Carried::default())
+                .expect("listed");
             let at = start + Duration::from_secs(1);
             let dispatch = at + Duration::from_secs(1);
             if sent {
@@ -701,7 +706,9 @@ fn a_victims_tokens_leave_the_restate_before_the_remaining_token_is_weighed() {
     let sent = start + Duration::from_secs(1);
     let tokens = 1 << 24;
     let large = sized(tokens);
-    let listed = list.list(large, FIRST, -50).expect("listed");
+    let listed = list
+        .list(large, FIRST, -50, Carried::default())
+        .expect("listed");
     room.send(&tally, 0, tokens, sent);
     limits.sent_listed(&listed, Side::Single, Some(0));
     room.send(&tally, 0, 1, sent);

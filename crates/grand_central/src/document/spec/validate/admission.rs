@@ -29,9 +29,9 @@ use crate::{
     document::spec::{
         Admission, AdmissionLoadLimit, AdmissionMode, AdmissionQueue, AdmissionRateLimit,
         AdmissionScheduler, BindingSpec, Bounds, Capacity, PlanName, PolicySpec, ProfileSpec,
-        QueueOrder, RateLimitBy, SpecError, Written, COST_PARAMETER_LIMIT, LOAD_LIMIT_MAX,
-        LOAD_LIMIT_MIN, MAX_ADMISSIONS, MAX_ADMISSION_LIMITS, MAX_ADMISSION_LOAD_LIMITS,
-        MAX_ADMISSION_QUEUES, MAX_ADMISSION_WAIT_MS, SIDES,
+        QueueOrder, QueuePreemptible, RateLimitBy, SpecError, Written, COST_PARAMETER_LIMIT,
+        LOAD_LIMIT_MAX, LOAD_LIMIT_MIN, MAX_ADMISSIONS, MAX_ADMISSION_LIMITS,
+        MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES, MAX_ADMISSION_WAIT_MS, SIDES,
     },
     engine::framework::{Binding, OfOneModel, RequestMatch},
     load::signals::SignalColumn,
@@ -215,9 +215,17 @@ const OTHER_TALLY: &str =
     "an admission whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`";
 
 /// The word that gives a queue's bands the right to put a placed request
-/// of a lower band out, as a queue of a scheduler writes it
+/// of a lower queue out, as a queue of a scheduler writes it
 /// ([`AdmissionQueue::can_preempt`](crate::document::spec::AdmissionQueue::can_preempt)).
+/// The lower queue says how far that reaches
+/// ([`AdmissionQueue::preemptible`](crate::document::spec::AdmissionQueue::preemptible)).
 const CAN_PREEMPT: &str = "can_preempt";
+
+/// What is asked of a queue that writes [`CAN_PREEMPT`] where no queue
+/// under it lets its requests be put out: the word to write there. A
+/// queue's `preemptible` is `never` where it is left out.
+const NOBODY_TO_PUT_OUT: &str =
+    "`true` only where a queue under it writes `preemptible: before_first_byte` or `always`: `can_preempt` alone evicts nobody";
 
 /// Which load limits of an admission take the load limit's own term
 /// ([`AdmissionLoadLimit::UNCACHED_TOKENS`]), by its host and by the plans
@@ -594,6 +602,44 @@ pub(super) fn bands_of(queues: &[AdmissionQueue], queue: &AdmissionQueue) -> (i3
     (next.map_or(i32::MIN, |next| next.saturating_add(1)), own)
 }
 
+/// Whether a put-out can reach the requests of `queue`, one of `queues`:
+/// it lets them be put out (`preemptible`), and a queue wholly over it
+/// states the right (`can_preempt`). A queue's word of its own requests is
+/// a leave and no act: a spec may write it ahead of the queue that takes
+/// the right. Where none takes it, the word has no effect, and the document
+/// loads all the same.
+#[cfg(feature = "in-process")]
+pub(super) fn reached(queues: &[AdmissionQueue], queue: &AdmissionQueue) -> bool {
+    let most = bands_of(queues, queue).1;
+    let over = |over: &AdmissionQueue| over.can_preempt && bands_of(queues, over).0 > most;
+    queue.preemptible != QueuePreemptible::Never && queues.iter().any(over)
+}
+
+#[cfg(feature = "in-process")]
+impl PolicySpec {
+    /// The paths of the queues whose `preemptible` has no effect, in the
+    /// admissions that a binding names: each lets its requests be put out,
+    /// and no queue over it states the right ([`reached`]). The engine
+    /// warns of each where it takes the document
+    /// ([`AppliedSpec::unreached_preemptible`](crate::document::AppliedSpec::unreached_preemptible)).
+    pub(in crate::document) fn unreached_preemptible(&self) -> Box<[Box<str>]> {
+        let mut paths = Vec::new();
+        let on = |(name, _): &(&String, &Admission)| self.names_admission(name);
+        for (name, admission) in self.admissions.iter().filter(on) {
+            let scheduler = admission.scheduler.as_ref();
+            let queues = scheduler.map_or(&[][..], |scheduler| scheduler.queues.as_slice());
+            for (index, queue) in queues.iter().enumerate() {
+                let written = queue.preemptible != QueuePreemptible::Never;
+                if written && !reached(queues, queue) {
+                    let path = format!("admissions.{name}.scheduler.queues[{index}].preemptible");
+                    paths.push(path.into_boxed_str());
+                }
+            }
+        }
+        paths.into()
+    }
+}
+
 /// The queues of a scheduler, under `at`: from one to eight, each of one
 /// priority that no other queue states, one at most stating none (the
 /// top), each of a queue's words in its range, and an order that the queue
@@ -603,8 +649,8 @@ pub(super) fn bands_of(queues: &[AdmissionQueue], queue: &AdmissionQueue) -> (i3
 /// a default. A written cap bounds each queue's size, and where none is
 /// written the sizes sum to one that a host keeps. The queues' reserves
 /// sum under 1, and a queue reserves only where another queue's band lies
-/// under it. It takes the right to put a request out there alone too
-/// ([`CAN_PREEMPT`]).
+/// under it. It takes the right to put a request out only where a queue
+/// under it lets its requests be put out ([`CAN_PREEMPT`]).
 fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError> {
     let queues = &scheduler.queues;
     let listed = queues.len();
@@ -663,11 +709,14 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
             let reason = "above 0 only where a held band lies under the queue";
             return Err(at.bad("reserved_share", queue.reserved_share, reason));
         }
-        // The right puts a request of the held bands under its queue out:
-        // where none lies under it, there is nobody to put out.
-        if queue.can_preempt && least == lowest {
-            let reason = "`true` only where a held band lies under the queue";
-            return Err(at.bad(CAN_PREEMPT, queue.can_preempt, reason));
+        // The right puts a request of a queue under its own out, as far
+        // as that queue's own word reaches (`preemptible`): where no queue
+        // under it states one but `never`, there is nobody to put out.
+        let yields = |under: &AdmissionQueue| {
+            bands_of(queues, under).1 < least && under.preemptible != QueuePreemptible::Never
+        };
+        if queue.can_preempt && !queues.iter().any(yields) {
+            return Err(at.bad(CAN_PREEMPT, queue.can_preempt, NOBODY_TO_PUT_OUT));
         }
         // A ticket ends at its longest wait: a threshold at or over the
         // queue's wait is an age that no ticket reaches.
