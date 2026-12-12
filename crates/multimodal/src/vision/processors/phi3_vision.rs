@@ -102,6 +102,29 @@ impl Phi3VisionProcessor {
         )
     }
 
+    /// [`Self::from_preprocessor_config`] for a config nobody has checked,
+    /// as the registry's: refuses an `image_mean` or `image_std` of fewer
+    /// than three channels before either is read, then what
+    /// [`Self::validate`] refuses.
+    pub(crate) fn from_unchecked_config(
+        config: &PreProcessorConfig,
+    ) -> Result<Self, TransformError> {
+        for (name, values) in [
+            ("image_mean", &config.image_mean),
+            ("image_std", &config.image_std),
+        ] {
+            if let Some(values) = values.as_ref().filter(|values| values.len() < 3) {
+                return Err(TransformError::ShapeError(format!(
+                    "Phi-3 {name} must have three channels, got {}",
+                    values.len()
+                )));
+            }
+        }
+        let processor = Self::from_preprocessor_config(config);
+        processor.validate()?;
+        Ok(processor)
+    }
+
     /// A processor of `num_crops` crops normalized by `mean` and `std`,
     /// its table built from them.
     fn with_norm(num_crops: usize, mean: [f64; 3], std: [f64; 3]) -> Self {
@@ -114,12 +137,18 @@ impl Phi3VisionProcessor {
     }
 
     /// Refuse a crop count of zero, which leaves every image without a
-    /// tile, and one whose sizes do not fit: an HD width (`num_crops * 336`)
-    /// past `u32`, or one image's `float32` crops past `usize`.
+    /// tile; one whose sizes do not fit: an HD width (`num_crops * 336`)
+    /// past `u32`, or one image's `float32` crops past `usize`; and a std
+    /// that is zero in `f32`, which the table divides by.
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
         if self.num_crops == 0 {
             return Err(TransformError::ShapeError(
                 "Phi-3 num_crops must be at least 1".to_string(),
+            ));
+        }
+        if self.std.iter().any(|&std| std as f32 == 0.0) {
+            return Err(TransformError::ShapeError(
+                "Phi-3 image_std must not be zero".to_string(),
             ));
         }
         let width = u32::try_from(self.num_crops)
@@ -1322,6 +1351,48 @@ mod tests {
                 matches!(&error, TransformError::ShapeError(message) if message.contains("num_crops")),
                 "{num_crops}: {error}"
             );
+        }
+    }
+
+    /// A config's `image_std` with a channel that is zero in `f32` is
+    /// refused by `validate`. The unchecked road refuses a mean or a std of
+    /// fewer than three channels without reading it, also beside a crop
+    /// count of zero, and takes a config that sets neither.
+    #[test]
+    fn a_zero_std_and_a_short_mean_or_std_are_refused() {
+        let from = |json: &str| {
+            Phi3VisionProcessor::from_unchecked_config(
+                &PreProcessorConfig::from_json(json).unwrap(),
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        };
+        assert_eq!(from(r#"{"num_crops": 4}"#), Ok(()));
+        assert_eq!(from(r#"{"image_std": [0.5, 0.25, 1e-40]}"#), Ok(()));
+        for (json, names) in [
+            (
+                r#"{"image_std": [0.5, 0.0, 0.5]}"#,
+                "image_std must not be zero",
+            ),
+            (
+                r#"{"image_std": [0.5, 0.5, 1e-60]}"#,
+                "image_std must not be zero",
+            ),
+            (
+                r#"{"image_mean": [0.5, 0.5]}"#,
+                "image_mean must have three channels, got 2",
+            ),
+            (
+                r#"{"image_std": []}"#,
+                "image_std must have three channels, got 0",
+            ),
+            (
+                r#"{"num_crops": 0, "image_mean": [0.5]}"#,
+                "image_mean must have three channels, got 1",
+            ),
+        ] {
+            let refusal = from(json).expect_err(json);
+            assert!(refusal.contains(names), "{json}: {refusal}");
         }
     }
 
