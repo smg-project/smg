@@ -1452,7 +1452,7 @@ In this build a spec that states one of the five is refused where it also holds 
 | A second `consistent-hash` profile of another rule for one model's requests, in a host that lends its ring and makes its own requests. An SMG gateway is no such host. | `profiles.NAME`, the later name |
 | Two sides of one `pd-pair` or `epd` binding with `consistent-hash` of two rules, in any other host. | `bindings[N].profile.SIDE`, the later side in the order `decode`, `encode`, `prefill`: a pair's `prefill` |
 | A second profile with `consistent-hash` that no binding names, in a spec where no binding says `override: allowed`. | `profiles.NAME`, the later name |
-| A second profile with `prefix-affinity` or `warmup-slice` for one model's requests, which reads rows of its own, in a host whose catalog does not say `asking_by_placing_calls`. | `bindings[N].profile`, the later binding |
+| Two `single` profiles that read different holder rows for one model, in a host whose catalog does not say `asking_by_placing_calls`. | `bindings[N].profile`, the later binding |
 
 Two bindings that one model's requests can take can each name a `consistent-hash` profile of its own rule: heads at two `prefix_tokens`, or heads beside the routing key.
 So can a binding's shadow, and a profile a request names where a binding says `override: allowed`.
@@ -1476,10 +1476,9 @@ A pair's side walks the ring from the place its request states, and an encode si
 On a pair's side a ring by the routing key places the key of the request's own binding.
 A request may name a ring profile under such a binding that says `override: allowed`: the ring then places both sides of its pair.
 
-Such a spec holds its profiles that read who holds a prompt by model.
-Bindings of models that share no id can each name one.
-Two bindings that one model's requests can take can each name one too, where both read the same rows.
-The model then keeps one record, and a request of either profile reads it and is written to it.
+Profiles with `prefix-affinity` or `warmup-slice` can share one model's holder table if they read the same rows.
+Profiles that read sent prefixes share the model's record.
+Different models can use different rows.
 
 Two such profiles read the same rows where these match:
 
@@ -1501,12 +1500,12 @@ The rest can differ.
 Every `weight` can, and so can the `threshold` and `spill` of `prefix-affinity` and the `share`, `divert_every` and `miss_share` of `warmup-slice`.
 A `temperature`, a `decay` and the other scorers can differ where both profiles are still named the same rows.
 
-Where the two read rows of their own, a host that asks by the placing calls takes both, and an SMG gateway is one.
-It names each request its holders by the profile that decides it: by that profile's filters, sample, source and warm-up rule.
-Any other host refuses the later binding.
+For `single` bindings, a host that asks by the placing calls, including an SMG gateway, can keep separate tables.
+The deciding profile's filters, sample, source and warm-up rule select the rows.
+Other hosts refuse the later binding if the profiles need different rows.
 A profile that no binding names counts for no model.
 
-Three limits stand for two profiles that read rows of their own:
+Separate tables have three limits.
 
 - What the engine keeps of sent prompts is the model's: one record, and one tree or map its host lends.
   A profile with `source: merged` or `source: predictor` writes its sends there and reads the other's.
@@ -1517,9 +1516,8 @@ Three limits stand for two profiles that read rows of their own:
 
 - The host reads one more table of the model's workers for each such profile, once a second while that profile's requests come.
 
-The engine names a request its holders where a profile that reads them decides it.
-A request that a profile reading none decides is not recorded.
-A profile that reads holders learns of such a prompt from the workers' cache events alone.
+A `single` or prefill profile that reads no holders records no send.
+Other profiles can learn of that prompt from workers' cache events.
 
 A binding of such a spec can name a `canary`.
 [A canary profile](#a-canary-profile) says how its requests are drawn there.
@@ -1553,7 +1551,7 @@ apiVersion: smg.policy/v1
 profiles:
   long:
     filter: [healthy, not-overloaded, not-tried]
-    score: [least-load]
+    score: [prefix-affinity]
     pick: best
   short:
     filter: [healthy, not-tried]
@@ -1571,20 +1569,21 @@ bindings:
     profile: { prefill: short, decode: decode }
 ```
 
-Here a `chat-` pair with a prompt of 4096 tokens or more picks its prefill by `long`.
-Every other `chat-` pair picks its prefill by `short`.
-Both pick their decode by `decode`.
+For `chat-` models, `long` prefers a prefill worker that holds the prompt's prefix when the prompt has at least 4096 tokens.
+For shorter prompts, `short` takes turns among prefill workers without looking up holders or recording a prefill send.
+Both bindings use `decode`, which picks the least loaded worker.
+
+Each `pd-pair` side can use `prefix-affinity` or `warmup-slice`.
+For each model, all profiles that read holders on the same side must read the same rows, even in an SMG gateway.
+Decode profiles that read holders share their table, including when the host asks for another decode after prefill.
 
 - Each of a pair's decisions is made under the first binding that takes its request: the first one, and a decode picked after its prefill.
 
 - So is the decision of a request with encode items under `epd`.
   That binding's `profile.encode` places each item, and its pair is picked under it.
 
-- The bindings that can take one model's requests state the same plan.
-  Under `pd-pair` and `epd` they also state the same `overload` block.
-
-- So such bindings differ in what `match` asks of a request, in their labels, in their profiles, in `sessions` and in their canaries.
-  No fact of a request chooses an `overload` block yet.
+- Bindings that can take the same requests must agree on the plan and, for `pd-pair` and `epd`, on `overload`.
+  They can differ in `match`, labels, profiles, `sessions` and canaries.
 
 - A fact of a request can choose a pair's decode profile under either plan, beside a `canary` too.
   The canaries of two such bindings may name a decode profile each too: [a canary profile](#a-canary-profile) has the rule.
@@ -1626,13 +1625,14 @@ In this build such a spec is refused where it holds one of these:
 
 | What the spec holds | The refusal names |
 |---|---|
-| A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profile.prefill`, `bindings[N].profile.decode` or `bindings[N].profile.encode` |
+| Two profiles that read different holder rows for the same model on the same `pd-pair` side. | The later binding's `bindings[N].profile.prefill` or `bindings[N].profile.decode` |
+| An `epd` side whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profile.prefill`, `bindings[N].profile.decode` or `bindings[N].profile.encode` |
 | A side of either plan whose profile holds `consistent-hash`, where its binding names a `canary`, or such a side of that `canary`. | `bindings[N].profile.prefill`, `bindings[N].profile.decode` or `bindings[N].profile.encode`, or the same side under `bindings[N].canary` |
 | A `pd-pair` or an `epd` side's `shadow` whose profile holds `prefix-affinity`, `warmup-slice` or `consistent-hash`, in any host. | `bindings[N].shadow.prefill` or `bindings[N].shadow.decode` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
 | Two such bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
 
-Each refusal of two bindings also names the earlier binding, the one the field differs from.
+A refusal for `plan` or `overload` also names the earlier binding.
 A `pd-pair` or an `epd` binding names a `canary` there under a host that takes a pair's canary: [a canary profile](#a-canary-profile) has the rule of its decode profile.
 
 ### The workers' labels
@@ -2827,11 +2827,12 @@ It decides over what the binding's own profile is handed, with two exceptions on
 - A canary profile with a plugin stage and no stage that reads cached blocks is taken there.
   It decides without the rows named for the binding's profile.
 
-- The column's count of sent prefixes is filled by the binding's profile's `source`.
-  So a canary profile that reads sent prefixes there is refused unless both profiles read them by one `source`.
+- When both profiles read sent prefixes, they must use the same `source`.
+  On a pair side, both profiles must also use the same `accounting_ttl_ms` under `source: merged`.
 
-- In a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), a request is named its holders by its binding's own profile.
-  So a canary profile that reads who holds a prompt is refused there behind a profile that reads none.
+- In a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), a canary may read holders only if the binding's own profile does.
+  This applies to each side, even with `source: index`.
+  A prefill canary that reads no holders skips the lookup and records no prefill send.
 
 **Through the stock controller.**
 The standalone service decides a canary as a host's own process does:
@@ -2955,7 +2956,7 @@ The validator refuses each of these by its own path:
 | `canary.profile.encode` | A picker that places by the `sessions` rule on the canary's encode side. |
 | `canary` | A canary under `pd-pair` or `epd` over a catalog that does not say `following_first_decisions`. An SMG gateway and the standalone service say it. |
 | `canary.profile` | A profile that reads cached-block rows another way than the binding's profile, as "What a canary profile reads" tells above. |
-| `canary.profile.<side>` | A profile with cached-block rows of its own, on a side of `pd-pair` or `epd`. |
+| `canary.profile.<side>` | A `pd-pair` or `epd` canary that needs its own holder column or a different accounting time. |
 | `canary.profile` | A profile with cached-block rows of its own, in a spec that matches on a fact of the request. |
 | `canary.profile` | A profile with cached-block rows of its own, beside a `shadow`. |
 | `canary.profile.<side>` | A profile with a hash ring place of its own, on a side of `pd-pair` or `epd`. |
@@ -3073,9 +3074,9 @@ The binding that takes the request says whether its name counts.
   Where it says `locked`, the name is ignored.
   A name it cannot take declines the request.
 
-- A name can give one model's requests a second profile with `prefix-affinity` or `warmup-slice` that reads rows of its own.
-  A host that asks by the placing calls takes that name.
-  In any other host the binding cannot take it.
+- On a `single` binding, a named profile can read its own holder rows if the host uses the placing calls.
+  Other hosts decline a name that needs different rows.
+  On `pd-pair`, every host declines a name that would give either side a second set of rows.
 
 - Several bindings can take one model's requests there.
   Where one of them says the word, the engine tells its host every profile's needs for that model.
@@ -3117,7 +3118,7 @@ The binding that takes the request says whether its name counts.
 - An SMG gateway answers a declined name with a 400 under the code `unknown_policy_profile`, and sends no `Retry-After`: the same name is declined again.
   It writes no refusal line for it.
 
-- A controller declines one name that a gateway's own engine takes: a name under which one model's requests would read who holds a prompt by rows of two kinds.
+- A controller declines a name that would give two `single` profiles different holder rows for the same model.
   Taking it needs the sum of the placing calls (`asking_by_placing_calls`), which a controller's catalog does not say.
 
 **Who can name a profile today.**
