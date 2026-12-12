@@ -325,8 +325,8 @@ pub(crate) fn execute_plan<'a>(
             .and_then(WorkerSelection::decode_worker)
         {
             Some(decode) => {
-                let registry = selection.worker_registry();
-                pd_admission::admit_decode(decode, registry, &ctx.model_id, sub_requests).await?
+                let pairs = || selection.pd_pairs(&ctx.model_id);
+                pd_admission::admit_decode(decode, pairs, &ctx.model_id, sub_requests).await?
             }
             None => None,
         };

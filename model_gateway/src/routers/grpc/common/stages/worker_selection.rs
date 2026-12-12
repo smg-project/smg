@@ -241,9 +241,10 @@ impl WorkerSelectionStage {
         }
     }
 
-    /// The registry this stage selects from.
-    pub(crate) fn worker_registry(&self) -> &WorkerRegistry {
-        &self.worker_registry
+    /// The pairs a PD selection for `model_id` draws from.
+    pub(crate) fn pd_pairs(&self, model_id: &str) -> Arc<PdPairIndex> {
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode())
     }
 
     /// Refuse a request that reaches selection more than `timeout` after the
@@ -1861,8 +1862,7 @@ impl WorkerSelectionStage {
         wire: Option<WireConstraint>,
         stated: placement::Stated,
     ) -> Option<placement::AskPair<'k>> {
-        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
-        let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+        let pairs = self.pd_pairs(model_id);
         asking.ask_pair(
             &self.worker_registry,
             &self.policy_registry,

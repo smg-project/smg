@@ -237,8 +237,8 @@ pub(crate) fn refuse_wider_than_decode_window(
         format!(
             "Your request for model '{model_id}' expands to {rooms} concurrent requests. \
              Its decode workers accept at most {window} prompts or parallel samples per \
-             request. Split the batch or reduce `n`. \
-             For parallel sampling, count each prompt `n` times."
+             request. Split the batch; where the runtime runs each sample as its \
+             own request, count each prompt `n` times."
         ),
     )
 }

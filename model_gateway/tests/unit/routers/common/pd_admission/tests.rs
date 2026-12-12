@@ -1,6 +1,6 @@
 use std::sync::{
     atomic::{AtomicUsize, Ordering as AtomicOrdering},
-    LazyLock, Mutex,
+    Mutex,
 };
 
 use axum::http::{header::RETRY_AFTER, StatusCode};
@@ -8,7 +8,7 @@ use futures::future::join_all;
 use metrics_exporter_prometheus::PrometheusBuilder;
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
-    identity::basic::{ConnectionMode, WorkerType},
+    identity::basic::{ConnectionMode, RuntimeType, WorkerType},
     test_support::no_health_check,
 };
 
@@ -16,16 +16,18 @@ use super::*;
 use crate::{
     middleware::test_support::json_of,
     routers::{
-        common::retry::is_retryable_response,
+        common::{
+            pair_index::{PdPairIndex, PdWire},
+            retry::is_retryable_response,
+        },
         error::{extract_error_code_from_response, HEADER_X_SMG_ERROR_CODE},
         grpc::backend_client::BasicWorkerBuilder,
     },
 };
 
-/// A registry that lists no decode beside the one under test.
-fn alone() -> &'static WorkerRegistry {
-    static EMPTY: LazyLock<WorkerRegistry> = LazyLock::new(WorkerRegistry::new);
-    &EMPTY
+/// Pairs that hand out no decode beside the one under test.
+fn alone() -> impl FnOnce() -> Arc<PdPairIndex> {
+    || Arc::new(PdPairIndex::empty(PdWire::Grpc))
 }
 
 fn decode_worker(url: &str, window: Option<u16>) -> Arc<dyn Worker> {
@@ -255,7 +257,7 @@ async fn a_plan_wider_than_the_window_is_refused_at_once_without_retry_after() {
     for detail in [
         "model 'm'",
         "5 concurrent requests",
-        "Split the batch or reduce `n`",
+        "Split the batch",
         "at most 4 prompts or parallel samples per request",
         "count each prompt `n` times",
     ] {
@@ -268,35 +270,86 @@ async fn a_plan_wider_than_the_window_is_refused_at_once_without_retry_after() {
     assert_eq!(decode.pd_waiting_rooms(), 0, "a refusal takes no place");
 }
 
-/// A plan too wide for the selected decode alone is shed for a retry elsewhere.
+fn on(url: &str, role: WorkerType, runtime: RuntimeType, window: Option<u16>) -> Arc<dyn Worker> {
+    let mut builder = BasicWorkerBuilder::new(url)
+        .model(ModelCard::new("m"))
+        .worker_type(role)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(runtime)
+        .health_config(no_health_check());
+    if let Some(window) = window {
+        builder = builder.label("max_running_requests", window.to_string());
+    }
+    Arc::new(builder.build())
+}
+
+/// Only the decodes selection can pair, on the selected runtime, set the
+/// limit; a wider or windowless one leaves a shed for a retry elsewhere.
 #[tokio::test(start_paused = true)]
-async fn a_plan_is_refused_only_when_every_decode_of_the_model_is_narrower() {
-    let selected = decode_worker("grpc://127.0.0.1:9920", Some(4));
-    for (others, rooms, expected) in [
-        (vec![Some(8)], 5, StatusCode::SERVICE_UNAVAILABLE),
-        (vec![Some(8)], 8, StatusCode::SERVICE_UNAVAILABLE),
-        (vec![Some(8)], 9, StatusCode::BAD_REQUEST),
-        (vec![Some(8), None], 9, StatusCode::SERVICE_UNAVAILABLE),
-        (vec![Some(2)], 5, StatusCode::BAD_REQUEST),
+async fn a_plan_is_refused_only_when_every_decode_it_could_pair_with_is_narrower() {
+    use RuntimeType::{Sglang, Vllm};
+    let selected = on("grpc://127.0.0.1:9920", WorkerType::Decode, Sglang, Some(4));
+    for (prefills, other, rooms, expected) in [
+        (
+            &[Sglang][..],
+            (Sglang, Some(8)),
+            5,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            &[Sglang],
+            (Sglang, Some(8)),
+            8,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (&[Sglang], (Sglang, Some(8)), 9, StatusCode::BAD_REQUEST),
+        (
+            &[Sglang],
+            (Sglang, None),
+            9,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (&[Sglang], (Sglang, Some(2)), 5, StatusCode::BAD_REQUEST),
+        (&[Sglang], (Vllm, Some(8)), 5, StatusCode::BAD_REQUEST),
+        (
+            &[Sglang, Vllm],
+            (Vllm, Some(8)),
+            5,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
     ] {
-        let registry = WorkerRegistry::new();
-        registry.register(Arc::clone(&selected));
-        for (at, window) in others.iter().enumerate() {
-            registry.register(decode_worker(
-                &format!("grpc://127.0.0.1:{}", 9921 + at),
-                *window,
-            ));
-        }
-        let response = admit_decode(&selected, &registry, "m", rooms)
+        let prefill: Arc<[_]> = (0..)
+            .zip(prefills)
+            .map(|(at, runtime)| {
+                on(
+                    &format!("grpc://127.0.0.1:{}", 9930 + at),
+                    WorkerType::Prefill,
+                    *runtime,
+                    None,
+                )
+            })
+            .collect();
+        let (runtime, window) = other;
+        let decode: Arc<[_]> = Arc::from([
+            Arc::clone(&selected),
+            on("grpc://127.0.0.1:9921", WorkerType::Decode, runtime, window),
+        ]);
+        let pairs = Arc::new(PdPairIndex::build(
+            prefill,
+            decode,
+            PdWire::Grpc,
+            Default::default(),
+        ));
+        let response = admit_decode(&selected, || pairs, "m", rooms)
             .await
             .expect_err("no room for the plan");
-        let case = format!("others {others:?}, rooms {rooms}");
+        let case = format!("prefills {prefills:?}, other {other:?}, rooms {rooms}");
         assert_eq!(response.status(), expected, "{case}");
         let shed = expected == StatusCode::SERVICE_UNAVAILABLE;
         assert_eq!(response.headers().contains_key(RETRY_AFTER), shed, "{case}");
         if !shed {
             let body = json_of(response).await;
-            let widest = others.iter().flatten().max().copied().unwrap_or(4).max(4);
+            let widest = window.filter(|_| runtime == Sglang).unwrap_or(4).max(4);
             let message = body["error"]["message"].as_str().expect("error message");
             assert!(
                 message.contains(&format!("at most {widest} ")),

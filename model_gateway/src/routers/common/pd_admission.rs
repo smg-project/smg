@@ -62,7 +62,7 @@ use tracing::{debug, warn};
 
 use crate::{
     observability::metrics::Metrics,
-    routers::common::{overload, snapshot::WorkerRegistry},
+    routers::common::{overload, pair_index::PdPairIndex},
 };
 
 /// Default seconds a PD dispatch may wait for decode rooms. Well under the
@@ -229,12 +229,12 @@ async fn claim_within(
 }
 
 /// Claim `rooms` on the selected decode's window, waiting up to the admission wait.
-/// A plan wider than every decode window of the model in `registry` is a 400.
+/// A plan wider than every decode window `pairs` hands out is a 400.
 /// One wider than the selected window alone, or one that times out, is a shed.
 /// The guard holds the claim. `Ok(None)` leaves admission to the engine.
 pub(crate) async fn admit_decode(
     decode: &Arc<dyn Worker>,
-    registry: &WorkerRegistry,
+    pairs: impl FnOnce() -> Arc<PdPairIndex>,
     model_id: &str,
     rooms: usize,
 ) -> Result<Option<PdAdmissionGuard>, Response> {
@@ -247,7 +247,7 @@ pub(crate) async fn admit_decode(
     let rooms = rooms.max(1);
 
     if rooms > window {
-        let widest = widest_decode_window(registry, model_id, window);
+        let widest = widest_decode_window(&pairs(), decode.as_ref(), window);
         debug!(
             worker = decode.redacted_url(),
             model_id,
@@ -314,19 +314,24 @@ pub(crate) async fn admit_decode(
     }
 }
 
-/// The widest window among `selected` and the model's decode workers;
-/// `None` when one of them reports no window, so no plan is too wide for it.
+/// The widest window among the decodes `pairs` hands out, `window` being
+/// the selected one's. `None` where one could hold any plan: it reports no
+/// window, or runs another runtime, whose plan may claim fewer rooms.
 fn widest_decode_window(
-    registry: &WorkerRegistry,
-    model_id: &str,
-    selected: usize,
+    pairs: &PdPairIndex,
+    selected: &dyn Worker,
+    window: usize,
 ) -> Option<usize> {
-    registry
-        .get_by_model(model_id)
+    let runtime = selected.metadata().spec.runtime_type;
+    pairs
+        .partners
         .iter()
-        .filter(|worker| *worker.worker_type() == WorkerType::Decode)
-        .try_fold(selected, |widest, worker| {
-            admission_window(worker.as_ref()).map(|window| widest.max(usize::from(window)))
+        .flat_map(|decodes| decodes.iter())
+        .try_fold(window, |widest, decode| {
+            if decode.metadata().spec.runtime_type != runtime {
+                return None;
+            }
+            admission_window(decode.as_ref()).map(|own| widest.max(usize::from(own)))
         })
 }
 
