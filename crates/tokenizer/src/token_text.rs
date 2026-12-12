@@ -29,7 +29,7 @@ use tokenizers::{
 use crate::{
     byte_level::max_token_id,
     traits::TokenIdType,
-    word_cache::{token_of, Listing},
+    word_cache::{decode_entries, Listing},
 };
 
 /// What an id contributes to a decode. The kind a decode always reads
@@ -162,11 +162,11 @@ impl TokenTextTable {
         listing: Option<&Listing>,
     ) -> Option<Arc<Self>> {
         let rule = Rule::of(tokenizer.get_decoder()?)?;
-        // Each id through the lookups the decode uses: `id_to_token` (an added
-        // token before a model piece that shares its id) and the added
-        // vocabulary's own notion of special, as the other tables do.
+        // Each id as the decode sees it: `id_to_token` (an added token
+        // before a model piece that shares its id) and the added
+        // vocabulary's own notion of special, as the other tables read it
+        // (`decode_entries`).
         let max_id = max_token_id(tokenizer, model_max_id)?;
-        let added = tokenizer.get_added_vocabulary();
         let ids = usize::try_from(max_id).ok()? + 1;
         let mut table = Self {
             later: Vec::with_capacity(ids),
@@ -174,16 +174,12 @@ impl TokenTextTable {
             token: Vec::with_capacity(ids),
             text: String::with_capacity(ids * 6),
         };
-        for id in 0..=max_id {
-            match token_of(tokenizer, listing, id) {
+        for entry in decode_entries(tokenizer, listing, max_id) {
+            match entry {
                 None => table.push(Token::Absent, "", "")?,
-                Some(token) => {
+                Some((token, special)) => {
                     let (first, later) = rule.texts(&token);
-                    let kind = if added.is_special_token(&token) {
-                        Token::Special
-                    } else {
-                        Token::Text
-                    };
+                    let kind = if special { Token::Special } else { Token::Text };
                     table.push(kind, &first, &later)?;
                 }
             }

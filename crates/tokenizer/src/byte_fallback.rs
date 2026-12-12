@@ -18,7 +18,7 @@ use tokenizers::Tokenizer as HfTokenizer;
 use crate::{
     byte_level::max_token_id,
     traits::TokenIdType,
-    word_cache::{token_of, Listing},
+    word_cache::{decode_entries, Listing},
 };
 
 /// What an id contributes to a decode. The two kinds a decode always reads
@@ -86,20 +86,20 @@ impl PieceTable {
             [b, c, d] if *b == byte_fallback && *c == fuse && *d == strip => true,
             _ => return None,
         };
-        // Each id through the lookups the decode uses: `id_to_token` (an added
-        // token before a model piece that shares its id) and the added
-        // vocabulary's own notion of special, as the byte-level table does.
+        // Each id as the decode sees it: `id_to_token` (an added token
+        // before a model piece that shares its id) and the added
+        // vocabulary's own notion of special, as the byte-level table reads
+        // it (`decode_entries`).
         let max_id = max_token_id(tokenizer, model_max_id)?;
-        let added = tokenizer.get_added_vocabulary();
         let ids = max_id as usize + 1;
         let mut offsets = Vec::with_capacity(ids + 1);
         offsets.push(0);
         let mut text = String::with_capacity(ids * 4);
         let mut piece = Vec::with_capacity(ids);
-        for id in 0..=max_id {
-            let kind = match token_of(tokenizer, listing, id) {
+        for entry in decode_entries(tokenizer, listing, max_id) {
+            let kind = match entry {
                 None => Piece::Absent,
-                Some(token) => match byte_token(&token) {
+                Some((token, special)) => match byte_token(&token) {
                     Some(byte) => Piece::Byte(byte),
                     None => {
                         for ch in token.chars() {
@@ -109,7 +109,7 @@ impl PieceTable {
                                 ch
                             });
                         }
-                        if added.is_special_token(&token) {
+                        if special {
                             Piece::Special
                         } else {
                             Piece::Text

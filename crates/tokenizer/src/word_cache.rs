@@ -281,20 +281,91 @@ impl ReadBpe {
     }
 }
 
-/// The token of `id` as the decode sees it: an added token first (its own
-/// map, as `id_to_token` looks), then the model's: borrowed from the read's
-/// listing when there is one, cloned out of the model otherwise.
-pub(crate) fn token_of<'a>(
+/// The model's token of `id`, where `id` is no added token's: borrowed
+/// from the read's listing when there is one, cloned out of the model
+/// otherwise.
+fn model_token<'a>(
     tokenizer: &TokenizerOf<ModelWrapper>,
     listing: Option<&'a Listing>,
     id: u32,
 ) -> Option<Cow<'a, str>> {
-    if let Some(added) = tokenizer.get_added_vocabulary().simple_id_to_token(id) {
-        return Some(Cow::Owned(added));
-    }
     match listing {
         Some(listing) if id < listing.len() => listing.get(id).map(Cow::Borrowed),
-        _ => tokenizer.id_to_token(id).map(Cow::Owned),
+        _ => tokenizer.get_model().id_to_token(id).map(Cow::Owned),
+    }
+}
+
+/// Every id of `0..=max_id` in order, with its token as the decode sees it
+/// and whether the added vocabulary calls that token special
+/// (`is_special_token`): the walk of the decode tables. The token is an
+/// added token's first (its own map, as `id_to_token` looks), then the
+/// model's ([`model_token`]). The added vocabulary is read once, not asked
+/// at every id: its ids in order, and the lengths and first bytes of its
+/// texts. Every special token is one of those texts (the added vocabulary
+/// enters a special token's text in its map of texts as it enters it in
+/// its set of special ones, and takes neither out), so a token whose length
+/// or first byte none of them has is not special, and is not looked up.
+pub(crate) fn decode_entries<'a>(
+    tokenizer: &'a TokenizerOf<ModelWrapper>,
+    listing: Option<&'a Listing>,
+    max_id: u32,
+) -> impl Iterator<Item = Option<(Cow<'a, str>, bool)>> + 'a {
+    let added = tokenizer.get_added_vocabulary();
+    let mut added_ids: Vec<u32> = added.get_added_tokens_decoder().keys().copied().collect();
+    added_ids.sort_unstable();
+    let mut added_ids = added_ids.into_iter().peekable();
+    let shapes = TextShapes::of(added.get_vocab().keys());
+    (0..=max_id).map(move |id| {
+        let token = if added_ids.next_if_eq(&id).is_some() {
+            added.simple_id_to_token(id).map(Cow::Owned)
+        } else {
+            model_token(tokenizer, listing, id)
+        }?;
+        let special = shapes.may_be(&token) && added.is_special_token(&token);
+        debug_assert!(
+            special == added.is_special_token(&token),
+            "a special token whose text is none of the added vocabulary's: {token:?} would decode as text"
+        );
+        Some((token, special))
+    })
+}
+
+/// The lengths and first bytes of a set of texts: a text whose length or
+/// first byte none of them has is none of them. Lengths of 127 bytes and
+/// more share one bit.
+struct TextShapes {
+    lengths: [u64; 2],
+    firsts: [u64; 4],
+    empty: bool,
+}
+
+impl TextShapes {
+    fn of<'t>(texts: impl Iterator<Item = &'t String>) -> Self {
+        let mut shapes = Self {
+            lengths: [0; 2],
+            firsts: [0; 4],
+            empty: false,
+        };
+        for text in texts {
+            let Some(&first) = text.as_bytes().first() else {
+                shapes.empty = true;
+                continue;
+            };
+            let len = text.len().min(127);
+            shapes.lengths[len / 64] |= 1 << (len % 64);
+            shapes.firsts[usize::from(first / 64)] |= 1 << (first % 64);
+        }
+        shapes
+    }
+
+    /// Whether `text` may be one of the texts.
+    fn may_be(&self, text: &str) -> bool {
+        let Some(&first) = text.as_bytes().first() else {
+            return self.empty;
+        };
+        let len = text.len().min(127);
+        self.lengths[len / 64] >> (len % 64) & 1 != 0
+            && self.firsts[usize::from(first / 64)] >> (first % 64) & 1 != 0
     }
 }
 
@@ -1395,6 +1466,36 @@ mod tests {
     };
 
     use super::*;
+
+    /// A text the shapes were made of may be one of them; a text of another
+    /// length, or with another first byte, is not; texts of 127 bytes and
+    /// more share their length; the empty text is one only where it was
+    /// among them.
+    #[test]
+    fn a_text_of_another_length_or_first_byte_is_none_of_the_shapes() {
+        let texts: Vec<String> = ["<s>", "[CLS]", &"y".repeat(200)]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let shapes = TextShapes::of(texts.iter());
+        for text in &texts {
+            assert!(shapes.may_be(text), "{text:?}");
+        }
+        assert!(
+            shapes.may_be("<a>"),
+            "a length and a first byte of the texts"
+        );
+        assert!(!shapes.may_be("<ab>"), "a length none has");
+        assert!(!shapes.may_be("abc"), "a first byte none has");
+        assert!(
+            shapes.may_be(&"y".repeat(127)),
+            "past 127 bytes, one length"
+        );
+        assert!(!shapes.may_be(&"y".repeat(126)));
+        assert!(!shapes.may_be(""));
+        let empty = [String::new()];
+        assert!(TextShapes::of(empty.iter()).may_be(""));
+    }
 
     /// A listing's entries are its tokens by id: the pairs the walk by id
     /// gives, an empty token and a multi-byte one among them, and the same
