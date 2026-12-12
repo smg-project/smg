@@ -1547,7 +1547,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         Args:
             logprobs: vLLM logprobs (list of dict[int, Logprob])
             token_ids: Token IDs for each position
-            num_top_logprobs: Number of top logprobs to include
+            num_top_logprobs: Ranked count. At the limit, a sample outside it gets an extra slot.
 
         Returns:
             OutputLogProbs proto or None
@@ -1563,8 +1563,11 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                 proto.token_ids.append(token_id)
 
                 if num_top_logprobs:
+                    slots = num_top_logprobs
+                    if slots == 20 and len(logprob_entry) > slots:
+                        slots += 1
                     proto.top_logprobs.append(
-                        VllmEngineServicer._build_top_logprobs(logprob_entry, num_top_logprobs)
+                        VllmEngineServicer._build_top_logprobs(logprob_entry, slots)
                     )
 
         return proto if proto.token_ids else None

@@ -117,6 +117,7 @@ impl ResponseProcessor {
         choice.logprobs = match complete.output_logprobs() {
             Some(scores) if Self::responses_turn().try_get().is_ok() => {
                 Self::output_text_logprobs(
+                    request_id,
                     &events,
                     complete.output_ids(),
                     scores,

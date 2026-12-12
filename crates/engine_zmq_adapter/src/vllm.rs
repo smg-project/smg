@@ -56,10 +56,8 @@ pub(crate) fn ranked_candidate_count(requested: Option<i32>) -> usize {
 }
 
 /// Shape one position's wire entries (sampled first, then the engine's ranked
-/// candidates) into `top_logprobs`: the sampled entry leads, then ranked
-/// candidates fill up to `top_k` entries. The engine leaves the sampled token
-/// in its ranked columns, so the ranked entry repeating it is skipped —
-/// otherwise the list would carry it twice and drop the last candidate.
+/// candidates) into `top_logprobs`. Keep the sample first, skipping its
+/// duplicate in the engine's ranked columns so it costs only one slot.
 pub(crate) fn shape_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm::TopLogProbs {
     let mut top = vllm::TopLogProbs::default();
     let Some((sampled, ranked)) = entries.split_first() else {
@@ -68,10 +66,14 @@ pub(crate) fn shape_top_logprobs(entries: &[TokenLogprob], top_k: usize) -> vllm
     if top_k == 0 {
         return top;
     }
+    // At the request limit a caller cannot ask for a spare slot. Carry
+    // the sample separately when it would displace the final ranked token.
+    let outside = top_k == 20 && sampled.rank as usize > top_k;
+    let slots = top_k + usize::from(outside);
     top.values.push(sampled.logprob);
     top.token_ids.push(sampled.token_id);
     for entry in ranked {
-        if top.token_ids.len() >= top_k {
+        if top.token_ids.len() >= slots {
             break;
         }
         if entry.token_id == sampled.token_id {

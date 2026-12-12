@@ -559,6 +559,7 @@ fn the_logprobs_include_entry_asks_the_chat_request_for_logprobs() {
     }
 }
 
+#[tracing_test::traced_test]
 #[test]
 fn the_output_text_carries_the_list_of_token_entries_only_when_requested() {
     use serde_json::{json, Value};
@@ -586,6 +587,7 @@ fn the_output_text_carries_the_list_of_token_entries_only_when_requested() {
     ]);
     let scores = Some("message.output_text.logprobs");
     let reasoning = Some("reasoning.encrypted_content");
+    let mut withheld = 0;
     for (include, stream, text, rows, expected) in [
         (scores, false, "Hi", &entries, Some(&entries)),
         (scores, false, "é", &split_bytes, Some(&split_bytes)),
@@ -608,13 +610,39 @@ fn the_output_text_carries_the_list_of_token_entries_only_when_requested() {
         .expect("a Responses request");
         let choice = serde_json::from_value(json!({
             "index": 0, "message": {"role": "assistant", "content": text},
-            "logprobs": {"content": rows}, "finish_reason": "stop"
+            "logprobs": (!rows.is_null()).then(|| json!({"content": rows})), "finish_reason": "stop"
         }))
         .expect("a scored chat choice");
         let output = scored_output(choice, &request);
         let part = &output[0]["content"][0];
         assert_eq!(part["text"], text);
         assert_eq!(part.get("logprobs"), expected, "{output}");
+        withheld += usize::from(include == scores && !stream && expected.is_none());
+        logs_assert(|lines| {
+            log_count(
+                lines,
+                &[
+                    "DEBUG",
+                    "Withheld requested output text logprobs",
+                    "request_id=\"chat_test\"",
+                ],
+                withheld,
+            )
+        });
+    }
+}
+
+fn log_count(lines: &[&str], fields: &[&str], expected: usize) -> Result<(), String> {
+    let count = lines
+        .iter()
+        .filter(|line| fields.iter().all(|&field| line.contains(field)))
+        .count();
+    if count == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected {expected} lines with {fields:?}, got {count}"
+        ))
     }
 }
 

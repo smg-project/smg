@@ -539,16 +539,20 @@ pub(crate) fn translate_request_tokenspeed_for(
     // unset `max_new_tokens` stays unset: the scheduler caps it at the
     // remaining context itself.
     admit_prompt(input_ids.len(), max_model_len)?;
-    // Beside the sampled token's logprob, TokenSpeed reports top-k candidates
-    // (`top_logprobs_num > 1`) and prompt logprobs (`logprob_start_len >=
-    // 0`) where its handshake declares their columns; an engine that does not
-    // gets neither, and no engine reports selected-token logprobs
-    // (`token_ids_logprob`). What cannot be answered is refused rather than
-    // returned short. A bare `logprobs: true` (count 0/1) is the plain
-    // sampled-token logprob, wired end-to-end via `return_logprob`.
-    if req.top_logprobs_num > 1 && !logprobs.top {
-        return Err("top_logprobs are not supported over the TokenSpeed ZMQ backend".to_string());
-    }
+    // The scheduler's smallest ranked row has two entries. For one
+    // non-streamed alternative, request that row where available.
+    // Larger counts and prompt scores require their declared columns.
+    // No scheduler reports selected-token logprobs.
+    let top_logprobs_num = match req.top_logprobs_num {
+        1 if req.return_logprob && !req.stream && logprobs.top => 2,
+        ..=1 => 0,
+        count if logprobs.top => count.unsigned_abs(),
+        _ => {
+            return Err(
+                "top_logprobs are not supported over the TokenSpeed ZMQ backend".to_string(),
+            );
+        }
+    };
     let logprob_start_len = req.logprob_start_len.unwrap_or(-1);
     if logprob_start_len >= 0 && !logprobs.prompt {
         return Err(
@@ -575,11 +579,7 @@ pub(crate) fn translate_request_tokenspeed_for(
             }),
         return_logprob: req.return_logprob,
         logprob_start_len,
-        top_logprobs_num: if req.top_logprobs_num > 1 {
-            req.top_logprobs_num.unsigned_abs()
-        } else {
-            0
-        },
+        top_logprobs_num,
         stream: req.stream,
         input_ids_unpadded,
         multimodal_inputs,

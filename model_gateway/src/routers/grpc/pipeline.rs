@@ -40,6 +40,7 @@ use super::{
     },
     context::*,
     mode::Mode,
+    proto_wrapper::ProtoGenerateRequest,
     regular::{
         processor,
         stages::{
@@ -499,6 +500,27 @@ impl RequestPipeline {
             stages.request_building.name(),
             stages.request_building.build(ctx).await
         )?;
+        if matches!(&build.spec, ResponseSpec::Chat(chat)
+            if chat.logprobs && chat.top_logprobs.is_some_and(|count| count > 0))
+        {
+            let _ = processor::ResponseProcessor::responses_turn().try_with(|sample_first| {
+                for request in build.plan.generate_requests_mut() {
+                    let ProtoGenerateRequest::Vllm(request) = request else {
+                        continue;
+                    };
+                    sample_first.set(true);
+                    // A sample outside the top K takes a wire slot. Ask for a spare
+                    // up to vLLM's limit, keeping the original count in the spec.
+                    if let Some(count) = request
+                        .sampling_params
+                        .as_mut()
+                        .and_then(|params| params.logprobs.as_mut())
+                    {
+                        *count = (*count + 1).min(20);
+                    }
+                }
+            });
+        }
         // One stamp covers every attempt: a retry and each disaggregated
         // side clone the built requests.
         cache_partition::stamp(
@@ -1519,7 +1541,7 @@ impl RequestPipeline {
             ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
             self.run(ctx, None, None)
         };
-        let run = processor::ResponseProcessor::responses_turn().scope((), run);
+        let run = processor::ResponseProcessor::responses_turn().scope(Default::default(), run);
         let result = match run.await {
             Ok(RunOutcome::Early(_)) => {
                 // Streaming not supported for responses sync mode

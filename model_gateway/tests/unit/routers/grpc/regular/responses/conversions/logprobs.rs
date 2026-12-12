@@ -1,7 +1,25 @@
+use std::{
+    any::Any,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread::{self, ThreadId},
+};
+
+use llm_tokenizer::{DecodeStep, Decoder, Encoder, Encoding, SpecialTokens};
 use serde_json::json;
 use smg_test_harness::scripted_tokenizer::ScriptedTokenizer;
 
 use super::*;
+use crate::routers::grpc::{proto_wrapper::ProtoGenerateComplete, utils::create_stop_decoder};
+
+fn scoring_request(count: u32) -> (ResponsesRequest, ChatResponseSpec) {
+    let request = serde_json::from_value(json!({
+        "model": "test-model", "input": "hello", "top_logprobs": count,
+        "include": ["message.output_text.logprobs"]
+    }))
+    .expect("a request for scores");
+    let spec = ChatResponseSpec::from(&responses_to_chat(&request).expect("a chat request"));
+    (request, spec)
+}
 
 async fn scored_choice(
     spec: &ChatResponseSpec,
@@ -23,16 +41,6 @@ async fn choice_with_alternative(
 ) -> Result<ChatChoice, String> {
     use smg_grpc_client::mlx_proto::{GenerateComplete, OutputLogProbs, TopLogProbs};
 
-    use crate::routers::grpc::{proto_wrapper::ProtoGenerateComplete, utils::create_stop_decoder};
-
-    let mut decoder = create_stop_decoder(
-        &tokenizer,
-        spec.stop.as_ref(),
-        spec.stop_token_ids.as_ref(),
-        spec.skip_special_tokens,
-        spec.no_stop_trim,
-        spec.ignore_eos,
-    );
     let complete = ProtoGenerateComplete::Mlx(GenerateComplete {
         output_ids: ids.clone(),
         finish_reason: finish.to_string(),
@@ -49,20 +57,231 @@ async fn choice_with_alternative(
         }),
         ..Default::default()
     });
+    read_choice(spec, &tokenizer, &complete).await
+}
+
+async fn read_choice(
+    spec: &ChatResponseSpec,
+    tokenizer: &Arc<dyn TokenizerTrait>,
+    complete: &ProtoGenerateComplete,
+) -> Result<ChatChoice, String> {
+    let mut decoder = create_stop_decoder(
+        tokenizer,
+        spec.stop.as_ref(),
+        spec.stop_token_ids.as_ref(),
+        spec.skip_special_tokens,
+        spec.no_stop_trim,
+        spec.ignore_eos,
+    );
     let processor = ResponseProcessor::new();
     let read = processor.process_single_choice(
         "req",
-        &complete,
+        complete,
         0,
         spec,
         "test-model",
-        &tokenizer,
+        tokenizer,
         &mut decoder,
     );
+    let sample_first = matches!(complete, ProtoGenerateComplete::Vllm(_));
     ResponseProcessor::responses_turn()
-        .scope((), read)
+        .scope(sample_first.into(), read)
         .await
         .map(|(choice, _)| choice)
+}
+
+fn letter_tokenizer() -> Arc<dyn TokenizerTrait> {
+    let letters = ('a'..='u').map(|letter| letter.to_string()).collect();
+    Arc::new(ScriptedTokenizer::from_chunks(letters))
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_visible_score_requires_the_entire_sampled_sequence_in_order() {
+    use smg_grpc_client::{trtllm_proto as trtllm, vllm_proto as vllm};
+
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": "test-model", "input": "hello", "stop": "ab",
+        "include": ["message.output_text.logprobs"]
+    }))
+    .expect("a request for scores");
+    let spec = ChatResponseSpec::from(&responses_to_chat(&request).expect("a chat request"));
+    let tokenizer = letter_tokenizer();
+    let ids = [100, 100, 101];
+    let scores = [-1.0, -2.0, -3.0];
+    let extra_id = [100, 100, 101, 100];
+    let extra_score = [-1.0, -2.0, -3.0, -4.0];
+    let mut mismatches = 0;
+    for (token_ids, token_logprobs, expected) in [
+        (ids.to_vec(), scores.to_vec(), Some(-1.0)),
+        (ids[1..].to_vec(), scores[1..].to_vec(), None),
+        (vec![100, 101, 100], scores.to_vec(), None),
+        (ids.to_vec(), scores[1..].to_vec(), None),
+        (ids[1..].to_vec(), scores.to_vec(), None),
+        (extra_id.to_vec(), scores.to_vec(), None),
+        (ids.to_vec(), extra_score.to_vec(), None),
+        (extra_id.to_vec(), extra_score.to_vec(), None),
+    ] {
+        let counts = format!(
+            "sampled_ids={} sampled_scores={}",
+            token_ids.len(),
+            token_logprobs.len()
+        );
+        let records = (token_ids.len() == token_logprobs.len()).then(|| {
+            ProtoGenerateComplete::Trtllm(trtllm::GenerateComplete {
+                output_token_ids: ids.to_vec(),
+                finish_reason: "stop".to_string(),
+                logprobs: token_ids
+                    .iter()
+                    .zip(&token_logprobs)
+                    .map(|(&token_id, &logprob)| trtllm::TokenLogprob {
+                        token_id,
+                        logprob,
+                        top_logprobs: Vec::new(),
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        });
+        let columns = ProtoGenerateComplete::Vllm(Box::new(vllm::GenerateComplete {
+            output_ids: ids.to_vec(),
+            finish_reason: "stop".to_string(),
+            output_logprobs: Some(vllm::OutputLogProbs {
+                token_logprobs,
+                token_ids,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        for complete in std::iter::once(columns).chain(records) {
+            let choice = read_choice(&spec, &tokenizer, &complete)
+                .await
+                .expect("the answer survives a score mismatch");
+            let output = scored_output(choice, &request);
+            let part = &output[0]["content"][0];
+            assert_eq!(part["text"], "a");
+            let score = part.get("logprobs").map(|rows| {
+                assert_eq!(rows.as_array().map(Vec::len), Some(1));
+                rows[0]["logprob"].as_f64().expect("the first a's score")
+            });
+            assert_eq!(score, expected, "{output}");
+            if expected.is_none() {
+                mismatches += 1;
+                assert!(logs_contain(&counts), "{counts}");
+            }
+            logs_assert(|lines| {
+                log_count(
+                    lines,
+                    &[
+                        "WARN",
+                        "Engine logprobs do not match the generated tokens",
+                        "request_id=\"req\"",
+                    ],
+                    mismatches,
+                )
+            });
+        }
+    }
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn ranked_rows_need_one_slot_per_sample_even_when_the_first_slot_is_empty() {
+    use smg_grpc_client::sglang_proto::{GenerateComplete, OutputLogProbs, TopLogProbs};
+
+    let (request, spec) = scoring_request(1);
+    let tokenizer = letter_tokenizer();
+    let row = |token_ids, values| TopLogProbs { token_ids, values };
+    let first = || row(vec![100], vec![-0.25]);
+    let second = || row(vec![101], vec![-0.75]);
+    let empty = TopLogProbs::default;
+    let missing_id = row(vec![101], vec![-0.25, -0.75]);
+    let missing_value = row(vec![100, 101], vec![-0.75]);
+    for (ranked, expected) in [
+        (vec![second()], [None, None]),
+        (vec![empty(), second()], [None, Some(("b", -0.75))]),
+        (vec![first(), empty()], [Some(("a", -0.25)), None]),
+        (vec![first(), second(), empty()], [None, None]),
+        (vec![missing_id, second()], [None, Some(("b", -0.75))]),
+        (vec![first(), missing_value], [Some(("a", -0.25)), None]),
+        (vec![], [None, None]),
+    ] {
+        let complete = ProtoGenerateComplete::Sglang(GenerateComplete {
+            output_ids: vec![100, 101],
+            finish_reason: "length".to_string(),
+            output_logprobs: Some(OutputLogProbs {
+                token_ids: vec![100, 101],
+                token_logprobs: vec![-1.0, -2.0],
+                top_logprobs: ranked,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let choice = read_choice(&spec, &tokenizer, &complete)
+            .await
+            .expect("the sampled scores survive missing alternatives");
+        let output = scored_output(choice, &request);
+        let part = &output[0]["content"][0];
+        assert_eq!(part["text"], "ab");
+        let rows = part["logprobs"].as_array().expect("sampled scores");
+        assert_eq!(rows.len(), 2);
+        for (index, candidate) in expected.into_iter().enumerate() {
+            let row = &rows[index];
+            assert_eq!(row["logprob"], -((index + 1) as f64));
+            let expected = candidate.map_or_else(
+                || json!([]),
+                |(token, score)| json!([{"token": token, "bytes": token.as_bytes(), "logprob": score}]),
+            );
+            assert_eq!(row["top_logprobs"], expected, "{output} at {index}");
+        }
+    }
+    assert!(logs_contain("ranked_rows=1"));
+    assert!(logs_contain("ranked_rows=3"));
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn only_finite_samples_and_alternatives_reach_the_wire() {
+    use smg_grpc_client::mlx_proto::{GenerateComplete, OutputLogProbs, TopLogProbs};
+
+    let (request, spec) = scoring_request(2);
+    let tokenizer = letter_tokenizer();
+    let finite = json!([{
+        "token": "a", "bytes": [97], "logprob": -1.0,
+        "top_logprobs": [{"token": "a", "bytes": [97], "logprob": -1.0}]
+    }]);
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for (sample, candidate, expected) in [(invalid, -0.5, None), (-1.0, invalid, Some(&finite))]
+        {
+            let complete = ProtoGenerateComplete::Mlx(GenerateComplete {
+                output_ids: vec![100],
+                finish_reason: "length".to_string(),
+                output_logprobs: Some(OutputLogProbs {
+                    token_ids: vec![100],
+                    token_logprobs: vec![sample],
+                    top_logprobs: vec![TopLogProbs {
+                        token_ids: vec![101, 100],
+                        values: vec![candidate, -1.0],
+                    }],
+                }),
+                ..Default::default()
+            });
+            let choice = read_choice(&spec, &tokenizer, &complete)
+                .await
+                .expect("the answer survives a non-finite score");
+            let output = scored_output(choice, &request);
+            let part = &output[0]["content"][0];
+            assert_eq!(part["text"], "a");
+            assert_eq!(part.get("logprobs"), expected, "{sample} {candidate}");
+        }
+    }
+    logs_assert(|lines| {
+        log_count(
+            lines,
+            &["WARN", "non-finite sampled logprob", "request_id=\"req\""],
+            3,
+        )
+    });
 }
 
 fn glm_spec(chat: &ChatCompletionRequest) -> ChatResponseSpec {
@@ -115,6 +334,323 @@ async fn zero_alternatives_still_asks_mlx_for_the_sampled_score() {
         assert_eq!(row["top_logprobs"].as_array().map(Vec::len), Some(returned));
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn responses_keeps_the_highest_ranked_tokens_on_each_zmq_wire() {
+    use std::{collections::BTreeSet, time::Duration};
+
+    use axum::body::to_bytes;
+    use engine_servicer::{
+        ServicerConfig, TokenSpeedModelInfo, TokenSpeedServicerConfig, TokenSpeedServicerServer,
+    };
+    use engine_zmq_client::{
+        codec::{decode_msgpack, encode_msgpack},
+        mock_engine::{connect_to_frontend, default_ready_response, EngineInbound, MOCK_DEADLINE},
+        protocol::{
+            tokenspeed::{
+                output::{
+                    BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, OUTPUT_TOP_LOGPROBS_IDX,
+                    OUTPUT_TOP_LOGPROBS_VAL,
+                },
+                request::TokenizedGenerateReqInput,
+            },
+            vllm::{
+                logprobs::{Logprobs, PositionLogprobs, TokenLogprob},
+                output::{
+                    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs,
+                    RequestBatchOutputs,
+                },
+            },
+        },
+        EngineId,
+    };
+    use openai_protocol::{
+        model_card::ModelCard,
+        worker::{
+            ConnectionMode::{Grpc, Zmq},
+            RuntimeType::{TokenSpeed, Vllm},
+        },
+    };
+    use smg_test_harness::grpc_harness::health_checks_off;
+
+    use crate::{
+        config::RoutingMode,
+        middleware::TenantRequestMeta,
+        routers::{
+            grpc::{
+                backend_client::{BackendClient, BasicWorkerBuilder},
+                mode::Mode,
+                router::GrpcRouter,
+                testing::grpc_ctx,
+                zmq_client::{EosTokenIds, ZmqEngineClient},
+            },
+            RouterTrait,
+        },
+        tenant::TenantKey,
+    };
+
+    const MODEL: &str = "test-model";
+    for (runtime, mode, ranked, limit, sample_rank, expected) in [
+        (TokenSpeed, Zmq, false, 1, 3, ""),
+        (TokenSpeed, Zmq, true, 0, 3, ""),
+        (TokenSpeed, Zmq, true, 1, 3, "b"),
+        (TokenSpeed, Zmq, true, 1, 1, "a"),
+        (TokenSpeed, Grpc, false, 1, 3, ""),
+        (TokenSpeed, Grpc, true, 0, 3, ""),
+        (TokenSpeed, Grpc, true, 1, 3, "b"),
+        (Vllm, Zmq, true, 1, 5, "b"),
+        (Vllm, Zmq, true, 19, 20, "bcdefghijklmnopqrst"),
+        (Vllm, Zmq, true, 20, 20, "bcdefghijklmnopqrsta"),
+        (Vllm, Zmq, true, 20, 21, "bcdefghijklmnopqrstu"),
+    ] {
+        let mut ready = default_ready_response();
+        if runtime == TokenSpeed && ranked {
+            ready.positional_layouts.insert(
+                BATCH_TOKEN_ID_OUT_SLIM_TAG.to_string(),
+                BASE_COLUMN_NAMES
+                    .into_iter()
+                    .chain([OUTPUT_TOP_LOGPROBS_VAL, OUTPUT_TOP_LOGPROBS_IDX])
+                    .map(str::to_string)
+                    .collect(),
+            );
+        }
+        let dir = tempfile::tempdir().expect("socket directory");
+        let endpoint = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (handshake, input, output) = (endpoint("hs"), endpoint("in"), endpoint("out"));
+        let engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready);
+        let server;
+        let (worker, engine) = if mode == Grpc {
+            server = TokenSpeedServicerServer::start(TokenSpeedServicerConfig {
+                servicer: ServicerConfig::new("127.0.0.1:0", endpoint("engine"), &handshake),
+                model: TokenSpeedModelInfo {
+                    model_path: MODEL.into(),
+                    served_model_name: MODEL.into(),
+                    data_parallel_size: 1,
+                    ..Default::default()
+                },
+            })
+            .expect("TokenSpeed servicer");
+            let engine = engine.await.expect("scheduler handshake");
+            tokio::time::timeout(MOCK_DEADLINE, async {
+                while !server.engine_ready() {
+                    assert!(server.running(), "{:?}", server.last_error());
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("TokenSpeed servicer ready");
+            (
+                BasicWorkerBuilder::new(format!("grpc://{}", server.address())),
+                engine,
+            )
+        } else {
+            let (client, engine) = tokio::join!(
+                ZmqEngineClient::connect(
+                    &handshake,
+                    &input,
+                    &output,
+                    1,
+                    MODEL.to_string(),
+                    EosTokenIds::default(),
+                    runtime,
+                    Duration::from_secs(10)
+                ),
+                engine
+            );
+            let worker = BasicWorkerBuilder::new(endpoint("worker"))
+                .engine_connection(BackendClient::Zmq(client.expect("ZMQ client")));
+            (worker, engine.expect("mock engine"))
+        };
+        let (mut input, mut output) = engine.split();
+        let worker = worker
+            .connection_mode(mode)
+            .runtime_type(runtime)
+            .model(ModelCard::new(MODEL))
+            .health_config(health_checks_off())
+            .build();
+        let ctx = Box::pin(grpc_ctx(RoutingMode::Regular {
+            worker_urls: vec![],
+        }))
+        .await;
+        ctx.worker_registry
+            .register(Arc::new(worker))
+            .expect("worker");
+        ctx.tokenizer_registry
+            .load(MODEL, MODEL, "test", || async { Ok(letter_tokenizer()) })
+            .await
+            .expect("tokenizer");
+        let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let request = serde_json::from_value(json!({
+            "model": MODEL, "input": "Hello", "store": false,
+            "include": ["message.output_text.logprobs"], "top_logprobs": limit
+        }))
+        .expect("a request for ranked tokens");
+        let answer = async {
+            if runtime == Vllm {
+                let EngineInbound::Add(request) = input.recv().await.expect("vLLM request") else {
+                    panic!("expected a generate request");
+                };
+                assert_eq!(request.prompt_token_ids.as_deref(), Some(&[1][..]));
+                let count = request
+                    .sampling_params
+                    .expect("sampling parameters")
+                    .logprobs;
+                let wire = (limit + 1).min(20);
+                assert_eq!(count, Some(wire as i32));
+                let entries = std::iter::once(sample_rank)
+                    .chain(1..=wire)
+                    .map(|rank| TokenLogprob {
+                        token_id: if rank == sample_rank { 100 } else { 100 + rank },
+                        logprob: -(rank as f32),
+                        rank,
+                    })
+                    .collect();
+                let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+                    outputs: vec![EngineCoreOutput {
+                        request_id: request.request_id.as_str().into(),
+                        new_token_ids: vec![100],
+                        new_logprobs: Some(Logprobs {
+                            positions: vec![PositionLogprobs { entries }],
+                        }),
+                        finish_reason: Some(EngineCoreFinishReason::Length),
+                        ..Default::default()
+                    }],
+                    finished_requests: Some(BTreeSet::from([request.request_id])),
+                    ..Default::default()
+                });
+                output.send_outputs(&batch).await.expect("vLLM answer");
+            } else {
+                let frames = input.recv_frames().await.expect("TokenSpeed request");
+                let request: TokenizedGenerateReqInput =
+                    decode_msgpack(&frames[1]).expect("TokenSpeed payload");
+                assert_eq!(request.input_ids, [1]);
+                assert!(request.return_logprob);
+                let wire_count = if ranked && limit > 0 { 2 } else { 0 };
+                assert_eq!(request.top_logprobs_num, wire_count);
+                let mut batch = json!([
+                    BATCH_TOKEN_ID_OUT_SLIM_TAG,
+                    [request.rid],
+                    [[100]],
+                    ["length"],
+                    [1],
+                    [1],
+                    [0],
+                    [[-3.0]],
+                    [[100]],
+                    0,
+                    0,
+                    0,
+                    4,
+                    100
+                ]);
+                if ranked {
+                    let columns = if sample_rank == 1 {
+                        [json!([[[-3.0, -3.0]]]), json!([[[100, 101]]])]
+                    } else {
+                        [json!([[[-0.25, -1.5]]]), json!([[[101, 102]]])]
+                    };
+                    batch.as_array_mut().expect("batch").extend(columns);
+                }
+                output
+                    .send_frames(vec![encode_msgpack(&batch).expect("batch").into()])
+                    .await
+                    .expect("TokenSpeed answer");
+            }
+        };
+        let mut response = router.route_responses(None, &tenant, request, MODEL);
+        let response = tokio::select! {
+            () = answer => response.await,
+            early = &mut response => early,
+        };
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("response body");
+        assert!(
+            status.is_success(),
+            "{runtime:?} ranked={ranked} {status} {body}"
+        );
+        let part = &body["output"][0]["content"][0];
+        assert_eq!(part["text"], "a", "{body}");
+        let row = &part["logprobs"][0];
+        assert_eq!(row["token"], "a", "{body}");
+        let sample = if runtime == Vllm {
+            -(sample_rank as f32)
+        } else {
+            -3.0
+        };
+        assert_eq!(row["logprob"], sample);
+        let candidates = row["top_logprobs"].as_array().expect("ranked tokens");
+        assert_eq!(
+            candidates.len(),
+            expected.len(),
+            "{mode:?} {runtime:?} {row}"
+        );
+        for (index, (entry, byte)) in candidates.iter().zip(expected.bytes()).enumerate() {
+            let score = match runtime {
+                Vllm => -((index + 1) as f32),
+                _ if byte == b'a' => sample,
+                _ => -0.25,
+            };
+            assert_eq!(
+                entry,
+                &json!({"token": char::from(byte), "logprob": score, "bytes": [byte]})
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_sample_takes_only_its_rank_in_the_alternatives() {
+    use smg_grpc_client::vllm_proto::{GenerateComplete, OutputLogProbs, TopLogProbs};
+
+    let tokenizer = letter_tokenizer();
+    for (limit, wire, sample, expected) in [
+        (0, 1, -0.5, ""),
+        (1, 2, -0.5, "a"),
+        (1, 2, -1.0, "b"),
+        (1, 2, -1.5, "b"),
+        (2, 2, -1.5, "ba"),
+        (2, 3, -1.5, "ba"),
+        (2, 3, -3.0, "bc"),
+        (19, 20, -25.0, "bcdefghijklmnopqrst"),
+        (20, 20, -1.5, "bacdefghijklmnopqrst"),
+        (20, 20, -20.0, "bcdefghijklmnopqrsta"),
+        (20, 21, -25.0, "bcdefghijklmnopqrstu"),
+    ] {
+        let (request, spec) = scoring_request(limit);
+        let complete = ProtoGenerateComplete::Vllm(Box::new(GenerateComplete {
+            output_ids: vec![100],
+            finish_reason: "length".to_string(),
+            output_logprobs: Some(OutputLogProbs {
+                token_logprobs: vec![sample],
+                token_ids: vec![100],
+                top_logprobs: vec![TopLogProbs {
+                    values: std::iter::once(sample)
+                        .chain((1..wire).map(|i| -(i as f32)))
+                        .collect(),
+                    token_ids: (100..100 + wire).collect(),
+                }],
+            }),
+            ..Default::default()
+        }));
+        let choice = read_choice(&spec, &tokenizer, &complete)
+            .await
+            .expect("answer");
+        let output = scored_output(choice, &request);
+        let row = &output[0]["content"][0]["logprobs"][0];
+        assert_eq!(row["logprob"], sample);
+        let tokens = row["top_logprobs"]
+            .as_array()
+            .expect("alternatives")
+            .iter()
+            .map(|entry| entry["token"].as_str().expect("token"))
+            .collect::<String>();
+        assert_eq!(tokens, expected, "{row}");
+    }
 }
 
 #[tokio::test]
@@ -454,6 +990,10 @@ async fn a_call_cut_by_the_token_limit_keeps_the_scores_before_it() {
 }
 
 fn rank_tokenizer(ranks: &[&[u8]]) -> Arc<dyn TokenizerTrait> {
+    rank_tokenizer_with_skip(ranks, ranks.len() as u32)
+}
+
+fn rank_tokenizer_with_skip(ranks: &[&[u8]], skipped: u32) -> Arc<dyn TokenizerTrait> {
     use std::fmt::Write;
 
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -466,7 +1006,6 @@ fn rank_tokenizer(ranks: &[&[u8]]) -> Arc<dyn TokenizerTrait> {
     let dir = tempfile::tempdir().expect("tokenizer directory");
     let file = dir.path().join("tiktoken.model");
     std::fs::write(&file, model).expect("write byte vocabulary");
-    let skipped = ranks.len() as u32;
     let config = json!({
         "added_tokens_decoder": {
             (skipped.to_string()): {"content": "<|skip|>", "special": true}
@@ -498,6 +1037,7 @@ async fn byte_ranks_keep_their_scores_with_or_without_a_vocabulary_spelling() {
         b"\x80",
         b"\xa9\xef",
         b"\xbf\xbd\xc3",
+        b"\xa9\xef\xbf\xbdz",
     ];
     let skipped = ranks.len() as u32;
     let tokenizer = rank_tokenizer(ranks);
@@ -528,6 +1068,7 @@ async fn byte_ranks_keep_their_scores_with_or_without_a_vocabulary_spelling() {
         (vec![10, 11, 12, 13], "😀"),
         (vec![10, 11, skipped, skipped, 12, 13], "😀"),
         (vec![0, 14, 15, 2], "é�é"),
+        (vec![0, skipped, 16], "é�z"),
     ] {
         for (finish, tokenizer) in [("stop", &tokenizer), ("length", &cached)] {
             let mut tokens = ids.clone();
@@ -559,11 +1100,7 @@ async fn byte_ranks_keep_their_scores_with_or_without_a_vocabulary_spelling() {
 
 #[tokio::test]
 async fn a_literal_replacement_can_span_the_only_two_ranks() {
-    let request: ResponsesRequest = serde_json::from_value(json!({
-        "model": "test-model", "input": "hello", "include": ["message.output_text.logprobs"]
-    }))
-    .expect("a request for scores");
-    let spec = ChatResponseSpec::from(&responses_to_chat(&request).expect("a chat request"));
+    let (request, spec) = scoring_request(0);
     for split in [1, 2] {
         let (head, tail) = "�".as_bytes().split_at(split);
         let tokenizer = rank_tokenizer(&[head, tail]);
@@ -591,71 +1128,105 @@ async fn unchosen_byte_ranks_do_not_depend_on_the_sampled_text() {
         b"\xa9\xc3",
         b"\x9f\x98\x80",
         b"\xff",
+        b"a\xff",
+        b"\xc0",
     ];
-    let tokenizer = rank_tokenizer(ranks);
-    let request: ResponsesRequest = serde_json::from_value(json!({
-        "model": "test-model", "input": "hello", "top_logprobs": 2,
-        "include": ["message.output_text.logprobs"]
-    }))
-    .expect("a request for scores");
-    let spec = ChatResponseSpec::from(&responses_to_chat(&request).expect("a chat request"));
-    for (id, &bytes) in ranks.iter().enumerate().skip(1) {
-        let choice =
-            choice_with_alternative(&spec, tokenizer.clone(), vec![0, 0], "length", id as u32)
-                .await
-                .expect("a known alternative");
-        let output = scored_output(choice, &request);
-        let rows = output[0]["content"][0]["logprobs"]
-            .as_array()
-            .expect("two scores");
-        assert_eq!(rows.len(), 2);
-        for row in rows {
-            let candidates = row["top_logprobs"].as_array().expect("ranked alternatives");
-            assert_eq!(row["bytes"], json!(b"a"));
-            assert_eq!(candidates.last().expect("sample")["bytes"], json!(b"a"));
-            if bytes == b"\xff" {
-                assert_eq!(candidates.len(), 1, "no candidate with invented bytes");
-            } else {
+    let dense = rank_tokenizer(ranks);
+    let sparse = rank_tokenizer_with_skip(ranks, 100_000_000);
+    assert!(dense.incremental_decoder(false).is_some());
+    assert!(sparse.incremental_decoder(false).is_none());
+    let (request, spec) = scoring_request(2);
+    for tokenizer in [dense, sparse] {
+        for (id, &bytes) in ranks.iter().enumerate().skip(1) {
+            let choice =
+                choice_with_alternative(&spec, tokenizer.clone(), vec![0, 0], "length", id as u32)
+                    .await
+                    .expect("a known alternative");
+            let output = scored_output(choice, &request);
+            let rows = output[0]["content"][0]["logprobs"]
+                .as_array()
+                .expect("two scores");
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                let candidates = row["top_logprobs"].as_array().expect("ranked alternatives");
+                assert_eq!(row["bytes"], json!(b"a"));
+                assert_eq!(candidates.last().expect("sample")["bytes"], json!(b"a"));
                 assert_eq!(candidates.len(), 2, "rank {id}");
                 assert_eq!(candidates[0]["bytes"], json!(bytes), "rank {id}");
                 assert_eq!(
                     candidates[0]["token"],
                     String::from_utf8_lossy(bytes).as_ref()
                 );
+                assert_eq!(candidates[0]["logprob"], -0.5);
             }
         }
     }
 }
 
 #[tokio::test]
-async fn an_unknown_candidate_is_an_error_only_when_its_score_would_be_returned() {
+async fn a_continuation_rank_keeps_its_bytes_even_when_the_lead_is_far_away() {
+    let (request, spec) = scoring_request(1);
+    let padding: Vec<_> = (0..256).map(|id| format!("pad{id}")).collect();
+    let mut ranks: Vec<&[u8]> = vec![b"a", b"\xa9"];
+    ranks.extend(padding.iter().map(String::as_bytes));
+    ranks.push(b"\xc3");
+    let choice = choice_with_alternative(&spec, rank_tokenizer(&ranks), vec![0], "length", 1)
+        .await
+        .expect("a known continuation");
+    let output = scored_output(choice, &request);
+    let candidates = &output[0]["content"][0]["logprobs"][0]["top_logprobs"];
+    assert_eq!(
+        candidates,
+        &json!([{"token": "�", "bytes": [169], "logprob": -0.5}])
+    );
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn an_unknown_candidate_leaves_the_answer_and_other_scores_intact() {
     let ranks = rank_tokenizer(&[b"Hello", b" world"]);
+    let sparse = rank_tokenizer_with_skip(&[b"Hello", b" world"], 100_000_000);
     let words = hf_tokenizer(
         json!({"type": "WordPiece", "prefix": "##", "cleanup": false}),
         json!({"Hello": 0, "world": 1, "[UNK]": 2}),
     );
-    for (include, count) in [(false, 1), (true, 0), (true, 1)] {
+    let mut warnings = 0;
+    for (include, count) in [(false, 1), (true, 0), (true, 1), (true, 2)] {
         let request: ResponsesRequest = serde_json::from_value(json!({
             "model": "test-model", "input": "hello", "top_logprobs": count,
             "include": include.then_some(["message.output_text.logprobs"])
         }))
         .expect("a request for scores");
         let spec = ChatResponseSpec::from(&responses_to_chat(&request).expect("a chat request"));
-        for tokenizer in [&ranks, &words] {
-            let result =
-                choice_with_alternative(&spec, tokenizer.clone(), vec![0, 1], "stop", 42).await;
-            if include && count > 0 {
-                let error = result.expect_err("42 is outside this vocabulary");
-                assert!(error.contains("alternative token 42"), "{error}");
-            } else {
-                let choice = result.expect("the unrequested candidate is never decoded");
-                assert_eq!(choice.logprobs.is_some(), include);
-                let output = scored_output(choice, &request);
-                let rows = &output[0]["content"][0]["logprobs"];
-                if include {
-                    assert_eq!(rows[0]["top_logprobs"], json!([]));
+        for tokenizer in [&ranks, &sparse, &words] {
+            let choice = choice_with_alternative(&spec, tokenizer.clone(), vec![0, 1], "stop", 42)
+                .await
+                .expect("an unknown candidate cannot fail the turn");
+            let output = scored_output(choice, &request);
+            let part = &output[0]["content"][0];
+            assert_eq!(part["text"], "Hello world");
+            warnings += usize::from(include && count > 0);
+            logs_assert(|lines| {
+                log_count(
+                    lines,
+                    &["WARN", "request_id=\"req\"", "token_id=42"],
+                    warnings,
+                )
+            });
+            if !include {
+                assert!(part.get("logprobs").is_none());
+                continue;
+            }
+            let rows = part["logprobs"].as_array().expect("both samples scored");
+            assert_eq!(rows.len(), 2);
+            for (index, row) in rows.iter().enumerate() {
+                assert_eq!(row["logprob"], -((index + 1) as f64));
+                let candidates = &row["top_logprobs"];
+                if count == 2 {
+                    assert_eq!(candidates.as_array().map(Vec::len), Some(1));
+                    assert_eq!(candidates[0]["bytes"], row["bytes"]);
                 } else {
-                    assert!(rows.is_null(), "{output}");
+                    assert_eq!(candidates, &json!([]));
                 }
             }
         }
@@ -682,14 +1253,304 @@ fn hf_tokenizer(decoder: serde_json::Value, vocab: serde_json::Value) -> Arc<dyn
     Arc::new(tokenizer)
 }
 
+struct Counted {
+    inner: Arc<dyn TokenizerTrait>,
+    decoded: AtomicUsize,
+    panic_outside: Option<ThreadId>,
+}
+
+impl Encoder for Counted {
+    fn encode(&self, input: &str, special: bool) -> anyhow::Result<Encoding> {
+        self.inner.encode(input, special)
+    }
+
+    fn encode_batch(&self, inputs: &[&str], special: bool) -> anyhow::Result<Vec<Encoding>> {
+        self.inner.encode_batch(inputs, special)
+    }
+}
+
+impl Decoder for Counted {
+    fn uses_byte_fallback(&self) -> bool {
+        self.inner.uses_byte_fallback()
+    }
+
+    fn decode(&self, ids: &[u32], skip: bool) -> anyhow::Result<String> {
+        self.decoded.fetch_add(ids.len(), Ordering::Relaxed);
+        self.inner.decode(ids, skip)
+    }
+
+    fn decode_step(
+        &self,
+        id: u32,
+        ids: &mut Vec<u32>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        skip: bool,
+    ) -> anyhow::Result<Option<String>> {
+        let size = ids.len() + 1;
+        let step = self
+            .inner
+            .decode_step(id, ids, prefix, prefix_index, skip)?;
+        if step.is_some() {
+            self.decoded.fetch_add(size, Ordering::Relaxed);
+        }
+        Ok(step)
+    }
+
+    fn finish_decode(
+        &self,
+        ids: &mut Vec<u32>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        skip: bool,
+    ) -> anyhow::Result<DecodeStep> {
+        self.decoded.fetch_add(ids.len(), Ordering::Relaxed);
+        self.inner.finish_decode(ids, prefix, prefix_index, skip)
+    }
+}
+
+impl TokenizerTrait for Counted {
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    fn get_special_tokens(&self) -> &SpecialTokens {
+        self.inner.get_special_tokens()
+    }
+
+    fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.inner.token_to_id(token)
+    }
+
+    fn id_to_token(&self, id: u32) -> Option<String> {
+        self.inner.id_to_token(id)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        assert!(
+            self.panic_outside
+                .is_none_or(|caller| thread::current().id() == caller),
+            "decoder inspection failed"
+        );
+        self.inner.as_any()
+    }
+}
+
+#[tokio::test]
+async fn a_panic_while_preparing_decoder_windows_reaches_the_choice_boundary() {
+    use crate::routers::grpc::utils::isolation::isolated;
+
+    let tokenizer = Arc::new(Counted {
+        inner: hf_tokenizer(
+            json!({"type": "WordPiece", "prefix": "##", "cleanup": false}),
+            json!({"�": 0, "word": 1, "[UNK]": 2}),
+        ),
+        decoded: AtomicUsize::new(0),
+        panic_outside: Some(thread::current().id()),
+    });
+    let (request, spec) = scoring_request(0);
+    let mut ids = vec![0; 64];
+    ids.push(1);
+    let read = choice_with_alternative(&spec, tokenizer, ids, "length", 0);
+    let panic = isolated(read)
+        .await
+        .expect_err("a tokenizer panic reaches the choice boundary");
+    assert_eq!(panic.message(), "decoder inspection failed");
+}
+
+#[tokio::test]
+async fn skipped_and_delayed_tokens_cost_linear_decode_work_between_visible_words() {
+    let wordpiece = hf_tokenizer(
+        json!({"type": "WordPiece", "prefix": "##", "cleanup": false}),
+        json!({"there": 0, "Hello": 1, "world": 2, "[UNK]": 3, "�": 4, "x�": 5}),
+    );
+    let fallback = hf_tokenizer(
+        json!({"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}),
+        json!({" there": 0, "Hello": 1, " world": 2, "[UNK]": 3, " �": 4, " x�": 5}),
+    );
+    let sentencepiece = hf_tokenizer(
+        json!({"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+            {"type": "ByteFallback"}, {"type": "Fuse"},
+            {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+        ]}),
+        json!({"▁there": 0, "Hello": 1, "▁world": 2, "[UNK]": 3, "▁�": 4, "▁x�": 5}),
+    );
+    let tokenizers = [wordpiece, fallback, sentencepiece].map(|inner| {
+        Arc::new(Counted {
+            inner,
+            decoded: AtomicUsize::new(0),
+            panic_outside: None,
+        })
+    });
+    let rewriting = Arc::new(Counted {
+        inner: hf_tokenizer(
+            json!({"type": "Sequence", "decoders": [
+                {"type": "ByteFallback"}, {"type": "Fuse"},
+                {"type": "Replace", "pattern": {"String": "Hello there"}, "content": "Hi"}
+            ]}),
+            json!({" there": 0, "Hello": 1, " world": 2, "[UNK]": 3, " �": 4, "</think>": 5}),
+        ),
+        decoded: AtomicUsize::new(0),
+        panic_outside: None,
+    });
+    for count in [0, 2] {
+        let (request, spec) = scoring_request(count);
+        for counted in &tokenizers {
+            for (id, held, size) in [
+                (6, "", 64),
+                (6, "", 1024),
+                (4, " �", 64),
+                (4, " �", 4096),
+                (5, " x�", 1024),
+            ] {
+                let mut ids = vec![id; size + 2];
+                ids[0] = 1;
+                ids[size + 1] = 2;
+                let choice = scored_choice(&spec, counted.clone(), ids, "length").await;
+                let decoded = counted.decoded.swap(0, Ordering::Relaxed);
+                let output = scored_output(choice, &request);
+                let part = &output[0]["content"][0];
+                assert_eq!(part["text"], format!("Hello{} world", held.repeat(size)));
+                let rows = part["logprobs"].as_array().expect("visible tokens scored");
+                assert_eq!(rows.len(), if held.is_empty() { 2 } else { size + 2 });
+                assert_eq!(rows[0]["logprob"], -1.0);
+                for (index, row) in rows.iter().enumerate().skip(1) {
+                    let last = index + 1 == rows.len();
+                    let position = if last { size + 2 } else { index + 1 };
+                    assert_eq!(row["logprob"], -(position as f64));
+                    assert_eq!(row["token"], if last { " world" } else { held });
+                    if count == 2 {
+                        assert_eq!(row["top_logprobs"][0]["token"], " there");
+                        assert_eq!(row["top_logprobs"][1]["bytes"], row["bytes"]);
+                    }
+                }
+                assert!(
+                    decoded <= 16 * (size + 2),
+                    "{decoded} IDs decoded for {size} copies of {id}, top_logprobs={count}"
+                );
+            }
+        }
+        let mut ids = vec![4; 66];
+        ids[0] = 1;
+        ids[65] = 2;
+        let choice = scored_choice(&spec, rewriting.clone(), ids.clone(), "length").await;
+        let decoded = rewriting.decoded.swap(0, Ordering::Relaxed);
+        let output = scored_output(choice, &request);
+        let part = &output[0]["content"][0];
+        assert_eq!(part["text"], format!("Hello{} world", " �".repeat(64)));
+        assert!(decoded <= 16 * 66, "{decoded} IDs in a rewriting chain");
+        assert!(part.get("logprobs").is_none());
+
+        ids.extend([5, 1]);
+        let glm = glm_spec(&responses_to_chat(&request).expect("a chat request"));
+        let choice = scored_choice(&glm, rewriting.clone(), ids, "length").await;
+        rewriting.decoded.store(0, Ordering::Relaxed);
+        let output = scored_output(choice, &request);
+        let part = &output[1]["content"][0];
+        assert_eq!(part["text"], "Hello");
+        assert_eq!(part["logprobs"][0]["logprob"], -68.0);
+    }
+}
+
+#[tokio::test]
+async fn a_rewritten_prefix_scores_only_the_remainder_for_samples_and_alternatives() {
+    let tokenizer = hf_tokenizer(
+        json!({"type": "Sequence", "decoders": [
+            {"type": "ByteFallback"}, {"type": "Fuse"},
+            {"type": "Replace", "pattern": {"String": "regular suffix"}, "content": "X"},
+            {"type": "Replace", "pattern": {"String": "regular other"}, "content": "reg!"},
+            {"type": "Replace", "pattern": {"String": "regular� suffix"}, "content": "regular�Y"},
+            {"type": "Replace", "pattern": {"String": "regular� other"}, "content": "regular�Z"},
+            {"type": "Replace", "pattern": {"String": "regular���� suffix"}, "content": "regular����Y"},
+            {"type": "Replace", "pattern": {"String": "regular���� other"}, "content": "regular����Z"},
+            {"type": "Replace", "pattern": {"String": "regularquiet"}, "content": "reg"},
+            {"type": "Replace", "pattern": {"String": "reg suffix"}, "content": "wrong"},
+            {"type": "Replace", "pattern": {"String": "start�"}, "content": "Y"}
+        ]}),
+        json!({" suffix": 0, "regular": 1, " other": 2, "plain": 3, "�": 4,
+               "quiet": 5, "[UNK]": 6, "start": 7, "<0xF2>": 8}),
+    );
+    let (request, spec) = scoring_request(2);
+    for (ids, candidate, text, sample, alternative) in [
+        (vec![1, 3], 0, "regularplain", "plain", "X"),
+        (vec![1, 0], 2, "regularX", "X", "!"),
+        (vec![1, 2], 0, "regular!", "!", "X"),
+        (vec![1, 9, 0], 2, "regularX", "X", "!"),
+        (vec![1, 4, 3], 0, "regular�plain", "plain", "Y"),
+        (vec![1, 4, 0], 2, "regular�Y", "Y", "Z"),
+        (vec![1, 4, 9, 2], 0, "regular�Z", "Z", "Y"),
+        (vec![1, 4, 4, 4, 4, 0], 2, "regular����Y", "Y", "Z"),
+        (vec![1, 5, 0], 2, "regular suffix", " suffix", " other"),
+        (vec![1, 5, 3], 0, "regularplain", "plain", " suffix"),
+        (vec![3, 1, 0], 2, "plainregularX", "X", "!"),
+        (vec![1, 0, 3], 0, "regularXplain", "plain", " suffix"),
+        (vec![7, 8], 0, "startY", "Y", " suffix"),
+        (vec![7, 3], 8, "startplain", "plain", "Y"),
+    ] {
+        let choice =
+            choice_with_alternative(&spec, tokenizer.clone(), ids.clone(), "length", candidate)
+                .await
+                .expect("a choice after a rewrite");
+        let output = scored_output(choice, &request);
+        let part = &output[0]["content"][0];
+        assert_eq!(part["text"], text, "{ids:?}");
+        let rows = part["logprobs"].as_array().expect("visible scores");
+        assert_eq!(
+            rows.len(),
+            ids.iter().filter(|&&id| id != 5 && id != 9).count()
+        );
+        let row = rows.last().expect("last token");
+        assert_eq!(row["logprob"], -(ids.len() as f64));
+        assert_eq!(row["token"], sample, "{ids:?}");
+        assert_eq!(row["bytes"], json!(sample.as_bytes()), "{ids:?}");
+        assert_eq!(
+            row["top_logprobs"][0],
+            json!({"token": alternative, "bytes": alternative.as_bytes(), "logprob": -0.5}),
+            "{ids:?}"
+        );
+        assert_eq!(row["top_logprobs"][1]["bytes"], row["bytes"]);
+    }
+}
+
+#[tokio::test]
+async fn byte_fallback_scores_use_the_decoder_window_at_each_position() {
+    let tokenizer = hf_tokenizer(
+        json!({"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}),
+        json!({"<0x74>": 0, "<0xC3>": 1, "<0xA9>": 2, "<0x78>": 3, "[UNK]": 4,
+               "p": 5, "<0xEF>": 6, "<0xBF>": 7, "<0xBD>": 8}),
+    );
+    let (request, spec) = scoring_request(2);
+    let mut replacements = [6, 7, 8].repeat(12);
+    replacements.push(0);
+    let repeated = format!("{}t", "�".repeat(12));
+    for (ids, text) in [
+        (vec![1, 2, 0], "ét"),
+        (vec![1, 2, 3], "éx"),
+        (vec![1, 2, 0, 1, 2, 3], "étéx"),
+        (vec![1, 9, 2, 0], "ét"),
+        (vec![5, 1, 2, 0], "pét"),
+        (replacements, repeated.as_str()),
+    ] {
+        let choice = scored_choice(&spec, tokenizer.clone(), ids.clone(), "length").await;
+        let output = scored_output(choice, &request);
+        let part = &output[0]["content"][0];
+        assert_eq!(part["text"], text, "{ids:?}");
+        let rows = part["logprobs"].as_array().expect("all bytes scored");
+        assert_eq!(rows.len(), text.len(), "{ids:?}");
+        let positions = ids.iter().enumerate().filter(|&(_, &id)| id != 9);
+        for ((row, byte), (position, _)) in rows.iter().zip(text.bytes()).zip(positions) {
+            assert_eq!(row["logprob"], -((position + 1) as f64));
+            assert_eq!(row["bytes"], json!([byte]), "{ids:?}");
+            assert_eq!(row["top_logprobs"][0]["bytes"], json!(b"t"), "{ids:?}");
+            assert_eq!(row["top_logprobs"][1]["bytes"], json!([byte]), "{ids:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn sampled_and_alternative_tokens_use_the_same_position_even_when_text_is_delayed() {
-    let request: ResponsesRequest = serde_json::from_value(json!({
-        "model": "test-model", "input": "hello", "top_logprobs": 2,
-        "include": ["message.output_text.logprobs"]
-    }))
-    .expect("a request for alternatives");
-    let spec = ChatResponseSpec::from(&responses_to_chat(&request).expect("a chat request"));
+    let (request, spec) = scoring_request(2);
     let metaspace = hf_tokenizer(
         json!({"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true}),
         json!({"▁hello": 0, "▁": 1, "▁world": 2, "[UNK]": 3}),
@@ -698,47 +1559,65 @@ async fn sampled_and_alternative_tokens_use_the_same_position_even_when_text_is_
         json!({"type": "WordPiece", "prefix": "##", "cleanup": false}),
         json!({"hello": 0, "x�": 1, "world": 2, "[UNK]": 3}),
     );
-    for (tokenizer, ids, tokens, alternatives) in [
-        (&metaspace, vec![1, 2], vec![" world"], vec![" hello"]),
-        (&metaspace, vec![4, 2], vec!["world"], vec!["hello"]),
-        (&metaspace, vec![1, 4, 2], vec![" world"], vec![" hello"]),
+    let ctc = hf_tokenizer(
+        json!({
+            "type": "CTC", "pad_token": "<pad>", "word_delimiter_token": "|", "cleanup": false
+        }),
+        json!({"x": 0, "a": 1, "b": 2, "[UNK]": 3}),
+    );
+    for (tokenizer, ids, expected) in [
+        (
+            &ctc,
+            vec![1, 2, 1],
+            vec![(1, "a", "x"), (2, "b", "x"), (3, "a", "x")],
+        ),
+        (
+            &ctc,
+            vec![0, 1, 2],
+            vec![(1, "x", "x"), (2, "a", ""), (3, "b", "x")],
+        ),
+        (&ctc, vec![0, 4, 1], vec![(1, "x", "x"), (3, "a", "")]),
+        (&metaspace, vec![1, 2], vec![(2, " world", " hello")]),
+        (&metaspace, vec![4, 2], vec![(2, "world", "hello")]),
+        (&metaspace, vec![1, 4, 2], vec![(3, " world", " hello")]),
         (
             &wordpiece,
             vec![1, 2],
-            vec!["x�", " world"],
-            vec!["hello", " hello"],
+            vec![(1, "x�", "hello"), (2, " world", " hello")],
         ),
         (
             &wordpiece,
             vec![2, 1],
-            vec!["world", " x�"],
-            vec!["hello", " hello"],
+            vec![(1, "world", "hello"), (2, " x�", " hello")],
         ),
         (
             &wordpiece,
             vec![2, 1, 2],
-            vec!["world", " x�", " world"],
-            vec!["hello", " hello", " hello"],
+            vec![
+                (1, "world", "hello"),
+                (2, " x�", " hello"),
+                (3, " world", " hello"),
+            ],
         ),
     ] {
         let choice = scored_choice(&spec, tokenizer.clone(), ids.clone(), "length").await;
         let output = scored_output(choice, &request);
         let part = &output[0]["content"][0];
-        assert_eq!(part["text"], tokens.concat(), "{ids:?}");
+        let text: String = expected.iter().map(|&(_, token, _)| token).collect();
+        assert_eq!(part["text"], text, "{ids:?}");
         let rows = part["logprobs"]
             .as_array()
             .expect("all visible tokens scored");
-        assert_eq!(rows.len(), tokens.len(), "{ids:?}");
-        let skipped = ids.len() - tokens.len();
-        for (i, row) in rows.iter().enumerate() {
-            assert_eq!(row["logprob"], -((i + skipped + 1) as f64), "{ids:?}");
-            assert_eq!(row["token"], tokens[i], "{ids:?}");
-            assert_eq!(row["bytes"], json!(tokens[i].as_bytes()), "{ids:?}");
+        assert_eq!(rows.len(), expected.len(), "{ids:?}");
+        for (row, (position, token, candidate)) in rows.iter().zip(expected) {
+            assert_eq!(row["logprob"], -f64::from(position), "{ids:?}");
+            assert_eq!(row["token"], token, "{ids:?}");
+            assert_eq!(row["bytes"], json!(token.as_bytes()), "{ids:?}");
             let candidates = &row["top_logprobs"];
-            assert_eq!(candidates[0]["token"], alternatives[i], "{ids:?}");
+            assert_eq!(candidates[0]["token"], candidate, "{ids:?}");
             assert_eq!(
                 candidates[0]["bytes"],
-                json!(alternatives[i].as_bytes()),
+                json!(candidate.as_bytes()),
                 "{ids:?}"
             );
             assert_eq!(candidates[1]["bytes"], row["bytes"], "{ids:?}");
@@ -748,19 +1627,28 @@ async fn sampled_and_alternative_tokens_use_the_same_position_even_when_text_is_
 
 #[tokio::test]
 async fn unchosen_tokens_keep_their_bytes_at_the_sampled_position() {
-    let request: ResponsesRequest = serde_json::from_value(json!({
-        "model": "test-model", "input": "hello", "top_logprobs": 2,
-        "include": ["message.output_text.logprobs"]
-    }))
-    .expect("a request for alternatives");
-    let spec = ChatResponseSpec::from(&responses_to_chat(&request).expect("a chat request"));
+    let (request, spec) = scoring_request(2);
     let byte_level = json!({
         "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true
     });
     for (decoder, piece, first, later) in [
         (byte_level.clone(), "Ã", vec![0xc3], vec![0xc3]),
+        (
+            json!({"type": "Replace", "pattern": {"String": "Ã"}, "content": "�"}),
+            "Ã",
+            "�".as_bytes().to_vec(),
+            "�".as_bytes().to_vec(),
+        ),
         (byte_level.clone(), "ðŁ", vec![0xf0, 0x9f], vec![0xf0, 0x9f]),
         (byte_level.clone(), "Ġà", vec![0x20, 0xe0], vec![0x20, 0xe0]),
+        (
+            json!({"type": "Sequence", "decoders": [
+                byte_level, {"type": "Replace", "pattern": {"String": "t"}, "content": "�"}
+            ]}),
+            "t",
+            "�".as_bytes().to_vec(),
+            "�".as_bytes().to_vec(),
+        ),
         (
             byte_level,
             "ï¿½",
@@ -772,6 +1660,15 @@ async fn unchosen_tokens_keep_their_bytes_at_the_sampled_position() {
             "<0xC3>",
             vec![0xc3],
             vec![0xc3],
+        ),
+        (
+            json!({"type": "Sequence", "decoders": [
+                {"type": "ByteFallback"}, {"type": "Fuse"},
+                {"type": "Replace", "pattern": {"String": "Hellot"}, "content": "Hello�"}
+            ]}),
+            "<0x74>",
+            b"t".to_vec(),
+            "�".as_bytes().to_vec(),
         ),
         (
             json!({"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": true}),
@@ -803,19 +1700,82 @@ async fn unchosen_tokens_keep_their_bytes_at_the_sampled_position() {
 }
 
 #[tokio::test]
+async fn byte_level_chains_keep_the_same_bytes_for_samples_and_alternatives() {
+    let (request, spec) = scoring_request(2);
+    let byte_level = json!({
+        "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true
+    });
+    let chain = json!({"type": "Sequence", "decoders": [byte_level]});
+    for decoder in [
+        byte_level,
+        chain.clone(),
+        json!({"type": "Sequence", "decoders": [chain, {"type": "Fuse"}]}),
+    ] {
+        let tokenizer = hf_tokenizer(decoder, json!({"Ã": 0, "©": 1, "t": 2, "[UNK]": 3}));
+        for (ids, text, candidate, expected) in [
+            (vec![2, 2], "tt", 0, 0xc3),
+            (vec![0, 1, 2], "ét", 1, 0xa9),
+            (vec![2, 0, 4, 1], "té", 0, 0xc3),
+        ] {
+            let choice =
+                choice_with_alternative(&spec, tokenizer.clone(), ids, "length", candidate)
+                    .await
+                    .expect("a scored choice");
+            let output = scored_output(choice, &request);
+            let part = &output[0]["content"][0];
+            assert_eq!(part["text"], text, "{output}");
+            let rows = part["logprobs"].as_array().expect("every byte has a score");
+            assert_eq!(rows.len(), text.len());
+            for (row, byte) in rows.iter().zip(text.bytes()) {
+                assert_eq!(row["bytes"], json!([byte]));
+                assert_eq!(row["top_logprobs"][0]["bytes"], json!([expected]));
+                assert_eq!(row["top_logprobs"][1]["bytes"], row["bytes"]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_replacement_decoder_scores_the_text_it_writes() {
+    use llm_tokenizer::CachedTokenizer;
+
+    let (request, spec) = scoring_request(1);
+    for (piece, pattern, fallback) in [("Ã", "Ã", false), ("Ã", "Ã", true), ("<0x74>", "t", true)]
+    {
+        let replace = json!({"type": "Replace", "pattern": {"String": pattern}, "content": "�"});
+        let decoder = if fallback {
+            json!({"type": "Sequence", "decoders": [
+                {"type": "ByteFallback"}, {"type": "Fuse"}, replace
+            ]})
+        } else {
+            replace
+        };
+        let tokenizer = hf_tokenizer(decoder, json!({(piece): 0, "a": 1, "[UNK]": 2}));
+        let cached: Arc<dyn TokenizerTrait> =
+            Arc::new(CachedTokenizer::new(tokenizer.clone(), Default::default()));
+        for tokenizer in [tokenizer, cached] {
+            let choice = scored_choice(&spec, tokenizer, vec![0, 1], "length").await;
+            let output = scored_output(choice, &request);
+            let part = &output[0]["content"][0];
+            assert_eq!(part["text"], "�a", "{piece}");
+            let rows = &part["logprobs"];
+            assert_eq!(rows[0]["bytes"], json!("�".as_bytes()), "{piece}");
+            assert_eq!(rows[1]["bytes"], json!(b"a"));
+            assert_eq!(rows[1]["top_logprobs"][0]["bytes"], json!("�".as_bytes()));
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_length_cut_may_hide_a_token_but_cannot_score_part_of_one() {
-    let request: ResponsesRequest = serde_json::from_value(json!({
-        "model": "test-model", "input": "hello", "include": ["message.output_text.logprobs"]
-    }))
-    .expect("a request for scores");
-    let spec = ChatResponseSpec::from(&responses_to_chat(&request).expect("a chat request"));
+    let (request, spec) = scoring_request(0);
     let byte_level = hf_tokenizer(
         json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true}),
         json!({"[UNK]": 0, "h": 1, "Ġà": 2, "¤": 3, "¾": 4, "Ã": 5, "Ġ": 6, "ï¿½": 7,
                "©ÿa": 8, "©ï¿½a": 9, "à": 10, "ła": 11, "ð": 12, "Łĺa": 13,
                "ï¿": 14, "ł": 15, "ðŁ": 16}),
     );
-    let ranks = rank_tokenizer(&[
+    let pieces: &[&[u8]] = &[
         b"a",
         b"h",
         b" \xe0",
@@ -833,40 +1793,41 @@ async fn a_length_cut_may_hide_a_token_but_cannot_score_part_of_one() {
         b"\xef\xbf",
         b"\xa0",
         b"\xf0\x9f",
-    ]);
-    let both = |bytes: serde_json::Value| [Some(bytes.clone()), Some(bytes)];
+    ];
+    let ranks = rank_tokenizer(pieces);
+    let sparse = rank_tokenizer_with_skip(pieces, 100_000_000);
     for (ids, text, expected) in [
-        (vec![1, 2], "h ", [None, None]),
-        (vec![1, 2, 3], "h ", [None, None]),
-        (vec![1, 5], "h", both(json!([[104]]))),
-        (vec![1, 6, 5], "h ", both(json!([[104], [32]]))),
-        (vec![1, 3], "h�", [None, None]),
-        (vec![5, 8], "é�a", [None, None]),
-        (vec![10, 11], "�a", [None, None]),
-        (vec![12, 13], "�a", [None, None]),
-        (vec![14, 15, 1, 14, 16], "￠h�", [None, None]),
-        // Only ByteLevel gives FF and EF BF BD distinct vocabulary spellings here.
+        (vec![1, 2], "h ", None),
+        (vec![1, 2, 3], "h ", None),
+        (vec![1, 5], "h", Some(json!([[104]]))),
+        (vec![1, 6, 5], "h ", Some(json!([[104], [32]]))),
+        (vec![1, 3], "h�", None),
+        (vec![5, 8], "é�a", None),
+        (vec![10, 11], "�a", None),
+        (vec![12, 13], "�a", None),
+        (vec![14, 15, 1, 14, 16], "￠h�", None),
         (
             vec![5, 9],
             "é�a",
-            [Some(json!([[0xc3], [0xa9, 0xef, 0xbf, 0xbd, 97]])), None],
+            Some(json!([[0xc3], [0xa9, 0xef, 0xbf, 0xbd, 97]])),
         ),
-        (vec![1, 7], "h�", both(json!([[104], [0xef, 0xbf, 0xbd]]))),
+        (vec![1, 7], "h�", Some(json!([[104], [0xef, 0xbf, 0xbd]]))),
         (
             vec![1, 7, 5],
             "h�",
-            both(json!([[104], [0xef, 0xbf, 0xbd]])),
+            Some(json!([[104], [0xef, 0xbf, 0xbd]])),
         ),
         (
             vec![1, 2, 3, 4],
             "h ा",
-            both(json!([[104], [32, 0xe0], [0xa4], [0xbe]])),
+            Some(json!([[104], [32, 0xe0], [0xa4], [0xbe]])),
         ),
     ] {
-        for ((kind, tokenizer), scores) in [("ByteLevel", &byte_level), ("tiktoken", &ranks)]
-            .into_iter()
-            .zip(expected)
-        {
+        for (kind, tokenizer) in [
+            ("ByteLevel", &byte_level),
+            ("tiktoken", &ranks),
+            ("sparse", &sparse),
+        ] {
             let choice = scored_choice(&spec, tokenizer.clone(), ids.clone(), "length").await;
             let output = scored_output(choice, &request);
             let part = &output[0]["content"][0];
@@ -878,7 +1839,7 @@ async fn a_length_cut_may_hide_a_token_but_cannot_score_part_of_one() {
                     .map(|row| row["bytes"].clone())
                     .collect::<serde_json::Value>()
             });
-            assert_eq!(bytes, scores, "{kind} {ids:?}");
+            assert_eq!(bytes, expected, "{kind} {ids:?}");
         }
     }
 }

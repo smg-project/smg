@@ -7,9 +7,16 @@
 //! This allows the gRPC router to reuse the existing chat pipeline infrastructure
 //! without requiring Python backend changes.
 
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+};
 
-use llm_tokenizer::{IncrementalDecoder, Sequence, TokenizerTrait};
+use llm_tokenizer::{
+    CachedTokenizer, HuggingFaceTokenizer, IncrementalDecoder, Sequence, TokenizerTrait,
+};
 use openai_protocol::{
     chat::{
         AssistantReasoning, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
@@ -31,7 +38,7 @@ use openai_protocol::{
 };
 use symphony::{DropReason, Event, Events};
 use tokio::task::LocalKey;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::routers::{
     common::responses_compat::{format_agent_message_text, lower_call_id_less_tool_output_parts},
@@ -945,7 +952,7 @@ pub(crate) fn chat_to_responses(
     // order), so items replayed in emitted order rebuild the same turn.
     let mut output: Vec<ResponseOutputItem> = Vec::new();
     output.extend(reasoning_output_item(choice, original_req));
-    output.extend(message_output_item(choice, original_req)?);
+    output.extend(message_output_item(choice, original_req, &chat_resp.id)?);
     // The cut-call read comes before the calls become items: a custom tool's
     // item carries no status.
     let cut = cut_call(
@@ -1023,6 +1030,7 @@ fn reasoning_output_item(
 fn message_output_item(
     choice: &ChatChoice,
     request: &ResponsesRequest,
+    request_id: &str,
 ) -> Result<Option<ResponseOutputItem>, String> {
     let Some(content) = choice
         .message
@@ -1032,14 +1040,19 @@ fn message_output_item(
     else {
         return Ok(None);
     };
+    let requested = wants_output_text_logprobs(request);
     let logprobs = match choice.logprobs.as_ref() {
         Some(ChatLogProbs::Detailed {
             content: Some(rows),
             ..
-        }) if wants_output_text_logprobs(request) && scores_cover_text(rows, content) => {
+        }) if requested && scores_cover_text(rows, content) => {
             let entries = serde_json::to_value(rows)
                 .map_err(|error| format!("Failed to serialize output text logprobs: {error}"))?;
             Some(ChatLogProbs::Raw(entries))
+        }
+        _ if requested => {
+            debug!(request_id, "Withheld requested output text logprobs");
+            None
         }
         _ => None,
     };
@@ -1079,18 +1092,19 @@ fn scores_cover_text(rows: &[ChatLogProbsContent], text: &str) -> bool {
 }
 
 impl ResponseProcessor {
-    /// Chat needs every generated score. A Responses turn uses the same processor
-    /// and needs just the scores of the output text, even in a tool loop.
-    pub(in crate::routers::grpc) fn responses_turn() -> &'static LocalKey<()> {
+    /// Responses turns, including tool loops, score only visible text. Track which
+    /// wire puts the sample first because every ZMQ engine returns the vLLM shape.
+    pub(in crate::routers::grpc) fn responses_turn() -> &'static LocalKey<Cell<bool>> {
         tokio::task_local! {
-            static TURN: ();
+            static TURN: Cell<bool>;
         }
         &TURN
     }
 
-    /// Only whole tokens inside the parser's visible spans can score the answer.
-    /// Sampled tokens and alternatives keep their bytes at that decoder position.
+    /// Each generated ID needs one finite sample in order, even when hidden.
+    /// Whole visible tokens must spell the answer, with alternatives decoded at the same positions.
     pub(in super::super) async fn output_text_logprobs(
+        request_id: &str,
         events: &Events<'_>,
         ids: &[u32],
         scores: ProtoOutputLogProbs<'_>,
@@ -1101,48 +1115,63 @@ impl ResponseProcessor {
         if !request.logprobs {
             return Ok(None);
         }
-        let alternatives = requested_alternatives(request.top_logprobs);
+        let Some(alternatives_at) = checked_alternative_limits(
+            request_id,
+            scores,
+            ids,
+            requested_alternatives(request.top_logprobs),
+        ) else {
+            return Ok(None);
+        };
         let spans = answer_spans(events);
         let Some(last) = spans.last() else {
             return Ok(None);
         };
-        let mut sequence = Sequence::new_with_options(Arc::clone(tokenizer), skip_special_tokens);
-        let (text, mut ends, first) = token_boundaries(ids, &mut sequence, last.end).await?;
+        let sequence = Sequence::new_with_options(Arc::clone(tokenizer), skip_special_tokens);
+        let (text, mut ends, decoder) = token_boundaries(ids, sequence, &spans, last.end).await?;
         let Some(prefix) = text.get(..last.end) else {
             return Ok(None);
         };
         if !events.text().starts_with(prefix) {
             return Ok(None);
         }
-        let mut decoder = ScoreDecoder {
-            sequence: &sequence,
-            first,
-            fragments: HashMap::new(),
+        let Some(mut decoder) = decoder.prepare_windows(ids).await? else {
+            return Ok(None);
         };
-        let Some(positions) = visible_positions(ids, &text, &mut ends, &spans, &mut decoder)?
+        let Some(positions) =
+            visible_positions(ids, &text, &mut ends, &spans, &mut decoder).await?
         else {
             return Ok(None);
         };
         let mut rows = Vec::with_capacity(positions.len());
+        let mut first_invalid = None;
+        let mut ranked = Vec::new();
+        let sample_first = Self::responses_turn().with(Cell::get);
         let incomplete = in_chunks(positions.len(), |chunk| {
             for &index in &positions[chunk] {
-                let Some(score) = scores
-                    .position(index)
-                    .filter(|score| score.token_id == ids[index])
-                else {
+                let Some(score) = scores.position(index) else {
                     return Ok::<_, String>(true);
                 };
                 let bytes = &text.as_bytes()[ends[index]..ends[index + 1]];
                 let token = String::from_utf8_lossy(bytes).into_owned();
-                let mut top_logprobs =
-                    Vec::with_capacity(score.top_logprobs.len().min(alternatives));
-                for (id, logprob) in score.top_logprobs.iter().take(alternatives) {
+                let candidates = ranked_alternatives(
+                    &mut ranked,
+                    score.top_logprobs.iter(),
+                    alternatives_at(index),
+                    sample_first.then_some(score.token_id),
+                );
+                let mut top_logprobs = Vec::with_capacity(candidates.len());
+                for &(id, logprob) in candidates {
                     let (token, bytes) = if id == score.token_id {
                         (token.clone(), bytes.to_vec())
                     } else {
-                        let Some(bytes) = decoder.bytes_at(index, ScoredToken::Alternative(id))?
-                        else {
-                            continue;
+                        let bytes = match decoder.bytes_at(index, ScoredToken::Alternative(id)) {
+                            Ok(Some(bytes)) => bytes,
+                            Ok(None) => continue,
+                            Err(_) => {
+                                first_invalid.get_or_insert(id);
+                                continue;
+                            }
                         };
                         (String::from_utf8_lossy(&bytes).into_owned(), bytes)
                     };
@@ -1162,6 +1191,12 @@ impl ResponseProcessor {
             Ok(false)
         })
         .await?;
+        if let Some(token_id) = first_invalid {
+            warn!(
+                request_id,
+                token_id, "Skipped undecodable logprob alternative"
+            );
+        }
         Ok((!incomplete).then_some(ChatLogProbs::Detailed {
             content: Some(rows),
             refusal: None,
@@ -1169,38 +1204,198 @@ impl ResponseProcessor {
     }
 }
 
-/// WordPiece and Metaspace distinguish the first kept token from every later
-/// one. Even a token that writes no bytes can take that first place.
-struct FirstToken {
-    index: usize,
-    id: u32,
-    text: String,
+fn ranked_alternatives(
+    ranked: &mut Vec<(u32, f32)>,
+    entries: impl Iterator<Item = (u32, f32)>,
+    limit: usize,
+    vllm_sample: Option<u32>,
+) -> &[(u32, f32)] {
+    ranked.clear();
+    if limit == 0 {
+        return ranked;
+    }
+    // Some servicers return the sample in addition to all K ranked tokens.
+    let slots = limit.saturating_add(usize::from(vllm_sample.is_some()));
+    ranked.extend(entries.take(slots).filter(|(_, p)| p.is_finite()));
+    let sample_first = ranked.len() > 1 && Some(ranked[0].0) == vllm_sample;
+    if sample_first {
+        // In a tie the engine's ranked candidates come first.
+        ranked.rotate_left(1);
+    }
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.truncate(limit);
+    ranked
+}
+
+// A missing row shifts every later position. Within a complete set of rows,
+// unpaired candidate IDs and values invalidate just their own row.
+fn checked_alternative_limits(
+    request_id: &str,
+    scores: ProtoOutputLogProbs<'_>,
+    ids: &[u32],
+    requested: usize,
+) -> Option<impl Fn(usize) -> usize> {
+    let mut unpaired = HashSet::new();
+    macro_rules! columns {
+        ($rows:ident) => {{
+            let ranked = &$rows.top_logprobs;
+            if requested > 0 && ranked.len() == ids.len() {
+                for (index, row) in ranked.iter().enumerate() {
+                    if row.values.len() != row.token_ids.len() {
+                        unpaired.insert(index);
+                    }
+                }
+            }
+            (
+                $rows.token_ids.len(),
+                $rows.token_logprobs.len(),
+                ranked.len(),
+            )
+        }};
+    }
+    let (sampled_ids, sampled_scores, ranked_rows) = match scores {
+        ProtoOutputLogProbs::Sglang(rows) => columns!(rows),
+        ProtoOutputLogProbs::Vllm(rows) => columns!(rows),
+        ProtoOutputLogProbs::Mlx(rows) => columns!(rows),
+        ProtoOutputLogProbs::TokenSpeed(rows) => columns!(rows),
+        ProtoOutputLogProbs::Trtllm(rows) => (rows.len(), rows.len(), rows.len()),
+    };
+    if sampled_ids != ids.len()
+        || sampled_scores != ids.len()
+        || !scores
+            .positions()
+            .map(|row| row.token_id)
+            .eq(ids.iter().copied())
+    {
+        warn!(
+            request_id,
+            generated = ids.len(),
+            sampled_ids,
+            sampled_scores,
+            "Engine logprobs do not match the generated tokens"
+        );
+        return None;
+    }
+    if let Some(index) = scores.positions().position(|row| !row.logprob.is_finite()) {
+        warn!(
+            request_id,
+            index, "Engine returned a non-finite sampled logprob"
+        );
+        return None;
+    }
+    let shifted = ranked_rows != ids.len();
+    if requested > 0 && ranked_rows > 0 && (shifted || !unpaired.is_empty()) {
+        warn!(
+            request_id,
+            sampled_ids,
+            ranked_rows,
+            unpaired = unpaired.len(),
+            "Skipped misaligned logprob alternatives"
+        );
+    }
+    Some(move |index| {
+        if shifted || unpaired.contains(&index) {
+            0
+        } else {
+            requested
+        }
+    })
+}
+
+fn uncached(mut tokenizer: &dyn TokenizerTrait) -> &dyn TokenizerTrait {
+    while let Some(cached) = tokenizer.as_any().downcast_ref::<CachedTokenizer>() {
+        tokenizer = cached.inner().as_ref();
+    }
+    tokenizer
+}
+
+fn decoder_config(tokenizer: &dyn TokenizerTrait) -> Option<serde_json::Value> {
+    let hf = uncached(tokenizer)
+        .as_any()
+        .downcast_ref::<HuggingFaceTokenizer>()?;
+    serde_json::to_value(hf.tokenizers_pipeline().get_decoder()?).ok()
+}
+
+// Only a ByteLevel decoder followed by byte-preserving joins has a fixed
+// inverse alphabet. A text replacement can write U+FFFD for the same piece.
+fn is_byte_level(tokenizer: &dyn TokenizerTrait) -> bool {
+    fn preserves_bytes(step: &serde_json::Value, seen: &mut bool) -> bool {
+        match step["type"].as_str() {
+            Some("ByteLevel") => !std::mem::replace(seen, true),
+            Some("Fuse") => *seen,
+            Some("Sequence") => step["decoders"]
+                .as_array()
+                .is_some_and(|steps| steps.iter().all(|s| preserves_bytes(s, seen))),
+            _ => false,
+        }
+    }
+
+    let mut seen = false;
+    !tokenizer.uses_byte_fallback()
+        && decoder_config(tokenizer)
+            .is_some_and(|config| preserves_bytes(&config, &mut seen) && seen)
+}
+
+// WordPiece and Metaspace distinguish the first kept token from later ones.
+// CTC compares neighbours. After Fuse a replacement can rewrite any prefix.
+fn needs_only_previous_piece(tokenizer: &dyn TokenizerTrait) -> bool {
+    use serde_json::json;
+
+    let Some(config) = decoder_config(tokenizer) else {
+        return false;
+    };
+    let Some(steps) = config["decoders"].as_array() else {
+        return matches!(
+            config["type"].as_str(),
+            Some("WordPiece" | "Metaspace" | "CTC" | "ByteFallback")
+        );
+    };
+    let marker = json!({"type": "Replace", "pattern": {"String": "▁"}, "content": " "});
+    let strip = json!({"type": "Strip", "content": " ", "start": 1, "stop": 0});
+    let steps = steps.strip_prefix(&[marker]).unwrap_or(steps);
+    let steps = steps.strip_suffix(&[strip]).unwrap_or(steps);
+    matches!(steps, [bytes, fuse] if bytes["type"] == "ByteFallback" && fuse["type"] == "Fuse")
 }
 
 fn decode_at(
     tokenizer: &dyn TokenizerTrait,
-    previous: Option<&FirstToken>,
+    window: &[u32],
     id: u32,
     skip_special_tokens: bool,
-) -> Result<String, String> {
-    let decode = |ids: &[u32]| {
-        tokenizer
-            .decode(ids, skip_special_tokens)
-            .map_err(|error| error.to_string())
-    };
-    if let Some(prefix) = previous {
-        let mut pair = decode(&[prefix.id, id])?;
-        if pair.starts_with(&prefix.text) {
-            pair.drain(..prefix.text.len());
-            return Ok(pair);
-        }
+) -> anyhow::Result<String> {
+    if window.is_empty() {
+        return tokenizer.decode(&[id], skip_special_tokens);
     }
-    decode(&[id])
+    // A rewrite can cross the emitted prefix. Only the incremental step knows
+    // which remainder the reader sees after that prefix.
+    let mut ids = window.to_vec();
+    let mut prefix = tokenizer.decode(window, skip_special_tokens)?;
+    let mut prefix_index = ids.len();
+    if let Some(text) = tokenizer.decode_step(
+        id,
+        &mut ids,
+        &mut prefix,
+        &mut prefix_index,
+        skip_special_tokens,
+    )? {
+        return Ok(text);
+    }
+    Ok(tokenizer
+        .finish_decode(
+            &mut ids,
+            &mut prefix,
+            &mut prefix_index,
+            skip_special_tokens,
+        )?
+        .into_text())
 }
 
-struct ScoreDecoder<'a> {
-    sequence: &'a Sequence,
-    first: Option<FirstToken>,
+struct ScoreDecoder {
+    sequence: Sequence,
+    byte_level: bool,
+    context: Vec<u32>,
+    windows: Vec<Range<usize>>,
+    skipped: HashSet<u32>,
     fragments: HashMap<u32, Option<Vec<u8>>>,
 }
 
@@ -1213,35 +1408,101 @@ enum ScoredToken<'a> {
     Alternative(u32),
 }
 
-impl ScoreDecoder<'_> {
+impl ScoreDecoder {
+    async fn prepare_windows(mut self, ids: &[u32]) -> Result<Option<Self>, String> {
+        use std::panic::resume_unwind;
+
+        use tokio_util::task::AbortOnDropHandle;
+
+        // Replaying one previous and one pending UTF-8 character per position
+        // is linear. A longer hold needs a decoder that can forget earlier pieces.
+        let budget = self.windows.len().saturating_mul(2 * char::MAX.len_utf8());
+        if self
+            .windows
+            .iter()
+            .zip(ids)
+            .filter(|&(_, id)| !self.skipped.contains(id))
+            .try_fold(budget, |left, (window, _)| left.checked_sub(window.len()))
+            .is_some()
+        {
+            return Ok(Some(self));
+        }
+
+        // Asking for the decoder chain can load a deferred tokenizer model.
+        let task = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+            let tokenizer = self.sequence.tokenizer();
+            if !needs_only_previous_piece(tokenizer.as_ref()) {
+                return None;
+            }
+            for window in &mut self.windows {
+                if window.len() <= 1 {
+                    continue;
+                }
+                let first = window.start;
+                window.start = window.end - 1;
+                // Keep the lead byte with its continuations, even for literal U+FFFD.
+                while tokenizer.uses_byte_fallback()
+                    && window.start > first
+                    && window.len() < char::MAX.len_utf8()
+                {
+                    let piece = tokenizer.id_to_token(self.context[window.start]);
+                    if !matches!(piece.as_deref().and_then(fallback_byte), Some(0x80..=0xbf)) {
+                        break;
+                    }
+                    window.start -= 1;
+                }
+            }
+            Some(self)
+        }));
+        task.await.map_err(|error| match error.try_into_panic() {
+            Ok(payload) => resume_unwind(payload),
+            Err(error) => format!("Failed to prepare logprob decoder windows: {error}"),
+        })
+    }
+
     fn bytes_at(
         &mut self,
         index: usize,
         source: ScoredToken<'_>,
     ) -> Result<Option<Vec<u8>>, String> {
-        let (id, kind, skip) = match source {
+        let (id, kind) = match source {
             ScoredToken::Sampled { ids, .. } => {
-                (ids[0], "scored", self.sequence.skip_special_tokens())
+                if self.skipped.contains(&ids[0]) {
+                    return Ok(Some(Vec::new()));
+                }
+                (ids[0], "scored")
             }
             ScoredToken::Alternative(id) => {
                 if let Some(bytes) = self.fragments.get(&id) {
                     return Ok(bytes.clone());
                 }
-                (id, "alternative", false)
+                (id, "alternative")
             }
         };
 
         let tokenizer = self.sequence.tokenizer().as_ref();
-        let previous = self.first.as_ref().filter(|prefix| prefix.index < index);
-        let token = decode_at(tokenizer, previous, id, skip)
+        let skip = self.sequence.skip_special_tokens();
+        let window = self
+            .windows
+            .get(index)
+            .map_or(&[][..], |range| &self.context[range.clone()]);
+        let mut token = decode_at(tokenizer, window, id, skip)
             .map_err(|error| format!("Failed to decode {kind} token {id}: {error}"))?;
-        if matches!(source, ScoredToken::Alternative(_))
-            && token.is_empty()
-            && tokenizer.id_to_token(id).is_none()
-        {
-            return Err(format!("Unknown alternative token {id}"));
+        if matches!(source, ScoredToken::Alternative(_)) && token.is_empty() {
+            if tokenizer.id_to_token(id).is_none() {
+                return Err(format!("Unknown alternative token {id}"));
+            }
+            if skip
+                && tokenizer
+                    .decode(&[id], true)
+                    .map_err(|error| error.to_string())?
+                    .is_empty()
+            {
+                token =
+                    decode_at(tokenizer, window, id, false).map_err(|error| error.to_string())?;
+            }
         }
-        if let Some(bytes) = vocabulary_bytes(tokenizer, id, &token) {
+        if let Some(bytes) = vocabulary_bytes(tokenizer, window, id, &token, self.byte_level) {
             return Ok(Some(bytes));
         }
 
@@ -1250,7 +1511,7 @@ impl ScoreDecoder<'_> {
         let bytes = match source {
             ScoredToken::Sampled { ids, text, start } => {
                 let known = self.fragments.get(&id).and_then(Option::as_deref);
-                sampled_rank(self.sequence, ids, &token, text, start, known)
+                sampled_rank(&self.sequence, ids, &token, text, start, known)
             }
             ScoredToken::Alternative(_) => complete_rank(tokenizer, id, &token),
         };
@@ -1302,35 +1563,78 @@ fn answer_spans(events: &Events<'_>) -> Vec<Range<usize>> {
 /// Decode the same IDs in sequence before stop filtering, up to the last visible byte.
 async fn token_boundaries(
     ids: &[u32],
-    sequence: &mut Sequence,
+    mut sequence: Sequence,
+    spans: &[Range<usize>],
     last_byte: usize,
-) -> Result<(String, Vec<usize>, Option<FirstToken>), String> {
+) -> Result<(String, Vec<usize>, ScoreDecoder), String> {
+    let byte_level = is_byte_level(sequence.tokenizer().as_ref());
     let mut text = String::with_capacity(last_byte);
     let mut ends = Vec::with_capacity(ids.len() + 1);
-    let mut first = None;
+    let mut windows = Vec::new();
+    let mut context = Vec::new();
+    let mut start = 0;
+    let mut skipped = HashSet::new();
+    let mut visible = spans.iter().peekable();
+    let mut group_start = 0;
     ends.push(0);
     in_chunks(ids.len(), |chunk| {
         for index in chunk {
             let id = ids[index];
-            sequence
+            if start < context.len() {
+                windows.resize(index, 0..0);
+                windows.push(start..context.len());
+            }
+            let rewrites = sequence.prefix_mismatches();
+            let emitted = sequence
                 .append_token_into(id, &mut text)
                 .map_err(|error| format!("Failed to decode scored token {id}: {error}"))?;
-            if first.is_none() && !sequence.token_ids().is_empty() {
-                first = Some(FirstToken {
-                    index,
-                    id,
-                    text: decode_at(
-                        sequence.tokenizer().as_ref(),
-                        None,
-                        id,
-                        sequence.skip_special_tokens(),
-                    )?,
-                });
-            }
             ends.push(text.len());
             if text.len() >= last_byte {
                 return Ok::<_, String>(true);
             }
+            if emitted {
+                while visible.next_if(|span| span.end <= ends[index]).is_some() {}
+                if visible.peek().is_some_and(|span| text.len() <= span.start) {
+                    windows[group_start..].fill(0..0);
+                }
+                group_start = windows.len();
+            }
+            if byte_level {
+                continue;
+            }
+            let retained = sequence.token_ids();
+            if retained.is_empty() {
+                if !emitted && sequence.tokenizer().uses_byte_fallback() {
+                    skipped.insert(id);
+                }
+                continue;
+            }
+            if emitted || sequence.prefix_mismatches() != rewrites {
+                // A rewrite can drain the window even when its remainder
+                // is empty. Share the retained IDs across the next holds.
+                start = context.len();
+                context.extend(retained.iter().copied().filter(|id| !skipped.contains(id)));
+                continue;
+            }
+            if skipped.contains(&id) {
+                continue;
+            }
+            // An empty first WordPiece or Metaspace token still takes a
+            // position. A skipped special leaves even a fresh window empty.
+            let tokenizer = sequence.tokenizer().as_ref();
+            let mut single = Vec::new();
+            let step = tokenizer.decode_step(
+                id,
+                &mut single,
+                &mut String::new(),
+                &mut 0,
+                sequence.skip_special_tokens(),
+            );
+            if matches!(step, Ok(None)) && single.is_empty() {
+                skipped.insert(id);
+                continue;
+            }
+            context.push(id);
         }
         Ok(false)
     })
@@ -1344,7 +1648,15 @@ async fn token_boundaries(
             *end = text.len();
         }
     }
-    Ok((text, ends, first))
+    let decoder = ScoreDecoder {
+        sequence,
+        byte_level,
+        context,
+        windows,
+        skipped,
+        fragments: HashMap::new(),
+    };
+    Ok((text, ends, decoder))
 }
 
 fn decode_for_alignment(sequence: &Sequence, ids: &[u32]) -> Option<String> {
@@ -1360,31 +1672,67 @@ fn decode_for_alignment(sequence: &Sequence, ids: &[u32]) -> Option<String> {
     }
 }
 
+fn fallback_byte(piece: &str) -> Option<u8> {
+    let hex = piece.strip_prefix("<0x")?.strip_suffix('>')?;
+    if hex.len() != 2 {
+        return None;
+    }
+    u8::from_str_radix(hex, 16).ok()
+}
+
 /// A partial character's display string has already lost its bytes. Recover
 /// them from the byte fallback or ByteLevel spelling, never from U+FFFD.
-fn vocabulary_bytes(tokenizer: &dyn TokenizerTrait, id: u32, decoded: &str) -> Option<Vec<u8>> {
-    if !decoded.contains(char::REPLACEMENT_CHARACTER) {
+fn vocabulary_bytes(
+    tokenizer: &dyn TokenizerTrait,
+    window: &[u32],
+    id: u32,
+    decoded: &str,
+    byte_level: bool,
+) -> Option<Vec<u8>> {
+    let lossy = decoded.contains(char::REPLACEMENT_CHARACTER);
+    if tokenizer.uses_byte_fallback() {
+        let piece = tokenizer.id_to_token(id)?;
+        if let Some(byte) = fallback_byte(&piece) {
+            // A broken run masks even ASCII. After a complete run, only
+            // a text rewrite can turn an ASCII byte into U+FFFD.
+            if lossy && byte.is_ascii() {
+                let mut run: Vec<_> = window
+                    .iter()
+                    .rev()
+                    .map_while(|&id| fallback_byte(&tokenizer.id_to_token(id)?))
+                    .collect();
+                run.reverse();
+                if std::str::from_utf8(&run).is_ok() {
+                    return Some(decoded.as_bytes().to_vec());
+                }
+            }
+            if lossy
+                || (!byte.is_ascii()
+                    && (decoded.is_empty() || decoded.as_bytes().last() == Some(&byte)))
+            {
+                return Some(vec![byte]);
+            }
+        }
+        return Some(decoded.as_bytes().to_vec());
+    }
+    if !lossy {
         return Some(decoded.as_bytes().to_vec());
     }
     let piece = tokenizer.id_to_token(id)?;
-    if piece.contains(char::REPLACEMENT_CHARACTER) {
+    if !byte_level {
         return Some(decoded.as_bytes().to_vec());
     }
-    let bytes = if tokenizer.uses_byte_fallback() {
-        let hex = piece.strip_prefix("<0x")?.strip_suffix('>')?;
-        vec![u8::from_str_radix(hex, 16).ok()?]
-    } else {
-        piece
-            .chars()
-            .map(|ch| match u32::from(ch) {
-                n @ (0x21..=0x7e | 0xa1..=0xac | 0xae..=0xff) => Some(n as u8),
-                n @ 0x100..=0x120 => Some((n - 0x100) as u8),
-                n @ 0x121..=0x142 => Some((n - 0x121 + 0x7f) as u8),
-                0x143 => Some(0xad),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()?
-    };
+    let bytes = piece
+        .chars()
+        .map(|ch| match u32::from(ch) {
+            n @ (0x21..=0x7e | 0xa1..=0xac | 0xae..=0xff) => Some(n as u8),
+            n @ 0x100..=0x120 => Some((n - 0x100) as u8),
+            n @ 0x121..=0x142 => Some((n - 0x121 + 0x7f) as u8),
+            0x143 => Some(0xad),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_else(|| piece.into_bytes());
     (String::from_utf8_lossy(&bytes) == decoded).then_some(bytes)
 }
 
@@ -1516,89 +1864,72 @@ fn sampled_rank(
     Some(bytes.to_vec())
 }
 
-/// One emission can finish several tokens, or just a prefix at the end of
-/// input. Check each token's bytes, including the one that finished the run.
-fn split_emission(
-    ids: &[u32],
-    text: &str,
-    ends: &mut [usize],
-    group: Range<usize>,
-    decoder: &mut ScoreDecoder<'_>,
-) -> Result<bool, String> {
-    let mut start = ends[group.start];
-    let end = ends[group.end];
-    for index in group.clone() {
-        if start == end {
-            ends[index + 1..=group.end].fill(end);
-            break;
-        }
-        let sampled = ScoredToken::Sampled {
-            ids: &ids[index..group.end],
-            text: &text[..end],
-            start,
-        };
-        let Some(bytes) = decoder.bytes_at(index, sampled)? else {
-            return Ok(false);
-        };
-        if !text.as_bytes()[start..end].starts_with(&bytes) {
-            return Ok(false);
-        }
-        start += bytes.len();
-        ends[index + 1] = start;
-    }
-    Ok(start == end)
-}
-
-fn visible_positions(
+/// One emission can finish several tokens, or only a prefix of one at the
+/// end of input. Split it in token-sized steps so even a long hold yields.
+async fn visible_positions(
     ids: &[u32],
     text: &str,
     ends: &mut [usize],
     spans: &[Range<usize>],
-    decoder: &mut ScoreDecoder<'_>,
+    decoder: &mut ScoreDecoder,
 ) -> Result<Option<Vec<usize>>, String> {
     let mut visible = spans.iter().peekable();
     let mut positions = Vec::new();
-    let mut pending = 0;
-    for index in 0..ends.len() - 1 {
-        let (start, end) = (ends[index], ends[index + 1]);
-        if end == start {
-            continue;
-        }
-        let group = pending..index + 1;
-        pending = group.end;
-        while visible.next_if(|span| span.end <= start).is_some() {}
-        let Some(span) = visible.peek() else {
-            break;
-        };
-        if end <= span.start {
-            continue;
-        }
-        if (group.len() > 1
-            || group.end == ends.len() - 1
-            || text[start..end].contains(char::REPLACEMENT_CHARACTER))
-            && !split_emission(ids, text, ends, group.clone(), decoder)?
-        {
-            return Ok(None);
-        }
-        for position in group {
-            let (from, to) = (ends[position], ends[position + 1]);
-            if from == to {
-                continue;
-            }
-            while visible.next_if(|span| span.end <= from).is_some() {}
+    let mut group_end = 0;
+    let mut byte_end = 0;
+    let mut split = false;
+    let incomplete = in_chunks(ends.len() - 1, |chunk| {
+        for index in chunk {
+            let start = ends[index];
+            while visible.next_if(|span| span.end <= start).is_some() {}
             let Some(span) = visible.peek() else {
                 break;
             };
-            if to <= span.start {
+            if index == group_end {
+                let Some(held) = ends[index + 1..].iter().position(|&end| end > start) else {
+                    return Ok::<_, String>(true);
+                };
+                group_end = index + held + 1;
+                byte_end = ends[group_end];
+                split = byte_end > span.start
+                    && (held > 0
+                        || group_end == ends.len() - 1
+                        || text[start..byte_end].contains(char::REPLACEMENT_CHARACTER));
+            }
+            if split {
+                let mut end = start;
+                if start < byte_end {
+                    let sampled = ScoredToken::Sampled {
+                        ids: &ids[index..group_end],
+                        text: &text[..byte_end],
+                        start,
+                    };
+                    let Some(bytes) = decoder.bytes_at(index, sampled)? else {
+                        return Ok(true);
+                    };
+                    if !text.as_bytes()[start..byte_end].starts_with(&bytes) {
+                        return Ok(true);
+                    }
+                    end += bytes.len();
+                }
+                if index + 1 == group_end && end != byte_end {
+                    return Ok(true);
+                }
+                ends[index + 1] = end;
+            }
+            let end = ends[index + 1];
+            if start == end || end <= span.start {
                 continue;
             }
-            if from < span.start || to > span.end {
-                return Ok(None);
+            if start < span.start || end > span.end {
+                return Ok(true);
             }
-            positions.push(position);
+            positions.push(index);
         }
-    }
-    Ok(Some(positions))
+        Ok(false)
+    })
+    .await?;
+    Ok((!incomplete).then_some(positions))
 }
 
 /// The assistant's tool calls as output items, in their order; a call to a
