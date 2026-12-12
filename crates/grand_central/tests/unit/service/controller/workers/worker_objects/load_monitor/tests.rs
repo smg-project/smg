@@ -873,7 +873,7 @@ async fn clear_readings_belong_to_one_policy_generation_and_worker_incarnation()
             priority: 1,
             ..facts(B)
         });
-        assert_eq!(replica.overloaded(B), expected.1);
+        assert!(!replica.overloaded(B), "a relabel restores no veto");
         replica.push(B, 0);
         assert_eq!(published(), expected);
         replica.push(A, 0);
@@ -1003,15 +1003,15 @@ async fn a_leader_keeps_vetoes_only_for_workers_it_can_judge() {
     let local = Reachability::Gateway(GatewayId(1));
     let on = Config::DEFAULT_WORKER_OVERLOAD;
     let off = OverloadThresholds::default();
-    for (reach, defaults, next_defaults, keep, inherit) in [
-        (any, on, on, true, true),
-        (any, on, off, true, false),
-        (any, off, on, false, true),
-        (any, off, off, false, false),
-        (local, on, on, false, false),
-        (local, on, off, false, false),
-        (local, off, on, false, false),
-        (local, off, off, false, false),
+    for (reach, defaults, next_defaults, inherit) in [
+        (any, on, on, true),
+        (any, on, off, false),
+        (any, off, on, true),
+        (any, off, off, false),
+        (local, on, on, false),
+        (local, on, off, false),
+        (local, off, on, false),
+        (local, off, off, false),
     ] {
         let mut leader = Replica::stating(defaults);
         let mut standby = Replica::stating(next_defaults);
@@ -1035,6 +1035,7 @@ async fn a_leader_keeps_vetoes_only_for_workers_it_can_judge() {
             priority: 1,
             ..facts(A)
         });
+        let keep = reach == any && defaults == on;
         let row = &holder.checkpoint(&leader.store).rows[0];
         assert_eq!(
             (leader.overloaded(A), row.overloaded),
@@ -1060,7 +1061,7 @@ async fn a_leader_keeps_vetoes_only_for_workers_it_can_judge() {
         assert!(follower.follow_at(&standby.store, entry.at, epoch, change, row));
         assert!(guard.landed());
         drop(guard);
-        assert!(standby.overloaded(A), "the standby follows the first entry");
+        assert!(!standby.overloaded(A), "a standby's object takes no veto");
 
         standby.engine.late.store(100, SeqCst);
         standby.store.set_term(3);
@@ -1072,7 +1073,7 @@ async fn a_leader_keeps_vetoes_only_for_workers_it_can_judge() {
         let promoted = follower.checkpoint(&standby.store);
         assert_eq!(
             (standby.overloaded(A), promoted.rows[0].overloaded),
-            (inherit, inherit),
+            (false, inherit),
             "{reach:?} with defaults {defaults:?} then {next_defaults:?}"
         );
         assert_eq!(promoted.at.seq, taken.seq + u64::from(!inherit));
@@ -1109,7 +1110,7 @@ async fn a_take_after_a_short_follow_clears_an_inherited_veto() {
     next.role.send_replace(None);
     let holder = next.workers.holder();
     assert!(holder.restore_from(&next.store, cut));
-    assert!(next.overloaded(A));
+    assert!(holder.checkpoint(&next.store).rows[0].overloaded);
     next.store.set_term(3);
     let taken = next.log.head();
     next.writes.mark_unchanged();
@@ -1142,10 +1143,7 @@ async fn a_new_term_needs_its_own_two_clear_readings() {
                 priority: 1,
                 ..facts(A)
             });
-            assert!(
-                replica.overloaded(A),
-                "the first clear belonged to the old term"
-            );
+            assert!(!replica.overloaded(A), "a relabel restores no veto");
         }
         let start = replica.log.head();
         replica.push(A, 0);
@@ -1159,7 +1157,7 @@ async fn a_new_term_needs_its_own_two_clear_readings() {
 
 #[tokio::test(start_paused = true)]
 async fn only_a_clear_in_the_new_term_overrides_an_inherited_veto() {
-    for (early_clear, local) in [(false, true), (true, false)] {
+    for early_clear in [false, true] {
         let mut replica = Replica::new();
         replica.register(facts(A));
         replica.role.send_replace(Some(1));
@@ -1176,7 +1174,7 @@ async fn only_a_clear_in_the_new_term_overrides_an_inherited_veto() {
         }
         replica.poll_queue(Some(0)).await;
         assert_eq!(replica.polls(), polls, "only the queued push was published");
-        assert_eq!(replica.overloaded(A), local, "early clear: {early_clear}");
+        assert!(!replica.overloaded(A), "early clear: {early_clear}");
         assert_eq!(replica.log.head(), taken);
         let holder = replica.workers.holder();
         assert!(holder.checkpoint(&replica.store).rows[0].overloaded);
@@ -1201,17 +1199,12 @@ async fn a_standby_keeps_published_health_when_the_snapshot_changes_overload_def
         let at = cut.at;
         let holder = standby.workers.holder();
         assert!(holder.restore_from(&standby.store, cut));
-        assert_eq!(standby.overloaded(A), veto);
         for on in [false, true] {
             assert_eq!(
                 holder.state_overload_switch(&standby.store, on, &|| false),
                 1
             );
-            assert_eq!(standby.overloaded(A), veto, "defaults on: {on}");
-            assert_eq!(
-                holder.registry().overloaded_worker_count("m"),
-                usize::from(veto)
-            );
+            assert!(!standby.overloaded(A), "defaults on: {on}");
             assert_eq!(holder.checkpoint(&standby.store).rows[0].overloaded, veto);
             assert_eq!(standby.log.head(), at);
         }
@@ -1263,7 +1256,7 @@ async fn a_drain_keeps_the_published_veto_after_one_clear_reading() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_standby_keeps_a_followed_veto_until_its_own_first_report() {
+async fn a_followed_veto_stays_on_the_row_until_the_new_leaders_two_clear_readings() {
     let (mut leader, mut standby) = (Replica::new(), Replica::new());
     leader.store.set_term(2);
     leader.register(facts(A));
@@ -1286,7 +1279,8 @@ async fn a_standby_keeps_a_followed_veto_until_its_own_first_report() {
     assert!(holder.follow_at(&standby.store, entry.at, epoch, change, row));
     assert!(guard.landed());
     drop(guard);
-    assert!(standby.overloaded(A));
+    assert!(!standby.overloaded(A));
+    assert!(holder.checkpoint(&standby.store).rows[0].overloaded);
     assert_eq!(standby.polls(), 0);
     let mut replay = Vec::new();
     standby
@@ -1301,7 +1295,6 @@ async fn a_standby_keeps_a_followed_veto_until_its_own_first_report() {
     time::timeout(EVERY, standby.engine.asked.notified())
         .await
         .expect("the first poll started");
-    assert!(standby.overloaded(A), "the first poll has not answered");
     standby.poll_queue(Some(0)).await;
     assert!(!standby.overloaded(A), "the new leader can use the worker");
     assert!(holder.checkpoint(&standby.store).rows[0].overloaded);
@@ -1309,6 +1302,31 @@ async fn a_standby_keeps_a_followed_veto_until_its_own_first_report() {
     assert!(!holder.checkpoint(&standby.store).rows[0].overloaded);
     assert!(standby.stopped().await);
     assert!(leader.stopped().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_veto_pushed_ahead_of_a_policy_rebuild_ends_with_the_thresholds_that_raised_it() {
+    let mut replica = Replica::stating(OverloadThresholds {
+        waiting_requests: Some(4),
+        token_usage: None,
+    });
+    let mut worker = facts(A);
+    worker.overload.kv_usage_permille = Some(900);
+    replica.register(worker);
+    replica.role.send_replace(Some(1));
+    replica.poll_queue(Some(0)).await;
+    replica.apply_policy();
+    // Judged under the new generation by the old object's default.
+    replica.push(A, 9);
+    let holder = replica.workers.holder();
+    assert!(holder.checkpoint(&replica.store).rows[0].overloaded);
+    assert_eq!(
+        holder.state_overload_switch(&replica.store, false, &|| true),
+        1
+    );
+    assert!(!replica.overloaded(A));
+    assert!(!holder.checkpoint(&replica.store).rows[0].overloaded);
+    assert!(replica.stopped().await);
 }
 
 /// Lets the replica's tasks run until `holds`, a millisecond of the

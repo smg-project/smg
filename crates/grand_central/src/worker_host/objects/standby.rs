@@ -13,7 +13,7 @@
 //!   keep the admission instant of a standing entry for that row id. A
 //!   restore uses the cut's `admitted_at`.
 //! - For accepted rows, status events and cuts, the holder copies the
-//!   status and veto to each matching object in the same turn. A replacement
+//!   table's status to each matching object in the same turn. A replacement
 //!   can inherit a status changed by a probe from an ended term. A refused
 //!   tell can also copy status back ([`mod@super::status`]).
 //! - A restore updates the store and objects in one turn so other turns
@@ -110,7 +110,7 @@ impl<G: Generation> Objects<G> {
                 }
                 if landed {
                     // The row's status is the leader's word too.
-                    self.copy_status_dated(store, row.id, Since::follow, true);
+                    self.copy_status(store, row.id);
                 }
                 landed
             }
@@ -128,7 +128,7 @@ impl<G: Generation> Objects<G> {
                 let models = store.journals().then(|| self.served_by(id)).flatten();
                 let landed = store.status_followed(at, epoch, id, from, (to, overloaded), models);
                 if landed {
-                    self.copy_status_dated(store, id, Since::follow, true);
+                    self.copy_status(store, id);
                 }
                 landed
             }
@@ -193,8 +193,8 @@ impl<G: Generation> Objects<G> {
     /// In the caller's turn, pass `door` the dropped rows as their objects
     /// state them ([`Self::dropped_by`]). [`Self::reconcile`] visits cut rows
     /// in order and ends dropped objects. `old` governs replacement of
-    /// another row at the same address. The holder reads status and veto
-    /// from the table only at the object's revision.
+    /// another row at the same address. Only status at the object's revision
+    /// is read back from the table.
     fn laid_whole(
         &self,
         store: &MemoryStore,
@@ -219,7 +219,7 @@ impl<G: Generation> Objects<G> {
         // A cut's statuses are told ones, as a status event's is. A cut
         // tells no move its rows missed: each status stands from this lay.
         for row in rows {
-            self.copy_status_dated(store, row.id, Since::anew, true);
+            self.copy_status_dated(store, row.id, Since::anew);
         }
         true
     }

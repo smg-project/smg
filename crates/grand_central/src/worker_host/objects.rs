@@ -767,8 +767,8 @@ impl<G: Generation> Objects<G> {
     /// defaults records it and lays nothing, as does the same value again.
     /// Returns how many objects were laid again. Where it moved, each engine's
     /// row that names none for a signal the defaults state is laid again from
-    /// its row read back. A follower restores the published veto. A leader
-    /// withdraws it if no threshold remains. Each lay's status is
+    /// its row read back, in its object's place, with no overload verdict (its
+    /// own threshold's too) until the next load report. Each lay's status is
     /// settled as after [`Self::upsert`]: `leads`, asked in the turn under the
     /// object's lock and again under the store's, must take none of the three
     /// (no read, write or status call of the holder). Where it holds the table
@@ -1186,20 +1186,15 @@ impl<G: Generation> Objects<G> {
         })
     }
 
-    /// Read both values under the object's mutation lock. Another write
-    /// can land between applying a watch event and taking that lock.
-    fn table_health(
-        &self,
-        store: &MemoryStore,
-        standing: RowRevision,
-        object: &Arc<dyn Worker>,
-        follow_overload: bool,
-    ) -> Option<ObjectStatus> {
-        let (state, overloaded) = store.told_health(standing.row, standing.revision)?;
-        if follow_overload {
-            self.registry.set_worker_overloaded(object, overloaded);
-        }
-        Some(status(state))
+    /// The status the table holds for the row an object was built from,
+    /// where the row is still at that revision
+    /// ([`MemoryStore::told_status`]); no row is copied. Read under the
+    /// object's mutation lock, so of two such reads the later one's status
+    /// stays on the object.
+    fn table_status(store: &MemoryStore, standing: RowRevision) -> Option<ObjectStatus> {
+        store
+            .told_status(standing.row, standing.revision)
+            .map(status)
     }
 
     /// Copy the row's told status onto its object under the lock the
@@ -1207,20 +1202,14 @@ impl<G: Generation> Objects<G> {
     /// that row at its current revision. The registry writes the status and
     /// tells it. Dated as a move ([`Since::follow`]).
     fn copy_status(&self, store: &MemoryStore, row: WorkerId) {
-        self.copy_status_dated(store, row, Since::follow, false);
+        self.copy_status_dated(store, row, Since::follow);
     }
 
     /// [`Self::copy_status`], with how the status is dated after the
     /// write: [`Since::follow`] for one told status, [`Since::anew`] for a
-    /// row of a cut laid whole. Only a follower copies the published veto.
+    /// row of a cut laid whole.
     #[inline(never)]
-    fn copy_status_dated(
-        &self,
-        store: &MemoryStore,
-        row: WorkerId,
-        dating: Dating,
-        follow_overload: bool,
-    ) {
+    fn copy_status_dated(&self, store: &MemoryStore, row: WorkerId, dating: Dating) {
         let Some(id) = self.object(row) else {
             return;
         };
@@ -1231,7 +1220,10 @@ impl<G: Generation> Objects<G> {
         let write = |object: &Arc<dyn Worker>| {
             let next = self
                 .standing_of(&id, object)
-                .and_then(|standing| self.table_health(store, standing, object, follow_overload));
+                .and_then(|standing| Self::table_status(store, standing));
+            // The registry writes it, as it writes the adapter's: one
+            // status event to its subscribers, and what goes with a
+            // promotion. A status that stands writes nothing.
             ((), next)
         };
         let revision = object.revision();
@@ -1567,14 +1559,14 @@ impl<G: Generation> Objects<G> {
         // probes anew and reads pending unless such a mark stands.
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
-        // A gateway without local thresholds follows the row's veto. A
-        // controller may have a newer verdict on the old handle. Wait out
+        // A controller may have a newer verdict on the old handle. Wait out
         // that write and mark the fresh runtime so the registry transfers
-        // its count without lowering the flag during the swap.
-        let keep_veto = self.overload_defaults.is_none() && row.overloaded;
+        // its count without lowering the flag during the swap. A verdict
+        // stands only on the thresholds that made it.
         #[cfg(feature = "controller")]
-        let keep_veto = keep_veto || self.judges_overload(object.as_ref());
-        if let Some(old) = standing.as_ref().filter(|_| keep_veto) {
+        if let Some(old) = standing.as_ref().filter(|old| {
+            self.judges_overload(object.as_ref()) && same_thresholds(&old.object, &object)
+        }) {
             let previous = &old.object;
             let carry = |worker: &Arc<dyn Worker>| {
                 if Arc::ptr_eq(worker, previous) && worker.is_overloaded() {
@@ -1626,6 +1618,11 @@ impl<G: Generation> Objects<G> {
         };
         self.held.write().replace(row.id, Some((id, laid)));
     }
+}
+
+/// Whether two objects judge overload by the same thresholds.
+fn same_thresholds(one: &Arc<dyn Worker>, other: &Arc<dyn Worker>) -> bool {
+    one.metadata().overload == other.metadata().overload
 }
 
 /// A removal of row `id`: `told`, the store's write, then `behind` where it

@@ -1,7 +1,8 @@
 //! Control calls and [`ReplicaMembershipWriter`] share one turn. Each write answers with its
 //! watch event. Waiting calls can refresh health. A ranked reply covers all its writes at
 //! one final position. A call that wrote nothing reports the current position. A watcher
-//! past the reported position has seen all the call's writes.
+//! past the reported position has seen the call's own row or status entry; an overload
+//! clear the call's rebuild journals can land after it.
 //!
 //! A registered row is pending. One whose checks are off is sent the store's connect signal at
 //! once: the registrant says "do not check", never "healthy", and says it of its own registration

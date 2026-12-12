@@ -16,20 +16,15 @@ use smg_worker::{
     load::inflight::WorkerLoadGuard,
     registry::{event::WorkerEvent as RegistryEvent, WorkerRegistry},
 };
-use tokio::time;
 use tokio_stream::StreamExt as _;
 
 use super::{WatchPositionLost, Watcher, Wrote};
 use crate::{
-    document::{AppliedSpec, OverloadSpec, PolicySpec},
-    engine::{
-        view::{fingerprint, WorkerId},
-        InProcess, PlaceRequest, PublishedList, ShedReason, Unplaced, WorkerLists,
-    },
+    engine::view::{fingerprint, WorkerId},
     service::{
         client::{
             tests::{key_of, poll, Peer},
-            DecisionUnavailable, Link,
+            Link,
         },
         controller::workers::worker_wire,
         proto::{self, gateway_frame, gateway_veto, worker_event::Event},
@@ -853,7 +848,7 @@ async fn lifting(says: bool) -> (Told, Watcher<Members>, Peer, [WorkerId; 2]) {
         id
     });
     let watcher = watching(&told, 8);
-    let mut peer = Peer::new(2);
+    let mut peer = Peer::new(1);
     peer.read_hello().await;
     if says {
         peer.link.say_breaker_vetoes();
@@ -864,153 +859,6 @@ async fn lifting(says: bool) -> (Told, Watcher<Members>, Peer, [WorkerId; 2]) {
 /// The object the watcher holds for `row`.
 fn object_of(watcher: &Watcher<Members>, row: WorkerId) -> Arc<dyn Worker> {
     watcher.objects().object_of(row).expect("the row's object")
-}
-
-fn ready_with(watcher: &mut Watcher<Members>, row: WorkerId, health: u32) {
-    let ready = proto::WorkerStatus::Ready as i32;
-    let status = Event::Status(proto::StatusChanged {
-        worker_id: row.0,
-        old: ready,
-        new: ready,
-        health,
-    });
-    let seq = watcher.at().expect("a snapshot").seq + 1;
-    let event = worker_wire::event(status, seq, watcher.store().epoch() + 1, TERM);
-    watcher
-        .take(&event, time::Instant::now().into_std())
-        .expect("a status");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_watched_relabel_keeps_the_veto_until_the_row_clears_it() {
-    let veto = proto::HealthFlag::Healthy as u32 | proto::HealthFlag::Overloaded as u32;
-    for (model, keep) in [("m", true), ("n", true), ("m", false), ("n", false)] {
-        let (told, mut watcher, _, [id, _]) = lifting(false).await;
-        ready_with(&mut watcher, id, veto);
-        let registry = Arc::clone(watcher.objects().registry());
-        let before = registry.overload_edges();
-        let old = object_of(&watcher, id);
-        assert!(old.is_overloaded());
-        let mut row = told.row(id);
-        row.revision += 1;
-        row.facts.priority += 1;
-        row.facts.models = vec![model.to_owned()];
-        row.overloaded = keep;
-        let event = worker_wire::event(
-            worker_wire::relabelled(&row),
-            watcher.at().expect("the veto").seq + 1,
-            watcher.store().epoch() + 1,
-            TERM,
-        );
-        watcher
-            .take(&event, time::Instant::now().into_std())
-            .expect("a relabel");
-        let new = object_of(&watcher, id);
-        assert!(!Arc::ptr_eq(&new, &old));
-        assert_eq!(new.is_overloaded(), keep);
-        assert_eq!(registry.overload_edges() - before, u64::from(!keep));
-        for name in ["m", "n"] {
-            assert_eq!(
-                registry.overloaded_worker_count(name),
-                usize::from(keep && model == name)
-            );
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_snapshot_restores_a_veto_and_an_older_controllers_status_leaves_none() {
-    let (told, mut watcher, _, [first, second]) = lifting(false).await;
-    let worker = object_of(&watcher, first);
-    assert!(!worker.is_overloaded());
-    let now = time::Instant::now().into_std();
-    let mut floor = watcher.at().expect("the first snapshot");
-    floor.seq += 1;
-    let again = worker_wire::start_again(floor);
-    assert_eq!(watcher.take(&again, now), Err(WatchPositionLost::Required));
-    assert_eq!(watcher.request().resume_seq, 0);
-    let mut page = told.pages(8).remove(0);
-    page.seq = floor.seq;
-    page.membership_epoch += 1;
-    let Some(Event::Snapshot(snapshot)) = &mut page.event else {
-        panic!("the snapshot");
-    };
-    let row = snapshot
-        .workers
-        .iter_mut()
-        .find(|row| row.id == first.0)
-        .expect("the first row");
-    row.health |= proto::HealthFlag::Overloaded as u32;
-    watcher.take(&page, now).expect("the new snapshot");
-    assert!(worker.is_overloaded());
-    assert!(!object_of(&watcher, second).is_overloaded());
-    ready_with(&mut watcher, first, proto::HealthFlag::Healthy as u32);
-    assert!(!worker.is_overloaded());
-    assert!(Arc::ptr_eq(&worker, &object_of(&watcher, first)));
-}
-
-fn round_robin(shed_when_all_vetoed: bool) -> &'static InProcess {
-    let mut spec = PolicySpec::preset("round_robin").expect("a preset");
-    spec.generation = 1;
-    spec.bindings[0].overload = Some(OverloadSpec {
-        shed_when_all_vetoed,
-        ..OverloadSpec::default()
-    });
-    let spec = AppliedSpec::validate(&spec).expect("a valid profile");
-    Box::leak(Box::new(InProcess::new(spec)))
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_late_controller_leaves_its_overload_veto_in_force() {
-    let (_, mut watcher, peer, [first, second]) = lifting(false).await;
-    let workers = [first, second].map(|id| object_of(&watcher, id));
-    let list = PublishedList::new(workers.clone().into());
-    let engine = round_robin(true);
-    let request = PlaceRequest::of("m", WorkerLists::Single(list.lent()));
-    let veto = proto::HealthFlag::Healthy as u32 | proto::HealthFlag::Overloaded as u32;
-    ready_with(&mut watcher, first, veto);
-    for _ in 0..workers.len() {
-        let asked = engine
-            .place_asked(&peer.link, watcher.objects(), &request, WAIT)
-            .await;
-        assert!(matches!(
-            asked.unavailable(),
-            Some(DecisionUnavailable::Late)
-        ));
-        let placed = asked.place(&request).expect("one worker has room");
-        assert!(Arc::ptr_eq(&placed.worker, &workers[1]));
-    }
-
-    ready_with(&mut watcher, second, veto);
-    let asked = engine
-        .place_asked(&peer.link, watcher.objects(), &request, Duration::ZERO)
-        .await;
-    assert!(matches!(
-        asked.place(&request),
-        Err(Unplaced::Shed {
-            reason: ShedReason::Saturated,
-            emptied_by: "not-overloaded",
-            ..
-        })
-    ));
-    let steering = round_robin(false)
-        .place_asked(&peer.link, watcher.objects(), &request, Duration::ZERO)
-        .await;
-    assert!(
-        steering.place(&request).is_ok(),
-        "the profile allows a pick"
-    );
-
-    let healthy = proto::HealthFlag::Healthy as u32;
-    for (cleared, available) in [(first, 0), (second, 1)] {
-        ready_with(&mut watcher, cleared, healthy);
-        let asked = engine
-            .place_asked(&peer.link, watcher.objects(), &request, Duration::ZERO)
-            .await;
-        let placed = asked.place(&request).expect("the watch lifted one veto");
-        assert!(Arc::ptr_eq(&placed.worker, &workers[available]));
-        ready_with(&mut watcher, cleared, veto);
-    }
 }
 
 /// Fails the object the watcher holds for `row` until its breaker opens:
@@ -1054,7 +902,7 @@ fn veto_of(row: WorkerId, for_micros: u32) -> gateway_frame::Frame {
 
 /// The next frame the link said, inside the wait.
 async fn said(peer: &mut Peer) -> gateway_frame::Frame {
-    let next = time::timeout(WAIT, peer.reports.next()).await;
+    let next = tokio::time::timeout(WAIT, peer.reports.next()).await;
     let said = next.expect("a frame in time").expect("a frame");
     said.frame.expect("the frame's body")
 }
@@ -1294,4 +1142,22 @@ async fn a_lay_tells_the_link_the_key_of_each_row_that_enters_the_list_or_leaves
     let keys = ["grpc://10.0.0.1:8000", "grpc://10.0.0.2:8000"].map(key);
     assert_eq!(stated(&[first, second]), keys);
     assert_eq!(stated(&[registered, replaced]), [key(third); 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_watched_overload_veto_reaches_the_table_and_not_the_object() {
+    let (_, mut watcher, _, [id, _]) = lifting(false).await;
+    let ready = proto::WorkerStatus::Ready as i32;
+    let status = Event::Status(proto::StatusChanged {
+        worker_id: id.0,
+        old: ready,
+        new: ready,
+        health: proto::HealthFlag::Healthy as u32 | proto::HealthFlag::Overloaded as u32,
+    });
+    let seq = watcher.at().expect("a snapshot").seq + 1;
+    let event = worker_wire::event(status, seq, watcher.store().epoch() + 1, TERM);
+    assert_eq!(watcher.take(&event, Instant::now()), Ok(()));
+    let told = watcher.store().told().health(id);
+    assert_eq!(told, Some((WorkerStatus::Ready, true)));
+    assert!(!object_of(&watcher, id).is_overloaded());
 }

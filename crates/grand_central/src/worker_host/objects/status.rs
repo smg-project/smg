@@ -82,8 +82,9 @@ pub(super) fn served(object: &dyn Worker) -> Arc<[String]> {
 enum Write {
     /// The status a driver left and the one it took.
     Tell((ObjectStatus, ObjectStatus)),
-    /// The same worker rebuilt after a row or policy change.
-    Rebuilt,
+    /// The same worker rebuilt after a row or policy change; true where
+    /// its overload thresholds changed.
+    Rebuilt(bool),
     /// Ready at once, with its probes counted anew. A ready or a draining
     /// object stands, and its counters with it.
     Connect,
@@ -96,7 +97,7 @@ impl Write {
     /// it stands.
     fn next(self, from: ObjectStatus) -> Option<ObjectStatus> {
         let to = match self {
-            Self::Tell(_) | Self::Rebuilt => return None,
+            Self::Tell(_) | Self::Rebuilt(_) => return None,
             Self::Connect if from == ObjectStatus::Draining => return None,
             Self::Connect => ObjectStatus::Ready,
             Self::Drain => ObjectStatus::Draining,
@@ -107,7 +108,8 @@ impl Write {
 
 impl<G: Generation> Objects<G> {
     #[cfg(feature = "controller")]
-    /// Without a reading, keep this term's verdict only where we can still judge the worker.
+    /// Without a reading, the published verdict stands only where the
+    /// leader still judges the worker.
     fn write_overload(
         &self,
         store: &MemoryStore,
@@ -117,14 +119,23 @@ impl<G: Generation> Objects<G> {
         reading: Option<bool>,
     ) -> bool {
         match (self.judges_overload(object.as_ref()), reading) {
-            (false, Some(_)) => return false,
-            (true, None) => {
-                return store
-                    .local_veto(at.row, at.revision, word)
-                    .is_some_and(|veto| self.registry.set_worker_overloaded(object, veto));
+            (false, Some(_)) | (true, None) => false,
+            (true, Some(_)) | (false, None) => {
+                self.publish_overload(store, at, object, word, reading)
             }
-            (true, Some(_)) | (false, None) => {}
         }
+    }
+
+    /// Write `reading` to the row and the object; `None` withdraws the veto.
+    #[cfg(feature = "controller")]
+    fn publish_overload(
+        &self,
+        store: &MemoryStore,
+        at: RowRevision,
+        object: &Arc<dyn Worker>,
+        word: LeadWord<'_>,
+        reading: Option<bool>,
+    ) -> bool {
         let models = || served(object.as_ref());
         store.overload_told(at.row, at.revision, reading, word, models)
             && self
@@ -161,24 +172,18 @@ impl<G: Generation> Objects<G> {
     /// A snapshot may already have landed while the old monitor was stopping.
     pub(crate) fn reset_overload(&self, store: &MemoryStore, leader: Option<&dyn Lead>) {
         let _turn = self.turn.lock();
-        if leader.is_none() && store.followed().is_none() {
+        let Some(leader) = leader else {
             self.registry.clear_all_overload_flags();
             return;
-        }
-        let term = leader.and_then(Lead::term);
+        };
+        let term = leader.term();
         let word = LeadWord {
             term,
-            leads: &|| term.is_some() && leader.and_then(Lead::term) == term,
+            leads: &|| term.is_some() && leader.term() == term,
         };
-        for (id, overloaded) in store.told().overloads() {
-            let Some(object) = self.object_of(id) else {
-                continue;
-            };
-            if leader.is_some() {
-                self.judge_overload(store, word, &object, None);
-            } else {
-                self.registry.set_worker_overloaded(&object, overloaded);
-            }
+        let vetoed = store.told().overloads().filter(|&(_, veto)| veto);
+        for object in vetoed.filter_map(|(id, _)| self.object_of(id)) {
+            self.judge_overload(store, word, &object, None);
         }
     }
 
@@ -273,18 +278,20 @@ impl<G: Generation> Objects<G> {
     /// standing object's status there, and the table holds its own. `term`
     /// is the term of that write, where its caller named one: the status
     /// goes to the store's journal under it, as the row's event did.
+    /// `rethresholded`: the object's overload thresholds changed.
     pub(super) fn tell_row(
         &self,
         store: &MemoryStore,
         row: WorkerId,
         revision: u64,
         term: Option<u64>,
+        rethresholded: bool,
     ) {
         let word = LeadWord {
             term,
             ..LeadWord::FREE
         };
-        self.row_status(store, row, revision, word, Write::Rebuilt);
+        self.row_status(store, row, revision, word, Write::Rebuilt(rethresholded));
     }
 
     /// Settle the status of the object that stands for `row` with the
@@ -295,7 +302,7 @@ impl<G: Generation> Objects<G> {
     /// of its lead, and it names no term. Where it holds, the table is
     /// told the object's status, as [`Self::tell_row`] tells it. Where it
     /// does not, the table is not written, and the object takes the status
-    /// its row holds.
+    /// its row holds. The object's overload thresholds changed.
     pub(super) fn settle_row(
         &self,
         store: &MemoryStore,
@@ -304,7 +311,7 @@ impl<G: Generation> Objects<G> {
         leads: &dyn Fn() -> bool,
     ) {
         let word = LeadWord::of(leads);
-        self.row_status(store, row, revision, word, Write::Rebuilt);
+        self.row_status(store, row, revision, word, Write::Rebuilt(true));
     }
 
     /// A status write that names its row: on the object that stands for
@@ -335,7 +342,7 @@ impl<G: Generation> Objects<G> {
     /// the store's lock. The registry's state machine moved the object
     /// ahead of the telling. Where a row stands at the revision the object
     /// was built from, the object takes the status that row holds, by the
-    /// read a told status is laid by ([`Self::table_health`]): a leader's
+    /// read a told status is laid by ([`Self::table_status`]): a leader's
     /// told status can have landed since the move, so the table's word
     /// stands, never the status the driver saw the object leave. Where no
     /// such row stands (the row left the revision, the row left, or the
@@ -391,8 +398,13 @@ impl<G: Generation> Objects<G> {
                 // that tells no entry is handed none, and no list is built.
                 let models = || served(object.as_ref());
                 #[cfg(feature = "controller")]
-                if matches!(write, Write::Rebuilt) && self.overload_defaults.is_some() {
-                    self.write_overload(store, standing, object, word, None);
+                if let (Write::Rebuilt(changed), Some(_)) = (write, self.overload_defaults) {
+                    // No veto outlives the thresholds that raised it.
+                    if changed {
+                        self.publish_overload(store, standing, object, word, None);
+                    } else {
+                        self.write_overload(store, standing, object, word, None);
+                    }
                 }
                 let models = store.journals().then(models);
                 store.status_told(standing.row, status, standing.revision, word, models)
@@ -404,9 +416,9 @@ impl<G: Generation> Objects<G> {
                 // of its telling goes back in this turn: to the row's,
                 // and where no row stands to the one it left.
                 let back = match write {
-                    Write::Tell(_) | Write::Rebuilt => self
-                        .table_health(store, standing, object, matches!(write, Write::Rebuilt))
-                        .or(left),
+                    Write::Tell(_) | Write::Rebuilt(_) => {
+                        Self::table_status(store, standing).or(left)
+                    }
                     Write::Connect | Write::Drain => None,
                 };
                 return (told, back);

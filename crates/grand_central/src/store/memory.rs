@@ -1789,22 +1789,6 @@ impl MemoryStore {
         (term, self.world.load().spec().generation())
     }
 
-    /// Only a clear in this term and generation can override a veto on rebuild.
-    #[cfg(feature = "controller")]
-    pub(crate) fn local_veto(
-        &self,
-        id: WorkerId,
-        revision: u64,
-        word: LeadWord<'_>,
-    ) -> Option<bool> {
-        let mut table = self.workers.lock();
-        let version = table.clear_version;
-        let row = table.guarded(id, revision)?;
-        let first = matches!(row, Row::Handed { first_clear, .. } if *first_clear);
-        let cleared = first && version == self.overload_version(word);
-        (word.leads)().then_some(row.health().1 && !cleared)
-    }
-
     /// Withdraw immediately when there will be no more readings (`None`).
     #[cfg(feature = "controller")]
     pub(crate) fn overload_told(
