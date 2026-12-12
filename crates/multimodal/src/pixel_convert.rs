@@ -372,29 +372,32 @@ impl PatchGrid {
                 // the rows below take the pad.
                 let (red, rest) = cells.split_at_mut(patch * row_bytes);
                 let (green, blue) = rest.split_at_mut(patch * row_bytes);
-                let mut blocks = [red, green, blue];
-                for (block, pad) in blocks.iter_mut().zip(&pad) {
-                    let (rows, below) = std::mem::take(block).split_at_mut(rows_inside * row_bytes);
-                    below.as_chunks_mut::<2>().0.fill(*pad);
-                    *block = rows;
-                }
-                let [red, green, blue] = blocks;
+                let [red, green, blue] = padded([red, green, blue], rows_inside * row_bytes, pad);
                 let rows = red
                     .chunks_exact_mut(row_bytes)
                     .zip(green.chunks_exact_mut(row_bytes))
                     .zip(blue.chunks_exact_mut(row_bytes));
                 for (((red, green), blue), line) in rows.zip(pixels.chunks(stride)) {
-                    let mut cells = [red, green, blue];
-                    for (row, pad) in cells.iter_mut().zip(&pad) {
-                        let (on_image, beyond) = std::mem::take(row).split_at_mut(inside * 2);
-                        beyond.as_chunks_mut::<2>().0.fill(*pad);
-                        *row = on_image;
-                    }
-                    run(cells, line);
+                    run(padded([red, green, blue], inside * 2, pad), line);
                 }
             }
         }
     }
+}
+
+/// The first `len` bytes of each channel's `blocks`, the cells after them
+/// filled with that channel's `pad`: the cut [`PatchGrid::rows`] makes of a
+/// patch's blocks at the image's bottom edge and of a patch row's at its
+/// right edge.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn padded(mut blocks: [&mut [u8]; 3], len: usize, pad: [[u8; 2]; 3]) -> [&mut [u8]; 3] {
+    for (block, pad) in blocks.iter_mut().zip(&pad) {
+        let (kept, beyond) = std::mem::take(block).split_at_mut(len);
+        beyond.as_chunks_mut::<2>().0.fill(*pad);
+        *block = kept;
+    }
+    blocks
 }
 
 /// The arithmetic of a reference processor that rescales and normalizes in
