@@ -228,6 +228,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | Released | Group | Model | Also | Table | bellwether set | Status |
 |---|---|---|---|---|---:|---|
 | 2026-11-23 | [ergo](https://github.com/smg-project/bellwether/tree/main/fixtures/ergo) | Amazon-FMR/Ergo | Ergo-bf16, Ergo-mxfp8 | `ergo` | 488,181 | replaying the set |
+| 2026-11-17 | [hy4-flash](https://github.com/smg-project/bellwether/tree/main/fixtures/hy4-flash) | tencent/Hy4-flash |  | `hy4` | 487,816 | replaying the set |
 | 2026-11-11 | [singvl-s1-4b](https://github.com/smg-project/bellwether/tree/main/fixtures/singvl-s1-4b) | inclusionAI/SingVL_S1_4B |  | `qwen3`, tagged calls | 28 | replaying the set |
 | 2026-11-10 | [zoomgain-9b](https://github.com/smg-project/bellwether/tree/main/fixtures/zoomgain-9b) | inclusionAI/ZoomGain-9B | ZoomGain-4B | `qwen3`, tagged calls | 28 | replaying the set |
 | 2026-11-08 | [minimax-h3-image-pe](https://github.com/smg-project/bellwether/tree/main/fixtures/minimax-h3-image-pe) | MiniMaxAI/MiniMax-H3-Image-PE |  | `qwen3`, tagged calls | 28 | replaying the set |
@@ -238,6 +239,7 @@ Newest first; the status column reads ready, replaying the set, awaiting fixture
 | 2026-11-04 | [ripple-65b-preview](https://github.com/smg-project/bellwether/tree/main/fixtures/ripple-65b-preview) | ricursiveAI/Ripple-65B-Preview |  | `ripple` | 488,178 | replaying the set |
 | 2026-10-31 | [silentvision-52m](https://github.com/smg-project/bellwether/tree/main/fixtures/silentvision-52m) | srmortal/SilentVision-52M |  | `plain` | 5 | replaying the set |
 | 2026-10-30 | [mage-vl-cowork](https://github.com/smg-project/bellwether/tree/main/fixtures/mage-vl-cowork) | microsoft/Mage-VL-Cowork |  | `qwen3` | 28 | replaying the set |
+| 2026-10-29 | [hy4](https://github.com/smg-project/bellwether/tree/main/fixtures/hy4) | tencent/Hy4 |  | `hy4` | 487,816 | replaying the set |
 | 2026-10-26 | [lbs-27b](https://github.com/smg-project/bellwether/tree/main/fixtures/lbs-27b) | inclusionAI/LBS-27B |  | `qwen3`, tagged calls | 28 | replaying the set |
 | 2026-10-26 | [otel-2.0-llm-31b-it](https://github.com/smg-project/bellwether/tree/main/fixtures/otel-2.0-llm-31b-it) | RedHatAI/OTel-2.0-LLM-31B-IT |  | `gemma4` | 31 | replaying the set |
 | 2026-10-24 | [d1-2b](https://github.com/smg-project/bellwether/tree/main/fixtures/d1-2b) | LiquidAI/d1-2B |  | `qwen3`, tagged calls | 9 | replaying the set |
