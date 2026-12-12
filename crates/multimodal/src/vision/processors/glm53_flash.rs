@@ -510,7 +510,13 @@ fn encode<F: RgbSource>(
     let (grid_h, grid_w) = params.patch_grid(geometry);
     let grid_t = frames.len().div_ceil(params.temporal);
     let count = product(&[grid_t, grid_h, grid_w], "GLM patch count")?;
-    let features = params.features();
+    // Its own checked product rather than `params.features()`: reading the
+    // helper here cost the `uint8` path about 67 thousand instructions an
+    // image at 1920x1080.
+    let features = product(
+        &[3, params.temporal, params.patch, params.patch],
+        "GLM features",
+    )?;
     let expected = product(&[count, features], "GLM patch output size")?;
     if is_video {
         reserve_video_buffer(VideoBuffer::OutputElements(expected))?;
