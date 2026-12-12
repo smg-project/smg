@@ -49,21 +49,23 @@ fn a_value(seeded: &mut Seeded) -> f64 {
         -0.0,
         5e-324,
         2f64.powi(-110),
+        1.15e-30,
+        1.0e-32,
     ];
-    match seeded.below(14) {
+    match seeded.below(16) {
         0 => 0.0,
         1 => LOAD_LIMIT_MAX,
         2 => 1e-12,
         3 => 1e30,
-        at @ 4..=10 => odd[at as usize - 4],
+        at @ 4..=12 => odd[at as usize - 4],
         _ => fraction * 2f64.powi(seeded.below(121) as i32 - 60),
     }
 }
 
-/// A sum in steps of 2^-102, the highest of four limbs first: counted apart from [`Exact`], from
+/// A sum in steps of 2^-166, the highest of five limbs first: counted apart from [`Exact`], from
 /// each double's significand and exponent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct Wide([u64; 4]);
+struct Wide([u64; 5]);
 
 impl Wide {
     /// The steps of `x`, at least 0 and finite, rounded down.
@@ -71,15 +73,15 @@ impl Wide {
         let bits = x.to_bits();
         let (exponent, fraction) = (((bits >> 52) & 0x7ff) as i32, bits & ((1 << 52) - 1));
         let (significand, shift) = if exponent == 0 {
-            (fraction, 102 - 1074)
+            (fraction, 166 - 1074)
         } else {
-            (fraction | 1 << 52, exponent - 1075 + 102)
+            (fraction | 1 << 52, exponent - 1075 + 166)
         };
         let mut wide = Self::default();
         if shift < 0 {
-            wide.0[3] = significand.checked_shr(shift.unsigned_abs()).unwrap_or(0);
+            wide.0[4] = significand.checked_shr(shift.unsigned_abs()).unwrap_or(0);
         } else {
-            let (limb, bit) = (3 - shift as usize / 64, shift as u32 % 64);
+            let (limb, bit) = (4 - shift as usize / 64, shift as u32 % 64);
             wide.0[limb] |= significand << bit;
             if bit > 0 {
                 wide.0[limb - 1] |= significand >> (64 - bit);
@@ -90,7 +92,7 @@ impl Wide {
 
     fn plus(self, other: Self) -> Self {
         let (mut out, mut carry) = (Self::default(), false);
-        for at in (0..4).rev() {
+        for at in (0..5).rev() {
             let (sum, over) = self.0[at].overflowing_add(other.0[at]);
             let (sum, again) = sum.overflowing_add(u64::from(carry));
             (out.0[at], carry) = (sum, over || again);
@@ -105,7 +107,7 @@ impl Wide {
             (other, self)
         };
         let (mut out, mut borrow) = (Self::default(), false);
-        for at in (0..4).rev() {
+        for at in (0..5).rev() {
             let (less, under) = high.0[at].overflowing_sub(low.0[at]);
             let (less, again) = less.overflowing_sub(u64::from(borrow));
             (out.0[at], borrow) = (less, under || again);
@@ -264,17 +266,27 @@ fn two_workers_of_one_read_two_behind_a_restate_to_1e17_and_back() {
     assert_eq!(doubles, 0.0, "the drift the exact sums keep out");
 }
 
+#[test]
+fn a_tiny_part_survives_a_carry_and_the_other_workers_departure() {
+    let small = 3.0 * 2f64.powi(-104);
+    let steps = [(0, Some(small)), (1, Some(small)), (0, None)];
+    let (sums, fresh) = after(&steps);
+    assert_eq!(sums.map(f64::from_bits), [small; 3]);
+    assert_eq!(sums, fresh);
+}
+
 /// Two sums a 64th's carry apart: the larger, once its steps are carried, reads no lower.
 #[test]
 fn a_larger_sum_reads_no_lower() {
     let at = (1u128 << 65) + (1 << 12);
     let smaller = Exact {
         sixty_fourths: at + 1,
-        steps: 0,
+        ..Exact::default()
     };
     let larger = Exact {
         sixty_fourths: at - 1,
         steps: (2 << 96) + 5,
+        ..Exact::default()
     };
     assert!(
         larger.value() >= smaller.value(),

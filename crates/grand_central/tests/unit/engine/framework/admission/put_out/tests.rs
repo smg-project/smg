@@ -11,6 +11,19 @@ use std::{
 use super::*;
 use crate::engine::framework::admission::BandTerms;
 
+impl LoadLimits {
+    pub(crate) fn preemption_sums(&self) -> [(f64, f64); RULES] {
+        let list = self.put_out_list().expect("a right is stated");
+        let lacks = self.lacks(list, Part::default(), 0);
+        lacks.map(|lack| {
+            (
+                lack.reported + weighted(lack.counts, lack.weights),
+                lack.whole,
+            )
+        })
+    }
+}
+
 /// One entry, of the bands `lowest` to `highest`.
 fn entry(lowest: i32, highest: i32) -> BandTerms {
     BandTerms {
@@ -264,7 +277,15 @@ fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {
     let list = list();
     let woken = Arc::new(Woken::default());
     let waker = Waker::from(Arc::clone(&woken));
-    let listed = list.list_named(PART, 1, -50, waker).expect("listed");
+    let sent = Cell::new(false);
+    let before = |_: &Listed| {
+        assert!(!list.any_under(100));
+        sent.set(true);
+    };
+    let listed = list
+        .list_named(PART, 1, -50, waker, before)
+        .expect("listed");
+    assert!(sent.get());
     assert_eq!(listed.named_by(), None, "nobody named it yet");
     // The first arrival took the entry's band, and not its mark yet.
     let named = listed.named.as_ref().expect("a lease's entry");

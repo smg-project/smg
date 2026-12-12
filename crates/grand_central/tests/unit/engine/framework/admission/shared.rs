@@ -11,8 +11,8 @@ use std::{
 use smg_worker::worker::WorkerStatus;
 
 use super::{
-    between, load_limit, request, room_holding, Admitted, BandEntries, Hold, LoadLimitRule,
-    LoadLimits, Part, Room, BETWEEN, COUNT_ONLY, FIRST, QUEUED,
+    between, load_limit, look::putting_out, request, room_holding, Admitted, BandEntries, Hold,
+    LoadLimitRule, LoadLimits, Part, Room, BETWEEN, COUNT_ONLY, FIRST, QUEUED,
 };
 use crate::{
     engine::framework::admission::{booked::Under, BandTerms},
@@ -643,8 +643,7 @@ fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_ceiling() {
     assert_eq!(list.held(), (1, 0));
 }
 
-/// A slack of the ceiling and the freed part together put that request out for nothing; so did
-/// the use with a part of 2^27 rounded to a whole number.
+/// A victim's size cannot change whether the remaining report and the arrival fit.
 #[test]
 fn an_arrival_puts_nobody_out_whose_end_leaves_it_no_room() {
     let cases = [
@@ -654,35 +653,64 @@ fn an_arrival_puts_nobody_out_whose_end_leaves_it_no_room() {
         (99.0, 1 << 27, Some(-50)),
     ];
     for (weight, tokens, out) in cases {
-        let start = Instant::now();
-        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-        // Two entries, the higher first: its bands may put a request out.
-        let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
-            bands,
-            ..BandTerms::default()
-        });
-        let hold = Hold {
-            enforce: true,
-            entries: BandEntries::of(entries).putting_out([true, false]),
-            ..COUNT_ONLY
-        };
-        let terms = [(QUEUED, weight), (CostTerm::SentTokens, 1.0)];
-        let rule = load_limit(&terms, 100.0, Some(&tally));
-        let room = room_holding(hold, |_| vec![rule], 1);
-        room.staffed(&room.loads(&[(0, 0)], start), start);
-        let large = sized(tokens);
-        assert!(room.load_limits.book(large, FIRST), "an empty load limit");
-        let list = room.load_limits.put_out_list().expect("a right is stated");
-        assert!(list.list(large, FIRST, -50).is_some(), "listed");
-        let at = start + Duration::from_secs(1);
-        room.admitted
-            .reported(&room.loads(&[(0, 1)], at), &room.clock, at);
-        let put_out = room.load_limits.put_out(sized(1), FIRST, 0);
-        assert_eq!(
-            put_out, out,
-            "the queue's request at {weight}, {tokens} tokens"
-        );
+        for sent in [false, true] {
+            let start = Instant::now();
+            let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+            let terms = [(QUEUED, weight), (CostTerm::SentTokens, 1.0)];
+            let rule = load_limit(&terms, 100.0, Some(&tally));
+            let room = room_holding(putting_out(), |_| vec![rule], 1);
+            room.staffed(&room.loads(&[(0, 0)], start), start);
+            let large = sized(tokens);
+            assert!(room.load_limits.book(large, FIRST), "an empty load limit");
+            let list = room.load_limits.put_out_list().expect("a right is stated");
+            let listed = list.list(large, FIRST, -50).expect("listed");
+            let at = start + Duration::from_secs(1);
+            let dispatch = at + Duration::from_secs(1);
+            if sent {
+                room.send(&tally, 0, tokens, dispatch);
+                room.load_limits.unbook(large, FIRST);
+                room.load_limits.sent_listed(&listed, Side::Single, Some(0));
+            }
+            room.admitted
+                .reported(&room.loads(&[(0, 1)], at), &room.clock, dispatch);
+            let put_out = room.load_limits.put_out(sized(1), FIRST, 0);
+            assert_eq!(
+                put_out, out,
+                "the queue's request at {weight}, {tokens} tokens, sent {sent}"
+            );
+            if sent {
+                room.end(&tally, 0, tokens, dispatch);
+                room.admitted.swept(&room.clock, dispatch);
+            } else {
+                room.load_limits.unbook(large, FIRST);
+            }
+            assert_eq!(room.load_limits.book_handed(sized(1), FIRST), out.is_some());
+        }
     }
+}
+
+#[test]
+fn a_victims_tokens_leave_the_restate_before_the_remaining_token_is_weighed() {
+    let start = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentTokens, 0.1)], 0.2, Some(&tally));
+    let room = room_holding(putting_out(), |_| vec![rule], 1);
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let limits = &room.load_limits;
+    let list = limits.put_out_list().expect("a right is stated");
+    let sent = start + Duration::from_secs(1);
+    let tokens = 1 << 24;
+    let large = sized(tokens);
+    let listed = list.list(large, FIRST, -50).expect("listed");
+    room.send(&tally, 0, tokens, sent);
+    limits.sent_listed(&listed, Side::Single, Some(0));
+    room.send(&tally, 0, 1, sent);
+    room.admitted.swept(&room.clock, sent);
+    assert_eq!(limits.put_out(sized(1), FIRST, 0), Some(-50));
+    room.end(&tally, 0, tokens, sent);
+    room.admitted.swept(&room.clock, sent);
+    assert!(limits.book_handed(sized(1), FIRST));
+    assert_eq!(room.first(), (0.2, 0.2, 1));
 }
 
 /// The booking reads the numbers that its look read.

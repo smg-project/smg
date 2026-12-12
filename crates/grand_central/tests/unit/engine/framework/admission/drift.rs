@@ -355,7 +355,8 @@ impl Bed {
             self.load_limits.unbook(part, pools);
         }
         let listed = Arc::clone(&self.requests[at].listed);
-        self.load_limits.sent_listed(&listed, named, held);
+        let counted = held.map(|held| if pool == 0 { held } else { part.tokens });
+        self.load_limits.sent_listed(&listed, named, counted);
     }
 
     /// Request `at` ends: each send ends in the counts and each booking ends. A request put out
@@ -454,11 +455,15 @@ impl Bed {
     /// The checks of one step: every use against the fresh one, and every listed request's credit
     /// against what it holds.
     fn check(&self, seed: u64, step: usize) {
-        assert_eq!(
-            self.uses(),
-            self.fresh(),
-            "seed {seed}, step {step}: the sums"
-        );
+        let fresh = self.fresh();
+        assert_eq!(self.uses(), fresh, "seed {seed}, step {step}: the sums");
+        let look = self.load_limits.preemption_sums();
+        for (rule, observed) in look.into_iter().enumerate() {
+            let pool = WEIGHTS[rule].0;
+            let workers = self.kept[pool].iter().filter(|kept| kept.counted).count();
+            let expected = (fresh[rule], ROOMY * workers as f64);
+            assert_eq!(observed, expected, "seed {seed}, step {step}, rule {rule}");
+        }
         for request in &self.requests {
             for (rule, &(pool, weights)) in WEIGHTS.iter().enumerate() {
                 let frees = weighed(self.load_limits.frees(&request.listed, pool), weights);
@@ -561,6 +566,7 @@ fn drifted(seed: u64, steps: usize) {
     }
     bed.micros += 10;
     bed.sweep();
+    bed.check(seed, steps);
     assert!(
         bed.uses().iter().all(|used| *used == 0.0),
         "seed {seed}: {:?} with nothing live",

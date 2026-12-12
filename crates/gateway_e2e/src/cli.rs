@@ -67,7 +67,8 @@ struct RunCmd {
     mock_worker_bin: Option<PathBuf>,
 
     /// The run folder, for each cell's logs and what it saw (default: a new
-    /// private folder under the system's temporary folder)
+    /// private folder under the system's temporary folder, removed when every
+    /// cell passed)
     #[arg(long)]
     out: Option<PathBuf>,
 
@@ -123,9 +124,9 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
         gateway: program(args.gateway_bin, "smg")?,
         mock_worker: program(args.mock_worker_bin, "mock-worker")?,
     };
-    let out = match args.out {
-        Some(out) => out,
-        None => suite::new_run_folder()?,
+    let (out, made) = match args.out {
+        Some(out) => (out, false),
+        None => (suite::new_run_folder()?, true),
     };
     // The run folder as the run writes to it. The path given may go through
     // a folder that does not stand: no reader of the first line could follow
@@ -144,7 +145,7 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
     );
     let settings = Settings {
         programs,
-        out,
+        out: out.clone(),
         jobs,
     };
     let runtime = Builder::new_multi_thread()
@@ -152,7 +153,14 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
         .build()
         .context("building the async runtime")?;
     let outcomes = runtime.block_on(suite::run(cells, &args.names, settings))?;
-    Ok(report(&outcomes))
+    let code = report(&outcomes);
+    // A folder that could not be removed leaves the cells' verdict as it is.
+    match suite::close_run_folder(&out, made, &outcomes) {
+        Ok(Some(line)) => println!("{line}"),
+        Ok(None) => {}
+        Err(error) => eprintln!("gateway-e2e: {error:#}"),
+    }
+    Ok(code)
 }
 
 /// A program's path: the one named, or the default beside this program.

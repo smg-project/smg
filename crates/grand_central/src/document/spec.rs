@@ -2982,10 +2982,13 @@ const SINGLE_BEHIND_A_PLAN_BY_REQUEST: &str =
 /// nothing behind any other refusal of that kind. A binding of the earlier
 /// one's plan that names its models and asks nothing takes the rest of
 /// their requests under that plan first, and the `single` binding behind
-/// the two shares none with the one that asks.
+/// the two shares none with the one that asks. The words name the
+/// `overload` block too: the binding written between the two shares a
+/// request with the one that asks, so the check holds the two to one
+/// block.
 fn cure_behind(what: &str) -> &'static str {
     if what == SINGLE_BEHIND_A_PLAN_BY_REQUEST {
-        ": behind that binding, write one of the same plan and models that asks no fact of the request"
+        ": behind that binding, write one of the same plan, overload block and models that asks no fact of the request"
     } else {
         ""
     }

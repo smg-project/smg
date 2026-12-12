@@ -1485,43 +1485,32 @@ impl Bookings {
 }
 
 impl Admitted {
-    /// Whether an admission of the document keeps a booking
-    /// ([`Hold::keeps`]): such a document takes the release of a lease,
-    /// which ends a booking. One word, said where an admission is turned
-    /// on: a lease's word reads it ahead of each end of a booking.
+    /// Whether any admission keeps a booking ([`Hold::keeps`]). Each lease
+    /// release checks this flag before ending a booking.
     #[inline(always)]
     pub(crate) const fn holds(&self) -> bool {
         self.keeps
     }
 
-    /// Whether an admission of the document holds requests
-    /// ([`Hold::enforce`]).
+    /// Whether any admission holds requests ([`Hold::enforce`]).
     #[cfg(feature = "follower")]
     pub(crate) fn enforces(&self) -> bool {
         self.admissions.iter().any(|of| of.hold.enforce)
     }
 
-    /// Whether an admission of the document may put a placed request out:
-    /// a queue of its scheduler states the right
-    /// ([`BandEntries::puts_out`]).
+    /// Whether any queue may put a placed request out ([`BandEntries::puts_out`]).
     pub(crate) fn puts_out(&self) -> bool {
         self.admissions.iter().any(|of| of.hold.entries.puts_out())
     }
 
-    /// Keeps `kept` under the number of the lease `lease`: what a
-    /// controller keeps of a request that an arrival may put out
-    /// ([`OfLease`]), until a word of that lease takes it
-    /// ([`Self::take_out`]).
+    /// Keeps a controller's offer or listing until the lease's next word.
     #[cfg(feature = "controller")]
     pub(crate) fn keep_out(&self, lease: u64, kept: OfLease) {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
         standing.outs.insert(lease, kept);
     }
 
-    /// Takes what [`Self::keep_out`] kept under the number of the lease
-    /// `lease`. `None` where nothing stands under it: the lease's request
-    /// was offered to no list, or the lease is an earlier document's. A
-    /// map that keeps none is asked for no entry.
+    /// Takes the offer or listing, if any, under this document.
     #[cfg(feature = "controller")]
     pub(crate) fn take_out(&self, lease: u64) -> Option<OfLease> {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
@@ -1529,6 +1518,19 @@ impl Admitted {
             return None;
         }
         standing.outs.remove(&lease)
+    }
+
+    /// A decode call was counted, or one side ended while the other remained live.
+    #[cfg(feature = "controller")]
+    pub(crate) fn counted_side(&self, lease: u64, side: Side, tokens: Option<u32>) {
+        let mut standing = self.bookings.of(Key::Lease(lease)).lock();
+        match (standing.outs.get_mut(&lease), tokens) {
+            (Some(OfLease::Listed { room, listed }), count) => {
+                room.sent_listed(listed, side, count);
+            }
+            (Some(OfLease::Offered { ended, .. }), None) => *ended = Some(side),
+            _ => {}
+        }
     }
 
     /// The bands that the document's admissions which keep a booking hold
@@ -1852,9 +1854,8 @@ impl Admitted {
     /// [`Self::decode_given_up`] by the key that the word stands under:
     /// the pair's decode was given up alone, ahead of its send. A word
     /// that waits behind a decode call stands chosen again, and any other
-    /// ends untrued. A controller names the key itself, the number of the
-    /// pair's lease: at the release its file tells of the decode's side,
-    /// and where a decider takes its own decode call's issue back.
+    /// ends untrued. A controller names the pair's lease number when its
+    /// file reports the decode's release, including an issue taken back.
     pub(crate) fn decode_given_up_under(&self, key: Key) {
         let mut kept = self.bookings.of(key).lock();
         match kept.asked.remove(&key) {

@@ -620,7 +620,28 @@ pub(crate) struct LoadLimitRule {
     pub(crate) capacity: Option<OwnLimit>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct WorkerLoad {
+    reported: f64,
+    ceiling: f64,
+    // Whole requests, tokens and tokens left. Up to 2^32 workers, 2^16 ranks each.
+    sends: [i128; 3],
+}
+
+fn weighted(counts: [i128; 3], weights: [f64; 3]) -> f64 {
+    let [requests, tokens, left] = counts;
+    requests as f64 * weights[0] + tokens as f64 * weights[1] + left as f64 * weights[2]
+}
+
 impl LoadLimitRule {
+    fn weights(&self) -> [f64; 3] {
+        [
+            self.terms.sent_requests,
+            self.terms.sent_tokens,
+            self.uncached,
+        ]
+    }
+
     /// The pool a load limit of the side `side` reads ([`Self::pool`]): a
     /// pair's decodes, the encoders of the plan `epd`, and for every other
     /// side the plan's one pool or a pair's prefills.
@@ -632,29 +653,8 @@ impl LoadLimitRule {
         }
     }
 
-    /// What the load limit holds of one worker and what that worker can hold,
-    /// or `None` where the load limit does not count it: its report is missing,
-    /// lacks a named value or is older than `max_age_micros` at
-    /// `now_micros`. `ranks` are the worker's, each a row of the count of
-    /// sends: every send to the worker is counted, whichever rank took it.
-    /// `cells` are the worker's named values, as its report states them:
-    /// a load limit that names a signal reads them ([`Self::by_own`]).
-    /// `worker` is read by a load limit of the running window alone.
-    ///
-    /// Each of the two counts, the side's and the admissions' own, is
-    /// read where it takes ends as each rank's sends less its ended
-    /// ones, the sends in flight ([`DispatchCreditPass::flying`]): the
-    /// count holds an ended send until the worker's next report. So is
-    /// the count that the load limit's own term reads ([`Self::left`]): an end
-    /// gives back there what its send put in, the remainder. A term
-    /// never reads under zero.
-    ///
-    /// The third value is the host's own sends in the first: what the
-    /// counts of sends added over the worker's ranks, as the use has
-    /// them. The share's rule keeps it on the host's side
-    /// ([`LoadLimits::book`]).
-    ///
-    /// [`DispatchCreditPass::flying`]: crate::tracking::dispatch_credit::DispatchCreditPass::flying
+    /// One worker's load before weighting its sends. Missing or stale required
+    /// values exclude the worker. A count that takes ends contributes only sends in flight.
     fn part(
         &self,
         id: WorkerId,
@@ -663,24 +663,17 @@ impl LoadLimitRule {
         cells: &[SignalCell],
         now_micros: u64,
         max_age_micros: u64,
-    ) -> Option<(f64, f64, f64)> {
-        let mut used = 0.0;
-        // The host's own sends in the use: the same products, summed
-        // apart. The use is not made of this sum, so no rounding of it
-        // moves the use.
-        let mut sends = 0.0;
+    ) -> Option<WorkerLoad> {
+        let mut reported = 0.0;
+        let mut sends = [0_i128; 3];
         if self.loads {
             let (row, sampled_at_micros) = report?;
             if now_micros.saturating_sub(*sampled_at_micros) > max_age_micros {
                 return None;
             }
-            used = self.terms.report_sum(row)?;
+            reported = self.terms.report_sum(row)?;
         }
-        // The side's count and the admission's own, one sum: a send is in
-        // one of the two, by whether its pick's stages heard of it, and
-        // its end is told to that one. The load limit's own term reads the
-        // side's count that credits a remainder, and the admission's own,
-        // which counts each send whole.
+        // A send is in either the profile's count or the admissions' own count.
         let own = self.uncached != 0.0;
         let counts = [
             (&self.sent, true, false),
@@ -712,46 +705,36 @@ impl LoadLimitRule {
                     pass.counts(&row)
                 };
                 if whole {
-                    self.terms.add_sent(&mut used, counted);
-                    self.terms.add_sent(&mut sends, counted);
+                    sends[0] += i128::from(counted.requests);
+                    sends[1] += i128::from(counted.tokens);
                 }
                 if left {
-                    let remainder = counted.tokens as f64 * self.uncached;
-                    used += remainder;
-                    sends += remainder;
+                    sends[2] += i128::from(counted.tokens);
                 }
             }
         }
-        if !self.signals.is_empty() || self.capacity.is_some() {
+        let (reported, ceiling) = if self.signals.is_empty() && self.capacity.is_none() {
+            (reported, self.bound)
+        } else {
             let window = || running_window(&**worker, report, now_micros, max_age_micros);
-            return self.by_own((used, sends), cells, now_micros, window);
-        }
-        Some((used, self.bound, sends))
+            self.by_own(reported, cells, now_micros, window)?
+        };
+        Some(WorkerLoad {
+            reported,
+            ceiling,
+            sends,
+        })
     }
 
-    /// [`Self::part`] of a load limit that reads what each worker states of
-    /// its own: a signal, among its metrics or as its limit, or the running
-    /// window as its limit. `used` is closed by the signals' terms, beside
-    /// the worker's bound and the host's own sends in `used`, which no
-    /// signal moves. `None` where a signal the load limit names holds no
-    /// fresh value among `cells`. Fresh is the signal's own maximum age,
-    /// counted from the value's own sample: the view's age reaches a
-    /// report's fields alone, as in `has-room`. Under a signal's capacity
-    /// the bound is worked a worker: the worker's capacity at the percent
-    /// that the headroom leaves, read from [`LOAD_LIMIT_MIN`] to
-    /// [`LOAD_LIMIT_MAX`] as a fixed limit is written. A capacity that reads
-    /// zero or less states none, so
-    /// that worker is not counted either: `has-room` says of such a row that
-    /// it has no room, and its work is not what the pool's other workers
-    /// wait for. Under the running window a worker that states none is
-    /// counted, under a ceiling of infinity.
+    /// A signal uses its own sample age. Nonpositive signal capacity excludes
+    /// the worker. A missing running window leaves its ceiling unbounded.
     fn by_own(
         &self,
-        (mut used, sends): (f64, f64),
+        mut used: f64,
         cells: &[SignalCell],
         now_micros: u64,
         window: impl FnOnce() -> Option<u32>,
-    ) -> Option<(f64, f64, f64)> {
+    ) -> Option<(f64, f64)> {
         let facts = RequestFacts {
             now_micros,
             ..RequestFacts::default()
@@ -763,15 +746,15 @@ impl LoadLimitRule {
             used += value * coefficient;
         }
         let capacity = match &self.capacity {
-            None => return Some((used, self.bound, sends)),
+            None => return Some((used, self.bound)),
             Some(OwnLimit::Signal(signal)) => signal.among(cells, signal.oldest(&facts))?,
             Some(OwnLimit::RunningWindow) => {
                 let bound = |window| percent_of(f64::from(window), self.rest);
-                return Some((used, window().map_or(f64::INFINITY, bound), sends));
+                return Some((used, window().map_or(f64::INFINITY, bound)));
             }
         };
         let bound = percent_of(capacity.clamp(LOAD_LIMIT_MIN, LOAD_LIMIT_MAX), self.rest);
-        (capacity > 0.0).then_some((used, bound, sends))
+        (capacity > 0.0).then_some((used, bound))
     }
 
     /// Whether the load limit counts a worker by its report alone
@@ -793,16 +776,12 @@ impl LoadLimitRule {
 /// `workers`, one restate at a time: one lock orders them.
 ///
 /// Laid out as written: what a judgment reads fills the first cache line,
-/// and what the restates alone keep, the next.
+/// and what the restates alone keep follows it.
 #[derive(Debug, Default)]
 #[repr(C, align(64))]
 struct LoadLimitSums {
-    /// What the counted workers hold, as each one's last restate left it,
-    /// what they can hold, and the host's own sends in what they hold
-    /// ([`LoadLimitRule::part`]): three `f64`s' bits, each made of its
-    /// [`Exact`] sum and kept twice. The
-    /// lowest bit of `turn` names the three that stand. A restate writes
-    /// the other three whole and moves `turn` behind them.
+    /// Use, ceiling and the host's sends within that use, each from its [`Exact`] sum.
+    /// A restate writes the other three words before changing the low bit of `turn`.
     words: [[AtomicU64; 3]; 2],
     turn: AtomicUsize,
     /// The workers the load limit counts.
@@ -887,7 +866,7 @@ impl LoadLimitSums {
     /// Puts `new` in the place of `old`: one worker's part, its capacity
     /// and the host's own sends in that part. Each word reads the parts
     /// counted now, whatever order they came, changed and left in.
-    fn restated(&self, old: &mut Option<(f64, f64, f64)>, new: Option<(f64, f64, f64)>) {
+    fn restated(&self, old: &mut Option<(f64, f64, f64)>, new: Option<(f64, f64, f64)>) -> f64 {
         match (old.is_some(), new.is_some()) {
             (false, true) => {
                 if self.workers.fetch_add(1, Relaxed) == 0 {
@@ -909,13 +888,7 @@ impl LoadLimitSums {
         let unbound = self.unbound.load(Relaxed) + unbound(is.1) - unbound(was.1);
         self.unbound.store(unbound, Relaxed);
         // A ceiling that is no number reads as 0: it refuses, never admits.
-        let finite = |ceiling: f64| {
-            if ceiling < f64::INFINITY {
-                ceiling
-            } else {
-                0.0
-            }
-        };
+        let finite = |ceiling: f64| if ceiling.is_finite() { ceiling } else { 0.0 };
         let sum = |at: usize, was: f64, is: f64| {
             let words = &self.exact[at];
             let now = words.load();
@@ -942,6 +915,7 @@ impl LoadLimitSums {
         next[2].store(sent.to_bits(), Release);
         self.turn.store(turn.wrapping_add(1), Release);
         *old = new;
+        ceiling
     }
 }
 
@@ -953,97 +927,95 @@ const PART_MOST: f64 = 1e27;
 /// Two to the 64th: the least double over every `u64`.
 const TWO_TO_64: f64 = 18_446_744_073_709_551_616.0;
 
-/// An [`Exact`] sum as four words, the low half of each integer first:
-/// written by restates alone, under one lock, so each word goes `Relaxed`.
+/// Only restates read and write these words, under one lock.
 #[derive(Debug, Default)]
-struct ExactWords([AtomicU64; 4]);
+struct ExactWords([AtomicU64; 5]);
 
 impl ExactWords {
     fn load(&self) -> Exact {
-        let [a, b, c, d] = self.0.each_ref().map(|word| u128::from(word.load(Relaxed)));
+        let [a, b, c, d, fine] = self.0.each_ref().map(|word| u128::from(word.load(Relaxed)));
         Exact {
             sixty_fourths: a | b << 64,
             steps: c | d << 64,
+            fine: fine as u64,
         }
     }
 
     fn store(&self, exact: Exact) {
-        let Exact {
-            sixty_fourths,
-            steps,
-        } = exact;
-        let words = [sixty_fourths, sixty_fourths >> 64, steps, steps >> 64];
-        for (word, value) in self.0.iter().zip(words) {
-            word.store(value as u64, Relaxed);
-        }
+        let [a, b, c, d, fine] = &self.0;
+        a.store(exact.sixty_fourths as u64, Relaxed);
+        b.store((exact.sixty_fourths >> 64) as u64, Relaxed);
+        c.store(exact.steps as u64, Relaxed);
+        d.store((exact.steps >> 64) as u64, Relaxed);
+        fine.store(exact.fine, Relaxed);
     }
 }
 
-/// A sum of parts kept exactly: each part's whole 64ths, and the rest in
-/// steps of 2^-102 (about 2e-31), the rest under a step dropped.
-///
-/// A part reads at most [`PART_MOST`], under 2^90: under 2^96 64ths and
-/// 2^96 steps. `workers` counts at most 2^32 parts, so each sum stays under
-/// 2^128. The least ceiling a load limit states is 1% of 1e-12: a step is
-/// under 2^-55 of it, far inside the 2^-40 that [`fits`] forgives.
+/// Each part contributes fewer than 2^96 whole 64ths and 2^96 steps of 2^-102.
+/// Both sums fit 128 bits for 2^32 workers. The last word carries into the steps.
+/// A part drops less than 2^-166. Even a 1% reopen mark on a ceiling of
+/// 1e-14 times 2^-53 spans over 2^59 such units, enough for [`fits`].
 #[derive(Clone, Copy, Debug, Default)]
 struct Exact {
     sixty_fourths: u128,
     steps: u128,
+    fine: u64,
 }
 
 impl Exact {
-    /// Steps in a 64th.
     const STEPS: f64 = (1u128 << 96) as f64;
 
-    /// The sum of `part` alone: a function of the part. Under 0 it reads 0.
-    /// A use that is no number reads as [`PART_MOST`]: over every finite
-    /// ceiling, so refused there, and under no ceiling admitted, as any use.
+    /// Negative parts read as zero. NaN reads as [`PART_MOST`], above every finite ceiling.
     fn of(part: f64) -> Self {
         let scaled = part.min(PART_MOST) * 64.0;
-        if scaled < TWO_TO_64 {
-            // The processor's own casts: the 128-bit ones and `trunc` are
-            // calls. The cast truncates, and reads a part under 0 as 0. A
-            // double from 2^53 is whole, so the rest is exact.
-            let whole = scaled as u64;
-            let rest = scaled - whole as f64;
-            let steps = if rest > 0.0 {
-                (rest * Self::STEPS) as u128
-            } else {
-                0
-            };
+        if scaled >= TWO_TO_64 {
             return Self {
-                sixty_fourths: u128::from(whole),
-                steps,
+                sixty_fourths: scaled as u128,
+                ..Self::default()
             };
         }
-        let whole = scaled.trunc();
+        let whole = scaled as u64;
+        let rest = (scaled - whole as f64) * Self::STEPS;
+        let (steps, fine) = if rest >= TWO_TO_64 {
+            (rest as u128, 0)
+        } else if rest > 0.0 {
+            let units = (rest * TWO_TO_64) as u128;
+            (units >> 64, units as u64)
+        } else {
+            (0, 0)
+        };
         Self {
-            sixty_fourths: whole as u128,
-            steps: ((scaled - whole) * Self::STEPS) as u128,
+            sixty_fourths: u128::from(whole),
+            steps,
+            fine,
         }
     }
 
     /// This sum with `is` in the place of `was`, a part it holds.
     fn moved(self, was: Self, is: Self) -> Self {
+        let (fine, borrow) = self.fine.overflowing_sub(was.fine);
+        let (fine, carry) = fine.overflowing_add(is.fine);
         Self {
             sixty_fourths: self.sixty_fourths - was.sixty_fourths + is.sixty_fourths,
-            steps: self.steps - was.steps + is.steps,
+            steps: self.steps - was.steps - u128::from(borrow) + is.steps + u128::from(carry),
+            fine,
         }
     }
 
-    /// The sum as a double, rounded once: a function of the two integers.
+    /// Round once, retaining a sticky bit below the rounding bit.
     fn value(self) -> f64 {
-        // A whole number of 64ths under 2^53 is a double as it stands.
-        if self.steps == 0 && self.sixty_fourths < 1 << 53 {
+        if self.steps == 0 && self.fine == 0 && self.sixty_fourths < 1 << 53 {
             return self.sixty_fourths as u64 as f64 / 64.0;
+        }
+        if self.sixty_fourths == 0 && self.steps < 1 << 64 {
+            let units = (self.steps << 64) | u128::from(self.fine);
+            return units as f64 / (64.0 * Self::STEPS * TWO_TO_64);
         }
         let whole = self.sixty_fourths + (self.steps >> 96);
         let steps = self.steps & ((1 << 96) - 1);
-        // In 128 bits, the steps cut off kept as one bit under the round bit.
         let cut = (128 - whole.leading_zeros()).saturating_sub(32);
         let top = (whole << (96 - cut)) | (steps >> cut);
-        let sticky = u128::from(steps & ((1 << cut) - 1) != 0);
+        let sticky = u128::from(self.fine != 0 || steps & ((1 << cut) - 1) != 0);
         let scale = f64::from_bits(u64::from(1023 + cut - 102) << 52);
         (top | sticky) as f64 * scale
     }
@@ -1561,10 +1533,30 @@ impl LoadLimits {
         self.rules.iter().zip(&self.sums)
     }
 
-    /// What a member holds of each load limit ahead of its first restate:
-    /// nothing, one place a load limit.
-    fn no_parts(&self) -> Vec<Option<(f64, f64, f64)>> {
+    fn no_parts(&self) -> Vec<Option<WorkerLoad>> {
         vec![None; self.rules.len()]
+    }
+
+    fn replace(&self, at: usize, old: &mut Option<WorkerLoad>, new: Option<WorkerLoad>) {
+        let weights = self.rules[at].weights();
+        let weighed = |load: WorkerLoad| {
+            let sent = weighted(load.sends, weights);
+            (load.reported + sent, load.ceiling, sent)
+        };
+        let ceiling = self.sums[at].restated(&mut old.map(weighed), new.map(weighed));
+        if *old == new {
+            return;
+        }
+        if let Some(list) = self.put_out_list() {
+            let separate = |load: WorkerLoad| (load.reported, load.sends);
+            list.restated(
+                at,
+                separate(old.unwrap_or_default()),
+                separate(new.unwrap_or_default()),
+                ceiling,
+            );
+        }
+        *old = new;
     }
 
     /// Counts the `part` of one send to a worker of `pool` since the
@@ -1671,7 +1663,7 @@ struct Member {
     load_limits: Arc<LoadLimits>,
     pool: usize,
     since: Arc<Since>,
-    parts: Vec<Option<(f64, f64, f64)>>,
+    parts: Vec<Option<WorkerLoad>>,
 }
 
 /// A worker object as a count of sends names its first row: its id and its
@@ -1762,7 +1754,10 @@ impl Held {
                 .sized()
                 .then(|| member.since.left.swap(0, Acquire));
             let rules = load_limits.limits().zip(&mut member.parts);
-            for ((rule, sums), part) in rules.filter(|((rule, _), _)| rule.pool == pool) {
+            for (at, ((rule, _), part)) in rules.enumerate() {
+                if rule.pool != pool {
+                    continue;
+                }
                 let part_now = || {
                     rule.part(
                         id,
@@ -1773,7 +1768,7 @@ impl Held {
                         max_age_micros,
                     )
                 };
-                sums.restated(part, ready.then(part_now).flatten());
+                load_limits.replace(at, part, ready.then(part_now).flatten());
             }
             load_limits.less_since(pool, taken);
             if let Some(left) = left {
@@ -2762,8 +2757,9 @@ impl Admitted {
                 // from before this pass lands on the member's sums still:
                 // they settle it when the last such table falls.
                 for mut member in leave {
-                    let sums = member.load_limits.limits().zip(&mut member.parts);
-                    sums.for_each(|((_, sums), part)| sums.restated(part, None));
+                    for (at, part) in member.parts.iter_mut().enumerate() {
+                        member.load_limits.replace(at, part, None);
+                    }
                     member.since.settle();
                 }
             }

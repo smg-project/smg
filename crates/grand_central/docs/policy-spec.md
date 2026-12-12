@@ -1935,7 +1935,7 @@ These rules hold where a store tells the session table of its workers, as a stan
 - The table records keys again once keys leave it: at the sweep after their `ttl_s` ends, or with a worker the table forgets.
 
 - Under a rule with no expiry, a key that holds no pin can also leave when its request pins none.
-  Such a request is shed, placed by a fallback with no pin, or refused at its commit by every target.
+  Such a request is shed, placed by a fallback with no pin, refused at its commit by every target, or released as a late decision.
 
 - The key stays where another request read it, or where a walk took its row out under its own request's decision.
   It then holds its room with no pin until a request of the key pins a worker.
@@ -3134,8 +3134,12 @@ Each role is one *side* of the plan, with a profile of its own.
 
 A single request passes over a binding of `pd-pair` or `epd`.
 A spec writes its `pd-pair` and `epd` bindings first.
-Behind one that asks a fact of the request, it writes one for the same models that asks none, ahead of the `single` binding.
+Behind one that asks a fact of the request, it writes one of the same plan, `overload` block and models that asks none, ahead of the `single` binding.
 A pair's request passes over no binding: it is declined where the first binding that matches it is of the `single` plan.
+
+A start warns where a `pd-pair` or `epd` binding stands behind a `single` binding that shares a model with it.
+It does not warn where a binding ahead of the `single` one takes those pairs first.
+Such a binding asks nothing of the request, and names every model of the `single` binding or of the pair's.
 
 A pair needs `pd-pair` or `epd`, and a request with encode items needs `epd`.
 

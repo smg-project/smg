@@ -54,9 +54,10 @@ use crate::{
 use crate::{
     engine::{
         decision::{ShedReason, Target, ADMISSION_PREEMPTED},
-        decision_engine::HeldDecision,
+        decision_engine::{DecideOutcome, HeldDecision},
         framework::admission::{put_out::Listed, LoadLimits, Part},
         lease_events,
+        view::tokens_or_text,
     },
     tracking::{
         lease::{Said, Side},
@@ -226,19 +227,18 @@ impl Listings {
         taken
     }
 
-    /// The listing of the lease that `held` holds, where one stands, was
-    /// sent on `side` to the target at `index`: a count took the send
-    /// ([`LoadLimits::sent_listed`]).
-    fn sent(&self, held: &HeldDecision<'_>, side: Side, index: u8) {
+    /// A decode counts its own prompt size. The other sides state the tokens cached.
+    fn counted(&self, lease: u64, side: Side, tokens: impl FnOnce() -> u32) {
         if self.kept.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let Some(shard) = self.of(held.lease.id.0) else {
+        let Some(shard) = self.of(lease) else {
             return;
         };
-        if let Some(listing) = shard.lock().get(&held.lease.id.0) {
-            let holds = lease_events::held_at_send(held, side, index);
-            listing.room.sent_listed(&listing.listed, side, Some(holds));
+        if let Some(listing) = shard.lock().get(&lease) {
+            listing
+                .room
+                .sent_listed(&listing.listed, side, Some(tokens()));
         }
     }
 
@@ -344,6 +344,7 @@ pub(crate) fn take_offered() -> Option<OfLease> {
         part,
         pools,
         band,
+        ended: None,
     })
 }
 
@@ -391,18 +392,14 @@ pub(crate) fn sent_no_byte(said: &Said) -> bool {
 
 #[cfg(feature = "controller")]
 impl Loaded<'_, '_> {
-    /// A word of the lease `lease`, which `gateway` holds, under a spec whose admissions
-    /// may put a placed request out ([`OfLease`]). A send lists the lease as the newest of
-    /// its band (an arrival puts out the request whose send it heard last); each send moves
-    /// the listing to what the counts hold of its side, which `sent` reads off the file
-    /// ([`LoadLimits::sent_listed`]). An end or release of a lease no arrival named leaves the
-    /// list. A named one counts as put out, by its band and the arrival's, where
-    /// [`sent_no_byte`] holds, and otherwise as a lost try, even where its gateway put the
-    /// request out just as its worker's answer ended. A put-out lease's room goes to its
-    /// order of tickets in this call, after the workers `went` states are restated (`went`
-    /// is called for no other lease); a room no ticket takes is owed to the upkeep's next
-    /// pass. A lease of an earlier spec keeps nothing here; one a new leader learned from a
-    /// gateway's hello was offered to no list.
+    /// The first dispatch lists this gateway's lease as the newest of its band.
+    /// Each dispatch updates its side's credit from the file ([`LoadLimits::sent_listed`]).
+    /// At the end, a named lease counts as put out by both bands if [`sent_no_byte`]
+    /// holds, otherwise as a lost try. An unnamed lease simply leaves the list.
+    /// Only a lease put out calls `went`. Its workers are restated before its order
+    /// of tickets takes the room here or at the next upkeep if none takes it now.
+    /// An earlier spec's lease keeps nothing here. A new leader offers no lease
+    /// learned from a gateway's hello.
     ///
     /// # Invariants
     /// - Called after the word's telling: the lease's booking has ended and
@@ -433,23 +430,30 @@ impl Loaded<'_, '_> {
                     part,
                     pools,
                     band,
+                    ended,
                 },
                 Said::Dispatched(dispatch, _),
             ) => {
                 let waker = Waker::from(Arc::new(Names { gateway, lease }));
-                let list = room.put_out_list();
-                let listed = list.and_then(|list| list.list_named(part, pools, band, waker));
-                if let Some(listed) = listed {
-                    let (side, held) = sent(*dispatch);
-                    room.sent_listed(&listed, side, held);
+                let Some(list) = room.put_out_list() else {
+                    return;
+                };
+                let first = |listed: &Listed| {
+                    if let Some(ended) = ended {
+                        room.sent_listed(listed, ended, None);
+                    }
+                    let (side, counted) = sent(*dispatch);
+                    room.sent_listed(listed, side, counted);
+                };
+                if let Some(listed) = list.list_named(part, pools, band, waker, first) {
                     admitted.keep_out(lease, OfLease::Listed { room, listed });
                 }
             }
             // An end ahead of the send: the request stood on no list.
             (OfLease::Offered { .. }, _) => {}
             (OfLease::Listed { room, listed }, Said::Dispatched(dispatch, _)) => {
-                let (side, held) = sent(*dispatch);
-                room.sent_listed(&listed, side, held);
+                let (side, counted) = sent(*dispatch);
+                room.sent_listed(&listed, side, counted);
                 admitted.keep_out(lease, OfLease::Listed { room, listed });
             }
             (OfLease::Listed { room, listed }, _) => {
@@ -480,24 +484,6 @@ impl Loaded<'_, '_> {
                 }
             }
         }
-    }
-
-    /// A decode call issued the decode of the lease `lease`, and the counts took it with no word
-    /// of the lease: its listing holds the decodes as behind a counted send.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn decode_call_issued(self, lease: u64) {
-        let admitted = self.document.spec.engine().admitted();
-        let Some(admitted) = admitted.filter(|on| on.puts_out()) else {
-            return;
-        };
-        let Some(kept) = admitted.take_out(lease) else {
-            return;
-        };
-        if let OfLease::Listed { room, listed } = &kept {
-            room.sent_listed(listed, Side::Decode, Some(0));
-        }
-        admitted.keep_out(lease, kept);
     }
 }
 
@@ -685,10 +671,18 @@ impl InProcess {
         wait
     }
 
-    /// One word of the lease that `held` holds was told, under a spec that
-    /// lists placed requests, or of a lease an earlier spec issued. A send
-    /// ends nothing: a single's or a prefill's send moves the listing to the
-    /// tokens left to prefill that it counts ([`LoadLimits::sent_listed`]).
+    /// A decode kept from the stages still holds its original booking until dispatch.
+    pub(super) fn decode_listed(&self, answer: &DecideOutcome) {
+        if let Some(issued) = answer.lease {
+            if lease_events::stages_hear(&answer.decision, Side::Decode) {
+                self.listings.counted(issued.lease.id.0, Side::Decode, || {
+                    issued.lease.prompt_size()
+                });
+            }
+        }
+    }
+
+    /// A send moves the listing to the tokens the send counts.
     /// Any other word ends the listing of the lease's request.
     /// A pair's guard lends no state of its sides, so the first end of either
     /// side ends the pair's listing, and from there nobody puts it out.
@@ -699,16 +693,22 @@ impl InProcess {
     /// whose room no ticket took keeps its listing for its next word, which
     /// offers the room again. One load where the engine keeps no listing.
     pub(super) fn lease_said(&self, held: &HeldDecision<'_>, said: Said) {
+        let lease = held.lease.id.0;
         if let Said::Dispatched(dispatch, _) = said {
-            // A guard says its lease's own side. A pair's decode keeps its
-            // pool: its issue or this send is counted.
-            if dispatch.side != Side::Decode {
-                self.listings
-                    .sent(held, dispatch.side, dispatch.target_index);
+            let side = dispatch.side;
+            if side == Side::Decode {
+                if !lease_events::stages_hear(held.decision, side) {
+                    self.listings.counted(lease, side, || {
+                        tokens_or_text(held.decode.tokens, held.decode.bytes)
+                    });
+                }
+            } else {
+                self.listings.counted(lease, side, || {
+                    lease_events::held_at_send(held, side, dispatch.target_index)
+                });
             }
             return;
         }
-        let lease = held.lease.id.0;
         let Some(mut listing) = self.listings.take(lease) else {
             return;
         };

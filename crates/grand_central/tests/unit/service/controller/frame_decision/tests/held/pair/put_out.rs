@@ -50,7 +50,7 @@ fn full_at(sends: [u32; 2]) -> Bed {
 
 /// The frame of the pair `n` at its prefill in the band -5: an arrival of
 /// a band that the first queue of [`full_at_two_pairs`] holds.
-fn arrival(n: u8) -> proto::DecideRequest {
+pub(super) fn arrival(n: u8) -> proto::DecideRequest {
     let mut frame = pair_frame(n, false);
     frame.facts.as_mut().expect("the frame's facts").priority = -5;
     frame
@@ -118,7 +118,7 @@ fn an_arrival_names_a_pair_once_by_the_send_heard_of_it() {
 
 /// A pair that its host gives up between its two sends says two words:
 /// its prefill ends cancelled, and its decode is released as abandoned.
-/// The first leaves the decode issued, and moves nothing. The second is
+/// The first leaves only the decode counted on the list. The second is
 /// the pair's last word. The pair is counted as put out there, once, and
 /// its room goes to the arrival's ticket in that call. The prefill's send
 /// ended a word before, and stood in its worker's sums since: the last
@@ -248,6 +248,18 @@ fn a_pair_given_up_a_side_at_a_time_hands_its_room_on_at_its_last_word() {
     );
 }
 
+fn call_decode((store, objects): &Bed, lease: LeaseId, tokens: u32) -> DecodeIssue {
+    let mut call = at_call(2, lease, WireModes::NONE, None);
+    let facts = call.facts.as_mut().expect("the frame's facts");
+    facts.priority = -100;
+    facts.prompt_tokens = tokens;
+    call.holds_requests = true;
+    let (_, issued) = leased_call(store, objects, call, Instant::now());
+    let (side, issue) = issued.expect("the call issues the side");
+    assert_eq!(side.tokens, tokens);
+    issue
+}
+
 /// A word or a call of a pair's decode side.
 #[derive(Clone, Copy, Debug)]
 enum Decodes {
@@ -257,14 +269,15 @@ enum Decodes {
     Sent,
     /// A decode call that issues the side.
     Called,
+    TakenBack,
+    Late,
 }
 
-/// Of two pairs, an arrival names the newer where its row left its decode counted, else has room.
 #[test]
 fn a_listed_pair_holds_the_decodes_while_the_counts_hold_its_decode() {
-    use Decodes::{Called, Nowhere, Sent};
+    use Decodes::{Called, Late, Nowhere, Sent, TakenBack};
     // Whether the decode is issued with its prefill, its side's words, whether the counts hold it.
-    let rows: [(bool, &[Decodes], bool); 11] = [
+    let rows: [(bool, &[Decodes], bool); 16] = [
         (true, &[], true),
         (true, &[Sent], true),
         (true, &[Nowhere], true),
@@ -276,14 +289,20 @@ fn a_listed_pair_holds_the_decodes_while_the_counts_hold_its_decode() {
         (false, &[Called], true),
         (false, &[Called, Sent], true),
         (false, &[Called, Nowhere], true),
+        (false, &[Called, TakenBack], false),
+        (false, &[Nowhere, Called, TakenBack], false),
+        (false, &[Nowhere, Called, Late], false),
+        (false, &[Called, TakenBack, Sent], true),
+        (false, &[Called, Late, Called], true),
     ];
     for (issued, words, held) in rows {
         let bed = full_at_two_decodes();
-        let (store, objects) = (&bed.0, &bed.1);
+        let store = &bed.0;
         let hand = open(store, GATEWAY);
         let session = session_of(store, GATEWAY);
         let [(older, _), (newer, _)] = two_sent(&bed, &hand, !issued);
         send(&bed, &hand, &older, proto::Side::Decode);
+        let mut issue = None;
         for word in words {
             match word {
                 Nowhere => {
@@ -292,24 +311,98 @@ fn a_listed_pair_holds_the_decodes_while_the_counts_hold_its_decode() {
                     read.expect("the frame reads");
                 }
                 Sent => send(&bed, &hand, &newer, proto::Side::Decode),
-                Called => {
-                    let mut call = at_call(2, newer.id, WireModes::NONE, None);
-                    call.facts.as_mut().expect("the frame's facts").priority = -100;
-                    call.holds_requests = true;
-                    let (_, side) = leased_call(store, objects, call, Instant::now());
-                    assert!(side.is_some(), "{words:?}: the call issues the side");
+                Called => issue = Some(call_decode(&bed, newer.id, newer.tokens)),
+                TakenBack => {
+                    assert!(store.take_back_decode(GATEWAY, newer.id, ReleaseReason::Abandoned));
+                    pass(store);
+                }
+                Late => {
+                    let issue = issue.take().expect("a call to undo");
+                    assert!(store.unissue_decode(
+                        GATEWAY,
+                        newer.id,
+                        issue,
+                        ReleaseReason::LateDecision
+                    ));
+                    pass(store);
                 }
             }
         }
 
-        let answer = pair_answered(&bed, arrival(3), false);
-        let named = session.take_named();
-        if held {
-            assert_eq!(named, [newer.id.0], "{issued} {words:?}: {answer:?}");
+        let decodes = if held { 2.0 } else { 1.0 };
+        assert_eq!(booked_on(store).0, [2.0, decodes], "{issued} {words:?}");
+        let (next, victim) = if held {
+            (3, newer)
         } else {
-            assert!(answer.pick().is_some(), "{issued} {words:?}: {answer:?}");
-            assert!(named.is_empty(), "{issued} {words:?}: {named:?}");
+            let _unsent = pair_of(&bed, 3, false);
+            (4, older)
+        };
+        let _ticket = ticket_of(&pair_answered(&bed, arrival(next), false));
+        assert_eq!(session.take_named(), [victim.id.0], "{issued} {words:?}");
+    }
+}
+
+#[test]
+fn a_counted_decode_frees_the_tokens_of_its_call_before_and_after_dispatch() {
+    for dispatched in [false, true] {
+        let document = PolicySpec::pair_presets(TURNS, TURNS).expect("the pair");
+        let limits = serde_json::json!({
+            "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 256, "metrics": [{ "name": "sent.tokens" }] }],
+        });
+        let bed = pair_bed(granting(document, limits, true));
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+        let (pair, _) = pair_of(&bed, 1, true);
+        assert_eq!(pair.tokens, 0);
+        send(&bed, &hand, &pair, proto::Side::Prefill);
+        let _issue = call_decode(&bed, pair.id, 512);
+        if dispatched {
+            send(&bed, &hand, &pair, proto::Side::Decode);
         }
+        pass(store);
+        assert_eq!(booked_on(store).0, [1.0, 512.0]);
+        let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+        assert_eq!(session.take_named(), [pair.id.0], "dispatched {dispatched}");
+    }
+}
+
+#[test]
+fn a_pair_whose_prefill_ended_can_free_only_decode_room() {
+    for (prefills, sent_first) in [(true, true), (false, true), (true, false), (false, false)] {
+        let bed = if prefills {
+            full_at_two_pairs()
+        } else {
+            full_at_two_decodes()
+        };
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+        let (older, _) = pair_of(&bed, 1, false);
+        send(&bed, &hand, &older, proto::Side::Prefill);
+        let (newer, _) = pair_of(&bed, 2, false);
+        if sent_first {
+            send(&bed, &hand, &newer, proto::Side::Prefill);
+        }
+        completed(store, &hand, &prefill_ended(&newer)).expect("the prefill ends");
+        if !sent_first {
+            send(&bed, &hand, &newer, proto::Side::Decode);
+        }
+        pass(store);
+        assert_eq!(booked_on(store).0, [1.0, 2.0]);
+        let (next, victim) = if prefills {
+            let _unsent = pair_of(&bed, 3, false);
+            (4, older)
+        } else {
+            (3, newer)
+        };
+        let _ticket = ticket_of(&pair_answered(&bed, arrival(next), false));
+        assert_eq!(
+            session.take_named(),
+            [victim.id.0],
+            "prefills {prefills}, sent first {sent_first}"
+        );
     }
 }
 

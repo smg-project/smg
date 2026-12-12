@@ -3,7 +3,7 @@
 //! of the members outside a list, and the engine's
 //! families of the panics it held and of its shadow decisions and the
 //! worker crate's count of health probes, each as a gateway names it.
-//! They live on a
+//! All but the decision histogram live on a
 //! recorder of the controller's own, not the process global, so a gateway
 //! that embeds the controller keeps its recorder and two controllers in
 //! one test process keep theirs; the admin listener renders it in the
@@ -16,6 +16,7 @@
 //! series is added what its count grew by.
 
 use std::{
+    fmt::Write as _,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
@@ -33,7 +34,7 @@ use smg_worker::{
 };
 
 use super::{
-    decision_slots::DecideStats,
+    decision_slots::{DecideStats, ANSWER_TIME_BOUNDS},
     policy::generations::Generations,
     readiness::{Sample, State},
 };
@@ -149,6 +150,10 @@ pub(crate) const DECIDE_CANDIDATES_UNDIALED_TOTAL: &str =
 /// it waited to be sent.
 pub(crate) const DECIDE_BUDGET_OUTLASTED_TOTAL: &str =
     "smg_grand_central_decide_budget_outlasted_total";
+/// A histogram of the time from a decide request's receipt to its decider's
+/// last clock read before the answer, by `outcome` (`decision`, `busy`). A
+/// request answered before it reaches a decider is not in it.
+pub(crate) const DECIDE_SECONDS: &str = "smg_grand_central_decide_seconds";
 /// Members whose engine family or zone the standing generation's list does
 /// not name, by `list` (`engines`, `zones`). Such a member is admitted and
 /// reads position 0 in that field. A generation with no list counts none.
@@ -367,8 +372,8 @@ pub(crate) struct Scraped<'a> {
 impl Metrics {
     /// A recorder with the series registered and the start time set.
     ///
-    /// No histogram lives here yet, so the recorder needs no upkeep task;
-    /// the first histogram brings one.
+    /// No histogram lives on the recorder, so it needs no upkeep task:
+    /// [`DECIDE_SECONDS`] is written beside its render.
     pub(crate) fn new() -> Self {
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
@@ -673,7 +678,9 @@ impl Metrics {
         }
         self.observe_decides(decides);
         self.observe_store(store().into(), &mut one);
-        self.handle.render()
+        let mut page = self.handle.render();
+        write_decide_seconds(decides, &mut page);
+        page
     }
 
     /// Sets the decide counters from the deciders' and the streams' atomics.
@@ -822,6 +829,33 @@ impl Metrics {
         for (gauge, state) in self.state.iter().zip(State::ALL) {
             gauge.set(if state == now { 1.0 } else { 0.0 });
         }
+    }
+}
+
+const DECIDE_BOUNDS: [&str; ANSWER_TIME_BOUNDS.len()] = [
+    "0.00001", "0.000025", "0.00005", "0.0001", "0.00025", "0.0005", "0.001", "0.0025", "0.005",
+    "0.01", "0.025", "0.05", "0.1",
+];
+
+/// Each outcome's count is its cumulative `+Inf` bucket.
+fn write_decide_seconds(counts: &DecideStats, page: &mut String) {
+    let name = DECIDE_SECONDS;
+    let help = "Time from receipt to the decider's last clock read before answering, by the decider's outcome";
+    let _ = writeln!(page, "# HELP {name} {help}\n# TYPE {name} histogram");
+    for (index, outcome) in DecideStats::OUTCOMES.iter().enumerate() {
+        let (buckets, nanos) = counts.answer_times(index);
+        let bounds = DECIDE_BOUNDS.iter().copied().chain(["+Inf"]);
+        let mut under = 0_u64;
+        for (bound, count) in bounds.zip(buckets) {
+            under += count;
+            let _ = writeln!(
+                page,
+                "{name}_bucket{{outcome=\"{outcome}\",le=\"{bound}\"}} {under}"
+            );
+        }
+        let seconds = nanos as f64 / 1_000_000_000.0;
+        let _ = writeln!(page, "{name}_sum{{outcome=\"{outcome}\"}} {seconds}");
+        let _ = writeln!(page, "{name}_count{{outcome=\"{outcome}\"}} {under}");
     }
 }
 
