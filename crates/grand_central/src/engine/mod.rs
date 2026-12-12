@@ -115,7 +115,7 @@ pub use sticky_sessions::{
 pub use view::{
     fingerprint, key_of_session, permille, AffinityFacts, AffinityHolder, AffinityRows, Candidate,
     Constraints, Engines, FixedFacts, HashKind, Header, Health, Identity, LoadRow, MediaCounts,
-    ModelFingerprint, OverloadRegime, Phase, PoolFacts, RequestFacts, Role, Session,
+    ModelFingerprint, OverloadRegime, Phase, PoolFacts, RefusedPlaces, RequestFacts, Role, Session,
     SessionCountedUnder, SignalSource, TreeMatch, WireModes, WorkerId, ZoneCapacity,
     TEXT_BYTES_PER_TOKEN,
 };

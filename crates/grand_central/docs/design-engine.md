@@ -851,6 +851,9 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    From 16 places a side, a pick of two draws again past a drawn place its filters refuse, up to eight refused draws a side.
    The trace of a pair whose prefill draw went past a refused place counts no survivors.
    Under 16, and under `random` or `passthrough`, the first refused place leaves the pair to the whole pass.
+   A host may keep each list's refused places as a set (`PairAdmission::refused_places`): a pick of two then draws among the other places, and still asks the host of each place it draws.
+   Where the set matches the host's answers, the pair is the one the whole pass names for that seed, and a side with no open place goes to the whole pass.
+   With half the decodes full, or all but one, such a pick adds under 1 microsecond to a pair with every place open.
    Where the draws give up, the whole pass decides, stamps the places asked from the answers kept and asks the host of every other place.
    That whole pass decides under the request's seed masked, a stream of its own: by the seed as it came its picker would read the values the refused draw read, and with several places refused the places admitted would not be picked alike.
    The trace of that decision keeps the request's seed, from which the whole decision replays.

@@ -609,3 +609,75 @@ fn a_load_row_reads_its_permille_as_a_ratio() {
     };
     assert!((row.kv_usage() - 0.25).abs() < 1e-6);
 }
+
+type Pattern = Box<dyn Fn(usize) -> bool>;
+
+fn refused_set(places: usize, refused: impl Fn(usize) -> bool) -> RefusedPlaces {
+    let set = RefusedPlaces::new(places);
+    (0..places).filter(|&at| refused(at)).for_each(|at| {
+        set.refuse(at);
+    });
+    set
+}
+
+/// Every size from 1 to 200 places, across the word bounds.
+#[test]
+fn an_open_place_by_rank_is_the_one_a_count_in_place_order_names() {
+    let mut draw = crate::Draw::new(7);
+    for places in 1..=200 {
+        let mut random = vec![false; places];
+        random.iter_mut().for_each(|bit| *bit = draw.below(3) == 0);
+        let patterns: [(&str, Pattern); 8] = [
+            ("none", Box::new(|_| false)),
+            ("all", Box::new(|_| true)),
+            ("all but the first", Box::new(|at| at != 0)),
+            ("all but 63", Box::new(|at| at != 63)),
+            ("all but 64", Box::new(|at| at != 64)),
+            ("all but the last", Box::new(move |at| at + 1 != places)),
+            ("every other", Box::new(|at| at.is_multiple_of(2))),
+            ("a third", Box::new(move |at| random[at])),
+        ];
+        for (name, refused) in patterns {
+            let set = refused_set(places, &refused);
+            let counted = (0..places).filter(|&at| refused(at)).count();
+            assert_eq!(set.count() as usize, counted, "{name} of {places}");
+            let open: Vec<usize> = (0..places).filter(|&at| !refused(at)).collect();
+            let excepts = [None, open.first().copied(), open.last().copied(), Some(63)];
+            for except in excepts {
+                let named: Vec<usize> = open
+                    .iter()
+                    .copied()
+                    .filter(|&at| Some(at) != except)
+                    .collect();
+                for rank in 0..=named.len() {
+                    assert_eq!(
+                        set.open_at(places, except, rank),
+                        named.get(rank).copied(),
+                        "{name} of {places}, except {except:?}, rank {rank}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_set_counts_the_places_whose_bit_it_changed() {
+    let set = RefusedPlaces::new(70);
+    assert!(set.refuse(69));
+    assert!(!set.refuse(69), "held refused already");
+    assert!(!set.refuse(128), "past the set");
+    assert!(set.refuse(0));
+    assert_eq!(set.count(), 2);
+    assert!(set.open(69));
+    assert!(!set.open(69), "open already");
+    assert!(!set.open(500), "past the set");
+    assert_eq!(set.count(), 1);
+    assert_eq!(set.open_at(200, None, 0), Some(1));
+    assert_eq!(
+        set.open_at(200, None, 198),
+        Some(199),
+        "past the set's words"
+    );
+    assert_eq!(set.open_at(200, None, 199), None);
+}

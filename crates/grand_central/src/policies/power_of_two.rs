@@ -6,7 +6,7 @@ use crate::{
     engine::{
         decision::Targets,
         framework::{DrawUnit, Picker, Shortlist, TieBand, DRAW_BOUND, DRAW_FROM},
-        view::{Candidate, PoolFacts, RequestFacts},
+        view::{Candidate, PoolFacts, RefusedPlaces, RequestFacts},
     },
     policies::standard_filters,
     stages::{
@@ -103,6 +103,7 @@ fn draw_two_kept(
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
+    held: Option<&RefusedPlaces>,
 ) -> bool {
     // A small pool's count starts as far over zero as its bound stands
     // under the one `draw_kept` counts against: its first refused row ends
@@ -114,6 +115,9 @@ fn draw_two_kept(
     } else {
         (draw, 0)
     };
+    if let Some(held) = held {
+        return draw_two_open(draw, candidates, keep, kept, &mut refused, held);
+    }
     let Some(first) = draw_kept(draw, candidates, None, keep, &mut refused) else {
         return false;
     };
@@ -122,6 +126,62 @@ fn draw_two_kept(
     };
     kept.extend([first as u32, second as u32]);
     true
+}
+
+/// [`draw_two_kept`] by uniform ranks among the places `held` leaves open:
+/// over an exact set it reads the values [`two_below`] reads in the pass.
+#[inline(never)]
+fn draw_two_open(
+    draw: &mut Draw,
+    candidates: &[Candidate],
+    keep: &mut dyn FnMut(&Candidate) -> bool,
+    kept: &mut Vec<u32>,
+    refused: &mut u32,
+    held: &RefusedPlaces,
+) -> bool {
+    let open = candidates.len().saturating_sub(held.count() as usize);
+    let Some(first) = draw_open(draw, candidates, None, open, keep, refused, held) else {
+        return false;
+    };
+    if open == 1 {
+        kept.push(first as u32);
+        return true;
+    }
+    let Some(second) = draw_open(draw, candidates, Some(first), open - 1, keep, refused, held)
+    else {
+        return false;
+    };
+    // The pass hands out two rows in place order.
+    if open == 2 {
+        kept.extend([first.min(second) as u32, first.max(second) as u32]);
+    } else {
+        kept.extend([first as u32, second as u32]);
+    }
+    true
+}
+
+/// [`draw_kept`] over the `open` places `held` leaves open: a rank past
+/// them, where the set moved, counts as a refused row.
+fn draw_open(
+    draw: &mut Draw,
+    candidates: &[Candidate],
+    except: Option<usize>,
+    open: usize,
+    keep: &mut dyn FnMut(&Candidate) -> bool,
+    refused: &mut u32,
+    held: &RefusedPlaces,
+) -> Option<usize> {
+    if open == 0 {
+        return None;
+    }
+    while *refused < DRAW_BOUND {
+        let place = held.open_at(candidates.len(), except, draw.below(open));
+        if let Some(place) = place.filter(|&place| keep(&candidates[place])) {
+            return Some(place);
+        }
+        *refused += 1;
+    }
+    None
 }
 
 /// Two distinct uniform positions below `n` (two at least), from the next two
@@ -263,7 +323,21 @@ impl Picker for PowerOfTwo {
         kept: &mut Vec<u32>,
         draw: &mut Draw,
     ) -> bool {
-        draw_two_kept(draw, candidates, keep, kept)
+        draw_two_kept(draw, candidates, keep, kept, None)
+    }
+
+    #[cfg(feature = "in-process")]
+    fn draw_first_open(
+        &self,
+        _: &RequestFacts<'_>,
+        _: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        keep: &mut dyn FnMut(&Candidate) -> bool,
+        kept: &mut Vec<u32>,
+        draw: &mut Draw,
+        refused: &RefusedPlaces,
+    ) -> bool {
+        draw_two_kept(draw, candidates, keep, kept, Some(refused))
     }
 
     fn narrow(&self, facts: &RequestFacts<'_>, _: &[Candidate], kept: &mut [u32]) -> Shortlist {
@@ -321,7 +395,21 @@ impl Picker for PowerOfTwoCountFirst {
         kept: &mut Vec<u32>,
         draw: &mut Draw,
     ) -> bool {
-        draw_two_kept(draw, candidates, keep, kept)
+        draw_two_kept(draw, candidates, keep, kept, None)
+    }
+
+    #[cfg(feature = "in-process")]
+    fn draw_first_open(
+        &self,
+        _: &RequestFacts<'_>,
+        _: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        keep: &mut dyn FnMut(&Candidate) -> bool,
+        kept: &mut Vec<u32>,
+        draw: &mut Draw,
+        refused: &RefusedPlaces,
+    ) -> bool {
+        draw_two_kept(draw, candidates, keep, kept, Some(refused))
     }
 
     fn narrow(&self, facts: &RequestFacts<'_>, _: &[Candidate], kept: &mut [u32]) -> Shortlist {

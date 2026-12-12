@@ -71,6 +71,40 @@ args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {cou
 control = "pair"
 
 [[cell]]
+name = "has-capacity-set"
+part = "That pair under a host that keeps each list's refused places as a set, and says a side open where its set holds none."
+program = "in_process"
+args = "--cell pair_round_robin --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --refused-set 1"
+control = "pair"
+
+[[cell]]
+name = "pair-two"
+part = "A pair whose sides pick of two, under a host that reads its workers and keeps each list's refused places, with every place open."
+program = "in_process"
+args = "--cell pair_power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --refused-set 1"
+
+[[cell]]
+name = "half-full"
+part = "That pair with half the decodes full: the decode side draws among the open half."
+program = "in_process"
+args = "--cell pair_power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --refused-set 1 --no-room half"
+control = "pair-two"
+
+[[cell]]
+name = "all-but-one-full"
+part = "That pair with every decode full but the first: the decode side hands out that one."
+program = "in_process"
+args = "--cell pair_power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --refused-set 1 --no-room all-but-one"
+control = "pair-two"
+
+[[cell]]
+name = "gate-flip"
+part = "That pair with every place open, whose host refuses one prefill and opens it again at each decision: two flips of a set."
+program = "in_process"
+args = "--cell pair_power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --live-gates 1 --refused-set 1 --flips 1"
+control = "pair-two"
+
+[[cell]]
 name = "all-overloaded"
 part = "A decision over a pool whose every worker is over its overload threshold."
 program = "in_process"
