@@ -2258,13 +2258,15 @@ impl WorkerLoadResponse {
 
     /// Removes any probe-learned fallback capacity for `dp_rank` (called when
     /// newer telemetry explicitly states `max_total_num_tokens`, including
-    /// explicit zero, or when a rank is overwritten/dropped by a poll).
-    pub(crate) fn remove_rank_kv_capacity(&mut self, dp_rank: i32) {
+    /// explicit zero, when a complete authoritative response omits the rank, or
+    /// when a rank is overwritten/dropped by a poll). Returns `true` if an
+    /// entry was removed.
+    pub(crate) fn remove_rank_kv_capacity(&mut self, dp_rank: i32) -> bool {
         let Some(existing) = self.rank_kv_capacities.as_deref() else {
-            return;
+            return false;
         };
         let Ok(idx) = existing.binary_search_by_key(&dp_rank, |&(r, _)| r) else {
-            return;
+            return false;
         };
         if existing.len() == 1 {
             self.rank_kv_capacities = None;
@@ -2274,6 +2276,7 @@ impl WorkerLoadResponse {
             updated.extend_from_slice(&existing[idx + 1..]);
             self.rank_kv_capacities = Some(Arc::from(updated));
         }
+        true
     }
 
     /// Sums per-rank active KV tokens across `self.loads` without re-checking
