@@ -53,7 +53,7 @@ use llm_multimodal::{
             NemotronOmniProcessor, Qwen3VLProcessor, Step3VLProcessor,
         },
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
-        VideoClipOptions, VisionPreProcessor,
+        TransformError, VideoClipOptions, VisionPreProcessor,
     },
     MediaConnector, Modality, ModelMetadata, ModelRegistry, Parallelism, RgbFrameRef, Tokenizer,
     VideoSamplingInfo,
@@ -1834,5 +1834,81 @@ fn a_glm53_flash_plan_past_the_decoder_limit_is_refused_before_a_buffer_is_taken
             "{dtype}: the wire path answers with the refusal"
         );
         assert_eq!(count.large, 0, "{dtype}: {count:?}");
+    }
+}
+
+/// With the glm53_flash band scratch refused (three planes of a 512 x 512 patch, a size
+/// no other request of the call has), the one-pass wire answers `ReserveRefused` naming
+/// the planes, in each float dtype; with the refusal lifted the same call gives the
+/// two-pass bytes. The image is four patches, which the writer takes as one band on the
+/// calling thread, where the refusal applies; several bands reserve their scratch on
+/// that thread too, before dispatch, through the same closure. A scratch taken by an
+/// infallible allocation again would meet the refusal in the allocation error handler,
+/// which aborts this test binary: that is how such a return shows.
+#[test]
+fn a_refused_glm53_flash_band_scratch_is_reserve_refused() {
+    use common::counting_alloc::{record, refuse};
+
+    let _window = window();
+    let config = serde_json::json!({ "model_type": "glm53_flash" });
+    let metadata = ModelMetadata {
+        model_id: "glm-5.3-flash",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
+    let large_patch = PreProcessorConfig::from_json(
+        r#"{"do_resize":false,"patch_size":512,"merge_size":1,"temporal_patch_size":1,
+        "patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304}"#,
+    )
+    .unwrap();
+    let processor = spec
+        .vision_processor(&config, &large_patch, Modality::Image)
+        .expect("the glm53_flash processor");
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(1024, 1024, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    }));
+    let scratch = 3 * 512 * 512;
+    let two_pass = processor.preprocess(&[&image]).unwrap().encoder_input;
+    for dtype in [
+        EncoderDtype::BFloat16,
+        EncoderDtype::Float16,
+        EncoderDtype::Float32,
+    ] {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let recording = record();
+        drop(processor.preprocess_wire(&[&image], dtype));
+        let (sizes, seen) = recording.sizes();
+        assert!(seen <= sizes.len(), "{dtype}: {seen} large requests");
+        assert_eq!(
+            sizes.iter().filter(|&&size| size == scratch).count(),
+            1,
+            "{dtype}: the scratch is the call's one request of its size: {sizes:?}"
+        );
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let refusal = refuse(scratch);
+        let answer = processor.preprocess_wire(&[&image], dtype);
+        drop(refusal);
+        assert!(
+            matches!(
+                &answer,
+                Some(Err(TransformError::ReserveRefused(reason))) if reason.contains("planes")
+            ),
+            "{dtype}: {:?}",
+            answer.map(|answer| answer.map(drop))
+        );
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let wire = processor
+            .preprocess_wire(&[&image], dtype)
+            .expect("a float dtype is written in one pass")
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(dtype)
+            .unwrap();
+        assert!(
+            wire == two_pass.clone().into_bytes_as(dtype).unwrap(),
+            "{dtype}"
+        );
     }
 }
