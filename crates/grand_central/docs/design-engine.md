@@ -705,7 +705,9 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Under the crate's own `passthrough`, which picks in the list's order, the call decides no second time there: the rule is asked on of the list in that order, from the worker behind the pick, and the first eligible worker it takes is the request's place.
    A document that keeps a sample of its decisions or takes a word on a lease, a host's own picker and a call that holds places already keep the second decision.
 
-   A pair and an encode request take the full path, and they are held to their rule's workers the same way where a picker that may decide a side of the pair takes turns.
+   A pair and an encode request take the full path, and they are held to their rule's workers the same way where a profile that may decide a side of the pair holds it.
+   Such a profile's picker takes turns, or it draws no two rows and one of its scorers orders that side by its rows.
+   Under the crate's own pickers that draw two rows a pair's rule is asked of the pick.
    The rule is asked of every prefill and then of every decode ahead of the first decision.
    For a pair's own request that states a hard demand it is asked among the workers that meet the demand.
    A list of which it refuses a worker and takes another is decided among the workers it takes, and a list of which it refuses none takes the turn a request with no rule takes.
@@ -723,8 +725,8 @@ So does every request under the prefix form of the ring, under a bounded-load ru
 
    The picker's word and the scorers' are read by the request's model, ahead of the request's facts, where one binding takes the model's every request.
    They are read of that binding's profile and of its canary's: a canary decides the requests it takes, and the hold is asked ahead of the key and the seed that say which of the two decides one.
-   For a pair and an encode request it is read of every pair binding the model's requests can take, and of each one's canary: the call is held where any of those pickers takes turns.
-   A request that is then decided under pickers that keep no order is decided among its rule's workers all the same.
+   For a pair and an encode request it is read of every pair binding the model's requests can take, and of each one's canary: the call is held where any of those profiles holds a side.
+   A request that is then decided under profiles that hold none is decided among its rule's workers all the same.
    A single request of a model whose first binding states a fact of the request (section 3.1) has no one profile: the call states the facts a binding's match reads, once for the hold, and reads the two words of the profiles of the binding they find, its own and its canary's.
    The decision behind the hold states the same facts, so the hold and the decision find one binding.
 2. If no stage of the document needs lease events, that is all.

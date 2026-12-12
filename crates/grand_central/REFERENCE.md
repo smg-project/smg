@@ -284,7 +284,7 @@ Each refusal that prints "is not in this build" has an item here.
   Under `pd-pair` or `epd` they state one `overload` block.
   One that differs is refused by that field's path, with the binding it differs from.
   A `single` binding behind a `pd-pair` or `epd` binding that asks a fact is refused so, since it matches a pair's request too.
-  Its cure is a binding of that plan and those models that asks none, written between the two.
+  Its cure is a binding of the same plan, `overload` block and models that asks none, written between the two.
   The canaries of such bindings may name a decode profile each: a later decode of a canary's pair runs the canary's of the binding its own call's request finds.
   Where that binding names no canary, the pair runs the binding's own decode profile.
   Such bindings can differ in the rest of `match`, in the prefill profile, in the encode profile and in `sessions`.

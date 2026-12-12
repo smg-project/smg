@@ -36,7 +36,7 @@
 //! entry is called.** The document's pass, its file and the entry run under
 //! this door's one lock, so a generation that runs was persisted first, and
 //! a start applies the newest one on file that runs, under the number its
-//! file's name states ([`DocumentManager::bind_store`]): a store that runs
+//! file's name states (`DocumentManager::bind_store`): a store that runs
 //! that document under a lower number takes the file's, and the next
 //! write's number is above every file's, a refused one's included. A
 //! generation the entry refuses goes off file again under that lock. Where
@@ -45,7 +45,7 @@
 //! writes the next number or none ([`Line::Next`]): another line is refused
 //! by naming the standing one. A host has one source: a store can be bound
 //! where no document was applied or deferred
-//! ([`StoreRefused::SecondSource`]), and a source's document is refused
+//! (`StoreRefused::SecondSource`), and a source's document is refused
 //! where a store is bound ([`SpecRejected::SecondSource`]).
 //!
 //! A rollback ([`DocumentManager::roll_back`]) is such a write of a document
@@ -66,7 +66,7 @@
 //! hands over bears that mark: a profile under the audit's prefix is
 //! refused in every such document, by its name. A controller whose source
 //! is a file enters the composed document and writes it nowhere
-//! ([`DocumentManager::audit_unwritten`]): no call writes a file, and the
+//! (`DocumentManager::audit_unwritten`): no call writes a file, and the
 //! audit stands in memory beside it.
 //!
 //! A refusal an apply or a write returns is one event and one count, and
@@ -756,7 +756,7 @@ impl DocumentManager {
     /// Every generation that takes force passes here, under the door's
     /// lock its caller holds: an apply's, a spec store's bind's, a store's
     /// write's and a followed generation's. So a host's hook
-    /// ([`Self::telling`]) runs here, once a generation: behind the store's
+    /// (`Self::telling`) runs here, once a generation: behind the store's
     /// entry and outside the document lock, and under the door's lock
     /// still, so two entries run it in the order they entered. It runs
     /// behind the count and the log's line. A publication that does not

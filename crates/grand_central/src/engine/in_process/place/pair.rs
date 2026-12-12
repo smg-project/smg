@@ -10,9 +10,9 @@
 //!   ([`again`]). Not behind a shed over the encoders, nor behind the shed of a call held to
 //!   its rule's workers of both lists: those stand. A pair held to the two workers it names
 //!   is asked no second time.
-//! - Where a picker that may decide a side takes turns, the rule is asked of both lists ahead
-//!   of the first decision too ([`Ahead`]): the request's turn of a list it narrows goes
-//!   among the workers it takes.
+//! - Where a profile that may decide a side holds the pair, the rule is asked of both lists
+//!   ahead of the first decision too ([`Ahead`]): the request's turn of a list it narrows goes
+//!   among the workers it takes, and a scorer that orders the side by its rows is handed them.
 //! - A pair's own request that states a hard demand is held as one that states none, its rule
 //!   asked among the workers that meet the demand ([`meeting`]). An encode request that states
 //!   one is held to the part of each list its encode door hands it ([`demands_alone`]).
@@ -321,8 +321,8 @@ pub(super) fn sides<const RULE: bool>(
 }
 
 /// The asks of one call for a pair over `lists` ([`asks`]), held ahead of the first
-/// ([`held_first`]) where the request states a rule ([`PlaceRequest::admits`]) and a picker
-/// takes turns ([`Engine::some_take_turns`](crate::engine::framework::Engine::some_take_turns)).
+/// ([`held_first`]) where the request states a rule ([`PlaceRequest::admits`]) and a profile
+/// holds a pair ([`Engine::some_hold_a_pair`](crate::engine::framework::Engine::some_hold_a_pair)).
 /// A request with no rule is asked by the instance that asks none ([`sides`]).
 ///
 /// # Errors
@@ -337,7 +337,7 @@ pub(super) fn place<'a>(
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
     if request.admits.is_some() {
-        if engine.document.spec.engine().some_take_turns() {
+        if engine.document.spec.engine().some_hold_a_pair() {
             if request.admits_kept.is_some() {
                 return held_first::<true>(engine, request, lists, call);
             }
@@ -349,7 +349,7 @@ pub(super) fn place<'a>(
 }
 
 /// The asks of one call for a pair that states a route's rule ([`asks`]), behind the hold of
-/// a picker that takes turns ([`Ahead`], or under `LENT` the cell the request lends with its
+/// a profile that holds a pair ([`Ahead`], or under `LENT` the cell the request lends with its
 /// rule, [`kept_held`]). Where the rule takes a worker of each list the call is marked
 /// [`Named::ByRule`](super::Named), and an ask's shed or wait answers it.
 ///
@@ -537,9 +537,9 @@ pub(super) fn nobody_named(
 }
 
 /// What a route's rule takes of a pair's two lists (an encode request's
-/// pair's too), asked ahead of the call's first ask where a picker that may
-/// decide a side takes turns ([`Engine::pair_turns_for`](crate::engine::Engine::pair_turns_for)):
-/// one decision of a pair turns both lists. With no such picker the rule is
+/// pair's too), asked ahead of the call's first ask where a profile that may
+/// decide a side holds it ([`Engine::pair_held_for`](crate::engine::Engine::pair_held_for)):
+/// one decision of a pair turns both lists. With no such profile the rule is
 /// asked of a decision's targets, and of the two lists where none holds
 /// ([`again`]). It is asked of the prefills, then the decodes, among the
 /// places the caller states ([`taken_ahead`]), of each such worker once, ready or not.
@@ -613,7 +613,7 @@ impl Ahead {
         call: &mut Call,
     ) -> Result<Self, Unplaced> {
         let spec = engine.document.spec.engine();
-        if !spec.pair_turns_for(request.model) || nothing_pairs(lists) {
+        if !spec.pair_held_for(request.model) || nothing_pairs(lists) {
             return Ok(Self::default());
         }
         if demanding_alone(request) {
@@ -788,7 +788,7 @@ fn begun_kept<'w>(
     // The two tests ahead of the rule, as the reader makes them: where one
     // of them answers the hold, nothing is asked and no clock is read.
     let spec = engine.document.spec.engine();
-    if !holds_both(cell) && spec.pair_turns_for(request.model) && !nothing_pairs(lists) {
+    if !holds_both(cell) && spec.pair_held_for(request.model) && !nothing_pairs(lists) {
         call.begin(request);
     }
     read_kept(engine, request, lists, cell, call)
@@ -807,7 +807,7 @@ fn read_kept<'w>(
     call: &mut Call,
 ) -> Kept<'w> {
     let spec = engine.document.spec.engine();
-    if !spec.pair_turns_for(request.model) || nothing_pairs(lists) {
+    if !spec.pair_held_for(request.model) || nothing_pairs(lists) {
         return Kept::default();
     }
     let nobody = || Kept {
@@ -963,42 +963,21 @@ const fn sided(shed: Unplaced, side: Option<PairSide>) -> Unplaced {
 }
 
 /// The call's routine behind an ask lent `lent` ([`asks`]) none of whose targets held, or whose
-/// `shed` goes to the rule ([`goes_to_the_rule`]), for a pair or an encode request with items;
-/// `next` is the caller's own ask. Behind the first ask it asks the rule of both `lists`
-/// ([`hold_to_rule`]), among the workers that meet a pair's own hard demand ([`meeting`]), and
-/// holds the next ask to the workers it takes ([`Call::again`]). Places of the encoders alone,
-/// and an encode pass that leaves a prefill or a decode out, hold no part of the pair's lists.
+/// `shed` goes to the rule ([`goes_to_the_rule`]), for a pair or an encode request with items.
+/// Behind the first ask it asks the rule of both `lists` ([`rule_of_both`]) and holds `next`, the
+/// caller's own ask, to the workers it takes ([`Call::again`]). Places of the encoders alone, and
+/// an encode pass that leaves a prefill or a decode out, hold no part of the pair's lists.
 ///
 /// Behind a refused named prefill the gateway, asking the rule of every prefill it can pair,
 /// judges the prefills left and can place the pair on one, by its fallback over a veto too; it
 /// refuses for the decode's role where a prefill left is open and none pairs with an open decode,
-/// unless that fallback finds a pair. This call sheds instead, as its errors say.
+/// unless that fallback finds a pair. This call sheds instead, as [`rule_of_both`] says.
 ///
 /// # Errors
 ///
-/// - Behind the first ask under a rule, a shed as saturated over the prefills or decodes stands
-///   only where no prefill or decode places are stated and no three lists carry a hard demand.
-/// - The rule takes no prefill: a first shed as saturated over the prefills stands, else a
-///   shed with no endpoint.
-/// - The rule takes a prefill and no decode: a first shed as saturated stands where [`stands`]
-///   names a side, for that side; else a shed with no endpoint, or one decision more.
-/// - The one decision more, held to the rule's prefills with no decode lent, answers by its
-///   refusal or its shed as saturated not over the encoders; else the no-endpoint shed stands.
-/// - The no-endpoint shed is the first decision's own (its stage) where it shed so, else the
-///   rule's under `admits`; it names the side the rule emptied for a named prefill's pair alone.
-///
-/// # Invariants
-///
-/// - A standing saturated shed follows the gateway at the lines [`stands`] cites (main
-///   `56773d28d`): the prefills whole where the rule takes none, else the side [`stands`] names.
-/// - Over the lists as the decision counted them, a saturated shed stands in no case where the
-///   gateway's selection answers that it has no worker.
-/// - [`stands`] reads the rule's prefills afresh: one that is ready, under no hold, and came
-///   under its thresholds since the decision keeps no shed over the prefills.
-/// - The decision's count of each list is not read again: a decode, or a prefill the rule does
-///   not take, whose state changes after the decision leaves the answer as it is.
-/// - The gateway states no places. Where no worker of a list is on the request's wire, or its
-///   filter takes none of an encode request's list, it judges the list whole; this call does not.
+/// - A first shed as saturated over the encoders stands: no rule is asked ([`FirstShed::read`]).
+/// - [`rule_of_both`] can shed or refuse, as can [`answer_of_decision_more`] with no decode lent.
+/// - Behind a later ask, or under no rule, `shed` stands.
 #[cold]
 #[inline(never)]
 pub(super) fn again<'a>(
@@ -1026,80 +1005,16 @@ pub(super) fn again<'a>(
         }
         super::Named::Neither | super::Named::Prefill => {}
     }
-    let (mut prefills, mut decodes) = (None::<Vec<u32>>, None);
-    // What the call answers where one decision more, held to the rule's
-    // prefills alone, sheds no request over them.
-    let mut unjudged = None;
-    // The rule is asked of a list once a call: behind the first ask.
-    if call.spent.get() == 0 {
-        // The first decision's own word of the list it shed over as saturated,
-        // read ahead of the rule: a rule may place a request on this thread,
-        // and that decision writes its own word.
-        let saturated = |shed: &Unplaced| reason_of(shed) == Some(ShedReason::Saturated);
-        let over = shed.filter(saturated);
-        let over = over.and_then(|shed| Some((shed, shed_over()?)));
-        if let Some((shed, ShedOver::Encoders)) = over {
-            return Err(shed);
-        }
-        // A request held to a part of a list: no word of the prefills or
-        // the decodes is acted on.
-        let demands = demands_alone(request);
-        let whole = request.demands == demands
-            && lists.prefill_places.is_none()
-            && lists.decode_places.is_none();
-        let over = over.filter(|_| whole);
-        // The rule is asked among the workers that meet such a demand,
-        // as the request's decision holds it.
-        let mut meets = [Vec::new(), Vec::new()];
-        let among = if request.admits.is_some() {
-            meeting(engine, demands, lists, &mut meets)?
-        } else {
-            [lists.prefill_places, lists.decode_places]
-        };
-        let prefill = lists.prefill;
-        // A no-endpoint shed, the first decision's or else the rule's, stands where the rule
-        // takes no worker of a list, under stated places too, with no side but a named
-        // prefill's (`emptied`): the rule narrowed the lists that decision judged.
-        let no_endpoint = shed.filter(|shed| reason_of(shed) == Some(ShedReason::NoEndpoints));
-        let no_endpoint = no_endpoint.map(|shed| sided(shed, None));
-        let names_prefill = call.named == super::Named::Prefill;
-        let emptied = |list: PairSide| names_prefill.then_some(list);
-        let asked = hold_to_rule(request, Some(prefill), among[0], &mut prefills);
-        if let Err(none) = asked {
-            return Err(match over {
-                Some((shed, ShedOver::Prefills)) => shed,
-                _ => sided(no_endpoint.unwrap_or(none), emptied(PairSide::Prefill)),
-            });
-        }
-        // Prefills none of which pairs with a decode answer as no prefill.
-        let taken = prefills.as_deref().unwrap_or_default();
-        if let Some((shed, ShedOver::Prefills)) = over {
-            if ruled(lists, taken).next().is_none() {
-                return Err(shed);
-            }
-        }
-        let asked = hold_to_rule(request, Some(lists.decode), among[1], &mut decodes);
-        if let Err(none) = asked {
-            let side = over.and_then(|(_, word)| stands(lists, taken, word));
-            if let (Some((shed, _)), Some(_)) = (over, side) {
-                return Err(sided(shed, side));
-            }
-            let told = sided(no_endpoint.unwrap_or(none), emptied(PairSide::Decode));
-            // One decision more, for a request held to no part of a list:
-            // the binding's word of such a list is a decision's to say.
-            if !whole {
-                return Err(told);
-            }
-            unjudged = Some(told);
-            decodes = Some(Vec::new());
-        }
-    }
-    // A shed stands where the rule was not asked here: behind a later ask,
-    // and under no rule.
-    if let (Some(shed), None) = (shed, &prefills) {
+    let ruled = if call.spent.get() == 0 {
+        let first = FirstShed::read(request, lists, call, shed)?;
+        rule_of_both(engine, request, lists, &first)?
+    } else {
+        RuledPlaces::default()
+    };
+    if let (Some(shed), None) = (shed, &ruled.prefills) {
         return Err(shed);
     }
-    let lent = match (request.lists, &prefills, &decodes) {
+    let lent = match (request.lists, &ruled.prefills, &ruled.decodes) {
         (WorkerLists::Pair(pair), Some(prefills), Some(decodes)) => {
             WorkerLists::Pair(held(pair, prefills, decodes))
         }
@@ -1112,28 +1027,190 @@ pub(super) fn again<'a>(
                 ..three
             })
         }
-        // No places were found here: the next ask is lent what this one was.
         _ => *lent,
     };
-    // The next ask's answer is the call's, returned as it is made: a
-    // placement is not moved once more on its way out.
-    let Some(told) = unjudged else {
+    // The next ask's answer is returned as it is made: a placement is not moved once more.
+    let Some(told) = ruled.unjudged else {
         return call.again(|call| next(&lent, call));
     };
-    // Lent no decode, the decision more's question finds no decode to count.
-    match call.again(|call| next(&lent, call)) {
-        // A refusal of that decision is the call's, as behind any ask: a
-        // decision that panics is answered as refused.
-        Err(refused @ Unplaced::Refused(_)) => Err(refused),
+    Err(answer_of_decision_more(
+        call.again(|call| next(&lent, call)),
+        told,
+    ))
+}
+
+/// The first decision's shed as [`rule_of_both`] reads it, read ahead of the rule: a rule may
+/// place a request on this thread, and that decision writes its own word of the list a shed
+/// was over ([`shed_over`]).
+#[derive(Clone, Copy)]
+struct FirstShed {
+    /// A shed as saturated over the prefills or the decodes, kept only for a request held to no
+    /// part of a list: over a part, no word of the prefills or the decodes is acted on.
+    over: Option<(Unplaced, ShedOver)>,
+    /// A shed with no endpoint, its side dropped.
+    no_endpoint: Option<Unplaced>,
+    /// Whether the request is held to no part of a list: no places stated, no demand of a part.
+    whole: bool,
+    /// The hard demands the rule is asked among ([`demands_alone`]).
+    demands: Demands,
+    /// Whether the call names its prefill alone ([`Named::Prefill`](super::Named)).
+    names_prefill: bool,
+}
+
+impl FirstShed {
+    /// Reads `shed`, the answer of `call`'s first ask over `lists`.
+    ///
+    /// # Errors
+    ///
+    /// `shed` where it is saturated over the encoders: it stands, and no rule is asked.
+    #[inline(always)]
+    fn read(
+        request: &PlaceRequest<'_>,
+        lists: &PairLists<'_>,
+        call: &Call,
+        shed: Option<Unplaced>,
+    ) -> Result<Self, Unplaced> {
+        let saturated = |shed: &Unplaced| reason_of(shed) == Some(ShedReason::Saturated);
+        let over = shed.filter(saturated);
+        let over = over.and_then(|shed| Some((shed, shed_over()?)));
+        if let Some((shed, ShedOver::Encoders)) = over {
+            return Err(shed);
+        }
+        let demands = demands_alone(request);
+        let whole = request.demands == demands
+            && lists.prefill_places.is_none()
+            && lists.decode_places.is_none();
+        let no_endpoint = shed.filter(|shed| reason_of(shed) == Some(ShedReason::NoEndpoints));
+        Ok(Self {
+            over: over.filter(|_| whole),
+            no_endpoint: no_endpoint.map(|shed| sided(shed, None)),
+            whole,
+            demands,
+            names_prefill: call.named == super::Named::Prefill,
+        })
+    }
+
+    /// The call's answer where the rule takes no worker of `side`'s list, `none` the rule's own
+    /// shed: the first decision's shed with no endpoint, else `none`. Either stands under stated
+    /// places too, since the rule narrowed the lists that decision judged; it names `side` for a
+    /// pair that names its prefill alone.
+    fn emptied(&self, none: Unplaced, side: PairSide) -> Unplaced {
+        let side = self.names_prefill.then_some(side);
+        sided(self.no_endpoint.unwrap_or(none), side)
+    }
+}
+
+/// What [`rule_of_both`] found behind a call's first ask: none of it where the request states
+/// no rule, or the rule is not asked.
+#[derive(Default)]
+struct RuledPlaces {
+    /// The places of the prefills the rule takes.
+    prefills: Option<Vec<u32>>,
+    /// The places of the decodes the rule takes; none of them for one decision more.
+    decodes: Option<Vec<u32>>,
+    /// The answer kept for one decision more ([`answer_of_decision_more`]).
+    unjudged: Option<Unplaced>,
+}
+
+/// Asks `request`'s rule of both `lists` ([`hold_to_rule`]) among the workers that meet a pair's
+/// own hard demand ([`meeting`]), the prefills first: a saturated shed's standing reads the
+/// prefills the rule took. Where it takes a prefill and no decode, a request held to no part of
+/// a list is lent no decode for one decision more ([`answer_of_decision_more`]).
+///
+/// # Errors
+///
+/// - The refusal of a list lent wrong ([`meeting`]).
+/// - The rule takes no prefill: a first shed as saturated over the prefills stands, else the
+///   answer for an emptied list ([`FirstShed::emptied`]).
+/// - Behind such a shed, the rule takes no prefill that pairs with a decode: the shed stands.
+/// - The rule takes a prefill and no decode: a first shed as saturated stands where [`stands`]
+///   names a side, for that side; else the answer for an emptied list, held to a part of a list.
+///
+/// # Invariants
+///
+/// - A standing saturated shed follows the gateway at the lines [`stands`] cites (main
+///   `56773d28d`): the prefills whole where the rule takes none, else the side [`stands`] names.
+/// - Over the lists as the decision counted them, a saturated shed stands in no case where the
+///   gateway's selection answers that it has no worker.
+/// - [`stands`] reads the rule's prefills afresh: one that is ready, under no hold, and came
+///   under its thresholds since the decision keeps no shed over the prefills.
+/// - The decision's count of each list is not read again: a decode, or a prefill the rule does
+///   not take, whose state changes after the decision leaves the answer as it is.
+/// - The gateway states no places. Where no worker of a list is on the request's wire, or its
+///   filter takes none of an encode request's list, it judges the list whole; [`again`] does not.
+#[inline(always)]
+fn rule_of_both(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    lists: &PairLists<'_>,
+    first: &FirstShed,
+) -> Result<RuledPlaces, Unplaced> {
+    let (mut prefills, mut decodes) = (None::<Vec<u32>>, None);
+    let mut meets = [Vec::new(), Vec::new()];
+    let among = if request.admits.is_some() {
+        meeting(engine, first.demands, lists, &mut meets)?
+    } else {
+        [lists.prefill_places, lists.decode_places]
+    };
+    let over_prefills = match first.over {
+        Some((shed, ShedOver::Prefills)) => Some(shed),
+        _ => None,
+    };
+    let asked = hold_to_rule(request, Some(lists.prefill), among[0], &mut prefills);
+    if let Err(none) = asked {
+        return Err(over_prefills.unwrap_or_else(|| first.emptied(none, PairSide::Prefill)));
+    }
+    let taken = prefills.as_deref().unwrap_or_default();
+    if let Some(shed) = over_prefills {
+        if ruled(lists, taken).next().is_none() {
+            return Err(shed);
+        }
+    }
+    let mut unjudged = None;
+    let asked = hold_to_rule(request, Some(lists.decode), among[1], &mut decodes);
+    if let Err(none) = asked {
+        let standing_shed = |(shed, word): (Unplaced, ShedOver)| {
+            Some(sided(shed, Some(stands(lists, taken, word)?)))
+        };
+        if let Some(shed) = first.over.and_then(standing_shed) {
+            return Err(shed);
+        }
+        let told = first.emptied(none, PairSide::Decode);
+        // One decision more, for a request held to no part of a list:
+        // the binding's word of such a list is a decision's to say.
+        if !first.whole {
+            return Err(told);
+        }
+        unjudged = Some(told);
+        decodes = Some(Vec::new());
+    }
+    Ok(RuledPlaces {
+        prefills,
+        decodes,
+        unjudged,
+    })
+}
+
+/// The call's answer behind the one decision more of [`rule_of_both`], `judged`, made over the
+/// rule's prefills with no decode lent: its refusal, or its shed as saturated not over the
+/// encoders; else `told`. A wait leaves `told`: the request waits for no prefill whose decodes
+/// the rule refuses.
+fn answer_of_decision_more(judged: Result<Placement<'_>, Unplaced>, told: Unplaced) -> Unplaced {
+    match judged {
+        // A decision that panics is answered as refused.
+        Err(refused @ Unplaced::Refused(_)) => refused,
         Err(judged)
             if reason_of(&judged) == Some(ShedReason::Saturated)
                 && shed_over() != Some(ShedOver::Encoders) =>
         {
-            Err(judged)
+            judged
         }
-        // A wait leaves the answer: the request waits for no prefill whose decodes
-        // the rule refuses. No decode was lent, so no pair is placed; were one,
-        // its guard ends the pick's lease as it is dropped here.
-        Err(_) | Ok(_) => Err(told),
+        // No decode was lent, so no pair is placed; were one, its guard
+        // ends the pick's lease as it is dropped here.
+        Err(_) | Ok(_) => told,
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/engine/in_process/place/pair/tests.rs"]
+mod tests;

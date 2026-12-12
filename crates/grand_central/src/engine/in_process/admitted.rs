@@ -9,8 +9,8 @@
 //!   [`super::hold`]; one under `count-only` at the whole `share` is judged and counted here.
 //! - Under a document that states a limit of tokens, [`charge_keeping`] answers the word of the
 //!   charge, which the end of the request's lease settles ([`Admitted::settled`]). Where a limit
-//!   states the budget of an input kind, a made single request of a host's own process may owe its
-//!   charge inside its decision, by an estimate of the cached part of its body
+//!   states the budget of a part of the input, a made single request of a host's own process may
+//!   owe its charge inside its decision, by an estimate of the cached part of its body
 //!   ([`charge_looking`], [`charge_owed`]).
 //! - A list finds its model's load limits at its first ask ([`PoolMembers::load_limits`]), which
 //!   enters its workers in the pool ([`Admitted::staffed`]). A request of another model over the
@@ -49,7 +49,7 @@ use crate::engine::{
         admission::{
             AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, DECODES, ENCODERS, FIRST,
         },
-        limits::{self, Charged, Held, Limit, Look, NoRoom},
+        limits::{self, Charged, Held, Limit, NoRoom},
     },
     view::{Phase, RequestFacts, WireModes},
 };
@@ -780,10 +780,10 @@ impl Owed<'_> {
 }
 
 /// [`charge_keeping`] for a made single request of a host's own process, under a document one of
-/// whose limits states the budget of an input kind
+/// whose limits states the budget of a part of the input
 /// ([`InForce::limits_estimate`](super::document::InForce::limits_estimate)). A new arrival that
 /// passes the look owes its charge inside its decision ([`Looked::Owed`]), where the cached part of
-/// its body is estimated, if its admission's limits state an input kind
+/// its body is estimated, if its admission's limits state a part of the input
 /// ([`Admitted::estimates_at`]), its body states its size and its own profile reads the workers
 /// that hold a prompt ([`Engine::profile_reads_affinity`]). Every other request is charged here as
 /// [`charge_keeping`] charges it. A request charged before owes nothing and takes the word made
@@ -791,12 +791,10 @@ impl Owed<'_> {
 ///
 /// # Invariants
 ///
-/// - The look reads the limits that enforce first ([`limits::look_ahead`]): where an amount that
-///   needs no estimate keeps the request out, it is judged here with its whole body as uncached.
-/// - A limit that awaits its first count of hosts ([`Look::Awaits`]) keeps every request out, but
-///   the request still takes its estimate: its refusal reads what it truly asks of each input kind.
+/// - [`limits::look_ahead`] can settle a refusal but cannot charge the request. A refund before
+///   [`charge_owed`] still leaves both parts subject to their limits.
 /// - A ticket's turn takes the cached part its ticket kept of the first charge
-///   ([`Tickets::turned_charged`]), and its end corrects each input budget by it.
+///   ([`Tickets::turned_charged`]) to correct the cached and uncached charges at the end.
 /// - A retry and a later ask take [`charge_keeping`]'s word, with no estimate: the first word ended
 ///   untrued ahead of it, moving its estimated part to the uncached budget ([`Admitted::untrued`]).
 ///
@@ -857,19 +855,10 @@ pub(super) fn charge_looking<'d>(
         }
     }
     let now_micros = own.clock.micros(now);
-    let look = || limits::look_ahead(list, tenant, body_tokens, now_micros);
-    if enforces && look() == Look::KeptOut {
-        // An amount that needs no estimate keeps the request out: it is
-        // judged as with no estimate, and that judge counts it.
-        // A host's own request: no asker's word stands for it.
-        let told = |amount| would_refuse(requested(late), None, amount);
-        return match limits::judge_marking(list, tenant, body_tokens, now_micros, told) {
-            Ok(charged) => {
-                let word = Charged::first(list, place, charged, tenant, body_tokens);
-                Ok(Looked::Kept(word))
-            }
-            Err(no_room) => Err(limited_at(own, facts, no_room, late, at)),
-        };
+    if enforces {
+        if let Some(no_room) = limits::look_ahead(list, tenant, body_tokens, now_micros) {
+            return Err(limited_at(own, facts, no_room, late, at));
+        }
     }
     Ok(Looked::Owed(Owed {
         at,
@@ -888,8 +877,7 @@ pub(super) fn charge_looking<'d>(
 /// cached budget and the rest of the body in its uncached one ([`limits::judge_estimated`]), and
 /// every other amount as ever. It is the request's one charge, and its real test: a request that
 /// passed the look may still be refused here, where another request took the room since. The word
-/// keeps the part that was charged as cached ([`Charged::holding`]), and the request's end corrects
-/// each input budget by it.
+/// keeps the estimate ([`Charged::holding`]) to correct the cached and uncached charges at the end.
 ///
 /// # Errors
 ///

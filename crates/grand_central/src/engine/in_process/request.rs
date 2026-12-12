@@ -628,17 +628,22 @@ pub struct PlaceRequest<'a> {
     /// and sizes named here are the engine's own tuning: they may change
     /// with no word of a break.
     ///
-    /// Where a picker that may decide a side of its pair takes turns,
-    /// the rule of a pair or of an encode request that names no worker
-    /// is asked of both of the pair's lists ahead of the call's first
-    /// decision. Such a picker is either picker of a pair binding the
-    /// model's requests can take, or of that binding's canary. The rule
+    /// Where a profile that may decide a side of its pair holds it, the
+    /// rule of a pair or of an encode request that names no worker is
+    /// asked of both of the pair's lists ahead of the call's first
+    /// decision. A profile holds it where its picker takes turns, or where
+    /// a scorer orders that side by its rows
+    /// ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows))
+    /// under a picker that draws no two rows. Such a profile is either
+    /// profile of a pair binding the model's requests can take, or of
+    /// that binding's canary. The rule
     /// is asked of every prefill and then of every decode,
     /// among the places the caller states for each, ready or not, and of
     /// each pick's two workers behind that. A list of which it refuses a
     /// worker and takes another is decided among the workers it takes, at
     /// every decision of the call: the request's turn of that list goes
-    /// among them. A list of which it refuses no worker takes the turn a
+    /// among them, and such a scorer's figure counts them alone. A list of
+    /// which it refuses no worker takes the turn a
     /// request with no rule takes. Where it takes a worker of each list,
     /// a first decision that sheds the request or says its wait answers
     /// the call: it judged the rule's workers alone, and the rule is
@@ -1058,7 +1063,8 @@ pub(super) type Taken = Option<Box<[u32]>>;
 /// the next lists beside an empty cell.
 ///
 /// The cell is read for a pair and for an encode request that names no
-/// worker, under a pair binding either of whose pickers takes turns,
+/// worker, under a pair binding either of whose profiles holds a pair
+/// ([`PlaceRequest::admits`]),
 /// where the caller states no place of either list
 /// ([`PairLists::prefill_places`], [`PairLists::decode_places`]): there
 /// the rule is asked of both lists ahead of the call's first decision

@@ -346,7 +346,7 @@ impl InProcess {
         Some(move |model: &str, role: Role, worker: &dyn Worker| {
             if snapshot
                 .as_ref()
-                .is_some_and(|loads| loads.report_for(worker).is_some())
+                .is_some_and(|loads| loads.report_or_kept(worker.url()).is_some())
             {
                 return false;
             }

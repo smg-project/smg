@@ -1269,6 +1269,10 @@ impl Controller {
                 totals
             })
         };
+        metrics.worker_loads(
+            Arc::clone(workers.holder().registry()),
+            shared.loads.clone(),
+        );
         if let Some(port) = follows {
             info!(
                 controller_id = %config.controller_id,

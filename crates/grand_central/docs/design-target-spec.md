@@ -1103,7 +1103,7 @@ The interfaces that a gateway or a plugin builds on stay.
 | The default of `preemptible` | Main reaches every request of a lower queue, until its answer's first data frame. | `never`. A spec that evicts today writes `before_first_byte` on the queue that may be evicted. |
 | A request's priority | The gateway's four classes, by the header `x-smg-priority`. | A table under `view`, with a header and values of the spec's own, and a tenant's `priority`. |
 | A tenant that writes no `max_priority` | Its requests have no cap. | Its cap is that of the entry `"*"`, and the table's `default` where `"*"` writes none. |
-| A rate limit | `by` names whose budget it is, and a limit states up to five amounts. | Each tenant's own budget, or one for all under `shared: true`, with up to three amounts. A named tenant may have amounts of its own. |
+| A rate limit | `by` names whose budget it is, and a limit states up to six amounts. | Each tenant's own budget, or one for all under `shared: true`, with up to three amounts. A named tenant may have amounts of its own. |
 | A request of no tenant, at a rate limit | It passes a limit by tenant uncounted. | It counts under one budget that such requests share. |
 | A refusal's status | Fixed: 429 for a rate limit and for a queue, 503 for overload. | A block `refusal` at each place. |
 | Several gateways with no controller | `share` is `auto` by default, and a gateway states no count of gateways: under `auto` each takes the whole. | Under `share: auto` a gateway takes one part in as many as there are gateways. |

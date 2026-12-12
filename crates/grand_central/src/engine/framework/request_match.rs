@@ -1233,13 +1233,13 @@ impl Engine {
     /// a document a binding of which matches by a fact of the request: a
     /// binding of the request's phase reads the holders, and the profile
     /// the request resolves to reads them by its own stages
-    /// ([`Self::profile_reads_affinity`] by a request). A request whose
+    /// (`Self::profile_reads_affinity` by a request). A request whose
     /// profile reads none is named no holder, and nothing is kept of where
     /// its prompt went. The answer is the word of the request's rows
     /// ([`Self::resolves_to_holders`]): zero where it is named none, and
     /// where no binding takes the request.
-    /// A host asks it of a request whose list keeps [`Self::SECOND_BY_REQUEST`]
-    /// or [`Self::SHADOW_BY_REQUEST`], and the lookup that names holders asks
+    /// A host asks it of a request whose list keeps `Self::SECOND_BY_REQUEST`
+    /// or `Self::SHADOW_BY_REQUEST`, and the lookup that names holders asks
     /// it for a caller that brings its whole decision.
     #[cfg_attr(
         not(any(test, feature = "in-process")),

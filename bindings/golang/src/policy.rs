@@ -77,11 +77,12 @@ impl GrpcWorker {
         spec.connection_mode = ConnectionMode::Grpc;
         spec.runtime_type = RuntimeType::Sglang;
 
+        let redacted_url = spec.redacted_url();
         let metadata = WorkerMetadata {
             pd_pairing: PdPairing::derive(&spec),
-            redacted_url: spec.redacted_url(),
+            running_window: running_window(&spec.labels, &redacted_url),
+            redacted_url,
             decoding: DecodingLabels::of(&spec),
-            running_window: running_window(&spec.labels),
             spec: Arc::new(spec),
             discovered_labels: Arc::default(),
             health_config: HealthCheckConfig::default(),

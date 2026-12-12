@@ -1088,10 +1088,9 @@ fn check_added_weight(value: &serde_json::Value, at: &At) -> Result<f32, SpecErr
 /// `prefix-affinity` stage of it reads
 /// ([`PrefixAffinityParams::accounting_time`]), and `0` where none reads
 /// one. The engine over worker lists reads its record of sent prefixes
-/// under it ([`Engine::accounting_for`]), and holds a time past its own
+/// under it (`Engine::accounting_for`), and holds a time past its own
 /// longest to that.
 ///
-/// [`Engine::accounting_for`]: crate::engine::framework::Engine::accounting_for
 /// [`PrefixAffinityParams::accounting_time`]: crate::document::spec::stages::PrefixAffinityParams::accounting_time
 pub(super) fn accounting_of(profile: &ProfileSpec) -> u32 {
     let read = profile.score.iter().filter_map(|stage| match stage {

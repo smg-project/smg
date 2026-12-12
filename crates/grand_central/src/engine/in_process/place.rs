@@ -1411,7 +1411,8 @@ impl InProcess {
     /// the route's rule is asked of the pair's two workers and of its two
     /// lists. With no item the three lists are placed as their pair.
     ///
-    /// Where a picker that may decide a side of its pair takes turns, a
+    /// Where a profile that may decide a side of its pair holds it (its
+    /// picker takes turns, or a scorer orders the side by its rows), a
     /// pair or an encode request that states a rule and names no worker
     /// is held ahead of its first decision ([`PlaceRequest::admits`]).
     /// Where the rule refuses a worker of a list and takes another,

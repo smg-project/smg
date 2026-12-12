@@ -46,7 +46,7 @@ use crate::{
         ManualAssignmentMode, PdPairingMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig,
     },
     mesh::adapters::TreeSyncAdapter,
-    middleware::scheduler::{settings_from_config, StaticTenantPolicyResolver},
+    middleware::scheduler::{state::settings_for_runtime, StaticTenantPolicyResolver},
     observability::{cache_trace, metrics::Metrics},
     policies::kv_index::event_monitor::KvEventMonitor,
     routers::common::{
@@ -582,16 +582,9 @@ impl PolicyRegistry {
         let under_controller = config.grand_central_address.is_some();
         let supplied = config.policy_spec.is_some() || under_controller;
         registry.supplied_document = decides && supplied;
-        // A request's priority band is read under its tenant's highest
-        // class, by the scheduler's settings: handed where the engine
-        // decides, with the scheduler on or off, and to no other registry.
-        // With the scheduler on, or under a spec that reads a band, the
-        // start read the settings ahead of this read, so a failure here is
-        // a file that changed in between. At any other start this is their
-        // first read. Either way no class is handed, every request is in
-        // band 0, and one line says so.
+        // A later spec can read priority bands even if the startup spec does not.
         if decides {
-            match settings_from_config(config) {
+            match settings_for_runtime(config) {
                 Ok(settings) => {
                     let classes = StaticTenantPolicyResolver::from_settings(&settings);
                     registry.callers.set_classes(classes);

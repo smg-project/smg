@@ -243,8 +243,8 @@
 //! takes it.
 //!
 //! `--limit-kinds 1`: each limit states a budget for the output's tokens,
-//! the uncached input's and the cached input's too. Its counters keep five
-//! numbers, and each end corrects the three kinds. The count beside the
+//! the uncached input's, the cached input's and the whole input's too. Its
+//! counters keep six numbers, and each end corrects the four kinds. The count beside the
 //! same run without the switch is what a limit by kind costs a request.
 //! A request that states no size of its body takes no estimate of a
 //! cached part under such a limit. The turns of the `cache_aware_body`
@@ -667,12 +667,13 @@ impl Limit {
     }
 }
 
-/// The three kinds' budgets as a limit writes them under `--limit-kinds
+/// The four kinds' budgets as a limit writes them under `--limit-kinds
 /// 1`: of the amount of the limit's tokens, which no counted run reaches.
 const KINDS: &str = concat!(
     r#""output_tokens_per_minute":4000000000,"#,
     r#""uncached_tokens_per_minute":4000000000,"#,
     r#""cached_tokens_per_minute":4000000000,"#,
+    r#""input_tokens_per_minute":4000000000,"#,
 );
 
 /// Whether the run's requests each state a tenant: under `--limit tenant`

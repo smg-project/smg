@@ -1466,21 +1466,21 @@ impl<G: Generation> WorkerMonitor<G> {
                 });
             }
         }
-        // A worker polled because a rank's records went quiet (`fallback`)
-        // takes the poll's figures for the ranks that pushed nothing since
-        // the tick began. A rank that pushed since keeps the stream's row,
-        // in the report on file and in the report this poll publishes,
-        // whether the poll's answer names the rank or not.
+        // As on file, ranks that pushed since the poll began keep their
+        // rows even if the answer omitted them. The rest take the poll.
         for ((_, response), (newer, stream_sampled_at)) in engine.iter_mut().zip(kept) {
             let Some(load) = response.as_mut().filter(|load| !load.loads.is_empty()) else {
                 continue;
             };
-            // One sample instant per report, the earlier of the two: the
-            // carried rows keep their stream's, so the scorer releases
-            // no dispatch they never saw; the poll's own rows cost their
-            // in-flight dispatches once more until the next report, the
-            // safe side.
+            // The earlier instant keeps credit for sends the push missed,
+            // even if the polled rows count them again until the next report.
+            // Two polls can carry the same push, so date their own rows.
             load.sampled_at = Some(stream_sampled_at.map_or(read_at, |at| at.min(read_at)));
+            if stream_sampled_at.is_some() {
+                for row in &mut load.loads {
+                    row.sampled_at.get_or_insert(read_at);
+                }
+            }
             let polled_rows = load.loads.len();
             for row in newer {
                 if let Some(entry) = load

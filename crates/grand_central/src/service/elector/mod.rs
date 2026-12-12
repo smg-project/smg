@@ -540,11 +540,11 @@ pub struct Elector {
     hold: Option<Instant>,
     /// The wait this run's release states beside what its own take owed:
     /// half a renew period where its leave named a successor
-    /// ([`Elector::names_a_successor`]), and none otherwise. Kept to the
+    /// (`Elector::names_a_successor`), and none otherwise. Kept to the
     /// run's next take, so a release that failed is written again with it.
     stated: Duration,
     /// The take whose leader told this run that it left for a named
-    /// successor ([`Elector::named_under`]): its term and its acquire
+    /// successor (`Elector::named_under`): its term and its acquire
     /// stamp. A release that carries both is that take's own leave, and
     /// inside the word's lapse this run waits out no duration it states.
     /// A later word takes its place. The run's next take ends it, and so
@@ -744,7 +744,7 @@ impl Elector {
 
     /// Whether `record`, a release, is the leave of the take this run's
     /// word is bound to, at a step inside the word's lapse
-    /// ([`Elector::named_under`]): `now` is the step's instant. While the
+    /// (`Elector::named_under`): `now` is the step's instant. While the
     /// word stands, the take seen held last is the bound one.
     fn named_leave(&self, record: &LeaseRecord, now: Instant) -> bool {
         self.named == Some((record.term, record.acquired_at_micros))
