@@ -7177,18 +7177,27 @@ fn blend_over_white_by_arithmetic(pixels: &[[u8; 4]], out: &mut [u8]) {
 
 /// The blend of [`composite_over_white`]. `multiversion` compiles it with
 /// AVX2 and without and selects the clone at the first call. With AVX2 the
-/// whole groups of eight pixels take [`blend_avx2::in_eights`] and the
-/// pixels behind them the arithmetic, both fewer instructions than the table
-/// reads; in the narrower vectors of the clone without AVX2 the arithmetic
-/// takes more, so that clone reads the table. A build with AVX2 on for all of
-/// its code runs the arithmetic over every pixel in both clones and never
-/// reads the table (`kernel_or_plain!` says why it calls no kernel).
+/// whole groups of eight pixels take [`blend_avx2::blend_eights`], called
+/// from that clone without a second detection or dispatch, and the pixels
+/// behind them the arithmetic, both fewer instructions than the table reads;
+/// under eight pixels the kernel is not called at all. In the narrower
+/// vectors of the clone without AVX2 the arithmetic takes more, so that clone
+/// reads the table. A build with AVX2 on for all of its code runs the
+/// arithmetic over every pixel in both clones and never reads the table
+/// (`kernel_or_plain!` says why it calls no kernel).
 #[cfg(target_arch = "x86_64")]
 #[multiversion::multiversion(targets("x86_64+avx2"))]
 fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
     multiversion::target::match_target! {
         "x86_64+avx2" => {
-            let done = blend_avx2::in_eights(pixels, out);
+            if pixels.len() < 8 {
+                blend_over_white_by_arithmetic(pixels, out);
+                return;
+            }
+            let done = crate::vision::rgb_runs::avx2::kernel_or_plain!(
+                blend_avx2::blend_eights(pixels, out),
+                0
+            );
             let (_, rest) = pixels.split_at(done);
             let (_, rest_out) = out.split_at_mut(3 * done);
             blend_over_white_by_arithmetic(rest, rest_out);
@@ -7204,6 +7213,9 @@ fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
 /// half of the word are packed together and written as the twelve bytes of
 /// its four pixels. No `unsafe`: the words move through `bytemuck` casts of
 /// exact-size arrays.
+///
+/// A build with AVX2 on for all of its code calls no kernel:
+/// `kernel_or_plain!` says why.
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(
     target_feature = "avx2",
@@ -7219,25 +7231,14 @@ mod blend_avx2 {
         _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
     };
 
-    use multiversion::multiversion;
-
-    use crate::vision::rgb_runs::avx2::kernel_or_plain;
-
-    /// The leading whole groups of eight pixels of `pixels` blended over
-    /// white into `out` (three bytes a pixel); returns the pixels done, the
-    /// rest (fewer than eight) is the caller's. Zero, with nothing written,
-    /// on a core without AVX2 and in a build with AVX2 on for all of its
-    /// code.
+    /// [`blend_eights`] for the tests, selected as
+    /// [`blend_over_white`](super::blend_over_white) selects its clone: the
+    /// pixels done on a core with AVX2; zero, with nothing written, on a core
+    /// without it and in a build with AVX2 on for all of its code.
+    #[cfg(test)]
+    #[multiversion::multiversion(targets("x86_64+avx2"))]
     pub(super) fn in_eights(pixels: &[[u8; 4]], out: &mut [u8]) -> usize {
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return 0;
-        }
-        eights(pixels, out)
-    }
-
-    #[multiversion(targets("x86_64+avx2"))]
-    fn eights(pixels: &[[u8; 4]], out: &mut [u8]) -> usize {
-        kernel_or_plain!(blend_eights(pixels, out), {
+        crate::vision::rgb_runs::avx2::kernel_or_plain!(blend_eights(pixels, out), {
             let _ = (pixels, out);
             0
         })
@@ -7294,9 +7295,12 @@ mod blend_avx2 {
         _mm256_srli_epi16::<8>(rounded)
     }
 
-    /// [`in_eights`] in the clone with AVX2.
+    /// The leading whole groups of eight pixels of `pixels` blended over
+    /// white into `out`, three bytes a pixel; returns the pixels done, the
+    /// rest (fewer than eight) is the caller's. `out` holds three bytes for
+    /// each pixel of `pixels`.
     #[target_feature(enable = "avx2")]
-    fn blend_eights(pixels: &[[u8; 4]], out: &mut [u8]) -> usize {
+    pub(super) fn blend_eights(pixels: &[[u8; 4]], out: &mut [u8]) -> usize {
         let (groups, _) = pixels.as_chunks::<8>();
         let (outs, _) = out.as_chunks_mut::<24>();
         let alpha_lanes: __m256i = bytemuck::must_cast(ALPHA_LANES);
