@@ -37,6 +37,76 @@ thread_local! {
     /// on the thread that takes it and on the one that lets it go, so a window reads a
     /// path that runs on its own thread.
     pub static HELD: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+
+    /// The one request size the calling thread's allocations are refused at while a
+    /// [`Refusal`] lives, 0 for none.
+    static REFUSED: Cell<usize> = const { Cell::new(0) };
+
+    /// Whether a [`Recording`] lives on the calling thread.
+    static RECORDING: Cell<bool> = const { Cell::new(false) };
+
+    /// The sizes of the calling thread's requests of [`LARGE`] bytes or more while a
+    /// [`Recording`] lived (the first 32 of them), and how many there were.
+    static RECORDED: Cell<([usize; 32], usize)> = const { Cell::new(([0; 32], 0)) };
+}
+
+/// While it lives, the allocator answers null (as `GlobalAlloc` may) to every request
+/// of exactly its size made on the thread that made it: through `alloc`, through
+/// `alloc_zeroed` (whose default form calls `alloc`, as `vec![0u8; n]` does) and a
+/// `realloc` to that size. Dropping it, also while a panic unwinds, ends the refusal.
+pub struct Refusal(());
+
+/// Refuses requests of `size` bytes on the calling thread until the guard drops.
+pub fn refuse(size: usize) -> Refusal {
+    REFUSED.set(size);
+    Refusal(())
+}
+
+impl Drop for Refusal {
+    fn drop(&mut self) {
+        REFUSED.set(0);
+    }
+}
+
+/// While it lives, the sizes of the calling thread's requests of [`LARGE`] bytes or
+/// more are kept; [`recorded`] reads them.
+pub struct Recording(());
+
+/// Starts keeping the calling thread's large request sizes, from none.
+pub fn record() -> Recording {
+    RECORDED.set(([0; 32], 0));
+    RECORDING.set(true);
+    Recording(())
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        RECORDING.set(false);
+    }
+}
+
+/// The large request sizes the calling thread's last [`Recording`] kept (the first 32),
+/// and how many such requests there were.
+pub fn recorded() -> (Vec<usize>, usize) {
+    let (sizes, seen) = RECORDED.get();
+    (sizes[..seen.min(32)].to_vec(), seen)
+}
+
+/// Whether the calling thread refuses a request of `size` bytes now; a large one is
+/// kept while a [`Recording`] lives. A thread being torn down refuses nothing.
+fn refused(size: usize) -> bool {
+    if size >= LARGE && RECORDING.try_with(Cell::get).unwrap_or(false) {
+        let _ = RECORDED.try_with(|recorded| {
+            let (mut sizes, seen) = recorded.get();
+            if let Some(slot) = sizes.get_mut(seen) {
+                *slot = size;
+            }
+            recorded.set((sizes, seen + 1));
+        });
+    }
+    REFUSED
+        .try_with(|refused| size != 0 && refused.get() == size)
+        .unwrap_or(false)
 }
 
 /// Adds one call of `size` bytes to the calling thread's own counts.
@@ -63,7 +133,8 @@ fn hold(size: usize, taken: bool) {
     });
 }
 
-/// The allocator: the system allocator, counted.
+/// The allocator: the system allocator, counted. A refused request counts as a call
+/// of its size like any other, and is not held.
 pub struct Counting;
 
 unsafe impl GlobalAlloc for Counting {
@@ -74,6 +145,9 @@ unsafe impl GlobalAlloc for Counting {
             LARGE_CALLS.fetch_add(1, Ordering::Relaxed);
         }
         count_own(layout.size());
+        if refused(layout.size()) {
+            return std::ptr::null_mut();
+        }
         hold(layout.size(), true);
         // SAFETY: the layout is the caller's, handed to the system allocator unchanged.
         unsafe { System.alloc(layout) }
@@ -92,6 +166,10 @@ unsafe impl GlobalAlloc for Counting {
             LARGE_CALLS.fetch_add(1, Ordering::Relaxed);
         }
         count_own(new_size);
+        if refused(new_size) {
+            // The old block stays the caller's, as a failed `realloc` leaves it.
+            return std::ptr::null_mut();
+        }
         hold(layout.size(), false);
         hold(new_size, true);
         // SAFETY: `ptr` came from `alloc` or `realloc` above with this layout.
