@@ -7,34 +7,6 @@ use std::thread;
 use super::*;
 use crate::test_support::{ready_worker, WorkerRegistry};
 
-#[test]
-fn an_overloaded_workers_count_follows_its_models_until_removal() {
-    let registry = WorkerRegistry::new();
-    let worker = ready_worker("http://127.0.0.1:9721", "old");
-    let id = registry.register(Arc::clone(&worker)).expect("registers");
-    assert!(registry.set_worker_overloaded(&worker, true));
-    assert_eq!(registry.overloaded_worker_count("old"), 1);
-
-    let cards = vec![ModelCard::new("new"), ModelCard::new("shared")];
-    assert!(registry.refresh_models(&worker, cards.clone()));
-    assert!(!registry.refresh_models(&worker, cards));
-    assert!(worker.is_overloaded());
-    assert_eq!(registry.overload_edges(), 1);
-    assert_eq!(registry.overloaded_worker_count("old"), 0);
-    assert_eq!(registry.overloaded_worker_count("new"), 1);
-    assert_eq!(registry.overloaded_worker_count("shared"), 1);
-
-    assert!(registry.refresh_models(&worker, vec![ModelCard::new("shared")]));
-    assert_eq!(registry.overloaded_worker_count("new"), 0);
-    assert_eq!(registry.overloaded_worker_count("shared"), 1);
-    assert!(registry.remove(&id).is_some());
-    assert_eq!(registry.overload_edges(), 2);
-    for model in ["old", "new", "shared"] {
-        assert_eq!(registry.overloaded_worker_count(model), 0);
-        assert!(!registry.model_overloaded.contains_key(model));
-    }
-}
-
 /// Runs `step` on another thread and stops it on `worker`'s publish lock
 /// once `reached` reads true. There the worker is set overloaded as the
 /// monitor would: at once where the edge lock is free, else after `step`

@@ -741,3 +741,21 @@ fn each_dispatch_replaces_only_its_own_side_of_the_listing() {
     limits.sent_listed(listed, Side::Decode, Some((40, 0)));
     assert_eq!(credits(), [[1, 100, 80], [1, 40, 0]]);
 }
+
+/// A decode's credit is what a count of sends holds of it: under 2^31 tokens.
+#[test]
+fn a_decode_is_credited_no_more_than_its_count_holds() {
+    let mut bed = Bed::new();
+    bed.turn(
+        Part {
+            tokens: 80,
+            uncached: 70,
+        },
+        true,
+        -50,
+    );
+    bed.place(false, [0, 0]);
+    let (limits, listed) = (&bed.load_limits, &bed.requests[0].listed);
+    limits.sent_listed(listed, Side::Decode, Some((1 << 31, 0)));
+    assert_eq!(limits.frees(listed, 1), [1, (1 << 31) - 1, 0]);
+}

@@ -168,11 +168,6 @@ impl Ring {
         self.index.contains_key(&id)
     }
 
-    /// The members in the order used by a walk's indices.
-    pub fn members(&self) -> &[WorkerId] {
-        &self.members
-    }
-
     /// Whether `ids` are the members, one for one in member order.
     fn members_are(&self, ids: impl ExactSizeIterator<Item = WorkerId>) -> bool {
         ids.len() == self.members.len() && ids.zip(&self.members).all(|(id, &member)| id == member)
@@ -190,7 +185,6 @@ impl Ring {
     ///
     /// let mut ring = Ring::new();
     /// ring.add(WorkerId(7), 7);
-    /// assert_eq!(ring.members(), &[WorkerId(7)]);
     /// let owner = ring.walk(1, |member| WalkStep::Take(ring.member_id(member)));
     /// assert_eq!(owner, Some(Some(WorkerId(7))));
     /// ```

@@ -46,7 +46,10 @@ use super::{
     has_room, over_bit, Admitted, BandEntries, LoadLimitRule, LoadLimits, Part, WorkerLoad,
     UNCOUNTED, WAITS,
 };
-use crate::{engine::decision::Target, tracking::lease::Side};
+use crate::{
+    engine::decision::Target,
+    tracking::{lease::Side, rank_credit::SendSize},
+};
 
 /// How many locks a list stands under: a listing takes the one of its
 /// turn, so listings that come together take different ones.
@@ -702,6 +705,12 @@ impl LoadLimits {
         let Some((tokens, held)) = held else {
             listed.holding.fetch_and(!pool, AcqRel);
             return;
+        };
+        // A decode's credit is what its count of sends holds of it.
+        let tokens = if pool == DECODES {
+            SendSize::stated(tokens).tokens()
+        } else {
+            tokens
         };
         let uncached = if pool == FIRST && self.sized() {
             self.left(tokens, held)
