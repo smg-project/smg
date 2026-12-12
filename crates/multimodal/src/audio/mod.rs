@@ -9,7 +9,9 @@ pub(crate) mod processor;
 pub(crate) mod processors;
 pub(crate) mod transforms;
 
-pub use decode::{decode_audio_mono_f32, DecodedAudio};
+pub use decode::{
+    decode_audio_mono_f32, decode_audio_mono_f32_with_limits, AudioDecodeLimits, DecodedAudio,
+};
 pub use processor::AudioPreProcessor;
 pub use processors::{
     InklingAudioEncoderParams, InklingAudioProcessor, MuseSparkAudioConfigError,

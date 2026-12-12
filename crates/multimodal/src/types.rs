@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    audio::DecodedAudio,
+    audio::{AudioDecodeLimits, DecodedAudio},
     buffer_pool,
     error::MediaConnectorError,
     media::{apply_transparency, decode_frame_bytes},
@@ -261,6 +261,10 @@ pub struct AudioClip {
     pub source: AudioSource,
     /// Blake3 hex-digest of raw_bytes, computed at decode time.
     pub hash: String,
+    /// The decoded-size cap the clip was decoded under (`None` is no cap). A
+    /// processor holds what it builds from the samples to it: a resample, the
+    /// padded features of a batch.
+    max_decoded_bytes: Option<usize>,
 }
 
 /// How the decoded frames of a clip were sampled from the source stream.
@@ -467,6 +471,8 @@ impl VideoClip {
 }
 
 impl AudioClip {
+    /// A clip under the default decoded-size cap
+    /// ([`AudioDecodeLimits::default`]).
     pub fn new(
         raw_bytes: bytes::Bytes,
         decoded: DecodedAudio,
@@ -478,7 +484,21 @@ impl AudioClip {
             decoded,
             source,
             hash,
+            max_decoded_bytes: AudioDecodeLimits::default().max_decoded_bytes,
         }
+    }
+
+    /// The same clip under the decoded-size cap of the connector that decoded
+    /// it.
+    pub(crate) fn with_max_decoded_bytes(mut self, max_decoded_bytes: Option<usize>) -> Self {
+        self.max_decoded_bytes = max_decoded_bytes;
+        self
+    }
+
+    /// The decoded-size cap the clip was decoded under, which a processor
+    /// holds what it builds from the samples to; `None` is no cap.
+    pub fn max_decoded_bytes(&self) -> Option<usize> {
+        self.max_decoded_bytes
     }
 
     pub fn raw_bytes(&self) -> &[u8] {

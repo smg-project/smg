@@ -100,7 +100,8 @@ fn loopback_connector(
         common::http_client_builder().no_proxy(),
         MediaConnectorConfig {
             allow_private_hosts: true,
-            fetch_timeout,
+            image_fetch_timeout: fetch_timeout,
+            audio_fetch_timeout: fetch_timeout,
             fetch_retry,
             ..MediaConnectorConfig::default()
         },
@@ -245,7 +246,7 @@ async fn does_not_retry_policy_refusals() {
         common::http_client_builder().no_proxy(),
         MediaConnectorConfig {
             allow_private_hosts: false,
-            fetch_timeout: Duration::from_secs(5),
+            image_fetch_timeout: Duration::from_secs(5),
             fetch_retry: fast_retry(3),
             ..MediaConnectorConfig::default()
         },

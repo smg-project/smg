@@ -34,7 +34,8 @@ fn connector() -> MediaConnector {
         common::http_client_builder().no_proxy(),
         MediaConnectorConfig {
             allow_private_hosts: true,
-            fetch_timeout: Duration::from_secs(30),
+            image_fetch_timeout: Duration::from_secs(30),
+            audio_fetch_timeout: Duration::from_secs(30),
             ..MediaConnectorConfig::default()
         },
     )

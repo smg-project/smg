@@ -62,28 +62,106 @@ pub struct DecodedAudio {
     pub sample_rate: usize,
 }
 
+/// Caps on what one clip may decode to, both checked while it decodes, so a
+/// clip over either is refused before its samples are held; `None` is no
+/// cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioDecodeLimits {
+    /// Bytes of the decoded mono `f32` samples; the in-process decoder also
+    /// holds one packet's interleaved samples, before the downmix, to it.
+    pub max_decoded_bytes: Option<usize>,
+    /// Length of the decoded clip: its samples over its sample rate.
+    pub max_duration: Option<Duration>,
+}
+
+impl Default for AudioDecodeLimits {
+    /// `SMG_AUDIO_MAX_DECODED_BYTES` (256 MiB without it) and no cap on the
+    /// length.
+    fn default() -> Self {
+        Self {
+            max_decoded_bytes: Some(audio_max_decoded_bytes()),
+            max_duration: None,
+        }
+    }
+}
+
+impl AudioDecodeLimits {
+    /// The most bytes a decoder may build from what a header states (its
+    /// packet buffer, its codebook tables) before a packet is read. The
+    /// decoder takes those bytes infallibly and the clip's size does not bound
+    /// them, so with no decoded-size cap the default one holds them.
+    fn max_stated_bytes(self) -> usize {
+        self.max_decoded_bytes
+            .unwrap_or(DEFAULT_AUDIO_MAX_DECODED_BYTES)
+    }
+
+    /// The most bytes of mono `f32` samples a clip at `sample_rate` may decode
+    /// to: the tighter of the two caps.
+    fn max_output_bytes(self, sample_rate: usize) -> Option<usize> {
+        let by_length = self
+            .max_duration
+            .map(|limit| samples_within(limit, sample_rate).saturating_mul(size_of::<f32>()));
+        self.max_decoded_bytes.into_iter().chain(by_length).min()
+    }
+
+    /// Refuses `samples` decoded at `sample_rate` when they run past the
+    /// length cap.
+    fn ensure_duration(self, samples: usize, sample_rate: usize) -> Result<(), TransformError> {
+        match self.max_duration {
+            Some(limit) if samples > samples_within(limit, sample_rate) => {
+                Err(TransformError::DecodedTooLong {
+                    samples,
+                    sample_rate,
+                    limit,
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The samples `limit` holds at `sample_rate`: the rate times the length,
+/// rounded down.
+fn samples_within(limit: Duration, sample_rate: usize) -> usize {
+    let samples = limit.as_nanos() * sample_rate as u128 / 1_000_000_000;
+    usize::try_from(samples).unwrap_or(usize::MAX)
+}
+
+/// The clip as mono `f32` samples under the default caps
+/// ([`AudioDecodeLimits::default`]); see [`decode_audio_mono_f32_with_limits`].
+pub async fn decode_audio_mono_f32(bytes: Bytes) -> Result<DecodedAudio, MediaConnectorError> {
+    decode_audio_mono_f32_with_limits(bytes, AudioDecodeLimits::default()).await
+}
+
 /// The clip as mono `f32` samples, by the in-process decoder first and the
-/// external one when it fails. The clip's buffer is handed over, never
+/// external one when it fails, held to `limits`. The clip's buffer is handed over, never
 /// copied: the in-process decoder's cursor reads it as it is, and the
 /// external decoder's scratch file is written from it. What a decoder says about the clip is the
 /// media's fault ([`MediaConnectorError::AudioDecode`]); this process's own
 /// scratch file, pipe or task, and a decoder it cannot start, are its own
 /// (see [`MediaConnectorError::fault`]).
-pub async fn decode_audio_mono_f32(bytes: Bytes) -> Result<DecodedAudio, MediaConnectorError> {
+pub async fn decode_audio_mono_f32_with_limits(
+    bytes: Bytes,
+    limits: AudioDecodeLimits,
+) -> Result<DecodedAudio, MediaConnectorError> {
     match audio_decode_backend_override() {
-        Some("symphonia") => decode_audio_with_symphonia_blocking(bytes).await,
-        Some("ffmpeg") => decode_audio_with_ffmpeg(bytes).await,
+        Some("symphonia") => decode_audio_with_symphonia_blocking(bytes, limits).await,
+        Some("ffmpeg") => decode_audio_with_ffmpeg(bytes, limits).await,
         Some(backend) => Err(MediaConnectorError::decoder_unavailable(format!(
             "unsupported SMG_AUDIO_DECODE_BACKEND={backend}; expected auto, symphonia, or ffmpeg"
         ))),
-        None => match decode_audio_with_symphonia_blocking(bytes.clone()).await {
+        None => match decode_audio_with_symphonia_blocking(bytes.clone(), limits).await {
             Ok(decoded) => Ok(decoded),
+            // A clip past the length cap is refused for what it is: the
+            // external decoder would reach the same length or, taking the
+            // container's first audio stream, decode another track.
+            Err(refused @ MediaConnectorError::DecodedTooLong { .. }) => Err(refused),
             Err(symphonia_error) => {
                 debug!(
                     error = %symphonia_error,
                     "smg_mm_timing audio_decode_auto_symphonia_fallback"
                 );
-                decode_audio_with_ffmpeg(bytes).await.map_err(|ffmpeg_error| {
+                decode_audio_with_ffmpeg(bytes, limits).await.map_err(|ffmpeg_error| {
                     let message = format!(
                         "Symphonia audio decode failed: {symphonia_error}; ffmpeg fallback failed: {ffmpeg_error}"
                     );
@@ -101,16 +179,19 @@ pub async fn decode_audio_mono_f32(bytes: Bytes) -> Result<DecodedAudio, MediaCo
 
 async fn decode_audio_with_symphonia_blocking(
     bytes: Bytes,
+    limits: AudioDecodeLimits,
 ) -> Result<DecodedAudio, MediaConnectorError> {
-    task::spawn_blocking(move || decode_audio_mono_f32_symphonia(bytes))
-        .await
-        .map_err(MediaConnectorError::Blocking)?
-        .map_err(audio_decode)
+    task::spawn_blocking(move || {
+        decode_audio_mono_f32_symphonia_with_limits(bytes, limits, audio_process_timeout())
+    })
+    .await
+    .map_err(MediaConnectorError::Blocking)?
+    .map_err(audio_decode)
 }
 
-/// What a decoder said about the clip: the media's fault; a clip over the decoded-size cap is the
-/// size refusal, told apart from a decode failure by its code. Storage the allocator refuses to
-/// the decoded samples is this process's own, as its scratch file is.
+/// What a decoder said about the clip: the media's fault; a clip over the decoded-size or
+/// length cap is the size refusal, told apart from a decode failure by its code. Storage the
+/// allocator refuses to the decoded samples is this process's own, as its scratch file is.
 fn audio_decode(error: TransformError) -> MediaConnectorError {
     match error {
         TransformError::DecodedTooLarge {
@@ -121,24 +202,33 @@ fn audio_decode(error: TransformError) -> MediaConnectorError {
             limit,
             knob,
         },
+        TransformError::DecodedTooLong {
+            samples,
+            sample_rate,
+            limit,
+        } => MediaConnectorError::DecodedTooLong {
+            media: "audio",
+            samples,
+            sample_rate,
+            limit,
+        },
         TransformError::ReserveRefused(message) => out_of_memory(message),
         other => MediaConnectorError::AudioDecode(other.to_string()),
     }
 }
 
-pub(crate) fn decode_audio_mono_f32_symphonia(
-    bytes: Bytes,
-) -> Result<DecodedAudio, TransformError> {
+#[cfg(test)]
+fn decode_audio_mono_f32_symphonia(bytes: Bytes) -> Result<DecodedAudio, TransformError> {
     decode_audio_mono_f32_symphonia_with_limits(
         bytes,
-        audio_max_decoded_bytes(),
+        AudioDecodeLimits::default(),
         audio_process_timeout(),
     )
 }
 
 fn decode_audio_mono_f32_symphonia_with_limits(
     bytes: Bytes,
-    max_decoded_bytes: usize,
+    limits: AudioDecodeLimits,
     timeout: Duration,
 ) -> Result<DecodedAudio, TransformError> {
     let started = Instant::now();
@@ -173,7 +263,7 @@ fn decode_audio_mono_f32_symphonia_with_limits(
                 "Symphonia audio track is missing codec parameters".to_string(),
             )
         })?;
-    ensure_vorbis_tables_within(audio_params, max_decoded_bytes)?;
+    ensure_vorbis_tables_within(audio_params, limits.max_stated_bytes())?;
     // The header's rate is held to the bound before a decoder is built; a
     // container that states none is judged by its first decoded buffer.
     let mut sample_rate = audio_params.sample_rate.map(|rate| rate as usize);
@@ -192,13 +282,17 @@ fn decode_audio_mono_f32_symphonia_with_limits(
             .unwrap_or(usize::MAX)
             .saturating_mul(channels)
             .saturating_mul(size_of::<f32>());
-        ensure_decoded_byte_limit(packet_bytes, max_decoded_bytes)?;
+        ensure_decoded_byte_limit(packet_bytes, Some(limits.max_stated_bytes()))?;
     }
     let reserved_samples = stated_samples_bound(
         track.num_frames,
         audio_params,
         clip_bytes,
-        max_decoded_bytes,
+        sample_rate
+            .map_or(limits.max_decoded_bytes, |rate| {
+                limits.max_output_bytes(rate)
+            })
+            .unwrap_or(usize::MAX),
     );
     let mut decoder = get_codecs()
         .make_audio_decoder(audio_params, &AudioDecoderOptions::default())
@@ -254,9 +348,12 @@ fn decode_audio_mono_f32_symphonia_with_limits(
         }
 
         let interleaved_samples = audio_buf.samples_interleaved();
-        ensure_decoded_sample_limit(0, interleaved_samples, max_decoded_bytes)?;
         let additional_samples = interleaved_samples / channels;
-        ensure_decoded_sample_limit(mono.len(), additional_samples, max_decoded_bytes)?;
+        // The length cap answers first: its refusal is final, where the
+        // external decoder has a try at a clip past the decoded-size cap.
+        limits.ensure_duration(mono.len().saturating_add(additional_samples), rate)?;
+        ensure_decoded_sample_limit(0, interleaved_samples, limits.max_decoded_bytes)?;
+        ensure_decoded_sample_limit(mono.len(), additional_samples, limits.max_decoded_bytes)?;
         mono.try_reserve(additional_samples).map_err(|error| {
             reserve_refused(
                 format_args!("failed to reserve {additional_samples} decoded audio samples"),
@@ -299,37 +396,36 @@ fn mix_to_mono(mono: &mut Vec<f32>, interleaved: &[f32], channels: usize) {
     }
 }
 
-async fn decode_audio_with_ffmpeg(bytes: Bytes) -> Result<DecodedAudio, MediaConnectorError> {
+async fn decode_audio_with_ffmpeg(
+    bytes: Bytes,
+    limits: AudioDecodeLimits,
+) -> Result<DecodedAudio, MediaConnectorError> {
     let input_file = write_temp_audio_file_async(bytes).await?;
     let sample_rate = probe_audio_sample_rate(input_file.path()).await?;
-    // Ask FFmpeg for one sample beyond our limit so a longer stream is
-    // distinguishable from a valid stream whose size is exactly the limit.
-    let output_limit = audio_max_decoded_bytes()
-        .saturating_add(size_of::<f32>())
-        .to_string();
+    let output_cap = limits.max_output_bytes(sample_rate);
 
     let mut command = ffmpeg_input_command(
         &["-hide_banner", "-loglevel", "error", "-nostdin"],
         input_file.path(),
     );
-    command.args([
-        "-map",
-        "0:a:0",
-        "-vn",
-        "-ac",
-        "1",
-        "-fs",
-        &output_limit,
-        "-f",
-        "f32le",
-        "-sample_fmt",
-        "flt",
-        "pipe:1",
-    ]);
-    let pcm_limit = audio_max_decoded_bytes().saturating_add(size_of::<f32>());
-    let output = run_audio_command_checked(command, "ffmpeg", pcm_limit).await?;
-    ensure_decoded_byte_limit(output.stdout.len(), audio_max_decoded_bytes())
-        .map_err(audio_decode)?;
+    command.args(["-map", "0:a:0", "-vn", "-ac", "1"]);
+    if let Some(output_cap) = output_cap {
+        // Ask FFmpeg for one sample beyond our limit so a longer stream is
+        // distinguishable from a valid stream whose size is exactly the limit.
+        let output_limit = output_cap.saturating_add(size_of::<f32>()).to_string();
+        command.args(["-fs", &output_limit]);
+    }
+    command.args(["-f", "f32le", "-sample_fmt", "flt", "pipe:1"]);
+    let ensure_decoded_within = |bytes: usize| {
+        limits
+            .ensure_duration(bytes / size_of::<f32>(), sample_rate)
+            .and_then(|()| ensure_decoded_byte_limit(bytes, limits.max_decoded_bytes))
+            .map_err(audio_decode)
+    };
+    let pcm_limit = output_cap.map_or(usize::MAX, |cap| cap.saturating_add(size_of::<f32>()));
+    let output =
+        run_audio_command_checked(command, "ffmpeg", pcm_limit, ensure_decoded_within).await?;
+    ensure_decoded_within(output.stdout.len())?;
     if output.stdout.len() % 4 != 0 {
         return Err(MediaConnectorError::AudioDecode(format!(
             "ffmpeg f32le output has trailing partial sample: {} bytes",
@@ -388,7 +484,7 @@ fn ensure_symphonia_deadline(started: Instant, timeout: Duration) -> Result<(), 
 fn ensure_decoded_sample_limit(
     existing_samples: usize,
     additional_samples: usize,
-    max_decoded_bytes: usize,
+    max_decoded_bytes: Option<usize>,
 ) -> Result<(), TransformError> {
     let total_samples = existing_samples
         .checked_add(additional_samples)
@@ -403,19 +499,19 @@ fn ensure_decoded_sample_limit(
 
 pub(super) fn ensure_decoded_byte_limit(
     decoded_bytes: usize,
-    max_decoded_bytes: usize,
+    max_decoded_bytes: Option<usize>,
 ) -> Result<(), TransformError> {
     ensure_audio_byte_limit("decoded", decoded_bytes, max_decoded_bytes)
 }
 
-/// Refuses `bytes` of audio over `max_bytes`, naming the `stage` it
-/// measured (`"decoded"` or `"resampled"`).
+/// Refuses `bytes` of audio over `max_bytes` (`None` is no cap), naming the
+/// `stage` it measured (`"decoded"` or `"resampled"`).
 pub(super) fn ensure_audio_byte_limit(
     stage: &'static str,
     bytes: usize,
-    max_bytes: usize,
+    max_bytes: Option<usize>,
 ) -> Result<(), TransformError> {
-    if bytes > max_bytes {
+    if let Some(max_bytes) = max_bytes.filter(|&max_bytes| bytes > max_bytes) {
         return Err(TransformError::DecodedTooLarge {
             stage,
             bytes,
@@ -439,7 +535,7 @@ fn ensure_vorbis_tables_within(
         return Ok(());
     }
     match params.extra_data.as_deref().and_then(vorbis_table_bytes) {
-        Some(Ok(bytes)) => ensure_decoded_byte_limit(bytes, max_decoded_bytes),
+        Some(Ok(bytes)) => ensure_decoded_byte_limit(bytes, Some(max_decoded_bytes)),
         Some(Err(length)) => Err(TransformError::ShapeError(format!(
             "Vorbis codebook has codewords of {length} bits; the decoder takes 1 to 32"
         ))),
@@ -655,7 +751,8 @@ async fn probe_audio_sample_rate(input_path: &Path) -> Result<usize, MediaConnec
         ],
         input_path,
     );
-    let output = run_audio_command_checked(command, "ffprobe", VIDEO_COMMAND_TEXT_BYTES).await?;
+    let output =
+        run_audio_command_checked(command, "ffprobe", VIDEO_COMMAND_TEXT_BYTES, |_| Ok(())).await?;
     parse_probed_sample_rate(&String::from_utf8_lossy(&output.stdout)).map_err(audio_decode)
 }
 
@@ -708,14 +805,16 @@ fn write_temp_audio_file(
 /// [`MediaConnectorError::DecodeIo`]); only what the decoder says about the
 /// clip, and a decode that runs out of its time, is the media's. Standard
 /// output is read to `stdout_limit`, the bound of the caller (a decode its
-/// decoded byte limit and a sample past it, a probe the text bound of the
+/// decoded caps and a sample past them, a probe the text bound of the
 /// video probes); one byte more ends the run, refused as over the decoded
-/// limit where it passes it and as over the bound of the caller otherwise.
-/// Of the diagnostics, what [`read_decoder_text`] keeps is kept.
+/// caps where `ensure_decoded_within` refuses it and as over the bound of the
+/// caller otherwise. Of the diagnostics, what [`read_decoder_text`] keeps is
+/// kept.
 async fn run_audio_command_output(
     mut command: Command,
     program: &'static str,
     stdout_limit: usize,
+    ensure_decoded_within: impl FnOnce(usize) -> Result<(), MediaConnectorError>,
 ) -> Result<Output, MediaConnectorError> {
     command
         .stdin(Stdio::null())
@@ -743,8 +842,7 @@ async fn run_audio_command_output(
             )
             .await?;
             if stdout.len() > stdout_limit {
-                ensure_decoded_byte_limit(stdout.len(), audio_max_decoded_bytes())
-                    .map_err(audio_decode)?;
+                ensure_decoded_within(stdout.len())?;
                 return Err(MediaConnectorError::AudioDecode(format!(
                     "{program} wrote more than the {stdout_limit} bytes its caller reads"
                 )));
@@ -777,8 +875,10 @@ async fn run_audio_command_checked(
     command: Command,
     program: &'static str,
     stdout_limit: usize,
+    ensure_decoded_within: impl FnOnce(usize) -> Result<(), MediaConnectorError>,
 ) -> Result<Output, MediaConnectorError> {
-    let output = run_audio_command_output(command, program, stdout_limit).await?;
+    let output =
+        run_audio_command_output(command, program, stdout_limit, ensure_decoded_within).await?;
     if !output.status.success() {
         debug!(
             program,
@@ -815,7 +915,7 @@ fn audio_process_timeout() -> Duration {
     })
 }
 
-pub(super) fn audio_max_decoded_bytes() -> usize {
+fn audio_max_decoded_bytes() -> usize {
     *AUDIO_MAX_DECODED_BYTES.get_or_init(|| {
         std::env::var("SMG_AUDIO_MAX_DECODED_BYTES")
             .ok()
@@ -877,7 +977,10 @@ fn is_mp3_frame_sync(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::{MediaErrorCode, MediaFault};
+    use crate::{
+        error::{MediaErrorCode, MediaFault},
+        test_support::video_tools_available,
+    };
 
     /// A 16-bit PCM WAV whose `fmt ` chunk says what the caller asks: the
     /// sample rate and channel count as given, the byte rate and block align
@@ -1044,9 +1147,13 @@ mod tests {
         // The cap holds the largest packet the WAV reader states (1,152
         // frames), so the clip one sample longer is refused in its decode.
         let wav = wav_i16_mono(16_000, &[0; 1_153]);
+        let limits = AudioDecodeLimits {
+            max_decoded_bytes: Some(1_152 * size_of::<f32>()),
+            max_duration: None,
+        };
         let error = decode_audio_mono_f32_symphonia_with_limits(
             Bytes::from(wav),
-            1_152 * size_of::<f32>(),
+            limits,
             Duration::from_secs(1),
         )
         .unwrap_err();
@@ -1103,10 +1210,14 @@ mod tests {
     /// A track that states its largest packet has the decoder build a buffer
     /// of that many frames before the first packet is read. A packet past the
     /// decoded-size cap is the size refusal before the decoder is built; the
-    /// same clip stating a packet the cap holds decodes its one sample.
+    /// same clip stating a packet the cap holds decodes its one sample. With
+    /// no cap the default one holds what the header states.
     #[test]
     fn a_stated_packet_past_the_decoded_cap_is_refused_before_the_decoder_is_built() {
-        let cap = 256 * size_of::<f32>();
+        let cap = AudioDecodeLimits {
+            max_decoded_bytes: Some(256 * size_of::<f32>()),
+            max_duration: None,
+        };
         let error = decode_audio_mono_f32_symphonia_with_limits(
             Bytes::from(caf_i16_mono(4_096, 1)),
             cap,
@@ -1133,6 +1244,26 @@ mod tests {
         .unwrap_or_else(|error| panic!("a packet the cap holds: {error}"));
         assert_eq!(decoded.sample_rate, 16_000);
         assert_eq!(decoded.samples.len(), 1);
+
+        let error = decode_audio_mono_f32_symphonia_with_limits(
+            Bytes::from(caf_i16_mono(u32::MAX, 1)),
+            AudioDecodeLimits {
+                max_decoded_bytes: None,
+                max_duration: None,
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TransformError::DecodedTooLarge {
+                    limit: DEFAULT_AUDIO_MAX_DECODED_BYTES,
+                    ..
+                }
+            ),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1151,12 +1282,176 @@ mod tests {
         );
     }
 
+    /// The length cap holds a clip to the rate times the cap: one that fits
+    /// it exactly decodes, one a sample past it is refused while it decodes,
+    /// with no cap on the bytes, as the size refusal the decoded-size cap's
+    /// is.
+    #[test]
+    fn symphonia_enforces_the_length_cap() {
+        // At 16 kHz a millisecond holds 16 samples.
+        let limits = AudioDecodeLimits {
+            max_decoded_bytes: None,
+            max_duration: Some(Duration::from_millis(1)),
+        };
+        let fits = decode_audio_mono_f32_symphonia_with_limits(
+            Bytes::from(wav_i16_mono(16_000, &[0; 16])),
+            limits,
+            Duration::from_secs(1),
+        )
+        .expect("a clip as long as the cap");
+        assert_eq!(fits.samples.len(), 16);
+
+        let error = decode_audio_mono_f32_symphonia_with_limits(
+            Bytes::from(wav_i16_mono(16_000, &[0; 17])),
+            limits,
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TransformError::DecodedTooLong {
+                    samples: 17,
+                    sample_rate: 16_000,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        let refused = audio_decode(error);
+        assert_eq!(refused.code(), MediaErrorCode::TooLarge);
+        assert_eq!(refused.fault(), MediaFault::Client);
+        assert_eq!(
+            refused.to_string(),
+            "decoded audio would run 17 samples at 16000 Hz, longer than the 0.001-second cap"
+        );
+    }
+
+    /// The external decoder holds a clip to the same caps, the length cap at
+    /// its probed rate, and stops writing soon past the tighter one; with
+    /// neither cap it decodes the clip whole.
+    #[tokio::test]
+    async fn ffmpeg_enforces_the_length_and_byte_caps() {
+        if !video_tools_available() {
+            return;
+        }
+        // Four seconds at 16 kHz, so FFmpeg writes the samples in many
+        // packets and stops soon after the bound it is given.
+        let total = 64_000;
+        let clip = Bytes::from(wav_i16_mono(16_000, &vec![0; total]));
+        let length_capped = AudioDecodeLimits {
+            max_decoded_bytes: None,
+            max_duration: Some(Duration::from_millis(1)),
+        };
+        let error = decode_audio_with_ffmpeg(clip.clone(), length_capped)
+            .await
+            .expect_err("a clip past the length cap");
+        assert!(
+            matches!(
+                error,
+                MediaConnectorError::DecodedTooLong {
+                    samples,
+                    sample_rate: 16_000,
+                    ..
+                } if samples < total
+            ),
+            "{error}"
+        );
+
+        let byte_capped = AudioDecodeLimits {
+            max_decoded_bytes: Some(16 * size_of::<f32>()),
+            max_duration: None,
+        };
+        let error = decode_audio_with_ffmpeg(clip.clone(), byte_capped)
+            .await
+            .expect_err("a clip past the byte cap");
+        assert!(
+            matches!(
+                error,
+                MediaConnectorError::DecodedTooLarge { bytes, limit: 64, .. }
+                    if bytes < total * size_of::<f32>()
+            ),
+            "{error}"
+        );
+
+        let uncapped = AudioDecodeLimits {
+            max_decoded_bytes: None,
+            max_duration: None,
+        };
+        let decoded = decode_audio_with_ffmpeg(clip, uncapped)
+            .await
+            .expect("a clip with no cap");
+        assert_eq!(decoded.samples.len(), total);
+    }
+
+    /// A clip the in-process decoder refuses for its length is not handed to
+    /// the external one, which takes the container's first audio stream and
+    /// so may decode another track. Here the in-process decoder takes the
+    /// second track (two seconds, past a one-second cap), having no decoder
+    /// for the first one's codec in this container, and the external one
+    /// would take the first (a tenth of a second).
+    #[tokio::test]
+    async fn a_clip_past_the_length_cap_is_not_decoded_again() {
+        if !video_tools_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("two_tracks.mka");
+        let tone = |seconds| format!("sine=frequency=440:sample_rate=16000:duration={seconds}");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg(tone(0.1))
+            .args(["-f", "lavfi", "-i"])
+            .arg(tone(2.0))
+            .args([
+                "-map",
+                "0:a",
+                "-map",
+                "1:a",
+                "-c:a:0",
+                "pcm_u8",
+                "-c:a:1",
+                "pcm_s16le",
+            ])
+            .args(["-disposition:a:0", "0", "-disposition:a:1", "default"])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg runs");
+        assert!(status.success(), "ffmpeg wrote the clip");
+        let clip = Bytes::from(std::fs::read(&path).expect("the clip"));
+        // With and without a decoded-size cap the same second fills.
+        for max_decoded_bytes in [None, Some(16_000 * size_of::<f32>())] {
+            let limits = AudioDecodeLimits {
+                max_decoded_bytes,
+                max_duration: Some(Duration::from_secs(1)),
+            };
+            let error = decode_audio_mono_f32_with_limits(clip.clone(), limits)
+                .await
+                .expect_err("the default track is past the cap");
+            assert!(
+                matches!(error, MediaConnectorError::DecodedTooLong { .. }),
+                "{error}"
+            );
+        }
+    }
+
     #[test]
     fn symphonia_enforces_decode_deadline() {
         let wav = wav_i16_mono(16_000, &[0]);
         let error = decode_audio_mono_f32_symphonia_with_limits(
             Bytes::from(wav),
-            usize::MAX,
+            AudioDecodeLimits {
+                max_decoded_bytes: None,
+                max_duration: None,
+            },
             Duration::ZERO,
         )
         .unwrap_err();
@@ -1272,10 +1567,14 @@ mod tests {
     async fn a_decoder_that_cannot_start_is_our_fault() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let missing = dir.path().join("ffprobe");
-        let error =
-            run_audio_command_output(Command::new(&missing), "ffprobe", VIDEO_COMMAND_TEXT_BYTES)
-                .await
-                .expect_err("a decoder that is not there");
+        let error = run_audio_command_output(
+            Command::new(&missing),
+            "ffprobe",
+            VIDEO_COMMAND_TEXT_BYTES,
+            |_| Ok(()),
+        )
+        .await
+        .expect_err("a decoder that is not there");
         assert!(
             matches!(&error, MediaConnectorError::DecoderUnavailable(io) if io.kind() == std::io::ErrorKind::NotFound),
             "{error}"
@@ -1294,6 +1593,7 @@ mod tests {
             Command::new(&not_executable),
             "ffmpeg",
             VIDEO_COMMAND_TEXT_BYTES,
+            |_| Ok(()),
         )
         .await
         .expect_err("a decoder that cannot be run");
@@ -1325,10 +1625,14 @@ mod tests {
     #[tokio::test]
     async fn a_failed_decoder_text_is_bounded_and_not_answered() {
         let written = 2 * VIDEO_COMMAND_TEXT_BYTES;
-        let output =
-            run_audio_command_output(failing_decoder(written), "ffmpeg", VIDEO_COMMAND_TEXT_BYTES)
-                .await
-                .expect("the stand-in runs");
+        let output = run_audio_command_output(
+            failing_decoder(written),
+            "ffmpeg",
+            VIDEO_COMMAND_TEXT_BYTES,
+            |_| Ok(()),
+        )
+        .await
+        .expect("the stand-in runs");
         assert!(!output.status.success());
         assert_eq!(output.stderr.len(), VIDEO_COMMAND_TEXT_BYTES);
 
@@ -1336,6 +1640,7 @@ mod tests {
             failing_decoder(written),
             "ffprobe",
             VIDEO_COMMAND_TEXT_BYTES,
+            |_| Ok(()),
         )
         .await
         .expect_err("a failed decode");
@@ -1355,9 +1660,10 @@ mod tests {
         let script = format!("head -c {} /dev/zero", 2 * VIDEO_COMMAND_TEXT_BYTES);
         let mut probe = Command::new("sh");
         probe.args(["-c", script.as_str()]);
-        let error = run_audio_command_output(probe, "ffprobe", VIDEO_COMMAND_TEXT_BYTES)
-            .await
-            .expect_err("a probe past its bound");
+        let error =
+            run_audio_command_output(probe, "ffprobe", VIDEO_COMMAND_TEXT_BYTES, |_| Ok(()))
+                .await
+                .expect_err("a probe past its bound");
         let expected = format!(
             "ffprobe wrote more than the {VIDEO_COMMAND_TEXT_BYTES} bytes its caller reads"
         );
@@ -1653,7 +1959,10 @@ mod tests {
         let decode = |limit| {
             decode_audio_mono_f32_symphonia_with_limits(
                 Bytes::from(clip.clone()),
-                limit,
+                AudioDecodeLimits {
+                    max_decoded_bytes: Some(limit),
+                    max_duration: None,
+                },
                 Duration::from_secs(1),
             )
         };

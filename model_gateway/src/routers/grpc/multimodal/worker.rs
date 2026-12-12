@@ -830,9 +830,11 @@ impl WorkerMediaPipeline {
             allowed_domains: settings.allowed_domains.clone(),
             allow_private_hosts: mm_settings().allow_private_media_hosts.value,
             allowed_local_media_path: None,
-            fetch_timeout: settings.fetch_timeout,
+            image_fetch_timeout: settings.fetch_timeout,
+            audio_fetch_timeout: settings.fetch_timeout,
             video_fetch_timeout: settings.video_fetch_timeout,
             fetch_retry: settings.fetch_retry,
+            ..MediaConnectorConfig::default()
         };
         // The line shows the allow-list as the connector enforces it (trimmed,
         // a list with no names being none), not as it was spelled.
@@ -1427,11 +1429,13 @@ fn classify(error: anyhow::Error) -> WorkerMediaError {
         return match transform {
             TransformError::ReserveRefused(_) => WorkerMediaError::Internal(message),
             TransformError::CpuBudgetExhausted(_) => WorkerMediaError::ResourceExhausted(message),
-            TransformError::DecodedTooLarge { .. } => WorkerMediaError::Media {
-                fault: WorkerMediaFault::Client,
-                code: MediaErrorCode::TooLarge,
-                message,
-            },
+            TransformError::DecodedTooLarge { .. } | TransformError::DecodedTooLong { .. } => {
+                WorkerMediaError::Media {
+                    fault: WorkerMediaFault::Client,
+                    code: MediaErrorCode::TooLarge,
+                    message,
+                }
+            }
             TransformError::InvalidShape { .. }
             | TransformError::EmptyBatch
             | TransformError::InconsistentShapes

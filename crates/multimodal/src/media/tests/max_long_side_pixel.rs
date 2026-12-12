@@ -1,5 +1,8 @@
 use super::super::*;
-use crate::hasher::{hash_image, hash_image_with_resolution_cap, hash_image_with_transparency};
+use crate::{
+    hasher::{hash_image, hash_image_with_resolution_cap, hash_image_with_transparency},
+    test_support::http_client_builder,
+};
 
 fn image(width: u32, height: u32) -> image::DynamicImage {
     image::DynamicImage::new_rgb8(width, height)
@@ -60,15 +63,18 @@ fn a_fetched_frame_carries_its_policy_in_its_hash() {
     image::DynamicImage::ImageRgba8(rgba)
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .expect("png");
+    let connector = MediaConnector::new(http_client_builder(), MediaConnectorConfig::default())
+        .expect("default connector");
     let frame = |policy| {
-        MediaConnector::decode_image(
-            Bytes::from(png.clone()),
-            ImageDetail::Auto,
-            None,
-            policy,
-            ImageSource::InlineBytes,
-        )
-        .expect("decodes")
+        connector
+            .decode_image(
+                Bytes::from(png.clone()),
+                ImageDetail::Auto,
+                None,
+                policy,
+                ImageSource::InlineBytes,
+            )
+            .expect("decodes")
     };
     let keep = frame(TransparencyPolicy::KeepAlpha);
     let white = frame(TransparencyPolicy::CompositeOverWhite);
