@@ -708,6 +708,94 @@ async fn a_keep_alive_ping_is_answered_over_tls() {
         .expect("a clean stop");
 }
 
+/// A client whose certificate runs out of date has its connection retired:
+/// open still, for the calls in flight on it. The listener serves those to
+/// their end and takes no new call on the connection, which the client
+/// learns by an `UNAVAILABLE`.
+///
+/// The listener here is the servicer's, over the health service alone: the
+/// test holds its files' trust, to move the clock of the dates' check.
+#[tokio::test]
+async fn a_retired_connection_finishes_its_calls_and_takes_no_new_one() {
+    use tonic_health::ServingStatus;
+
+    const CHECK: &str = "/grpc.health.v1.Health/Check";
+    const WATCH: &str = "/grpc.health.v1.Health/Watch";
+    // The certificates of a pair are good for an hour.
+    const OUT_OF_DATE: Duration = Duration::from_secs(2 * 60 * 60);
+
+    let pair = Pair::new();
+    let listener = TlsListener::load(&ServicerTls::new(
+        pair.listener_files.files(),
+        vec![CallerRule::new(ROUTER, [CHECK, WATCH])],
+    ))
+    .expect("files that read");
+    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let address = tcp.local_addr().expect("the port's address");
+    let (reporter, health) = tonic_health::server::health_reporter();
+    #[expect(clippy::disallowed_methods, reason = "test aborts this server task")]
+    let served = tokio::spawn(
+        tonic::transport::Server::builder()
+            .layer(CallerLayer)
+            .add_service(health)
+            .serve_with_incoming(listener.incoming(tcp)),
+    );
+
+    let channel = connect_channel_with_tls(
+        &format!("grpcs://{address}"),
+        Duration::from_secs(10),
+        &pair.connector(&[ENGINE]),
+    )
+    .await
+    .expect("the dial passes");
+    let mut client = HealthClient::new(channel);
+    let request = || HealthCheckRequest {
+        service: String::new(),
+    };
+    let mut watch = client
+        .watch(request())
+        .await
+        .expect("the call is accepted")
+        .into_inner();
+    let status_of = |message: Result<Option<_>, Status>| {
+        let message: tonic_health::pb::HealthCheckResponse =
+            message.expect("the stream is open").expect("a status");
+        message.status
+    };
+    assert_eq!(
+        status_of(watch.message().bounded().await),
+        ServingStatus::Serving as i32
+    );
+    client
+        .check(request())
+        .await
+        .expect("a call on a connection that passes");
+
+    smg_peer_tls::testing::check_dates_ahead(&listener.trust, OUT_OF_DATE);
+
+    let refused = client
+        .check(request())
+        .await
+        .expect_err("a retired connection took a new call");
+    assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+    assert!(
+        refused
+            .message()
+            .contains("is retired, as its certificate ran out of date"),
+        "{refused:?}"
+    );
+
+    // The call in flight goes on: a change of the status reaches its stream.
+    reporter
+        .set_service_status("", ServingStatus::NotServing)
+        .await;
+    assert_eq!(
+        status_of(watch.message().bounded().await),
+        ServingStatus::NotServing as i32
+    );
+    served.abort();
+}
+
 /// A servicer whose TLS files do not read does not start, and says which
 /// file.
 #[test]

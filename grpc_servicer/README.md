@@ -1856,6 +1856,10 @@ a pattern with `{model}`. A method is its full name on the wire, as in
 `spiffe://cluster/router=/vllm.grpc.engine.VllmEngine/Generate,/vllm.grpc.engine.VllmEngine/Abort`.
 The files are read again when they change, without a restart.
 
+A client whose certificate runs out of date keeps its connection for 180
+seconds more, for the calls in flight on it. A new call on that connection is
+answered `UNAVAILABLE`: the client dials again, with a certificate in date.
+
 The first four variables go together. A set that lacks one is refused before
 the port is bound: a servicer meant for TLS does not come up plain. With none
 set the listener is plain, as before.

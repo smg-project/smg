@@ -19,6 +19,11 @@
 //! - **The files changing:** they are read again while the servicer runs.
 //!   The next handshake is under the new files, and a connection whose
 //!   client no longer passes them is closed with its calls.
+//! - **A certificate running out of date:** the client's connection is
+//!   retired. The calls it has in flight finish, a new call on it is
+//!   answered `UNAVAILABLE`, and it is closed 180 seconds later
+//!   ([`smg_peer_tls::RETIRE_GRACE`]). A client that renewed in time
+//!   dials again with its new certificate.
 //!
 //! Without the setting the listener is the plain one, and nothing of this
 //! module is on its path. The `/metrics` listener is plain either way.
@@ -39,7 +44,7 @@ use futures::{
 };
 use smg_grpc_client::ALPN_H2;
 use smg_peer_tls::{
-    refusal_of, Acceptor, Guarded, Live, NameRule, Names, Peer, PeerTlsFiles, PeerTrust, Watch,
+    refusal_of, Acceptor, Guarded, Live, NameRule, Names, PeerTlsFiles, PeerTrust, Standing, Watch,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -195,11 +200,15 @@ fn is_full_name(method: &str) -> bool {
         })
 }
 
-/// The client of a connection: its name, and the methods of its rule.
+/// The client of a connection: its name, the methods of its rule, and how
+/// its connection stands.
 #[derive(Debug, Clone)]
 pub(crate) struct Caller {
     name: Arc<str>,
     methods: Arc<HashSet<String>>,
+    /// The connection's place on the list of the live ones: once it is
+    /// retired, it takes no new call.
+    standing: Standing,
 }
 
 /// A servicer's TLS, read: what [`crate::servicer::Server`] serves its
@@ -298,15 +307,15 @@ impl Accept {
             );
             return None;
         }
-        let caller = self.caller_of(live.peer());
+        let caller = self.caller_of(&live);
         Some(PeerIo::new(stream, live, caller))
     }
 
-    /// The rule of `peer`: the first whose name its certificate passes. A
-    /// peer the handshake admitted passes one; were there none, it may call
-    /// nothing.
-    fn caller_of(&self, peer: &Peer) -> Caller {
-        let name = peer.uri_name.as_deref().unwrap_or_default();
+    /// The client of the connection `live`, under the rule of its peer:
+    /// the first whose name its certificate passes. A peer the handshake
+    /// admitted passes one; were there none, it may call nothing.
+    fn caller_of(&self, live: &Live) -> Caller {
+        let name = live.peer().uri_name.as_deref().unwrap_or_default();
         let methods = self
             .rules
             .iter()
@@ -316,6 +325,7 @@ impl Accept {
         Caller {
             name: name.into(),
             methods,
+            standing: live.standing(),
         }
     }
 }
@@ -468,23 +478,39 @@ where
 }
 
 /// The answer to a call of `method` that `caller` may not make: `None`
-/// when it may. A call whose connection names no client is refused.
+/// when it may. A call whose connection names no client is refused, and so
+/// is a new call on a retired connection: the ones it has in flight
+/// finish, and the client is to dial again.
 fn denial(caller: Option<&Caller>, method: &str) -> Option<Status> {
     let Some(caller) = caller else {
         return Some(Status::permission_denied("the connection names no client"));
     };
-    if caller.methods.contains(method) {
-        return None;
+    if !caller.methods.contains(method) {
+        warn!(
+            client = %caller.name,
+            method,
+            "a call outside its client's method list is refused"
+        );
+        return Some(Status::permission_denied(format!(
+            "{} may not call {method}",
+            caller.name
+        )));
     }
-    warn!(
-        client = %caller.name,
-        method,
-        "a call outside its client's method list is refused"
-    );
-    Some(Status::permission_denied(format!(
-        "{} may not call {method}",
-        caller.name
-    )))
+    if caller.standing.is_retired() {
+        // One line a call, for as long as the client keeps to the
+        // connection: the retirement itself has its line in the log.
+        debug!(
+            client = %caller.name,
+            method,
+            "a new call on a retired connection is refused"
+        );
+        return Some(Status::unavailable(format!(
+            "the connection of {} is retired, as its certificate ran out of date: it takes \
+             no new call. Dial again with a certificate in date",
+            caller.name
+        )));
+    }
+    None
 }
 
 #[cfg(test)]
