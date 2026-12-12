@@ -11,13 +11,13 @@ use std::{cmp::Ordering, sync::Arc};
 
 use super::{
     above_zero,
-    admission::{CAPACITY_LEFT, NO_CAPACITY, UNSET},
+    admission::{CAPACITY_LEFT, NO_CAPACITY, UNSET, WINDOW_ELSEWHERE},
     at_least_one, at_or_above_zero, named_term, unit_interval, At, Named, NamedHold, StageInputs,
 };
 use crate::{
     document::spec::{
-        Capacity, ConsistentHashParams, FilterSpec, FilterStage, HasRoomParams, HashDepth,
-        HashDepths, LeastCostParams, Needs, PickSpec, PickStage, ProfileSpec, ScoreSpec,
+        AdmissionLoadLimit, Capacity, ConsistentHashParams, FilterSpec, FilterStage, HasRoomParams,
+        HashDepth, HashDepths, LeastCostParams, Needs, PickSpec, PickStage, ProfileSpec, ScoreSpec,
         ScoreStage, SpecError, Unreported, ViewSpec, Written, COST_PARAMETER_LIMIT, MAX_SAMPLE,
         RELATIVE_MARGIN_LIMIT, SAMPLING_PICKERS, TYPED_PICKERS,
     },
@@ -790,9 +790,11 @@ fn filter_of(
 /// One worker's capacity as the field `field` under `at` writes it: a
 /// finite number above zero, or a signal the document declares, with its
 /// column. Under a signal the number is that of a capacity of one: a
-/// row's value scales it. The rule of `has-room` and an admission's load
-/// limit each write the field `capacity_per_worker`: the two hold one
-/// value alike.
+/// row's value scales it. The rule of `has-room` writes it as
+/// `capacity_per_worker` and an admission's load limit as `limit`: the two
+/// hold a number and a signal alike. A load limit's `limit` takes one name
+/// more, the running window, ahead of this resolver
+/// ([`limit_of`](super::admission::limit_of)).
 pub(super) fn capacity_of(
     capacity: &Capacity,
     signals: &[SignalColumn],
@@ -804,8 +806,8 @@ pub(super) fn capacity_of(
             Ok((*capacity, None))
         }
         Capacity::Fixed(capacity) => Err(at.bad(field, capacity, "a finite number above zero")),
-        // A name is a declared signal's: no field of this build holds a
-        // capacity.
+        // A name is a declared signal's here: the one field of a report
+        // that holds a capacity is a load limit's own to take.
         Capacity::Field(name) => match signal_named(name) {
             Some(signal) => {
                 let column = column_named(signals, signal)
@@ -869,6 +871,12 @@ fn has_room_of(
     // The word has no default: a rule that leaves it out is refused here.
     let capacity = p.capacity_per_worker.as_ref();
     let capacity = capacity.ok_or_else(|| at.bad("capacity_per_worker", UNSET, NO_CAPACITY))?;
+    // The running window is a load limit's value, and this rule takes
+    // none of its own: the refusal says where the name is written.
+    let window = AdmissionLoadLimit::RUNNING_WINDOW;
+    if matches!(capacity, Capacity::Field(name) if name == window) {
+        return Err(at.bad("capacity_per_worker", window, WINDOW_ELSEWHERE));
+    }
     let (capacity, capacity_signal) = capacity_of(capacity, signals, at, "capacity_per_worker")?;
     // Under a capacity that is a number, the request's own values alone are
     // one answer for every row: such a rule reads nothing of a worker, and

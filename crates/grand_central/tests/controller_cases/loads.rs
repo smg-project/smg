@@ -727,7 +727,7 @@ async fn page_showing(admin: SocketAddr, row: &str, within: Duration) -> Result<
 /// The serve tells its store's engine each report the load monitor
 /// publishes, so an admission's load limits follow the workers' load. The
 /// spec turns an admission on under `count-only`, with one load limit that
-/// reads each worker's running requests against a capacity of eight. A
+/// reads each worker's running requests against a limit of eight. A
 /// worker's gauge page states three running requests, and a gateway's first
 /// frame enters that worker in the load limit: the admin page shows the
 /// load limit counting it, at three eighths.
@@ -740,7 +740,7 @@ async fn page_showing(admin: SocketAddr, row: &str, within: Duration) -> Result<
 async fn the_serve_tells_an_admissions_lines_each_report_of_its_load_monitor() {
     const GATEWAY: &str = "gateway-a";
     const PATIENCE: Duration = Duration::from_secs(30);
-    const LINE: &str = "{admission=\"batch\",model=\"m\",load_limit=\"0\"}";
+    const LINE: &str = "{admission=\"batch\",model=\"m\",role=\"single\",load_limit=\"0\"}";
     const PASSED: &str =
         "smg_policy_admission_requests_total{admission=\"batch\",band=\"0\",result=\"passed\"} ";
 
@@ -766,7 +766,26 @@ async fn the_serve_tells_an_admissions_lines_each_report_of_its_load_monitor() {
     let mut file = tempfile::NamedTempFile::new().expect("a policy file");
     write!(
         file,
-        "apiVersion: {API_VERSION}\nview:\n  max_report_age_ms: 60000\nprofiles:\n  p: {{pick: random}}\nadmissions:\n  batch:\n    load_limits:\n      - used: {{load.running: 1, sent.requests: 1}}\n        capacity_per_worker: 8\n    scheduler:\n      retry_after_s: {{min: 1, max: 2}}\n      queues:\n        - priority: 0\n          size: 8\n          timeout_ms: 60000\nbindings:\n  - profile: p\n    admission: batch\n"
+        "apiVersion: {API_VERSION}
+view:
+  max_report_age_ms: 60000
+profiles:
+  p: {{pick: random}}
+admissions:
+  batch:
+    load_limits:
+      single:
+        - limit: 8
+          metrics: [{{name: load.running}}, {{name: sent.requests}}]
+    scheduler:
+      retry_after_s: {{min: 1, max: 2}}
+      queues:
+        - priority: 0
+          size: 8
+          timeout_ms: 60000
+bindings:
+  - profile: p
+    admission: batch\n"
     )
     .expect("the document is written");
     controller
