@@ -1147,8 +1147,8 @@ class RouterArgs:
                 action="store_true",
                 default=RouterArgs.check_policy_spec,
                 help=(
-                    "Check the file of --policy-spec as a start of this command line"
-                    " would, say the result in one line, then exit. Nothing is started."
+                    "Check --policy-spec as startup would. On success, list each profile's"
+                    " stages and built-in picker settings. Exit without starting the gateway."
                 ),
             )
         routing_group.add_argument(
