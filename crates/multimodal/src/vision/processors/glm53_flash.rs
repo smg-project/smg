@@ -725,6 +725,8 @@ fn write_wire_blocks(
     let plane_bytes = plane * writer.element_size();
     let channel_bytes = params.temporal * plane_bytes;
     let splitter = RgbSplitter::detect();
+    // Of the length the planes take, so their splits below need no checks.
+    let planes = &mut planes[..3 * plane];
     for (index, block) in band.chunks_exact_mut(block_bytes).enumerate() {
         let block_index = first_block + index;
         let y0 = block_index / block_cols * merged_patch;
