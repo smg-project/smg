@@ -468,17 +468,12 @@ fn a_list_of_no_router_pod_is_said_in_a_warning() {
 }
 
 /// A member's word at its pod's address stands while its pod is ready: a
-/// gateway named for its pod, as the chart names it, keeps its entry, and
-/// so does a gateway that is leaving.
+/// gateway named for its pod, as the chart names it, keeps its entry.
 #[test]
 fn a_members_word_at_its_pods_address_stands_whatever_its_pod_does() {
     let (config, pod) = router_config_and_pod();
     let mut moved = Vec::new();
-    for status in [
-        NodeStatus::Alive,
-        NodeStatus::Suspected,
-        NodeStatus::Leaving,
-    ] {
+    for status in [NodeStatus::Alive, NodeStatus::Suspected] {
         let word = NodeState {
             name: "r1".to_string(),
             address: "10.1.0.1:7100".to_string(),
@@ -505,16 +500,18 @@ fn a_members_word_at_its_pods_address_stands_whatever_its_pod_does() {
     assert!(moved.is_empty(), "{moved:?}");
 }
 
-/// A ready pod replaces a member's word under its name that is `Down` or
-/// holds another address: that word is about a pod that is gone, such as
-/// one a relist replaced with no delete.
+/// A ready pod replaces a member's word under its name that is `Down`,
+/// `Leaving` or holds another address: that word is about a process that is
+/// gone, such as one a relist replaced with no delete, or one that left
+/// before its container restarted in the same pod.
 #[test]
-fn a_ready_pod_replaces_a_members_word_that_is_down_or_elsewhere() {
+fn a_ready_pod_replaces_a_members_word_that_is_down_leaving_or_elsewhere() {
     let (config, pod) = router_config_and_pod();
     let words = [
         (NodeStatus::Alive, "10.9.0.1:7100"),
         (NodeStatus::Leaving, "10.9.0.1:7100"),
         (NodeStatus::Down, "10.1.0.1:7100"),
+        (NodeStatus::Leaving, "10.1.0.1:7100"),
     ];
     for (status, address) in words {
         let cluster_state: ClusterState = Arc::default();

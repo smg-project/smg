@@ -447,10 +447,10 @@ fn is_ready_pod(entry: &NodeState) -> bool {
 /// | `Leave` | this node's own, unless leaving | `Leaving`, one version up |
 /// | `Peer`, under this node's name | none | its own one version past a later one |
 /// | `Peer`: a word, a verdict, a retirement | an earlier version; at the same one, a marked entry, or as a leave a suspicion | the peer's entry |
-/// | `Ready`, or a ready pod's `Peer` entry | an earlier marked entry; an earlier word or alias elsewhere; an earlier word `Down` | `Alive`, marked, one version up |
+/// | `Ready`, or a ready pod's `Peer` entry | an earlier marked entry; an earlier word or alias elsewhere; an earlier one no live member answers for | `Alive`, marked, one version up |
 /// | `NotReady` | the one at the pod's name, whatever its address, if `Init` or `Alive` | `Suspected`, one version up |
 /// | `Deleted` | the one at the pod's name, whatever its address, unless `Down` | `Down`, one version up |
-/// | `Answer` | any, but a leave unless it answers one | its status and address, unmarked, at the version held |
+/// | `Answer` | any, but a leave unless it answers one, or one that moved off the address probed | its status and address, unmarked, at the version held |
 /// | `Retire` | the marked one the probe read, unchanged and not `Down` | `Down`, one version up, marked with the name answered |
 ///
 /// No writer but this node writes under its name, and no ready pod at its
@@ -459,7 +459,12 @@ pub(crate) enum Write<'a> {
     Leave,
     /// An entry of a peer's table.
     Peer(NodeState),
-    Answer(&'a NodeUpdate),
+    /// A member's reply to a probe of `probed`, the entry the probe read,
+    /// if the table held one.
+    Answer {
+        answer: &'a NodeUpdate,
+        probed: Option<&'a NodeState>,
+    },
     /// The member at the entry `probed` answered under `answered`.
     Retire {
         probed: &'a NodeState,
@@ -517,12 +522,16 @@ fn ruled(
             });
         }
         Write::Peer(entry) => newer(table, entry)?,
-        Write::Answer(answer) => {
+        Write::Answer { answer, probed } => {
             let held = table.get(&answer.name);
+            let probed = probed.filter(|probed| probed.name == answer.name);
+            let moved = probed
+                .zip(held)
+                .is_some_and(|(probed, held)| probed.address != held.address);
             let leaving = NodeStatus::Leaving as i32;
             let left = held.is_some_and(|held| held.status == leaving);
             let alive = answer.status == NodeStatus::Alive as i32;
-            if !(alive || answer.status == leaving) || (left && alive) {
+            if moved || !(alive || answer.status == leaving) || (left && alive) {
                 return None;
             }
             let mut metadata = held.map(|held| held.metadata.clone()).unwrap_or_default();
@@ -590,18 +599,30 @@ fn ruled(
 /// `entry`, where it replaces the entry held under its name or none is held.
 fn newer(table: &BTreeMap<String, NodeState>, entry: NodeState) -> Option<NodeState> {
     let held = table.get(&entry.name);
-    held.is_none_or(|held| replaces(held, &entry))
+    held.is_none_or(|held| replaces(held, &entry, no_live_member(table, held)))
         .then_some(entry)
 }
 
+/// Whether no live member answers for `held`: a word `Down` or `Leaving`,
+/// or an alias whose member is absent, `Down` or `Leaving`.
+fn no_live_member(table: &BTreeMap<String, NodeState>, held: &NodeState) -> bool {
+    let member = match held.metadata.get(DISCOVERED) {
+        Some(name) if !name.is_empty() => std::str::from_utf8(name)
+            .ok()
+            .and_then(|name| table.get(name)),
+        _ => Some(held),
+    };
+    member.is_none_or(|member| matches!(status_of(member), NodeStatus::Down | NodeStatus::Leaving))
+}
+
 /// Whether `incoming`, a peer's entry or a ready pod's, replaces `held`, as
-/// the rule of [`Write`] says. A ready pod's entry is no member's word.
-fn replaces(held: &NodeState, incoming: &NodeState) -> bool {
+/// the rule of [`Write`] says, `left` where [`no_live_member`] holds for
+/// `held`. A ready pod's entry is no member's word.
+fn replaces(held: &NodeState, incoming: &NodeState, left: bool) -> bool {
     let later = incoming.version > held.version;
     if is_ready_pod(incoming) {
         let marked = is_discovered(held) && !is_alias(held);
-        let gone = held.address != incoming.address
-            || (!is_alias(held) && status_of(held) == NodeStatus::Down);
+        let gone = held.address != incoming.address || left;
         return later && (marked || gone);
     }
     let same = incoming.version == held.version;

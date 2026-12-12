@@ -415,11 +415,14 @@ async fn a_probe_answer_under_the_name_of_this_node_leaves_its_entry_as_it_stand
 
     for status in [NodeStatus::Leaving, NodeStatus::Alive] {
         controller
-            .record_answer(NodeUpdate {
-                name: "self".to_string(),
-                address: "127.0.0.1:7".to_string(),
-                status: status as i32,
-            })
+            .record_answer(
+                &own,
+                NodeUpdate {
+                    name: "self".to_string(),
+                    address: "127.0.0.1:7".to_string(),
+                    status: status as i32,
+                },
+            )
             .await;
         assert_eq!(
             state.read().get("self"),
@@ -443,7 +446,7 @@ fn a_probe_answer_makes_a_discovered_entry_the_members_own() {
         address: "127.0.0.1:2".to_string(),
         status: NodeStatus::Alive as i32,
     };
-    let entry = GossipController::record_in_table(&state, "self", &answer).expect("recorded");
+    let entry = GossipController::record_in_table(&state, "self", None, &answer).expect("recorded");
     assert!(!crate::is_discovered(&entry), "{entry:?}");
 }
 
@@ -500,7 +503,8 @@ fn a_retirement_leaves_a_members_word_that_replaced_the_probed_entry() {
 }
 
 /// A retired alias stays `Down` when the watch writes its pod again at its
-/// address; a pod at another address is a new pod, and is written.
+/// address while its member is live; a pod at another address is a new
+/// pod, and is written.
 #[test]
 fn a_retired_alias_stays_down_while_its_pod_keeps_its_address() {
     use super::NodeUpdate;
@@ -514,6 +518,7 @@ fn a_retired_alias_stays_down_while_its_pod_keeps_its_address() {
         status: NodeStatus::Alive as i32,
     };
     GossipController::retire_alias(&state, "self", &probed, &answer);
+    GossipController::record_in_table(&state, "self", Some(&probed), &answer);
     assert!(!ready_pod(&state, "r1", "127.0.0.1:1"));
     assert_eq!(state.read()["r1"].status, NodeStatus::Down as i32);
     assert!(ready_pod(&state, "r1", "127.0.0.1:3"));
@@ -818,6 +823,6 @@ fn a_probe_answer_leaves_a_members_leave() {
         address: leave.address.clone(),
         status: NodeStatus::Alive as i32,
     };
-    GossipController::record_in_table(&state, "self", &answer);
+    GossipController::record_in_table(&state, "self", None, &answer);
     assert_eq!(state.read()["r1"], leave);
 }

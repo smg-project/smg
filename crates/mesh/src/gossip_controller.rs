@@ -394,10 +394,15 @@ impl GossipController {
     pub(crate) fn record_in_table(
         state: &ClusterState,
         self_name: &str,
+        probed: Option<&NodeState>,
         node_update: &NodeUpdate,
     ) -> Option<NodeState> {
         let mut table = state.write();
-        let (held, entry) = write_member(&mut table, self_name, Write::Answer(node_update))?;
+        let answer = Write::Answer {
+            answer: node_update,
+            probed,
+        };
+        let (held, entry) = write_member(&mut table, self_name, answer)?;
         let held = held.as_ref().map(status_of);
         if held != Some(status_of(&entry)) {
             log::info!(
@@ -431,11 +436,12 @@ impl GossipController {
     pub(crate) fn record_relayed_answer(
         state: &ClusterState,
         self_name: &str,
-        peer_name: &str,
+        probed: &NodeState,
         relay_address: &str,
         node_update: &NodeUpdate,
     ) -> bool {
-        if !is_join_peer(peer_name) && node_update.name != peer_name {
+        let peer_name = &probed.name;
+        if !is_join_peer(peer_name) && node_update.name != *peer_name {
             log::warn!(
                 "The relay through {} answered for {}, not {}: a stale address, next relay",
                 relay_address,
@@ -445,7 +451,7 @@ impl GossipController {
             return false;
         }
         log::debug!("Received NodeUpdate through the relay: {:?}", node_update);
-        Self::record_in_table(state, self_name, node_update);
+        Self::record_in_table(state, self_name, Some(probed), node_update);
         true
     }
 
@@ -471,10 +477,11 @@ impl GossipController {
     /// Record a peer's answer to a direct probe: its status and address
     /// (`record_in_table`), and for an `Alive` member the sync stream,
     /// started at the freshest address over the link that has just answered.
-    async fn record_answer(&self, node_update: NodeUpdate) {
+    async fn record_answer(&self, probed: &NodeState, node_update: NodeUpdate) {
         log::debug!("Received NodeUpdate from peer: {:?}", node_update);
-        let Some(updated_peer) = Self::record_in_table(&self.state, &self.self_name, &node_update)
-        else {
+        let recorded =
+            Self::record_in_table(&self.state, &self.self_name, Some(probed), &node_update);
+        let Some(updated_peer) = recorded else {
             return;
         };
 
@@ -541,7 +548,7 @@ impl GossipController {
         {
             Ok(node_update) => {
                 Self::retire_alias(&self.state, &self.self_name, &peer, &node_update);
-                self.record_answer(node_update).await;
+                self.record_answer(&peer, node_update).await;
             }
             Err(e) => {
                 log::warn!(
@@ -577,7 +584,7 @@ impl GossipController {
                         if !Self::record_relayed_answer(
                             &self.state,
                             &self.self_name,
-                            &peer_name,
+                            &peer,
                             &node.address,
                             &node_update,
                         ) {
