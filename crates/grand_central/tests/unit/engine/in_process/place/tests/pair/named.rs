@@ -1546,3 +1546,16 @@ fn a_labelled_pairs_number_counts_the_workers_its_labels_leave_out() {
         assert!(prefill < 2 && decode > 0, "{key}: ({prefill}, {decode})");
     }
 }
+
+/// A pair that names its prefill alone keeps the decodes its labels take for placement,
+/// though the one that carries them is over its thresholds and one they leave out is not.
+#[test]
+fn a_named_prefill_keeps_the_labelled_decode_over_its_thresholds() {
+    let engine = gold("consistent_hashing", "round_robin");
+    // The prefill and decode 1 carry the label.
+    let lists = carrying([&[true], &[false, true]]);
+    assert!(lists.decodes[1].set_overloaded(true));
+    let classes = lists.every();
+    let asked = named(engine, &lists, lists.under(&classes, &Open), "0");
+    assert_eq!(asked, Ok((0, 1)));
+}

@@ -24,7 +24,7 @@
 //! [`Constraints::places`]: crate::engine::view::Constraints::places
 //! [`KeySourceSpec::target`]: crate::document::spec::KeySourceSpec::target
 
-use std::{convert::Infallible, iter, slice, sync::Arc};
+use std::{cell::Cell, convert::Infallible, iter, slice, sync::Arc};
 
 use smg_worker::identity::basic::Worker;
 
@@ -617,6 +617,29 @@ fn taking(
     places
 }
 
+/// The places of `list` the rule takes, in any state, then those of them
+/// whose worker is available, from one walk that asks the rule once a place.
+fn taking_and_available(
+    admits: Option<WorkerRule<'_>>,
+    list: LentList<'_>,
+    counted: SidePlaces<'_>,
+) -> (Vec<u32>, Vec<u32>) {
+    let (mut taken, mut available) = (Vec::new(), Vec::new());
+    let read = Cell::new(false);
+    let state = |worker: &dyn Worker| {
+        read.set(worker.is_available());
+        true
+    };
+    any_taking(admits, list, counted, state, |place| {
+        taken.push(place);
+        if read.get() {
+            available.push(place);
+        }
+        false
+    });
+    (taken, available)
+}
+
 /// One call for a pair over `lists`, under a spec that names a target source. One
 /// that names no worker ([`held_sides`]) is placed as any pair ([`super::pair::place`]);
 /// one whose decode side alone reads the number is counted inside each decision
@@ -990,7 +1013,7 @@ pub(crate) enum PairPlaces {
 
 impl PairPlaces {
     /// A scorer may use every decode's load to estimate a missing report.
-    /// Keep the count's candidates even when only the prefill was named.
+    /// Keep the decodes the route takes even when only the prefill was named.
     pub(crate) fn held<'a>(&'a self, lists: &PairLists<'a>) -> PairLists<'a> {
         let (prefill, decodes) = match self {
             Self::Both(prefill, decode) => (prefill, slice::from_ref(decode)),
@@ -1024,7 +1047,14 @@ pub(crate) fn reached_pair(
     steers: impl FnOnce() -> bool,
 ) -> ReachedPair {
     let available = |worker: &dyn Worker| worker.is_available();
-    let mut decodes = taking(admits, lists.decode, decode_places, available);
+    // A pair held to its prefill alone hands placement every decode the
+    // rule takes: placement reads their states and the binding's labels.
+    let (mut decodes, routed) = if decode_named {
+        (taking(admits, lists.decode, decode_places, available), None)
+    } else {
+        let (taken, available) = taking_and_available(admits, lists.decode, decode_places);
+        (available, Some(taken))
+    };
     let lifted = decodes.is_empty() && steers();
     if lifted {
         let but_overloaded =
@@ -1067,17 +1097,19 @@ pub(crate) fn reached_pair(
     let Some(prefill) = named.and_then(|number| counted.nth(number as usize)) else {
         return ReachedPair::NoWorker(PairSide::Prefill);
     };
-    let places = if decode_named && !lifted {
-        let mut partners = decodes
-            .iter()
-            .filter(|&&decode| partner(prefill, decode, first));
-        let reached = named.and_then(|number| partners.nth(number as usize));
-        let Some(&decode) = reached else {
-            return ReachedPair::NoWorker(PairSide::Decode);
-        };
-        PairPlaces::Both(prefill, decode)
-    } else {
-        PairPlaces::Prefill(prefill, decodes)
+    let places = match routed {
+        Some(routed) => PairPlaces::Prefill(prefill, routed),
+        None if lifted => PairPlaces::Prefill(prefill, decodes),
+        None => {
+            let mut partners = decodes
+                .iter()
+                .filter(|&&decode| partner(prefill, decode, first));
+            let reached = named.and_then(|number| partners.nth(number as usize));
+            let Some(&decode) = reached else {
+                return ReachedPair::NoWorker(PairSide::Decode);
+            };
+            PairPlaces::Both(prefill, decode)
+        }
     };
     ReachedPair::Places(places)
 }
