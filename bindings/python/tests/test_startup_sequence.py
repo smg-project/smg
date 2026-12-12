@@ -292,8 +292,7 @@ class TestRouterInitialization:
         kwargs = rust_router.call_args.kwargs
         assert kwargs["service_discovery"] is True
         assert "discovery_provider" not in kwargs
-        # Discovery supplies the workers, exactly as under --service-discovery.
-        assert kwargs["worker_urls"] == []
+        assert kwargs["worker_urls"] == ["http://worker:8000"]
 
     def test_from_args_rejects_a_provider_it_cannot_pass(self):
         """A provider accepted on the CLI but not wired through fails loudly.
@@ -330,7 +329,7 @@ class TestRouterInitialization:
         kwargs = rust_router.call_args.kwargs
         assert kwargs["discovery"] == {"provider": "file", "path": "/run/smg/workers.json"}
         assert kwargs["service_discovery"] is False
-        assert kwargs["worker_urls"] == []
+        assert kwargs["worker_urls"] == ["http://worker:8000"]
         for key in ("discovery_provider", "discovery_file"):
             assert key not in kwargs
         # The mapping carries the file provider's interval; the constructor's

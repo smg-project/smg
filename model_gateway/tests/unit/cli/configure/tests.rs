@@ -810,6 +810,19 @@ fn read_back(answer: &PolicySpecPrint) -> PolicySpec {
 }
 
 #[test]
+fn the_print_propagates_a_failure_to_flush_the_document() {
+    use std::io::{BufWriter, ErrorKind};
+
+    let answer = PolicySpecPrint::Document("profiles: {}\n".to_owned());
+    let mut storage = [];
+    let buffered = BufWriter::with_capacity(64, storage.as_mut_slice());
+    let error = answer
+        .write_document(buffered)
+        .expect_err("the document fits the buffer but cannot be flushed");
+    assert_eq!(error.kind(), ErrorKind::WriteZero);
+}
+
+#[test]
 fn the_print_option_answers_with_the_document_a_command_line_means() {
     let answer = printed(&[
         "smg",

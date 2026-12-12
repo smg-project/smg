@@ -1126,78 +1126,12 @@ impl Router {
         })
     }
 
-    /// Convert Python settings through the shared validating configuration builder.
-    pub fn to_router_config(&self) -> config::ConfigResult<config::RouterConfig> {
-        self.router_config_builder()?.build()
-    }
-
-    /// The builder of these settings, with nothing of it built yet: no file
-    /// of the build is read, and no rule of the validator has run. A start
-    /// builds it whole ([`Self::to_router_config`]). The print of
-    /// `print_policy_spec` builds its routing part alone.
-    fn router_config_builder(&self) -> config::ConfigResult<config::RouterConfigBuilder> {
+    /// The routing settings shared by startup and policy printing. No files are read here.
+    fn routing_part(&self) -> config::ConfigResult<config::RouterConfigBuilder> {
         use config::{
-            DiscoveryConfig, KubernetesDiscoveryConfig, MetricsConfig,
-            PolicyConfig as ConfigPolicyConfig, RoutingMode,
+            DiscoveryConfig, KubernetesDiscoveryConfig, PolicyConfig as ConfigPolicyConfig,
+            RoutingMode,
         };
-
-        // Validate the transport mode up front. The CLI (value_parser) and the
-        // argparse path (choices) already reject bad values; this covers direct
-        // programmatic `RouterArgs` use, matching the CLI/Rust parsing contract.
-        let multimodal_tensor_transport = self
-            .multimodal_tensor_transport
-            .as_deref()
-            .map(|value| {
-                config::TransportMode::parse(value).ok_or_else(|| {
-                    config::ConfigError::InvalidValue {
-                        field: "multimodal_tensor_transport".to_string(),
-                        value: value.to_string(),
-                        reason: "expected 'inline', 'shm', 'auto', or 'rdma'".to_string(),
-                    }
-                })
-            })
-            .transpose()?;
-        let mm_processing = self
-            .mm_processing
-            .as_deref()
-            .map(|value| {
-                config::MmProcessingMode::parse(value).ok_or_else(|| {
-                    config::ConfigError::InvalidValue {
-                        field: "mm_processing".to_string(),
-                        value: value.to_string(),
-                        reason: "expected 'auto', 'router', or 'worker'".to_string(),
-                    }
-                })
-            })
-            .transpose()?;
-        let mm_turbojpeg = self
-            .mm_turbojpeg
-            .as_deref()
-            .map(|value| {
-                config::TurboJpegPolicy::parse(value).ok_or_else(|| {
-                    config::ConfigError::InvalidValue {
-                        field: "mm_turbojpeg".to_string(),
-                        value: value.to_string(),
-                        reason: "expected 'prefer' or 'require'".to_string(),
-                    }
-                })
-            })
-            .transpose()?;
-
-        // The access-log fields by name, each spelled as the record keys it.
-        let access_log_fields = self
-            .access_log_fields
-            .iter()
-            .map(|name| {
-                name.parse::<config::AccessLogField>().map_err(|reason| {
-                    config::ConfigError::InvalidValue {
-                        field: "access_log_fields".to_string(),
-                        value: name.clone(),
-                        reason,
-                    }
-                })
-            })
-            .collect::<config::ConfigResult<Vec<_>>>()?;
 
         let power_of_two_load_metric = config::PowerOfTwoLoadMetric::parse(
             &self.power_of_two_load_metric,
@@ -1354,6 +1288,121 @@ impl Router {
             self.discovery.clone()
         };
 
+        // `backend` normally only steers the routing mode. Over ZMQ an engine
+        // backend additionally pins the startup workers' runtime. Explicit SGLang
+        // EPD retains it to select the control protocol. Other HTTP/gRPC workers
+        // and ZMQ without a backend keep auto-detection (None). Mirrors
+        // `to_router_config` in model_gateway/src/cli/configure.rs.
+        let startup_worker_runtime_type = if matches!(self.connection_mode, ConnectionMode::Zmq)
+            || (self.epd_disaggregation && matches!(self.backend, Some(BackendType::Sglang)))
+        {
+            self.backend
+                .as_ref()
+                .and_then(BackendType::startup_worker_runtime)
+        } else {
+            None
+        };
+
+        let pd_pairing_mode = self.parse_pd_pairing_mode()?;
+        let grouped_dp_sticky = self.parse_grouped_dp_sticky()?;
+
+        Ok(config::RouterConfig::builder()
+            .mode(mode)
+            .policy(policy)
+            .cache_boundaries(self.cache_boundaries.clone())
+            .connection_mode(self.connection_mode)
+            .startup_worker_runtime_type(startup_worker_runtime_type)
+            .maybe_discovery(discovery)
+            .igw(self.enable_igw)
+            .dp_aware(self.dp_aware)
+            .worker_warmup(
+                self.worker_warmup_secs,
+                self.worker_warmup_share,
+                self.worker_warmup_blocks,
+                self.worker_warmup_thin_ratio,
+                self.worker_warmup_divert_every,
+            )
+            .worker_overload_waiting_requests(self.worker_overload_waiting_requests)
+            .worker_overload_token_usage(self.worker_overload_token_usage)
+            .worker_overload_protection(self.worker_overload_protection)
+            .worker_overload_shed(self.worker_overload_shed)
+            .tenant_header_name(&self.tenant_header_name)
+            .pd_pairing_mode(pd_pairing_mode)
+            .grouped_dp_sticky(grouped_dp_sticky)
+            .routing_key_override(config::RoutingKeyOverrideConfig {
+                enabled: self.routing_key_override,
+                eviction_interval_secs: self.eviction_interval_secs,
+                max_idle_secs: self.max_idle_secs,
+                assignment_mode: self
+                    .parse_assignment_mode(config::ManualAssignmentMode::Delegate)?,
+                headers: self.routing_key_headers.clone(),
+            })
+            .dp_minimum_tokens_scheduler(self.dp_minimum_tokens_scheduler))
+    }
+
+    /// Convert Python settings through the shared validating configuration builder.
+    pub fn to_router_config(&self) -> config::ConfigResult<config::RouterConfig> {
+        use config::MetricsConfig;
+
+        // Validate the transport mode up front. The CLI (value_parser) and the
+        // argparse path (choices) already reject bad values; this covers direct
+        // programmatic `RouterArgs` use, matching the CLI/Rust parsing contract.
+        let multimodal_tensor_transport = self
+            .multimodal_tensor_transport
+            .as_deref()
+            .map(|value| {
+                config::TransportMode::parse(value).ok_or_else(|| {
+                    config::ConfigError::InvalidValue {
+                        field: "multimodal_tensor_transport".to_string(),
+                        value: value.to_string(),
+                        reason: "expected 'inline', 'shm', 'auto', or 'rdma'".to_string(),
+                    }
+                })
+            })
+            .transpose()?;
+        let mm_processing = self
+            .mm_processing
+            .as_deref()
+            .map(|value| {
+                config::MmProcessingMode::parse(value).ok_or_else(|| {
+                    config::ConfigError::InvalidValue {
+                        field: "mm_processing".to_string(),
+                        value: value.to_string(),
+                        reason: "expected 'auto', 'router', or 'worker'".to_string(),
+                    }
+                })
+            })
+            .transpose()?;
+        let mm_turbojpeg = self
+            .mm_turbojpeg
+            .as_deref()
+            .map(|value| {
+                config::TurboJpegPolicy::parse(value).ok_or_else(|| {
+                    config::ConfigError::InvalidValue {
+                        field: "mm_turbojpeg".to_string(),
+                        value: value.to_string(),
+                        reason: "expected 'prefer' or 'require'".to_string(),
+                    }
+                })
+            })
+            .transpose()?;
+
+        // The access-log fields by name, each spelled as the record keys it.
+        let access_log_fields = self
+            .access_log_fields
+            .iter()
+            .map(|name| {
+                name.parse::<config::AccessLogField>().map_err(|reason| {
+                    config::ConfigError::InvalidValue {
+                        field: "access_log_fields".to_string(),
+                        value: name.clone(),
+                        reason,
+                    }
+                })
+            })
+            .collect::<config::ConfigResult<Vec<_>>>()?;
+
+        let routing = self.routing_part()?;
         // The metrics listener `start` creates: its port when unset is the
         // exporter's default, so the validator's port checks (the admin,
         // probe and data ports against it) see the listener that will bind.
@@ -1422,37 +1471,15 @@ impl Router {
             None
         };
 
-        // `backend` normally only steers the routing mode. Over ZMQ an engine
-        // backend additionally pins the startup workers' runtime. Explicit SGLang
-        // EPD retains it to select the control protocol. Other HTTP/gRPC workers
-        // and ZMQ without a backend keep auto-detection (None). Mirrors
-        // `to_router_config` in model_gateway/src/cli/configure.rs.
-        let startup_worker_runtime_type = if matches!(self.connection_mode, ConnectionMode::Zmq)
-            || (self.epd_disaggregation && matches!(self.backend, Some(BackendType::Sglang)))
-        {
-            self.backend
-                .as_ref()
-                .and_then(BackendType::startup_worker_runtime)
-        } else {
-            None
-        };
-
-        let pd_pairing_mode = self.parse_pd_pairing_mode()?;
-        let grouped_dp_sticky = self.parse_grouped_dp_sticky()?;
         let grand_central = self.parse_grand_central()?;
 
-        Ok(config::RouterConfig::builder()
-            .mode(mode)
-            .policy(policy)
-            .cache_boundaries(self.cache_boundaries.clone())
+        routing
             .host(&self.host)
             .port(self.port)
             .health_check_port(self.health_check_port)
             .pd_readiness(self.pd_readiness_config())
             .admin_port(self.admin_port)
             .admin_host(self.admin_host.clone())
-            .connection_mode(self.connection_mode)
-            .startup_worker_runtime_type(startup_worker_runtime_type)
             .zmq_engine_count(self.zmq_engine_count)
             .decode_zmq_engine_count(self.decode_zmq_engine_count)
             .engine_count(self.engine_count)
@@ -1468,20 +1495,9 @@ impl Router {
             .worker_startup_check_interval_secs(self.worker_startup_check_interval)
             .job_queue_capacity(self.job_queue_capacity)
             .job_queue_concurrency(self.job_queue_concurrency)
-            .worker_overload_waiting_requests(self.worker_overload_waiting_requests)
-            .worker_overload_token_usage(self.worker_overload_token_usage)
-            .worker_overload_protection(self.worker_overload_protection)
-            .worker_overload_shed(self.worker_overload_shed)
             .worker_stall_secs(self.worker_stall_secs)
             .worker_wedge_secs(self.worker_wedge_secs)
             .worker_stale_secs(self.worker_stale_secs)
-            .worker_warmup(
-                self.worker_warmup_secs,
-                self.worker_warmup_share,
-                self.worker_warmup_blocks,
-                self.worker_warmup_thin_ratio,
-                self.worker_warmup_divert_every,
-            )
             .disable_load_monitoring(self.disable_load_monitoring)
             .load_monitor_interval_secs(self.load_monitor_interval)
             .load_monitor_interval_ms(self.load_monitor_interval_ms)
@@ -1551,7 +1567,6 @@ impl Router {
                     })
                     .collect(),
             )
-            .maybe_discovery(discovery)
             .maybe_metrics(metrics)
             .maybe_trace(trace_config)
             .maybe_log_dir(self.log_dir.as_ref())
@@ -1559,7 +1574,6 @@ impl Router {
             .maybe_log_level(self.log_level.as_ref())
             .maybe_request_id_headers(self.request_id_headers.clone())
             .trust_tenant_header(self.trust_tenant_header)
-            .tenant_header_name(&self.tenant_header_name)
             .maybe_storage_context_headers(
                 (!self.storage_context_headers.is_empty())
                     .then(|| self.storage_context_headers.clone()),
@@ -1585,13 +1599,10 @@ impl Router {
             .maybe_storage_hook_wasm_path(self.storage_hook_wasm_path.as_deref())
             .enable_responses_websocket(self.enable_responses_websocket)
             .enable_wasm(self.enable_wasm)
-            .dp_aware(self.dp_aware)
             .prefill_dp_aware(self.prefill_dp_aware)
             .decode_dp_aware(self.decode_dp_aware)
             .encode_dp_aware(self.encode_dp_aware)
             .engine_metrics(self.engine_metrics)
-            .pd_pairing_mode(pd_pairing_mode)
-            .grouped_dp_sticky(grouped_dp_sticky)
             .runtime_worker_threads(self.runtime_worker_threads)
             .upstream_http2(self.upstream_http2)
             .upstream_pool_idle_timeout_secs(self.upstream_pool_idle_timeout_secs)
@@ -1621,17 +1632,8 @@ impl Router {
             .log_mm_timing(self.log_mm_timing)
             .access_log_fields(access_log_fields)
             .debug_headers(self.debug_headers)
-            .routing_key_override(config::RoutingKeyOverrideConfig {
-                enabled: self.routing_key_override,
-                eviction_interval_secs: self.eviction_interval_secs,
-                max_idle_secs: self.max_idle_secs,
-                assignment_mode: self
-                    .parse_assignment_mode(config::ManualAssignmentMode::Delegate)?,
-                headers: self.routing_key_headers.clone(),
-            })
             .retries(!self.disable_retries)
             .circuit_breaker(!self.disable_circuit_breaker)
-            .igw(self.enable_igw)
             .rl(smg_rl::RlConfig {
                 enabled: self.enable_rl,
                 control_timeout_secs: self.rl_control_timeout_secs,
@@ -1653,7 +1655,7 @@ impl Router {
                     .map(str::parse)
                     .transpose()?,
             )
-            .dp_minimum_tokens_scheduler(self.dp_minimum_tokens_scheduler))
+            .build()
     }
 }
 
@@ -2491,19 +2493,11 @@ impl Router {
     fn start(&self, py: Python<'_>) -> PyResult<()> {
         use observability::metrics::PrometheusConfig;
 
-        // Refused before the runtime exists, as the CLI refuses it at parse time,
-        // the print included.
-        if let Some(buckets) = &self.prometheus_duration_buckets {
-            PrometheusConfig::validate_duration_buckets(buckets).map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("Configuration error: {e}"))
-            })?;
-        }
-
-        // The print comes ahead of every other check and reads the routing
-        // part of these settings alone. It prints the document that the
-        // routing settings mean, so a supplied one is refused beside it. The
-        // answer is the binary's: the document on stdout, a refusal on
-        // stderr with the failing exit.
+        // The CLI checks bucket bounds on both paths. A print reports failures on stderr.
+        let buckets = self
+            .prometheus_duration_buckets
+            .as_deref()
+            .map_or(Ok(()), PrometheusConfig::validate_duration_buckets);
         if self.print_policy_spec {
             if self.policy_spec.is_some() || self.check_policy_spec {
                 return Err(pyo3::exceptions::PyValueError::new_err(
@@ -2511,8 +2505,8 @@ impl Router {
                      routing settings mean: remove policy_spec and check_policy_spec",
                 ));
             }
-            let routing = self
-                .router_config_builder()
+            let routing = buckets
+                .and_then(|()| self.routing_part())
                 .and_then(config::RouterConfigBuilder::build_routing);
             return if print_policy_spec(routing) {
                 Ok(())
@@ -2520,6 +2514,9 @@ impl Router {
                 Err(pyo3::exceptions::PySystemExit::new_err(1))
             };
         }
+        buckets.map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!("Configuration error: {e}"))
+        })?;
         if self.check_policy_spec && self.policy_spec.is_none() {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "Configuration error: check_policy_spec needs policy_spec",

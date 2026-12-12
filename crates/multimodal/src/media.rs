@@ -4326,14 +4326,14 @@ fn is_video_budget_error(error: &MediaConnectorError) -> bool {
 /// resized selection, no fallback after the OpenCV loader. The probes handle
 /// their own errors. It reads the kind, which is what
 /// [`MediaConnectorError::fallback_failed`] keeps of such an error.
-fn is_out_of_memory(error: &MediaConnectorError) -> bool {
+pub(crate) fn is_out_of_memory(error: &MediaConnectorError) -> bool {
     matches!(error, MediaConnectorError::InputBudgetExhausted(_))
         || matches!(error, MediaConnectorError::DecodeIo(io) if io.kind() == std::io::ErrorKind::OutOfMemory)
 }
 
 /// The error of a reservation the allocator refused, which is this process's:
 /// a command's output, the joined output of the seek runs, the raw runner's
-/// frame records, the OpenCV loader's output and frame records.
+/// frame records, the OpenCV loader's output and frame records, decoded audio.
 pub(crate) fn out_of_memory(message: String) -> MediaConnectorError {
     MediaConnectorError::DecodeIo(std::io::Error::new(
         std::io::ErrorKind::OutOfMemory,

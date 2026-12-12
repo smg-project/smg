@@ -3,7 +3,7 @@
 //! server configuration assembled from the flags (`CliArgs::configure`).
 //! The parent module declares the argument structs that clap builds.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, io};
 
 use rand::{distr::Alphanumeric, RngExt};
 use smg_auth::{ApiKeyEntry, ControlPlaneAuthConfig, JwtConfig, Role};
@@ -1697,6 +1697,14 @@ pub(crate) enum PolicySpecPrint {
 }
 
 impl PolicySpecPrint {
+    pub(super) fn write_document(&self, mut out: impl io::Write) -> io::Result<()> {
+        if let Some(document) = self.document() {
+            out.write_all(document.as_bytes())?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
     /// The document as YAML, where the command line has one.
     pub(crate) fn document(&self) -> Option<&str> {
         match self {

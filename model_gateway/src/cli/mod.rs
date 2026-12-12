@@ -27,8 +27,8 @@ use self::{
 };
 use crate::{
     config::{
-        validation::ConfigValidator, AccessLogField, GroupedDpSticky, PowerOfTwoLoadMetric,
-        TurboJpegPolicy, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+        validation::ConfigValidator, AccessLogField, ConfigError, GroupedDpSticky,
+        PowerOfTwoLoadMetric, TurboJpegPolicy, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
     observability::log_format::TextFields,
     secrets::SecretFiles,
@@ -2228,47 +2228,44 @@ fn serve(
     server::run_with(&runtime, server_config, extensions)
 }
 
-/// Says the answer of `--print-policy-spec`: the document on stdout, and a
-/// refusal on stderr, as its type writes the sentence. `main`'s own error
-/// return would print the type's debug form. The document is flushed here:
-/// a host's process may end with no flush of this side's buffer. True where
-/// the answer is a success, the binary's zero exit.
-#[expect(
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "the answer of --print-policy-spec, said before any logger is up"
-)]
+/// A host may exit as soon as the document is printed. Success requires
+/// both a flushed document and a passing check.
 pub(super) fn print_policy_spec(answer: &PolicySpecPrint) -> bool {
-    if let Some(document) = answer.document() {
-        use std::io::Write as _;
-        print!("{document}");
-        let _ = std::io::stdout().flush();
+    use std::io::{self, Write as _};
+
+    if let Err(error) = answer.write_document(io::stdout().lock()) {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "error: failed to write policy spec: {error}"
+        );
+        return false;
     }
     if let Some(refusal) = answer.refusal() {
-        eprintln!("error: {refusal}");
+        let _ = writeln!(io::stderr().lock(), "error: {refusal}");
+        return false;
     }
-    answer.refusal().is_none()
+    true
 }
 
-/// The answer of `--check-policy-spec` over `config`, the configuration
-/// that a start builds: the spec is checked as a start checks it
-/// ([`server::policy_spec_checked`]). A spec that passes is one line on
-/// stdout. A refusal is the error, so its line is a start's own. A path
-/// whose document was never loaded is refused, as a start refuses it. A
-/// warning that a start logs in that check is a `WARNING:` row on stderr
-/// ([`warning_rows`]): its subscriber stands from here to the answer.
+/// Check a supplied document as a start does ([`server::policy_spec_checked`]).
+/// A pass goes to stdout, warnings to stderr, and a refusal returns the start's error.
 #[expect(clippy::print_stdout, reason = "the answer of --check-policy-spec")]
 pub(super) fn check_policy_spec(
     config: &ServerConfig,
     extensions: Extensions,
 ) -> Result<(), String> {
-    ConfigValidator::validate_policy_document(&config.router_config)
-        .map_err(|refusal| refusal.to_string())?;
+    let router = &config.router_config;
+    ConfigValidator::validate_policy_document(router).map_err(|refusal| refusal.to_string())?;
+    if router.policy_spec.is_none() {
+        return Err(ConfigError::MissingRequired {
+            field: "policy_spec".to_owned(),
+        }
+        .to_string());
+    }
     let rows = warning_rows(BoxMakeWriter::new(std::io::stderr));
     let _rows_until_the_answer = tracing::subscriber::set_default(rows);
     server::policy_spec_checked(config, extensions)?;
-    let file = config.router_config.policy_spec_path.as_deref();
-    let file = file.unwrap_or_default();
+    let file = router.policy_spec_path.as_deref().unwrap_or("(inline)");
     println!("Grand Central: the policy spec {file} passes this gateway's checks");
     Ok(())
 }

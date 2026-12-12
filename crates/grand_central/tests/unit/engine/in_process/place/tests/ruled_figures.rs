@@ -384,6 +384,16 @@ fn a_stock_scorer_that_orders_by_its_rows_holds_a_ruled_request() {
         ),
         ("least-requests", json!(["least-requests"]), false),
         ("fewest-sessions", json!(["fewest-sessions"]), false),
+        (
+            "weighted requests and sessions",
+            json!([{ "least-requests": { "weight": 2 } }, "fewest-sessions"]),
+            true,
+        ),
+        (
+            "only requests order a single worker list",
+            json!(["least-requests", "kv-pressure", "bucket"]),
+            false,
+        ),
         ("session-affinity", json!(["session-affinity"]), false),
     ];
     for (name, score, holds) in scorers {

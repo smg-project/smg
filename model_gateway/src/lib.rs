@@ -148,11 +148,10 @@ pub fn print_policy_spec(routing: config::ConfigResult<config::RouterConfig>) ->
 /// Answers `--check-policy-spec` for a host that builds its own
 /// configuration, as [`main_from_args`] answers it.
 ///
-/// `config` is what a start of the host hands to [`server::startup_with`].
-/// A spec that a start would take is one line on stdout. A warning that a
-/// start logs while it checks the spec is a `WARNING:` row on stderr. A spec
-/// that a start would refuse is the error, in the start's own words.
-/// Nothing is built or started.
+/// Supply the configuration for [`server::startup_with`] with `policy_spec`
+/// loaded from a file or set directly. A passing check writes one line to
+/// stdout. Each warning from the check goes to stderr as a `WARNING:` line.
+/// A refusal returns the same error as startup. Nothing is built or started.
 pub fn check_policy_spec(
     config: &server::ServerConfig,
     extensions: server::Extensions,

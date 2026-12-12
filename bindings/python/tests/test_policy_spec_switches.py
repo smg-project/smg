@@ -197,11 +197,57 @@ def test_the_print_takes_a_line_of_a_redis_store(source):
     assert yaml.safe_load(answer.stdout)["apiVersion"] == "smg.policy/v1"
 
 
-def test_the_print_refuses_buckets_that_a_start_refuses():
+def test_the_print_reads_no_storage_schema(printed, tmp_path):
+    missing = tmp_path / "missing.yaml"
+    answer = launcher(
+        *WORKER, "--policy", "round_robin", "--schema-config", str(missing), "--print-policy-spec"
+    )
+    assert answer.returncode == 0, answer.stderr
+    assert answer.stdout == printed
+
+
+def test_the_print_validates_static_workers_alongside_discovery():
+    discovery = ["--discovery-provider", "file", "--discovery-file", "workers.json"]
+    answer = launcher(*discovery, "--worker-urls", "bad-url", "--print-policy-spec")
+    assert answer.returncode == 1, answer.stderr
+    assert answer.stdout == ""
+    assert answer.stderr.startswith("error: Invalid value for field 'worker_url'"), answer.stderr
+    assert "Traceback" not in answer.stderr
+
+    answer = launcher(*discovery, *WORKER, "--print-policy-spec")
+    assert answer.returncode == 0, answer.stderr
+    assert yaml.safe_load(answer.stdout)["apiVersion"] == "smg.policy/v1"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses Linux /dev/full")
+def test_the_print_reports_a_failed_stdout_write():
+    with open("/dev/full", "wb") as full:
+        answer = subprocess.run(
+            [sys.executable, "-m", "smg.launch_router", *WORKER, "--print-policy-spec"],
+            stdout=full,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+        )
+    assert answer.returncode == 1, answer.stderr
+    assert answer.stderr.startswith("error: failed to write policy spec"), answer.stderr
+    assert len(answer.stderr.splitlines()) == 1
+
+
+def test_the_print_refuses_buckets_that_a_start_refuses(capfd):
     answer = launcher(*WORKER, "--prometheus-duration-buckets", "2", "1", "--print-policy-spec")
     assert answer.returncode == 1, answer.stderr
     assert answer.stdout == ""
-    assert "bucket bounds must ascend strictly" in answer.stderr, answer.stderr
+    assert answer.stderr == (
+        "error: Invalid value for field 'prometheus_duration_buckets': "
+        "2 1 - bucket bounds must ascend strictly\n"
+    )
+
+    router = _Router(worker_urls=[], print_policy_spec=True, prometheus_duration_buckets=[2, 1])
+    with pytest.raises(SystemExit) as refused:
+        router.start()
+    assert refused.value.code == 1
+    assert capfd.readouterr() == ("", answer.stderr)
 
 
 @pytest.mark.parametrize(
@@ -234,3 +280,17 @@ def test_a_host_print_reads_no_key_file(capfd):
     router = _Router(worker_urls=[], print_policy_spec=True, api_key_file="/nonexistent/key")
     router.start()
     assert yaml.safe_load(capfd.readouterr().out)["apiVersion"] == "smg.policy/v1"
+
+
+def test_a_host_print_ignores_a_schema_that_check_rejects(tmp_path, capfd, spec):
+    schema = tmp_path / "schema.yaml"
+    schema.write_text("[")
+    settings = dict(worker_urls=["http://w:8000"], schema_config=str(schema))
+    _Router(**settings, print_policy_spec=True).start()
+    assert yaml.safe_load(capfd.readouterr().out)["apiVersion"] == "smg.policy/v1"
+
+    check = _Router(
+        **settings, grand_central="on", policy_spec=str(spec(HOLDING)), check_policy_spec=True
+    )
+    with pytest.raises(ValueError, match="Failed to parse schema config file"):
+        check.start()

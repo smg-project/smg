@@ -124,8 +124,7 @@ pub enum WalkStep<T> {
 /// [`RETIRED_WORKER_TTL`]: crate::stages::RETIRED_WORKER_TTL
 #[derive(Debug, Default)]
 pub struct Ring {
-    /// The members in id order, by the index the entries name them by; a pool's
-    /// rows stand in that order too, so a one-pool ring names a member by its row's position.
+    /// In id order, so a single pool's row positions are its member indices.
     members: Vec<WorkerId>,
     index: FxHashMap<WorkerId, u32>,
     /// `(position, member index)`, sorted by position.
@@ -168,14 +167,35 @@ impl Ring {
         self.index.contains_key(&id)
     }
 
-    /// The members, by the index a walk names them by.
+    /// Member ids in ascending order. [`Self::walk`] passes indices into this slice.
     pub fn members(&self) -> &[WorkerId] {
         &self.members
+    }
+
+    /// Whether `ids` are the members, one for one in member order.
+    fn members_are(&self, ids: impl ExactSizeIterator<Item = WorkerId>) -> bool {
+        ids.len() == self.members.len() && ids.zip(&self.members).all(|(id, &member)| id == member)
     }
 
     /// The index a walk names a member by.
     pub fn member_index(&self, id: WorkerId) -> Option<u32> {
         self.index.get(&id).copied()
+    }
+
+    /// The id of the member a walk names by `index`.
+    ///
+    /// ```
+    /// use smg_grand_central::{engine::WorkerId, policies::consistent_hashing::{Ring, WalkStep}};
+    ///
+    /// let mut ring = Ring::new();
+    /// ring.add(WorkerId(7), 7);
+    /// let members: &[WorkerId] = ring.members();
+    /// assert_eq!(members, &[WorkerId(7)]);
+    /// let owner = ring.walk(1, |member| WalkStep::Take(ring.member_id(member)));
+    /// assert_eq!(owner, Some(Some(WorkerId(7))));
+    /// ```
+    pub fn member_id(&self, index: u32) -> Option<WorkerId> {
+        self.members.get(index as usize).copied()
     }
 
     /// Add one member at its key's positions; `false` when it is a member.
@@ -685,15 +705,9 @@ impl ConsistentHash {
     /// `true` when every kept candidate is one.
     fn fill(ring: &Ring, candidates: &[Candidate], kept: &[u32], slots: &mut Vec<u32>) -> bool {
         slots.clear();
-        let members = ring.members();
         // When the survivors stand in member order, each member's slot is
         // its own position.
-        if kept.len() == members.len()
-            && kept
-                .iter()
-                .zip(members)
-                .all(|(&row, &id)| candidates[row as usize].id == id)
-        {
+        if ring.members_are(kept.iter().map(|&row| candidates[row as usize].id)) {
             slots.extend((0..kept.len()).map(|slot| slot as u32));
             return true;
         }
@@ -937,13 +951,13 @@ fn walk_pool<const BY: u8>(
         if met[..asked].contains(&member) {
             continue;
         }
-        let id = ring.members().get(member as usize);
+        let id = ring.member_id(member);
         // A ring of one pool names a member by its row's position: the
         // members and the rows both stand in the order of their ids. The
         // row there is read first, its id compared.
         let row = id.and_then(|id| match candidates.get(member as usize) {
-            Some(row) if row.id == *id => Some(member as usize),
-            _ => candidates.binary_search_by_key(id, |row| row.id).ok(),
+            Some(row) if row.id == id => Some(member as usize),
+            _ => candidates.binary_search_by_key(&id, |row| row.id).ok(),
         });
         let (Some(row), Some(slot)) = (row, met.get_mut(asked)) else {
             continue;
