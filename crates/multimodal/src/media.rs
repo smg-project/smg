@@ -7228,9 +7228,9 @@ fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
 )]
 mod blend_avx2 {
     use core::arch::x86_64::{
-        __m256i, _mm256_add_epi16, _mm256_mullo_epi16, _mm256_packus_epi16, _mm256_set1_epi16,
+        __m256i, _mm256_mulhi_epu16, _mm256_mullo_epi16, _mm256_packus_epi16, _mm256_set1_epi16,
         _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_sub_epi16,
-        _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+        _mm256_unpackhi_epi8, _mm256_unpacklo_epi8, _mm256_xor_si256,
     };
 
     /// [`blend_eights`] for the tests, selected as
@@ -7278,23 +7278,27 @@ mod blend_avx2 {
     };
 
     /// Each sixteen-bit lane of `colors` (a channel value) blended over
-    /// white at the alpha in the same lane of `alpha`: the sum `value *
-    /// alpha + 255 * (255 - alpha) + 127` is at most 65,152 and `sum + 1 +
-    /// (sum >> 8)` at most 65,407, both within a lane, and the latter's high
-    /// byte is the quotient by 255.
+    /// white at the alpha in the same lane of `alpha`. The arithmetic's sum
+    /// `value * alpha + 255 * (255 - alpha) + 127` is `65,152 - alpha * (255
+    /// - value)`, and `255 - value` is `value ^ 255` in a lane holding a
+    /// byte: the product is at most 65,025, so the low half `mullo` keeps is
+    /// all of it, and the sum lies in 127..=65,152 within a lane. For every
+    /// sixteen-bit `x`, `x / 255` is the high half of `x * 0x8081` shifted
+    /// right by 7. The lanes holding the alpha itself blend it too; the
+    /// caller drops them.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn over_white(colors: __m256i, alpha: __m256i) -> __m256i {
-        let white = _mm256_sub_epi16(
+        let below_white =
+            _mm256_mullo_epi16(_mm256_xor_si256(colors, _mm256_set1_epi16(255)), alpha);
+        let sum = _mm256_sub_epi16(
             _mm256_set1_epi16((255 * 255 + 127_u16).cast_signed()),
-            _mm256_mullo_epi16(alpha, _mm256_set1_epi16(255)),
+            below_white,
         );
-        let sum = _mm256_add_epi16(_mm256_mullo_epi16(colors, alpha), white);
-        let rounded = _mm256_add_epi16(
-            _mm256_add_epi16(sum, _mm256_set1_epi16(1)),
-            _mm256_srli_epi16::<8>(sum),
-        );
-        _mm256_srli_epi16::<8>(rounded)
+        _mm256_srli_epi16::<7>(_mm256_mulhi_epu16(
+            sum,
+            _mm256_set1_epi16(0x8081_u16.cast_signed()),
+        ))
     }
 
     /// The leading whole groups of eight pixels of `pixels` blended over
