@@ -277,6 +277,7 @@ fn a_peer_whose_certificate_ran_out_of_date_is_retired_and_closed_a_grace_later(
 
     assert_eq!(check(OUT_OF_DATE), rechecked(1, 1, 0));
     assert!(live.is_retired());
+    assert!(!live.standing().is_retired_for_renewal_alone());
     assert_eq!(live.refusal(), None, "a retired connection is not closed");
     assert_eq!(pair.listener_trust.live_connections(), 1);
 
@@ -443,11 +444,26 @@ async fn a_side_that_changes_its_certificate_retires_the_connections_it_dialled(
     timeout(Duration::from_secs(1), retiring.retired())
         .await
         .expect("a wait that ends at the retirement");
+    // It is retired for this side's new certificate alone: its peer
+    // passes still, and serves it until the old one runs out.
+    assert!(retiring.is_retired_for_renewal_alone());
+    assert!(!far_live.standing().is_retired_for_renewal_alone());
 
     // The next dial presents the new certificate, and is not retired.
     let (dialed, accepted) = handshake(&pair.connector(&[ENGINE]), &pair.acceptor(&[ROUTER])).await;
     let (_near, next_live) = dialed.expect("a dial that passes");
     let (_far, next_far) = accepted.expect("an accept that passes");
     assert!(!next_live.is_retired());
+    assert!(!next_live.standing().is_retired_for_renewal_alone());
     assert_eq!(next_far.peer().serial, router.serial);
+
+    // The peer's certificate of the first connection runs out of date:
+    // the connection is retired for that from there on, and is not
+    // counted as retired a second time.
+    const OUT_OF_DATE: Duration = Duration::from_secs(2 * 60 * 60);
+    let rechecked = pair.dialer_trust.recheck_at(ahead(OUT_OF_DATE));
+    assert_eq!(rechecked.retired, 1, "the next connection alone");
+    assert!(near_live.is_retired());
+    assert!(!retiring.is_retired_for_renewal_alone());
+    assert!(!next_live.standing().is_retired_for_renewal_alone());
 }

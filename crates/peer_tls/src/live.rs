@@ -54,9 +54,19 @@ enum State {
     /// with.
     Passing,
     /// It is retired: it takes no new work, and finishes what it has.
-    Retired,
+    Retired(Retired),
     /// Its peer is refused: it is closed.
     Refused(Refusal),
+}
+
+/// Why a connection is retired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retired {
+    /// This side dialled it and holds another certificate by now, and
+    /// nothing else: its peer passes still, with the certificate it showed.
+    Renewed,
+    /// Its peer's certificate ran out of date.
+    OutOfDate,
 }
 
 struct Entry {
@@ -71,16 +81,25 @@ struct Entry {
 }
 
 impl Entry {
-    /// Retires the connection, unless it is retired already. Returns
-    /// whether it did.
-    fn retire(&self) -> bool {
-        self.state.send_if_modified(|state| {
-            let passing = *state == State::Passing;
-            if passing {
-                *state = State::Retired;
+    /// Retires the connection for `why`, unless it is retired already.
+    /// Returns whether it did. A connection retired for this side's new
+    /// certificate whose peer's then runs out of date is retired for that
+    /// from there on, and is not counted a second time.
+    fn retire(&self, why: Retired) -> bool {
+        let mut retired = false;
+        self.state.send_if_modified(|state| match *state {
+            State::Passing => {
+                *state = State::Retired(why);
+                retired = true;
+                true
             }
-            passing
-        })
+            State::Retired(Retired::Renewed) if why == Retired::OutOfDate => {
+                *state = State::Retired(why);
+                true
+            }
+            State::Retired(_) | State::Refused(_) => false,
+        });
+        retired
     }
 }
 
@@ -191,7 +210,9 @@ impl Registry {
             let refusal = match admitted {
                 Ok(()) => {
                     entry.out_of_date_since = None;
-                    if presents_another(entry.presented.as_ref(), own) && entry.retire() {
+                    if presents_another(entry.presented.as_ref(), own)
+                        && entry.retire(Retired::Renewed)
+                    {
                         rechecked.retired += 1;
                     }
                     continue;
@@ -199,7 +220,7 @@ impl Registry {
                 Err(Refusal::NotInDate) => {
                     let since = *entry.out_of_date_since.get_or_insert(now.as_secs());
                     if now.as_secs().saturating_sub(since) < RETIRE_GRACE.as_secs() {
-                        if entry.retire() {
+                        if entry.retire(Retired::OutOfDate) {
                             rechecked.retired += 1;
                         }
                         continue;
@@ -271,7 +292,7 @@ impl Live {
             Ok(peer) => {
                 if presents_another(presented.as_ref(), rule.trust.identity().as_ref()) {
                     if let Some(entry) = registry.entries().get(&id) {
-                        entry.retire();
+                        entry.retire(Retired::Renewed);
                     }
                 }
                 Ok(Self {
@@ -468,7 +489,7 @@ impl Standing {
     pub fn refusal(&self) -> Option<Refusal> {
         match *self.0.borrow() {
             State::Refused(refusal) => Some(refusal),
-            State::Passing | State::Retired => None,
+            State::Passing | State::Retired(_) => None,
         }
     }
 
@@ -476,6 +497,19 @@ impl Standing {
     /// [`Live::is_retired`] says.
     pub fn is_retired(&self) -> bool {
         *self.0.borrow() != State::Passing
+    }
+
+    /// Whether the connection is retired for this side's own new
+    /// certificate and for nothing else: this side dialled it and holds
+    /// another certificate by now, and its peer passes still, with the
+    /// certificate it showed.
+    ///
+    /// The peer serves such a connection until the certificate it was
+    /// opened with runs out of date. Its owner may keep to it for as long
+    /// as a dial under the new certificate fails: a peer that does not
+    /// admit the new certificate yet is still served by the one before.
+    pub fn is_retired_for_renewal_alone(&self) -> bool {
+        *self.0.borrow() == State::Retired(Retired::Renewed)
     }
 
     /// Resolves when the peer no longer passes, with the reason, as

@@ -666,6 +666,82 @@ async fn a_router_that_renews_its_certificate_dials_again_and_ends_no_call() {
     panic!("the retired connection outlived its last call");
 }
 
+/// The router takes a new certificate that the engine does not admit yet:
+/// its allow list is a step behind. The engine still serves the connection
+/// opened under the certificate before, so the calls keep to it: none
+/// fails, and the dial under the new certificate is tried again five
+/// seconds later, not under every call. Once the engine admits the new
+/// certificate, the next dial passes and the calls move to its connection.
+#[tokio::test]
+async fn a_router_whose_new_certificate_the_engine_does_not_admit_yet_keeps_its_connection() {
+    /// The channel's pause between two dials under the new certificate.
+    const REDIAL: Duration = Duration::from_secs(5);
+
+    let (pair, engine, dial) = router_and_engine().await;
+    let channel = connect_channel_with_tls(&engine.url, DIAL, &dial)
+        .await
+        .expect("a dial that passes");
+    reaches_the_worker(&channel).await.expect("a call");
+    assert_eq!(engine.handshake(0).await.map(drop), Ok(()));
+
+    // The router's files hold a new certificate, which no list of the
+    // engine's holds.
+    let renewed = pair.authority.issue(ROUTER);
+    pair.dialer_files.put("key.pem", &renewed.key_pem);
+    pair.dialer_files.put("chain.pem", &renewed.chain_pem);
+    assert_eq!(
+        pair.dialer_trust.reload(),
+        Reloaded::Changed {
+            checked: 1,
+            closed: 0
+        }
+    );
+
+    // The next call dials under the new certificate, which the engine
+    // refuses, and is served on the connection of before.
+    let refused = tokio::time::Instant::now();
+    reaches_the_worker(&channel)
+        .await
+        .expect("a call while the engine does not admit the new certificate");
+    assert_eq!(engine.handshake(1).await, Err(Some(Refusal::NotAllowed)));
+    assert_eq!(channel.tls_refusal(), None);
+    // So are the calls after it, with no dial of their own.
+    for call in 0..5 {
+        reaches_the_worker(&channel)
+            .await
+            .unwrap_or_else(|status| panic!("call {call}: {status:?}"));
+    }
+    if refused.elapsed() < REDIAL {
+        let dials = engine
+            .handshakes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert_eq!(dials, 2, "a call dialled inside the pause");
+    }
+
+    // The engine's allow list takes the new certificate. The first call
+    // after the pause dials, and the engine reads the new one.
+    pair.listener_files
+        .put("allow.txt", &lines(&[&pair.dialer.serial, &renewed.serial]));
+    pair.listener_trust.reload();
+    tokio::time::sleep_until(refused + REDIAL + Duration::from_millis(100)).await;
+    reaches_the_worker(&channel)
+        .await
+        .expect("a call once the engine admits the new certificate");
+    assert_eq!(engine.handshake(2).await.map(drop), Ok(()));
+    assert_eq!(channel.tls_refusal(), None);
+
+    // The connection of before goes with no call left on it: one is left.
+    for _ in 0..500 {
+        if pair.dialer_trust.live_connections() == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the connection of before the renewal stayed on the list");
+}
+
 /// An engine's certificate runs out of date under a streamed call, and the
 /// engine has renewed it by then. The connection opened with the old one
 /// is retired: the call in flight goes on, and the next call dials, which

@@ -19,6 +19,13 @@
 //! closed by this side, and the calls on it end `UNAVAILABLE` with the
 //! reason ([`peer_refusal`]).
 //!
+//! A connection this side opened under a certificate it has since replaced
+//! is retired: the calls in flight on it finish, and the next call dials
+//! under the new certificate. An engine may not admit the new certificate
+//! yet, while it still serves the connection of before. The calls then
+//! keep to that connection, and the dial under the new certificate is
+//! tried again five seconds later (`Shared::connected`).
+//!
 //! The channel is this crate's own `tower::Service` over h2's client
 //! handle rather than tonic's `Channel`. tonic's fronts hyper's HTTP/2
 //! client with a `tower::buffer::Buffer` (one worker task per connection,
@@ -53,6 +60,7 @@ use std::{
 use h2::{client, Reason, RecvStream, SendStream};
 use http_body::Frame;
 use smg_peer_tls::{Connector, Peer, Refusal};
+use tokio::time::Instant;
 use tonic::{
     codegen::{
         http::{
@@ -64,7 +72,7 @@ use tonic::{
     },
     ConnectError,
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use self::connection::{Connection, DialFailure, End, KeepAliveTimeout};
 
@@ -190,7 +198,7 @@ pub async fn connect_channel_with_timeout(
     connect_timeout: Duration,
 ) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
     let channel = Channel::unconnected(endpoint, connect_timeout)?;
-    channel.shared.dial().await?;
+    channel.shared.dial(false).await?;
     Ok(channel)
 }
 
@@ -204,7 +212,7 @@ pub async fn connect_channel_with_tls(
     tls: &Connector,
 ) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
     let channel = Channel::unconnected_with(endpoint, connect_timeout, Some(tls))?;
-    channel.shared.dial().await?;
+    channel.shared.dial(false).await?;
     Ok(channel)
 }
 
@@ -228,6 +236,11 @@ fn tls_dial() -> Option<Connector> {
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
 }
+
+/// How long a channel keeps to the connection of before once a dial under
+/// this side's new certificate failed ([`Shared::connected`]): the next
+/// such dial is this much later at the least.
+const RENEWAL_REDIAL: Duration = Duration::from_secs(5);
 
 /// Whether the process dials under TLS alone ([`require_tls`]).
 static TLS_ONLY: AtomicBool = AtomicBool::new(false);
@@ -439,6 +452,10 @@ struct Shared {
     /// lock and knows, once it holds the lock, whether a dial ended while
     /// it waited.
     dials: AtomicU64,
+    /// When a dial under this side's new certificate last failed with the
+    /// connection of before still serving ([`Shared::connected`]). The
+    /// calls keep to that connection for [`RENEWAL_REDIAL`] from then.
+    renewal_dial_failed: Mutex<Option<Instant>>,
 }
 
 impl Channel {
@@ -488,6 +505,7 @@ impl Channel {
                 live: Mutex::new(None),
                 dial: tokio::sync::Mutex::new(None),
                 dials: AtomicU64::new(0),
+                renewal_dial_failed: Mutex::new(None),
             }),
         })
     }
@@ -659,8 +677,33 @@ impl Shared {
     /// or the connection is retired ([`Connection::retired`]): a call takes
     /// no such connection, and dials, which asks the rules in use. The
     /// calls a retired connection has go on to their end on it.
+    ///
+    /// One retired connection is taken all the same: the one this side's
+    /// own new certificate retired, for [`RENEWAL_REDIAL`] from a dial
+    /// under the new certificate that failed ([`Self::connected`]).
     fn usable(&self) -> Option<Connection> {
-        self.live().filter(|connection| !connection.retired())
+        self.live().filter(|connection| {
+            !connection.retired()
+                || (connection.retired_for_renewal_alone() && self.keeps_to_the_connection_before())
+        })
+    }
+
+    /// Whether a dial under this side's new certificate failed less than
+    /// [`RENEWAL_REDIAL`] ago.
+    fn keeps_to_the_connection_before(&self) -> bool {
+        self.renewal_dial_failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|failed| failed.elapsed() < RENEWAL_REDIAL)
+    }
+
+    /// The live connection, where this side's own new certificate retired
+    /// it and nothing else did, and it is not gone: the connection a dial
+    /// under the new certificate may fall back on.
+    fn connection_before_renewal(&self) -> Option<Connection> {
+        let mut before = self.live().filter(Connection::retired_for_renewal_alone)?;
+        let mut probe = Context::from_waker(Waker::noop());
+        (!matches!(before.requests.poll_ready(&mut probe), Poll::Ready(Err(_)))).then_some(before)
     }
 
     /// The model the peer of `connection` names in its certificate, when
@@ -700,6 +743,16 @@ impl Shared {
     /// dialled meanwhile, else this caller's own dial, under the dial lock so
     /// a dead engine is dialled once however many callers queue. A dial that
     /// fails is the call's `UNAVAILABLE`, as tonic reads its connect errors.
+    ///
+    /// One failed dial is not the call's failure. This side took a new
+    /// certificate, which retired the live connection, and the engine does
+    /// not admit the new one yet: its allow list is a step behind, say. The
+    /// engine still serves the connection of before, until the certificate
+    /// it was opened with runs out. So the dial under the new certificate
+    /// waits for the engine's answer to a ping, and where it fails for any
+    /// reason but this side's refusal of the engine, the call takes the
+    /// connection of before. So do the calls of the next [`RENEWAL_REDIAL`],
+    /// with no dial. The first call after that dials again.
     async fn connected(&self) -> Result<Connection, BoxError> {
         let dials_before = self.dials.load(Ordering::Acquire);
         let mut last_dial = self.dial.lock().await;
@@ -718,7 +771,35 @@ impl Shared {
         if let (true, Some(failure)) = (dialled_meanwhile, last_dial.as_ref()) {
             return Err(ConnectError(std::io::Error::other(failure.clone()).into()).into());
         }
-        let dialled = self.dial().await;
+        let before = self.connection_before_renewal();
+        let dialled = match (self.dial(before.is_some()).await, before) {
+            (Err(error), Some(before))
+                if DialFailure::of(error.as_ref())
+                    .and_then(DialFailure::refusal)
+                    .is_none() =>
+            {
+                *self
+                    .renewal_dial_failed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+                warn!(
+                    "the dial of {} under this side's new certificate failed: {error}. The \
+                     connection opened under the certificate before it serves on, and the \
+                     dial is tried again in {RENEWAL_REDIAL:?}",
+                    peer_of(&self.origin)
+                );
+                Ok(before)
+            }
+            (dialled, _) => {
+                if dialled.is_ok() {
+                    *self
+                        .renewal_dial_failed
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = None;
+                }
+                dialled
+            }
+        };
         *last_dial = dialled
             .as_ref()
             .err()
@@ -732,9 +813,18 @@ impl Shared {
     /// handshake or for the model its certificate names: a dial that
     /// failed for another reason says nothing of the peer's certificate,
     /// and leaves what the dial before it found.
-    async fn dial(&self) -> Result<Connection, BoxError> {
-        let connected =
-            connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref()).await;
+    ///
+    /// With `answered`, the dial passes only once the peer answered a ping
+    /// on the new connection ([`connection::connect`]): for a caller that
+    /// has a connection to fall back on.
+    async fn dial(&self, answered: bool) -> Result<Connection, BoxError> {
+        let connected = connection::connect(
+            &self.origin,
+            self.connect_timeout,
+            self.tls.as_ref(),
+            answered,
+        )
+        .await;
         // The check of the peer's model and the publication are one step
         // under the lock of the live connection. Models that are bound
         // meanwhile ([`Channel::bind_models`]) are then seen by the check,

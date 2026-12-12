@@ -130,6 +130,17 @@ impl Connection {
     pub(super) fn retired(&self) -> bool {
         self.end.standing.as_ref().is_some_and(Standing::is_retired)
     }
+
+    /// Whether the connection is retired for this side's own new
+    /// certificate and for nothing else
+    /// ([`Standing::is_retired_for_renewal_alone`]): its peer passes still,
+    /// and serves it until the certificate it was opened with runs out.
+    pub(super) fn retired_for_renewal_alone(&self) -> bool {
+        self.end
+            .standing
+            .as_ref()
+            .is_some_and(Standing::is_retired_for_renewal_alone)
+    }
 }
 
 /// How a connection ended, as the calls on it read their failures. h2
@@ -286,6 +297,19 @@ impl DialFailure {
         )
     }
 
+    /// `peer` took the connection and did not answer this side's first
+    /// ping on it: `why`.
+    fn unanswered(peer: &dyn fmt::Display, why: &str) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            Self {
+                with_peer: format!("{peer}: {why}"),
+                without_peer: why.to_owned(),
+                refusal: None,
+            },
+        )
+    }
+
     /// `host` resolves, to no address.
     fn no_address(host: &str) -> io::Error {
         io::Error::new(
@@ -347,10 +371,15 @@ impl std::error::Error for DialFailure {}
 /// for the peer, so a peer that takes the connection and says nothing costs
 /// the timeout and no more), the HTTP/2 handshake, the connection's task
 /// started.
+///
+/// With `answered`, a connection under TLS is one the peer answered a ping
+/// on, under the same timeout again ([`answered`]): the dial fails for a
+/// peer that ended the connection at its own handshake.
 pub(super) async fn connect(
     origin: &Uri,
     connect_timeout: Duration,
     tls: Option<&Connector>,
+    answered: bool,
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
     // takes the address inside them (the request's `:authority` keeps the
@@ -367,7 +396,7 @@ pub(super) async fn connect(
             tokio::time::timeout(connect_timeout, connect_tcp(host, port, connect_timeout))
                 .await
                 .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
-        return connect_io(socket, peer, None).await;
+        return connect_io(socket, peer, None, None).await;
     };
     let (stream, live) = tokio::time::timeout(connect_timeout, async {
         let socket = connect_tcp(host, port, connect_timeout).await?;
@@ -384,7 +413,43 @@ pub(super) async fn connect(
         );
         return Err(DialFailure::at(&peer, &no_h2).into());
     }
-    connect_io(stream, peer, Some(live)).await
+    connect_io(
+        stream,
+        peer,
+        Some(live),
+        answered.then_some(connect_timeout),
+    )
+    .await
+}
+
+/// One ping on a connection just opened, answered within `within`: the
+/// proof that the peer took the connection. `Err` says why there was none.
+///
+/// In TLS 1.3 the dialling side's handshake is over before the peer has
+/// read this side's certificate. A peer that refuses the certificate ends
+/// the connection then, and this side learns of it under its first call.
+/// A pong comes only from a peer whose own handshake passed.
+async fn answered<IO>(
+    connection: &mut client::Connection<IO, Bytes>,
+    pings: &mut PingPong,
+    within: Duration,
+) -> Result<(), String>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    pings
+        .send_ping(Ping::opaque())
+        .map_err(|error| error.to_string())?;
+    tokio::select! {
+        ended = connection => Err(match ended {
+            Ok(()) => "the peer closed the connection before it answered".to_owned(),
+            Err(error) => format!("the peer ended the connection before it answered: {error}"),
+        }),
+        pong = poll_fn(|cx| pings.poll_pong(cx)) => {
+            pong.map(drop).map_err(|error| error.to_string())
+        }
+        () = sleep(within) => Err(format!("the peer answered nothing within {within:?}")),
+    }
 }
 
 /// The TCP connection to `host:port` within `within`: each address the host
@@ -442,18 +507,28 @@ async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpS
 /// its place on the list of connections that are checked again when the
 /// rules change. The task holds `live`, so the connection leaves the list
 /// when it ends.
+///
+/// With `answer_within`, the peer has that long to answer one ping before
+/// the connection is handed out ([`answered`]), and the connect fails
+/// where it does not.
 pub(super) async fn connect_io<IO>(
     io: IO,
     peer: String,
     live: Option<Live>,
+    answer_within: Option<Duration>,
 ) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (requests, mut driver) = open(io, STREAM_WINDOW, CONNECTION_WINDOW).await?;
-    let pings = driver
+    let mut pings = driver
         .ping_pong()
         .ok_or("the connection handed out no ping handle")?;
+    if let Some(within) = answer_within {
+        answered(&mut driver, &mut pings, within)
+            .await
+            .map_err(|why| DialFailure::unanswered(&peer, &why))?;
+    }
     let end = Arc::new(End {
         peer: live.as_ref().map(|live| Arc::new(live.peer().clone())),
         standing: live.as_ref().map(Live::standing),
