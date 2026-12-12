@@ -4013,4 +4013,64 @@ mod tests {
         );
         assert_eq!(seven.2, eight.2, "the tallies agree");
     }
+
+    /// An idle native vLLM decode rank whose `active_token_usage` cleared to
+    /// `Some(0.0)` on confirmed final completion (while retaining prefix-cache
+    /// `token_usage = 0.25`) bills 0 active KV tokens and beats a busy peer.
+    #[test]
+    fn idle_vllm_decode_rank_with_cleared_active_usage_beats_busy_peer() {
+        let policy = LeastLoadPolicy::new();
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        let idle_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://vllm-idle:8000")
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+        let busy_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://vllm-busy:8000")
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+        let workers = vec![Arc::clone(&idle_worker), Arc::clone(&busy_worker)];
+        let mut loads = HashMap::new();
+        loads.insert(
+            idle_worker.url().to_string(),
+            WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 0,
+                    num_waiting_reqs: 0,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.25,
+                    active_token_usage: Some(0.0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        loads.insert(
+            busy_worker.url().to_string(),
+            WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 1,
+                    num_waiting_reqs: 0,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.15,
+                    active_token_usage: None,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        feed.publish(&loads);
+        let info = SelectWorkerInfo::default();
+        assert_eq!(
+            policy.select_min_expected_wait(&workers, &[0, 1], &info, "test"),
+            Some(0),
+            "idle vLLM rank with cleared active_token_usage=0.0 must beat busy peer holding 30k tokens"
+        );
+    }
 }

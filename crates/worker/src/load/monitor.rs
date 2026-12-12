@@ -550,6 +550,25 @@ pub trait LoadConsumer: Send + Sync {
 /// for one worker incarnation.
 type PolledRankCount = (Weak<dyn Worker>, usize, Instant);
 
+/// Monotonic claim identifier for decode width/capacity probes so late
+/// completions from superseded claims (after readiness eviction/recreation or
+/// deadline reclaim) cannot settle or adjust backoff on a newer claim.
+static NEXT_WIDTH_PROBE_CLAIM: AtomicU64 = AtomicU64::new(1);
+
+/// One engine member's decode probe outcome paired with its optional claim ID.
+type ProbeClaimAnswer = (Arc<dyn Worker>, Option<WorkerLoadResponse>, Option<u64>);
+
+/// Active claim for an out-of-band decode probe or backoff-governed membership
+/// poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DecodeProbeClaim {
+    claim_id: u64,
+    /// `true` when `managed_ranks` is already known yet pushed rows do not
+    /// match the verified rank set/width, so an ordinary poll is needed to
+    /// fetch missing rows or prune removed ranks rather than a probe-only RPC.
+    full_poll: bool,
+}
+
 /// Bounded retry state for the fallback poll that establishes a decode
 /// worker's authoritative managed rank width or recovers missing per-rank KV
 /// capacities while its push stream is fresh.
@@ -564,6 +583,7 @@ enum WidthProbeState {
     /// A probe RPC is currently in flight (reclaimed if its owning group loop
     /// is aborted or if it outlives the poll deadline).
     InFlight {
+        claim_id: u64,
         failures: u32,
         interval: Duration,
         claimed_at: Instant,
@@ -775,14 +795,14 @@ impl PushedFile {
         (changed, conflict_at)
     }
 
-    /// Whether this decode worker still needs a one-shot width/capacity probe:
-    /// either its managed rank width is unknown (`managed_ranks.is_none()`), or
-    /// at least one core-only pushed row omitted KV capacity
-    /// (`kept.contains(TOTAL_TOKENS)` and `max_total_num_tokens <= 0`) with no
-    /// probe-learned fallback capacity yet (for example after a readiness
-    /// eviction while the KV-event stream stays open).
+    /// Whether this decode worker still needs a width/capacity probe or a
+    /// backoff-governed membership poll: its managed rank width is unknown,
+    /// its pushed rows do not match the known rank width/authoritative set, or
+    /// at least one core-only pushed row omitted KV capacity with no
+    /// probe-learned fallback capacity yet.
     fn needs_decode_probe(&self) -> bool {
         self.managed_ranks.is_none()
+            || self.report.dp_rank_count_unverified
             || self.report.loads.iter().any(|row| {
                 row.max_total_num_tokens <= 0
                     && row.kept.contains(LoadTelemetry::TOTAL_TOKENS)
@@ -823,19 +843,30 @@ impl PushedFile {
             ranks.sort_unstable();
             ranks.dedup();
             self.authoritative_ranks = Some((observed_at, ranks));
+            self.update_dp_rank_count();
         }
     }
 
     /// Updates `report.dp_rank_count` to match the rows on file (preserving
     /// the pushed-file invariant that `dp_rank_count == loads.len()`) and
     /// marks `report.dp_rank_count_unverified` whenever the worker's managed
-    /// rank width is unknown or not yet fully covered by the rows on file.
+    /// rank width is unknown, the row count does not exactly match it, or the
+    /// rows on file disagree with the latest authoritative rank set.
     fn update_dp_rank_count(&mut self) {
         self.report.dp_rank_count = i32::try_from(self.report.loads.len()).unwrap_or(i32::MAX);
-        self.report.dp_rank_count_unverified = match self.managed_ranks {
-            Some(expected) => self.report.loads.len() < expected,
-            None => true,
-        };
+        let exact_width = self
+            .managed_ranks
+            .is_some_and(|expected| self.report.loads.len() == expected);
+        let matches_authoritative = self.authoritative_ranks.as_ref().is_none_or(|(_, auth)| {
+            self.report.loads.len() == auth.len()
+                && self
+                    .report
+                    .loads
+                    .iter()
+                    .zip(auth)
+                    .all(|(row, &rank)| row.dp_rank == rank)
+        });
+        self.report.dp_rank_count_unverified = !(exact_width && matches_authoritative);
     }
 
     /// Keeps the rows `keep` says to, each with the statement of its two
@@ -1373,11 +1404,15 @@ impl<G: Generation> WorkerMonitor<G> {
         if dropped != 0 {
             Metrics::record_engine_load_values_dropped(url, dropped);
         }
+        let mut previous_cap = 0i32;
+        let mut previous_kept_total = false;
         let at = match report
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank)
         {
             Ok(at) => {
+                previous_cap = report.loads[at].max_total_num_tokens;
+                previous_kept_total = report.loads[at].kept.contains(LoadTelemetry::TOTAL_TOKENS);
                 let previous = std::mem::replace(&mut report.loads[at], fresh);
                 keep_telemetry(&mut report.loads[at], previous, record.telemetry());
                 at
@@ -1385,6 +1420,24 @@ impl<G: Generation> WorkerMonitor<G> {
             Err(at) => {
                 report.loads.insert(at, fresh);
                 file.update_dp_rank_count();
+                // A delayed push from a rank outside the latest authoritative
+                // membership or exceeding the known managed width contradicts
+                // our settled membership view: re-arm width/membership recheck.
+                if file.report.dp_rank_count_unverified
+                    && (file
+                        .managed_ranks
+                        .is_some_and(|expected| file.report.loads.len() > expected)
+                        || file
+                            .authoritative_ranks
+                            .as_ref()
+                            .is_some_and(|(_, auth)| !auth.contains(&dp_rank)))
+                    && matches!(file.width_probe, WidthProbeState::Settled)
+                {
+                    file.width_probe = WidthProbeState::Ready {
+                        failures: 0,
+                        next_retry_at: None,
+                    };
+                }
                 // A row that is new on the file has had nothing stated.
                 file.counts_stated.insert(at, CountsStated::default());
                 at
@@ -1394,19 +1447,26 @@ impl<G: Generation> WorkerMonitor<G> {
         // (whether positive or explicit zero), date the capacity observation
         // by receipt time minus `record.age()` (ignoring the extra one-way
         // wire margin) and clear any older probe-learned fallback capacity for
-        // that rank. If an aged zero-capacity heartbeat is older than a newer
-        // probe-learned fallback, keep that fallback active without mutating
-        // public row fields.
+        // that rank. If an aged heartbeat predates a newer accepted capacity
+        // (whether positive or zero, on the row or in probe-learned fallback),
+        // preserve that newer capacity so delayed heartbeats never regress it.
         if record.telemetry().contains(LoadTelemetry::TOTAL_TOKENS) {
             let capacity_at = received_at.checked_sub(record.age()).unwrap_or(received_at);
             let fresh_cap = file.record_stated_capacity(dp_rank, capacity_at);
-            if !fresh_cap
-                && file.report.loads[at].max_total_num_tokens <= 0
-                && file.report.fallback_rank_kv_capacity(dp_rank).is_some()
-            {
-                file.report.loads[at]
-                    .kept
-                    .insert(LoadTelemetry::TOTAL_TOKENS);
+            if !fresh_cap {
+                if previous_cap > 0 {
+                    file.report.loads[at].max_total_num_tokens = previous_cap;
+                    if previous_kept_total {
+                        file.report.loads[at]
+                            .kept
+                            .insert(LoadTelemetry::TOTAL_TOKENS);
+                    }
+                } else if file.report.fallback_rank_kv_capacity(dp_rank).is_some() {
+                    file.report.loads[at].max_total_num_tokens = 0;
+                    file.report.loads[at]
+                        .kept
+                        .insert(LoadTelemetry::TOTAL_TOKENS);
+                }
             }
         }
         let report = &mut file.report;
@@ -1597,9 +1657,6 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         for row in &file.report.loads {
-            if ranks.newer.contains(&row.dp_rank) {
-                continue;
-            }
             let Some(&prev) = file
                 .rank_kv_capacity_at
                 .get(&row.dp_rank)
@@ -1610,6 +1667,20 @@ impl<G: Generation> WorkerMonitor<G> {
             let Some(entry) = load.loads.iter().find(|entry| entry.dp_rank == row.dp_rank) else {
                 continue;
             };
+            if ranks.newer.contains(&row.dp_rank) {
+                // This rank's pushed row is newer than the poll and will be
+                // kept as-is, but discarding a positive polled capacity while
+                // the newer pushed row still lacks capacity (for example an
+                // explicit-zero heartbeat) must still record a conflict so
+                // `reconcile_engine` does not settle the probe.
+                if entry.max_total_num_tokens > 0
+                    && row.max_total_num_tokens <= 0
+                    && file.report.fallback_rank_kv_capacity(row.dp_rank).is_none()
+                {
+                    conflict_at = Some(conflict_at.map_or(prev, |cur| cur.max(prev)));
+                }
+                continue;
+            }
             if row.kept.contains(LoadTelemetry::TOTAL_TOKENS) {
                 // Core-only row with a newer probe observation: keep probe
                 // capacity out-of-band in `rank_kv_capacities` instead of
@@ -2557,10 +2628,65 @@ impl<G: Generation> WorkerMonitor<G> {
     }
 
     /// Claims the probe slot for a decode worker whose pushed report still
-    /// lacks a verified rank width or per-rank KV capacity. Returns `true`
-    /// when no probe is in flight (or an in-flight probe outlived the fetch
-    /// deadline), no prior answer settled the probe, and any backoff has
-    /// elapsed.
+    /// lacks a verified rank width, disagrees with its known rank width or
+    /// authoritative membership, or lacks per-rank KV capacity. Returns
+    /// `Some(DecodeProbeClaim)` with a unique `claim_id` when no probe is in
+    /// flight (or an in-flight probe outlived the fetch deadline), no prior
+    /// answer settled the probe, and any backoff has elapsed.
+    fn take_decode_probe_claim(
+        &self,
+        worker: &Arc<dyn Worker>,
+        now: Instant,
+        interval: Duration,
+        owner_loop: u64,
+    ) -> Option<DecodeProbeClaim> {
+        let mut reports = self.pushed_reports.lock();
+        let file = reports.get_mut(worker.url())?;
+        if !Arc::ptr_eq(&file.pusher, worker) || !file.needs_decode_probe() {
+            return None;
+        }
+        let full_poll = file.managed_ranks.is_some() && file.report.dp_rank_count_unverified;
+        match file.width_probe {
+            WidthProbeState::Ready {
+                failures,
+                next_retry_at,
+            } if next_retry_at.is_none_or(|at| now >= at) => {
+                let claim_id = NEXT_WIDTH_PROBE_CLAIM.fetch_add(1, Ordering::Relaxed);
+                file.width_probe = WidthProbeState::InFlight {
+                    claim_id,
+                    failures,
+                    interval,
+                    claimed_at: now,
+                    owner_loop,
+                };
+                Some(DecodeProbeClaim {
+                    claim_id,
+                    full_poll,
+                })
+            }
+            WidthProbeState::InFlight {
+                failures,
+                claimed_at,
+                ..
+            } if now.saturating_duration_since(claimed_at) >= LOAD_POLL_DEADLINE.max(interval) => {
+                let claim_id = NEXT_WIDTH_PROBE_CLAIM.fetch_add(1, Ordering::Relaxed);
+                file.width_probe = WidthProbeState::InFlight {
+                    claim_id,
+                    failures,
+                    interval,
+                    claimed_at: now,
+                    owner_loop,
+                };
+                Some(DecodeProbeClaim {
+                    claim_id,
+                    full_poll,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
     fn take_unverified_width_probe(
         &self,
         worker: &Arc<dyn Worker>,
@@ -2568,41 +2694,8 @@ impl<G: Generation> WorkerMonitor<G> {
         interval: Duration,
         owner_loop: u64,
     ) -> bool {
-        let mut reports = self.pushed_reports.lock();
-        let Some(file) = reports.get_mut(worker.url()) else {
-            return false;
-        };
-        if !Arc::ptr_eq(&file.pusher, worker) || !file.needs_decode_probe() {
-            return false;
-        }
-        match file.width_probe {
-            WidthProbeState::Ready {
-                failures,
-                next_retry_at,
-            } if next_retry_at.is_none_or(|at| now >= at) => {
-                file.width_probe = WidthProbeState::InFlight {
-                    failures,
-                    interval,
-                    claimed_at: now,
-                    owner_loop,
-                };
-                true
-            }
-            WidthProbeState::InFlight {
-                failures,
-                claimed_at,
-                ..
-            } if now.saturating_duration_since(claimed_at) >= LOAD_POLL_DEADLINE.max(interval) => {
-                file.width_probe = WidthProbeState::InFlight {
-                    failures,
-                    interval,
-                    claimed_at: now,
-                    owner_loop,
-                };
-                true
-            }
-            _ => false,
-        }
+        self.take_decode_probe_claim(worker, now, interval, owner_loop)
+            .is_some()
     }
 
     /// Resets every `InFlight` width probe back to `Ready` (used when stopping
@@ -2643,23 +2736,40 @@ impl<G: Generation> WorkerMonitor<G> {
 
     /// Marks a worker's decode probe settled once a complete populated poll
     /// answer (`lists_every_rank()`) or `Unsupported` arrives, so subsequent
-    /// ticks stay `Suppressed` while pushes flow.
-    fn settle_width_probe(reports: &mut FxHashMap<String, PushedFile>, worker: &Arc<dyn Worker>) {
+    /// ticks stay `Suppressed` while pushes flow. When `expected_claim` is
+    /// `Some(id)`, only a matching `InFlight` claim is settled.
+    fn settle_width_probe_for_claim(
+        reports: &mut FxHashMap<String, PushedFile>,
+        worker: &Arc<dyn Worker>,
+        expected_claim: Option<u64>,
+    ) {
         if let Some(file) = reports.get_mut(worker.url()) {
-            if Arc::ptr_eq(&file.pusher, worker) {
+            if Arc::ptr_eq(&file.pusher, worker)
+                && expected_claim.is_none_or(|expected| {
+                    matches!(
+                        file.width_probe,
+                        WidthProbeState::InFlight { claim_id, .. } if claim_id == expected
+                    )
+                })
+            {
                 file.width_probe = WidthProbeState::Settled;
             }
         }
     }
 
+    fn settle_width_probe(reports: &mut FxHashMap<String, PushedFile>, worker: &Arc<dyn Worker>) {
+        Self::settle_width_probe_for_claim(reports, worker, None);
+    }
+
     /// Schedules a capped exponential backoff retry (`1x..=16x` poll interval)
-    /// when an in-flight width probe fails transiently or returns an
-    /// inconclusive empty startup response, so transient outages recover once
-    /// the RPC answers while `FetchFailure::Unsupported` settles immediately.
+    /// from `completed_at` when an in-flight width probe fails transiently or
+    /// returns an inconclusive empty/partial response, ignoring completions
+    /// from superseded claims when `expected_claim` is `Some(id)`.
     fn record_width_probe_failure(
         reports: &mut FxHashMap<String, PushedFile>,
         worker: &Arc<dyn Worker>,
-        polled_at: Instant,
+        completed_at: Instant,
+        expected_claim: Option<u64>,
     ) {
         let Some(file) = reports.get_mut(worker.url()) else {
             return;
@@ -2668,15 +2778,21 @@ impl<G: Generation> WorkerMonitor<G> {
             return;
         }
         if let WidthProbeState::InFlight {
-            failures, interval, ..
+            claim_id,
+            failures,
+            interval,
+            ..
         } = file.width_probe
         {
+            if expected_claim.is_some_and(|expected| expected != claim_id) {
+                return;
+            }
             let next_failures = failures.saturating_add(1);
             let shift = (next_failures - 1).min(4);
             let backoff = interval.saturating_mul(1u32 << shift);
             file.width_probe = WidthProbeState::Ready {
                 failures: next_failures,
-                next_retry_at: Some(polled_at + backoff),
+                next_retry_at: Some(completed_at + backoff),
             };
         }
     }
@@ -2734,15 +2850,30 @@ impl<G: Generation> WorkerMonitor<G> {
     /// usage. `FetchFailure::Unsupported` settles immediately; transient
     /// failures and empty startup responses retry with capped `1x..=16x`
     /// backoff.
+    #[cfg(test)]
     fn apply_width_probe_result(
         &self,
         engine: &[(Arc<dyn Worker>, Option<WorkerLoadResponse>)],
         failure_kind: Option<FetchFailure>,
         polled_at: Instant,
     ) {
+        let entries: Vec<_> = engine
+            .iter()
+            .map(|(w, r)| (Arc::clone(w), r.clone(), None))
+            .collect();
+        self.apply_width_probe_result_with_claims(&entries, failure_kind, polled_at, polled_at);
+    }
+
+    fn apply_width_probe_result_with_claims(
+        &self,
+        engine: &[ProbeClaimAnswer],
+        failure_kind: Option<FetchFailure>,
+        polled_at: Instant,
+        completed_at: Instant,
+    ) {
         let mut flush_workers: Vec<Arc<dyn Worker>> = Vec::new();
         let mut needs_flush = false;
-        for (worker, response) in engine {
+        for (worker, response, expected_claim) in engine {
             if !self.worker_registry.is_current_handle(worker) {
                 continue;
             }
@@ -2754,18 +2885,32 @@ impl<G: Generation> WorkerMonitor<G> {
                         .filter(|&n| n > 0);
                     if declared.is_none() && load.loads.is_empty() {
                         // Inconclusive empty startup response: keep retrying
-                        // with capped backoff until a populated answer arrives.
+                        // with capped backoff from completion time.
                         let mut reports = self.pushed_reports.lock();
-                        Self::record_width_probe_failure(&mut reports, worker, polled_at);
+                        Self::record_width_probe_failure(
+                            &mut reports,
+                            worker,
+                            completed_at,
+                            *expected_claim,
+                        );
                         continue;
                     }
-                    self.record_polled_rank_count(worker, load, polled_at);
                     let mut reports = self.pushed_reports.lock();
                     let mut retry = declared.is_some() && !load.lists_every_rank();
+                    let mut accepted_claim = false;
                     if let Some(file) = reports
                         .get_mut(worker.url())
                         .filter(|file| Arc::ptr_eq(&file.pusher, worker))
                     {
+                        if let Some(expected) = *expected_claim {
+                            if !matches!(
+                                file.width_probe,
+                                WidthProbeState::InFlight { claim_id, .. } if claim_id == expected
+                            ) {
+                                continue;
+                            }
+                        }
+                        accepted_claim = true;
                         let mut updated = false;
                         if let Some(declared) = declared {
                             if file.record_polled_ranks(declared, polled_at) {
@@ -2791,20 +2936,35 @@ impl<G: Generation> WorkerMonitor<G> {
                             }
                         }
                     }
-                    if retry {
+                    if retry && accepted_claim {
                         // A partial probe or a freshness conflict that left a
                         // live rank without capacity verifies the managed rank
                         // width and caches any accepted capacities while
-                        // backing off so missing ranks can still recover.
-                        Self::record_width_probe_failure(&mut reports, worker, polled_at);
+                        // backing off from completion time so missing ranks can
+                        // still recover.
+                        Self::record_width_probe_failure(
+                            &mut reports,
+                            worker,
+                            completed_at,
+                            *expected_claim,
+                        );
+                    }
+                    drop(reports);
+                    if accepted_claim {
+                        self.record_polled_rank_count(worker, load, polled_at);
                     }
                 }
                 None => {
                     let mut reports = self.pushed_reports.lock();
                     if failure_kind == Some(FetchFailure::Unsupported) {
-                        Self::settle_width_probe(&mut reports, worker);
+                        Self::settle_width_probe_for_claim(&mut reports, worker, *expected_claim);
                     } else {
-                        Self::record_width_probe_failure(&mut reports, worker, polled_at);
+                        Self::record_width_probe_failure(
+                            &mut reports,
+                            worker,
+                            completed_at,
+                            *expected_claim,
+                        );
                     }
                 }
             }
@@ -4187,10 +4347,12 @@ struct LaidPolled {
 /// Outcome of one open engine fetch in [`OpenFetches`].
 struct OpenFetchOutcome {
     asked_at: Instant,
-    /// Parallel to `engine`: `true` for members claimed as out-of-band decode
-    /// width/capacity probes so they bypass ordinary poll failure paths while
-    /// still sharing one engine-wide `GetLoads` RPC with sibling pinned ranks.
-    probe_only: Vec<bool>,
+    completed_at: Instant,
+    /// Parallel to `engine`: `Some(DecodeProbeClaim)` for members claimed by
+    /// `take_decode_probe_claim` (`full_poll == false` runs as an isolated
+    /// width/capacity probe; `full_poll == true` runs as a backoff-governed
+    /// ordinary poll to fetch missing rows or prune contradicted ranks).
+    probe_claims: Vec<Option<DecodeProbeClaim>>,
     failure: Option<FetchFailure>,
     engine: EngineAnswer,
 }
@@ -4248,23 +4410,22 @@ impl OpenFetches {
     ) {
         let on_connection = group_key.connection_mode != ConnectionMode::Http;
         let mut to_fetch: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers.len());
-        let mut probe_only_workers: Vec<Arc<dyn Worker>> = Vec::new();
+        let mut claimed_probes: Vec<(Arc<dyn Worker>, DecodeProbeClaim)> = Vec::new();
         for worker in workers {
             let mut mode = monitor.sink.poll_mode(worker, now, interval);
             if mode != PollMode::Suppressed {
                 to_fetch.push(Arc::clone(worker));
-            } else if worker.worker_type() == &crate::worker::WorkerType::Decode
-                && monitor.take_unverified_width_probe(worker, now, interval, self.loop_id)
-            {
-                // Out-of-band width/capacity probe for a decode worker whose
-                // width is unverified or whose pushed rows lack KV capacity
-                // while its push stream stays fresh: grouped onto any shared
-                // engine fetch to prevent overlapping GetLoads RPCs, while
-                // keeping its outcome isolated from ordinary poll failure paths
-                // and counting as a Fallback fetch in poll decision metrics.
-                mode = PollMode::Fallback;
-                to_fetch.push(Arc::clone(worker));
-                probe_only_workers.push(Arc::clone(worker));
+            } else if worker.worker_type() == &crate::worker::WorkerType::Decode {
+                if let Some(claim) =
+                    monitor.take_decode_probe_claim(worker, now, interval, self.loop_id)
+                {
+                    // Out-of-band width/capacity probe (or backoff-governed
+                    // membership poll when known width/membership disagrees
+                    // with pushed rows) while the push stream stays fresh.
+                    mode = PollMode::Fallback;
+                    to_fetch.push(Arc::clone(worker));
+                    claimed_probes.push((Arc::clone(worker), claim));
+                }
             }
             monitor
                 .poll_counts
@@ -4274,9 +4435,14 @@ impl OpenFetches {
         // together so sibling pinned ranks share a single GetLoads RPC and one
         // `open.asked` entry while applying each member's requested handling.
         for members in polled_engines(&to_fetch) {
-            let probe_only: Vec<bool> = members
+            let probe_claims: Vec<Option<DecodeProbeClaim>> = members
                 .iter()
-                .map(|member| probe_only_workers.iter().any(|p| Arc::ptr_eq(p, member)))
+                .map(|member| {
+                    claimed_probes
+                        .iter()
+                        .find(|(p, _)| Arc::ptr_eq(p, member))
+                        .map(|&(_, claim)| claim)
+                })
                 .collect();
             self.asked.extend(members.first().cloned());
             let native_loads_memo = Arc::clone(&monitor.native_loads_memo);
@@ -4292,7 +4458,8 @@ impl OpenFetches {
                 .await;
                 OpenFetchOutcome {
                     asked_at: now,
-                    probe_only,
+                    completed_at: Instant::now(),
+                    probe_claims,
                     failure,
                     engine,
                 }
@@ -4472,27 +4639,83 @@ async fn poll_group<G: Generation>(
         let mut failed: Vec<Arc<dyn Worker>> = Vec::new();
         for OpenFetchOutcome {
             asked_at,
-            probe_only,
+            completed_at,
+            probe_claims,
             failure: failure_kind,
             engine,
         } in engines
         {
             let mut probe_members = Vec::new();
             let mut poll_members = Vec::new();
-            for (member, is_probe) in engine.into_iter().zip(probe_only) {
-                if is_probe {
-                    probe_members.push(member);
-                } else {
-                    poll_members.push(member);
+            let mut poll_claims: Vec<Option<u64>> = Vec::new();
+            for ((worker, response), claim) in engine.into_iter().zip(probe_claims) {
+                match claim {
+                    Some(DecodeProbeClaim {
+                        claim_id,
+                        full_poll: false,
+                    }) => probe_members.push((worker, response, Some(claim_id))),
+                    Some(DecodeProbeClaim {
+                        claim_id,
+                        full_poll: true,
+                    }) => {
+                        poll_members.push((worker, response));
+                        poll_claims.push(Some(claim_id));
+                    }
+                    None => {
+                        poll_members.push((worker, response));
+                        poll_claims.push(None);
+                    }
                 }
             }
             if !probe_members.is_empty() {
-                monitor.apply_width_probe_result(&probe_members, failure_kind, asked_at);
+                monitor.apply_width_probe_result_with_claims(
+                    &probe_members,
+                    failure_kind,
+                    asked_at,
+                    completed_at,
+                );
             }
             if poll_members.is_empty() {
                 continue;
             }
             let mut engine = poll_members;
+            // For backoff-governed full-poll claims, settle on Unsupported or
+            // schedule completion-time retry on failure / empty / partial
+            // response before `reconcile_engine` handles complete answers.
+            if poll_claims.iter().any(Option::is_some) {
+                let mut reports = monitor.pushed_reports.lock();
+                for ((worker, response), claim_id) in engine.iter().zip(&poll_claims) {
+                    let Some(claim_id) = *claim_id else {
+                        continue;
+                    };
+                    match response {
+                        None if failure_kind == Some(FetchFailure::Unsupported) => {
+                            WorkerMonitor::<G>::settle_width_probe_for_claim(
+                                &mut reports,
+                                worker,
+                                Some(claim_id),
+                            );
+                        }
+                        None => {
+                            WorkerMonitor::<G>::record_width_probe_failure(
+                                &mut reports,
+                                worker,
+                                completed_at,
+                                Some(claim_id),
+                            );
+                        }
+                        Some(load) if !load.lists_every_rank() => {
+                            WorkerMonitor::<G>::record_width_probe_failure(
+                                &mut reports,
+                                worker,
+                                completed_at,
+                                Some(claim_id),
+                            );
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
             // A fetch that failed is said to the sink for the workers it
             // was asked for, as at any tick: that word names workers and
             // lays nothing at a URL.
@@ -9230,6 +9453,233 @@ mod native_loads_tests {
             .0
             .clone();
         assert_eq!(post_lag.verified_dp_rank_count(), Some(1));
+
+        // Additional edge-case regressions:
+        // (A) Delayed push from a removed rank after an authoritative 1-rank
+        // poll must stay unverified and re-arm a full membership poll.
+        let rm_after_push = monitor
+            .load_state
+            .snapshot()
+            .report(remove_worker.url())
+            .expect("removed rank 1 delayed push")
+            .0
+            .clone();
+        assert_eq!(
+            rm_after_push.verified_dp_rank_count(),
+            None,
+            "delayed push from removed rank 1 must not certify width 2 against authoritative [0]"
+        );
+        let rm_claim = monitor
+            .take_decode_probe_claim(
+                &remove_worker,
+                t_rm_newer + Duration::from_secs(1),
+                probe_interval,
+                loop_a,
+            )
+            .expect("contradicting delayed push must re-arm membership recheck");
+        assert!(
+            rm_claim.full_poll,
+            "contradicting delayed push must trigger full membership poll"
+        );
+
+        // (B) Aged heartbeat with positive capacity (100k) predating a newer
+        // probe (200k) must preserve 200k so 60% usage bills 120,000 tokens.
+        let pos_hb_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-aged-pos-hb:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 1)
+                .build(),
+        );
+        pos_hb_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&pos_hb_worker)).unwrap();
+        let t_ph0 = after_lag + Duration::from_secs(2);
+        let mut ph_core = PushedRecord::requests(1, 0);
+        ph_core.snapshot.token_usage = 0.60;
+        monitor.apply_pushed_load(&pos_hb_worker, 0, &ph_core, t_ph0);
+        let ph_claim = monitor
+            .take_decode_probe_claim(&pos_hb_worker, t_ph0, probe_interval, loop_a)
+            .expect("claim probe for aged positive heartbeat test");
+        monitor.apply_width_probe_result_with_claims(
+            &[(
+                Arc::clone(&pos_hb_worker),
+                Some(WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        max_total_num_tokens: 200_000,
+                        token_usage: 0.10,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                Some(ph_claim.claim_id),
+            )],
+            None,
+            t_ph0,
+            t_ph0,
+        );
+        let mut aged_pos_hb = PushedRecord::requests(1, 0).total_tokens(100_000);
+        aged_pos_hb.snapshot.token_usage = 0.60;
+        aged_pos_hb.age = Duration::from_secs(1);
+        monitor.apply_pushed_load(
+            &pos_hb_worker,
+            0,
+            &aged_pos_hb,
+            t_ph0 + Duration::from_millis(5),
+        );
+        monitor.flush_pushed();
+        let ph_after = monitor
+            .load_state
+            .snapshot()
+            .report(pos_hb_worker.url())
+            .expect("aged positive hb flushed")
+            .0
+            .clone();
+        assert_eq!(
+            ph_after.total_active_kv_tokens(),
+            Some(120_000),
+            "aged 100k heartbeat must not override newer 200k probe capacity"
+        );
+
+        // (C) Ordinary poll carrying positive capacity that loses to a newer
+        // explicit-zero heartbeat (in `ranks.newer`) must record a conflict
+        // and re-arm the probe instead of settling.
+        let newer_zero_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-newer-zero-poll:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 1)
+                .build(),
+        );
+        newer_zero_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&newer_zero_worker)).unwrap();
+        let t_nz_poll = t_ph0 + Duration::from_secs(2);
+        let t_nz_push = t_nz_poll + PUSHED_ONE_WAY_MARGIN + Duration::from_millis(50);
+        let zero_hb = PushedRecord::requests(1, 0).total_tokens(0);
+        monitor.apply_pushed_load(&newer_zero_worker, 0, &zero_hb, t_nz_push);
+        let mut older_pos_poll = vec![(
+            Arc::clone(&newer_zero_worker),
+            Some(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.25,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )];
+        monitor.reconcile_engine(&mut older_pos_poll, t_nz_poll);
+        let mut nz_core = PushedRecord::requests(1, 0);
+        nz_core.snapshot.token_usage = 0.50;
+        let t_nz_core = t_nz_push + Duration::from_secs(5);
+        monitor.apply_pushed_load(&newer_zero_worker, 0, &nz_core, t_nz_core);
+        assert!(
+            monitor
+                .take_decode_probe_claim(&newer_zero_worker, t_nz_core, probe_interval, loop_a)
+                .is_some(),
+            "older positive poll conflicting with newer explicit-zero push must re-arm probe"
+        );
+
+        // (D) Partial probe on 2-rank decode worker with only rank 0 pushing
+        // stays actionable for `full_poll` recovery, starts retry delay from
+        // `completed_at`, and rejects completions from superseded `claim_id`s.
+        let claim_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-claim-backoff:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        claim_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&claim_worker)).unwrap();
+        let t_cl0 = t_nz_core + Duration::from_secs(5);
+        let mut cl_r0 = PushedRecord::requests(1, 0);
+        cl_r0.snapshot.token_usage = 0.25;
+        monitor.apply_pushed_load(&claim_worker, 0, &cl_r0, t_cl0);
+        let c1 = monitor
+            .take_decode_probe_claim(&claim_worker, t_cl0, Duration::from_secs(1), loop_a)
+            .expect("initial probe claim");
+        assert!(!c1.full_poll);
+        // Simulate 3s RPC timeout: completion at t_cl0 + 3s must schedule
+        // retry at t_cl0 + 4s (not expired t_cl0 + 1s).
+        let t_cl_done = t_cl0 + Duration::from_secs(3);
+        monitor.apply_width_probe_result_with_claims(
+            &[(Arc::clone(&claim_worker), None, Some(c1.claim_id))],
+            Some(FetchFailure::Deadline),
+            t_cl0,
+            t_cl_done,
+        );
+        assert!(
+            monitor
+                .take_decode_probe_claim(&claim_worker, t_cl_done, Duration::from_secs(1), loop_a)
+                .is_none(),
+            "retry delay must start at completion time, not request start time"
+        );
+        let c2 = monitor
+            .take_decode_probe_claim(
+                &claim_worker,
+                t_cl_done + Duration::from_secs(1),
+                Duration::from_secs(1),
+                loop_a,
+            )
+            .expect("retry eligible after 1s past completion");
+        // Partial probe learns width 2 + rank 0 capacity while only rank 0 pushes.
+        let t_cl_partial = t_cl_done + Duration::from_secs(1);
+        monitor.apply_width_probe_result_with_claims(
+            &[(
+                Arc::clone(&claim_worker),
+                Some(WorkerLoadResponse {
+                    dp_rank_count: 2,
+                    loads: vec![SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        max_total_num_tokens: 200_000,
+                        token_usage: 0.25,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                Some(c2.claim_id),
+            )],
+            None,
+            t_cl_partial,
+            t_cl_partial,
+        );
+        let c3 = monitor
+            .take_decode_probe_claim(
+                &claim_worker,
+                t_cl_partial + Duration::from_secs(2),
+                Duration::from_secs(1),
+                loop_a,
+            )
+            .expect("partial probe must stay actionable while rank 1 is missing");
+        assert!(
+            c3.full_poll,
+            "known width 2 with only 1 pushed rank must request full poll"
+        );
+        // Superseded claim `c2` returning `Unsupported` must NOT settle `c3`.
+        monitor.apply_width_probe_result_with_claims(
+            &[(Arc::clone(&claim_worker), None, Some(c2.claim_id))],
+            Some(FetchFailure::Unsupported),
+            t_cl_partial,
+            t_cl_partial + Duration::from_secs(2),
+        );
+        assert!(
+            matches!(
+                monitor
+                    .pushed_reports
+                    .lock()
+                    .get(claim_worker.url())
+                    .expect("claim worker file")
+                    .width_probe,
+                WidthProbeState::InFlight { claim_id, .. } if claim_id == c3.claim_id
+            ),
+            "superseded claim completion must not settle active claim"
+        );
 
         monitor.stop().await;
         assert!(

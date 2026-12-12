@@ -12,9 +12,6 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-msgspec = pytest.importorskip("msgspec")
-pytest.importorskip("zmq")
-
 _ROOT = Path(__file__).parents[1] / "smg_grpc_servicer" / "sglang"
 
 
@@ -28,6 +25,8 @@ def _load(monkeypatch, name, filename):
 
 @pytest.fixture
 def manager_mod(monkeypatch):
+    pytest.importorskip("msgspec")
+    pytest.importorskip("zmq")
     # Importing SGLang itself loads the engine runtime's dependencies. These unused
     # imports are the only stand-ins; no request-manager behavior is mocked.
     symbols = {
@@ -392,10 +391,13 @@ def test_proto_converter_refuses_malformed_selected_rows(servicer, values, ids):
 
 @pytest.fixture
 def wire(monkeypatch):
+    pytest.importorskip("msgspec")
+    pytest.importorskip("zmq")
     return _load(monkeypatch, "_selected_scores_wire", "zmq_msgpack.py")
 
 
 def test_slim_wire_appends_prefill_score_columns_and_accepts_older_senders(wire):
+    msgspec = pytest.importorskip("msgspec")
     slim = wire.BatchTokenIDSlimOutput.from_full(_output(values=[[-0.5, -30.0]]))
     encoded = msgspec.msgpack.encode(slim)
     array = msgspec.msgpack.decode(encoded)

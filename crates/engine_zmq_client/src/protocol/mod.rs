@@ -39,6 +39,10 @@ pub struct EngineLoad {
     pub num_waiting: u64,
     /// KV-cache usage ratio (`1.0` == 100%).
     pub kv_cache_usage: f64,
+    /// Non-evictable active KV usage ratio when known separately from
+    /// `kv_cache_usage` (for example `Some(0.0)` once final completion confirms
+    /// the rank has zero active requests while prefix-cache pages remain).
+    pub active_kv_usage: Option<f64>,
     /// Prompt plus committed output tokens held by this rank, when reported.
     pub num_resident_tokens: Option<u64>,
     /// Prompt tokens still to compute, excluding cached prefixes, when reported.

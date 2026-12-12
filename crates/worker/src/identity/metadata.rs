@@ -88,6 +88,10 @@ pub struct WorkerMetadata {
     /// model for it on every request, so nothing on a request path looks a
     /// label up.
     pub running_window: Option<u16>,
+    /// Shared SGLang attention-DP group width (`attn_dp_size` /
+    /// `enable_dp_attention`), resolved once at construction so decode
+    /// `least_load` never hashes `spec.labels` on the request hot path.
+    pub attention_dp_width: Option<u32>,
 }
 
 /// A worker's constrained-decoding labels as the routers read them, parsed
@@ -173,10 +177,15 @@ impl WorkerMetadata {
     /// or when legacy `enable_dp_attention=true` carries `dp_size > 1`,
     /// `Some(0)` when legacy `enable_dp_attention=true` has no `dp_size` (so
     /// all schedulers in an unpinned report share one group), or `None` for
-    /// plain DP.
+    /// plain DP. Resolved once at construction ([`Self::resolve_attention_dp_width`]).
+    #[inline]
     pub fn attention_dp_width(&self) -> Option<u32> {
-        if let Some(width) = self
-            .spec
+        self.attention_dp_width
+    }
+
+    /// Resolves [`Self::attention_dp_width`] once from `spec` at construction.
+    pub fn resolve_attention_dp_width(spec: &WorkerSpec) -> Option<u32> {
+        if let Some(width) = spec
             .labels
             .get("attn_dp_size")
             .and_then(|value| value.parse::<u32>().ok())
@@ -184,15 +193,13 @@ impl WorkerMetadata {
         {
             return Some(width);
         }
-        if self
-            .spec
+        if spec
             .labels
             .get("enable_dp_attention")
             .is_some_and(|value| value == "true")
         {
             return Some(
-                self.spec
-                    .dp_size
+                spec.dp_size
                     .and_then(|size| u32::try_from(size).ok())
                     .filter(|&size| size > 1)
                     .unwrap_or(0),

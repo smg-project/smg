@@ -823,6 +823,20 @@ async fn streams_chunks_then_a_cumulative_complete() {
     assert_eq!(done.completion_tokens, 2);
     assert!(stream.message().bounded().await.unwrap().is_none());
     assert_eq!(h.server.active_requests(), 0);
+
+    // Final completion clears active KV occupancy even though the engine's
+    // last snapshot retained prefix-cache `kv_cache_usage = 0.25`.
+    let idle_loads = h
+        .client
+        .get_loads(vllm::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(idle_loads.loads.len(), 1);
+    assert_eq!(idle_loads.loads[0].num_running_reqs, 0);
+    assert_eq!(idle_loads.loads[0].num_waiting_reqs, 0);
+    assert_eq!(idle_loads.loads[0].num_used_tokens, 0);
+    assert!((idle_loads.loads[0].token_usage - 0.0).abs() < 1e-9);
 }
 
 /// A non-streaming request gets the terminal `Complete` only, as from the

@@ -223,6 +223,7 @@ impl EngineProtocol for TokenSpeedProtocol {
             num_running: batch.num_running,
             num_waiting: batch.num_waiting,
             kv_cache_usage: batch.kv_active_pages as f64 / batch.kv_total_pages as f64,
+            active_kv_usage: None,
             num_resident_tokens: batch.num_resident_tokens,
             num_waiting_uncached_tokens: batch.num_waiting_uncached_tokens,
         });

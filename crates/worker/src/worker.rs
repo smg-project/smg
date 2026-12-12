@@ -2197,10 +2197,19 @@ impl WorkerLoadResponse {
 
     /// Number of independently serving DP ranks verified by this report, or
     /// `None` when rank coverage is unverified (`dp_rank_count_unverified`),
-    /// incomplete (`!lists_every_rank()`), a nested-gateway fleet rollup
-    /// (`!ranks_are_dp_ranks()`), or contains duplicate `dp_rank` IDs.
+    /// `dp_rank_count` is non-positive (omitted/unknown), row count does not
+    /// exactly match `dp_rank_count`, the report is a nested-gateway fleet
+    /// rollup (`!ranks_are_dp_ranks()`), or it contains duplicate `dp_rank` IDs.
     pub fn verified_dp_rank_count(&self) -> Option<u32> {
-        if self.dp_rank_count_unverified || !self.lists_every_rank() || !self.ranks_are_dp_ranks() {
+        if self.dp_rank_count_unverified
+            || self.dp_rank_count <= 0
+            || !self.lists_every_rank()
+            || !self.ranks_are_dp_ranks()
+        {
+            return None;
+        }
+        let expected = usize::try_from(self.dp_rank_count).ok()?;
+        if self.loads.len() != expected {
             return None;
         }
         // O(N) fast-path for sorted rank lists (the common poll/push order);
@@ -2226,6 +2235,7 @@ impl WorkerLoadResponse {
     /// [`Self::rank_kv_capacities`] (preserving capacities already known for
     /// omitted ranks and updating any overlapping ranks). Returns `true` when
     /// `rank_kv_capacities` changed.
+    #[cfg(feature = "runtime")]
     pub(crate) fn merge_rank_kv_capacities(
         &mut self,
         entries: impl IntoIterator<Item = (i32, i32)>,
@@ -2263,6 +2273,7 @@ impl WorkerLoadResponse {
     /// explicit zero, when a complete authoritative response omits the rank, or
     /// when a rank is overwritten/dropped by a poll). Returns `true` if an
     /// entry was removed.
+    #[cfg(feature = "runtime")]
     pub(crate) fn remove_rank_kv_capacity(&mut self, dp_rank: i32) -> bool {
         let Some(existing) = self.rank_kv_capacities.as_deref() else {
             return false;
@@ -3468,7 +3479,28 @@ mod debug_tests {
             loads: vec![sglang_busy.clone()],
             ..Default::default()
         };
+        assert_eq!(partial.verified_dp_rank_count(), None);
         assert_eq!(partial.total_active_kv_tokens(), None);
+
+        // Omitted HTTP `dp_rank_count` (0) and extra rows exceeding
+        // `dp_rank_count` must never self-certify as verified widths.
+        let omitted_width = WorkerLoadResponse {
+            dp_rank_count: 0,
+            loads: vec![sglang_busy.clone()],
+            ..Default::default()
+        };
+        assert_eq!(omitted_width.verified_dp_rank_count(), None);
+        assert_eq!(omitted_width.total_active_kv_tokens(), None);
+
+        let mut rank1_extra = sglang_busy.clone();
+        rank1_extra.dp_rank = 1;
+        let extra_rows = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![sglang_busy.clone(), rank1_extra],
+            ..Default::default()
+        };
+        assert_eq!(extra_rows.verified_dp_rank_count(), None);
+        assert_eq!(extra_rows.total_active_kv_tokens(), None);
 
         let mut fleet_rank = sglang_busy.clone();
         fleet_rank.worker = Some("http://decode-1:8000".to_string());
