@@ -1396,30 +1396,20 @@ pub(crate) fn key(decision: &Decision, lease: &Lease) -> Option<Key> {
     })
 }
 
-/// What stands under one lock of an engine, by the key of each one's
-/// request: the parts that stand booked, and what the limits charged the
-/// requests that are out under a limit of tokens. Maps of their own, so a
-/// booking holds no byte of a charge: a document that states no limit of
-/// tokens keeps its bookings as it did.
+/// One lock protects bookings and token charges by request key. Separate maps
+/// keep charge data out of bookings when no token limit applies.
 #[derive(Debug, Default)]
 struct Standing {
     booked: FxHashMap<Key, Booking>,
     charged: FxHashMap<Key, Charged>,
-    /// The words of the pairs whose decode still stands chosen: nothing
-    /// was issued for that side yet ([`Admitted::stands_chosen`]). The
-    /// prefill's last word takes a word here, and leaves the word of a
-    /// pair whose decode went ([`Admitted::never_went`]).
+    /// A chosen decode awaits issue ([`Admitted::stands_chosen`]). The prefill's end or
+    /// release drops the pair's charge only while it is here ([`Admitted::never_went`]).
     chosen: FxHashMap<Key, Charged>,
-    /// The words of the pairs whose decode a decode call issued, until
-    /// the pair's next word ([`Admitted::asked`]). The call may take no
-    /// decode: its release of the side then puts the word back with the
-    /// chosen ones ([`Admitted::decode_given_up`]). Every other word of
-    /// the pair ends that wait.
+    /// A call may give up the decode it issued ([`Admitted::asked`]). [`Admitted::decode_given_up`]
+    /// restores the charge to `chosen` only if the pair's next event releases that side alone.
     asked: FxHashMap<Key, Charged>,
-    /// What a controller keeps of the leases whose requests an arrival may
-    /// put out, by each lease's number ([`Admitted::keep_out`]). A map of
-    /// its own, as the others are: a document whose admissions state no
-    /// such right keeps none.
+    /// The controller tracks leases by number for requests an arrival may evict
+    /// ([`Admitted::keep_out`]). Without that right the map stays empty.
     #[cfg(feature = "controller")]
     outs: FxHashMap<u64, OfLease>,
 }
@@ -1444,19 +1434,10 @@ impl Standing {
         }
     }
 
-    /// The booking kept under `key`, as the entry that can take it out:
-    /// one find serves the word that reads the record and ends it
-    /// ([`Admitted::unbook`], [`Admitted::left`]). `None` where the key
-    /// keeps none.
-    ///
-    /// A map that keeps no booking is asked for no entry. The entry of a
-    /// key that the map does not hold reserves room for it, and a map
-    /// that never kept a booking has none: the test keeps a word that
-    /// ends nothing from that allocation. Under a map that keeps
-    /// bookings such an entry may grow the map as the next booking would
-    /// have: a word that finds no record there is a release behind its
-    /// dispatch, a second end of one pool, or a word of a lease that
-    /// keeps none ([`Admitted::unbook`]).
+    /// One lookup lets [`Admitted::unbook`] and [`Admitted::left`] read and remove a booking.
+    /// Skip empty maps because a vacant entry can allocate even on the first miss.
+    /// A miss in a nonempty map may grow it as the next booking would. Expect misses
+    /// on release after dispatch, a second end of the same pool, or a lease with no booking.
     #[inline(always)]
     fn record_of(&mut self, key: Key) -> Option<OccupiedEntry<'_, Key, Booking>> {
         if self.booked.is_empty() {
