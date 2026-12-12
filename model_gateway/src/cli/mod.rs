@@ -6,10 +6,11 @@ mod spec;
 pub(crate) mod url_port;
 pub(crate) mod value;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{io, path::PathBuf, process::ExitCode};
 
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use openai_protocol::worker::{MmProcessingMode, TransportMode};
+use smg_grand_central::document::{FilterSpec, PickSpec, PolicySpec, ScoreSpec};
 use tracing_subscriber::fmt::{format::Writer, writer::BoxMakeWriter};
 
 use self::{
@@ -825,16 +826,12 @@ struct RoutingArgs {
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     print_policy_spec: bool,
 
-    /// Check the file of --policy-spec as a start of this command line
-    /// checks it, say the result in one line, and exit. The whole line is
-    /// read as a start reads it, since a spec's checks read it too: the
-    /// priority scheduler's flags, the tenant header's and the overload
-    /// thresholds. A spec that a start would take is one line on stdout and
-    /// exit 0. One that a start would refuse is the start's own error line
-    /// on stderr and exit 1. A warning that a start logs while it checks
-    /// the spec is a WARNING row on stderr, and changes no exit. Nothing is
-    /// started: no listener, no worker and no dial of a controller. Needs
-    /// --policy-spec, and is refused beside --print-policy-spec
+    /// Check --policy-spec as startup would, including the priority scheduler,
+    /// tenant header and overload settings. A pass lists each profile's stages
+    /// and built-in picker settings on stdout and exits 0. A refusal prints the
+    /// startup error to stderr and exits 1. WARNING rows on stderr leave the
+    /// exit code unchanged. Starts no listener, worker or controller connection.
+    /// Requires --policy-spec and conflicts with --print-policy-spec
     #[arg(
         long,
         default_value_t = false,
@@ -2226,7 +2223,7 @@ fn serve(
 /// A host may exit as soon as the document is printed. Success requires
 /// both a flushed document and a passing check.
 pub(super) fn print_policy_spec(answer: &PolicySpecPrint) -> bool {
-    use std::io::{self, Write as _};
+    use std::io::Write as _;
 
     if let Err(error) = answer.write_document(io::stdout().lock()) {
         let _ = writeln!(
@@ -2242,38 +2239,50 @@ pub(super) fn print_policy_spec(answer: &PolicySpecPrint) -> bool {
     true
 }
 
-/// Check a supplied document as a start does ([`server::policy_spec_checked`]).
-/// A pass goes to stdout, warnings to stderr, and a refusal returns the start's error.
-#[expect(clippy::print_stdout, reason = "the answer of --check-policy-spec")]
 pub(super) fn check_policy_spec(
     config: &ServerConfig,
     extensions: Extensions,
 ) -> Result<(), String> {
     let router = &config.router_config;
     ConfigValidator::validate_policy_document(router).map_err(|refusal| refusal.to_string())?;
-    if router.policy_spec.is_none() {
-        return Err(ConfigError::MissingRequired {
-            field: "policy_spec".to_owned(),
-        }
-        .to_string());
-    }
-    let rows = warning_rows(BoxMakeWriter::new(std::io::stderr));
+    let Some(document) = &router.policy_spec else {
+        let field = "policy_spec".to_owned();
+        return Err(ConfigError::MissingRequired { field }.to_string());
+    };
+    let rows = warning_rows(BoxMakeWriter::new(io::stderr));
     let _rows_until_the_answer = tracing::subscriber::set_default(rows);
     server::policy_spec_checked(config, extensions)?;
     let file = router.policy_spec_path.as_deref().unwrap_or("(inline)");
-    println!("Grand Central: the policy spec {file} passes this gateway's checks");
-    Ok(())
+    match write_policy_check(io::stdout().lock(), file, document) {
+        // A reader may stop at the original pass line.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(|error| format!("failed to write policy spec check: {error}")),
+    }
 }
 
-/// The subscriber of `--check-policy-spec`'s own run. No logger is up at the
-/// check, so this one writes to `out` each warning that a start logs while
-/// it checks the spec: an event at the warning level or above. A warning is
-/// one row in the shape of the command line's own warnings: the word
-/// `WARNING:`, then the event's message and its fields as a line of a
-/// start's text log ends, `message name=value`. The fields are written by
-/// that log's own format ([`TextFields`]), which spells out a line break,
-/// so a warning stays one row. The word stands where the format writes its
-/// clock, so a row holds no time. It holds no level, source or colour.
+fn write_policy_check(mut out: impl io::Write, file: &str, spec: &PolicySpec) -> io::Result<()> {
+    writeln!(
+        out,
+        "Grand Central: the policy spec {file} passes this gateway's checks"
+    )?;
+    writeln!(out, "Grand Central: stages named by each profile")?;
+    for (name, profile) in &spec.profiles {
+        let filters: Vec<_> = profile.filter.iter().map(FilterSpec::name).collect();
+        let scores: Vec<_> = profile.score.iter().map(ScoreSpec::name).collect();
+        let pick = match &profile.pick {
+            pick @ PickSpec::Params(_) => serde_json::to_string(pick)?,
+            pick => format!("{:?}", pick.name()),
+        };
+        writeln!(
+            out,
+            "- {name:?}: filter={filters:?} score={scores:?} pick={pick}"
+        )?;
+    }
+    out.flush()
+}
+
+/// The check runs before logging starts. Use startup's `TextFields` to escape line breaks
+/// so each warning or error fits one WARNING row without a clock, level, source or colour.
 fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
     let word: fn(&mut Writer<'_>) -> std::fmt::Result = |row| row.write_str("WARNING:");
     tracing_subscriber::fmt()
@@ -2290,11 +2299,8 @@ fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
 /// `spec` skips gateway setup. `--print-policy-spec` reads no secrets and
 /// writes only the document to stdout or its refusal to stderr.
 ///
-/// `--check-policy-spec` is answered behind the secrets' sources and ahead
-/// of the banner. The configuration is built as a start builds it, which
-/// reads the spec's file, and the spec is checked as a start checks it
-/// ([`check_policy_spec`]). A refusal is the error return, so its line is a
-/// start's own. The configuration's build runs ahead of the warnings' rows.
+/// `--check-policy-spec` builds the startup configuration, including secrets and the file,
+/// before capturing warnings. It returns startup errors before the banner.
 #[expect(clippy::print_stdout, reason = "the answer of the version flags")]
 pub(super) fn main_from_args(
     extensions: Extensions,
@@ -2455,15 +2461,9 @@ mod tests {
 
     fn policy_file(
         name: &str,
-    ) -> Result<
-        (
-            tempfile::NamedTempFile,
-            smg_grand_central::document::PolicySpec,
-        ),
-        Box<dyn std::error::Error>,
-    > {
+    ) -> Result<(tempfile::NamedTempFile, PolicySpec), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
-        let document = smg_grand_central::document::PolicySpec::preset(name)?;
+        let document = PolicySpec::preset(name)?;
         serde_yaml::to_writer(file.as_file(), &document)?;
         Ok((file, document))
     }
