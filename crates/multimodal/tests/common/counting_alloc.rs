@@ -8,6 +8,7 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    marker::PhantomData,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -54,12 +55,13 @@ thread_local! {
 /// of exactly its size made on the thread that made it: through `alloc`, through
 /// `alloc_zeroed` (whose default form calls `alloc`, as `vec![0u8; n]` does) and a
 /// `realloc` to that size. Dropping it, also while a panic unwinds, ends the refusal.
-pub struct Refusal(());
+/// It is neither `Send` nor `Sync`, so it drops on the thread whose refusal it set.
+pub struct Refusal(PhantomData<*const ()>);
 
 /// Refuses requests of `size` bytes on the calling thread until the guard drops.
 pub fn refuse(size: usize) -> Refusal {
     REFUSED.set(size);
-    Refusal(())
+    Refusal(PhantomData)
 }
 
 impl Drop for Refusal {
@@ -69,14 +71,15 @@ impl Drop for Refusal {
 }
 
 /// While it lives, the sizes of the calling thread's requests of [`LARGE`] bytes or
-/// more are kept; [`recorded`] reads them.
-pub struct Recording(());
+/// more are kept; [`recorded`] reads them. It is neither `Send` nor `Sync`, so it
+/// drops on the thread it records.
+pub struct Recording(PhantomData<*const ()>);
 
 /// Starts keeping the calling thread's large request sizes, from none.
 pub fn record() -> Recording {
     RECORDED.set(([0; 32], 0));
     RECORDING.set(true);
-    Recording(())
+    Recording(PhantomData)
 }
 
 impl Drop for Recording {
