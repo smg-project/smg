@@ -53,6 +53,7 @@ use crate::{
         framework::{
             admission::{
                 booked::{Booked, Key, Left, Under},
+                put_out::Carried,
                 Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST,
             },
             limits::Charged,
@@ -712,7 +713,8 @@ fn by_level(
 /// is judged by its band's own ceiling at the level the entries' reserves give it, the highest
 /// where none reserves. A request whose booked part weighs on a load limit
 /// ([`LoadLimits::prices_sends`]) is offered under its own seed to the list of requests an arrival
-/// may put out ([`put_out::offer`]); see there for which ones it lists.
+/// may put out ([`put_out::offer`]); see there for which ones it lists, its own entry's
+/// `preemptible` among them.
 #[cold]
 #[inline(never)]
 fn under_right(
@@ -726,9 +728,21 @@ fn under_right(
     let level = load_limits.hold().entries.level_of(band);
     let judged = by_level(load_limits, part, pools, keeps, level);
     if judged.0 && load_limits.prices_sends() {
-        put_out::offer(load_limits, part, pools, band, facts.seed);
+        put_out::offer(load_limits, part, pools, band, unheld(facts));
     }
     judged
+}
+
+/// What the listing of a request that passed with no ticket keeps for a
+/// put-back ([`put_out::offer`]): its seed, no wait, the count of held
+/// blocks that its call stated, and no ticket's document.
+const fn unheld(facts: &RequestFacts<'_>) -> Carried {
+    Carried {
+        seed: facts.seed,
+        waited: Duration::ZERO,
+        held_blocks: facts.held_blocks,
+        under: None,
+    }
 }
 
 /// The step's answer to a request that passes: `booked` is the part that
@@ -970,7 +984,7 @@ fn offered(
     facts: &RequestFacts<'_>,
 ) {
     if stated.is_none() && load_limits.prices_sends() {
-        put_out::offer(load_limits, part, pools, facts.priority, facts.seed);
+        put_out::offer(load_limits, part, pools, facts.priority, unheld(facts));
     }
 }
 

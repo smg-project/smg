@@ -509,14 +509,20 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - An admission that states no threshold writes that row only where its name counted one under an earlier spec.
 
-- `smg_policy_admission_preempted_total{admission,band,by_band}` counts the placed requests that an arrival put out, ahead of their first data frame.
+- `smg_policy_admission_preempted_total{admission,band,by_band}` counts the placed requests that an arrival put out, ahead of their first byte or behind it.
   `band` is the band of the request put out, and `by_band` the band of the arrival.
+
+- A request that an arrival put out counts once, whether it is put back in its queue or ends.
+  No label tells the two apart, so a counted request may never have been refused.
 
 - An admission writes it under a queue that says `can_preempt`, at zero too, for each pair of the four named bands that the queue allows.
   A pair with a band outside the four is written where it counted a request.
 
 - An arrival that looked and put nobody out counts nothing.
   The two counters above do not move for a request put out: its first answer was `passed` or `held`.
+
+- The ticket of a request that is put back counts its end in `smg_policy_admission_tickets_total`, as any ticket.
+  One that its host never took counts no end.
 
 - Under a controller the request's own gateway puts it out, so the count is written at the end of the lease that the controller named.
   That end is a release as abandoned, or an end as cancelled that states no time to a first token.
@@ -541,6 +547,8 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - `smg_policy_admission_held{admission}` is the tickets that wait now: the count that the scheduler's cap bounds, or two such counts in a gateway under a controller, as below.
   A ticket whose turn came is not in it, taken up or not.
+
+- The ticket of a request that is put back counts in `smg_policy_admission_held`, over the scheduler's cap too.
 
 - The histogram `smg_policy_admission_wait_seconds{admission}` holds one wait a ticket, from its issue to the instant its waiting ended.
   Its count equals the sum of the admission's ticket rows.

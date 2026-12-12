@@ -61,7 +61,7 @@ use super::{
     Admitted, Engine, LoadLimitRule, LoadLimits, Part, Sums, POOLS, UNLISTED, WAITS,
 };
 use crate::{
-    document::spec::QueueOrder,
+    document::spec::{QueueOrder, QueuePreemptible},
     engine::{decision::Decision, decision_engine::HeldDecision, view::Phase},
     stages::cost_terms::Coefficients,
     tracking::lease::{Lease, Outcome, Side, TransportClass},
@@ -145,6 +145,8 @@ pub(crate) struct BandEntries {
     /// (`can_preempt`), a bit an entry in the document's order
     /// ([`Self::putting_out`]).
     rights: u8,
+    /// Each entry's `preemptible` where a put-out reaches it, else `never`.
+    reaches: [QueuePreemptible; Self::MOST],
     /// Whether an entry reserves a share or states that right
     /// ([`Self::banded`]): one byte, so the request that reads it behind a
     /// closed latch reads no second word.
@@ -211,6 +213,7 @@ impl BandEntries {
         factors: [1.0; Self::LEVELS],
         chosen: 0,
         rights: 0,
+        reaches: [QueuePreemptible::Never; Self::MOST],
         banded: false,
         apart: false,
         queues: 0,
@@ -461,13 +464,16 @@ impl BandEntries {
         })
     }
 
-    /// These entries with their rights: `rights` says of each entry, in
-    /// the document's order, whether it may put a placed request of a
-    /// lower band out (`can_preempt`).
-    pub(crate) fn putting_out(mut self, rights: impl IntoIterator<Item = bool>) -> Self {
-        let listed = rights.into_iter().take(usize::from(self.listed));
-        for (index, right) in listed.enumerate() {
+    /// These entries with each one's words of a put-out, in the document's
+    /// order: its `can_preempt` over lower bands, and its own `preemptible`.
+    pub(crate) fn putting_out(
+        mut self,
+        words: impl IntoIterator<Item = (bool, QueuePreemptible)>,
+    ) -> Self {
+        let listed = words.into_iter().take(usize::from(self.listed));
+        for ((index, (right, reach)), kept) in listed.enumerate().zip(&mut self.reaches) {
             self.rights |= u8::from(right) << index;
+            *kept = reach;
         }
         self.banded |= self.rights != 0;
         self.apart |= self.rights != 0;
@@ -491,15 +497,18 @@ impl BandEntries {
         (self.rights & (1 << index) != 0).then_some(entry.bands.0)
     }
 
-    /// The entries' bands, the lowest entry first, and how many they are:
-    /// the order a list of placed requests keeps its classes in. No band
-    /// stands in two entries, so the entries stand apart by their lowest
-    /// band.
-    pub(crate) fn ranges(&self) -> ([(i32, i32); Self::MOST], usize) {
+    /// The entries' bands, each with how far a put-out reaches into its
+    /// requests, the lowest entry first, and how many they are: the order
+    /// a list of placed requests keeps its classes in. No band stands in
+    /// two entries, so the entries stand apart by their lowest band.
+    pub(crate) fn ranges(&self) -> ([(i32, i32, QueuePreemptible); Self::MOST], usize) {
         let listed = usize::from(self.listed);
-        let mut ranges = self.entries.map(|entry| entry.bands);
+        let mut reach = self.reaches.into_iter();
+        let with_reach =
+            |BandTerms { bands, .. }| (bands.0, bands.1, reach.next().unwrap_or_default());
+        let mut ranges = self.entries.map(with_reach);
         if let Some(stated) = ranges.get_mut(..listed) {
-            stated.sort_unstable_by_key(|&(lowest, _)| lowest);
+            stated.sort_unstable_by_key(|&(lowest, _, _)| lowest);
         }
         (ranges, listed)
     }
@@ -1898,6 +1907,17 @@ impl Admitted {
     fn untrued(&self, charged: Charged, now: impl FnOnce() -> u64) {
         let (limits, _) = self.trued_at(charged.admission());
         limits::untrued(limits, charged, now);
+    }
+
+    /// The tokens that the charge of the single request `held` lends was
+    /// charged as cached: `None` for a request that no limit of tokens
+    /// charged. The word stays for its lease's end. Cold: only a put-out asks.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn kept_cached(&self, held: &HeldDecision<'_>) -> Option<u32> {
+        let key = key(held.decision, held.lease)?;
+        let kept = self.bookings.of(key).lock();
+        kept.charged.get(&key).map(Charged::cached)
     }
 
     /// The limits' part of a lease's end: a side of the request `held`
