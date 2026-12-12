@@ -42,8 +42,11 @@ thread_local! {
     /// [`Refusal`] lives, 0 for none.
     static REFUSED: Cell<usize> = const { Cell::new(0) };
 
-    /// The sizes of the calling thread's requests of [`LARGE`] bytes or more since a
-    /// [`Recording`] began (the first 32 of them), and how many there were.
+    /// Whether a [`Recording`] lives on the calling thread.
+    static RECORDING: Cell<bool> = const { Cell::new(false) };
+
+    /// The sizes of the calling thread's requests of [`LARGE`] bytes or more while a
+    /// [`Recording`] lived (the first 32 of them), and how many there were.
     static RECORDED: Cell<([usize; 32], usize)> = const { Cell::new(([0; 32], 0)) };
 }
 
@@ -66,27 +69,33 @@ impl Drop for Refusal {
 }
 
 /// While it lives, the sizes of the calling thread's requests of [`LARGE`] bytes or
-/// more are kept; [`Recording::sizes`] reads them.
+/// more are kept; [`recorded`] reads them.
 pub struct Recording(());
 
-/// Starts keeping the calling thread's large request sizes.
+/// Starts keeping the calling thread's large request sizes, from none.
 pub fn record() -> Recording {
     RECORDED.set(([0; 32], 0));
+    RECORDING.set(true);
     Recording(())
 }
 
-impl Recording {
-    /// The sizes kept so far (the first 32), and how many requests there were.
-    pub fn sizes(&self) -> (Vec<usize>, usize) {
-        let (sizes, seen) = RECORDED.get();
-        (sizes[..seen.min(32)].to_vec(), seen)
+impl Drop for Recording {
+    fn drop(&mut self) {
+        RECORDING.set(false);
     }
+}
+
+/// The large request sizes the calling thread's last [`Recording`] kept (the first 32),
+/// and how many such requests there were.
+pub fn recorded() -> (Vec<usize>, usize) {
+    let (sizes, seen) = RECORDED.get();
+    (sizes[..seen.min(32)].to_vec(), seen)
 }
 
 /// Whether the calling thread refuses a request of `size` bytes now; a large one is
 /// kept while a [`Recording`] lives. A thread being torn down refuses nothing.
 fn refused(size: usize) -> bool {
-    if size >= LARGE {
+    if size >= LARGE && RECORDING.try_with(Cell::get).unwrap_or(false) {
         let _ = RECORDED.try_with(|recorded| {
             let (mut sizes, seen) = recorded.get();
             if let Some(slot) = sizes.get_mut(seen) {

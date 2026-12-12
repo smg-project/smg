@@ -16,6 +16,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[path = "../tests/common/counting_alloc.rs"]
+#[expect(
+    dead_code,
+    reason = "the bench reads the counters, not the pins' refusal or recording"
+)]
 mod counting_alloc;
 
 use std::{

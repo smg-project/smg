@@ -1847,7 +1847,7 @@ fn a_glm53_flash_plan_past_the_decoder_limit_is_refused_before_a_buffer_is_taken
 /// which aborts this test binary: that is how such a return shows.
 #[test]
 fn a_refused_glm53_flash_band_scratch_is_reserve_refused() {
-    use common::counting_alloc::{record, refuse};
+    use common::counting_alloc::{record, recorded, refuse};
 
     let _window = window();
     let config = serde_json::json!({ "model_type": "glm53_flash" });
@@ -1879,7 +1879,8 @@ fn a_refused_glm53_flash_band_scratch_is_reserve_refused() {
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         let recording = record();
         drop(processor.preprocess_wire(&[&image], dtype));
-        let (sizes, seen) = recording.sizes();
+        drop(recording);
+        let (sizes, seen) = recorded();
         assert!(seen <= sizes.len(), "{dtype}: {seen} large requests");
         assert_eq!(
             sizes.iter().filter(|&&size| size == scratch).count(),
