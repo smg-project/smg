@@ -138,17 +138,18 @@ impl Phi3VisionProcessor {
 
     /// Refuse a crop count of zero, which leaves every image without a
     /// tile; one whose sizes do not fit: an HD width (`num_crops * 336`)
-    /// past `u32`, or one image's `float32` crops past `usize`; and a std
-    /// that is zero in `f32`, which the table divides by.
+    /// past `u32`, or one image's `float32` crops past `usize`; and a mean
+    /// and std whose table holds a value that is not finite (a std of zero
+    /// or too near it, a mean past `f32`).
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
         if self.num_crops == 0 {
             return Err(TransformError::ShapeError(
                 "Phi-3 num_crops must be at least 1".to_string(),
             ));
         }
-        if self.std.iter().any(|&std| std as f32 == 0.0) {
+        if self.table.iter().flatten().any(|value| !value.is_finite()) {
             return Err(TransformError::ShapeError(
-                "Phi-3 image_std must not be zero".to_string(),
+                "Phi-3 image_mean and image_std must give finite values".to_string(),
             ));
         }
         let width = u32::try_from(self.num_crops)
@@ -1354,12 +1355,14 @@ mod tests {
         }
     }
 
-    /// A config's `image_std` with a channel that is zero in `f32` is
-    /// refused by `validate`. The unchecked road refuses a mean or a std of
-    /// fewer than three channels without reading it, also beside a crop
-    /// count of zero, and takes a config that sets neither.
+    /// A mean and std whose table holds a value that is not finite are
+    /// refused by `validate`: a std of zero, one that is zero in `f32`, one
+    /// so small the division overflows, a mean past `f32`. The unchecked
+    /// road refuses a mean or a std of fewer than three channels without
+    /// reading it, also beside a crop count of zero, and takes a config that
+    /// sets neither and one whose small std still gives finite values.
     #[test]
-    fn a_zero_std_and_a_short_mean_or_std_are_refused() {
+    fn a_table_that_is_not_finite_and_a_short_mean_or_std_are_refused() {
         let from = |json: &str| {
             Phi3VisionProcessor::from_unchecked_config(
                 &PreProcessorConfig::from_json(json).unwrap(),
@@ -1368,16 +1371,13 @@ mod tests {
             .map_err(|error| error.to_string())
         };
         assert_eq!(from(r#"{"num_crops": 4}"#), Ok(()));
-        assert_eq!(from(r#"{"image_std": [0.5, 0.25, 1e-40]}"#), Ok(()));
+        assert_eq!(from(r#"{"image_std": [0.5, 0.25, 1e-30]}"#), Ok(()));
+        let finite = "image_mean and image_std must give finite values";
         for (json, names) in [
-            (
-                r#"{"image_std": [0.5, 0.0, 0.5]}"#,
-                "image_std must not be zero",
-            ),
-            (
-                r#"{"image_std": [0.5, 0.5, 1e-60]}"#,
-                "image_std must not be zero",
-            ),
+            (r#"{"image_std": [0.5, 0.0, 0.5]}"#, finite),
+            (r#"{"image_std": [0.5, 0.5, 1e-60]}"#, finite),
+            (r#"{"image_std": [0.5, 0.25, 1e-40]}"#, finite),
+            (r#"{"image_mean": [1e39, 0.5, 0.5]}"#, finite),
             (
                 r#"{"image_mean": [0.5, 0.5]}"#,
                 "image_mean must have three channels, got 2",

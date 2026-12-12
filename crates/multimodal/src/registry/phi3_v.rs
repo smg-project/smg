@@ -175,9 +175,9 @@ mod tests {
         );
         assert_eq!(processor.calculate_num_tokens(256, 256).unwrap(), 757);
         // No crop takes no image, and a crop count whose HD width passes
-        // `u32` fits no image; a mean of fewer than three channels (also
-        // beside no crop) and a std of zero give no values: none builds a
-        // processor, and each is the config's refusal.
+        // `u32` fits no image; a mean or std of fewer than three channels
+        // (a mean also beside no crop) and a std of zero give no values: none
+        // builds a processor, and each is the config's refusal.
         for refused in [
             r#"{"num_crops": 0}"#,
             r#"{"num_crops": 12782641}"#,
