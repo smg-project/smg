@@ -320,12 +320,14 @@ pub(crate) fn decode_entries<'a>(
     max_id: u32,
 ) -> impl Iterator<Item = Option<(Cow<'a, str>, bool)>> + 'a {
     let added = tokenizer.get_added_vocabulary();
-    let mut added_ids: Vec<u32> = added.get_added_tokens_decoder().keys().copied().collect();
-    added_ids.sort_unstable();
-    let mut added_ids = added_ids.into_iter().peekable();
+    let added_ids = AddedIds::of(added.get_added_tokens_decoder().keys().copied());
+    let mut met = 0;
+    let mut next_added = added_ids.get(0);
     let shapes = TextShapes::of(added.get_vocab().keys());
     (0..=max_id).map(move |id| {
-        let token = if added_ids.next_if_eq(&id).is_some() {
+        let token = if next_added == Some(id) {
+            met += 1;
+            next_added = added_ids.get(met);
             added.simple_id_to_token(id).map(Cow::Owned)
         } else {
             model_token(tokenizer, listing, id)
@@ -337,6 +339,47 @@ pub(crate) fn decode_entries<'a>(
         );
         Some((token, special))
     })
+}
+
+/// The added vocabulary's ids in order: in place for the usual few, in a
+/// vector past [`AddedIds::IN_PLACE`].
+struct AddedIds {
+    in_place: [u32; Self::IN_PLACE],
+    len: usize,
+    more: Vec<u32>,
+}
+
+impl AddedIds {
+    const IN_PLACE: usize = 64;
+
+    fn of(ids: impl ExactSizeIterator<Item = u32>) -> Self {
+        let mut added = Self {
+            in_place: [0; Self::IN_PLACE],
+            len: ids.len(),
+            more: Vec::new(),
+        };
+        let sorted = if added.len <= Self::IN_PLACE {
+            let slots = &mut added.in_place[..added.len];
+            for (slot, id) in slots.iter_mut().zip(ids) {
+                *slot = id;
+            }
+            slots
+        } else {
+            added.more.extend(ids);
+            &mut added.more[..]
+        };
+        sorted.sort_unstable();
+        added
+    }
+
+    /// The `index`th smallest id.
+    fn get(&self, index: usize) -> Option<u32> {
+        if self.more.is_empty() {
+            self.in_place[..self.len].get(index).copied()
+        } else {
+            self.more.get(index).copied()
+        }
+    }
 }
 
 /// The lengths and first bytes of a set of texts: a text whose length or
@@ -1504,6 +1547,21 @@ mod tests {
         assert!(!shapes.may_be(""));
         let empty = [String::new()];
         assert!(TextShapes::of(empty.iter()).may_be(""));
+    }
+
+    /// The added ids come out smallest first, then none, at every count up
+    /// to the ones kept in place, one past it and more.
+    #[test]
+    fn the_added_ids_come_out_in_order_in_place_and_past_it() {
+        for count in [0, 1, AddedIds::IN_PLACE, AddedIds::IN_PLACE + 1, 300] {
+            let ids: Vec<u32> = (0..count as u32).rev().map(|id| id * 7).collect();
+            let added = AddedIds::of(ids.iter().copied());
+            assert_eq!(added.more.is_empty(), count <= AddedIds::IN_PLACE);
+            let read: Vec<u32> = (0..=count).map_while(|i| added.get(i)).collect();
+            let mut sorted = ids;
+            sorted.sort_unstable();
+            assert_eq!(read, sorted, "{count} ids");
+        }
     }
 
     /// The walk calls a token special exactly where `is_special_token`
