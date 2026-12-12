@@ -53,7 +53,7 @@ impl RunningWindow {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct WindowLabels {
     total: u64,
     width: u64,
@@ -74,7 +74,13 @@ impl WindowLabels {
         }
         match width.and_then(|value| value.parse::<u64>().ok()) {
             Some(n) if n > 1 => n,
-            _ if enabled.is_some_and(|value| value == "true") => size.max(1) as u64,
+            _ if enabled.is_some_and(|value| value == "true") => {
+                if size == 0 {
+                    self.width
+                } else {
+                    size as u64
+                }
+            }
             _ => 1,
         }
     }
@@ -86,16 +92,29 @@ impl WindowLabels {
         (count / width).max(1)
     }
 
-    pub(crate) fn read(labels: &HashMap<String, String>, width: u64) -> Result<Self, &'static str> {
+    pub(crate) fn read(
+        labels: &HashMap<String, String>,
+        width: u64,
+        worker: Option<&str>,
+    ) -> Result<Self, &'static str> {
         let mut missing = Ok(Self { total: 0, width });
-        for key in WINDOW_LABELS {
-            let Some(value) = labels.get(key) else {
+        for label in WINDOW_LABELS {
+            let Some(value) = labels.get(label) else {
                 continue;
             };
             match value.parse::<u64>() {
                 Ok(0) => {}
                 Ok(total) => return Ok(Self { total, width }),
-                Err(_) => missing = Err(key),
+                Err(_) => missing = Err(label),
+            }
+            if let Some(worker) = worker {
+                tracing::warn!(
+                    %worker,
+                    %label,
+                    value = %value.chars().take(32).collect::<String>(),
+                    bytes = value.len(),
+                    "skipped a running-window label with no count"
+                );
             }
         }
         missing
@@ -119,25 +138,46 @@ impl WindowLabels {
             self
         }
     }
+}
 
-    #[cfg(feature = "workflow")]
-    pub(crate) fn rank_limit(count: NonZeroU32, width: u64) -> NonZeroU32 {
-        let share = Self::rank_share(u64::from(count.get()), width);
-        NonZeroU32::new(share as u32).unwrap_or(NonZeroU32::MIN)
-    }
+#[cfg(feature = "workflow")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LoadCount {
+    Rank { count: NonZeroU32, width: u64 },
+    Minimum(NonZeroU32),
+    Total(NonZeroU32),
+}
 
+#[cfg(feature = "workflow")]
+impl LoadCount {
     // The Rust servicer repeats the handshake total on every rank.
-    // The Python servicer reports each rank's own share.
-    #[cfg(feature = "workflow")]
-    pub(crate) fn load_count(self, count: NonZeroU32, ranked: bool) -> NonZeroU32 {
-        let value = u64::from(count.get());
-        match (value == self.total, ranked) {
-            (true, true) => Self::rank_limit(count, self.width),
-            (false, false) => count.saturating_mul(
-                NonZeroU32::new(u32::try_from(self.width).unwrap_or(u32::MAX))
-                    .unwrap_or(NonZeroU32::MIN),
-            ),
-            _ => count,
+    // SGLang's Python servicer reports each rank's own share.
+    pub(crate) fn window(self, labels: Option<WindowLabels>, complete: bool) -> RunningWindow {
+        let count = match self {
+            Self::Rank { count, width } => {
+                let value = u64::from(count.get());
+                match labels {
+                    Some(info) if value != info.total => count,
+                    _ => {
+                        let width = labels.map_or(width, |info| info.width);
+                        let share = WindowLabels::rank_share(value, width);
+                        NonZeroU32::new(share as u32).unwrap_or(NonZeroU32::MIN)
+                    }
+                }
+            }
+            Self::Minimum(count) => match labels {
+                Some(info) if u64::from(count.get()) != info.total => count.saturating_mul(
+                    NonZeroU32::new(u32::try_from(info.width).unwrap_or(u32::MAX))
+                        .unwrap_or(NonZeroU32::MIN),
+                ),
+                _ => count,
+            },
+            Self::Total(count) => count,
+        };
+        if complete && labels.is_some() {
+            RunningWindow::Reported(count)
+        } else {
+            RunningWindow::Provisional(count)
         }
     }
 }
@@ -166,7 +206,7 @@ impl WorkerRuntime {
     fn set_window(&self, window: RunningWindow) {
         let value = window.encoded();
         if self.window.swap(value, Ordering::AcqRel) != value {
-            self.wake_claimable();
+            self.wake_waiters(Some(window));
         }
     }
 
@@ -186,6 +226,9 @@ impl WorkerRuntime {
                 // settled it. Keep the live observation across that patch.
                 if read.observed && read.revision.wrapping_add(1) == revision {
                     read.revision = revision;
+                    if read.probe != Probe::Unsupported {
+                        read.probe = Probe::Idle;
+                    }
                     return;
                 }
                 *read = Read::new(revision);
@@ -196,14 +239,47 @@ impl WorkerRuntime {
 }
 
 #[cfg(feature = "workflow")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RankCount {
+    declared: usize,
+    seen: usize,
+}
+
+#[cfg(feature = "workflow")]
+impl RankCount {
+    pub(crate) fn new(declared: usize, seen: usize) -> Self {
+        Self { declared, seen }
+    }
+
+    pub(crate) fn include(&mut self, other: Self) {
+        self.declared = self.declared.max(other.declared);
+        self.seen = self.seen.max(other.seen);
+    }
+
+    pub(crate) fn confirmed(self) -> Option<usize> {
+        (self.declared > 0 && self.declared >= self.seen).then_some(self.declared)
+    }
+}
+
+#[cfg(feature = "workflow")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Probe {
+    Idle,
+    Reading,
+    NewerLoad,
+    Unsupported,
+}
+
+#[cfg(feature = "workflow")]
 #[derive(Debug)]
 pub(super) struct Read {
     revision: u64,
+    probe: Probe,
     observed: bool,
     notice_pending: bool,
-    ranks: usize,
+    ranks: RankCount,
     labels: Option<WindowLabels>,
-    unsupported: bool,
+    latest_load: Option<(LoadCount, Option<usize>)>,
     retry: Option<(Instant, Duration)>,
 }
 
@@ -212,17 +288,20 @@ impl Read {
     fn new(revision: u64) -> Self {
         Self {
             revision,
+            probe: Probe::Idle,
             observed: false,
             notice_pending: false,
-            ranks: 0,
+            ranks: RankCount::default(),
             labels: None,
-            unsupported: false,
+            latest_load: None,
             retry: None,
         }
     }
 
     fn complete(&self, window: RunningWindow) -> bool {
-        self.observed && matches!(window, RunningWindow::Reported(_))
+        self.observed
+            && self.probe != Probe::NewerLoad
+            && matches!(window, RunningWindow::Reported(_))
     }
 }
 
@@ -252,30 +331,31 @@ impl WorkerRuntime {
         }
     }
 
-    /// A missing count must not erase the units of the last engine report.
-    pub(crate) fn window_read_due(&self, revision: u64) -> Option<WindowLabels> {
-        let reader = self.engine_window.lock();
-        let read = reader.as_ref()?;
+    /// The manager runs at most one probe per worker. Loads can arrive
+    /// while that probe waits for server info.
+    pub(crate) fn begin_window_read(&self, revision: u64) -> Option<WindowLabels> {
+        let mut reader = self.engine_window.lock();
+        let read = reader.as_mut()?;
         if self.revision() != revision {
             return None;
         }
         if read.revision != revision {
-            return Some(WindowLabels::EMPTY);
+            *read = Read::new(revision);
         }
-        if read.unsupported
+        if read.probe == Probe::Unsupported
             || read.complete(self.running_window())
             || read.retry.is_some_and(|(at, _)| Instant::now() < at)
         {
             return None;
         }
+        read.probe = Probe::Reading;
         Some(read.labels.unwrap_or(WindowLabels::EMPTY))
     }
 
     pub(crate) fn awaiting_window(&self) -> bool {
-        self.engine_window
-            .lock()
-            .as_ref()
-            .is_some_and(|read| !read.unsupported && !read.complete(self.running_window()))
+        self.engine_window.lock().as_ref().is_some_and(|read| {
+            read.probe != Probe::Unsupported && !read.complete(self.running_window())
+        })
     }
 
     pub(crate) fn retry_engine_window(&self, revision: u64) -> bool {
@@ -286,6 +366,7 @@ impl WorkerRuntime {
         if self.revision() != revision || read.complete(self.running_window()) {
             return false;
         }
+        read.probe = Probe::Idle;
         let delay = read.retry.map_or(Duration::ZERO, |(_, last)| {
             (last * 2).clamp(Duration::from_secs(1), Duration::from_secs(60))
         });
@@ -299,7 +380,7 @@ impl WorkerRuntime {
         &self,
         revision: u64,
         answer: Option<RunningWindow>,
-        ranks: usize,
+        ranks: RankCount,
         labels: WindowLabels,
     ) -> bool {
         let mut reader = self.engine_window.lock();
@@ -313,16 +394,33 @@ impl WorkerRuntime {
         let first = !read.observed;
         read.revision = revision;
         read.observed = true;
-        read.unsupported = answer.is_none();
-        read.ranks = read.ranks.max(ranks);
+        let newer_load = read.probe == Probe::NewerLoad;
+        read.probe = if answer.is_some() {
+            Probe::Idle
+        } else {
+            Probe::Unsupported
+        };
+        read.ranks.include(ranks);
         read.labels = Some(labels);
         read.retry = None;
-        match (answer.unwrap_or(RunningWindow::Unreported), current) {
+        let window = answer.unwrap_or(RunningWindow::Unreported);
+        // A probe can supply the units of an earlier load. Its own count
+        // supersedes that load, but never one received during the probe.
+        if !newer_load && window != RunningWindow::Unreported {
+            read.latest_load = None;
+        }
+        if let Some((count, covered)) = read.latest_load {
+            let complete = covered.is_some() && covered == read.ranks.confirmed();
+            self.set_window(count.window(read.labels, complete));
+            return false;
+        }
+        let partial = ranks.declared.max(1) < read.ranks.declared.max(read.ranks.seen);
+        match (window, current) {
             (RunningWindow::Unreported, RunningWindow::Reported(n)) => {
                 self.set_window(RunningWindow::Provisional(n));
             }
             (RunningWindow::Unreported, _) => {}
-            (RunningWindow::Reported(n), _) if ranks < read.ranks => {
+            (RunningWindow::Reported(n), _) if partial => {
                 self.set_window(RunningWindow::Provisional(n));
             }
             (window, _) => self.set_window(window),
@@ -336,7 +434,7 @@ impl WorkerRuntime {
         self.record_engine_window(
             self.revision(),
             Some(RunningWindow::Reported(count)),
-            1,
+            RankCount::new(1, 0),
             WindowLabels::EMPTY,
         );
     }
@@ -350,8 +448,8 @@ impl WorkerRuntime {
     pub(crate) fn observe_load_window(
         &self,
         revision: u64,
-        ranks: usize,
-        sample: impl FnOnce(usize, Option<WindowLabels>) -> Option<RunningWindow>,
+        ranks: RankCount,
+        sample: impl FnOnce(Option<usize>) -> Option<(LoadCount, bool)>,
     ) -> bool {
         let mut reader = self.engine_window.lock();
         let Some(read) = reader.as_mut() else {
@@ -361,14 +459,19 @@ impl WorkerRuntime {
         if self.revision() != revision || read.revision != revision || read.complete(current) {
             return false;
         }
-        // A push lists only the ranks heard from so far. A poll may
-        // already have named a larger set, even before the handshake.
-        read.ranks = read.ranks.max(ranks);
-        let Some(window) = sample(read.ranks, read.labels) else {
+        read.ranks.include(ranks);
+        let ranks = read.ranks.confirmed();
+        let Some((count, complete)) = sample(ranks) else {
             return false;
         };
+        let window = count.window(read.labels, complete);
         read.observed = true;
         self.set_window(window);
+        read.latest_load = Some((count, ranks.filter(|_| complete)));
+        if matches!(read.probe, Probe::Reading | Probe::NewerLoad) {
+            read.probe = Probe::NewerLoad;
+            return false;
+        }
         if read.notice_pending || current.count() == window.count() {
             return false;
         }

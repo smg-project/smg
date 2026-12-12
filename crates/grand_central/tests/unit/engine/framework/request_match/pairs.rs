@@ -839,24 +839,37 @@ fn a_models_pair_bindings_differ_in_match_profiles_and_sessions_rule_alone() {
         concat!(
             "bindings[1].plan: a single plan behind a plan chosen by a fact of the request ",
             "is not in this build: it differs from that of bindings[0], ",
-            "which takes requests of the same model: behind that binding, ",
-            "write one of the same plan and models that asks no fact of the request"
+            "which takes requests of the same model: behind that binding, write one ",
+            "of the same plan, overload block and models that asks no fact of the request"
         )
     );
-    let between = |model: &str| {
+    // The binding that asks with `theirs` behind its profiles, and the one
+    // written behind it for `model` with `own` behind its.
+    let between = |model: &str, theirs: &str, own: &str| {
         format!(
-            r#"{{{SIZED},{PAIR}}},{{"match":{{"model":"{model}"}},{PAIR}}},
+            r#"{{{SIZED},{PAIR}{theirs}}},{{"match":{{"model":"{model}"}},{PAIR}{own}}},
                {{"match":{{"model":"m"}},"profile":"second"}}"#
         )
     };
-    let cured = between("m");
+    let cured = between("m", "", "");
     let validated = document(&cured).validate();
     assert!(validated.is_ok(), "{cured}: {:?}", validated.err());
     // One of another model between the two takes none of the model's
     // pairs, and the single binding is refused as before.
     assert_eq!(
-        refusal(&between("other"), &stock),
+        refusal(&between("other", "", ""), &stock),
         differs("bindings[2].plan", behind, 0)
+    );
+    // The one written between the two shares a request with the binding
+    // that asks, so it states that binding's overload block: the same
+    // block loads, and one left out is refused by that field's path.
+    let block = r#","overload":{"shed_when_all_vetoed":true}"#;
+    let validated = document(&between("m", block, block)).validate();
+    assert!(validated.is_ok(), "{:?}", validated.err());
+    let overload = "an overload block chosen by a fact of the request under the pd-pair plan";
+    assert_eq!(
+        refusal(&between("m", block, ""), &stock),
+        differs("bindings[1].overload", overload, 0)
     );
     // A binding of one profile that asks, ahead of a pair's.
     let single = format!(r#"{{{SIZED},"profile":"first"}},{{"match":{{"model":"m"}},{PAIR}}}"#);

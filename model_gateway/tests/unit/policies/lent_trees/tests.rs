@@ -405,10 +405,9 @@ fn events_that_went_unheard_are_this_gateways_line_with_their_count() {
 
     use crate::observability::logging::test_support::every_line;
     let logs = every_line();
-    let lines = tracing::dispatcher::get_default(Clone::clone);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
-        .on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&lines)))
+        .on_thread_start(logs.on_thread_start())
         .build()
         .expect("a runtime");
     let registry = WorkerRegistry::new();

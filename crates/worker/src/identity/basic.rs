@@ -99,10 +99,9 @@ fn context_length_from(models: &WorkerModels, model_id: &str) -> Option<u32> {
         .and_then(|card| card.context_length)
 }
 
-/// The running window `labels` name. Whoever builds a worker's metadata
-/// reads it here once, into [`WorkerMetadata::running_window`].
-pub fn running_window(labels: &HashMap<String, String>) -> Option<u16> {
-    WindowLabels::read(labels, 1)
+/// The first positive count in [`WINDOW_LABELS`], read once at registration.
+pub fn running_window(labels: &HashMap<String, String>, worker: &str) -> Option<u16> {
+    WindowLabels::read(labels, 1, Some(worker))
         .ok()?
         .for_worker(false)
         .slots()

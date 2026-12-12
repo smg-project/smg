@@ -25,6 +25,8 @@ use crate::{identity::basic::WorkerRoutingKeyLoad, worker::WorkerStatus};
 
 mod window;
 pub(crate) use window::WindowLabels;
+#[cfg(feature = "workflow")]
+pub(crate) use window::{LoadCount, RankCount};
 pub use window::{RunningWindow, WINDOW_LABELS};
 
 /// Why the liveness tracker vetoes a worker (see the `liveness` module).
@@ -685,17 +687,17 @@ impl PdQueue {
         false
     }
 
-    /// The notifiers of the places that may claim now (see
-    /// [`Self::may_claim`]): the front, and behind it each place that needs
-    /// fewer rooms than every place ahead of it. Woken when rooms are
-    /// released and when one of them leaves; the others have nothing to try.
-    fn claimable_wakes(&self) -> Vec<Arc<Notify>> {
+    /// A resize also wakes batches that must shed or can pass without a claim.
+    fn wakes(&self, resize: Option<RunningWindow>) -> Vec<Arc<Notify>> {
+        let can_leave = |rooms| {
+            resize.is_some_and(|window| window.slots().is_none_or(|n| rooms > usize::from(n)))
+        };
         let mut fewest_ahead = usize::MAX;
         let mut wakes = Vec::new();
         for waiting in &self.waiting {
-            if waiting.rooms < fewest_ahead {
+            if waiting.rooms < fewest_ahead || can_leave(waiting.rooms) {
                 wakes.push(Arc::clone(&waiting.wake));
-                fewest_ahead = waiting.rooms;
+                fewest_ahead = fewest_ahead.min(waiting.rooms);
             }
         }
         wakes
@@ -1255,14 +1257,12 @@ impl WorkerRuntime {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |admitted| {
                 Some(admitted.saturating_sub(count))
             });
-        self.wake_claimable();
+        self.wake_waiters(None);
     }
 
-    /// Wake the places that may claim now; the others would find nothing to
-    /// do. One wakeup per such place, not one per waiter: `notify_one` keeps
-    /// a permit for a wait that is between tries, so none is lost.
-    fn wake_claimable(&self) {
-        let wakes = self.pd_queue.lock().claimable_wakes();
+    /// `notify_one` keeps a permit for a wait between tries.
+    fn wake_waiters(&self, resize: Option<RunningWindow>) {
+        let wakes = self.pd_queue.lock().wakes(resize);
         for wake in wakes {
             wake.notify_one();
         }
@@ -1313,7 +1313,7 @@ impl WorkerRuntime {
                         Some(waiting.saturating_sub(rooms))
                     });
             if could_claim {
-                queue.claimable_wakes()
+                queue.wakes(None)
             } else {
                 Vec::new()
             }

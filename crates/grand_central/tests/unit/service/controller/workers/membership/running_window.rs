@@ -1,7 +1,7 @@
 use std::num::NonZeroU32;
 
 use super::*;
-use crate::worker_host::WindowSource;
+use crate::{tests::logs::CapturedLogs, worker_host::WindowSource};
 
 fn report_window(store: &MemoryStore, door: &MembershipCalls, key: &str, window: u32) {
     let row = door.objects.read_row_under(key).expect("registered worker");
@@ -12,25 +12,23 @@ fn report_window(store: &MemoryStore, door: &MembershipCalls, key: &str, window:
     let count = NonZeroU32::new(window).expect("a positive window");
     state.report_window_for_test(count);
     let written = door.objects.publish_window(store, &id, revision, TERM);
-    assert!(written.is_some_and(|current| current != revision));
+    assert_eq!(written, Some(revision));
+    let updated = door.objects.told_row(store, row.id).expect("published row");
+    assert_eq!(updated.revision, row.revision + 1);
+    assert_eq!(updated.facts.max_running, Some(window));
+    assert_eq!(
+        door.objects.publish_window(store, &id, revision, TERM),
+        written
+    );
+    assert_eq!(
+        door.objects.standing(&id).expect("same row").revision,
+        updated.revision
+    );
 }
 
 #[test]
 fn an_unchecked_registration_warns_only_when_it_has_no_window() {
-    use tracing::{
-        subscriber::{self, NoSubscriber},
-        Dispatch, Level,
-    };
-
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(Level::WARN)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _beside = Dispatch::new(NoSubscriber::default());
-    let _guard = subscriber::set_default(subscriber);
+    let logs = CapturedLogs::start();
     let (_, door) = door();
     let register = |spec| {
         door.register(&operator(), under(TERM), &ask(spec, Mode::Add))
@@ -42,11 +40,16 @@ fn an_unchecked_registration_warns_only_when_it_has_no_window() {
         .insert("max_num_seqs".to_owned(), "4".to_owned());
     register(bounded);
     let message = "max_running_requests or max_num_seqs";
-    assert!(!String::from_utf8_lossy(&lines.0.lock()).contains(message));
+    assert!(!logs.text().contains(message));
     register(unchecked(URL));
-    let warning = String::from_utf8(lines.0.lock().clone()).expect("the log");
-    assert_eq!(warning.matches(message).count(), 1);
-    assert!(!warning.contains(URL));
+    let lines = logs.text();
+    let mut warnings = lines.lines().filter(|line| line.contains(message));
+    let warning = warnings.next().expect("missing window");
+    assert!(
+        warning.contains("WARN") && !warning.contains(URL),
+        "{warning}"
+    );
+    assert!(warnings.next().is_none());
 }
 
 #[test]

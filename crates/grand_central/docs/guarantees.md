@@ -341,6 +341,66 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - The leader can release a stalled restore after 60 seconds.
 
+- At default lease settings, a synced standby leads within 4 s of the leader's death and an unsynced standby within 6 s.
+  These bounds assume the lease stops changing, the standby checks on time and the lease store responds without delay.
+
+- The first check can take up to 1 s to see the last renewal.
+  The standby waits 3 s from that check, plus two renew periods (2 s) if unsynced.
+  It measures the wait between the ends of lease reads.
+
+- A stream that breaks when the leader dies keeps the standby's last frame, so the 4 s bound holds while that frame is within the sync bound.
+  Losing sync during the wait keeps the same first check as its starting point.
+  Regaining sync restores eligibility for the shorter wait.
+
+- A standby loses sync immediately when its leader requests a restore, an event is rejected, a message cannot be decoded or read, or the lease names another take.
+  So does a new stream whose first batch shows the standby behind the head.
+
+- A stream that only ends or times out keeps the last frame until the sync bound lapses.
+
+- After a restore request the standby regains sync once it applies a complete snapshot and catches up to the head the leader reports.
+  A new stream after a plain break resumes from the standby's place.
+
+- The last frame at the head must be younger than the load poll interval, with a minimum bound of 2 s.
+  Reads and readiness check its age now.
+  The election checks the current frame against the first sight of the unchanged lease record.
+
+- Each frame identifies the leader by holder, acquire stamp and term.
+  A partial identity or a change on the stream ends it.
+  A frame may arrive before the lease read that confirms it.
+
+- An older leader sends none of those fields.
+  The standby uses the holder and term it dialed.
+  Seeing that holder take the lease again invalidates the old stream too.
+
+- Older leaders can also omit the log head.
+  With no reported head outstanding, an applied batch or a completed restore counts as caught up.
+
+- A release keeps the acquire stamp, even when the leader raises the term on release.
+  A matching release alone preserves a live stream's frame.
+  A missing record or a release below the last held term also leaves the last known holder as the reference.
+
+- A failed lease read, a holder under a regressed term or a release with another stamp invalidates the match.
+  A release or missing record cannot establish it again.
+  A failed read keeps the stream and its place.
+
+- A standby can miss an acquisition between checks if its record disappears or its release carries the same stamp (#11642).
+  The lease alone cannot distinguish those cases.
+
+- A synced standby can take an ordinary release at its first check.
+  An unsynced standby waits two extra renew periods, including on a restart with no running leader.
+  A release that states a remaining wait adds it to both times.
+
+- A matching `StepDown` nomination lets the named successor take the release immediately, even unsynced.
+  Other standbys that read the name check again after one renew period.
+  If unsynced, they wait two renew periods from their first sight of the release.
+
+- The name must match the acquisition the standby last saw held and its release.
+  An older leader names no acquisition, so the standby checks the dialed holder and term.
+  An older standby binds the name by the dialed term.
+
+- A first start with no lease record incurs no extra wait for sync.
+  With replication off, the election never adds a wait for sync.
+
 ### Statuses
 
 - A call on the wrong scope returns `PERMISSION_DENIED`.

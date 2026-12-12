@@ -42,10 +42,9 @@
 //! between the store's yes and the object's end returns early or unwraps a
 //! result.
 //!
-//! A patch writes the whole row read back from the object. This includes
-//! any KV transfer id the controller has refreshed, even when the patch
-//! changes only the running window. It also includes any model changes
-//! a gateway made on the object.
+//! A patch writes the whole row read back from the object, including any
+//! new KV transfer id or changed models. A running window alone advances
+//! the row without replacing the worker that owns the load stream.
 //!
 //! A row changed in place lays an object that keeps the standing one's KV
 //! transfer engine state ([`Objects::build_in_place`]). A key's next life
@@ -84,6 +83,7 @@ use crate::{
     },
     worker_host::{
         found::untold_engine_id,
+        membership_writer::awaits_connect,
         object::{dial_address, runtime},
         WindowSource,
     },
@@ -334,17 +334,50 @@ impl<G: Generation> Objects<G> {
         }
         let _turn = self.turn.lock();
         let standing = self.standing_of(object, &worker)?;
-        let window = runtime.engine_window(revision)?.count();
-        self.patch_in_turn(
-            store,
-            standing.row,
-            standing.revision,
-            Some(term),
-            |facts| {
-                facts.max_running = window;
-            },
-        )?;
-        Some(runtime.revision())
+        let mut before = self.row_before_of(object)?;
+        // With checks off, registration still needs this revision to mark the worker ready.
+        if awaits_connect(&before) {
+            return Some(revision);
+        }
+        if untold_engine_id(worker.as_ref()).is_some() {
+            let window = runtime.engine_window(revision)?.count();
+            self.patch_in_turn(
+                store,
+                standing.row,
+                standing.revision,
+                Some(term),
+                |facts| {
+                    facts.max_running = window;
+                },
+            )?;
+            return self.registry.get(object).map(|laid| laid.revision());
+        }
+
+        // This lock orders the write with load reports and status changes.
+        let (written, _) = self.registry.apply_if_revision(object, revision, |_| {
+            let Some(window) = runtime.engine_window(revision) else {
+                return (false, None);
+            };
+            if before.facts.max_running == window.count() {
+                return (true, None);
+            }
+            let mut row = before.clone();
+            row.facts.max_running = window.count();
+            row.revision += 1;
+            let change = MembershipChange::Relabelled { id: row.id };
+            let written = store.follow_objects(
+                change,
+                Some(row.clone()),
+                Some(before.revision),
+                Some(&mut before),
+                Some(term),
+            );
+            if written {
+                self.restate(&row);
+            }
+            (written, None)
+        })?;
+        written.then_some(revision)
     }
 
     /// Remove the row `id` where its object was built at `revision`.

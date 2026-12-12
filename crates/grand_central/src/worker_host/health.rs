@@ -130,11 +130,9 @@ impl<G: Generation> HealthSink for HealthAdapter<G> {
             return self.judged(worker_id, false, revision, launched);
         }
         let (objects, store, term) = (&self.objects, &self.store, self.term);
-        // A changed window schedules an immediate probe of the replacement.
-        // Counting this success too would bypass the interval between passes.
-        if objects.publish_window(store, worker_id, revision, term) != Some(revision) {
+        let Some(revision) = objects.publish_window(store, worker_id, revision, term) else {
             return ProbeAnswer::Stale;
-        }
+        };
         let Some(built) = objects.tell_engine_id(store, worker_id, revision, term) else {
             return ProbeAnswer::Stale;
         };

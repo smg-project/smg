@@ -185,12 +185,9 @@ enum Claim {
     Refused,
 }
 
-/// Retry `try_claim` until it succeeds or `wait` elapses: again as soon as
-/// `wake` fires, and at least every [`CLAIM_RETRY_INTERVAL`].
-///
-/// The claim itself is what makes admission safe under concurrency, so this
-/// never reads a count: every attempt is the same all-or-nothing reservation,
-/// and the first one to succeed owns the rooms.
+/// Retry on a wake or every `CLAIM_RETRY_INTERVAL` until the deadline.
+/// A try finishes when it claims the rooms or the window changes enough
+/// to let the caller pass or reject the batch without a claim.
 async fn claim_within(
     wait: Duration,
     wake: Option<&Notify>,
@@ -244,21 +241,17 @@ pub(crate) async fn admit_decode(
     // claims.
     let rooms = rooms.max(1);
 
-    // A batched plan can demand more rooms than the pair will ever run at
-    // once. No wait can free more than the window holds, so answer now
-    // instead of sleeping out the budget to reach the same shed.
-    if rooms > window {
+    // A batch can outgrow the window while it waits for rooms.
+    let too_wide = |window| {
         Metrics::record_pd_admission_shed();
         debug!(
             worker = decode.redacted_url(),
             model_id, window, rooms, "PD admission shed: more rooms than the decode window holds"
         );
-        return Err(overload::shed_pd_admission(
-            decode.redacted_url(),
-            model_id,
-            window,
-            rooms,
-        ));
+        overload::shed_pd_admission(decode.redacted_url(), model_id, window, rooms)
+    };
+    if rooms > window {
+        return Err(too_wide(window));
     }
 
     let wait = admission_wait();
@@ -273,13 +266,18 @@ pub(crate) async fn admit_decode(
     let mut current = Some(window);
     let claim = claim_within(wait, wake.as_deref(), || {
         current = admission_window(decode.as_ref()).map(usize::from);
-        current.is_none_or(|limit| place.may_claim() && decode.try_admit_pd(rooms, limit))
+        current.is_none_or(|limit| {
+            rooms > limit || (place.may_claim() && decode.try_admit_pd(rooms, limit))
+        })
     })
     .await;
     drop(place);
     let Some(window) = current else {
         return Ok(None);
     };
+    if rooms > window {
+        return Err(too_wide(window));
+    }
     match claim {
         Claim::Immediate => Ok(Some(PdAdmissionGuard {
             worker: Arc::clone(decode),

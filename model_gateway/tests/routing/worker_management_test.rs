@@ -714,18 +714,13 @@ async fn json_of(app: &axum::Router, uri: &str) -> serde_json::Value {
 #[tokio::test]
 async fn the_manifest_format_exports_the_registered_fleet() {
     let config = TestRouterConfig::round_robin(3916);
-    let ctx = AppTestContext::new_with_config(config, vec![TestWorkerConfig::healthy(19916)]).await;
+    let ctx = AppTestContext::new_with_config(config, vec![TestWorkerConfig::healthy(0)]).await;
     let app = ctx.create_app();
 
     let manifest = json_of(&app, "/workers?format=manifest").await;
     assert_eq!(manifest["version"], json!(1), "{manifest}");
     let worker = &manifest["workers"][0];
-    assert!(
-        worker["url"]
-            .as_str()
-            .is_some_and(|url| url.ends_with(":19916")),
-        "{manifest}"
-    );
+    assert_eq!(worker["url"], ctx.worker_urls[0], "{manifest}");
     assert_eq!(worker["worker_type"], json!("regular"), "{manifest}");
     assert!(worker.get("id").is_none(), "{manifest}");
     assert!(worker.get("api_key").is_none(), "{manifest}");

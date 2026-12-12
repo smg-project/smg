@@ -98,6 +98,12 @@ use self::since::Since;
 /// write of one status, [`Since::anew`] after a cut laid whole.
 type Dating = fn(&Since, ObjectStatus, Instant);
 
+/// The models whose last ring the holder keeps ([`Objects::ring`]). A ring
+/// holds 150 points a worker, 16 bytes each: 2.4 megabytes at a thousand
+/// workers. A name past these lays its next ring whole.
+#[cfg(feature = "in-process")]
+const RINGS_KEPT: usize = 8;
+
 /// Says once a process that the host's own client cache built no client,
 /// with the cause the cache returns. Every row asks that cache for the
 /// same client, so a fleet of them is one fact. Each object that dials
@@ -123,8 +129,7 @@ fn say_no_host_client(cause: &str) {
 /// running state on (its warning line), a lease booked between the writes stays on it.
 #[derive(Clone)]
 struct Laid {
-    /// What of the row the object does not hold as stated, with the row's
-    /// id and the revision the object was built from.
+    /// Facts the object cannot state, with the row's id and current revision.
     remainder: Arc<RowRemainder>,
     object: Arc<dyn Worker>,
     /// The object's own count, which a lease on the row's worker steps
@@ -158,7 +163,7 @@ pub(crate) enum RowLent {
     /// Another object, or none, now stands for the row: it was written
     /// again after the list, and is not the row its pair classes came from.
     Moved,
-    /// The revision of the row the lent object was built from.
+    /// The revision the lent object represents.
     At(u64),
 }
 
@@ -353,13 +358,12 @@ fn moved_models_alone(old: &WorkerFacts, next: &WorkerFacts) -> bool {
 /// ([`Self::standing`], [`Self::object`]) and writes an entry before the
 /// registry tells of its object, so a reader the event woke finds it.
 ///
-/// A row whose facts change gets a new object under the same id; a key's new
-/// incarnation, a new object and id; a status change, none. An entry's revision
-/// never moves under an object that stands. What a `with_*` builder hands
-/// reaches the objects built after it. A change handed to the store around the
-/// holder ([`MemoryStore::follow`]; no product code does) takes no turn: no
-/// object or copy holds its row until a cut laid whole, or a later event of the
-/// row that the store takes, lays it.
+/// The leader can publish a running window on the same object. Other fact
+/// changes replace it. A new incarnation gets a new id. A status change
+/// keeps the object. A `with_*` builder affects later objects.
+/// A direct store change (`MemoryStore::follow`) bypasses the holder.
+/// Its row reaches the objects and copies only through a full snapshot
+/// or a later event the store accepts for that row.
 ///
 /// # Invariants
 /// - Lock order: a door's turn or a document door's lock, the holder's turn, a
@@ -441,6 +445,14 @@ pub struct Objects<G> {
     /// for when it cut the generation's lists ([`Self::unstated`]).
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
+    /// The ring the holder laid last for each of a few models
+    /// ([`Self::ring`]), the latest lay first: a model's next generation
+    /// lays its ring over the one kept here. A ring names its workers by
+    /// address alone, so no worker stays alive by a kept ring. Behind a
+    /// lock that is a leaf of the holder's order: it is held for a read or
+    /// a write of this list alone, and under it nothing is taken.
+    #[cfg(feature = "in-process")]
+    rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
 }
 
 impl<G> fmt::Debug for Objects<G> {
@@ -538,6 +550,8 @@ impl<G: Generation> Objects<G> {
             leaving: AtomicU32::new(0),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
+            #[cfg(feature = "in-process")]
+            rings: Mutex::new(Vec::new()),
         }
     }
 
@@ -826,10 +840,8 @@ impl<G: Generation> Objects<G> {
             .is_none_or(|laid| laid.remainder.reachable_from == Reachability::Any)
     }
 
-    /// The row the object under `object` stands for, with the revision it
-    /// was built from; `None` for an id the holder laid no object under, or
-    /// one whose object ended. The id reserved for a row its host does not
-    /// dial answers that row.
+    /// The current row and revision for `object`, including a reserved id
+    /// for a row this host does not dial. An unknown or retired id has none.
     pub fn standing(&self, object: &ObjectId) -> Option<RowRevision> {
         let held = self.held.read();
         held.rows.get(object).map(|laid| laid.remainder.standing)
@@ -868,8 +880,8 @@ impl<G: Generation> Objects<G> {
             .map(|laid| laid.remainder.row_before(laid.object.as_ref()))
     }
 
-    /// The row and revision the holder built this object from. A writer
-    /// holding the object's registry lock uses this to name that revision.
+    /// The row and revision for this object. Its registry lock guards
+    /// this revision during a status write.
     pub fn standing_of(&self, id: &ObjectId, object: &Arc<dyn Worker>) -> Option<RowRevision> {
         self.held
             .read()
@@ -1302,11 +1314,9 @@ impl<G: Generation> Objects<G> {
         self.put(row, self.build(row), old);
     }
 
-    /// State the entry of `row`'s standing object again from the row: its maker
-    /// and admission time. The caller found the row's facts and revision to be
-    /// the ones its object states ([`Self::stands`]), so the registry is not
-    /// written, and the object and its count stay. An entry alone takes no rank
-    /// or lane.
+    /// Keep the object and its count when only the entry changes or the
+    /// worker already holds the new running window. An entry alone takes
+    /// no rank or lane.
     fn restate(&self, row: &WorkerRow) {
         let dialed = self.dials_row(row.facts.reachable_from);
         let held = &mut *self.held.write();
@@ -1687,12 +1697,39 @@ impl Objects<Members> {
     /// Laid once, at the generation's first ask of it, after its lists are
     /// cut ([`Self::lent`]): a generation none of whose requests states a
     /// place lays none.
+    ///
+    /// `model` is the name the asking request states. The holder keeps the
+    /// ring it laid last under the name the registry finds the generation
+    /// by, so an alias and its model keep one ring. It keeps [`RINGS_KEPT`]
+    /// names, and lays a name's next ring over its kept one: the workers
+    /// both generations hold keep their points, and only the ones that
+    /// joined are hashed ([`MembersRing`]). A name's first ring is laid
+    /// whole, and so is the ring of a name the holder keeps no more.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(dead_code, reason = "a controller's deciding thread asks it")
     )]
-    pub(crate) fn ring<'a>(&self, generation: &'a Members) -> &'a MembersRing {
-        generation.ring(|members| self.fixed_facts(members))
+    pub(crate) fn ring<'a>(&self, generation: &'a Members, model: &str) -> &'a MembersRing {
+        // The name of a ring this ask lays. Only a lay reads the registry
+        // for it: an ask that finds the ring laid reads nothing.
+        let mut laid: Option<Box<str>> = None;
+        let before = || {
+            let name = self.registry.resolve_model_alias(model);
+            let name: Box<str> = name.as_deref().unwrap_or(model).into();
+            let rings = self.rings.lock();
+            let kept = rings.iter().find(|(kept, _)| *kept == name);
+            let kept = kept.map(|(_, ring)| Arc::clone(ring));
+            laid = Some(name);
+            kept
+        };
+        let ring = generation.ring(|members| self.fixed_facts(members), before);
+        if let Some(name) = laid {
+            let mut rings = self.rings.lock();
+            rings.retain(|(kept, _)| *kept != name);
+            rings.insert(0, (name, Arc::clone(ring)));
+            rings.truncate(RINGS_KEPT);
+        }
+        ring
     }
 
     /// How many of the holder's rows name an engine family, and how many a

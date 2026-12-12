@@ -696,6 +696,65 @@ fn a_probe_writes_the_engine_id_onto_a_row_at_its_bound_of_labels() {
     assert_eq!(written.facts.bounded(&Registrant::Control), Err(past));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_probe_publishes_the_latest_window_when_it_takes_the_worker_lock() {
+    use std::time::Duration;
+
+    use smg_worker::common_proto::EngineLoad;
+    use tokio::time::timeout;
+
+    use crate::worker_host::load_monitor;
+
+    let replica = Replica::new(1, true).expect("registered worker");
+    let adapter = replica.adapter();
+    let worker = replica.object();
+    let state = worker.runtime_state().expect("runtime");
+    state.request_engine_window();
+    let row = || {
+        replica
+            .objects
+            .told_row_under(&replica.store, URL)
+            .expect("row")
+    };
+    let before = row();
+    let monitor = load_monitor(&replica.objects, Duration::from_secs(1));
+    let report = |max_running_requests| {
+        let load = EngineLoad {
+            max_running_requests,
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&worker, 0, &load, before.admitted_at);
+    };
+    let registry = replica.objects.registry();
+    let mut events = registry.subscribe_events();
+    report(8);
+    let verdict = registry.with_another_write_before_the_lock(
+        |_| adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Pending),
+        |_| report(2),
+    );
+    assert_eq!(
+        verdict,
+        ProbeAnswer::Moved {
+            old: ObjectStatus::Pending,
+            new: ObjectStatus::Ready,
+        }
+    );
+    assert!(Arc::ptr_eq(&worker, &replica.object()));
+    assert!(matches!(
+        timeout(Duration::from_secs(1), events.recv()).await,
+        Ok(Ok(WorkerEvent::StatusChanged {
+            new_status: ObjectStatus::Ready,
+            ..
+        }))
+    ));
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    let ready = row();
+    assert_eq!(ready.revision, before.revision + 1);
+    assert_eq!(ready.status, RowStatus::Ready);
+    assert_eq!(ready.facts.max_running, Some(2));
+    assert_eq!(object(&ready).max_running_requests(), Some(2));
+}
+
 #[test]
 fn a_changed_window_and_engine_id_reach_followers_in_one_revision_before_ready() {
     use std::num::NonZeroU32;
@@ -713,11 +772,29 @@ fn a_changed_window_and_engine_id_reach_followers_in_one_revision_before_ready()
     let runtime = worker.runtime_state().expect("worker runtime");
     runtime.report_window_for_test(NonZeroU32::new(8).expect("positive window"));
     assert!(worker.refresh_kv_engine_id(Some("engine-2".to_owned())));
-    let pass = |revision| adapter.probe_outcome(&replica.id, true, revision, ObjectStatus::Pending);
-
-    assert_eq!(pass(replica.revision), ProbeAnswer::Stale);
+    let mut events = replica.objects.registry().subscribe_events();
+    let pass = || adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Pending);
+    assert_eq!(
+        pass(),
+        ProbeAnswer::Moved {
+            old: ObjectStatus::Pending,
+            new: ObjectStatus::Ready,
+        }
+    );
+    let WorkerEvent::Replaced { new, .. } = events.try_recv().expect("the window") else {
+        panic!("expected the window before readiness");
+    };
+    assert_eq!(new.max_running_requests(), Some(8));
+    assert_eq!(new.kv_engine_id().as_deref(), Some("engine-2"));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(WorkerEvent::StatusChanged {
+            new_status: ObjectStatus::Ready,
+            ..
+        })
+    ));
     let published = row();
-    assert_eq!(published.status, RowStatus::Pending);
+    assert_eq!(published.status, RowStatus::Ready);
     assert_eq!(published.revision, before.revision + 1);
     assert_eq!(published.facts.max_running, Some(8));
     assert_eq!(published.facts.labels.len(), 1);
@@ -730,15 +807,8 @@ fn a_changed_window_and_engine_id_reach_followers_in_one_revision_before_ready()
         .contains_key("max_running_requests"));
     assert_eq!(followed.kv_engine_id().as_deref(), Some("engine-2"));
 
-    let current = replica.object().revision();
-    assert_eq!(pass(replica.revision), ProbeAnswer::Stale);
-    assert_eq!(
-        pass(current),
-        ProbeAnswer::Moved {
-            old: ObjectStatus::Pending,
-            new: ObjectStatus::Ready,
-        }
-    );
+    assert_eq!(pass(), ProbeAnswer::Stale);
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
     assert_eq!(row().revision, published.revision);
     replica.assert_statuses(Some(RowStatus::Ready), ObjectStatus::Ready);
 }

@@ -1200,7 +1200,7 @@ fn a_write_over_a_row_written_around_the_holder_is_refused_and_lays_nothing() {
                 read,
                 seen,
                 None,
-                WindowSource::Registration,
+                WindowSource::Patch,
             )
         }),
         ("a key's next life", |replica, read| {

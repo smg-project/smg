@@ -113,7 +113,7 @@ use tracing::{debug, info, warn};
 #[cfg(feature = "workflow")]
 use crate::connection::engine::EngineConnector;
 #[cfg(feature = "workflow")]
-use crate::health::engine_window;
+use crate::health::engine_window::{on_load_report, poll_scope, Report};
 use crate::{
     connection::engine::LoadSource,
     health::liveness,
@@ -1121,7 +1121,7 @@ impl<G: Generation> WorkerMonitor<G> {
             .record(worker, dp_rank, &*report, received_at, sampled_at);
         #[cfg(feature = "workflow")]
         if let Some(state) = runtime.as_deref() {
-            engine_window::on_load_report(&self.worker_registry, worker, state, report, 0);
+            on_load_report(&self.worker_registry, worker, state, report, Report::Push);
         }
         liveness::on_load_report(
             worker,
@@ -1461,21 +1461,21 @@ impl<G: Generation> WorkerMonitor<G> {
                 });
             }
         }
-        // A worker polled because a rank's records went quiet (`fallback`)
-        // takes the poll's figures for the ranks that pushed nothing since
-        // the tick began. A rank that pushed since keeps the stream's row,
-        // in the report on file and in the report this poll publishes,
-        // whether the poll's answer names the rank or not.
+        // As on file, ranks that pushed since the poll began keep their
+        // rows even if the answer omitted them. The rest take the poll.
         for ((_, response), (newer, stream_sampled_at)) in engine.iter_mut().zip(kept) {
             let Some(load) = response.as_mut().filter(|load| !load.loads.is_empty()) else {
                 continue;
             };
-            // One sample instant per report, the earlier of the two: the
-            // carried rows keep their stream's, so the scorer releases
-            // no dispatch they never saw; the poll's own rows cost their
-            // in-flight dispatches once more until the next report, the
-            // safe side.
+            // The earlier instant keeps credit for sends the push missed,
+            // even if the polled rows count them again until the next report.
+            // Two polls can carry the same push, so date their own rows.
             load.sampled_at = Some(stream_sampled_at.map_or(read_at, |at| at.min(read_at)));
+            if stream_sampled_at.is_some() {
+                for row in &mut load.loads {
+                    row.sampled_at.get_or_insert(read_at);
+                }
+            }
             let polled_rows = load.loads.len();
             for row in newer {
                 if let Some(entry) = load
@@ -3596,7 +3596,7 @@ async fn poll_group<G: Generation>(
                 monitor.reconcile_engine(&mut engine, asked_at)
             };
             #[cfg(feature = "workflow")]
-            let polled = engine_window::polled_ranks(&engine);
+            let polled = poll_scope(&engine);
             for ((worker, response), carries_rank_capacity) in
                 engine.into_iter().zip(carries_rank_capacity)
             {
@@ -3613,7 +3613,7 @@ async fn poll_group<G: Generation>(
                 #[cfg(feature = "workflow")]
                 if let Some(state) = state.as_deref() {
                     let registry = &monitor.worker_registry;
-                    engine_window::on_load_report(registry, &worker, state, &load, polled);
+                    on_load_report(registry, &worker, state, &load, polled);
                 }
                 liveness::on_load_report(&worker, state.as_deref(), waiting, None, false, None);
                 group_loads.push((worker, load, carries_rank_capacity));

@@ -459,6 +459,35 @@ async fn an_outcome_behind_its_terms_end_is_not_written() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_early_window_keeps_the_revision_an_unchecked_registration_connects() {
+    use std::num::NonZeroU32;
+
+    let mut replica = Replica::new().expect("a replica");
+    let mut unchecked = facts(A, 1);
+    unchecked.health.probes = false;
+    let id = replica.register(unchecked);
+    let holder = replica.workers.holder();
+    let row = || holder.read_row(id).expect("registered row");
+    let registered = row();
+    let (object, worker) = replica.object(id).expect("worker");
+    let state = worker.runtime_state().expect("runtime");
+    let term = replica.lead().expect("a term");
+    assert!(comes(|| state.reads_engine_window()).await);
+
+    state.report_window_for_test(NonZeroU32::new(4).expect("positive"));
+    holder
+        .publish_window(&replica.store, &object, worker.revision(), term)
+        .expect("current worker");
+    assert_eq!(row().revision, registered.revision);
+    holder.connect_row(&replica.store, id, registered.revision);
+    assert_eq!(row().status, WorkerStatus::Ready);
+    assert!(comes(|| row().facts.max_running == Some(4)).await);
+    assert_eq!(row().revision, registered.revision + 1);
+    assert_eq!(replica.counted(WorkerType::Regular), [0, 0]);
+    assert!(replica.stopped().await);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unchecked_ready_worker_supplies_a_window_without_a_health_verdict() {
     use std::num::NonZeroU32;
 
@@ -618,6 +647,7 @@ async fn a_take_probes_at_once_a_row_whose_point_found_no_loop_and_each_other_at
 
     time::sleep(Duration::from_secs(100)).await;
     assert_eq!(replica.connector.connects(), 0, "a standby dialed");
+    replica.heard.of_one_take();
     replica.heard.applied(at(97));
     replica.heard.forget();
     replica.lead().expect("a term");
@@ -859,7 +889,9 @@ async fn publishing_the_window_does_not_skip_the_interval_between_successes() {
         .expect("registration")
         .id();
 
-    assert!(comes(|| replica.counted(WorkerType::Regular) == [0, 2]).await);
+    assert!(comes(|| replica.counted(WorkerType::Regular) == [0, 1]).await);
+    time::advance(INTERVAL / 2).await;
+    assert_eq!(replica.counted(WorkerType::Regular), [0, 1]);
     let pending = holder.told_row(&replica.store, row).expect("the row");
     assert_eq!(pending.status, WorkerStatus::Pending);
     assert_eq!(pending.facts.max_running, Some(8));
@@ -867,8 +899,9 @@ async fn publishing_the_window_does_not_skip_the_interval_between_successes() {
     let (_, worker) = replica.object(row).expect("the worker");
     assert_eq!(worker.max_running_requests(), Some(8));
 
-    time::advance(INTERVAL + INTERVAL / 2).await;
+    time::advance(INTERVAL).await;
     assert!(comes(|| replica.status(row) == Some(WorkerStatus::Ready)).await);
+    assert_eq!(replica.counted(WorkerType::Regular), [0, 2]);
     let ready = holder.told_row(&replica.store, row).expect("the row");
     assert_eq!(ready.revision, pending.revision);
     assert_eq!(ready.facts.max_running, Some(8));
@@ -982,6 +1015,8 @@ async fn the_last_rank_corrects_the_provisional_window_on_the_row_and_every_hand
     let mut facts = facts(A, 1);
     facts.engine_kind = "sglang".to_owned();
     let id = replica.register(facts);
+    let (_, subscribed) = replica.object(id).expect("worker on standby");
+    let revision = subscribed.revision();
     replica.lead().expect("a term");
     assert!(comes(|| replica.status(id) == Some(WorkerStatus::Ready)).await);
     let holder = replica.workers.holder();
@@ -989,6 +1024,7 @@ async fn the_last_rank_corrects_the_provisional_window_on_the_row_and_every_hand
     let before = row();
     assert_eq!(before.facts.max_running, Some(2048));
     let (_, worker) = replica.object(id).expect("a worker");
+    assert!(Arc::ptr_eq(&subscribed, &worker));
     let monitor = load_monitor(&holder, INTERVAL);
     let push = |rank, max_running_requests| {
         let sample = EngineLoad {
@@ -1004,7 +1040,9 @@ async fn the_last_rank_corrects_the_provisional_window_on_the_row_and_every_hand
     assert_eq!(row().revision, before.revision + 1);
     assert!(row().facts.labels.is_empty());
     assert_eq!(worker.max_running_requests(), Some(1024));
-    let (_, current) = replica.object(id).expect("the replacement");
+    let (_, current) = replica.object(id).expect("the worker after both reports");
+    assert!(Arc::ptr_eq(&subscribed, &current));
+    assert_eq!(current.revision(), revision);
     assert_eq!(current.max_running_requests(), Some(1024));
     assert!(replica.stopped().await);
 }

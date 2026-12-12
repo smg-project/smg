@@ -53,11 +53,17 @@ async fn an_old_decode_handle_sees_the_first_window_and_its_later_changes() {
     assert!(two.inherit_shared_state_from(one.as_ref()));
     let granted = waiting.await.expect("waiter").expect("second room");
     assert_eq!(two.pd_admitted(), 2);
-    drop((held, granted));
+    let mut queued = std::pin::pin!(admit_decode(&old, "m", 1));
+    assert!(futures::poll!(&mut queued).is_pending());
     let open = decode_worker(old.url(), None);
     assert!(open.inherit_shared_state_from(two.as_ref()));
+    assert!(queued.await.expect("no limit").is_none());
+    assert_eq!(open.pd_admitted(), 2);
+    assert_eq!(open.pd_waiting_rooms(), 0);
     assert!(matches!(try_admit_decode(&one, 1), Tried::NoWindow));
     assert!(admit_decode(&two, "m", 3).await.expect("open").is_none());
+    drop((held, granted));
+    assert_eq!(open.pd_admitted(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -81,6 +87,29 @@ async fn a_queued_claim_obeys_a_smaller_running_window_after_replacement() {
     assert!(matches!(try_admit_decode(&old, 1), Tried::Full));
     drop((held, granted));
     assert_eq!(new.pd_admitted(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_batch_sheds_as_soon_as_it_outgrows_the_running_window() {
+    use std::task::Poll;
+
+    let old = decode_worker("grpc://127.0.0.1:9932", Some(4));
+    let held = admit_decode(&old, "m", 4).await.expect("four rooms");
+    let mut ahead = std::pin::pin!(admit_decode(&old, "m", 1));
+    assert!(futures::poll!(&mut ahead).is_pending());
+    let mut waiting = std::pin::pin!(admit_decode(&old, "m", 3));
+    assert!(futures::poll!(&mut waiting).is_pending());
+
+    let new = decode_worker(old.url(), Some(2));
+    assert!(new.inherit_shared_state_from(old.as_ref()));
+    let Poll::Ready(Err(response)) = futures::poll!(&mut waiting) else {
+        panic!("the batch cannot fit even after all claims return");
+    };
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(new.pd_waiting_rooms(), 1);
+    assert_eq!(new.pd_admitted(), 4);
+    drop(held);
+    assert!(ahead.await.expect("the narrow request fits").is_some());
 }
 
 fn window_report(
@@ -150,9 +179,7 @@ async fn the_running_window_follows_registration_and_loads_on_every_wire() {
         identity::basic::RunningWindow,
         registry::event::WorkerEvent,
         settings::UnhealthyRemovalScope,
-        test_support::{
-            BasicWorkerBuilder as TestWorker, LoadReaders, WorkerMonitor, WorkerRegistry,
-        },
+        test_support::{LoadReaders, WorkerMonitor, WorkerRegistry},
         worker::{HealthCheckConfig, WorkerStatus},
     };
     use tokio::{net::TcpListener, sync::watch, time::timeout};
@@ -200,8 +227,8 @@ async fn the_running_window_follows_registration_and_loads_on_every_wire() {
                         healthy: true,
                         message: String::new(),
                     }));
-                    let worker: Arc<dyn Worker> = Arc::new(
-                        TestWorker::new(url)
+                    let decode = || {
+                        BasicWorkerBuilder::new(url)
                             .connection_mode(mode)
                             .runtime_type(runtime)
                             .worker_type(WorkerType::Decode)
@@ -209,19 +236,29 @@ async fn the_running_window_follows_registration_and_loads_on_every_wire() {
                                 success_threshold: 1,
                                 ..Default::default()
                             })
-                            .engine_connection(engine)
-                            .build(),
-                    );
-                    let state = worker.runtime_state().expect("runtime");
-                    state.request_engine_window();
+                    };
                     let registry = Arc::new(WorkerRegistry::new());
-                    registry.register(Arc::clone(&worker)).expect("worker");
+                    let old: Arc<dyn Worker> = Arc::new(decode().build());
+                    let id = registry.register(Arc::clone(&old)).expect("worker");
+                    assert!(
+                        matches!(try_admit_decode(&old, 1), Tried::NoWindow),
+                        "{case}"
+                    );
+                    let worker: Arc<dyn Worker> =
+                        Arc::new(decode().engine_connection(engine).build());
+                    worker
+                        .runtime_state()
+                        .expect("runtime")
+                        .request_engine_window();
+                    assert!(registry.replace(&id, Arc::clone(&worker)), "{case}");
+                    let state = worker.runtime_state().expect("shared runtime");
                     let mut events = registry.subscribe_events();
                     let config = WorkerManagerConfig {
                         default_check_interval_secs: 60,
                         remove_unhealthy: UnhealthyRemovalScope::Disabled,
                     };
-                    let mut manager = WorkerManager::start(Arc::clone(&registry), config, None);
+                    let mut manager =
+                        WorkerManager::start(Arc::clone(&registry), config.clone(), None);
                     let revision = worker.revision();
                     assert!(
                         matches!(
@@ -235,6 +272,7 @@ async fn the_running_window_follows_registration_and_loads_on_every_wire() {
                     );
                     manager.shutdown().await;
                     assert_eq!(admission_window(worker.as_ref()), first, "{case}");
+                    assert_eq!(admission_window(old.as_ref()), first, "{case}");
                     assert_eq!(
                         state.engine_window(revision),
                         Some(worker.running_window()),
@@ -245,6 +283,21 @@ async fn the_running_window_follows_registration_and_loads_on_every_wire() {
                         ranks > 1,
                         "{case}"
                     );
+                    if mode == ConnectionMode::Http && first.is_none() && later > 0 {
+                        reply.send_replace(serde_json::json!({(key): later}));
+                        let mut retry = WorkerManager::start_with_sink_due(
+                            Arc::clone(&registry),
+                            registry.clone(),
+                            config,
+                            None,
+                            |_| Some(Duration::ZERO),
+                        );
+                        while worker.running_window() == RunningWindow::Unreported {
+                            tokio::task::yield_now().await;
+                        }
+                        retry.shutdown().await;
+                        assert_eq!(admission_window(old.as_ref()), expected, "{case}");
+                    }
                     let monitor = Arc::new(WorkerMonitor::new(
                         registry,
                         Arc::new(LoadReaders::Aware),
@@ -279,6 +332,7 @@ async fn the_running_window_follows_registration_and_loads_on_every_wire() {
                     assert_eq!(state.engine_window(revision), Some(window), "{case}");
                     assert_eq!(worker.running_window(), window, "{case}");
                     assert_eq!(admission_window(worker.as_ref()), expected, "{case}");
+                    assert_eq!(admission_window(old.as_ref()), expected, "{case}");
                     if let Some(limit) = expected {
                         push(0, 77);
                         assert_eq!(worker.running_window(), window, "{case}");
@@ -286,14 +340,14 @@ async fn the_running_window_follows_registration_and_loads_on_every_wire() {
                         else {
                             panic!("{case} did not admit the window");
                         };
-                        assert!(
-                            matches!(try_admit_decode(&worker, 1), Tried::Full),
-                            "{case}"
-                        );
+                        assert!(!has_free_room(old.as_ref()), "{case}");
+                        assert!(matches!(try_admit_decode(&old, 1), Tried::Full), "{case}");
+                        let mut next = std::pin::pin!(admit_decode(&old, "m", 1));
+                        assert!(futures::poll!(&mut next).is_pending(), "{case}");
                     } else {
                         assert!(has_free_room(worker.as_ref()), "{case}");
                         assert!(
-                            matches!(try_admit_decode(&worker, 1), Tried::NoWindow),
+                            matches!(try_admit_decode(&old, 1), Tried::NoWindow),
                             "{case}"
                         );
                     }
@@ -310,7 +364,7 @@ async fn the_running_window_follows_registration_and_loads_on_every_wire() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn a_registered_workers_running_window_bounds_a_burst_at_the_gateway() {
-    for (initial, ranks) in [(2, 1), (0, 1), (4, 2)] {
+    for (initial, ranks) in [(2, 1), (0, 1), (4, 2), (0, 2)] {
         Box::pin(register_and_dispatch(initial, ranks)).await;
     }
 }
@@ -370,9 +424,10 @@ async fn register_and_dispatch(initial: u16, ranks: u16) {
                     return Err(StatusCode::NOT_FOUND);
                 }
                 let limit = *loads.borrow();
+                let first = initial.max(limit);
                 let second = if limit == initial { 0 } else { limit };
                 Ok(Json(json!({"dp_rank_count": ranks, "loads": [
-                    {"dp_rank": 0, "max_running_requests": initial},
+                    {"dp_rank": 0, "max_running_requests": first},
                     {"dp_rank": 1, "max_running_requests": second}
                 ]})))
             }),
@@ -386,6 +441,7 @@ async fn register_and_dispatch(initial: u16, ranks: u16) {
     let addresses = controller.addresses();
     let address = addresses.of(Scope::Gateway).expect("gateway listener");
     let control = addresses.of(Scope::Control).expect("control listener");
+    let workers = controller.workers();
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
     let served = controller.serve(async {
@@ -447,6 +503,12 @@ async fn register_and_dispatch(initial: u16, ranks: u16) {
             }
         };
         assert_eq!(decode.worker_type(), &WorkerType::Decode);
+        let check_window = |expected| {
+            let row = workers.read_row_under(&url).expect("registered row");
+            assert_eq!(row.facts.max_running, expected);
+            assert_eq!(decode.running_window().count(), expected);
+        };
+        check_window((initial > 0).then_some(u32::from(initial)));
         let capacity =
             WorkerCapacity::spawn(Arc::clone(registry), CapacityTrackerSettings::default());
         let announced = async |limit| {
@@ -477,7 +539,7 @@ async fn register_and_dispatch(initial: u16, ranks: u16) {
             );
             announced(2).await;
         }
-        assert_eq!(decode.max_running_requests(), Some(2));
+        check_window(Some(2));
         assert_eq!(capacity.source(), CapacitySource::WorkerReported);
         assert_eq!(capacity.current(), 2);
 
@@ -754,7 +816,7 @@ fn an_unreported_window_is_announced_and_published_as_zero() {
     use crate::observability::metrics::test_support::render_with_recorder;
 
     let rendered = render_with_recorder(|| {
-        announce_decode_window(decode_worker("grpc://127.0.0.1:9907", None).as_ref());
+        announce_decode_window(decode_worker("grpc://127.0.0.1:9907?token=private", None).as_ref());
         announce_decode_window(decode_worker("grpc://127.0.0.1:9908", Some(64)).as_ref());
     });
     logs.assert(|lines: &[&str]| {
@@ -763,7 +825,7 @@ fn an_unreported_window_is_announced_and_published_as_zero() {
             .filter(|line| line.contains("PD admission is off for this decode worker"))
             .collect();
         match warned.as_slice() {
-            [line] if line.contains("grpc://127.0.0.1:9907") => Ok(()),
+            [line] if line.contains("grpc://127.0.0.1:9907") && !line.contains("private") => Ok(()),
             _ => Err(format!(
                 "one warning, for the worker without a window, expected: {warned:?}"
             )),

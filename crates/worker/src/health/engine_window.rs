@@ -5,6 +5,7 @@ use std::{collections::HashMap, num::NonZeroU32, sync::Arc, time::Duration};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_with::{serde_as, DisplayFromStr, PickFirst};
+use tokio::time::{timeout, Instant};
 use tonic::Code;
 use tracing::warn;
 
@@ -14,7 +15,8 @@ use crate::{
     },
     labels::flat_labels,
     registry::{event::WorkerSignal, Generation, WorkerRegistry},
-    runtime::WindowLabels,
+    runtime::{LoadCount, RankCount, WindowLabels},
+    value_bounds,
     worker::WorkerLoadResponse,
     workflow::{dp_info_from_labels, http_base_url, DP_WIDTH_LABELS},
 };
@@ -29,58 +31,74 @@ pub(super) async fn after_probe(worker: &dyn Worker, revision: u64, passed: bool
         runtime.invalidate_engine_window(revision);
         return;
     }
-    let Some(previous) = runtime.window_read_due(revision) else {
+    let Some(previous) = runtime.begin_window_read(revision) else {
         return;
     };
-    let timeout = Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
-    let error = match tokio::time::timeout(timeout, read(worker, previous)).await {
-        Ok(Ok(info)) => {
+    match read(worker, previous).await {
+        Ok(info) => {
             if runtime.record_engine_window(revision, info.answer, info.ranks, info.labels) {
                 warn!(
                     worker = worker.redacted_url(),
                     "Worker has no running window. Decode requests have room"
                 );
             }
-            return;
         }
-        Ok(Err(error)) => error,
-        Err(_) => format!("timed out after {}s", timeout.as_secs()),
-    };
-    if runtime.retry_engine_window(revision) {
-        warn!(
-            worker_url = %worker.redacted_url(),
-            %error,
-            "Could not read the running window, will retry on the next passing probe"
-        );
+        Err(error) if runtime.retry_engine_window(revision) => {
+            warn!(
+                worker_url = %worker.redacted_url(),
+                %error,
+                "Could not read the running window, will retry on the next passing probe"
+            );
+        }
+        Err(_) => {}
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Report {
+    Push,
+    Poll,
+    Split(usize),
 }
 
 /// The monitor splits one poll into rank order. A missing or silent rank
 /// leaves the whole answer provisional, even on a worker pinned to one rank.
-pub(crate) fn polled_ranks(members: &[(Arc<dyn Worker>, Option<WorkerLoadResponse>)]) -> usize {
+pub(crate) fn poll_scope(members: &[(Arc<dyn Worker>, Option<WorkerLoadResponse>)]) -> Report {
     if members.len() < 2 {
-        return 0;
+        return Report::Poll;
     }
     for (rank, (worker, report)) in members.iter().enumerate() {
         let Some([load]) = report.as_ref().map(|r| r.loads.as_slice()) else {
-            return 0;
+            return Report::Poll;
         };
         if worker.dp_rank() != Some(rank)
             || usize::try_from(load.dp_rank) != Ok(rank)
             || load.worker.is_some()
             || load.max_running_requests <= 0
         {
-            return 0;
+            return Report::Poll;
         }
     }
-    members.len()
+    Report::Split(members.len())
 }
 
-fn reported_ranks(report: &WorkerLoadResponse) -> usize {
-    report
-        .loads
-        .len()
-        .max(usize::try_from(report.dp_rank_count).unwrap_or(0))
+impl Report {
+    fn ranks(self, report: &WorkerLoadResponse) -> RankCount {
+        // Pushes count only the ranks heard from. A partial poll can
+        // list rank one alone, which still requires at least two ranks.
+        let declared = match self {
+            Self::Push => 0,
+            Self::Poll => usize::try_from(report.dp_rank_count).unwrap_or(0),
+            Self::Split(ranks) => ranks,
+        };
+        let seen = report
+            .loads
+            .iter()
+            .filter_map(|load| usize::try_from(load.dp_rank).ok())
+            .max()
+            .map_or(0, |rank| rank + 1);
+        RankCount::new(declared, seen)
+    }
 }
 
 pub(crate) fn on_load_report<G: Generation>(
@@ -88,7 +106,7 @@ pub(crate) fn on_load_report<G: Generation>(
     worker: &Arc<dyn Worker>,
     runtime: &WorkerRuntime,
     report: &WorkerLoadResponse,
-    polled: usize,
+    source: Report,
 ) {
     let Some(revision) = runtime.awaiting_load_window() else {
         return;
@@ -99,10 +117,12 @@ pub(crate) fn on_load_report<G: Generation>(
     let Some(worker_id) = registry.get_id_by_url(worker.url()) else {
         return;
     };
+    let mut ranks = source.ranks(report);
+    ranks.include(RankCount::new(worker.dp_size().unwrap_or(0), 0));
     let changed = registry.apply_if_revision(&worker_id, revision, |current| {
         let changed = Arc::ptr_eq(current, worker)
-            && runtime.observe_load_window(revision, reported_ranks(report), |ranks, labels| {
-                load_window(worker.as_ref(), report, ranks, labels, polled)
+            && runtime.observe_load_window(revision, ranks, |ranks| {
+                load_count(worker.as_ref(), report, ranks, source)
             });
         (changed, None)
     });
@@ -116,41 +136,63 @@ pub(crate) fn on_load_report<G: Generation>(
 #[derive(Debug)]
 struct ServerWindow {
     answer: Option<RunningWindow>,
-    ranks: usize,
+    ranks: RankCount,
     labels: WindowLabels,
 }
 
 async fn read(worker: &dyn Worker, previous: WindowLabels) -> Result<ServerWindow, String> {
-    let connection = match worker.connection_mode() {
-        ConnectionMode::Http => None,
-        ConnectionMode::Grpc | ConnectionMode::Zmq => Some(
-            worker
-                .engine_connection()
-                .await
-                .map_err(|_| "engine connection failed")?
-                .ok_or("no engine connection")?,
-        ),
-    };
-    let labels = if let Some(engine) = connection.as_ref() {
-        match engine.server_labels().await {
+    let budget = Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
+    let started = Instant::now();
+    let server_info = async {
+        if *worker.connection_mode() == ConnectionMode::Http {
+            return Ok((http_labels(worker).await?, None));
+        }
+        let engine = worker
+            .engine_connection()
+            .await
+            .map_err(|_| "engine connection failed")?
+            .ok_or("no engine connection")?;
+        let labels = match engine.server_labels().await {
             Ok(labels) => Some(labels),
             Err(status) if status.code() == Code::Unimplemented => None,
             Err(status) => return Err(format!("GetServerInfo failed with {}", status.code())),
-        }
-    } else {
-        http_labels(worker).await?
+        };
+        Ok((labels, Some(engine)))
     };
-    let mut supported = labels.is_some();
+    let (labels, connection) = timeout(budget, server_info)
+        .await
+        .map_err(|_| format!("timed out after {}s", budget.as_secs()))??;
+    let info = server_window(worker, previous, labels)?;
+    if info.answer.and_then(RunningWindow::count).is_some() {
+        return Ok(info);
+    }
+    let Some(engine) = connection else {
+        return Ok(info);
+    };
+    let remaining = budget.saturating_sub(started.elapsed());
+    let loads = match timeout(remaining, engine.get_loads()).await {
+        Ok(result) => result.map_err(|status| status.code()),
+        Err(_) => Err(Code::DeadlineExceeded),
+    };
+    info.with_loads(worker, loads)
+}
+
+fn server_window(
+    worker: &dyn Worker,
+    previous: WindowLabels,
+    labels: Option<HashMap<String, String>>,
+) -> Result<ServerWindow, String> {
+    let supported = labels.is_some();
     let mut labels = labels.unwrap_or_default();
     if let Some(size) = labels.remove("data_parallel_size") {
         labels.entry("dp_size".to_owned()).or_insert(size);
     }
     // Only multiply the dimensions the engine reported together. A
     // registered width can describe a split of those same schedulers.
-    let ranks = dp_info_from_labels(&labels)
+    let mut ranks = dp_info_from_labels(&labels)
         .map_err(|_| "invalid DP width in server info")?
-        .map_or(1, |info| info.dp_size)
-        .max(worker.dp_size().unwrap_or(1));
+        .map_or(0, |info| info.dp_size)
+        .max(worker.dp_size().unwrap_or(0));
     let registered = &worker.metadata().spec.labels;
     for key in DP_WIDTH_LABELS {
         if let Some(value) = registered.get(key) {
@@ -158,8 +200,10 @@ async fn read(worker: &dyn Worker, previous: WindowLabels) -> Result<ServerWindo
         }
     }
     let width = previous.attention_width(&labels, worker.dp_size().unwrap_or(ranks));
-    let mut ranks = ranks.max(usize::try_from(width).map_err(|_| "invalid attention width")?);
-    let labels = WindowLabels::read(&labels, width)
+    if width > 1 {
+        ranks = ranks.max(usize::try_from(width).map_err(|_| "invalid attention width")?);
+    }
+    let labels = WindowLabels::read(&labels, width, None)
         .map_err(|key| format!("invalid {key} in server info"))?;
     let mut window = labels.for_worker(worker.dp_rank().is_some());
     let labels = labels.for_loads(previous);
@@ -168,84 +212,78 @@ async fn read(worker: &dyn Worker, previous: WindowLabels) -> Result<ServerWindo
             window = RunningWindow::Provisional(n);
         }
     }
-    if window == RunningWindow::Unreported {
-        if let Some(engine) = connection {
-            match engine.get_loads().await {
-                Ok(report) if report.ranks_are_dp_ranks() => {
-                    supported = true;
-                    ranks = ranks.max(reported_ranks(&report));
-                    window = load_window(worker, &report, ranks, Some(labels), 0)
-                        .unwrap_or(RunningWindow::Unreported);
-                }
-                Ok(_) => {}
-                Err(status) if status.code() == Code::Unimplemented => {}
-                Err(status) => return Err(format!("GetLoads failed with {}", status.code())),
-            }
-        }
-    }
     Ok(ServerWindow {
         answer: supported.then_some(window),
-        ranks,
+        ranks: RankCount::new(ranks, 0),
         labels,
     })
 }
 
-fn load_window(
+impl ServerWindow {
+    fn with_loads(
+        mut self,
+        worker: &dyn Worker,
+        loads: Result<WorkerLoadResponse, Code>,
+    ) -> Result<Self, String> {
+        // A failed fallback cannot erase the rank width from server info.
+        let mut report = match loads {
+            Ok(report) if report.ranks_are_dp_ranks() => report,
+            Err(code) if code != Code::Unimplemented && self.answer.is_none() => {
+                return Err(format!("GetLoads failed with {code}"));
+            }
+            _ => return Ok(self),
+        };
+        value_bounds::bound_ranks(&mut report.loads, worker.dp_rank(), true);
+        self.ranks.include(Report::Poll.ranks(&report));
+        let sample = load_count(worker, &report, self.ranks.confirmed(), Report::Poll);
+        self.answer = Some(
+            sample.map_or(RunningWindow::Unreported, |(count, complete)| {
+                count.window(Some(self.labels), complete)
+            }),
+        );
+        Ok(self)
+    }
+}
+
+fn load_count(
     worker: &dyn Worker,
     report: &WorkerLoadResponse,
-    ranks: usize,
-    labels: Option<WindowLabels>,
-    polled: usize,
-) -> Option<RunningWindow> {
+    ranks: Option<usize>,
+    source: Report,
+) -> Option<(LoadCount, bool)> {
     let positive = |value| u32::try_from(value).ok().and_then(NonZeroU32::new);
     let limits = report
         .loads
         .iter()
         .filter_map(|load| positive(load.max_running_requests));
-    let complete = labels.is_some()
-        && (polled >= ranks
+    let complete = ranks.is_some_and(|ranks| {
+        matches!(source, Report::Split(n) if n == ranks)
             || (report.lists_every_rank()
-                && report.loads.len() >= ranks
-                && report.names_dp_ranks(report.loads.len())
-                && limits.clone().count() == report.loads.len()));
-    let scoped = |count| {
-        if complete {
-            RunningWindow::Reported(count)
-        } else {
-            RunningWindow::Provisional(count)
-        }
-    };
-    if let Some(rank) = worker.dp_rank() {
+                && report.loads.len() == ranks
+                && report.names_dp_ranks(ranks)
+                && limits.clone().count() == ranks)
+    });
+    let count = if let Some(rank) = worker.dp_rank() {
         let load = report
             .loads
             .iter()
             .find(|load| usize::try_from(load.dp_rank) == Ok(rank))?;
-        let limit = positive(load.max_running_requests)?;
-        let limit = match labels {
-            Some(labels) => labels.load_count(limit, true),
-            None => {
-                // Before server info arrives, the report could be the engine total.
-                let width = WindowLabels::EMPTY.attention_width(
-                    &worker.metadata().spec.labels,
-                    worker.dp_size().unwrap_or(1),
-                );
-                WindowLabels::rank_limit(limit, width)
-            }
-        };
-        return Some(scoped(limit));
-    }
-    if worker.metadata().spec.runtime_type == RuntimeType::Trtllm {
+        let count = positive(load.max_running_requests)?;
+        let width = WindowLabels::EMPTY.attention_width(
+            &worker.metadata().spec.labels,
+            worker.dp_size().unwrap_or(1),
+        );
+        LoadCount::Rank { count, width }
+    } else if worker.metadata().spec.runtime_type == RuntimeType::Trtllm {
         if !complete {
             return None;
         }
         let total = limits.fold(0u32, |sum, n| sum.saturating_add(n.get()));
-        return NonZeroU32::new(total).map(RunningWindow::Reported);
-    }
-    Some(scoped(
-        labels
-            .unwrap_or(WindowLabels::EMPTY)
-            .load_count(limits.min()?, false),
-    ))
+        LoadCount::Total(NonZeroU32::new(total)?)
+    } else {
+        LoadCount::Minimum(limits.min()?)
+    };
+    Some((count, complete))
 }
 
 #[derive(Deserialize, Serialize)]

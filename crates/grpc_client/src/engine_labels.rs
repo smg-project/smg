@@ -167,13 +167,8 @@ fn scheduler_window(labels: &mut HashMap<String, String>, scheduler: Option<&pro
     if labels.get(KEY).is_some_and(positive) {
         return;
     }
-    let configured = labels.remove(KEY);
-    pick_prost_fields(labels, scheduler, &[KEY]);
-    if !labels.get(KEY).is_some_and(positive) {
-        labels.remove(KEY);
-        if let Some(value) = configured {
-            labels.insert(KEY.to_owned(), value);
-        }
+    if let Some(value) = prost_label(scheduler, KEY).filter(positive) {
+        labels.insert(KEY.to_owned(), value);
     }
 }
 
@@ -311,28 +306,25 @@ const TOKENSPEED_GRPC_KEYS: &[&str] = &[
 
 /// Pick specific keys from a `prost_types::Struct`.
 fn pick_prost_fields(labels: &mut HashMap<String, String>, s: &prost_types::Struct, keys: &[&str]) {
-    for key in keys {
-        if let Some(val) = s.fields.get(*key) {
-            if let Some(ref kind) = val.kind {
-                match kind {
-                    prost_types::value::Kind::StringValue(s) if !s.is_empty() && s != "null" => {
-                        labels.insert((*key).to_string(), s.clone());
-                    }
-                    prost_types::value::Kind::NumberValue(n) if *n != 0.0 => {
-                        let formatted = if *n == (*n as i64) as f64 {
-                            (*n as i64).to_string()
-                        } else {
-                            n.to_string()
-                        };
-                        labels.insert((*key).to_string(), formatted);
-                    }
-                    prost_types::value::Kind::BoolValue(b) => {
-                        labels.insert((*key).to_string(), b.to_string());
-                    }
-                    _ => {}
-                }
-            }
+    for &key in keys {
+        if let Some(value) = prost_label(s, key) {
+            labels.insert(key.to_string(), value);
         }
+    }
+}
+
+fn prost_label(message: &prost_types::Struct, key: &str) -> Option<String> {
+    use prost_types::value::Kind;
+
+    match message.fields.get(key)?.kind.as_ref()? {
+        Kind::StringValue(s) if !s.is_empty() && s != "null" => Some(s.clone()),
+        Kind::NumberValue(n) if *n != 0.0 => Some(if *n == (*n as i64) as f64 {
+            (*n as i64).to_string()
+        } else {
+            n.to_string()
+        }),
+        Kind::BoolValue(b) => Some(b.to_string()),
+        _ => None,
     }
 }
 
@@ -728,9 +720,7 @@ mod tests {
         assert!(!unknown.to_labels().contains_key("max_num_seqs"));
     }
 
-    /// The `/workers` metadata path for TokenSpeed: curated `server_args` keys
-    /// become labels, everything else (unlisted keys, scheduler_info, runtime
-    /// state) stays out.
+    /// TokenSpeed exposes selected fields from the server and scheduler.
     #[test]
     fn server_info_to_labels_tokenspeed_picks_curated_keys_and_version() {
         let info = ServerInfo::TokenSpeed(Box::new(tokenspeed_proto::GetServerInfoResponse {
@@ -863,7 +853,7 @@ mod tests {
             labels.get("mm_item_limits").map(String::as_str),
             Some("image=4")
         );
-        // scheduler_info and transient runtime state never become labels.
+        // Transient state stays out of the labels.
         assert!(!labels.contains_key("status"));
         assert!(!labels.contains_key("active_requests"));
         assert!(!labels.contains_key("uptime_seconds"));

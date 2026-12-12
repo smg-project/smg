@@ -903,10 +903,9 @@ async fn run_health_loop<G: Generation>(
     }
 }
 
-/// Keeps the schedule in step with the registry: a registered or replaced
-/// worker is probed at once, so is one whose status moves into a probed state
-/// while the schedule holds no deadline for it, a removed one leaves the
-/// schedule, and a lagged subscription rebuilds it from a fresh snapshot.
+/// Probe new workers and replacements immediately. A window publication
+/// keeps the deadline set at launch. A lagged subscription rebuilds the
+/// schedule from a fresh snapshot.
 /// `Break` when the registry is gone and the loop has nothing left to serve.
 fn apply_registry_event<G: Generation>(
     event: Result<WorkerEvent, broadcast::error::RecvError>,
@@ -1331,6 +1330,15 @@ fn report_inherited_state<G: Generation>(
             new: worker,
             ..
         }) => report_shared_state(sink, worker_id, worker.as_ref()),
+        #[cfg(feature = "workflow")]
+        Ok(WorkerEvent::StatusChanged {
+            worker_id,
+            worker,
+            new_status: WorkerStatus::Ready,
+            ..
+        }) if worker.metadata().health_config.disable_health_check => {
+            sink.window_changed(worker_id, worker.revision());
+        }
         Err(broadcast::error::RecvError::Lagged(_)) => report_registry_state(registry, sink),
         Ok(
             WorkerEvent::Registered { .. }

@@ -440,7 +440,7 @@ pub(super) struct EncodeScratch {
     /// The offered encoders a spread's next chunk may take ([`light`]).
     among: Vec<u32>,
     /// Whether the pass held each side (prefill, decode) to the places above when deciding its
-    /// pair; `None` where it answered ahead of its pair ([`Scratch::beside_encode_pair`]).
+    /// pair; `None` where it answered ahead of its pair (`Scratch::beside_encode_pair`).
     pair_under: Option<[bool; 2]>,
 }
 

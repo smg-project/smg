@@ -299,7 +299,7 @@ fn standing(verdict: &str) -> (Standing, &'static str) {
     }
 }
 
-/// The summary's column of a metric: [`SUMMED`]'s in its order, then any other metric a
+/// The summary's column of a metric: `SUMMED`'s in its order, then any other metric a
 /// gate judges, under its table's title. A metric of neither has none.
 fn column(metric: &str, gated: bool) -> Option<(usize, String)> {
     if let Some(at) = SUMMED.iter().position(|(key, _)| *key == metric) {

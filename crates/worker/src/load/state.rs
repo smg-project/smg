@@ -33,8 +33,8 @@
 //!   with no row. Where that entry states a running or waiting request it
 //!   is kept in a side table, with its own sample instant, until the worker
 //!   answers again or leaves, and no further than the first tick of its
-//!   group that finds the sample 30 seconds old: Grand Central's
-//!   read ([`LoadSnapshot::report_or_kept`]) and no other reaches it.
+//!   group that finds the sample 30 seconds old. Only Grand Central reads
+//!   the retained report.
 
 use std::{
     collections::{hash_map::Entry, HashMap},
@@ -89,8 +89,7 @@ struct LoadEntry {
 #[derive(Default)]
 pub struct LoadSnapshot {
     entries: HashMap<Arc<str>, LoadEntry>,
-    /// The last report of each worker whose load fetch fails, beside the
-    /// entries: [`Self::report_or_kept`] alone reads it.
+    /// The last report of each worker whose load fetch fails.
     kept: FxHashMap<Arc<str>, LoadEntry>,
 }
 
@@ -124,10 +123,20 @@ impl LoadSnapshot {
     /// Central's read: its stages age a report by its sample.
     /// [`Self::report`] and [`Self::get`] give no kept report.
     pub fn report_or_kept(&self, url: &str) -> Option<(&WorkerLoadResponse, Instant)> {
-        self.entries
-            .get(url)
-            .or_else(|| self.kept.get(url))
+        self.entry_or_kept(url)
             .map(|entry| (&*entry.load, entry.sampled_at))
+    }
+
+    /// The live or retained report only if `worker` produced it. The registry
+    /// can replace a worker at the same URL before its report is evicted.
+    pub fn report_or_kept_for(&self, worker: &Arc<dyn Worker>) -> Option<&WorkerLoadResponse> {
+        self.entry_or_kept(worker.url())
+            .filter(|entry| Weak::ptr_eq(&entry.source, &Arc::downgrade(worker)))
+            .map(|entry| entry.load.as_ref())
+    }
+
+    fn entry_or_kept(&self, url: &str) -> Option<&LoadEntry> {
+        self.entries.get(url).or_else(|| self.kept.get(url))
     }
 
     #[cfg(test)]
@@ -149,15 +158,27 @@ impl LoadSnapshot {
     /// report sampled now unless it says otherwise.
     #[cfg(any(test, feature = "test-util"))]
     pub fn from_loads_for_test(loads: Vec<(String, WorkerLoadResponse)>) -> Arc<Self> {
+        Self::from_loads_with_sources_for_test(loads, |_| None)
+    }
+
+    /// A test snapshot that records the worker behind each report at publication.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn from_loads_with_sources_for_test(
+        loads: Vec<(String, WorkerLoadResponse)>,
+        source: impl Fn(&str) -> Option<Arc<dyn Worker>>,
+    ) -> Arc<Self> {
         let published_at = Instant::now();
         let entries = loads
             .into_iter()
             .map(|(url, load)| {
-                let dangling: Weak<BasicWorker> = Weak::new();
+                let source: Weak<dyn Worker> = match source(&url) {
+                    Some(worker) => Arc::downgrade(&worker),
+                    None => Weak::<BasicWorker>::new(),
+                };
                 let entry = LoadEntry {
                     sampled_at: load.sampled_at.unwrap_or(published_at),
                     load: Arc::new(load),
-                    source: dangling,
+                    source,
                 };
                 (Arc::<str>::from(url.as_str()), entry)
             })
@@ -279,8 +300,7 @@ impl<G: Generation> LoadState<G> {
     /// URLs, then insert the fresh reports that pass the incarnation fence.
     ///
     /// `failed` are the group's workers whose fetch failed this tick. The
-    /// entry each loses is kept beside the entries, for
-    /// [`LoadSnapshot::report_or_kept`] alone, while it is that worker's
+    /// entry each loses is kept for Grand Central while it is that worker's
     /// own, the worker is its URL's `Ready` worker, the report states a
     /// running or waiting request and its sample is younger than
     /// [`KEPT_REPORT_LIFE`]: a worker with no report reads as an idle one,
@@ -727,6 +747,7 @@ mod tests {
         let old = ready_worker("http://w1:8080", "m");
         let old_id = registry.register(Arc::clone(&old)).unwrap();
         let _ = state.publish_group(&[], vec![(Arc::clone(&old), load(1))]);
+        let before = state.snapshot();
 
         // Replace: same URL, new incarnation.
         registry.remove(&old_id);
@@ -748,7 +769,12 @@ mod tests {
             ended.len() == 1 && Arc::ptr_eq(&ended[0].0, &old) && ended[0].1.is_none(),
             "the old worker's entry went under the replacement's: its series end"
         );
-        assert_eq!(waiting_of(&state.snapshot(), "http://w1:8080"), Some(2));
+        let after = state.snapshot();
+        assert_eq!(waiting_of(&after, "http://w1:8080"), Some(2));
+        for (snapshot, source, other) in [(before, &old, &new), (after, &new, &old)] {
+            assert!(snapshot.report_or_kept_for(source).is_some());
+            assert!(snapshot.report_or_kept_for(other).is_none());
+        }
     }
 
     /// A group publish checks the incarnation by identity, not by URL: a

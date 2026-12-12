@@ -156,8 +156,11 @@ The record writer and its tests are 3,354 more.
   Under `least_load`, `power_of_two`, `cache_aware` and `prefix_hash` a single request that states a route's rule is held to its rule's workers ahead of its first decision too, by its scorers' word (`Scorer::orders_by_its_rows`, section 5.6).
   A figure such a scorer takes over the rows it is handed then counts no worker the rule refuses, as classic's candidates hold none.
   Under `power_of_two` a first attempt that states no demand and no budget is drawn among its rule's workers, over 16 workers or more with no data-parallel ranks (section 5.6).
+  A pair and an encode request that state a route's rule are held so too under `least_load`, `cache_aware` and `prefix_hash`.
+  `bucket` holds a pair by the balance it reads over a prefill's rows.
   Cases of the crate hold that, and no sheet's line.
-  Open: a pair's and an encode request's sides under those scorers, and the balance `bucket` reads over a prefill's rows.
+  Open: a pair under `power_of_two` where its picker draws two rows: its rule is still asked of the pick.
+  Its two workers are drawn among every worker of a list, so a draw that lands on a decode the rule refuses leaves the pair to the draw's other decode.
 
 - `cache_aware` on that engine: a single request whose maker names its entry by token ids (`RequestMaker::token_key`) can be decided in the host's token tree, where the host lends it, the model has no index of cache events and the profile reads sent prefixes and names the holders' rows, as the preset does: the record's first two faults do not reach it.
   A single request of token ids under a model whose index of cache events holds a block reads the index alone, where the table its decision takes read the index as holding one and a prefix stage of its profile reads cache events.
