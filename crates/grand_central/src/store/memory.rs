@@ -3341,12 +3341,6 @@ impl Leases {
         self.next_due.set(next);
     }
 
-    #[cfg(feature = "controller")]
-    fn tracks(&self, gateway: GatewayId) -> bool {
-        self.in_flight.contains_key(&gateway)
-            || self.remembered.keys().any(|(owner, _)| *owner == gateway)
-    }
-
     fn collect_for_release(&mut self, keys: &mut Vec<Key>) {
         self.due.clear();
         self.remembered.clear();

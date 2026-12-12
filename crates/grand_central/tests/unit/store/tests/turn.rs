@@ -1162,3 +1162,43 @@ fn a_leases_events_are_told_under_its_files_decider() {
     plain.hand(&Hand::new(GatewayId(1)), named, GONE);
     assert_eq!(told_by(), [None]);
 }
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_wait_for_handed_frames_ends_at_those_frames_whatever_is_handed_after() {
+    use std::sync::mpsc::channel;
+
+    let now = Instant::now();
+    let (store, _, ids) = handed_bed(2, now);
+    let hand = Hand::new(GatewayId(1));
+    let (working, started) = channel();
+    let (apply, applying) = channel::<()>();
+    let (applied, done) = channel();
+    let (leave, leaving) = channel::<()>();
+    std::thread::scope(|scope| {
+        let store = &store;
+        scope.spawn(move || {
+            let at_work = store.at_work();
+            working.send(()).expect("the case waits");
+            applying.recv().expect("the case says apply");
+            at_work.apply();
+            applied.send(()).expect("the case waits");
+            let _ = leaving.recv();
+        });
+        started.recv().expect("the thread is at work");
+        store.hand(&hand, ids[0], GONE);
+        let marks = store.handed_marks();
+        assert!(
+            !store.applied_through(&marks),
+            "the frame waits for the thread at work"
+        );
+        apply.send(()).expect("the thread applies");
+        done.recv().expect("the thread applied");
+        store.hand(&Hand::new(GatewayId(2)), ids[1], GONE);
+        assert!(
+            store.applied_through(&marks),
+            "a later frame does not extend the wait"
+        );
+        drop(leave);
+    });
+}

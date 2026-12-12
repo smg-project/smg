@@ -177,6 +177,9 @@ pub(super) fn check_hello_term(read: u64, shown: Option<u64>) -> Result<(), Refu
     Ok(())
 }
 
+/// How long a reconnect waits between looks at the frames it waits for.
+const REPORTS_POLL: Duration = Duration::from_millis(1);
+
 /// The presence table.
 pub(crate) struct Gateways {
     /// How long a gateway stays present after its last session ended.
@@ -401,17 +404,25 @@ impl SessionPlace {
         Ok(step())
     }
 
+    /// Waits until every frame handed before the call is applied. Frames handed later, by any
+    /// gateway, do not extend the wait.
     pub(super) async fn wait_for_reports(&self, term: u64) -> Result<(), Refused> {
-        let mut next = 0;
+        let store = &self.gateways.store;
+        let marks = self.restore_step(term, || store.handed_marks()).await?;
         while !self
-            .restore_step(term, || {
-                self.gateways.store.reports_applied(self.gateway, &mut next)
-            })
+            .restore_step(term, || store.applied_through(&marks))
             .await?
         {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(REPORTS_POLL).await;
         }
         Ok(())
+    }
+
+    /// Runs `write`, a frame's change to the gateway's leases, unless a newer session took the
+    /// seat. Under the lock a reconnect's restore takes, so its wait for reports covers the frame.
+    pub(super) async fn if_seated<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        let _batch = self.restoring.lock().await;
+        (!self.replaced()).then(write)
     }
 
     /// Queue the first frame before another session can take this seat.

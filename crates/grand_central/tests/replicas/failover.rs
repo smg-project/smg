@@ -1244,6 +1244,7 @@ async fn wait_for_leases(
             if rows.len() == dispatched && rows.iter().all(|row| row.dispatched) {
                 break rows;
             }
+            tokio::time::sleep(PACE).await;
         }
     })
     .await

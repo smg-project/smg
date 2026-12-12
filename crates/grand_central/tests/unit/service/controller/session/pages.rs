@@ -927,3 +927,20 @@ async fn a_hello_that_states_all_behind_pages_releases_the_pair_no_page_lists() 
         assert_eq!((load(prefill), load(decode), live()), left, "{stated}");
     }
 }
+
+#[tokio::test]
+async fn a_replaced_session_writes_no_lease_frame() {
+    let (bed, _) = leader_with_worker().await;
+    let gateway = told(GATEWAY).gateway();
+    let now = Instant::now();
+    let previous = bed
+        .shared
+        .welcome(gateway, GATEWAY, 1, now)
+        .expect("a seat");
+    let current = bed
+        .shared
+        .welcome(gateway, GATEWAY, 1, now)
+        .expect("a second seat");
+    assert_eq!(current.if_seated(|| 1).await, Some(1));
+    assert_eq!(previous.if_seated(|| 1).await, None);
+}

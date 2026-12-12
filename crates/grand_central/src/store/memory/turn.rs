@@ -42,7 +42,7 @@ use std::{
     sync::{
         atomic::{
             fence, AtomicBool, AtomicU64, AtomicUsize,
-            Ordering::{Relaxed, SeqCst},
+            Ordering::{Relaxed, Release, SeqCst},
         },
         Arc,
     },
@@ -144,6 +144,12 @@ mod ring {
         pub(super) fn waits(&self) -> bool {
             !self.0.is_empty()
         }
+
+        /// How many frames wait.
+        #[cfg(feature = "controller")]
+        pub(super) fn waiting(&self) -> u64 {
+            self.0.len() as u64
+        }
     }
 
     /// The reading end. It lives behind the file's turn, so only the
@@ -173,6 +179,14 @@ struct Shown {
     /// Whether the file's decider keeps its watch ([`AtWork::look`]): a hand that reads `true`
     /// leaves its frame in the ring. Written only where a watch starts or ends.
     watched: AtomicBool,
+}
+
+/// How many of a file's frames were taken from its ring and how many of them were applied,
+/// written only under the turn. Off the hands' lines: a hand never reads them.
+#[repr(align(128))]
+struct Progress {
+    taken: AtomicU64,
+    applied: AtomicU64,
 }
 
 /// Who is at work at a file, on cache lines of its own. A hand at a file
@@ -208,6 +222,7 @@ pub(super) struct File {
     /// Who is at work at the file: what a hand reads where the file has
     /// no watch.
     working: Working,
+    progress: Progress,
     /// The decider whose file this is, where the store's host named its
     /// deciders: the engine is notified of a lease's events under it.
     name: Option<DecisionSlot>,
@@ -229,6 +244,10 @@ impl File {
             },
             working: Working {
                 at_work: AtomicUsize::new(0),
+            },
+            progress: Progress {
+                taken: AtomicU64::new(0),
+                applied: AtomicU64::new(0),
             },
             name,
             #[cfg(debug_assertions)]
@@ -816,20 +835,33 @@ impl MemoryStore {
         self.files.restores.try_read()
     }
 
-    /// A previous session may have queued a dispatch that its decider has yet to apply.
+    /// For each file, the count of applied frames at which every frame in its ring now is applied.
+    /// The ring's length is read before the count taken, so a frame taken between the reads is
+    /// counted.
     #[cfg(feature = "controller")]
-    pub(crate) fn reports_applied(&self, gateway: GatewayId, next: &mut usize) -> bool {
-        while *next < self.files.len() {
-            let file = &self.files[*next];
-            if file.shown.hands.waits() {
-                let turn = self.turn_of(*next);
-                if turn.behind.ring.waits() && turn.tracks(gateway) {
-                    return false;
-                }
+    pub(crate) fn handed_marks(&self) -> Vec<u64> {
+        self.files
+            .iter()
+            .map(|file| {
+                let waiting = file.shown.hands.waiting();
+                file.progress.taken.load(SeqCst) + waiting
+            })
+            .collect()
+    }
+
+    /// Whether every file applied the frames up to its mark ([`Self::handed_marks`]). A file
+    /// behind its mark with no thread at work there is applied here; one with a thread at work
+    /// is left to it.
+    #[cfg(feature = "controller")]
+    pub(crate) fn applied_through(&self, marks: &[u64]) -> bool {
+        let mut through = true;
+        for (at, (file, &mark)) in self.files.iter().zip(marks).enumerate() {
+            if file.progress.applied.load(SeqCst) < mark {
+                self.settle(at);
+                through &= file.progress.applied.load(SeqCst) >= mark;
             }
-            *next += 1;
         }
-        true
+        through
     }
 
     #[cfg(feature = "controller")]
@@ -911,8 +943,16 @@ impl MemoryStore {
             return false;
         }
         let Behind { leases, ring } = &mut *turn.behind;
+        let progress = &self.files[at].progress;
         let mut one = OneLoad::default();
-        while let Some((gateway, lease, entry)) = ring.pop() {
+        while ring.waits() {
+            // Counted before the pop: a frame out of the ring is never missing from the count.
+            let taken = progress.taken.load(Relaxed) + 1;
+            progress.taken.store(taken, SeqCst);
+            let Some((gateway, lease, entry)) = ring.pop() else {
+                progress.taken.store(taken - 1, SeqCst);
+                break;
+            };
             let key = (gateway, lease);
             match entry {
                 Entry::Said(said) => self.apply_frame(at, leases, key, said, &mut one),
@@ -921,6 +961,7 @@ impl MemoryStore {
                     self.apply_taken_back(at, leases, key, issue, reason, &mut one);
                 }
             }
+            progress.applied.store(taken, Release);
         }
         true
     }

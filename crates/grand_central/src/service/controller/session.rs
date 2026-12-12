@@ -977,9 +977,15 @@ async fn judge(
         Some(Frame::Hello(_)) => Some(Status::failed_precondition(
             "a session stands on this stream: a second Hello needs a new stream",
         )),
-        Some(Frame::Dispatched(dispatched)) => hand.dispatched(dispatched, now).err(),
-        Some(Frame::Completed(ended)) => completed(subject, hand, ended),
-        Some(Frame::Released(released)) => hand.released(released).err(),
+        Some(Frame::Dispatched(dispatched)) => {
+            unless_replaced(seat, || hand.dispatched(dispatched, now).err()).await
+        }
+        Some(Frame::Completed(ended)) => {
+            unless_replaced(seat, || completed(subject, hand, ended)).await
+        }
+        Some(Frame::Released(released)) => {
+            unless_replaced(seat, || hand.released(released).err()).await
+        }
         Some(Frame::Veto(veto)) => vetoed(seat, veto, now),
         Some(Frame::SpecAck(ack)) => {
             acked(subject, seat, ack);
@@ -989,6 +995,16 @@ async fn judge(
             "HelloPage is not served behind a Welcome: a gateway's pages follow a Hello that counts them, on protocol 3",
         )),
     }
+}
+
+/// A frame's change to the gateway's leases, refused once a newer session took the seat.
+async fn unless_replaced(
+    seat: &SessionPlace,
+    write: impl FnOnce() -> Option<Status>,
+) -> Option<Status> {
+    seat.if_seated(write)
+        .await
+        .unwrap_or_else(|| Some(replaced()))
 }
 
 #[cfg(test)]
