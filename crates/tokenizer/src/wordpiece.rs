@@ -592,12 +592,11 @@ impl WordPieceEncoder {
             }
             return next;
         }
-        // The entries are for these rules when the strip and the
-        // lowercase hold (`clean_text` changes only the removed
+        // The entries that say what a character leaves (`leave` takes
+        // those two kinds and no other) are for these rules when the strip
+        // and the lowercase hold (`clean_text` changes only the removed
         // characters, read above).
-        if entry != known::GENERAL
-            && entry != known::ALONE_IN_RUN
-            && entry != known::STARTERS
+        if matches!(entry & !known::CHAR_MASK, known::JOINS | known::ALONE)
             && self.rules.strip_accents
             && self.rules.lowercase
         {
