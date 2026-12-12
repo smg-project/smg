@@ -9,6 +9,8 @@ mod canary;
 mod canary_by_request;
 #[path = "encode/admission/encoders_load_limit.rs"]
 mod encoders_load_limit;
+#[path = "encode/rule/figures.rs"]
+mod figures;
 #[path = "encode/admission/held.rs"]
 mod held;
 mod holding;
@@ -20,6 +22,8 @@ mod ring_by_request;
 mod rows;
 #[path = "encode/rule/ruled.rs"]
 mod ruled;
+#[path = "encode/rule/ruled_ring.rs"]
+mod ruled_ring;
 mod sessions;
 mod trace_rows;
 #[path = "encode/admission/trued.rs"]
@@ -89,13 +93,20 @@ impl Picker for ByItem {
 /// The encode document of the classic router's recorded lines: the
 /// `power_of_two` preset on each of the three sides, each picking the
 /// worker that holds the fewest requests, with a pair's decode picked when
-/// `decode` says.
+/// `decode` says. No profile keeps the preset's scorer. With no report
+/// that scorer ties the workers that hold as many requests, as a profile
+/// with no scorer does. And it orders by its rows
+/// ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows)),
+/// which holds a request that states a route's rule to its rule's workers
+/// ahead of its first decision. Under this document a rule is asked behind
+/// that decision: the road these lines are held on.
 fn fewest(decode: DecodePick) -> PolicySpec {
     let preset = "power_of_two";
     let mut document = PolicySpec::epd_presets(preset, preset, preset).expect("the presets");
     document.plans.pd_pair.decode = decode;
     for profile in document.profiles.values_mut() {
         profile.pick = "count-first".into();
+        profile.score.clear();
     }
     document
 }
@@ -659,12 +670,16 @@ fn a_rule_that_panics_inside_an_encode_requests_decision_passes_its_panic() {
         keys: &keys,
         ..EncodeItems::default()
     };
-    // The rule panics at its first question alone: a panic swallowed there
-    // would leave the walk a rule that admits, and the call's next decision
-    // a second prefill to place the request on.
-    let asked = Cell::new(false);
+    // The sides' scorers order by their rows, so the call asks the rule of
+    // the pair's two lists ahead of its first decision: two prefills and
+    // four decodes. The rule panics at its next question alone, the
+    // decision's own: a panic swallowed there would leave the walk a rule
+    // that admits, and the call's next decision a second prefill to place
+    // the request on.
+    let asked = Cell::new(0);
     let once = |_: &dyn Worker| -> bool {
-        if asked.replace(true) {
+        asked.set(asked.get() + 1);
+        if asked.get() != 7 {
             return true;
         }
         panic!("the route's rule failed")

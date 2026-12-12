@@ -457,7 +457,7 @@ So has one for a pair that names its decode alone where no prefill the rule take
 The next decision says the wait again where the rule's prefills stand at their limit.
 An encode request's first decision has the rule asked in each of those cases too, where it answers for its pair, with an item and with none.
 
-A pair or an encode request that was held ahead of its first decision to the workers its rule takes of both lists (a picker that takes turns, section 5.6) keeps that decision's shed and its wait.
+A pair or an encode request that was held ahead of its first decision to the workers its rule takes of both lists (a picker that takes turns or a scorer that orders a side by its rows, section 5.6) keeps that decision's shed and its wait.
 The decision judged the rule's workers alone, so the rule is asked no second time and no decision more is made.
 
 Workers that stand in the whole lists and that the rule refuses keep the pair's default from the workers the rule takes.
@@ -678,7 +678,7 @@ In it the engine's answer is of another kind than the gateway's own selection's:
 
   Behind a rule that a pair's own request states, that refusal names no side where the rule is asked behind it.
   The rule is asked among the workers the demand left and takes none of that list.
-  Under pickers that take turns, a pair held ahead of its first decision keeps the side that refusal names.
+  A pair held ahead of its first decision, by a picker's turns or a scorer's word, keeps the side that refusal names.
 
   Over gRPC, where no prefill is on the request's wire, the gateway's own selection judges the prefills that pair, all of them and with no filter (`admitted_pool` in `model_gateway/src/routers/common/placement.rs`).
   It refuses for the prefill's role, by its overload shed where they are wholly over their thresholds.
@@ -933,7 +933,9 @@ Its draw asks the rule of each worker drawn; the list is asked where the draws r
 A rule that takes none sheds the request ahead of a decision, under the rule's name.
 Where no worker of the list meets the request's demands, its first decision refuses it instead, by its own word.
 
-A pair and an encode request are held so too, over both of the pair's lists, where a picker that may decide a side of the pair takes turns (section 5.6).
+A pair and an encode request are held so too, over both of the pair's lists, where a picker that may decide a side of the pair takes turns or a scorer orders that side by its rows (section 5.6).
+Of those presets `cache_aware`, `least_load` and `prefix_hash` hold a pair on either side, and `bucket` holds one by its prefills.
+`power_of_two` holds none where its picker draws two rows, as its default form's does: a pair's rule is asked of the pick there.
 For a pair's own request that states a hard demand the rule is asked there among the workers that meet the demand.
 No such request is shed ahead of a decision.
 Where its rule takes no worker of a list, or no prefill that pairs with a decode, its first decision is made over the lists whole, and the rule is asked of both again behind it.

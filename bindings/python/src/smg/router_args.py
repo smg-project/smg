@@ -398,6 +398,8 @@ class RouterArgs:
     cb_timeout_duration_secs: int = 60
     cb_window_duration_secs: int = 120
     chat_template: str | None = None
+    # Check the policy_spec file as a start would, say the result, start nothing
+    check_policy_spec: bool = False
     # mTLS for worker communication: the client certificate and key (with ca_cert_paths)
     client_cert_path: str | None = None
     client_key_path: str | None = None
@@ -653,6 +655,8 @@ class RouterArgs:
     prefix_hash_balance_abs_threshold: int = 10
     prefix_hash_load_factor: float = 1.25
     prefix_token_count: int = 256
+    # Print the policy document that the routing settings mean, start nothing
+    print_policy_spec: bool = False
     # Priority-aware admission scheduler
     priority_scheduler_config: str | None = None
     priority_scheduler_default_max_class: str = "default"
@@ -1146,6 +1150,28 @@ class RouterArgs:
                 " with them, unless the document switches its overload block off."
             ),
         )
+        if not use_router_prefix:
+            # The two switches answer and exit, under the Rust CLI's names. The
+            # serving command starts engine workers first, so it takes neither.
+            routing_group.add_argument(
+                "--print-policy-spec",
+                action="store_true",
+                default=RouterArgs.print_policy_spec,
+                help=(
+                    "Print the policy document that the routing options mean, then exit."
+                    " Nothing is started and no secret is read. Refused beside"
+                    " --policy-spec and --check-policy-spec."
+                ),
+            )
+            routing_group.add_argument(
+                "--check-policy-spec",
+                action="store_true",
+                default=RouterArgs.check_policy_spec,
+                help=(
+                    "Check the file of --policy-spec as a start of this command line"
+                    " would, say the result in one line, then exit. Nothing is started."
+                ),
+            )
         routing_group.add_argument(
             f"--{prefix}encode-policy",
             type=str,
@@ -3735,6 +3761,23 @@ class RouterArgs:
         args_dict["jwt_role_mapping"] = cls._parse_jwt_role_mapping(
             cli_args_dict.get(f"{prefix}jwt_role_mapping", [])
         )
+
+        if args_dict.get("print_policy_spec"):
+            # The print reads the routing part of the line and no secret, as
+            # the Rust CLI's print does: no flag of one, no environment and no
+            # file. What the loop above copied of a secret is taken out again.
+            for sources in (
+                _API_KEY_SOURCES,
+                _TENANT_API_KEYS_SOURCES,
+                _CONTROL_PLANE_API_KEYS_SOURCES,
+                _POSTGRES_DB_URL_SOURCES,
+                _REDIS_URL_SOURCES,
+            ):
+                for flag in (sources.flag, sources.file_flag):
+                    args_dict.pop(flag.lstrip("-").replace("-", "_"), None)
+            # The history store is no part of routing, and its URL was taken out.
+            args_dict.pop("history_backend", None)
+            return cls(**args_dict)
 
         # The secrets the environment or a file may give in a flag's place:
         # the shared key, the per-tenant keys and the store URLs. They are

@@ -1,10 +1,8 @@
-//! The gateway's command line: `url_port` is what the gateway
-//! reads before clap sees it, `value` the parsers of the flags' values,
-//! `secrets` the settings a secret can come from, `configure` the server
-//! configuration the parsed flags assemble.
+//! Gateway launch options and the Grand Central spec client.
 
 pub(crate) mod configure;
 pub(crate) mod secrets;
+mod spec;
 pub(crate) mod url_port;
 pub(crate) mod value;
 
@@ -15,6 +13,7 @@ use openai_protocol::worker::{MmProcessingMode, TransportMode};
 use tracing_subscriber::fmt::{format::Writer, writer::BoxMakeWriter};
 
 use self::{
+    configure::PolicySpecPrint,
     secrets::process_env,
     url_port::CommandLine,
     value::{
@@ -26,8 +25,8 @@ use self::{
 };
 use crate::{
     config::{
-        AccessLogField, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
-        DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+        validation::ConfigValidator, AccessLogField, ConfigError, GroupedDpSticky,
+        PowerOfTwoLoadMetric, TurboJpegPolicy, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
     observability::log_format::TextFields,
     secrets::SecretFiles,
@@ -100,6 +99,7 @@ fn write_flag_value<V: ValueEnum + std::fmt::Debug>(
 Shepherd Model Gateway - Rust-based inference gateway
 
 Usage:
+  smg spec [OPTIONS] <COMMAND>     Manage a Grand Central controller's policy
   smg launch [OPTIONS]             Launch gateway (short command)
   amg launch [OPTIONS]             Launch gateway (alternative)
   shepherd-model-gateway launch [OPTIONS] Launch gateway (full name)
@@ -137,10 +137,8 @@ struct Cli {
 enum Commands {
     /// Launch the router (same as running without subcommand)
     #[command(visible_alias = "start")]
-    Launch {
-        #[command(flatten)]
-        args: CliArgs,
-    },
+    Launch(Box<CliArgs>),
+    Spec(spec::Spec),
 }
 
 // clap renders `--help` by `help_heading`: the headings in first-use order,
@@ -2239,31 +2237,29 @@ struct IntegrationArgs {
     runtime_worker_threads: Option<usize>,
 }
 
-/// The text a version flag prints, read before anything else is parsed so a
-/// command line with an error elsewhere still answers `--version`.
-fn version_flag(args: &[String]) -> Option<String> {
-    args.iter().find_map(|arg| match arg.as_str() {
+/// A version flag before `--` wins even if other arguments are invalid.
+fn version_flag(args: &[std::ffi::OsString]) -> Option<String> {
+    let mut flags = args.iter().skip(1).take_while(|arg| *arg != "--");
+    flags.find_map(|arg| match arg.to_str()? {
         "--version" | "-V" => Some(version::get_version_string()),
         "--version-verbose" => Some(version::get_verbose_version_string()),
         _ => None,
     })
 }
 
-/// Phase 1, parse: clap over the command line with the `--prefill` /
-/// `--encode` occurrences already taken out, `smg launch ...` and the bare
-/// form alike. A usage error or `--help` ends the process here, before the
-/// banner. Selecting a discovery provider turns IGW mode on here as well, so
-/// the flags are final when this returns and the phases after it only read
-/// them; the second value says whether this call turned IGW on, for the
-/// announcement.
-fn parse_cli_args(clap_args: Vec<String>) -> (CliArgs, bool) {
-    let cli = Cli::parse_from(clap_args);
-    let mut cli_args = match cli.command {
-        Some(Commands::Launch { args }) => args,
-        None => cli.router_args,
-    };
-    let igw_enabled_for_discovery = cli_args.enable_igw_for_discovery();
-    (cli_args, igw_enabled_for_discovery)
+impl Cli {
+    fn launch_args(self) -> Result<CliArgs, clap::Error> {
+        use clap::error::ErrorKind;
+
+        match self.command {
+            Some(Commands::Launch(args)) => Ok(*args),
+            None => Ok(self.router_args),
+            Some(Commands::Spec(_)) => Err(spec::usage_error(
+                ErrorKind::ArgumentConflict,
+                "spec must precede all options",
+            )),
+        }
+    }
 }
 
 /// Phase 4, serve: the async runtime (tokio's container-aware default size
@@ -2286,16 +2282,46 @@ fn serve(
     server::run_with(&runtime, server_config, extensions)
 }
 
-/// Says the refusal of a `--print-policy-spec` on stderr, as its type writes
-/// the sentence, and answers with the failing exit. `main`'s own error
-/// return would print the type's debug form.
-#[expect(
-    clippy::print_stderr,
-    reason = "the refusal of --print-policy-spec, said before any logger is up"
-)]
-fn refused_print(refusal: &str) -> ExitCode {
-    eprintln!("error: {refusal}");
-    ExitCode::FAILURE
+/// A host may exit as soon as the document is printed. Success requires
+/// both a flushed document and a passing check.
+pub(super) fn print_policy_spec(answer: &PolicySpecPrint) -> bool {
+    use std::io::{self, Write as _};
+
+    if let Err(error) = answer.write_document(io::stdout().lock()) {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "error: failed to write policy spec: {error}"
+        );
+        return false;
+    }
+    if let Some(refusal) = answer.refusal() {
+        let _ = writeln!(io::stderr().lock(), "error: {refusal}");
+        return false;
+    }
+    true
+}
+
+/// Check a supplied document as a start does ([`server::policy_spec_checked`]).
+/// A pass goes to stdout, warnings to stderr, and a refusal returns the start's error.
+#[expect(clippy::print_stdout, reason = "the answer of --check-policy-spec")]
+pub(super) fn check_policy_spec(
+    config: &ServerConfig,
+    extensions: Extensions,
+) -> Result<(), String> {
+    let router = &config.router_config;
+    ConfigValidator::validate_policy_document(router).map_err(|refusal| refusal.to_string())?;
+    if router.policy_spec.is_none() {
+        return Err(ConfigError::MissingRequired {
+            field: "policy_spec".to_owned(),
+        }
+        .to_string());
+    }
+    let rows = warning_rows(BoxMakeWriter::new(std::io::stderr));
+    let _rows_until_the_answer = tracing::subscriber::set_default(rows);
+    server::policy_spec_checked(config, extensions)?;
+    let file = router.policy_spec_path.as_deref().unwrap_or("(inline)");
+    println!("Grand Central: the policy spec {file} passes this gateway's checks");
+    Ok(())
 }
 
 /// The subscriber of `--check-policy-spec`'s own run. No logger is up at the
@@ -2320,54 +2346,53 @@ fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
         .finish()
 }
 
-/// The start-up sequence: parse, resolve the secrets' sources, announce,
-/// configure, serve. The version flags are answered first, before clap sees
-/// the line. `--print-policy-spec` is answered right after the parse, ahead
-/// of the secrets and the banner: its output is the document alone, it
-/// reads no secret, and nothing is started. A refusal of it is a failing
-/// exit with its sentence on stderr; every other failure is the error return.
+/// `spec` skips gateway setup. `--print-policy-spec` reads no secrets and
+/// writes only the document to stdout or its refusal to stderr.
 ///
 /// `--check-policy-spec` is answered behind the secrets' sources and ahead
 /// of the banner. The configuration is built as a start builds it, which
 /// reads the spec's file, and the spec is checked as a start checks it
-/// ([`server::policy_spec_checked`]). A spec that passes is one line on
-/// stdout. A refusal is the error return, so its line is a start's own.
-/// A warning that a start logs in that check is a `WARNING:` row on
-/// stderr ([`warning_rows`]): its subscriber stands from that call to the
-/// answer, and the configuration's build runs ahead of it.
-#[expect(
-    clippy::print_stdout,
-    reason = "the answers of the version flags and of the two policy spec switches"
-)]
+/// ([`check_policy_spec`]). A refusal is the error return, so its line is a
+/// start's own. The configuration's build runs ahead of the warnings' rows.
+#[expect(clippy::print_stdout, reason = "the answer of the version flags")]
 pub(super) fn main_from_args(
     extensions: Extensions,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+    use std::ffi::OsString;
+
+    use clap::error::ErrorKind;
+
+    let args: Vec<_> = std::env::args_os().collect();
     if let Some(version) = version_flag(&args) {
         println!("{version}");
         return Ok(ExitCode::SUCCESS);
     }
+    if args.get(1).is_some_and(|name| name == "spec") {
+        return Ok(spec::Spec::parse_from(args.into_iter().skip(1)).run());
+    }
+    let args = args
+        .into_iter()
+        .map(OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_else(|_| clap::Error::new(ErrorKind::InvalidUtf8).exit());
     let command_line = CommandLine::split(&args);
-    let (mut cli_args, igw_enabled_for_discovery) = parse_cli_args(command_line.clap_args);
+    let mut cli_args = Cli::parse_from(command_line.clap_args)
+        .launch_args()
+        .unwrap_or_else(|error| error.exit());
+    let igw_enabled_for_discovery = cli_args.enable_igw_for_discovery();
     if cli_args.routing.print_policy_spec {
         let (prefill, encode) = (command_line.prefill_urls, command_line.encode_urls);
         let answer = cli_args.policy_spec_print(prefill, encode);
-        if let Some(document) = answer.document() {
-            print!("{document}");
-        }
-        return Ok(match answer.refusal() {
-            Some(refusal) => refused_print(refusal),
-            None => ExitCode::SUCCESS,
+        return Ok(if print_policy_spec(&answer) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
         });
     }
     cli_args.resolve_secret_sources(&process_env)?;
     if cli_args.routing.check_policy_spec {
         let config = cli_args.configure(command_line.prefill_urls, command_line.encode_urls)?;
-        let rows = warning_rows(BoxMakeWriter::new(std::io::stderr));
-        let _rows_until_the_answer = tracing::subscriber::set_default(rows);
-        server::policy_spec_checked(&config, extensions)?;
-        let file = cli_args.routing.policy_spec.as_deref().unwrap_or_default();
-        println!("Grand Central: the policy spec {file} passes this gateway's checks");
+        check_policy_spec(&config, extensions)?;
         return Ok(ExitCode::SUCCESS);
     }
     cli_args.announce(
@@ -2415,10 +2440,7 @@ mod tests {
                         let cli =
                             Cli::try_parse_from(prefix.iter().copied().chain(["--port", "31000"]))
                                 .unwrap();
-                        let mut args = match cli.command {
-                            Some(Commands::Launch { args }) => args,
-                            None => cli.router_args,
-                        };
+                        let mut args = cli.launch_args().unwrap();
                         args.resolve_secret_sources(&|_| Ok(None)).unwrap();
                         let router = args.to_router_config(vec![], vec![]).unwrap();
                         let server = args.to_server_config(router).unwrap();
@@ -3107,10 +3129,7 @@ mod tests {
             .map(str::to_string)
             .chain(args.iter().map(|s| (*s).to_string()))
             .collect();
-        match Cli::parse_from(argv).command {
-            Some(Commands::Launch { args }) => args,
-            None => panic!("the launch subcommand"),
-        }
+        Cli::parse_from(argv).launch_args().unwrap()
     }
 
     /// A flag whose documented domain has a negative sentinel takes it in the
@@ -6701,3 +6720,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/unit/cli/warning_rows_tests.rs"]
 mod warning_rows_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/cli/check_policy_spec_tests.rs"]
+mod check_policy_spec_tests;

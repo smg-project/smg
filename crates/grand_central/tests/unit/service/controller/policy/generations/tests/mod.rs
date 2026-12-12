@@ -286,7 +286,9 @@ fn switched_by(pick: &str, first: Option<bool>, second: Option<bool>) -> String 
             format!("    overload:\n      enabled: {enabled}\n")
         })
     };
-    let head = format!("apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: {pick}\nbindings:\n");
+    let head = format!(
+        "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    filter: [not-overloaded]\n    pick: {pick}\nbindings:\n"
+    );
     let (first, second) = (block(first), block(second));
     format!(
         "{head}  - match:\n      model: chat/*\n    profile: p\n{first}  - profile: p\n{second}"

@@ -64,6 +64,7 @@ use super::{
 #[cfg(test)]
 use crate::routers::grpc::context;
 use crate::routers::{
+    common::placement::CountAtSend,
     error,
     grpc::{
         backend_client::{
@@ -239,12 +240,18 @@ impl EncodeDispatchPlan {
 }
 
 impl PreparedEncodeJob {
-    pub(crate) async fn dispatch(self) -> std::result::Result<(), String> {
+    /// Sends the job. `count` is made where the encoder's client is called.
+    pub(crate) async fn dispatch(self, count: CountAtSend) -> std::result::Result<(), String> {
         // Booked on its encode worker until the send ends, as a generate
         // call is on its worker.
         let _load = WorkerLoadGuard::with_key(Arc::clone(&self.worker), None);
         self.item
-            .dispatch(self.worker.as_ref(), self.target, self.bootstrap_room)
+            .dispatch(
+                self.worker.as_ref(),
+                self.target,
+                self.bootstrap_room,
+                count,
+            )
             .await
     }
 }
@@ -273,6 +280,7 @@ impl PreparedEncodeItem {
         worker: &dyn Worker,
         target: EncodeTarget,
         bootstrap_room: i64,
+        count: CountAtSend,
     ) -> std::result::Result<(), String> {
         match &mut self {
             Self::TokenSpeed {
@@ -313,10 +321,16 @@ impl PreparedEncodeItem {
                 match target {
                     EncodeTarget::Grpc => {
                         let models: Vec<&str> = worker.metadata().spec.model_names().collect();
-                        send_tokenspeed_encode_rpc(worker.url().to_string(), &models, request).await
+                        send_tokenspeed_encode_rpc(
+                            worker.url().to_string(),
+                            &models,
+                            request,
+                            count,
+                        )
+                        .await
                     }
                     EncodeTarget::Zmq { rendezvous } => {
-                        send_tokenspeed_encode_frame(worker, &rendezvous, request).await
+                        send_tokenspeed_encode_frame(worker, &rendezvous, request, count).await
                     }
                 }
             }
@@ -845,8 +859,12 @@ pub(crate) struct PreparedInputPart {
 
 impl PreparedInputPart {
     /// Dispatch the part to its assigned encoder worker while holding its load guard.
-    async fn dispatch(self, timeout: Duration) -> Result<(), EncodeDispatchFailure> {
-        send_sglang_encode_rpc(self.worker.as_ref(), self.request, timeout).await
+    async fn dispatch(
+        self,
+        timeout: Duration,
+        count: CountAtSend,
+    ) -> Result<(), EncodeDispatchFailure> {
+        send_sglang_encode_rpc(self.worker.as_ref(), self.request, timeout, count).await
     }
 }
 
@@ -865,14 +883,20 @@ impl PreparedInputJob {
     }
 
     /// Send all modality/chunk encode parts concurrently to their assigned SGLang encoders.
-    pub(crate) async fn dispatch(mut self) -> Result<(), EncodeDispatchFailure> {
+    /// The first part handed to its encoder's client makes `count`.
+    pub(crate) async fn dispatch(
+        mut self,
+        count: CountAtSend,
+    ) -> Result<(), EncodeDispatchFailure> {
         let timeout = self.timeout;
         if self.parts.len() == 1 {
             if let Some(part) = self.parts.pop() {
-                return part.dispatch(timeout).await;
+                return part.dispatch(timeout, count).await;
             }
         }
-        try_join_all(self.parts.into_iter().map(|part| part.dispatch(timeout)))
+        let counts = count.legs(self.parts.len());
+        let sends = self.parts.into_iter().zip(counts);
+        try_join_all(sends.map(|(part, count)| part.dispatch(timeout, count)))
             .await
             .map(|_| ())
     }

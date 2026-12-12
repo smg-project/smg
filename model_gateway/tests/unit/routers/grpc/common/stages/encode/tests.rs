@@ -246,7 +246,10 @@ async fn a_zmq_encode_server_takes_its_items_inline_at_its_declared_rendezvous()
         TokenSpeedTensorStorage::Inline(_)
     ));
 
-    let (sent, frames) = tokio::join!(job.dispatch(), encoder_rank.recv_request());
+    let (sent, frames) = tokio::join!(
+        job.dispatch(CountAtSend::default()),
+        encoder_rank.recv_request()
+    );
     sent.expect("the frame left on the server's connection");
     let frames = frames.unwrap();
     assert_eq!(
@@ -310,12 +313,15 @@ async fn an_encode_call_ends_with_its_request() {
     };
     let worker: Arc<dyn Worker> =
         Arc::new(BasicWorkerBuilder::new(format!("http://{address}")).build());
-    let watch = launch_encode_dispatch(EncodeDispatchPlan::new(vec![PreparedEncodeJob {
-        item: PreparedEncodeItem::tokenspeed(item, false, 0),
-        target: EncodeTarget::Grpc,
-        worker: Arc::clone(&worker),
-        bootstrap_room: 42,
-    }]));
+    let watch = launch_encode_dispatch(
+        EncodeDispatchPlan::new(vec![PreparedEncodeJob {
+            item: PreparedEncodeItem::tokenspeed(item, false, 0),
+            target: EncodeTarget::Grpc,
+            worker: Arc::clone(&worker),
+            bootstrap_room: 42,
+        }]),
+        CountAtSend::default(),
+    );
     let mut dropped = tokio::time::timeout(Duration::from_secs(5), held.recv())
         .await
         .expect("the encode send never reached the encoder")
@@ -402,7 +408,9 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         ("a failed call", failing),
         ("a declined request", declining),
     ] {
-        let sent = send_tokenspeed_encode_rpc(with_secrets(port), &[], request()).await;
+        let sent =
+            send_tokenspeed_encode_rpc(with_secrets(port), &[], request(), CountAtSend::default())
+                .await;
         failures.push((what, port, sent.expect_err(what)));
     }
     for (what, port, mode) in [
@@ -414,7 +422,13 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         ),
         ("a worker off the ZMQ lane", declining, ConnectionMode::Grpc),
     ] {
-        let sent = send_tokenspeed_encode_frame(&worker(port, mode), &rendezvous, request()).await;
+        let sent = send_tokenspeed_encode_frame(
+            &worker(port, mode),
+            &rendezvous,
+            request(),
+            CountAtSend::default(),
+        )
+        .await;
         failures.push((what, port, sent.expect_err(what)));
     }
     let unmasked: Vec<_> = failures
@@ -447,6 +461,7 @@ async fn encode_sends_that_meet_a_new_endpoint_together_share_its_pool() {
                 endpoint.clone(),
                 &[],
                 tokenspeed_encoder::EncodeRequest::default(),
+                CountAtSend::default(),
             ),
         )
     }));
@@ -573,7 +588,9 @@ mod shm_lifecycle {
         // Bogus endpoint: the encode RPC fails, but the send-path guard still
         // reclaims the segment when dispatch() returns.
         let worker = BasicWorkerBuilder::new("http://127.0.0.1:1").build();
-        let _ = item.dispatch(&worker, EncodeTarget::Grpc, 7).await;
+        let _ = item
+            .dispatch(&worker, EncodeTarget::Grpc, 7, CountAtSend::default())
+            .await;
 
         assert!(
             !path.exists(),
@@ -1057,7 +1074,10 @@ mod prepared_input_plan {
             deadline: tokio::time::Instant::now() + Duration::from_secs(1),
         };
         assert_eq!(
-            job.dispatch().await.unwrap_err().to_string(),
+            job.dispatch(CountAtSend::default())
+                .await
+                .unwrap_err()
+                .to_string(),
             "encoder connection unavailable"
         );
     }

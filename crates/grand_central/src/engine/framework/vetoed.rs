@@ -74,17 +74,14 @@ impl Engine {
         }
     }
 
-    /// Marks the profile at `at`, in the spec's order, as placing a request
-    /// by its session key. The validator calls it for a profile the plain
-    /// ring alone places: its only scorer, with no bound, under the picker
-    /// that takes the best score. A decision reads the mark where it reads
-    /// the profile's others ([`keeps_its_key`]). A profile whose picker
-    /// leaves the placement to its rule takes no mark: no stage of it
-    /// places a key. An engine built by hand marks nothing: its host lifts
-    /// the veto for the requests it wants kept on their worker
-    /// ([`Constraints::overload_lifted`]). The index is the validator's
-    /// own: one the engine does not hold is a bug, and a debug build
-    /// refuses it.
+    /// The validator marks the profile at `at` in spec order when
+    /// `session_key_keeps_overloaded_owner` is true. Only a lone ring without
+    /// `prefix_tokens` or `bounded_load` under bare `best` allows it and
+    /// defaults to it in v1. An explicit `false` keeps the veto.
+    /// A picker that delegates to its rule takes no mark because no stage
+    /// places the key. In a hand-built engine the host chooses when to
+    /// lift the veto ([`Constraints::overload_lifted`]). A missing index
+    /// is a validator bug that debug builds reject.
     pub(crate) fn places_by_key(&mut self, at: usize) {
         let marks = self.marks.get_mut(at);
         debug_assert!(marks.is_some(), "profile {at} is not built");
@@ -167,9 +164,9 @@ impl Engine {
 
 /// Whether a keyed request keeps its key's worker over the overload veto,
 /// even beside free workers: a single-plan request with a session key under
-/// a binding that steers ([`AllVetoed::Steer`]). A decision asks it for a
-/// profile the plain ring alone places ([`Engine::places_by_key`]) over
-/// regular workers ([`regular`]), then decides with the veto lifted
+/// a binding that steers ([`AllVetoed::Steer`]). A decision checks this for
+/// a ring marked by `session_key_keeps_overloaded_owner` ([`Engine::places_by_key`])
+/// over regular workers ([`regular`]), then decides with the veto lifted
 /// ([`Engine::keep`]). A binding that sheds keeps the veto: an owner over
 /// its thresholds passes the key on. So does a sessions rule whose own
 /// assignment places a key no pin takes (no stage is asked), and a rule with

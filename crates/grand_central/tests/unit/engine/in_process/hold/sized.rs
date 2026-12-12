@@ -368,7 +368,7 @@ async fn a_ticketed_request_of_a_pinned_key_renews_no_pin() {
         let idle = || {
             let document = engine.in_force();
             let sessions = document.spec.engine().sessions();
-            let told = sessions.told_at(key.session(), from);
+            let told = sessions.pins_and_idle_at(key.session(), from);
             told.expect("the key's pin").1
         };
 
@@ -2218,7 +2218,7 @@ async fn a_ticketed_pair_of_a_pinned_key_renews_no_pin() {
                 };
                 let document = engine.in_force();
                 let sessions = document.spec.engine().sessions();
-                let told = sessions.told_at(key.session(), from);
+                let told = sessions.pins_and_idle_at(key.session(), from);
                 told.expect("the side's pin").1
             })
         };

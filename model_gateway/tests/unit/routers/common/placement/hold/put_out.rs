@@ -48,6 +48,7 @@ use std::{
 use axum::body::Body;
 use bytes::Bytes;
 use http_body_util::BodyExt;
+use smg_grand_central::document::QueuePreemptible;
 use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
@@ -68,6 +69,14 @@ const PUT_OUT_ROWS: &str = "smg_policy_admission_preempted_total{";
 /// -100 may put a placed request of a lower band out.
 fn with_the_right() -> (Arc<WorkerRegistry>, PolicyRegistry) {
     banded(serde_json::json!({ "can_preempt": true }))
+}
+
+fn under_always() -> (Arc<WorkerRegistry>, PolicyRegistry) {
+    let mut spec = banded_spec(serde_json::json!({ "can_preempt": true }));
+    let batch = spec.admissions.get_mut("batch").expect("the admission");
+    let scheduler = batch.scheduler.as_mut().expect("the scheduler");
+    scheduler.queues[0].preemptible = QueuePreemptible::Always;
+    single_under(&spec)
 }
 
 /// A waker that notes its wake.
@@ -373,9 +382,8 @@ async fn a_second_placing_call_behind_one_that_placed_is_not_listed_and_is_not_p
 }
 
 /// A request that came to work no later ask takes back is put out no more.
-/// The work places its request and says so ([`committed`]), as a tool loop
-/// does ahead of its first tool: the wait is told the first byte and let
-/// go. The arrival finds the load limit full and nobody to put out: it
+/// The work calls [`committed`] as a tool loop does ahead of its first tool.
+/// The arrival finds the load limit full and nobody to put out: it
 /// takes a ticket and waits, nothing wakes the watch, and the engine's page
 /// counts no request put out. The work then answers its own head, and the
 /// arrival is placed once the placement ends.
@@ -383,7 +391,7 @@ async fn a_second_placing_call_behind_one_that_placed_is_not_listed_and_is_not_p
 async fn a_request_that_committed_is_put_out_no_more() {
     use tokio::sync::oneshot;
 
-    let (registry, policies) = with_the_right();
+    let (registry, policies) = under_always();
     let (ends, ended) = oneshot::channel::<()>();
     let work = async {
         let hold = RequestHold::default();
@@ -419,7 +427,7 @@ async fn a_request_that_committed_is_put_out_no_more() {
 async fn a_request_put_out_ahead_of_its_tools_runs_none() {
     use tokio::sync::oneshot;
 
-    let (registry, policies) = with_the_right();
+    let (registry, policies) = under_always();
     let (answers, answered) = oneshot::channel::<()>();
     let ran = AtomicBool::new(false);
     let work = async {
@@ -598,7 +606,7 @@ async fn a_stream_put_out_behind_its_head_ends_with_no_frame() {
 /// frame, and the arrival is placed at its turn.
 #[tokio::test(start_paused = true)]
 async fn a_stream_put_out_ahead_of_a_ready_first_frame_sends_no_frame() {
-    let (registry, policies) = with_the_right();
+    let (registry, policies) = under_always();
     let mut worker = None;
     let work = async {
         let hold = RequestHold::default();
@@ -625,7 +633,7 @@ async fn a_stream_put_out_ahead_of_a_ready_first_frame_sends_no_frame() {
 /// request put out. The arrival is placed once the stream ends.
 #[tokio::test(start_paused = true)]
 async fn a_stream_whose_first_frame_went_is_not_put_out() {
-    let (registry, policies) = with_the_right();
+    let (registry, policies) = under_always();
     let mut worker = None;
     let work = async {
         let hold = RequestHold::default();

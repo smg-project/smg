@@ -1880,7 +1880,9 @@ pub struct SchedulerLoadSnapshot {
     /// laid the row is dated at. A report of several ranks is dated by its
     /// last record of any rank, so a reader that dates one rank's values
     /// takes this instant. `None`: the entry is as old as its report, as
-    /// every entry of a polled answer is. Not serialized: it is meaningful
+    /// the entries of a polled answer are, unless the poll carries a push's
+    /// instant: then each entry the poll laid states the poll's read. Not
+    /// serialized: it is meaningful
     /// only in the process that set it.
     #[serde(skip)]
     #[schemars(skip)]

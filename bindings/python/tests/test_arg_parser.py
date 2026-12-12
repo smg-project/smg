@@ -2946,6 +2946,47 @@ class TestGrandCentral:
         assert keywords["grand_central"] == "on"
         assert keywords["policy_spec"] == "routing.yaml"
 
+    def test_the_two_policy_spec_switches_are_off_by_default(self):
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.print_policy_spec is False
+            assert args.check_policy_spec is False
+
+    def test_the_two_policy_spec_switches_parse(self):
+        assert parse_router_args(["--print-policy-spec"]).print_policy_spec is True
+        checked = parse_router_args(["--policy-spec", "routing.yaml", "--check-policy-spec"])
+        assert checked.check_policy_spec is True
+        assert checked.policy_spec == "routing.yaml"
+
+    @pytest.mark.parametrize(
+        ("line", "said"),
+        [
+            (["--check-policy-spec"], "--check-policy-spec needs --policy-spec FILE"),
+            (
+                ["--print-policy-spec", "--policy-spec", "routing.yaml"],
+                "--print-policy-spec cannot be used with --policy-spec",
+            ),
+            (
+                ["--print-policy-spec", "--check-policy-spec"],
+                "--print-policy-spec cannot be used with --check-policy-spec",
+            ),
+        ],
+    )
+    def test_the_parser_refuses_what_the_cli_refuses_of_the_two_switches(self, line, said, capsys):
+        with pytest.raises(SystemExit) as refused:
+            parse_router_args(line)
+        assert refused.value.code == 2
+        assert said in capsys.readouterr().err
+
+    @pytest.mark.parametrize("switch", ["--router-print-policy-spec", "--router-check-policy-spec"])
+    def test_the_serving_command_takes_neither_switch(self, switch):
+        with pytest.raises(SystemExit):
+            _prefixed([switch])
+
+    def test_the_two_policy_spec_switches_reach_the_native_constructor(self):
+        keywords = _rust_router_kwargs(print_policy_spec=True)
+        assert keywords["print_policy_spec"] is True
+        assert keywords["check_policy_spec"] is False
+
     def test_a_controllers_address_is_unset_by_default(self):
         for args in (RouterArgs(), parse_router_args([])):
             assert args.grand_central_address is None

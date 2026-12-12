@@ -451,6 +451,11 @@ pub struct PlaceRequest<'a> {
     /// prefill's room: the engine then charges no limit, judges and
     /// counts the request against no admission, and holds it nowhere.
     pub asked_again: bool,
+    /// The miss of the host's asked call this ask follows: a placement it
+    /// answers counts under it where its request is sent
+    /// ([`WithoutController`](super::series::WithoutController)).
+    #[cfg(feature = "follower")]
+    pub without_controller: Option<super::series::ByHost>,
     /// Whether the caller asks a pair's decode again behind its prefill's
     /// answer. Where the document picks the decode after the prefill, such
     /// a request's first decision books the prefill alone. A caller that
@@ -628,17 +633,22 @@ pub struct PlaceRequest<'a> {
     /// and sizes named here are the engine's own tuning: they may change
     /// with no word of a break.
     ///
-    /// Where a picker that may decide a side of its pair takes turns,
-    /// the rule of a pair or of an encode request that names no worker
-    /// is asked of both of the pair's lists ahead of the call's first
-    /// decision. Such a picker is either picker of a pair binding the
-    /// model's requests can take, or of that binding's canary. The rule
+    /// Where a profile that may decide a side of its pair holds it, the
+    /// rule of a pair or of an encode request that names no worker is
+    /// asked of both of the pair's lists ahead of the call's first
+    /// decision. A profile holds it where its picker takes turns, or where
+    /// a scorer orders that side by its rows
+    /// ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows))
+    /// under a picker that draws no two rows. Such a profile is either
+    /// profile of a pair binding the model's requests can take, or of
+    /// that binding's canary. The rule
     /// is asked of every prefill and then of every decode,
     /// among the places the caller states for each, ready or not, and of
     /// each pick's two workers behind that. A list of which it refuses a
     /// worker and takes another is decided among the workers it takes, at
     /// every decision of the call: the request's turn of that list goes
-    /// among them. A list of which it refuses no worker takes the turn a
+    /// among them, and such a scorer's figure counts them alone. A list of
+    /// which it refuses no worker takes the turn a
     /// request with no rule takes. Where it takes a worker of each list,
     /// a first decision that sheds the request or says its wait answers
     /// the call: it judged the rule's workers alone, and the rule is
@@ -660,11 +670,15 @@ pub struct PlaceRequest<'a> {
     /// decision too, of each available worker the request's number counts.
     /// For a pair that names its worker it is asked there too, in each
     /// list's order, of workers that meet the request's hard demands at
-    /// places the caller states for the list and does not mask. Where the
-    /// prefill's side reads the name, they are the available workers of
-    /// the two lists and, where the rule takes no available decode under
-    /// a binding that steers a pool all over its thresholds, the decodes
-    /// that pass every veto but the overload one. Where the decode's side
+    /// places the caller states for the list and, but for the decodes where
+    /// the prefill's side alone reads the name, does not mask. Where both
+    /// sides read the name, they are the available workers of the two
+    /// lists and, where the rule takes no available decode under a binding
+    /// that steers a pool all over its thresholds, the decodes that pass
+    /// every veto but the overload one. Where the prefill's side alone
+    /// reads it, they are the available prefills and every decode at the
+    /// places the caller states, masked or not and in any state, each asked
+    /// once. Where the decode's side
     /// alone reads the name, they are the available decodes, and the
     /// available prefills as far as the first that opens the pair: the
     /// rule is asked of no prefill behind that one. Where none of them
@@ -803,6 +817,8 @@ impl<'a> PlaceRequest<'a> {
             tried: &[],
             budget_micros: 0,
             asked_again: false,
+            #[cfg(feature = "follower")]
+            without_controller: None,
             decode_again: false,
             counted_on_decode: false,
             ring: None,
@@ -1058,7 +1074,8 @@ pub(super) type Taken = Option<Box<[u32]>>;
 /// the next lists beside an empty cell.
 ///
 /// The cell is read for a pair and for an encode request that names no
-/// worker, under a pair binding either of whose pickers takes turns,
+/// worker, under a pair binding either of whose profiles holds a pair
+/// ([`PlaceRequest::admits`]),
 /// where the caller states no place of either list
 /// ([`PairLists::prefill_places`], [`PairLists::decode_places`]): there
 /// the rule is asked of both lists ahead of the call's first decision

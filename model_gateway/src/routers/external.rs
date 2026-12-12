@@ -25,7 +25,10 @@ use smg_external_router::{
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 
 use super::{
-    common::{placement::Placed, worker_selection::WorkerSelector},
+    common::{
+        placement::{CountAtSend, Placed},
+        worker_selection::WorkerSelector,
+    },
     grpc::utils::{error_reason_for_response, error_type_for_response, route_to_endpoint},
     http::tenant_rate_limit::{self, TenantCharge},
     inference_pool::{pool_unavailable, scope_of_extensions, scope_of_meta},
@@ -50,12 +53,14 @@ impl GatewayWorker {
     /// The handle of the worker Grand Central placed a realtime session on.
     /// The session's load guard is made here, of the engine's answer
     /// ([`Placed::guard`]): the engine hears the dispatch now, and the
-    /// handle keeps the guard to its own end ([`PlacedWorker`]).
+    /// handle keeps the guard to its own end ([`PlacedWorker`]). It keeps
+    /// the count the session owes too, for the external router's send.
     pub(crate) fn placed(placed: &Placed, headers: Option<&HeaderMap>) -> Arc<dyn ExternalWorker> {
         let guard = placed.guard(extract_routing_key(headers));
         Arc::new(PlacedWorker {
             worker: Self(Arc::clone(placed.worker())),
             _guard: guard,
+            count: parking_lot::Mutex::new(placed.take_count()),
         })
     }
 }
@@ -122,6 +127,7 @@ impl ExternalWorker for GatewayWorker {
 struct PlacedWorker {
     worker: GatewayWorker,
     _guard: WorkerLoadGuard,
+    count: parking_lot::Mutex<CountAtSend>,
 }
 
 impl fmt::Debug for PlacedWorker {
@@ -165,6 +171,10 @@ impl ExternalWorker for PlacedWorker {
 
     fn hold_load(&self, _: Option<&HeaderMap>) -> LoadHold {
         Box::new(())
+    }
+
+    fn on_send(&self) {
+        std::mem::take(&mut *self.count.lock()).count();
     }
 }
 

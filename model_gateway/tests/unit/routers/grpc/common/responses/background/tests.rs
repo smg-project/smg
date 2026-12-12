@@ -772,7 +772,7 @@ async fn a_run_over_a_store_that_never_shows_its_record_reaches_its_end() {
 /// A store blip at the in_progress transition does not disarm the watch:
 /// the run learns from its first good read that its record exists, and a
 /// record deleted after that ends the run.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_run_that_started_during_a_store_blip_still_ends_when_its_record_is_deleted() {
     let flaky = Arc::new(FlakyStorage::new());
     let storage: Arc<dyn ResponseStorage> = flaky.clone();

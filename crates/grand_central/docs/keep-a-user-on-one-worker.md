@@ -226,13 +226,16 @@ Where two keyed policies need different lists, the gateway refuses the settings 
 | Gateway flag | What it writes |
 |---|---|
 | `--policy manual` | The `manual` preset, with `sweep_s` from `--eviction-interval`: 120 by default, where the preset says 60. |
-| `--policy consistent_hashing` | The `consistent_hashing` preset. |
+| `--policy consistent_hashing` | The `consistent_hashing` preset sets `session_key_keeps_overloaded_owner: true`. |
 | `--routing-key-override`, with `manual` or `consistent_hashing` | The override adds the request's id after the headers in the view, with `strip_lineage: true`, and adds no sessions rule. |
 | `--routing-key-override`, with any other policy | Sticky sessions: the key is the header or the request's own id, pinned by a sessions rule with `rule_placed: untold`. |
 | `--routing-key-headers` | The headers the key is read from, in order: `x-smg-routing-key` alone by default. |
 | `--routing-key-headers`, with `manual` or `consistent_hashing` | A list that leaves `x-smg-routing-key` out gets it added at the end. With `--routing-key-override` as well, the gateway refuses such a list when it starts. |
 | `--routing-key-headers`, with `prefix_hash` | The key is read from the list as written. With `--routing-key-override`, the request's own id follows the list. |
 | `--routing-key-headers`, with any other policy | Nothing without `--routing-key-override`. With it, the key is read from the list as written, then from the request's own id. |
+
+While the binding steers, a session key from a header or `rid` can [keep its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
+The bare ring in [the request's key](#the-requests-key) uses the same v1 default as the preset.
 
 To see what your own flags write, run the gateway with `--print-policy-spec`.
 

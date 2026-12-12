@@ -164,6 +164,8 @@ impl InProcess {
             None => placed_under(own, request),
             Some(held) => placed_by_count(own, request, held),
         };
+        #[cfg(feature = "follower")]
+        let placed = self.marked(request.without_controller, placed);
         // One match takes the placement out, as the `?` it stands for did.
         // The call's answer is final on its other arm, where a shed is
         // counted by what it states: a request that is placed runs none of

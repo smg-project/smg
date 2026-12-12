@@ -563,11 +563,18 @@ async fn dial_pooled_encode_connection(
 
     use smg_grpc_client::tokenspeed_encoder::tokenspeed_encoder_proto::EncodeRequest;
 
-    use crate::routers::grpc::backend_client::send_tokenspeed_encode_rpc;
+    use crate::routers::{
+        common::placement::CountAtSend, grpc::backend_client::send_tokenspeed_encode_rpc,
+    };
 
     let send = tokio::time::timeout(
         Duration::from_millis(200),
-        send_tokenspeed_encode_rpc(url.to_string(), &[], EncodeRequest::default()),
+        send_tokenspeed_encode_rpc(
+            url.to_string(),
+            &[],
+            EncodeRequest::default(),
+            CountAtSend::default(),
+        ),
     );
     let accept = tokio::time::timeout(Duration::from_secs(2), listener.accept());
     let (_, dialled) = tokio::join!(send, accept);

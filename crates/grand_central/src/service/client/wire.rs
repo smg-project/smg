@@ -615,6 +615,7 @@ pub(crate) fn limit_amount(number: i32) -> Option<LimitAmount> {
         Ok(proto::LimitAmount::OutputTokens) => Some(LimitAmount::OutputTokens),
         Ok(proto::LimitAmount::UncachedTokens) => Some(LimitAmount::UncachedTokens),
         Ok(proto::LimitAmount::CachedTokens) => Some(LimitAmount::CachedTokens),
+        Ok(proto::LimitAmount::InputTokens) => Some(LimitAmount::InputTokens),
         Ok(proto::LimitAmount::Unspecified) | Err(_) => None,
     }
 }

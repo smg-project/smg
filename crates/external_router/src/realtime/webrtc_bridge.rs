@@ -200,6 +200,39 @@ impl WebRtcBridge {
         stun_server: Option<SocketAddr>,
         model: &str,
     ) -> Result<(Self, String), BridgeSetupError> {
+        Self::setup_on_send(
+            client_sdp_offer_str,
+            upstream_url,
+            auth_header,
+            session_config,
+            call_id,
+            http_client,
+            bind_addr,
+            stun_server,
+            model,
+            || {},
+        )
+        .await
+    }
+
+    /// [`Self::setup`] calling `on_send` on the line that sends the offer
+    /// upstream.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "setup requires all connection parameters"
+    )]
+    pub async fn setup_on_send(
+        client_sdp_offer_str: &str,
+        upstream_url: &str,
+        auth_header: &str,
+        session_config: Option<serde_json::Value>,
+        call_id: String,
+        http_client: &reqwest::Client,
+        bind_addr: IpAddr,
+        stun_server: Option<SocketAddr>,
+        model: &str,
+        on_send: impl FnOnce(),
+    ) -> Result<(Self, String), BridgeSetupError> {
         // The client's certificate is checked by a sha-256 digest alone, as
         // the upstream's is: an offer that names none fails ahead of any
         // socket or upstream request.
@@ -276,6 +309,7 @@ impl WebRtcBridge {
             .ok_or_else(|| anyhow::anyhow!("SDP apply produced no offer"))?;
 
         // -- 3. Send offer to OpenAI, get answer ----------------------------
+        on_send();
         let upstream_answer = send_sdp_to_upstream(
             http_client,
             upstream_url,

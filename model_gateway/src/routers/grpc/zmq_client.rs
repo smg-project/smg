@@ -16,28 +16,28 @@ use llm_tokenizer::traits::Tokenizer;
 use smg_grpc_client::engine_labels::{ModelInfo, ServerInfo};
 use smg_worker::identity::basic::CONTEXT_WINDOW_LABELS;
 
-use crate::routers::grpc::proto_wrapper::ProtoGenerateRequest;
+use crate::routers::{common::placement::CountAtSend, grpc::proto_wrapper::ProtoGenerateRequest};
 
 mod cache_session;
 pub(crate) use cache_session::{validate_cache_session_config, CacheSessionHeaders};
 
-/// Submit the wrapper's request to the engine it was built for.
+/// Submit the wrapper's request to the engine it was built for. The adapter
+/// makes `count` ahead of the request's first frame, past every refusal.
 pub(crate) async fn generate(
     client: &ZmqEngineClient,
     req: ProtoGenerateRequest,
     session_headers: Option<&CacheSessionHeaders<'_>>,
+    mut count: CountAtSend,
 ) -> Result<ZmqGenerateStream, tonic::Status> {
+    let at_send = &mut || std::mem::take(&mut count).count();
     match req {
-        ProtoGenerateRequest::Vllm(req) => client.generate_vllm(*req).await,
+        ProtoGenerateRequest::Vllm(req) => client.generate_vllm_at_send(*req, at_send).await,
         ProtoGenerateRequest::TokenSpeed(req) => {
-            client
-                .generate_tokenspeed_with_session(
-                    *req,
-                    CacheSessionHeaders::resolve(session_headers)?,
-                )
-                .await
+            let session = CacheSessionHeaders::resolve(session_headers)?;
+            let sent = client.generate_tokenspeed_at_send(*req, session, at_send);
+            sent.await
         }
-        ProtoGenerateRequest::Sglang(req) => client.generate_sglang(*req).await,
+        ProtoGenerateRequest::Sglang(req) => client.generate_sglang_at_send(*req, at_send).await,
         // A TensorRT-LLM engine is reached through its gRPC servicer (the
         // Rust servicer speaks this wire on the engine's node); the direct
         // lane serves no request of its proto.

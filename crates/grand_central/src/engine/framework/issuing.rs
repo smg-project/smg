@@ -82,7 +82,7 @@ impl Engine {
 
     /// The session table's part of a release ([`Lifecycle::on_released`]), told ahead of the
     /// stages' part ([`Self::released_stages`]). A pair's release word tells the table each side
-    /// it ends ahead of that word's stages ([`lease_events`](crate::engine::lease_events)).
+    /// it ends ahead of that word's stages (`lease_events`).
     ///
     /// Two reasons take the decision's claim back, where no dispatch confirmed it: a commit that
     /// refused every target, and a late decision (no request went by the decision). Under any
@@ -173,7 +173,7 @@ impl Engine {
     /// and only by an engine that holds such a tally: under any other
     /// document no instruction of it runs. So is the word of a part the
     /// send's request booked on an admission's load limits
-    /// ([`Stated::booked`]): a document that turns an admission on asks
+    /// (`Stated::booked`): a document that turns an admission on asks
     /// it, and no other.
     #[inline]
     pub(crate) fn dispatched_held(

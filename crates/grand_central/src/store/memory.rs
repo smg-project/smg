@@ -83,8 +83,8 @@ pub struct MemoryStore {
     /// The world's write side: every world is built and published under it, so deciders see
     /// worlds in build order. Taken last: the workers lock, then health, then this.
     loads: Mutex<Loads>,
-    /// The lease files, one per decider, each behind its turn ([`turn`]).
     files: turn::Files,
+    notifier: OnceLock<turn::Notifier<Self, StoreSnapshot>>,
     /// The leading term's counter blocks, each block's file, and the tables
     /// kept for terms that led ([`blocks`]): how a lease id names its file.
     blocks: Blocks,
@@ -169,6 +169,7 @@ impl MemoryStore {
             health: Mutex::default(),
             loads: Mutex::new(Loads { writer }),
             files: turn::Files::one(leases),
+            notifier: OnceLock::new(),
             blocks: Blocks::default(),
             world,
             counted: OnceLock::new(),
@@ -1185,7 +1186,7 @@ struct Workers {
     gone: HashMap<String, Gone>,
     epoch: u64,
     /// The store's journal: every membership write goes through [`Writing::tell`], and every
-    /// status write through [`Writing::follow_status`] or [`Writing::set_status`].
+    /// status write through [`Writing::follow_status`] or `Writing::set_status`.
     journal: Option<Arc<dyn Journal>>,
 }
 
@@ -2182,9 +2183,9 @@ struct FiledDecode {
 }
 
 /// One issue of a chosen decode side, for a caller that may undo it
-/// ([`MemoryStore::unissue_decode`]): the side's issue count including this
+/// (`MemoryStore::unissue_decode`): the side's issue count including this
 /// one. What the issue replaced stays with the side's slot
-/// ([`Decodes::keep`]).
+/// (`Decodes::keep`).
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     not(feature = "controller"),
@@ -2236,7 +2237,7 @@ pub(crate) type HeldPair = (
 );
 
 /// Two values of a pair's first decision, as that decision hands them to
-/// the file ([`MemoryStore::issue_decided_pair`]): whether the binding's
+/// the file (`MemoryStore::issue_decided_pair`): whether the binding's
 /// canary decided the pair ([`FiledDecode::canary`]), and the value for the
 /// pair's prefill row ([`FiledDecode::prefill_row`]). The file keeps both
 /// beside the decode side, and in what it remembers of a pair.
@@ -3571,7 +3572,7 @@ impl MemoryStore {
     /// [`MemoryStore::issue_decode`] for a caller that notifies the issue:
     /// `issued` hears the decode lease under the file's turn. Returns the
     /// lease with the issue's count, for a caller that may undo it
-    /// ([`Self::unissue_decode`]).
+    /// (`Self::unissue_decode`).
     pub(crate) fn issue_decided_decode(
         &self,
         gateway: GatewayId,
@@ -3900,9 +3901,8 @@ impl MemoryStore {
     /// The store with one lease file per decision slot, for a caller that
     /// decides on `deciders` named threads ([`crate::engine::DecisionSlot`]):
     /// each slot issues into its own file under its own turn, and a lease's
-    /// events are notified under its file's decider's name. The files start
-    /// empty, under the store's term, and keep the store's engine notice and
-    /// fault count.
+    /// events are notified under its file's decider's name. The new files start empty
+    /// under the store's term. The store keeps its notifier and fault count.
     ///
     /// # Panics
     ///

@@ -23,6 +23,9 @@
 //! A sequence row must replay pick for pick. A drawn row must give each
 //! worker the recorded share within the spread of two samples of that size,
 //! and a worker never picked on one side must never be picked on the other.
+//! A least-load row may hold thousands of picks, each held to its pick: where
+//! one parts, its module says the first pick that parts and the runs around
+//! it.
 //! A pair-index row picks nothing: it holds what the gateway's pair index
 //! made of a prefill pool and a decode pool. Its keys, verdicts and partner
 //! lists must replay, and its refusal must be the one its own keys and
@@ -128,6 +131,7 @@ mod classic {
     pub mod context_window;
     pub mod demand_bed;
     pub mod encode_pair;
+    pub mod least_load;
     pub mod load_bed;
     pub mod manual;
     pub mod media_refs;
@@ -352,7 +356,10 @@ const fn module<R: Recorded>(inline: &'static str) -> Module {
 /// A ruled-pair-turn row is such a round of pairs: its module brings its
 /// own replay, through that call on three roads, and holds a copied row
 /// whole.
-const MODULES: [Module; 24] = [
+/// A least-load row may hold thousands of picks: its module brings its own
+/// replay, which says a row that parts by its first parting pick, and the
+/// picks' own rule holds a copied row.
+const MODULES: [Module; 25] = [
     module::<classic::all_vetoed::Row>(classic::all_vetoed::INLINE),
     Module {
         policy: classic::bucket::POLICY,
@@ -378,6 +385,12 @@ const MODULES: [Module; 24] = [
         inline: classic::encode_pair::INLINE,
         replay: classic::encode_pair::replay_rows,
         copied: classic::pair_index::copied_row_defects,
+    },
+    Module {
+        policy: classic::least_load::POLICY,
+        inline: classic::least_load::INLINE,
+        replay: classic::least_load::replay_rows,
+        copied: copied_row_defects,
     },
     module::<classic::manual::Row>(classic::manual::INLINE),
     Module {
@@ -759,6 +772,13 @@ fn the_classic_bucket_rows_replay_pick_for_pick_and_share_for_share() {
 #[test]
 fn the_classic_power_of_two_rows_replay_pick_for_pick_and_share_for_share() {
     let (rows, defects) = replay_sheet(classic::power_of_two::INLINE, "the inline rows");
+    assert!(rows >= 8, "{rows} inline rows");
+    assert!(defects.is_empty(), "{defects:#?}");
+}
+
+#[test]
+fn the_classic_least_load_rows_replay_pick_for_pick() {
+    let (rows, defects) = replay_sheet(classic::least_load::INLINE, "the inline rows");
     assert!(rows >= 8, "{rows} inline rows");
     assert!(defects.is_empty(), "{defects:#?}");
 }
@@ -1707,6 +1727,7 @@ fn every_json_file_of_the_directory_is_a_sheet_to_answer_for() {
             "constraint-decider.json",
             "context-window.json",
             "encode_pair.json",
+            "least_load.json",
             "manual.json",
             "media-refs.json",
             "minimum_tokens.json",

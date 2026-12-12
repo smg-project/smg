@@ -84,9 +84,10 @@ fn gradient(width: u32, height: u32) -> DynamicImage {
     }))
 }
 
-/// The processors that lay a float tensor and write no wire in one pass:
-/// asked as `float32`, the tensor leaves as the wire, and the wire and its
-/// payload hold byte for byte what the copying write writes.
+/// The processors whose `preprocess` lays a float tensor (`phi3_vision`
+/// also writes a wire in one pass, which its own tests hold): asked as
+/// `float32`, the tensor leaves as the wire, and the wire and its payload
+/// hold byte for byte what the copying write writes.
 #[test]
 #[expect(
     clippy::print_stdout,

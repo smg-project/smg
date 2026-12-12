@@ -374,14 +374,14 @@ pub(crate) fn true_up(
 /// no estimate: it takes the cached tokens less that part. They are the
 /// count the end states, held to the prompt's own count. The uncached
 /// input was charged the rest of the body, so it takes the prompt's part
-/// less the cached tokens, and the charged part back.
+/// less the cached tokens, and the charged part back. The input was
+/// charged the whole body: it takes the prompt's part alone.
 ///
 /// An end whose sum moves nothing is still read where it states a prompt:
 /// its cached part moves two budgets, and its tokens are counted. One
 /// that states neither count is not handed here: its caller reads no
 /// clock for it, and `now` is the instant it read for this end. An end
-/// that states no prompt leaves both input budgets as its decision charged
-/// them.
+/// that states no prompt leaves all input budgets as charged.
 ///
 /// A word that takes alone ([`Again::Taking`]) gives no budget anything
 /// back: each part of its end that would give is nothing, and its tokens
@@ -402,10 +402,16 @@ fn true_up_by_kind(
     // The prompt's part: whole numbers under two to the fifty-third, so
     // the difference is exact.
     let prompt = delta - output;
-    // What the decision charged as cached moves between the two input
-    // budgets where the end states its prompt, and nowhere else.
+    // Only a reported prompt can move the estimate between the cached
+    // and uncached budgets.
     let charged = if input == 0 { 0.0 } else { f64::from(charged) };
-    let mut deltas = [delta, output, prompt - held + charged, held - charged];
+    let mut deltas = [
+        delta,
+        output,
+        prompt - held + charged,
+        held - charged,
+        prompt,
+    ];
     if marks & Again::Taking as u8 != 0 {
         deltas = deltas.map(|part| part.max(0.0));
     }
@@ -445,7 +451,7 @@ pub(crate) fn untrued(limits: &[Limit], charged: Charged, now: impl FnOnce() -> 
         return;
     }
     let part = f64::from(cached);
-    let mut deltas = [0.0, 0.0, part, -part];
+    let mut deltas = [0.0, 0.0, part, -part, 0.0];
     if charged.is(Again::Taking) {
         deltas = deltas.map(|part| part.max(0.0));
     }

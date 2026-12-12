@@ -553,6 +553,7 @@ struct Router {
     cb_timeout_duration_secs: u64,
     cb_window_duration_secs: u64,
     chat_template: Option<String>,
+    check_policy_spec: bool,
     client_cert_path: Option<String>,
     client_key_path: Option<String>,
     control_plane_api_keys_file: Option<String>,
@@ -690,6 +691,7 @@ struct Router {
     prefix_hash_balance_abs_threshold: usize,
     prefix_hash_load_factor: f64,
     prefix_token_count: usize,
+    print_policy_spec: bool,
     priority_scheduler_config: Option<String>,
     priority_scheduler_default_max_class: String,
     priority_scheduler_enabled: bool,
@@ -1131,70 +1133,13 @@ impl Router {
         })
     }
 
-    /// Convert Python settings through the shared validating configuration builder.
-    pub fn to_router_config(&self) -> config::ConfigResult<config::RouterConfig> {
+    /// The routing settings shared by startup and policy printing. `require_peer_tls` is one
+    /// of them: it says what worker URLs pass. No files are read here.
+    fn routing_part(&self) -> config::ConfigResult<config::RouterConfigBuilder> {
         use config::{
-            DiscoveryConfig, KubernetesDiscoveryConfig, MetricsConfig,
-            PolicyConfig as ConfigPolicyConfig, RoutingMode,
+            DiscoveryConfig, KubernetesDiscoveryConfig, PolicyConfig as ConfigPolicyConfig,
+            RoutingMode,
         };
-
-        // Validate the transport mode up front. The CLI (value_parser) and the
-        // argparse path (choices) already reject bad values; this covers direct
-        // programmatic `RouterArgs` use, matching the CLI/Rust parsing contract.
-        let multimodal_tensor_transport = self
-            .multimodal_tensor_transport
-            .as_deref()
-            .map(|value| {
-                config::TransportMode::parse(value).ok_or_else(|| {
-                    config::ConfigError::InvalidValue {
-                        field: "multimodal_tensor_transport".to_string(),
-                        value: value.to_string(),
-                        reason: "expected 'inline', 'shm', 'auto', or 'rdma'".to_string(),
-                    }
-                })
-            })
-            .transpose()?;
-        let mm_processing = self
-            .mm_processing
-            .as_deref()
-            .map(|value| {
-                config::MmProcessingMode::parse(value).ok_or_else(|| {
-                    config::ConfigError::InvalidValue {
-                        field: "mm_processing".to_string(),
-                        value: value.to_string(),
-                        reason: "expected 'auto', 'router', or 'worker'".to_string(),
-                    }
-                })
-            })
-            .transpose()?;
-        let mm_turbojpeg = self
-            .mm_turbojpeg
-            .as_deref()
-            .map(|value| {
-                config::TurboJpegPolicy::parse(value).ok_or_else(|| {
-                    config::ConfigError::InvalidValue {
-                        field: "mm_turbojpeg".to_string(),
-                        value: value.to_string(),
-                        reason: "expected 'prefer' or 'require'".to_string(),
-                    }
-                })
-            })
-            .transpose()?;
-
-        // The access-log fields by name, each spelled as the record keys it.
-        let access_log_fields = self
-            .access_log_fields
-            .iter()
-            .map(|name| {
-                name.parse::<config::AccessLogField>().map_err(|reason| {
-                    config::ConfigError::InvalidValue {
-                        field: "access_log_fields".to_string(),
-                        value: name.clone(),
-                        reason,
-                    }
-                })
-            })
-            .collect::<config::ConfigResult<Vec<_>>>()?;
 
         let power_of_two_load_metric = config::PowerOfTwoLoadMetric::parse(
             &self.power_of_two_load_metric,
@@ -1351,6 +1296,122 @@ impl Router {
             self.discovery.clone()
         };
 
+        // `backend` normally only steers the routing mode. Over ZMQ an engine
+        // backend additionally pins the startup workers' runtime. Explicit SGLang
+        // EPD retains it to select the control protocol. Other HTTP/gRPC workers
+        // and ZMQ without a backend keep auto-detection (None). Mirrors
+        // `to_router_config` in model_gateway/src/cli/configure.rs.
+        let startup_worker_runtime_type = if matches!(self.connection_mode, ConnectionMode::Zmq)
+            || (self.epd_disaggregation && matches!(self.backend, Some(BackendType::Sglang)))
+        {
+            self.backend
+                .as_ref()
+                .and_then(BackendType::startup_worker_runtime)
+        } else {
+            None
+        };
+
+        let pd_pairing_mode = self.parse_pd_pairing_mode()?;
+        let grouped_dp_sticky = self.parse_grouped_dp_sticky()?;
+
+        Ok(config::RouterConfig::builder()
+            .mode(mode)
+            .policy(policy)
+            .cache_boundaries(self.cache_boundaries.clone())
+            .connection_mode(self.connection_mode)
+            .startup_worker_runtime_type(startup_worker_runtime_type)
+            .maybe_discovery(discovery)
+            .igw(self.enable_igw)
+            .dp_aware(self.dp_aware)
+            .worker_warmup(
+                self.worker_warmup_secs,
+                self.worker_warmup_share,
+                self.worker_warmup_blocks,
+                self.worker_warmup_thin_ratio,
+                self.worker_warmup_divert_every,
+            )
+            .worker_overload_waiting_requests(self.worker_overload_waiting_requests)
+            .worker_overload_token_usage(self.worker_overload_token_usage)
+            .worker_overload_protection(self.worker_overload_protection)
+            .worker_overload_shed(self.worker_overload_shed)
+            .tenant_header_name(&self.tenant_header_name)
+            .pd_pairing_mode(pd_pairing_mode)
+            .grouped_dp_sticky(grouped_dp_sticky)
+            .routing_key_override(config::RoutingKeyOverrideConfig {
+                enabled: self.routing_key_override,
+                eviction_interval_secs: self.eviction_interval_secs,
+                max_idle_secs: self.max_idle_secs,
+                assignment_mode: self
+                    .parse_assignment_mode(config::ManualAssignmentMode::Delegate)?,
+                headers: self.routing_key_headers.clone(),
+            })
+            .dp_minimum_tokens_scheduler(self.dp_minimum_tokens_scheduler)
+            .require_peer_tls(self.require_peer_tls))
+    }
+
+    /// Convert Python settings through the shared validating configuration builder.
+    pub fn to_router_config(&self) -> config::ConfigResult<config::RouterConfig> {
+        use config::MetricsConfig;
+
+        // Validate the transport mode up front. The CLI (value_parser) and the
+        // argparse path (choices) already reject bad values; this covers direct
+        // programmatic `RouterArgs` use, matching the CLI/Rust parsing contract.
+        let multimodal_tensor_transport = self
+            .multimodal_tensor_transport
+            .as_deref()
+            .map(|value| {
+                config::TransportMode::parse(value).ok_or_else(|| {
+                    config::ConfigError::InvalidValue {
+                        field: "multimodal_tensor_transport".to_string(),
+                        value: value.to_string(),
+                        reason: "expected 'inline', 'shm', 'auto', or 'rdma'".to_string(),
+                    }
+                })
+            })
+            .transpose()?;
+        let mm_processing = self
+            .mm_processing
+            .as_deref()
+            .map(|value| {
+                config::MmProcessingMode::parse(value).ok_or_else(|| {
+                    config::ConfigError::InvalidValue {
+                        field: "mm_processing".to_string(),
+                        value: value.to_string(),
+                        reason: "expected 'auto', 'router', or 'worker'".to_string(),
+                    }
+                })
+            })
+            .transpose()?;
+        let mm_turbojpeg = self
+            .mm_turbojpeg
+            .as_deref()
+            .map(|value| {
+                config::TurboJpegPolicy::parse(value).ok_or_else(|| {
+                    config::ConfigError::InvalidValue {
+                        field: "mm_turbojpeg".to_string(),
+                        value: value.to_string(),
+                        reason: "expected 'prefer' or 'require'".to_string(),
+                    }
+                })
+            })
+            .transpose()?;
+
+        // The access-log fields by name, each spelled as the record keys it.
+        let access_log_fields = self
+            .access_log_fields
+            .iter()
+            .map(|name| {
+                name.parse::<config::AccessLogField>().map_err(|reason| {
+                    config::ConfigError::InvalidValue {
+                        field: "access_log_fields".to_string(),
+                        value: name.clone(),
+                        reason,
+                    }
+                })
+            })
+            .collect::<config::ConfigResult<Vec<_>>>()?;
+
+        let routing = self.routing_part()?;
         // The metrics listener `start` creates: its port when unset is the
         // exporter's default, so the validator's port checks (the admin,
         // probe and data ports against it) see the listener that will bind.
@@ -1419,37 +1480,15 @@ impl Router {
             None
         };
 
-        // `backend` normally only steers the routing mode. Over ZMQ an engine
-        // backend additionally pins the startup workers' runtime. Explicit SGLang
-        // EPD retains it to select the control protocol. Other HTTP/gRPC workers
-        // and ZMQ without a backend keep auto-detection (None). Mirrors
-        // `to_router_config` in model_gateway/src/cli/configure.rs.
-        let startup_worker_runtime_type = if matches!(self.connection_mode, ConnectionMode::Zmq)
-            || (self.epd_disaggregation && matches!(self.backend, Some(BackendType::Sglang)))
-        {
-            self.backend
-                .as_ref()
-                .and_then(BackendType::startup_worker_runtime)
-        } else {
-            None
-        };
-
-        let pd_pairing_mode = self.parse_pd_pairing_mode()?;
-        let grouped_dp_sticky = self.parse_grouped_dp_sticky()?;
         let grand_central = self.parse_grand_central()?;
 
-        config::RouterConfig::builder()
-            .mode(mode)
-            .policy(policy)
-            .cache_boundaries(self.cache_boundaries.clone())
+        routing
             .host(&self.host)
             .port(self.port)
             .health_check_port(self.health_check_port)
             .pd_readiness(self.pd_readiness_config())
             .admin_port(self.admin_port)
             .admin_host(self.admin_host.clone())
-            .connection_mode(self.connection_mode)
-            .startup_worker_runtime_type(startup_worker_runtime_type)
             .zmq_engine_count(self.zmq_engine_count)
             .decode_zmq_engine_count(self.decode_zmq_engine_count)
             .engine_count(self.engine_count)
@@ -1465,20 +1504,9 @@ impl Router {
             .worker_startup_check_interval_secs(self.worker_startup_check_interval)
             .job_queue_capacity(self.job_queue_capacity)
             .job_queue_concurrency(self.job_queue_concurrency)
-            .worker_overload_waiting_requests(self.worker_overload_waiting_requests)
-            .worker_overload_token_usage(self.worker_overload_token_usage)
-            .worker_overload_protection(self.worker_overload_protection)
-            .worker_overload_shed(self.worker_overload_shed)
             .worker_stall_secs(self.worker_stall_secs)
             .worker_wedge_secs(self.worker_wedge_secs)
             .worker_stale_secs(self.worker_stale_secs)
-            .worker_warmup(
-                self.worker_warmup_secs,
-                self.worker_warmup_share,
-                self.worker_warmup_blocks,
-                self.worker_warmup_thin_ratio,
-                self.worker_warmup_divert_every,
-            )
             .disable_load_monitoring(self.disable_load_monitoring)
             .load_monitor_interval_secs(self.load_monitor_interval)
             .load_monitor_interval_ms(self.load_monitor_interval_ms)
@@ -1548,7 +1576,6 @@ impl Router {
                     })
                     .collect(),
             )
-            .maybe_discovery(discovery)
             .maybe_metrics(metrics)
             .maybe_trace(trace_config)
             .maybe_log_dir(self.log_dir.as_ref())
@@ -1556,7 +1583,6 @@ impl Router {
             .maybe_log_level(self.log_level.as_ref())
             .maybe_request_id_headers(self.request_id_headers.clone())
             .trust_tenant_header(self.trust_tenant_header)
-            .tenant_header_name(&self.tenant_header_name)
             .maybe_storage_context_headers(
                 (!self.storage_context_headers.is_empty())
                     .then(|| self.storage_context_headers.clone()),
@@ -1582,13 +1608,10 @@ impl Router {
             .maybe_storage_hook_wasm_path(self.storage_hook_wasm_path.as_deref())
             .enable_responses_websocket(self.enable_responses_websocket)
             .enable_wasm(self.enable_wasm)
-            .dp_aware(self.dp_aware)
             .prefill_dp_aware(self.prefill_dp_aware)
             .decode_dp_aware(self.decode_dp_aware)
             .encode_dp_aware(self.encode_dp_aware)
             .engine_metrics(self.engine_metrics)
-            .pd_pairing_mode(pd_pairing_mode)
-            .grouped_dp_sticky(grouped_dp_sticky)
             .runtime_worker_threads(self.runtime_worker_threads)
             .upstream_http2(self.upstream_http2)
             .upstream_pool_idle_timeout_secs(self.upstream_pool_idle_timeout_secs)
@@ -1618,17 +1641,8 @@ impl Router {
             .log_mm_timing(self.log_mm_timing)
             .access_log_fields(access_log_fields)
             .debug_headers(self.debug_headers)
-            .routing_key_override(config::RoutingKeyOverrideConfig {
-                enabled: self.routing_key_override,
-                eviction_interval_secs: self.eviction_interval_secs,
-                max_idle_secs: self.max_idle_secs,
-                assignment_mode: self
-                    .parse_assignment_mode(config::ManualAssignmentMode::Delegate)?,
-                headers: self.routing_key_headers.clone(),
-            })
             .retries(!self.disable_retries)
             .circuit_breaker(!self.disable_circuit_breaker)
-            .igw(self.enable_igw)
             .rl(smg_rl::RlConfig {
                 enabled: self.enable_rl,
                 control_timeout_secs: self.rl_control_timeout_secs,
@@ -1660,8 +1674,6 @@ impl Router {
                 self.tls_client_deny_list_path.as_ref(),
                 self.tls_client_allow_list_path.as_ref(),
             )
-            .require_peer_tls(self.require_peer_tls)
-            .dp_minimum_tokens_scheduler(self.dp_minimum_tokens_scheduler)
             .build()
     }
 }
@@ -1703,6 +1715,7 @@ impl Router {
         cb_timeout_duration_secs = 60,
         cb_window_duration_secs = 120,
         chat_template = None,
+        check_policy_spec = false,
         client_cert_path = None,
         client_key_path = None,
         control_plane_api_keys_file = None,
@@ -1834,6 +1847,7 @@ impl Router {
         prefix_hash_balance_abs_threshold = 10,
         prefix_hash_load_factor = 1.25,
         prefix_token_count = 256,
+        print_policy_spec = false,
         priority_scheduler_config = None,
         priority_scheduler_default_max_class = String::from("default"),
         priority_scheduler_enabled = false,
@@ -1960,6 +1974,7 @@ impl Router {
         cb_timeout_duration_secs: u64,
         cb_window_duration_secs: u64,
         chat_template: Option<String>,
+        check_policy_spec: bool,
         client_cert_path: Option<String>,
         client_key_path: Option<String>,
         control_plane_api_keys_file: Option<String>,
@@ -2091,6 +2106,7 @@ impl Router {
         prefix_hash_balance_abs_threshold: usize,
         prefix_hash_load_factor: f64,
         prefix_token_count: usize,
+        print_policy_spec: bool,
         priority_scheduler_config: Option<String>,
         priority_scheduler_default_max_class: String,
         priority_scheduler_enabled: bool,
@@ -2197,20 +2213,29 @@ impl Router {
             ));
         }
         // A key file keyword names a file this binding reads, as the CLI
-        // reads its own: the key, or the refusal, is the file's.
+        // reads its own: the key, or the refusal, is the file's. The print
+        // reads no key file, as the CLI's print reads none.
         let KeysRead {
             api_key,
             tenant_api_keys,
             control_plane_auth,
-        } = Self::read_key_files(
-            api_key,
-            api_key_file.as_deref(),
-            tenant_api_keys,
-            tenant_api_keys_file.as_deref(),
-            control_plane_auth,
-            control_plane_api_keys_file.as_deref(),
-        )
-        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        } = if print_policy_spec {
+            KeysRead {
+                api_key,
+                tenant_api_keys,
+                control_plane_auth,
+            }
+        } else {
+            Self::read_key_files(
+                api_key,
+                api_key_file.as_deref(),
+                tenant_api_keys,
+                tenant_api_keys_file.as_deref(),
+                control_plane_auth,
+                control_plane_api_keys_file.as_deref(),
+            )
+            .map_err(pyo3::exceptions::PyValueError::new_err)?
+        };
         let discovery = discovery
             .as_ref()
             .map(parse_discovery)
@@ -2273,6 +2298,7 @@ impl Router {
             cb_timeout_duration_secs,
             cb_window_duration_secs,
             chat_template,
+            check_policy_spec,
             client_cert_path,
             client_key_path,
             control_plane_api_keys_file,
@@ -2404,6 +2430,7 @@ impl Router {
             prefix_hash_balance_abs_threshold,
             prefix_hash_load_factor,
             prefix_token_count,
+            print_policy_spec,
             priority_scheduler_config,
             priority_scheduler_default_max_class,
             priority_scheduler_enabled,
@@ -2500,14 +2527,40 @@ impl Router {
     }
 
     /// Run the gateway with the configured propagation window and shared shutdown deadline.
+    ///
+    /// Under `print_policy_spec` or `check_policy_spec` it answers as the
+    /// binary's switch of that name answers, and starts nothing.
     fn start(&self, py: Python<'_>) -> PyResult<()> {
         use observability::metrics::PrometheusConfig;
 
-        // Refused before the runtime exists, as the CLI refuses it at parse time.
-        if let Some(buckets) = &self.prometheus_duration_buckets {
-            PrometheusConfig::validate_duration_buckets(buckets).map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("Configuration error: {e}"))
-            })?;
+        // The CLI checks bucket bounds on both paths. A print reports failures on stderr.
+        let buckets = self
+            .prometheus_duration_buckets
+            .as_deref()
+            .map_or(Ok(()), PrometheusConfig::validate_duration_buckets);
+        if self.print_policy_spec {
+            if self.policy_spec.is_some() || self.check_policy_spec {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "Configuration error: print_policy_spec prints the document that the \
+                     routing settings mean: remove policy_spec and check_policy_spec",
+                ));
+            }
+            let routing = buckets
+                .and_then(|()| self.routing_part())
+                .and_then(config::RouterConfigBuilder::build_routing);
+            return if print_policy_spec(routing) {
+                Ok(())
+            } else {
+                Err(pyo3::exceptions::PySystemExit::new_err(1))
+            };
+        }
+        buckets.map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!("Configuration error: {e}"))
+        })?;
+        if self.check_policy_spec && self.policy_spec.is_none() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Configuration error: check_policy_spec needs policy_spec",
+            ));
         }
 
         // A policy document replaces the routing settings, and the
@@ -2626,10 +2679,109 @@ impl Router {
             })
             .transpose()?;
 
+        // The launcher hands over the key files' paths alone; the binding
+        // read them at construction: the record names those files, and
+        // the reload reads them again.
+        let secret_files = Self::secret_files(
+            self.api_key_file.as_deref(),
+            self.tenant_api_keys_file.as_deref(),
+            self.control_plane_api_keys_file.as_deref(),
+        );
+        let server_config = server::ServerConfig {
+            router_config,
+            log_dir: self.log_dir.clone(),
+            log_level: self.log_level.clone(),
+            log_json: self.log_json,
+            service_discovery_config,
+            mesh_discovery_config,
+            prometheus_config,
+            shutdown_grace_period_secs: self.shutdown_grace_period_secs,
+            shutdown_settle_secs: self.shutdown_settle_secs,
+            control_plane_auth: self
+                .control_plane_auth
+                .as_ref()
+                .map(|c| c.to_auth_control_plane_config())
+                .transpose()
+                .map_err(|e| {
+                    pyo3::exceptions::PyValueError::new_err(format!("Configuration error: {e}"))
+                })?,
+            mesh_server_config: if self.enable_mesh {
+                let self_name = self.mesh_server_name.clone().unwrap_or_else(|| {
+                    use rand::{distr::Alphanumeric, RngExt};
+                    let random_string: String = (0..4)
+                        .map(|_| rand::rng().sample(Alphanumeric) as char)
+                        .collect();
+                    format!("Mesh_{random_string}")
+                });
+                let init_peers = Self::parse_mesh_peer_urls(&self.mesh_peer_urls)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                // Mirrors the CLI check in `cli/configure.rs`: port 0 parses as a
+                // socket address but is undialable once gossiped to peers,
+                // and reaches router discovery as the fallback mesh port
+                // for Pods with no usable annotation.
+                if self.mesh_port == 0 {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "Invalid value for mesh_port='0': mesh port cannot be 0; peers dial \
+                         the advertised port, so it must be a fixed, routable one",
+                    ));
+                }
+                let bind_addr =
+                    Self::parse_mesh_socket_addr(&self.mesh_host, self.mesh_port, "mesh_host")?;
+                let (advertise_host, advertise_field) =
+                    if let Some(host) = self.mesh_advertise_host.as_deref() {
+                        (host, "mesh_advertise_host")
+                    } else {
+                        (self.mesh_host.as_str(), "mesh_host")
+                    };
+                let advertise_addr =
+                    Self::parse_mesh_socket_addr(advertise_host, self.mesh_port, advertise_field)?;
+                if advertise_addr.ip().is_unspecified() {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "Invalid value for {advertise_field}='{advertise_host}': mesh advertise address cannot be unspecified; set mesh_advertise_host to a routable node IP"
+                    )));
+                }
+                Some(smg_mesh::MeshServerConfig {
+                    self_name,
+                    bind_addr,
+                    advertise_addr,
+                    init_peers,
+                    mtls_config: self.mesh_mtls_config()?,
+                })
+            } else {
+                None
+            },
+            webrtc_bind_addr,
+            webrtc_stun_server: self.webrtc_stun_server.clone(),
+            secret_sources: Self::secret_sources(
+                &secret_files,
+                self.api_key.is_some(),
+                self.tenant_api_keys.len(),
+                self.control_plane_auth
+                    .as_ref()
+                    .map_or(0, |auth| auth.api_keys.len()),
+                matches!(self.history_backend, HistoryBackendType::Postgres)
+                    && self
+                        .postgres_config
+                        .as_ref()
+                        .is_some_and(|config| config.db_url.is_some()),
+                matches!(self.history_backend, HistoryBackendType::Redis)
+                    && self.redis_config.is_some(),
+            ),
+            secret_files,
+            secrets_auto_reload: self.secrets_auto_reload,
+        };
+        // The check stands where a start's configuration is whole, so every
+        // refusal ahead of it is a start's own. It needs no runtime: the spec
+        // is checked as the binary's switch checks it, and nothing starts.
+        if self.check_policy_spec {
+            return check_policy_spec(&server_config, server::Extensions::default())
+                .map_err(pyo3::exceptions::PyRuntimeError::new_err);
+        }
+
         // The runtime's default size unless a thread count is given (the
         // validation above refused 0), read from the validated config as the
         // CLI's `serve` reads it.
-        let runtime = match router_config.runtime_worker_threads {
+        let runtime = match server_config.router_config.runtime_worker_threads {
             Some(threads) => tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(threads)
                 .enable_all()
@@ -2641,104 +2793,9 @@ impl Router {
         // Release the GIL while the server runs so Python threads can make progress.
         py.detach(|| {
             runtime.block_on(async move {
-            // The launcher hands over the key files' paths alone; the binding
-            // read them at construction: the record names those files, and
-            // the reload reads them again.
-            let secret_files = Self::secret_files(
-                self.api_key_file.as_deref(),
-                self.tenant_api_keys_file.as_deref(),
-                self.control_plane_api_keys_file.as_deref(),
-            );
-            Box::pin(server::startup(server::ServerConfig {
-                router_config,
-                log_dir: self.log_dir.clone(),
-                log_level: self.log_level.clone(),
-                log_json: self.log_json,
-                service_discovery_config,
-                mesh_discovery_config,
-                prometheus_config,
-                shutdown_grace_period_secs: self.shutdown_grace_period_secs,
-                shutdown_settle_secs: self.shutdown_settle_secs,
-                control_plane_auth: self
-                    .control_plane_auth
-                    .as_ref()
-                    .map(|c| c.to_auth_control_plane_config())
-                    .transpose()
-                    .map_err(|e| {
-                        pyo3::exceptions::PyValueError::new_err(format!(
-                            "Configuration error: {e}"
-                        ))
-                    })?,
-                mesh_server_config: if self.enable_mesh {
-                    let self_name = self.mesh_server_name.clone().unwrap_or_else(|| {
-                        use rand::{distr::Alphanumeric, RngExt};
-                        let random_string: String = (0..4)
-                            .map(|_| rand::rng().sample(Alphanumeric) as char)
-                            .collect();
-                        format!("Mesh_{random_string}")
-                    });
-                    let init_peers = Self::parse_mesh_peer_urls(&self.mesh_peer_urls)
-                        .map_err(pyo3::exceptions::PyValueError::new_err)?;
-                    // Mirrors the CLI check in `cli/configure.rs`: port 0 parses as a
-                    // socket address but is undialable once gossiped to peers,
-                    // and reaches router discovery as the fallback mesh port
-                    // for Pods with no usable annotation.
-                    if self.mesh_port == 0 {
-                        return Err(pyo3::exceptions::PyValueError::new_err(
-                            "Invalid value for mesh_port='0': mesh port cannot be 0; peers dial \
-                             the advertised port, so it must be a fixed, routable one",
-                        ));
-                    }
-                    let bind_addr =
-                        Self::parse_mesh_socket_addr(&self.mesh_host, self.mesh_port, "mesh_host")?;
-                    let (advertise_host, advertise_field) =
-                        if let Some(host) = self.mesh_advertise_host.as_deref() {
-                            (host, "mesh_advertise_host")
-                        } else {
-                            (self.mesh_host.as_str(), "mesh_host")
-                        };
-                    let advertise_addr = Self::parse_mesh_socket_addr(
-                        advertise_host,
-                        self.mesh_port,
-                        advertise_field,
-                    )?;
-                    if advertise_addr.ip().is_unspecified() {
-                        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                            "Invalid value for {advertise_field}='{advertise_host}': mesh advertise address cannot be unspecified; set mesh_advertise_host to a routable node IP"
-                        )));
-                    }
-                    Some(smg_mesh::MeshServerConfig {
-                        self_name,
-                        bind_addr,
-                        advertise_addr,
-                        init_peers,
-                        mtls_config: self.mesh_mtls_config()?,
-                    })
-                } else {
-                    None
-                },
-                webrtc_bind_addr,
-                webrtc_stun_server: self.webrtc_stun_server.clone(),
-                secret_sources: Self::secret_sources(
-                    &secret_files,
-                    self.api_key.is_some(),
-                    self.tenant_api_keys.len(),
-                    self.control_plane_auth
-                        .as_ref()
-                        .map_or(0, |auth| auth.api_keys.len()),
-                    matches!(self.history_backend, HistoryBackendType::Postgres)
-                        && self
-                            .postgres_config
-                            .as_ref()
-                            .is_some_and(|config| config.db_url.is_some()),
-                    matches!(self.history_backend, HistoryBackendType::Redis)
-                        && self.redis_config.is_some(),
-                ),
-                secret_files,
-                secrets_auto_reload: self.secrets_auto_reload,
-            }))
-            .await
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+                Box::pin(server::startup(server_config))
+                    .await
+                    .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
             })
         })
     }
