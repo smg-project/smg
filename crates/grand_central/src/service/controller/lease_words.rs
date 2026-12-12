@@ -15,6 +15,7 @@ use std::{
 use crate::{
     engine::{
         decision::{Decision, Pair, Target},
+        decision_engine::HeldDecision,
         decision_slot::DecisionSlot,
         framework::{
             admission::{booked::Key, Admitted},
@@ -25,7 +26,7 @@ use crate::{
         view::WorkerId,
     },
     store::{DecodeSide, LeaseState, MemoryStore, Sides, StoreSnapshot},
-    tracking::lease::{Lease, LeaseId, Said, Side},
+    tracking::lease::{Dispatch, Lease, LeaseId, Said, Side},
 };
 
 /// Tells the engine what was said of a lease, from the record found on file and the report,
@@ -196,7 +197,7 @@ impl Drop for Unbooks<'_> {
 /// telling and the booking's end. A send lists the lease; its end or release takes it off. One that
 /// ends with no byte sent after an arrival named it was put out: counted, and its room goes to the
 /// order of tickets once the workers its sides stood on are restated ([`stood_on`]). A pair's
-/// lease is told only the words that move it ([`moves_out`]). The engine in force is asked: a
+/// first end can leave its other side listed ([`ended_alone`]). The engine in force is asked: a
 /// lease of an earlier document stands on no list there.
 struct OutWord<'a>(&'a StoreSnapshot, &'a Sides, Said);
 
@@ -206,13 +207,41 @@ impl Drop for OutWord<'_> {
     #[inline(never)]
     fn drop(&mut self) {
         let (world, found, said) = (self.0, self.1, self.2);
-        if !moves_out(found, said) {
-            return;
-        }
         let record = &found.record;
         let lease = (record.gateway, record.lease.id.0);
-        world.front().lease_said(lease, &said, || stood_on(found));
+        if let Some(side) = ended_alone(found, said) {
+            if let Some(admitted) = world.spec().engine().admitted() {
+                admitted.counted_side(lease.1, side, None);
+            }
+            return;
+        }
+        let sent = |dispatch| sent_on_file(found, said, dispatch);
+        world
+            .front()
+            .lease_said(lease, &said, || stood_on(found), sent);
     }
+}
+
+/// The counted side and its tokens, or `None` for a send counted nowhere.
+/// A decode counts its own tokens. The first pool needs the worker's share of the prompt.
+fn sent_on_file(found: &Sides, said: Said, dispatch: Dispatch) -> (Side, Option<u32>) {
+    let index = dispatch.target_index;
+    let Some(decode) = found.decode else {
+        let single = lease_events::SINGLE_SEND;
+        let of = |held: &HeldDecision<'_>| lease_events::held_at_send(held, single, index);
+        return (single, found.with_held_single(said, of));
+    };
+    let side = dispatch.side;
+    if side == Side::Decode {
+        let counted =
+            (decode.state.is_issued() && !decode.untold) || decode.target_at(index).is_some();
+        return (side, counted.then_some(decode.tokens));
+    }
+    let mut held = None;
+    found.with_held_pair(said, |lent, _| {
+        held = Some(lease_events::held_at_send(lent, side, index));
+    });
+    (side, held)
 }
 
 /// The workers the sides of `found` stand on, as one target: a single's worker, or a pair's
@@ -241,28 +270,22 @@ fn stood_on(found: &Sides) -> Target {
     }
 }
 
-/// Whether `said` moves what a controller keeps of the lease `found` (as the file found it ahead
-/// of the word) for an arrival ([`OutWord`]). Every word of a single's lease does; of a pair's: a
-/// dispatch of either side (an encode request, whose items' going out is told to nobody, is listed
-/// at its prefill's send), a decode's completion but a cancel with no first token, and the last
-/// word, behind which no side is live. Any other word does not.
-fn moves_out(found: &Sides, said: Said) -> bool {
-    let Some(decode) = found.decode else {
-        return true;
-    };
+/// The side that ended while its pair stays eligible. A decode that sent a byte
+/// takes the whole pair off the list, even with its prefill still live.
+fn ended_alone(found: &Sides, said: Said) -> Option<Side> {
+    let decode = found.decode?;
     let side = match said {
-        Said::Dispatched(..) => return true,
+        Said::Dispatched(..) => return None,
         Said::Completed(outcome) if outcome.side == Side::Decode && !sent_no_byte(&said) => {
-            return true;
+            return None;
         }
-        Said::Completed(outcome) => Some(outcome.side),
-        Said::Released(side, _) => side,
+        Said::Completed(outcome) => outcome.side,
+        Said::Released(side, _) => side?,
     };
     match side {
-        None => true,
-        Some(Side::Prefill) => !decode.state.is_live(),
-        Some(Side::Decode) => !found.record.state.is_live(),
-        Some(Side::Single | Side::Encode) => false,
+        Side::Prefill => decode.state.is_live().then_some(side),
+        Side::Decode => found.record.state.is_live().then_some(side),
+        Side::Single | Side::Encode => Some(side),
     }
 }
 
@@ -556,3 +579,7 @@ pub(crate) fn issued_later(
     };
     engine.decision_issued(&issued, decision);
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/service/controller/lease_words/tests.rs"]
+mod tests;

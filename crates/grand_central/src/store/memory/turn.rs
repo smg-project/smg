@@ -25,7 +25,7 @@
 //!
 //! # Invariants
 //!
-//! - A file's turn is locked first or not at all, and one at a time; only
+//! - Lock one turn at a time, before other store locks except the restore lock. Only
 //!   `MemoryStore::every_turn` holds them all, in the files' order.
 //! - Under a turn: the world's load (no lock), a stage's own lock, the engine's sessions table,
 //!   the journal's lock where it records a term, and the worker objects' lock the notifier reads.
@@ -51,7 +51,7 @@ use std::{
 };
 
 use arc_swap::Guard;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 use super::{takes_dispatch, Key, Leases, MemoryStore};
 #[cfg(feature = "controller")]
@@ -597,6 +597,7 @@ const STREAK: u64 = 1 << (u64::BITS - 1);
 /// The store's files of leases, one per decider.
 pub(super) struct Files {
     files: Box<[File]>,
+    restores: RwLock<()>,
     /// The lifecycle calls that panicked, below a bit ([`STREAK`]) that says the last call did
     /// ([`MemoryStore::lifecycle_faults`]).
     faults: AtomicU64,
@@ -608,6 +609,7 @@ impl Files {
     pub(super) fn one(leases: Leases) -> Self {
         Self {
             files: Box::new([File::new(leases, None)]),
+            restores: RwLock::new(()),
             faults: AtomicU64::new(0),
         }
     }
@@ -622,6 +624,7 @@ impl Files {
             .collect();
         Self {
             files,
+            restores: RwLock::new(()),
             faults: AtomicU64::new(before.faults.load(Relaxed)),
         }
     }
@@ -802,6 +805,67 @@ impl MemoryStore {
         let mut turn = self.files[at].take();
         self.applied(at, &mut turn);
         turn
+    }
+
+    pub(super) fn restoring_leases(&self) -> RwLockReadGuard<'_, ()> {
+        self.files.restores.read()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn try_restore_leases(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        self.files.restores.try_read()
+    }
+
+    /// A previous session may have queued a dispatch that its decider has yet to apply.
+    #[cfg(feature = "controller")]
+    pub(crate) fn reports_applied(&self, gateway: GatewayId, next: &mut usize) -> bool {
+        while *next < self.files.len() {
+            let file = &self.files[*next];
+            if file.shown.hands.waits() {
+                let turn = self.turn_of(*next);
+                if turn.behind.ring.waits() && turn.tracks(gateway) {
+                    return false;
+                }
+            }
+            *next += 1;
+        }
+        true
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn restores_idle(&self) -> bool {
+        self.files.restores.try_write().is_some()
+    }
+
+    /// The closed fence keeps new batches out. A busy file defers the rest to the next pass.
+    #[cfg(feature = "controller")]
+    #[must_use = "finish the old term before taking the election lease"]
+    pub(crate) fn finish_term(&self, stopped: impl Fn() -> bool) -> bool {
+        let Some(_exclusive) = self.files.restores.try_write() else {
+            return false;
+        };
+        let expired = Said::Released(None, lease::ReleaseReason::Expired);
+        let mut keys = Vec::new();
+        for (at, file) in self.files.iter().enumerate() {
+            if stopped() {
+                return false;
+            }
+            let Some(mut turn) = file.try_take() else {
+                return false;
+            };
+            if !self.applied(at, &mut turn) {
+                return false;
+            }
+            turn.collect_for_release(&mut keys);
+            let mut one = OneLoad::default();
+            for key in keys.drain(..) {
+                if stopped() {
+                    return false;
+                }
+                self.apply_frame(at, &mut turn, key, expired, &mut one);
+            }
+        }
+        true
     }
 
     /// The turn of the file at `at` for a sweep at `now`, with everything

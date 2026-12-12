@@ -254,9 +254,7 @@ impl MemoryStore {
         // Taken before the first lock, so dropped after the last: the journal
         // restarts inside the locks, and its listener is notified after them.
         let _released = self.releasing();
-        // Every file's turn first, in the files' order, held until the ids
-        // on file are read: a take's write waits for them, so a take lands
-        // whole before the restore or whole after it.
+        let _restoring = self.restoring_leases();
         let mut turns = self.every_turn();
         let term = cut.at.term;
         let Some(ended) = self.lay_snapshot(cut, false, dropped, door) else {
@@ -3343,12 +3341,17 @@ impl Leases {
         self.next_due.set(next);
     }
 
-    /// Clears the deadline queue, its hint and what the file remembers,
-    /// under the file's turn: an emptied file remembers nothing.
-    fn clear_due(&mut self) {
+    #[cfg(feature = "controller")]
+    fn tracks(&self, gateway: GatewayId) -> bool {
+        self.in_flight.contains_key(&gateway)
+            || self.remembered.keys().any(|(owner, _)| *owner == gateway)
+    }
+
+    fn collect_for_release(&mut self, keys: &mut Vec<Key>) {
         self.due.clear();
         self.remembered.clear();
         self.next_due.set(None);
+        keys.extend(self.records.keys().copied());
     }
 
     /// Ends, as released abandoned, the first queued lease still waiting past its deadline at
@@ -3673,10 +3676,11 @@ impl MemoryStore {
     }
 
     /// Applies the take-back of `issue` handed to the file at `at`
-    /// ([`Self::hand_taken_back`]). Where that issue of the decode side
+    /// ([`Self::hand_taken_back`]) or made by its decider
+    /// ([`Self::unissue_decode`]). Where that issue of the decode side
     /// under `key` is still current, the side returns to chosen and the
-    /// engine hears the decode side's release under `reason`. Where the
-    /// side moved since, nothing moves and nothing is notified.
+    /// engine hears the decode side's release under `reason`: `true`.
+    /// Where the side moved since, nothing moves and nothing is notified.
     #[cfg(feature = "controller")]
     #[cold]
     fn apply_taken_back(
@@ -3687,28 +3691,36 @@ impl MemoryStore {
         issue: DecodeIssue,
         reason: ReleaseReason,
         one: &mut turn::OneLoad,
-    ) {
-        if let Some(found) = leases.taken_back(&key, Some(issue)) {
-            let released = Said::Released(Some(Side::Decode), reason);
-            self.tell(at, one.world(self), &found, released);
-        }
+    ) -> bool {
+        let Some(found) = leases.taken_back(&key, Some(issue)) else {
+            return false;
+        };
+        let released = Said::Released(Some(Side::Decode), reason);
+        self.tell(at, one.world(self), &found, released);
+        true
     }
 
     /// Undoes `issue`, an issue of the decode side of `gateway`'s lease
     /// `lease` whose answer does not leave: the side returns to how the
-    /// issue found it and its booking is freed. `false`, with nothing moved,
-    /// where the side moved since: the caller notifies its engine of a
-    /// release only after `true`.
+    /// issue found it, its booking is freed, and the engine hears the
+    /// side's release under `reason` as a take-back the stream hands
+    /// would tell it. `false`, with nothing moved, where the side moved
+    /// since or another thread is at work at the file.
     #[cfg(feature = "controller")]
+    #[cold]
     pub(crate) fn unissue_decode(
         &self,
         gateway: GatewayId,
         lease: LeaseId,
         issue: DecodeIssue,
+        reason: ReleaseReason,
     ) -> bool {
-        self.turn_of(self.file_of(lease))
-            .taken_back(&(gateway, lease), Some(issue))
-            .is_some()
+        let at = self.file_of(lease);
+        let mut leases = self.files[at].take();
+        let mut one = turn::OneLoad::default();
+        let key = (gateway, lease);
+        self.applied(at, &mut leases)
+            && self.apply_taken_back(at, &mut leases, key, issue, reason, &mut one)
     }
 
     /// The pair of the lease a decode call names ([`HeldPair`]), where the lease still takes a
@@ -3964,17 +3976,12 @@ impl MemoryStore {
         true
     }
 
-    /// Takes every lease off its file: a restore's end of the leases this replica filed, under
-    /// `turns`, every file's, held since the restore's start. Under them nothing is notified: the
-    /// ids on file are read and each deadline queue is cleared, as every end is a removed worker's
-    /// release. Then each end is handed to its file with no turn held ([`Self::hand`]), in file
-    /// order; a lease filed after the turns were released is not among those read, and stays.
+    /// The snapshot holds the restore lock until the last release is queued, past the file locks.
     fn empty(&self, mut turns: Vec<turn::Turn<'_>>) {
         let removed = Said::Released(None, ReleaseReason::WorkerRemoved);
         let mut on_file: Vec<Key> = Vec::new();
         for leases in &mut turns {
-            leases.clear_due();
-            on_file.extend(leases.records.keys().copied());
+            leases.collect_for_release(&mut on_file);
         }
         drop(turns);
         for (gateway, lease) in on_file {
