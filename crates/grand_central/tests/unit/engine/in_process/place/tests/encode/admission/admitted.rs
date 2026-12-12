@@ -1,7 +1,7 @@
 //! An encode request under an admission of its binding. A request with an
 //! item is asked of its admission ahead of its call's first decision, as
 //! its pair is: its rate limits charge it, and its load limits judge it
-//! over the pools of its prefills and of its decodes. Under `count-only` it
+//! over its prefill and decode roles. Under `count-only` it
 //! is counted and placed at once. Three lists with no item take the pair's
 //! own road, and are asked there: at a `share` under 1 such a request books
 //! as a pair.
@@ -81,7 +81,7 @@ fn load_limits_of(engine: &InProcess) -> Vec<(f64, f64)> {
 }
 
 /// An encode request with an item is judged once, ahead of its decision,
-/// over the pool of each side of its pair: its prefills' load limit reads the
+/// over both roles of its pair: its prefills' load limit reads the
 /// prefills and its decodes' load limit the decodes. Under `count-only` it is
 /// placed at once whatever the answer. Its part is a pair's. Its decode is
 /// in the decodes' load limit from its issue, as a pair's decode that is issued
@@ -93,10 +93,10 @@ fn load_limits_of(engine: &InProcess) -> Vec<(f64, f64)> {
 #[test]
 fn an_encode_request_is_judged_once_over_the_pools_of_its_pair() {
     // Two prefills of one send each, and two decodes of two.
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let engine = admitting(by_turns(), load_limited(load_limits));
     let three = Three::of([2, 2, 1], |_, _| false);
     let item = EncodeItems {
@@ -164,10 +164,10 @@ fn an_encode_request_is_judged_once_over_the_pools_of_its_pair() {
 #[test]
 fn a_labelled_epd_bindings_load_limits_count_the_workers_that_carry_its_labels() {
     // Each prefill takes one send, and each decode two.
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let mut document = by_turns();
     document.view.labels = vec!["tier=gold".to_owned()];
     document.bindings[0].labels = vec!["tier=gold".to_owned()];
@@ -219,7 +219,7 @@ fn a_labelled_epd_bindings_load_limits_count_the_workers_that_carry_its_labels()
 #[test]
 fn an_encode_requests_call_that_decides_again_judges_it_once() {
     let load_limits =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }]);
+        json!({ "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = admitting(keeping(), load_limited(load_limits));
     let three = Three::of([1, 1, 2], |_, _| false);
     // The first encoder holds fewer requests, and its breaker is open.
@@ -330,7 +330,7 @@ fn at_a_share_under_one_an_encode_request_books_as_its_pair_does() {
     // Two prefills of two sends each: this host's half of that room is two,
     // and it places one part more.
     let load_limits =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+        json!({ "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let mut written = load_limited(load_limits);
     written["share"] = json!(0.5);
     let engine = admitting(by_turns(), written);
