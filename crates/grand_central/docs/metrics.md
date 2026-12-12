@@ -273,6 +273,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | — | `smg_policy_placed_without_controller_total{reason}` | New with the engine, on a gateway under a controller: the requests the gateway placed by itself, by why. See [Requests a gateway placed by itself](#requests-a-gateway-placed-by-itself). |
 | — | `smg_policy_spec_generation`, `smg_policy_spec_apply_total{result}` | New with the engine: the spec the gateway's engine runs, and the specs it was handed. See [The spec's generation](#the-specs-generation). |
 | — | `smg_policy_hosts`, `smg_policy_hosts_wait_seconds` | New with the engine: the count of hosts that an admission's `share: auto` divides by, and the wait for a first count. See [The spec's generation](#the-specs-generation). |
+| — | `smg_router_controller_ask_duration_seconds{kind,outcome}` | New with a controller: the round trip of each ask a gateway sends it for a pair. See [The controller's round trip](#the-controllers-round-trip). |
 | — | — | Planned addition. An embedded writer is pending for `smg_policy_leases{kind,state}`. |
 | — | — | Planned renames of the standalone controller's `smg_grand_central_decide_busy_total` to `smg_policy_fallback_total{reason}` for fallback and of its `smg_grand_central_decide_budget_outlasted_total` to `smg_policy_deadline_misses_total` for decision deadlines. No code writes the new names yet. |
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
@@ -310,6 +311,26 @@ An untraced request has none, nor has a decode picked behind its prefill.
   Under a supplied policy document that name runs nothing.
 
 - `worker_type` holds `prefill` and `decode` for a pair's two selections, whatever `policy` holds.
+
+### The controller's round trip
+
+`smg_router_controller_ask_duration_seconds` records one sample per frame the gateway queues for a pair or its later decode.
+It measures from the start of the ask until the answer arrives or the wait ends.
+
+- `kind` is `pair` for a pair's ask and `decode` for its decode asked again after the prefill.
+- `outcome` is `answered` when the gateway reads a decision or `Busy` within the wait.
+  It is `unanswered` if the wait expires, the gateway cancels it, the session ends or the gateway cannot read the reply.
+- If a ticket keeps the first ask alive, the first wait records `unanswered`.
+  Waiting again on that frame adds no observation.
+  A new frame counts separately.
+- No sample is recorded if the session ends before the frame is queued or the link has no credit.
+  A request or decode the gateway places without asking also adds no sample.
+- The name takes the duration buckets (`--prometheus-duration-buckets`): give the list edges under a millisecond to read a round trip on a local network.
+
+The gateway normally waits 5 ms.
+An ask with a controller ticket can wait longer if the ticket has more time left.
+Without those longer waits, an `answered` p99 near 5 ms means the controller is close to missing the deadline.
+The [host placement counter](#requests-a-gateway-placed-by-itself) counts each locally placed attempt once, when the gateway first hands it to the transport.
 
 ### The match ratio
 
