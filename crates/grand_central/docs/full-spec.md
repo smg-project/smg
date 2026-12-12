@@ -214,7 +214,8 @@ admissions:                        # at most 16
           order: fifo              # fifo | first-fit | best-fit | smallest-first | tenant-fair: which waiting request goes next;
                                    # a request that waited half of timeout_ms is passed no more;
                                    # first-fit and best-fit go as fifo where no load limit names a request. metric
-          can_preempt: false       # true: its request that would wait may evict a request of a lower queue
+          can_preempt: false       # true: its request that would wait may evict a request of a lower queue;
+                                   # true is refused where no queue under it writes preemptible: before_first_byte or always
           preemptible:             # never | before_first_byte | always: how far an eviction reaches into the queue's own requests;
                                    # unwritten: never
 
@@ -389,6 +390,7 @@ The other scorers and two pickers have the settings below, as on main.
 | `consistent-hash` | `prefix_tokens` | Unset | The depth at which a request with no routing key is keyed by its prefix, in tokens. |
 | `consistent-hash` | `bounded_load.factor` | `1.25` | The relative part of the bounded-load rule. |
 | `consistent-hash` | `bounded_load.abs_margin` | `10` | The absolute part of the bounded-load rule, in requests. |
+| `consistent-hash` | `session_key_keeps_overloaded_owner` | `true` for a lone ring without `prefix_tokens` or `bounded_load` under bare `best`, otherwise `false` | While the binding steers, a session key can [keep its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto). |
 | `resident-work` | `request_tokens` | Required | What one request adds to a worker's resident tokens. |
 | `least-cost` | `terms` | Required | The value names whose weighted sum is a worker's cost. |
 | `least-cost` | `margin` | `0` | How far above the least cost a worker still ties for the top score: a number, or a map of `absolute` and `relative`. |

@@ -268,9 +268,11 @@ impl GossipController {
             .map(|(name, node)| (name.clone(), node.clone()))
             .collect();
         for (held, address) in restart_targets(&state, &self.self_name) {
-            let mut target = held.clone();
-            address.clone_into(&mut target.address);
-            targets.insert(held.name.clone(), target);
+            targets.entry(held.name.clone()).or_insert_with(|| {
+                let mut target = held.clone();
+                address.clone_into(&mut target.address);
+                target
+            });
         }
         targets
     }
@@ -384,8 +386,7 @@ impl GossipController {
     /// Records a direct or relayed `Alive` or `Leaving` reply and its advertised
     /// address, logging status changes. `probe` holds the target and the leaves
     /// seen before the dial. A held leave accepts only an `Alive` answer to a
-    /// probe that saw it, regardless of address. Returns `None` for a refused
-    /// answer, including other statuses, this node or a moved same-name target.
+    /// probe that saw it and whose socket is still current.
     pub(crate) fn record_in_table(
         state: &ClusterState,
         self_name: &str,
@@ -404,7 +405,10 @@ impl GossipController {
             && probed.name != answered
             && (recorded.is_some() || answered == self_name)
         {
-            if let Some((Some(held), entry)) = write(Write::Retire { probed, answered }) {
+            if let Some((Some(held), entry)) = write(Write::Retire {
+                probe,
+                answered: Some(answered),
+            }) {
                 let how = format_args!("answered as {answered}; was {:?}", status_of(&held));
                 log::info!("{}", member_transition_line(&entry, how));
             }
@@ -511,7 +515,7 @@ impl GossipController {
                 Probe::state_sync(&table, &self.self_name),
             )
         };
-        let peer_addr = peer.address.parse::<SocketAddr>()?;
+        let peer_addr = &peer.address;
         let peer_name = peer.name.clone();
         match self
             .dialer
@@ -564,6 +568,20 @@ impl GossipController {
                     }
                 }
                 if !reachable {
+                    let failed = anyhow::anyhow!(
+                        "Failed to connect to peer {peer_name}: direct ping and ping-req both failed"
+                    );
+                    if !is_live(&peer) {
+                        write_member(
+                            &mut read_state.write(),
+                            &self.self_name,
+                            Write::Retire {
+                                probe: &probe,
+                                answered: None,
+                            },
+                        );
+                        return Err(failed);
+                    }
                     let mut target = read_state.read().clone();
 
                     // Broadcast only the unreachable node's status is enough.
@@ -619,9 +637,7 @@ impl GossipController {
                             );
                         }
                     }
-                    return Err(anyhow::anyhow!(
-                        "Failed to connect to peer {peer_name}: direct ping and ping-req both failed"
-                    ));
+                    return Err(failed);
                 }
             }
         }

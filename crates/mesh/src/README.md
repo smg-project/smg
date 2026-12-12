@@ -211,8 +211,13 @@ If a different member answers a direct probe with `Alive`, the previous
 member goes `Down` only if its live entry still matches the one probed.
 
 The watch can supply a Ready pod's socket before or after a peer records `Leaving`.
-Only the member's `Alive` reply to a probe started after that leave restores
-the member. This also holds for relayed probes and replies through pod aliases.
+Only the member's `Alive` reply to a probe started after its latest leave
+restores it. A newer leave or a move of the pod invalidates a pending probe
+of the old socket. This also holds for relayed probes and pod aliases.
+
+For a possible restart, the mesh tries the Ready pod's socket first.
+If the direct probe and its relays fail, the mesh drops that socket and can
+try a different address from gossip. A new report can supply a socket again.
 With no other live member, probes of possible restarts alternate with attempts
 to reach the configured join peers.
 

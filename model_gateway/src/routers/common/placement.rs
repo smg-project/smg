@@ -2352,9 +2352,9 @@ pub(crate) fn watched(
 
 /// The calling task's request comes to work that no later ask of its client
 /// takes back: a tool loop's first tool, a pair's drain that runs on behind
-/// the answer. Its watch's wait is told the first byte there
-/// ([`Preemptible::first_byte`]) and let go, and no placing call of the
-/// request is listed from here on. `false` where an arrival put the request
+/// the answer. [`Preemptible::commit`] takes the request off the list
+/// before that work starts. No later placement of the request is listed.
+/// It returns `false` where an arrival put the request
 /// out first: the caller ends its work ahead of that act, and the watch
 /// answers [`preempted`]. `true` for every other request, and outside a
 /// watch. A route whose work runs on behind its answer says so ahead of its
@@ -2362,7 +2362,7 @@ pub(crate) fn watched(
 pub(crate) fn committed() -> bool {
     let told = PUT_OUT.try_with(|(closed, kept)| {
         let wait = kept.take();
-        let goes = wait.as_ref().is_none_or(Preemptible::first_byte);
+        let goes = wait.as_ref().is_none_or(Preemptible::commit);
         if goes {
             closed.set(true);
         } else {

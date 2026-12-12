@@ -376,6 +376,14 @@ impl Staged {
     }
 }
 
+/// Why a batch reads no term of its stream ([`Lag::stream_term`]).
+enum StreamRead {
+    /// The election withdrew the stream.
+    Withdrawn,
+    /// The batch states another take than the stream's.
+    Changed,
+}
+
 #[derive(Debug, Default)]
 struct Takes {
     /// The take of the kept frame and of the stream that writes the next.
@@ -465,6 +473,24 @@ impl Lag {
             lag: Arc::clone(&lag),
         };
         (writer, lag)
+    }
+
+    /// The term of the stream that the start counted `since` opened, under one hold of the takes:
+    /// [`StreamRead::Withdrawn`] where the election withdrew it since, and [`StreamRead::Changed`]
+    /// where `stated`, the take and term a batch states, is not its own. A batch that states no take
+    /// matches a stream of none.
+    fn stream_term(&self, since: u64, stated: Option<&(Take, u64)>) -> Result<u64, StreamRead> {
+        let takes = self.takes.lock();
+        let first = match &takes.stream {
+            Some(first) if takes.withdrawn == since => first,
+            _ => return Err(StreamRead::Withdrawn),
+        };
+        let same = stated.map_or(first.0.stamp == 0, |take| take == first);
+        if same {
+            Ok(first.1)
+        } else {
+            Err(StreamRead::Changed)
+        }
     }
 
     /// The last frame at the head at `now`, by one read of it: its age, and
@@ -641,9 +667,11 @@ impl StreamSync<'_> {
             self.since = since;
             return Ok(term);
         }
-        match self.writer.batch_term(self.since, stated.as_ref()) {
-            Ok(term) => term.ok_or(withdrawn),
-            Err(refused) => Err(self.unread(refused, landed)),
+        match self.writer.lag.stream_term(self.since, stated.as_ref()) {
+            Ok(term) => Ok(term),
+            // The election withdrew the stream while a batch was in flight.
+            Err(StreamRead::Withdrawn) => Err(withdrawn),
+            Err(StreamRead::Changed) => Err(self.unread(CHANGED_TAKE, landed)),
         }
     }
 
@@ -747,20 +775,6 @@ impl LagWriter {
             self.lag.clear_frame()
         });
         started
-    }
-
-    /// Returns `None` if the election withdrew the stream while the batch was in flight.
-    fn batch_term(&self, since: u64, stated: Option<&(Take, u64)>) -> Result<Option<u64>, Refused> {
-        let takes = self.lag.takes.lock();
-        let first = match &takes.stream {
-            Some(first) if takes.withdrawn == since => first,
-            _ => return Ok(None),
-        };
-        if stated.map_or(first.0.stamp == 0, |take| take == first) {
-            Ok(Some(first.1))
-        } else {
-            Err(CHANGED_TAKE)
-        }
     }
 
     /// Stores the frame's instant, and returns what the frame before left.

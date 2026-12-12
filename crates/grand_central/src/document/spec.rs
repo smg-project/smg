@@ -1078,22 +1078,18 @@ pub struct OverloadSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub token_usage: Option<f32>,
-    /// Shed with a 503 when every usable worker is vetoed, instead of
-    /// falling back to the least-vetoed one. The same word decides what a
-    /// session key does while its own worker is vetoed, where the ring
-    /// alone places the request: under the single plan, in a profile whose
-    /// only scorer is `consistent-hash` with no `prefix_tokens` and no
-    /// `bounded_load`, picked by `best` with no parameters, under no
-    /// sessions rule or one that delegates. A rule with an in-flight cap
-    /// keeps the key only under a host that counts the key's requests, as
-    /// the controller's own service does. A rule with
-    /// `inflight_cap: 65535` has no cap. Set, the key moves on: under a
-    /// sessions rule to its next routable pin, and to the ring's next
-    /// worker where no pin stands or no rule does. Unset, the key stays
-    /// on its worker over the veto. Everywhere else a keyed request
-    /// keeps the veto. The word is the overload veto's alone: a worker
-    /// the liveness check doubts still takes a request no other worker
-    /// can, unless it is over its thresholds too.
+    /// Return HTTP 503 when the overload filter excludes every usable worker.
+    /// With shedding off, the binding steers instead. Under the `single` plan
+    /// over regular workers, `session_key_keeps_overloaded_owner` can then
+    /// keep a session on its overloaded owner even if another worker is
+    /// free. If the binding has a sessions rule, it must delegate to the
+    /// ring. A routable pin takes precedence. If the rule caps requests in
+    /// flight, the host must count them per key, as the controller does.
+    /// A rule with `inflight_cap: 65535` has no cap. With shedding on, an
+    /// overloaded owner yields to the next routable pin or eligible ring
+    /// member. This setting affects only the overload veto. A worker the
+    /// liveness check doubts still takes a request no other worker can,
+    /// unless it is overloaded too.
     pub shed_when_all_vetoed: bool,
 }
 
@@ -1879,6 +1875,25 @@ pub enum QueueOrder {
     TenantFair,
 }
 
+/// How far an eviction reaches into the placed requests of one queue of an
+/// admission's scheduler, as that queue states it (`preemptible`). The
+/// queue whose requests evict states `can_preempt`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QueuePreemptible {
+    /// No request of the queue is evicted.
+    #[default]
+    Never,
+    /// A request may be evicted only before its first response byte.
+    /// An embedded host can resume it at the front of its queue.
+    BeforeFirstByte,
+    /// As under `before_first_byte`, but a host that keeps watching for
+    /// eviction can also end a stream with an error after its first byte.
+    /// The SMG gateway treats this as `before_first_byte`.
+    Always,
+}
+
 /// One queue of an admission's scheduler: the tickets of one priority and
 /// of every number under it, down to the next queue, and the share of the
 /// load limits that the bands under them leave free. A request's priority
@@ -1934,13 +1949,28 @@ pub struct AdmissionQueue {
     /// `starvation_threshold_ms`. Left out, it is `fifo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<QueueOrder>,
-    /// Whether a request of the queue's bands that would wait may put one
-    /// placed request of a lower band out, where that request has sent no
-    /// byte of its answer (default `false`). Written `true` only where
-    /// another queue's band lies under the queue: with none there, nobody
-    /// could be put out. It acts under `enforce` alone.
+    /// Whether a request of the queue's bands that would wait may evict one
+    /// placed request of a lower queue (default `false`). The lower queue
+    /// says how far that reaches (`preemptible`). Written `true` only where
+    /// a queue under it states a `preemptible` other than `never`: with
+    /// none there, nobody could be evicted. It acts under `enforce` alone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub can_preempt: bool,
+    /// When a higher queue may evict this queue's placed requests.
+    /// `never` (the default) protects every request. Under `before_first_byte`
+    /// or `always`, an embedded host can stop a request evicted before its
+    /// first response byte and put it back at the front of this queue.
+    /// A request put back cannot be evicted again. Under `always`, a host
+    /// that keeps watching for eviction can also end a stream with an error
+    /// after its first byte.
+    /// The standalone SMG gateway and the controller both treat `always`
+    /// as `before_first_byte` and never requeue. On eviction the gateway
+    /// returns HTTP 503 before sending headers. If headers have already
+    /// gone out, the body ends without a data frame.
+    /// Enabling eviction in a bound admission without a higher queue that
+    /// sets `can_preempt: true` gives a startup warning. The spec still loads.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub preemptible: QueuePreemptible,
 }
 
 /// What a queue's `priority` takes, as its read says where it refuses.

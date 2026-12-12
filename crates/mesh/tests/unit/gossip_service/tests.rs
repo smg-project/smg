@@ -868,6 +868,9 @@ mod membership_rule {
         let reply = |name: &'static str, status| {
             move |state: &ClusterState, held: Option<&NodeState>| {
                 let seed = entry("init_peer", POD, Suspected, None);
+                if held.is_some_and(|node| node.status() == Leaving) {
+                    assert!(members(state).pod_ready("r1", POD.to_owned()).is_none());
+                }
                 let probe = Probe::start(held.unwrap_or(&seed), &state.read());
                 GossipController::record_in_table(state, "m", &probe, &answer(name, POD, status));
             }

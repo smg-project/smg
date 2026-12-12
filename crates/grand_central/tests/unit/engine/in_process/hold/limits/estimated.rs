@@ -13,7 +13,11 @@ use std::{
 };
 
 use super::{
-    super::{counted, in_order_spec, validated},
+    super::{
+        counted, in_order_spec,
+        put_out::{put_out, putting_out},
+        validated,
+    },
     *,
 };
 use crate::{
@@ -491,6 +495,46 @@ async fn a_held_request_is_charged_once_and_its_turn_ends_by_what_its_ticket_kep
     stand(engine, whole, whole);
 }
 
+/// A ticket's turn takes the part that its ticket kept whatever its
+/// profile reads. A spec pushed while the ticket stands turned keeps the
+/// admission and its limits, so the limit's counter crosses it, and names a
+/// profile that reads no holder of a prompt. The turn's decision charges
+/// nothing, as ever, and its end still corrects each input budget by what
+/// the first decision charged: its worker's count is the estimate itself
+/// here, and the end moves neither budget.
+///
+/// Asked behind the profile's word, the ticket's part was dropped under
+/// such a profile, and that end charged the cached input a second time.
+#[tokio::test]
+async fn a_turn_under_a_pushed_profile_that_names_no_holder_ends_by_what_its_ticket_kept() {
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let (engine, ticket, fitted) = held_under_a_full_load_limit(&members, &entry);
+    let whole = f64::from(PROMPT);
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1.5 }]);
+    let document = holding(stock("round_robin"), 1, load_limits, 8);
+    let mut next = limited_by(document, &by_kind(12_000));
+    next.generation = 2;
+    engine
+        .apply(validated(&next))
+        .expect("a number above the standing");
+    stand(engine, whole, whole);
+
+    let placed = engine.place(&stating(-100, Some(ticket), &members, &entry));
+    let mut placed = placed.expect("its turn came");
+    assert_eq!(words(engine), 1, "the word made again");
+    stand(engine, whole, whole);
+    placed.sent(Side::Single);
+    placed.ended(Side::Single, good(PROMPT));
+    stand(engine, whole, whole);
+}
+
 /// A hold that ends with no turn keeps its charge, as every charge is
 /// kept: the request was charged where it took its ticket, its host gives
 /// the ticket up, and no budget is given anything back. No word of the
@@ -715,5 +759,93 @@ fn a_limit_with_no_input_kind_charges_the_whole_body_as_it_did() {
             assert_eq!(inputs(engine), [whole, 0.0], "no part as cached");
         }
         drop((first, second));
+    }
+}
+
+/// A request that an arrival puts out ahead of its first byte keeps the
+/// split of its estimate at a good end that states no count, as any
+/// request does: that end moves nothing. A worker holds the prompt, so
+/// the request's whole body was charged as cached. Two hosts go on from
+/// that end.
+///
+/// - One keeps the answer, and lets its wait go unasked: both input
+///   budgets stand as the decision charged them.
+/// - One runs the request again. The ticket of its put-back keeps the part
+///   that was charged as cached, and the second run's end corrects each
+///   input budget by it: its worker read the whole prompt from its cache,
+///   so that end moves nothing either.
+///
+/// Ended untrued at that first end, the request moved its estimate to the
+/// uncached budget, though its host kept the answer.
+#[tokio::test]
+async fn a_put_out_requests_end_with_no_count_keeps_its_estimates_split() {
+    for runs_again in [false, true] {
+        // Two workers of a send and a half each: the load limit's ceiling
+        // is three.
+        let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1.5 }]);
+        let document = putting_out(holding(stock("cache_aware"), 1, load_limits, 8));
+        let engine = lent(&limited_by(document, &by_kind(12_000)));
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        let tokens = prompt(0);
+        let entry = Entry::of(&tokens);
+        let whole = f64::from(PROMPT);
+        // A request of a band that no queue holds is sent the prompt and
+        // ends: its worker holds the prompt, and its send stands on the
+        // load limit.
+        let warm = engine.place(&stating(0, None, &members, &entry));
+        let mut warm = warm.expect("a placement");
+        warm.sent(Side::Single);
+        warm.ended(Side::Single, good(0));
+        drop(warm);
+        stand(engine, whole, 0.0);
+
+        // A request of no body, and the request of the prompt, fill the
+        // load limit. The second is sent, and an arrival with the right
+        // puts it out: it was placed last.
+        let bare = |priority: i32, ticket: Option<Ticket>| {
+            let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+            engine.preemptible(|| engine.place(&request))
+        };
+        let stating = |ticket: Option<Ticket>| {
+            let request = stating(-100, ticket, &members, &entry);
+            engine.preemptible(|| engine.place(&request))
+        };
+        let (stays, stays_wait) = bare(-100, None);
+        let (out, out_wait) = stating(None);
+        let mut out = out.expect("room");
+        let out_wait = out_wait.expect("a band under the queue is listed");
+        stand(engine, whole, whole);
+        out.sent(Side::Single);
+        let (arrival, _) = bare(-5, None);
+        let Err(Unplaced::Held(arrived)) = arrival.map(|_| ()) else {
+            panic!("the load limit is full: the arrival takes a ticket");
+        };
+
+        // The worker's answer ends good and states no count.
+        out.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        assert!(!out_wait.first_byte(), "an arrival put it out first");
+        stand(engine, whole, whole);
+        if !runs_again {
+            drop(out_wait);
+            stand(engine, whole, whole);
+            continue;
+        }
+        let Some(Unplaced::Held(back)) = put_out(&out_wait) else {
+            panic!("a request that sent no byte is put back");
+        };
+        let turn = engine.turn(back);
+        drop(out_wait);
+        assert_eq!(engine.turn(arrived).await, Turn::Now);
+        let (arrival, _) = bare(-5, Some(arrived));
+        drop(arrival.expect("its turn came"));
+        engine.sweep(Instant::now());
+        assert_eq!(turn.await, Turn::Now);
+        let (again, _) = stating(Some(back));
+        let mut again = again.expect("its turn came");
+        again.sent(Side::Single);
+        again.ended(Side::Single, good(PROMPT));
+        stand(engine, whole, whole);
+        drop((stays, stays_wait, out));
     }
 }

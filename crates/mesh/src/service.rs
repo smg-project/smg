@@ -435,20 +435,16 @@ fn is_ready_pod(entry: &NodeState) -> bool {
     is_discovered(entry) && status_of(entry) == NodeStatus::Alive
 }
 
-// A Ready socket can arrive before or after the leave. Keep it local until
-// a probe confirms the member or the watch withdraws the socket.
+// The pod and the member can advertise different sockets. Neither is proof of life.
 const POD_PROBE: &str = "probe-pod:";
 const PEER_PROBE: &str = "probe-peer:";
-
-fn probe_name(key: &str) -> Option<&str> {
-    key.strip_prefix(POD_PROBE)
-        .or_else(|| key.strip_prefix(PEER_PROBE))
-}
+const PROBE_SOURCES: [&str; 2] = [POD_PROBE, PEER_PROBE];
 
 fn forget_probe_address(own: &mut NodeState, name: &str) {
     if !own.metadata.is_empty() {
-        own.metadata.remove(&format!("{POD_PROBE}{name}"));
-        own.metadata.remove(&format!("{PEER_PROBE}{name}"));
+        for prefix in PROBE_SOURCES {
+            own.metadata.remove(&format!("{prefix}{name}"));
+        }
     }
 }
 
@@ -469,41 +465,22 @@ fn note_probe_address(
         return;
     };
     match write {
-        Write::Ready { address, .. } => {
-            forget_probe_address(own, name);
-            if *address != own.address {
-                own.metadata
-                    .insert(format!("{POD_PROBE}{name}"), address.as_bytes().to_vec());
-            }
+        Write::Ready { address, .. } if *address != own.address => {
+            own.metadata
+                .insert(format!("{POD_PROBE}{name}"), address.as_bytes().to_vec());
         }
         Write::Peer(member)
             if matches!(held, Some((NodeStatus::Leaving, _)))
                 && status_of(member) == NodeStatus::Alive
-                && member.address != own.address
-                && !own.metadata.contains_key(&format!("{POD_PROBE}{name}")) =>
+                && member.address != own.address =>
         {
             own.metadata.insert(
                 format!("{PEER_PROBE}{name}"),
                 member.address.as_bytes().to_vec(),
             );
         }
-        Write::NotReady(_) | Write::Deleted(_) => {
+        Write::Ready { .. } | Write::NotReady(_) | Write::Deleted(_) => {
             forget_probe_address(own, name);
-        }
-        Write::Retire { probed, .. }
-            if matches!(status_of(probed), NodeStatus::Leaving | NodeStatus::Down)
-                && held == Some((status_of(probed), probed.version)) =>
-        {
-            for prefix in [POD_PROBE, PEER_PROBE] {
-                let key = format!("{prefix}{name}");
-                if own
-                    .metadata
-                    .get(&key)
-                    .is_some_and(|addr| addr.as_slice() == probed.address.as_bytes())
-                {
-                    own.metadata.remove(&key);
-                }
-            }
         }
         Write::Leave | Write::Peer(_) | Write::Retire { .. } | Write::Answer { .. } => {}
     }
@@ -521,23 +498,27 @@ fn member_behind<'a>(
     }
 }
 
+/// In dial order for each name. A relay can use either socket.
 pub(crate) fn restart_targets<'a>(
     table: &'a BTreeMap<String, NodeState>,
     self_name: &str,
 ) -> impl Iterator<Item = (&'a NodeState, &'a str)> {
-    table
-        .get(self_name)
-        .into_iter()
-        .flat_map(|own| &own.metadata)
-        .filter_map(move |(key, value)| {
-            let held = table.get(probe_name(key)?)?;
-            (status_of(member_behind(table, held)?) == NodeStatus::Leaving)
-                .then_some((held, std::str::from_utf8(value).ok()?))
-        })
+    let own = table.get(self_name);
+    PROBE_SOURCES.into_iter().flat_map(move |prefix| {
+        own.into_iter()
+            .flat_map(|own| &own.metadata)
+            .filter_map(move |(key, value)| {
+                let held = table.get(key.strip_prefix(prefix)?)?;
+                (status_of(member_behind(table, held)?) == NodeStatus::Leaving)
+                    .then_some((held, std::str::from_utf8(value).ok()?))
+            })
+    })
 }
 
 fn advertised(mut entry: NodeState) -> NodeState {
-    entry.metadata.retain(|key, _| probe_name(key).is_none());
+    entry
+        .metadata
+        .retain(|key, _| !PROBE_SOURCES.iter().any(|&prefix| key.starts_with(prefix)));
     entry
 }
 
@@ -559,6 +540,56 @@ impl<'a> Probe<'a> {
 
     pub(crate) fn target(&self) -> &NodeState {
         self.target
+    }
+
+    fn restores(
+        &self,
+        table: &BTreeMap<String, NodeState>,
+        self_name: &str,
+        answer: &NodeUpdate,
+        version: u64,
+    ) -> bool {
+        if answer.status() != NodeStatus::Alive || self.leaves.get(&answer.name) != Some(&version) {
+            return false;
+        }
+        let target = self.target;
+        if is_live(target) && !self.leaves.contains_key(&target.name) {
+            return !is_discovered(target) || table.get(&target.name) == Some(target);
+        }
+        restart_targets(table, self_name)
+            .find(|(held, _)| held.name == target.name)
+            .is_some_and(|(_, address)| address == target.address)
+    }
+
+    /// A failed probe or another name at this socket consumes only the hint it used.
+    fn discard_restart(&self, table: &mut BTreeMap<String, NodeState>, self_name: &str) {
+        let target = self.target;
+        let Some(held) = table.get(&target.name) else {
+            return;
+        };
+        if held.status != target.status || held.version != target.version {
+            return;
+        }
+        if let Some(member) = member_behind(table, held) {
+            if status_of(member) == NodeStatus::Leaving
+                && self.leaves.get(&member.name) != Some(&member.version)
+            {
+                return;
+            }
+        }
+        let Some(own) = table.get_mut(self_name) else {
+            return;
+        };
+        for prefix in PROBE_SOURCES {
+            let key = format!("{prefix}{}", target.name);
+            if own
+                .metadata
+                .get(&key)
+                .is_some_and(|address| address.as_slice() == target.address.as_bytes())
+            {
+                own.metadata.remove(&key);
+            }
+        }
     }
 
     pub(crate) fn relay_request(&self) -> gossip_message::Payload {
@@ -596,9 +627,9 @@ impl<'a> Probe<'a> {
     }
 }
 
-/// Only a member's `Alive` reply to a probe started after its recorded leave
-/// replaces `Leaving`. Direct and relayed probes check the answering name,
-/// even when a pod alias supplied the socket.
+/// Only a member's `Alive` reply to a probe started after its latest leave
+/// restores it. A new leave or a withdrawn socket invalidates a pending reply,
+/// including one through a relay or a pod alias.
 ///
 /// Only this node writes under its name. A Ready pod cannot claim this
 /// node's address. A failure applies only to the socket the probe tried.
@@ -611,10 +642,11 @@ pub(crate) enum Write<'a> {
         answer: &'a NodeUpdate,
         probe: &'a Probe<'a>,
     },
-    /// Retire the unchanged occupant only after an `Alive` reply under another name.
+    /// A restart socket failed or answered under another name. Only the
+    /// latter retires an unchanged live occupant.
     Retire {
-        probed: &'a NodeState,
-        answered: &'a str,
+        probe: &'a Probe<'a>,
+        answered: Option<&'a str>,
     },
     /// A watch's pod `name`, ready at `address`.
     Ready {
@@ -633,7 +665,7 @@ impl Write<'_> {
             Self::Leave => self_name,
             Self::Peer(entry) => &entry.name,
             Self::Answer { answer, .. } => &answer.name,
-            Self::Retire { probed, .. } => &probed.name,
+            Self::Retire { probe, .. } => &probe.target.name,
             Self::Ready { name, .. } | Self::NotReady(name) | Self::Deleted(name) => name,
         }
     }
@@ -649,6 +681,12 @@ pub(crate) fn write_member(
     self_name: &str,
     write: Write<'_>,
 ) -> Option<Written> {
+    if let Write::Retire { probe, .. } = &write {
+        if !is_live(probe.target) {
+            probe.discard_restart(table, self_name);
+            return None;
+        }
+    }
     let name = write.name(self_name);
     let held = table
         .get(name)
@@ -656,19 +694,24 @@ pub(crate) fn write_member(
     note_probe_address(table, self_name, held, &write);
     let confirmed = matches!(write, Write::Answer { .. } | Write::Retire { .. });
     let entry = if let Some((NodeStatus::Leaving, version)) = held {
-        let Write::Answer { answer, probe } = &write else {
-            return None;
-        };
-        if name == self_name
-            || answer.status() != NodeStatus::Alive
-            || probe.leaves.get(name) != Some(&version)
-        {
+        if name == self_name {
             return None;
         }
-        let mut entry = member_word(table.get(name), answer);
-        // A later leave must be distinct from the one this probe saw.
-        entry.version = version.saturating_add(1);
-        entry
+        match write {
+            Write::Peer(leave)
+                if status_of(&leave) == NodeStatus::Leaving && leave.version > version =>
+            {
+                leave
+            }
+            Write::Answer { answer, probe }
+                if probe.restores(table, self_name, answer, version) =>
+            {
+                let mut entry = member_word(table.get(&answer.name), answer);
+                entry.version = version.saturating_add(1);
+                entry
+            }
+            _ => return None,
+        }
     } else {
         ruled(table, self_name, write)?
     };
@@ -714,9 +757,11 @@ fn ruled(
             }
             member_word(held, answer)
         }
-        Write::Retire { probed, answered } => {
+        Write::Retire { probe, answered } => {
+            let answered = answered?;
+            let probed = probe.target;
             let held = table.get(&probed.name)?;
-            if held != probed || !is_live(held) || answered == probed.name {
+            if held != probed || answered == probed.name {
                 return None;
             }
             let mut entry = NodeState {

@@ -1012,6 +1012,75 @@ fn a_ready_relist_before_a_leave_keeps_the_retired_alias_in_reach() {
     assert_eq!(state.read()["self"], own);
 }
 
+#[tokio::test]
+async fn a_failed_restart_probe_expires_only_the_socket_it_tried() {
+    use std::net::Ipv4Addr;
+
+    use tokio::net::TcpSocket;
+
+    use super::{write_member, NodeUpdate, Write};
+
+    let closed = || {
+        let socket = TcpSocket::new_v4().expect("TCP socket");
+        socket
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind");
+        socket
+    };
+    let pod = closed();
+    let peer = closed();
+    let pod_address = pod.local_addr().expect("pod address").to_string();
+    let advertised = peer.local_addr().expect("advertised address").to_string();
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..node("r1")
+    };
+    for watch_first in [true, false] {
+        let (controller, state, own) = controller_with_peer(leave.clone());
+        let report = || {
+            let member = NodeState {
+                address: advertised.clone(),
+                ..node("r1")
+            };
+            write_member(&mut state.write(), "self", Write::Peer(member));
+        };
+        if watch_first {
+            ready_pod(&state, "r1", &pod_address);
+            report();
+        } else {
+            report();
+            ready_pod(&state, "r1", &pod_address);
+        }
+        let fallback = NodeState {
+            address: advertised.clone(),
+            ..leave.clone()
+        };
+        assert!(Probe::can_relay(&state.read(), "self", &fallback));
+        for address in [&pod_address, &advertised] {
+            let target = controller.probe_targets()["r1"].clone();
+            assert_eq!(&target.address, address);
+            assert!(controller.connect_to_peer(target.clone()).await.is_err());
+            assert!(!Probe::can_relay(&state.read(), "self", &target));
+            assert_eq!(state.read()["r1"], leave);
+        }
+        assert!(controller.probe_targets().is_empty());
+        assert_eq!(state.read()["self"], own);
+        report();
+        let targets = controller.probe_targets();
+        let probe = Probe::start(&targets["r1"], &state.read());
+        let answer = NodeUpdate {
+            name: "r1".into(),
+            address: advertised.clone(),
+            status: NodeStatus::Alive as i32,
+        };
+        let member = GossipController::record_in_table(&state, "self", &probe, &answer)
+            .expect("a new report allows another probe");
+        assert_eq!(member.address, advertised);
+        assert_eq!(state.read()["self"], own);
+    }
+}
+
 #[test]
 fn a_new_name_joins_separately_and_cannot_cancel_a_later_probe() {
     use super::{write_member, NodeUpdate, Write};
@@ -1072,38 +1141,151 @@ fn a_new_name_joins_separately_and_cannot_cancel_a_later_probe() {
 }
 
 #[test]
-fn a_probe_answer_leaves_a_members_leave() {
+fn only_a_probe_of_the_current_socket_after_the_latest_leave_restores_the_member() {
     use super::{write_member, NodeUpdate, Write};
+    use crate::MemberTable;
 
-    let leave = NodeState {
-        status: NodeStatus::Leaving as i32,
-        version: 2,
-        ..node("r1")
-    };
-    for ready in [None, Some("127.0.0.1:1"), Some("127.0.0.1:2")] {
-        let (controller, state, own) = controller_with_peer(node("r1"));
-        if let Some(address) = ready {
-            ready_pod(&state, "r1", address);
+    #[derive(Clone, Copy, Debug)]
+    enum Event {
+        Ready(&'static str),
+        Report(&'static str),
+        Leave(u64),
+        NotReady,
+        Deleted,
+    }
+    use Event::{Deleted, Leave, NotReady, Ready, Report};
+    use NodeStatus::{Alive, Leaving};
+
+    const X: &str = "127.0.0.1:1";
+    const Y: &str = "127.0.0.1:2";
+    let ready = Ready(X);
+    let moved = Ready(Y);
+    let leave = Leave(2);
+    let next = Leave(4);
+    type Case<'a> = (
+        &'a str,
+        &'a [Event],
+        &'a [Event],
+        NodeStatus,
+        u64,
+        Option<&'a str>,
+    );
+    // Target, events before the probe and during it, member after the reply, socket to retry.
+    let cases: &[Case<'_>] = &[
+        ("r1", &[], &[leave], Leaving, 2, None),
+        ("r1", &[ready], &[leave], Leaving, 2, Some(X)),
+        ("r1", &[moved], &[leave], Leaving, 2, Some(Y)),
+        ("r1", &[], &[leave, moved], Leaving, 2, Some(Y)),
+        ("r1", &[], &[moved, leave], Leaving, 2, Some(Y)),
+        ("r1", &[moved, leave], &[], Alive, 3, None),
+        ("r1", &[leave, moved], &[], Alive, 3, None),
+        ("r1", &[leave, ready], &[ready], Alive, 3, None),
+        ("r1", &[leave, ready], &[moved], Leaving, 2, Some(Y)),
+        ("r1", &[leave, ready], &[NotReady], Leaving, 2, None),
+        ("r1", &[leave, ready], &[Deleted], Leaving, 2, None),
+        ("r1", &[leave, ready], &[next], Leaving, 4, Some(X)),
+        ("r1", &[next, ready], &[leave, next], Alive, 5, None),
+        ("r1", &[leave, Report(X)], &[moved], Leaving, 2, Some(Y)),
+        ("r1", &[leave, Report(X)], &[Report(Y)], Leaving, 2, Some(Y)),
+        ("r1", &[leave, ready], &[Report(Y)], Alive, 3, None),
+        ("pod", &[ready], &[leave], Leaving, 2, Some(X)),
+        ("pod", &[leave, ready], &[next], Leaving, 4, Some(X)),
+        ("pod", &[leave, ready], &[moved], Leaving, 2, Some(Y)),
+        ("pod", &[leave, ready], &[moved, ready], Leaving, 2, Some(X)),
+        ("pod", &[leave, ready], &[NotReady], Leaving, 2, Some(X)),
+        ("pod", &[leave, ready], &[Deleted], Leaving, 2, None),
+        ("pod", &[leave, ready], &[], Alive, 3, None),
+    ];
+    for &(target, before, during, status, version, retry) in cases {
+        for relayed in [false, true] {
+            let case = format!("{target} {before:?} / {during:?}, relayed={relayed}");
+            let (controller, state, own) = controller_with_peer(node("r1"));
+            let members = MemberTable::new(Arc::clone(&state), "self");
+            let mut latest = None;
+            let mut apply = |events: &[Event]| {
+                for &event in events {
+                    match event {
+                        Ready(socket) => {
+                            members.pod_ready(target, socket.to_owned());
+                        }
+                        Report(socket) => {
+                            let member = NodeState {
+                                address: socket.to_owned(),
+                                version: 5,
+                                ..node("r1")
+                            };
+                            write_member(&mut state.write(), "self", Write::Peer(member));
+                        }
+                        Leave(version) => {
+                            latest = Some(version.max(latest.unwrap_or(0)));
+                            let leave = NodeState {
+                                status: Leaving as i32,
+                                version,
+                                ..node("r1")
+                            };
+                            write_member(&mut state.write(), "self", Write::Peer(leave));
+                        }
+                        NotReady => {
+                            members.pod_not_ready(target);
+                        }
+                        Deleted => {
+                            members.pod_deleted(target);
+                        }
+                    }
+                    if let Some(latest) = latest {
+                        let table = state.read();
+                        let held = &table["r1"];
+                        assert_eq!(
+                            (held.status(), held.version),
+                            (Leaving, latest),
+                            "{case} after {event:?}"
+                        );
+                    }
+                }
+            };
+            apply(before);
+            let targets = controller.probe_targets();
+            let pending = Probe::start(&targets[target], &state.read());
+            apply(during);
+            let reply = NodeUpdate {
+                name: "r1".into(),
+                address: targets[target].address.clone(),
+                status: Alive as i32,
+            };
+            if relayed {
+                assert!(GossipController::record_relayed_answer(
+                    &state, "self", &pending, "relay", &reply,
+                ));
+            } else {
+                let recorded = GossipController::record_in_table(&state, "self", &pending, &reply);
+                assert_eq!(recorded.is_some(), status == Alive, "{case}");
+            }
+            let held = state.read()["r1"].clone();
+            assert_eq!((held.status(), held.version), (status, version), "{case}");
+            if status == Leaving {
+                let next = controller.probe_targets();
+                assert_eq!(
+                    next.get(target).map(|n| n.address.as_str()),
+                    retry,
+                    "{case}"
+                );
+                if let Some(target) = next.get(target) {
+                    let fresh = Probe::start(target, &state.read());
+                    let reply = NodeUpdate {
+                        address: target.address.clone(),
+                        ..reply
+                    };
+                    let member = GossipController::record_in_table(&state, "self", &fresh, &reply)
+                        .expect("a fresh probe restores the member");
+                    assert_eq!(member.address, reply.address, "{case}");
+                    assert_eq!(
+                        (member.status(), member.version),
+                        (Alive, version + 1),
+                        "{case}"
+                    );
+                }
+            }
+            assert_eq!(state.read()["self"], own, "{case}");
         }
-        let targets = controller.probe_targets();
-        let pending = Probe::start(&targets["r1"], &state.read());
-        write_member(&mut state.write(), "self", Write::Peer(leave.clone()));
-        let reply = NodeUpdate {
-            name: "r1".into(),
-            address: targets["r1"].address.clone(),
-            status: NodeStatus::Alive as i32,
-        };
-        assert!(GossipController::record_in_table(&state, "self", &pending, &reply).is_none());
-        assert_eq!(state.read()["r1"], leave);
-        let retry = controller.probe_targets();
-        assert_eq!(retry.get("r1").map(|n| n.address.as_str()), ready);
-        if let Some(target) = retry.get("r1") {
-            let fresh = Probe::start(target, &state.read());
-            let member = GossipController::record_in_table(&state, "self", &fresh, &reply)
-                .expect("a fresh probe restores the member");
-            assert_eq!(member.address, reply.address);
-            assert_eq!(member.status, NodeStatus::Alive as i32);
-        }
-        assert_eq!(state.read()["self"], own);
     }
 }

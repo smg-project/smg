@@ -301,6 +301,7 @@ Under the follow of a host's registry a record no table holds leaves with its pl
 
 Each classic policy name has a preset in the crate.
 Every preset starts with the filters `healthy`, `not-overloaded` and `not-tried`.
+The `consistent_hashing` preset sets [`session_key_keeps_overloaded_owner: true`](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
 In a pair, the prefill side adds `has-capacity` and the decode side adds `has-room`.
 
 | Policy | Scorers | Picker | What it remembers between decisions |
