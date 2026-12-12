@@ -46,9 +46,13 @@ use tracing::warn;
 
 use super::placement::{was_tried, PipelinePin, PlacementInputs, Stated, WireConstraint};
 use crate::{
+    config::RouterConfig,
     middleware::{
         request_id,
-        scheduler::{Class, StaticTenantPolicyResolver, TenantPolicyResolver, PRIORITY_HEADER},
+        scheduler::{
+            policy::ServingTenants, settings_from_config, Class, StaticTenantPolicyResolver,
+            TenantPolicyResolver, PRIORITY_HEADER,
+        },
     },
     policies::{CacheNamespace, PolicyRegistry},
     routers::grpc::multimodal,
@@ -89,6 +93,7 @@ pub(crate) struct Callers {
     /// set once, at the start of a gateway whose engine decides, with the
     /// scheduler on or off.
     classes: OnceLock<StaticTenantPolicyResolver>,
+    tenants: ServingTenants,
 }
 
 impl Callers {
@@ -101,6 +106,23 @@ impl Callers {
     /// An admission of the spec in force states a limit of tokens.
     const SIZES: u8 = 4;
 
+    pub(crate) fn from_config(config: &RouterConfig) -> Self {
+        let callers = Self {
+            tenants: ServingTenants::from_config(config),
+            ..Self::default()
+        };
+        match settings_from_config(config) {
+            Ok(settings) => {
+                callers.set_classes(StaticTenantPolicyResolver::from_settings(&settings));
+            }
+            Err(error) => warn!(
+                "Grand Central: the priority scheduler's settings were not read: {error}. \
+                 Until restart, the gateway states band 0 before the spec applies tenant caps."
+            ),
+        }
+        callers
+    }
+
     /// Reads again what `spec`, the spec in force, asks of a caller and
     /// whether it limits tokens: at the start, behind each spec a worker's
     /// label puts in force, and behind each spec this gateway's controller
@@ -111,29 +133,38 @@ impl Callers {
         let bands = if bands { Self::BANDS } else { 0 };
         let sizes = if spec.limits_tokens() { Self::SIZES } else { 0 };
         self.asked.store(tenants | bands | sizes, Ordering::Release);
-        self.warn_of_queue_out_of_reach(spec);
+        if bands != 0 {
+            self.warn_of_queue_out_of_reach(spec);
+        }
     }
 
-    /// Names each admission of `spec` with a queue above the highest band a request
-    /// reaches: band 0 ([`Self::read`]) or the highest class a caller may hold.
+    /// [`Self::read`] leaves requests without a caller at 0. A reload can refile
+    /// waiting tickets by their original band, so the warning covers new requests.
     fn warn_of_queue_out_of_reach(&self, spec: &AppliedSpec) {
-        let highest = self.classes.get().map(StaticTenantPolicyResolver::highest);
-        let band = highest.map_or(0, |class| class.band().max(0));
-        let (band, cut) = spec.engine().queues_out_of_reach(band);
+        let classes = self.classes.get();
+        let (unlisted, keys) = self.tenants.candidates(classes);
+        let (band, cut) = spec
+            .engine()
+            .queues_out_of_reach(unlisted, keys, |key| self.tenants.band_for(classes, key));
         let cut: Vec<&str> = cut.collect();
         if cut.is_empty() {
             return;
         }
         let cut = cut.join("`, `");
-        if highest.is_some() {
-            warn!(
-                "Grand Central: the admissions `{cut}` each have a priority queue that no request reaches, because no request is in a band above {band}: raise the highest class callers may ask for (--priority-scheduler-default-max-class, or a tenant's max_class under tenant_policies in --priority-scheduler-config) or a tenant's max_priority in the spec, or lower the priority of the queue that takes band {band}"
-            );
+        let advice = if classes.is_some() {
+            format!(
+                "Check --priority-scheduler-default-max-class and the tenant's max_class under \
+                 tenant_policies in --priority-scheduler-config. Raise the limiting class or the \
+                 tenant's max_priority in the spec, or lower the priority of the queue that takes band {band}."
+            )
         } else {
-            warn!(
-                "Grand Central: the admissions `{cut}` each have a priority queue that no request reaches, because the priority scheduler's settings were not read and no request is in a band above {band}: mend the setting the warning at start names, and restart the gateway"
-            );
-        }
+            "The priority scheduler's settings were not read. Fix the setting the warning at start names and restart the gateway.".to_owned()
+        };
+        warn!(
+            "Grand Central: with the serving identities configured at startup, the admissions `{cut}` \
+             each have a priority queue that no new request reaches under this spec. \
+             The priority caps rule out bands above {band}. {advice}"
+        );
     }
 
     /// Takes the priority scheduler's word of each tenant's highest class,
@@ -223,7 +254,7 @@ impl Callers {
     /// band, `asked` saying which. A request whose route hands no meta
     /// states no caller: it is of no tenant and in band zero. A class is
     /// never read unclamped: where the scheduler's settings were not
-    /// handed, every request is in band zero. Under a spec that asks a
+    /// handed, every request states band zero. Under a spec that asks a
     /// body's size alone the caller's two facts stay zero. Out of line: a
     /// spec that asks nothing never comes here.
     #[cold]

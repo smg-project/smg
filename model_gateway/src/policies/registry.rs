@@ -46,7 +46,6 @@ use crate::{
         ManualAssignmentMode, PdPairingMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig,
     },
     mesh::adapters::TreeSyncAdapter,
-    middleware::scheduler::{settings_from_config, StaticTenantPolicyResolver},
     observability::{cache_trace, metrics::Metrics},
     policies::kv_index::event_monitor::KvEventMonitor,
     routers::common::{
@@ -582,24 +581,10 @@ impl PolicyRegistry {
         let under_controller = config.grand_central_address.is_some();
         let supplied = config.policy_spec.is_some() || under_controller;
         registry.supplied_document = decides && supplied;
-        // A request's priority band is read under its tenant's highest
-        // class, by the scheduler's settings: handed where the engine
-        // decides, with the scheduler on or off, and to no other registry.
-        // With the scheduler on, or under a spec that reads a band, the
-        // start read the settings ahead of this read, so a failure here is
-        // a file that changed in between. At any other start this is their
-        // first read. Either way no class is handed, every request is in
-        // band 0, and one line says so.
+        // The engine needs the class caps even with scheduling off. When
+        // startup already checked the file, it may have changed since.
         if decides {
-            match settings_from_config(config) {
-                Ok(settings) => registry.callers.set_classes(StaticTenantPolicyResolver::resolvable(
-                    &settings,
-                    config.tenant_resolution.trust_tenant_header,
-                )),
-                Err(error) => warn!(
-                    "Grand Central: every request is in priority band 0 until the gateway starts again: the priority scheduler's settings were not read: {error}"
-                ),
-            }
+            registry.callers = Arc::new(Callers::from_config(config));
         }
         // The pairing word in force is that spec's too: the engine answers
         // it there. A pair under no address reads the field it always

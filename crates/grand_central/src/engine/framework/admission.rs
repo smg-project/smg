@@ -3085,14 +3085,12 @@ impl Engine {
         takers.any(|(taker, _)| at_of(taker).is_some_and(named))
     }
 
-    /// `highest` cut by the document's `tenants`, and the admissions that are
-    /// on with a queue above the one taking that band, which no request reaches.
-    pub fn queues_out_of_reach(&self, highest: i32) -> (i32, impl Iterator<Item = &str>) {
-        #[cfg(feature = "in-process")]
-        let highest = self.highest_cut_band(highest);
-        let admissions = self.admitted.iter().flat_map(|on| &on.admissions);
-        let cut = admissions.filter(move |of| of.hold.entries.queues_from(highest) > 1);
-        (highest, cut.map(|of| &*of.name))
+    pub(super) fn admissions_with_queues_above(&self, band: i32) -> impl Iterator<Item = &str> {
+        self.admitted
+            .iter()
+            .flat_map(|on| &on.admissions)
+            .filter(move |of| of.hold.entries.queues_from(band) > 1)
+            .map(|of| &*of.name)
     }
 
     /// Whether an admission that is on states a limit by tenant: the
