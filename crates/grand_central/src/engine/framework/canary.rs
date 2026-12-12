@@ -286,12 +286,7 @@ impl Engine {
             .zip(by(second))
             .is_some_and(|(own, by)| own.held.same_test(by.held));
         let alike = held && marks(live).keyed() == marks(second).keyed();
-        // The one shape in which a canary reads rows of its own.
-        let holders = |at: usize| {
-            let needs = self.profile_needs.get(at);
-            needs.is_some_and(|needs| needs.affinity)
-        };
-        let alone = holders(second) && !holders(live);
+        let alone = self.only_canary_reads_holders(live, second);
         let (unnamed, holds) = match rows {
             ShadowRows::Unnamed => (true, false),
             // When the spec matches by a fact of the request, the binding's
@@ -345,6 +340,15 @@ impl Engine {
             self.seat_flags |= CANARIES;
         }
         Ok(())
+    }
+
+    fn only_canary_reads_holders(&self, live: usize, second: usize) -> bool {
+        let reads = |at: usize| {
+            self.profile_needs
+                .get(at)
+                .is_some_and(|needs| needs.affinity)
+        };
+        reads(second) && !reads(live)
     }
 
     /// Whether the canary profile at `second` reads the record of sent prefixes while
@@ -418,8 +422,8 @@ impl Engine {
     /// The side (`0` prefill, `1` decode, `2` encode) and what this build
     /// does not support of its profile, which the validator prints after
     /// that side's path. The engine is left unchanged.
-    /// - `ROWS_ON_A_SIDE`: it reads another column than the side's one, by the side shadow's
-    ///   test ([`side_reads_another_column`], [`super::reads_another_column`]).
+    /// - `ROWS_ON_A_SIDE`: it needs a different column from its side.
+    /// - `ROWS_BESIDE_A_MATCH`: only the canary needs a column beside a request match.
     /// - `RING_OF_ITS_OWN`: it reads a hash ring by another place than the side's own profile
     ///   states; stricter than the encode pass needs, so one rule covers the three sides.
     pub(crate) fn decides_a_pairs_share(
@@ -438,24 +442,27 @@ impl Engine {
         };
         let lives = live_sides(binding);
         let marks = |at: u16| self.marks.get(usize::from(at)).copied();
+        let check = |side, live, second| {
+            if side_reads_another_column(live, second, &self.named_by, &self.profile_needs) {
+                return Err((side, ROWS_ON_A_SIDE));
+            }
+            let (live, second) = (usize::from(live), usize::from(second));
+            if self.matches_requests() && self.only_canary_reads_holders(live, second) {
+                return Err((side, ROWS_BESIDE_A_MATCH));
+            }
+            if self.rings_apart(live, second) {
+                return Err((side, RING_OF_ITS_OWN));
+            }
+            Ok(())
+        };
         let mut placed = false;
         for (side, second) in [PairSide::Prefill, PairSide::Decode].into_iter().zip(sides) {
             let Some(second) = second else {
                 continue;
             };
-            let own = marks(second).unwrap_or_default();
-            let (needs, named) = (&self.profile_needs, &self.named_by);
-            let live = usize::from(lives[side.index()]);
-            if side_reads_another_column(binding, side, second, named, needs) {
-                return Err((side.index(), ROWS_ON_A_SIDE));
-            }
-            if self.rings_apart(live, usize::from(second)) {
-                return Err((side.index(), RING_OF_ITS_OWN));
-            }
-            placed |= own.by_assignment();
+            check(side.index(), lives[side.index()], second)?;
+            placed |= marks(second).unwrap_or_default().by_assignment();
         }
-        // The encode side's, under `epd`: held to the same two tests,
-        // against the binding's own encode profile.
         let own_encode = match binding.plan {
             Plan::Epd { encode } => Some(encode),
             Plan::Single | Plan::PdPair => None,
@@ -466,13 +473,7 @@ impl Engine {
         );
         let encode = sides[2].filter(|_| own_encode.is_some());
         if let (Some(second), Some(live)) = (encode, own_encode) {
-            let (needs, named) = (&self.profile_needs, &self.named_by);
-            if super::reads_another_column(live, second, named, needs) {
-                return Err((2, ROWS_ON_A_SIDE));
-            }
-            if self.rings_apart(usize::from(live), usize::from(second)) {
-                return Err((2, RING_OF_ITS_OWN));
-            }
+            check(2, live, second)?;
         }
         let decided = [sides[0].unwrap_or(lives[0]), sides[1].unwrap_or(lives[1])];
         let phases = [Phase::Prefill, Phase::Decode].into_iter().zip(decided);

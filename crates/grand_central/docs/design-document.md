@@ -199,9 +199,10 @@ A plain request of that model that is placed ahead of its maker is then asked by
 A host also asks some things of a model alone.
 They are answered where one binding takes the model's every request.
 Where the model's first binding states such a field, `needs_for` answers the union over the bindings its requests can take, and `place_for` says that no pick alone decides the place.
-A question about who holds a prompt (`affinity_rows_cap`, `warm_up_rule_for`) answers there for the first profile among those bindings that reads holders.
-The validator leaves a model's requests one such profile, or several that are named the same rows.
-Over the catalog of a host that asks by the placing calls it takes two that read rows of their own too: that host keeps a table of holders for each, and these questions answer for the first.
+
+The first profile that reads holders supplies the model's `affinity_rows_cap` and `warm_up_rule_for` at that phase.
+All profiles that share a table must read the same rows.
+For `single` bindings, a host that uses the placing calls can keep a table for each set of rows.
 
 Under a `single` binding whose canary profile alone reads who holds a prompt, the same questions answer for the canary's profile.
 The binding's own profile reads no holder there, so the list's one table is the canary's.
@@ -257,7 +258,12 @@ Where none of them takes that request, it asks the shadow of the first, which th
 Each of those decisions hands its sides' shadows the place of the binding it ran under: no lookup stands beside the decision's own, under any document.
 A side's shadow that reads who holds a prompt is refused there, and so is one that reads the hash ring, each at the side's own path under the binding's `shadow` and in words that name the binding's plan.
 
-Every host refuses a side that reads who holds a prompt beside such a field, on a binding of either plan.
+Under `pd-pair`, each side's first binding that reads holders determines how the host reads its table before a request arrives.
+At the first decision, the matched binding's prefill profile or its canary determines whether to read the column and report overlap.
+If the deciding profile reads no holders, the host skips the prefill column and tree and records no prefill send.
+The decode side uses its own table, including when the host asks for a decode again.
+Every host still refuses holder reads on `epd` sides beside a request match.
+
 The spec's routing key stands there under a binding of either plan, under every host: each of a pair's two decisions reads the key off the sources of the binding its own request takes, and an encode request's pass reads it so too, for its pair's sides alone: an item's own key picks its encoder.
 A side whose profile reads the hash ring is refused there on a binding that names a canary, the binding's own side and its canary's: no case of this build holds a ring side on such a binding.
 On a binding that names no canary such a side is taken, beside another binding's canary too: what answers the ring's question for such a model names the model's first such profile on a side too, a pair's decode side among them, or, where the model's bindings read the ring by two rules, such a profile of the request's own binding.
