@@ -828,6 +828,44 @@ impl RankCredit {
         self.sent_behind(&held)
     }
 
+    /// Held dispatches made at or before `through_micros`, read without
+    /// releasing them from the row (used when a multi-rank decode report
+    /// carries fresher ranks ahead of its oldest rank's sample instant).
+    pub(crate) fn peek_up_to(&self, through_micros: u64) -> SentCredit {
+        if !self.reaches(through_micros) {
+            return SentCredit::default();
+        }
+        let mut held_lanes = self.lock_lanes();
+        let folds = self.settle_under(&mut held_lanes);
+        let mut requests = 0u32;
+        let mut tokens = 0u64;
+        let mut unsized_requests = 0u32;
+        for fold in [folds.first, folds.second] {
+            if fold.stands() && fold.newest_micros <= through_micros {
+                requests = requests.saturating_add(fold.sends);
+                tokens = tokens.saturating_add(fold.tokens);
+                unsized_requests = unsized_requests.saturating_add(u32::from(fold.unsized_sends));
+            }
+        }
+        for lane in &held_lanes {
+            for &(at_micros, size) in &lane.0 {
+                if at_micros > through_micros {
+                    break;
+                }
+                requests = requests.saturating_add(1);
+                tokens = tokens.saturating_add(u64::from(size.tokens()));
+                if size.is_unsized() {
+                    unsized_requests = unsized_requests.saturating_add(1);
+                }
+            }
+        }
+        SentCredit {
+            requests,
+            tokens,
+            unsized_requests,
+        }
+    }
+
     /// The three numbers of [`Self::sent_through`] and the summed estimates of the held
     /// dispatches that stated no size, once the dispatches made at or before `through_micros`
     /// are released.

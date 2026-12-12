@@ -49,6 +49,8 @@ fn wit_mirrors() -> Vec<WitMirror> {
                 "load_sampled_at_micros",
                 "engine",
                 "pinned_attn_dp_width",
+                "load_fresher_active_kv_tokens",
+                "load_newest_delta_micros",
             ],
             before: &[],
             beside: affinity_record(),

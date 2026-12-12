@@ -158,8 +158,10 @@ fn a_candidate_rows_fields_take_117_bytes() {
         key,
         engine,
         pinned_attn_dp_width,
+        load_fresher_active_kv_tokens,
+        load_newest_delta_micros,
     );
-    assert_eq!(ends.into_iter().max(), Some(117));
+    assert_eq!(ends.into_iter().max(), Some(125));
 }
 
 /// A request's size in blocks is its tokens over its block size: the size

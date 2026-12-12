@@ -678,15 +678,20 @@ fn report_into(
     let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
         return false;
     };
-    let (load, sampled_at_micros) = stated_report(
+    let sampled = sampled_row_with_options(
         report,
-        sampled_at,
         row.role,
         load_row_options(worker.metadata()),
-        clock,
+        sampled_at,
+        SignalSource::Poll,
     );
-    row.load = Some(load);
-    row.load_sampled_at_micros = sampled_at_micros;
+    let oldest_micros = clock.micros(sampled.oldest);
+    let newest_micros = clock.micros(sampled.newest);
+    row.load = Some(sampled.row);
+    row.load_sampled_at_micros = oldest_micros;
+    row.load_newest_delta_micros =
+        u32::try_from(newest_micros.saturating_sub(oldest_micros)).unwrap_or(u32::MAX);
+    row.load_fresher_active_kv_tokens = sampled.fresher_active_kv_tokens;
     true
 }
 
@@ -735,9 +740,8 @@ pub(super) fn stated_report(
     options: LoadRowOptions,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    let (row, oldest) =
-        sampled_row_with_options(report, role, options, sampled_at, SignalSource::Poll);
-    (row, clock.micros(oldest))
+    let sampled = sampled_row_with_options(report, role, options, sampled_at, SignalSource::Poll);
+    (sampled.row, clock.micros(sampled.oldest))
 }
 
 /// Writes a report's named values into the row of `cells` at `position`,

@@ -208,6 +208,37 @@ impl LeastLoad {
         })
     }
 
+    /// Reconciles decode dispatch credit when a multi-rank report carries
+    /// fresher ranks ahead of its oldest rank (`load_sampled_at_micros`):
+    /// dispatches sent between `oldest` and `newest` whose work is already
+    /// reflected in `load_fresher_active_kv_tokens` are deducted from
+    /// outstanding credit tokens without releasing them prematurely (so an
+    /// idle sibling reporting first keeps the full credit, and dispatches
+    /// made after `newest` stay untouched).
+    #[inline(never)]
+    fn reconcile_multi_rank_decode_credit(
+        &self,
+        c: &Candidate,
+        report: &LoadRow,
+        in_flight: u32,
+        tokens: u64,
+        credit_requests: u64,
+        sends: &impl ReportedSends,
+    ) -> u64 {
+        let reported = u64::from(report.running) + u64::from(report.queued);
+        if reported > 0 && reported + credit_requests <= u64::from(in_flight) {
+            return tokens;
+        }
+        let newest = c
+            .load_sampled_at_micros
+            .saturating_add(u64::from(c.load_newest_delta_micros));
+        let in_window = sends.peek_up_to(c, newest);
+        let window_tokens = in_window.tokens
+            + u64::from(in_window.unsized_requests) * u64::from(self.mean_prefill_tokens);
+        let overlap = window_tokens.min(u64::from(c.load_fresher_active_kv_tokens));
+        tokens.saturating_sub(overlap)
+    }
+
     /// The expected wait of a reporting candidate that owes `owed`
     /// token-work ([`Self::owed_work`]): that work over the drain rate, plus
     /// the convex KV-pressure barrier over the running requests' share of
@@ -369,13 +400,24 @@ impl LeastLoad {
                                 !Self::any_decode_lacks_active_kv(candidates, kept, load)
                             });
                             let active_kv = use_active_kv && report.active_kv_tokens_counted;
-                            let tokens = sent.tokens + u64::from(sent.unsized_requests) * mean;
-                            let work = self.credit_work(
-                                report,
-                                facts.in_flight(c),
-                                tokens,
-                                u64::from(sent.requests),
-                            );
+                            let in_flight = facts.in_flight(c);
+                            let mut tokens = sent.tokens + u64::from(sent.unsized_requests) * mean;
+                            let credit_requests = u64::from(sent.requests);
+                            if active_kv
+                                && c.load_fresher_active_kv_tokens > 0
+                                && c.load_newest_delta_micros > 0
+                                && credit_requests > 0
+                            {
+                                tokens = self.reconcile_multi_rank_decode_credit(
+                                    c,
+                                    report,
+                                    in_flight,
+                                    tokens,
+                                    credit_requests,
+                                    sends,
+                                );
+                            }
+                            let work = self.credit_work(report, in_flight, tokens, credit_requests);
                             let owed = self.owed_work(report, work, active_kv);
                             self.wait_of(report, owed, self.decode_drain_rate(report))
                         }

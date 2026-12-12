@@ -55,6 +55,8 @@ fn candidate_row() -> Candidate {
         key: 25,
         engine: 27,
         pinned_attn_dp_width: 0,
+        load_fresher_active_kv_tokens: 0,
+        load_newest_delta_micros: 0,
     }
 }
 

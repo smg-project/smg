@@ -592,3 +592,171 @@ fn a_report_of_two_ranks_is_as_old_as_its_oldest_rank() {
         );
     }
 }
+
+/// On a 2-rank decode worker, preserving the oldest rank's timestamp in
+/// `load_sampled_at_micros` keeps freshness conservative while reconciling
+/// decode dispatch credit across both heartbeat orders:
+/// - Order A (destination rank reports 45k before idle sibling): credit for
+///   that 45k prompt is not double-counted (worker scores 45k, beating an
+///   equally wide 60k peer), while a newer dispatch after the destination
+///   rank's heartbeat is still counted.
+/// - Order B (idle sibling reports first while destination rank is still at
+///   the older sample): full 45k credit is retained (losing to a 30k peer and
+///   beating a 60k peer).
+/// - Order B with a busy sibling (sibling already held 30k and heartbeats
+///   unchanged while destination rank is still stale): full 45k credit stays
+///   on top of the sibling's 30k (75k, losing to a 60k peer).
+#[test]
+fn multi_rank_decode_credit_reconciles_both_heartbeat_orders() {
+    use smg_worker::{
+        identity::builder::BasicWorkerBuilder,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType},
+    };
+
+    use crate::{
+        engine::{framework::Scorer, view::RequestFacts},
+        policies::least_load::LeastLoad,
+        stages::{pickers::target_of, Lifecycle},
+        tracking::{Lease, Side},
+    };
+
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let decode_worker = |addr: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            <BasicWorkerBuilder>::new(addr)
+                .worker_type(WorkerType::Decode)
+                .build(),
+        )
+    };
+    let w0 = decode_worker("http://decode-0:8000");
+    let w1 = decode_worker("http://decode-1:8000");
+    let workers = vec![Arc::clone(&w0), Arc::clone(&w1)];
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+
+    let rank_snap = |dp_rank: i32, running: i32, active_kv: i32, at: Instant| {
+        let cap = 200_000;
+        SchedulerLoadSnapshot {
+            dp_rank,
+            num_running_reqs: running,
+            num_used_tokens: active_kv,
+            max_total_num_tokens: cap,
+            token_usage: f64::from(active_kv) / f64::from(cap),
+            sampled_at: Some(at),
+            ..Default::default()
+        }
+    };
+    let two_rank = |r0: (i32, i32, Instant), r1: (i32, i32, Instant)| {
+        let newest = r0.2.max(r1.2);
+        let mut resp = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                rank_snap(0, r0.0, r0.1, r0.2),
+                rank_snap(1, r1.0, r1.1, r1.2),
+            ],
+            ..Default::default()
+        };
+        resp.sampled_at = Some(newest);
+        resp
+    };
+
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(10);
+    let t2 = t0 + Duration::from_millis(50);
+    let t3 = t0 + Duration::from_millis(60);
+    let t4 = t0 + Duration::from_millis(70);
+
+    let dispatch = |scorer: &LeastLoad, row: &Candidate, at: Instant, tokens: u32| {
+        let lease = Lease {
+            issued_micros: clock.micros(at),
+            tokens,
+            ..Lease::default()
+        };
+        scorer.on_dispatched(&lease, &target_of(row), Side::Decode, 0);
+    };
+    let score_pair = |scorer: &LeastLoad, rows: &[Candidate], now: Instant| -> (f32, f32) {
+        let facts = RequestFacts {
+            now_micros: clock.micros(now),
+            ..RequestFacts::default()
+        };
+        let mut out = [0.0f32; 2];
+        scorer.score(&facts, rows, &[0, 1], &mut out);
+        (out[0], out[1])
+    };
+
+    // Order A: destination rank 0 reports 45k at t2; idle sibling rank 1 stays
+    // at t0. Dispatch of 45k was recorded at t1 (t0 < t1 < t2).
+    let scorer_a = LeastLoad::new(1.0, 1024, 1000.0);
+    w0.increment_load();
+    let loads_a = LoadSnapshot::from_loads_for_test(vec![
+        (w0.url().to_string(), two_rank((1, 45_000, t2), (0, 0, t0))),
+        (w1.url().to_string(), two_rank((1, 60_000, t2), (0, 0, t2))),
+    ]);
+    let mut rows = Vec::new();
+    let live_a = Live::at(spec.engine(), &clock, t3, Some(&loads_a), None);
+    let (written_a, _) = pool.write(&workers, &live_a, &mut rows);
+    dispatch(&scorer_a, &written_a[0], t1, 45_000);
+    // Oldest-rank freshness is preserved in load_sampled_at_micros.
+    assert_eq!(written_a[0].load_sampled_at_micros, clock.micros(t0));
+    let cutoff_stale = LoadReportCutoff::new(clock.micros(t3), 30);
+    assert!(
+        cutoff_stale.load(&written_a[0]).is_none(),
+        "oldest rank (60ms ago) must fail 30ms freshness cutoff"
+    );
+    let (s0_a, s1_a) = score_pair(&scorer_a, written_a, t3);
+    assert!(
+        s0_a > s1_a,
+        "Order A must not double-count 45k prompt against 60k peer (higher score wins): w0={s0_a} w1={s1_a}"
+    );
+
+    // A second 30k dispatch at t3 (> t2, after destination rank reported) must
+    // NOT be deducted: w0 owes 45k + 30k = 75k > w1's 60k.
+    w0.increment_load();
+    let live_a2 = Live::at(spec.engine(), &clock, t4, Some(&loads_a), None);
+    let (written_a2, _) = pool.write(&workers, &live_a2, &mut rows);
+    dispatch(&scorer_a, &written_a2[0], t3, 30_000);
+    let (s0_a2, s1_a2) = score_pair(&scorer_a, written_a2, t4);
+    assert!(
+        s0_a2 < s1_a2,
+        "post-heartbeat 30k dispatch must remain counted (75k > 60k, lower score loses): w0={s0_a2} w1={s1_a2}"
+    );
+    w0.decrement_load();
+    w0.decrement_load();
+
+    // Order B: idle sibling rank 1 reports 0 at t2; destination rank 0 stays
+    // at t0 (still 0). Full 45k credit must be preserved: w0 (45k) loses to a
+    // 30k peer and beats a 60k peer.
+    let scorer_b = LeastLoad::new(1.0, 1024, 1000.0);
+    w0.increment_load();
+    let loads_b_vs_30k = LoadSnapshot::from_loads_for_test(vec![
+        (w0.url().to_string(), two_rank((0, 0, t0), (0, 0, t2))),
+        (w1.url().to_string(), two_rank((1, 30_000, t2), (0, 0, t2))),
+    ]);
+    let live_b = Live::at(spec.engine(), &clock, t3, Some(&loads_b_vs_30k), None);
+    let (written_b, _) = pool.write(&workers, &live_b, &mut rows);
+    dispatch(&scorer_b, &written_b[0], t1, 45_000);
+    assert_eq!(written_b[0].load_sampled_at_micros, clock.micros(t0));
+    let (s0_b, s1_b) = score_pair(&scorer_b, written_b, t3);
+    assert!(
+        s0_b < s1_b,
+        "Order B must retain full 45k credit when idle sibling reports first (45k loses to 30k): w0={s0_b} w1={s1_b}"
+    );
+
+    // Order B with busy sibling: rank 1 already held 30k (running=1) and
+    // heartbeats unchanged at t2 while destination rank 0 is still at t0 (0);
+    // with 2 in-flight requests, w0 owes 30k + 45k = 75k > w1's 60k.
+    w0.increment_load();
+    let loads_b_busy = LoadSnapshot::from_loads_for_test(vec![
+        (w0.url().to_string(), two_rank((0, 0, t0), (1, 30_000, t2))),
+        (w1.url().to_string(), two_rank((1, 60_000, t2), (0, 0, t2))),
+    ]);
+    let live_b_busy = Live::at(spec.engine(), &clock, t3, Some(&loads_b_busy), None);
+    let (written_b_busy, _) = pool.write(&workers, &live_b_busy, &mut rows);
+    let (s0_bb, s1_bb) = score_pair(&scorer_b, written_b_busy, t3);
+    assert!(
+        s0_bb < s1_bb,
+        "Order B with busy sibling must retain 45k credit on top of 30k (75k loses to 60k): w0={s0_bb} w1={s1_bb}"
+    );
+    w0.decrement_load();
+    w0.decrement_load();
+}

@@ -1016,6 +1016,10 @@ pub(crate) struct UnlimitedPass<'a> {
 /// between the reads it may differ by that send.
 pub(crate) trait ReportedSends {
     fn reported(&self, row: &Candidate) -> SentCredit;
+
+    /// Held dispatches made at or before `through_micros` (under this pass's
+    /// delay and cutoff) without releasing them from the tally.
+    fn peek_up_to(&self, row: &Candidate, through_micros: u64) -> SentCredit;
 }
 
 impl DispatchCreditPass<'_> {
@@ -1059,6 +1063,15 @@ impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
             .get(&(row.id, row.dp_rank))
             .map_or_else(SentCredit::default, |since| {
                 since.sent_through((self.through)(row.load_sampled_at_micros))
+            })
+    }
+
+    #[inline(never)]
+    fn peek_up_to(&self, row: &Candidate, through_micros: u64) -> SentCredit {
+        self.ranks
+            .get(&(row.id, row.dp_rank))
+            .map_or_else(SentCredit::default, |since| {
+                since.peek_up_to((self.through)(through_micros))
             })
     }
 }

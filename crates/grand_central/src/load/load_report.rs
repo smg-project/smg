@@ -78,6 +78,17 @@ pub fn load_row(
     )
 }
 
+/// Outcome of [`sampled_row_with_options`]: the summed row at rest, the oldest
+/// and newest rank sample instants in the sum, and active KV tokens reported
+/// by ranks sampled strictly after `oldest` (`0` when all ranks share one
+/// sample instant or when active KV counting is inactive).
+pub(crate) struct SampledLoadRow {
+    pub(crate) row: LoadRow,
+    pub(crate) oldest: Instant,
+    pub(crate) newest: Instant,
+    pub(crate) fresher_active_kv_tokens: u32,
+}
+
 /// [`load_row`] with per-worker [`LoadRowOptions`] controlling active-KV
 /// opt-out and attention-DP replica scaling.
 pub(crate) fn load_row_with_options(
@@ -88,22 +99,25 @@ pub(crate) fn load_row_with_options(
     sampled_at: Instant,
     source: SignalSource,
 ) -> LoadRow {
-    let (mut row, oldest) = sampled_row_with_options(report, role, options, sampled_at, source);
-    let age = now.saturating_duration_since(oldest).as_millis();
+    let sampled = sampled_row_with_options(report, role, options, sampled_at, source);
+    let mut row = sampled.row;
+    let age = now.saturating_duration_since(sampled.oldest).as_millis();
     row.report_age_ms = u32::try_from(age).unwrap_or(u32::MAX);
     row
 }
 
-/// The summed row with age zero and the oldest sample in the sum.
-/// A decision sets the age later on its own clock.
+/// The summed row with age zero, the oldest and newest rank samples in the
+/// sum, and active KV tokens reported by ranks fresher than `oldest`. A
+/// decision sets the age later on its own clock.
 pub(crate) fn sampled_row_with_options(
     report: &WorkerLoadResponse,
     role: Role,
     options: LoadRowOptions,
     sampled_at: Instant,
     source: SignalSource,
-) -> (LoadRow, Instant) {
+) -> SampledLoadRow {
     let mut oldest = None;
+    let mut newest = None;
     let mut running: i64 = 0;
     let mut queued: i64 = 0;
     let mut uncached: i64 = 0;
@@ -123,6 +137,7 @@ pub(crate) fn sampled_row_with_options(
     for rank in &report.loads {
         let own = rank.sampled_at.unwrap_or(sampled_at);
         oldest = Some(own.min(oldest.unwrap_or(own)));
+        newest = Some(own.max(newest.unwrap_or(own)));
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
         uncached += i64::from(rank.num_waiting_uncached_tokens);
@@ -148,6 +163,15 @@ pub(crate) fn sampled_row_with_options(
     if role == Role::Prefill {
         live_rate = prefill_rate.unwrap_or(0.0);
     }
+    let oldest = oldest.unwrap_or(sampled_at);
+    let newest = newest.unwrap_or(sampled_at);
+    let fresher_active_kv_tokens = if active_kv_tokens.is_some() && oldest < newest {
+        report
+            .sum_active_kv_tokens_where(|rank| rank.sampled_at.unwrap_or(sampled_at) > oldest)
+            .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX))
+    } else {
+        0
+    };
     let ranks = report.loads.len().max(1) as f64;
     let row = LoadRow {
         running: narrow(running),
@@ -176,7 +200,12 @@ pub(crate) fn sampled_row_with_options(
         source,
         max_running: narrow(max_running),
     };
-    (row, oldest.unwrap_or(sampled_at))
+    SampledLoadRow {
+        row,
+        oldest,
+        newest,
+        fresher_active_kv_tokens,
+    }
 }
 
 /// A summed engine count as the row's field: negative reads as none, and a
