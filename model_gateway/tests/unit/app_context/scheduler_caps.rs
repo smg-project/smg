@@ -56,3 +56,29 @@ fn an_edit_is_checked_with_the_caps_the_start_read() {
     let (document, _) = checked.expect("the printed spec").expect("a spec in force");
     assert_eq!(document.tenants["auth:acme"].max_priority, Some(-100));
 }
+
+/// A spec this configuration printed is taken back at the start, though the
+/// scheduler's file holds a tenant key that no request can reach.
+#[test]
+fn a_printed_spec_is_taken_back_beside_a_key_no_request_reaches() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let file = dir.path().join("priority-scheduler.yaml");
+    let text = "tenant_policies:\n  \"header:team\":\n    max_class: bulk\n";
+    std::fs::write(&file, text).expect("the file's text");
+    let config = RouterConfig {
+        grand_central: true,
+        policy: PolicyConfig::RoundRobin,
+        priority_scheduler_config: Some(file.display().to_string()),
+        priority_scheduler_default_max_class: "interactive".to_owned(),
+        ..RouterConfig::default()
+    };
+    let printed = config.policy_document().expect("the printed spec");
+    assert_eq!(printed.tenants["*"].max_priority, Some(100));
+    let supplied = RouterConfig {
+        policy_spec: Some(printed),
+        ..config
+    };
+    let (policy, _, _) = AppContextBuilder::spec_checked(&supplied, None).expect("the start");
+    let (document, _) = policy.expect("a spec in force");
+    assert_eq!(document.tenants["*"].max_priority, Some(100));
+}

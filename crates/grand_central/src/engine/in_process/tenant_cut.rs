@@ -9,7 +9,7 @@
 //! made in two steps.
 //!
 //! **The band it asks** is read where a request's facts are stated of its
-//! headers ([`stated_band`](super::request::stated_band)): the header's
+//! headers ([`PlaceRequest::stated_band`]): the header's
 //! value through the table, else the number its host states, else its
 //! tenant's own priority, else the table's default. A request that the
 //! engine makes of a caller's request
@@ -69,11 +69,7 @@
 
 use std::{cell::Cell, sync::atomic::Ordering};
 
-use super::{
-    hold::Asker,
-    request::{made_band, PlaceRequest},
-    Loaded,
-};
+use super::{hold::Asker, request::PlaceRequest, Loaded};
 use crate::engine::{decision_engine::Request, view::Identity};
 
 /// The band that a call made of a request, standing in the request's own
@@ -104,7 +100,7 @@ impl Loaded<'_, '_> {
     /// Makes the band of `request` for the call under way, under a
     /// document that states a priority or reads one: the band it asks,
     /// cut to its tenant's cap, by one read of the table's header and one
-    /// lookup of the tenant ([`made_band`]). The band is written into the
+    /// lookup of the tenant ([`PlaceRequest::made_band`]). The band is written into the
     /// request's own cell (`PlaceRequest::made`), where every reader of
     /// the call finds it: no copy of the request is made. The answer
     /// takes the band back out where it drops, at the call's end, so a
@@ -136,7 +132,7 @@ impl Loaded<'_, '_> {
     ) -> MadeBand<'r> {
         let first =
             first && request.attempt == 0 && !request.asked_again && request.ticket.is_none();
-        let (asked, band) = made_band(&self.document.spec, request);
+        let (asked, band) = request.made_band(&self.document.spec);
         if first && band < asked {
             self.object.band_cuts.fetch_add(1, Ordering::Relaxed);
         }

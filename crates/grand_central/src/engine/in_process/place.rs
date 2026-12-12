@@ -139,7 +139,7 @@ use super::{
     document::SingleFirst,
     encode::{splits, EncodeLists},
     made::{leads_a_prompt, ready, Made, Sent, Stated},
-    request::{matched_of, plain_of, shown, stated_band, ByKeptName, PlaceRequest, Ticket},
+    request::{matched_of, plain_of, shown, ByKeptName, PlaceRequest, Ticket},
     sheds::Owed,
     unplaced::{GivenUp, Turn, Unplaced},
     InProcess, Loaded, WorkerLists,
@@ -229,7 +229,7 @@ impl<'a> Made<'_, 'a> {
                 .map_or_else(|| Identity::hashed(request.tenant_hash), Identity::plain),
             // The band the request asks, by the document's table: its cut
             // to the tenant's cap follows where the request is decided.
-            priority: stated_band(spec, request),
+            priority: request.stated_band(spec),
             streaming: request.streaming,
             max_output_tokens: request.max_output_tokens,
             // A key that leaves in the clear is the one the placement names,

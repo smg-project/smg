@@ -44,8 +44,9 @@ use super::{
 use crate::{
     app_context::effective_max_concurrent_requests,
     middleware::scheduler::{
-        settings_from_config, state::settings_for_runtime, Class, SchedulerConfigError,
-        SchedulerSettings,
+        settings_from_config,
+        state::{settings_for_runtime, settings_skipping_unreachable_keys},
+        Class, SchedulerConfigError, SchedulerSettings,
     },
     policies::cost::DEFAULT_POLICY as DEFAULT_SELECTION_POLICY,
     tenant::{is_canonical_serving_tenant_key, is_header_tenant_key},
@@ -166,8 +167,9 @@ impl RouterConfig {
     /// settings' own: it then takes no cap.
     pub(crate) fn scheduler_caps(&self) -> Option<SchedulerSettings> {
         if self.policy_spec.is_some() {
-            // Only the comparison with a printed spec uses these settings.
-            return settings_from_config(self).ok();
+            // Only the comparison with a printed spec uses these settings:
+            // they are read as the spec built from the routing settings reads them.
+            return settings_skipping_unreachable_keys(self).ok();
         }
         match settings_for_runtime(self) {
             Ok(settings) => Some(settings),

@@ -1438,8 +1438,53 @@ impl Engine {
     /// The table that [`Self::bound_tenants`] took, under a document that
     /// states a priority or reads one.
     #[inline]
-    pub(crate) fn tenant_bands(&self) -> Option<&TenantBands> {
+    fn tenant_bands(&self) -> Option<&TenantBands> {
         self.tenant_bands.as_deref()
+    }
+
+    /// The band a request asks and the band it is decided in
+    /// ([`TenantBands::asked_and_cut`]), by one read of the table's header
+    /// among `headers`: `stated` twice under a document with no table.
+    #[inline]
+    pub(crate) fn asked_and_cut_band<'a>(
+        &self,
+        tenant: Identity<'_>,
+        stated: i32,
+        headers: &impl SourceRead<'a>,
+    ) -> (i32, i32) {
+        let Some(bands) = self.tenant_bands() else {
+            return (stated, stated);
+        };
+        bands.asked_and_cut(tenant, stated, bands.stated_by(headers))
+    }
+
+    /// The band a request asks ([`TenantBands::asked`]), by one read of the
+    /// table's header among `headers`: `stated` under a document with no table.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn asked_band<'a>(
+        &self,
+        tenant: Identity<'_>,
+        stated: i32,
+        headers: &impl SourceRead<'a>,
+    ) -> i32 {
+        self.tenant_bands().map_or(stated, |bands| {
+            bands.asked(tenant, stated, bands.stated_by(headers))
+        })
+    }
+
+    /// The lowest cap of the table ([`TenantBands::least_cap`]), the
+    /// highest band under a document with no table.
+    pub(crate) fn least_cap(&self) -> i32 {
+        self.tenant_bands().map_or(i32::MAX, TenantBands::least_cap)
+    }
+
+    /// The values of `view.priority` that no request can claim
+    /// ([`TenantBands::unclaimed`]): none under a document with no table.
+    pub(crate) fn unclaimed_priorities(&self) -> impl Iterator<Item = (&str, i32)> {
+        self.tenant_bands()
+            .into_iter()
+            .flat_map(TenantBands::unclaimed)
     }
 
     /// The band that a request of `tenant` is decided in where it asks

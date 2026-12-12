@@ -34,7 +34,7 @@ use crate::{
         decision::LimitAmount,
         decision_engine::{Plain, TextKey, TokenKey},
         demands::Demands,
-        framework::{EncodeItems, TenantBands},
+        framework::EncodeItems,
         prompt_hashes::{prompt_bytes_of, prompt_tokens_of, HashSeeds},
         view::{Header, Identity, MediaCounts, Phase, RequestFacts, WireModes, WorkerId},
     },
@@ -986,53 +986,43 @@ pub(super) fn tenant_of<'a>(request: &PlaceRequest<'a>) -> Identity<'a> {
     request.tenant.map_or_else(hashed, Identity::plain)
 }
 
-/// The band that facts made of `request` state under `spec`. Under a
-/// document that holds no table of priorities it is the request's own
-/// number. Under one that holds a table it is the band that the call
-/// under way made of the request ([`PlaceRequest::made`]). For a request
-/// whose band no call made it is the band the request asks by the table
-/// (`TenantBands::asked`), ahead of the cut to its tenant's cap: a frame
-/// that asks a controller states that one.
-///
-/// Every statement of a request's facts that a decision, a binding's match
-/// or a frame may read takes its band here, so each of them reads the one
-/// band whatever road the request came by. One test of the document's
-/// word under a document that holds no table: the read stands out of
-/// line.
-#[inline(always)]
-pub(super) fn stated_band(spec: &AppliedSpec, request: &PlaceRequest<'_>) -> i32 {
-    match spec.engine().tenant_bands() {
-        None => request.priority,
-        Some(bands) => match request.made.get() {
+impl PlaceRequest<'_> {
+    /// The band that facts made of this request state under `spec`. Under a
+    /// document that holds no table of priorities it is the request's own
+    /// number. Under one that holds a table it is the band that the call
+    /// under way made of the request ([`PlaceRequest::made`]). For a request
+    /// whose band no call made it is the band the request asks by the table
+    /// (`TenantBands::asked`), ahead of the cut to its tenant's cap: a frame
+    /// that asks a controller states that one.
+    ///
+    /// Every statement of a request's facts that a decision, a binding's match
+    /// or a frame may read takes its band here, so each of them reads the one
+    /// band whatever road the request came by. One test of the document's
+    /// word under a document that holds no table: the read stands out of
+    /// line.
+    #[inline(always)]
+    pub(super) fn stated_band(&self, spec: &AppliedSpec) -> i32 {
+        let engine = spec.engine();
+        if !engine.cuts_bands() {
+            return self.priority;
+        }
+        match self.made.get() {
             Some(band) => band,
-            None => asked_band(bands, request),
-        },
+            None => engine.asked_band(tenant_of(self), self.priority, &self.headers),
+        }
     }
-}
 
-/// The band that `request` asks by `bands` ([`stated_band`]): one read of
-/// the table's header among the request's headers, by its name. Out of
-/// line and cold: a request under a document with no table runs none of
-/// it.
-#[cold]
-#[inline(never)]
-pub(super) fn asked_band(bands: &TenantBands, request: &PlaceRequest<'_>) -> i32 {
-    let header = bands.stated_by(&request.headers);
-    bands.asked(tenant_of(request), request.priority, header)
-}
-
-/// The band that `request` asks under `spec` ([`stated_band`]) and the band
-/// it is decided in, by one read of the table's header and one lookup of
-/// its tenant: what a call writes into the request it takes
-/// (`Loaded::make_band`). Its caller asks for a request whose band no
-/// call made. In line there: that call stands out of line and cold.
-#[inline]
-pub(super) fn made_band(spec: &AppliedSpec, request: &PlaceRequest<'_>) -> (i32, i32) {
-    let Some(bands) = spec.engine().tenant_bands() else {
-        return (request.priority, request.priority);
-    };
-    let header = bands.stated_by(&request.headers);
-    bands.asked_and_cut(tenant_of(request), request.priority, header)
+    /// The band this request asks under `spec` ([`Self::stated_band`]) and the band
+    /// it is decided in, by one read of the table's header and one lookup of
+    /// its tenant: what a call writes into the request it takes
+    /// (`Loaded::make_band`). Its caller asks for a request whose band no
+    /// call made. In line there: that call stands out of line and cold.
+    #[inline]
+    pub(super) fn made_band(&self, spec: &AppliedSpec) -> (i32, i32) {
+        let tenant = tenant_of(self);
+        spec.engine()
+            .asked_and_cut_band(tenant, self.priority, &self.headers)
+    }
 }
 
 /// What a binding's match reads of `request` but for the headers a view
@@ -1056,7 +1046,7 @@ pub(super) fn made_band(spec: &AppliedSpec, request: &PlaceRequest<'_>) -> (i32,
 /// its number as it stands ([`PlaceRequest::band`]). Under a document
 /// that states a priority or reads one, a statement of a request whose
 /// band no call made writes the band it asks over this one
-/// ([`stated_band`]). A binding's match cuts the band it reads of any
+/// ([`PlaceRequest::stated_band`]). A binding's match cuts the band it reads of any
 /// facts, these too (`ByModel::walked`).
 ///
 /// [`RequestMaker::make`]: crate::engine::decision_engine::RequestMaker::make

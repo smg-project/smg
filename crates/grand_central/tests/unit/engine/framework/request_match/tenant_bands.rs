@@ -58,7 +58,7 @@ fn an_engine_holds_the_table_under_a_document_that_states_a_priority_or_reads_on
     let admitted = r#"{"apiVersion":"smg.policy/v1",
         "profiles":{"turns":{"filter":["healthy"],"pick":"random"}},
         "admissions":{"batch":{
-            "load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":2}],
+            "load_limits":{"single":[{"limit":2,"metrics":[{"name":"sent.requests"}]}]},
             "scheduler":{"retry_after_s":{"min":1,"max":2},
                 "queues":[{"priority":-1,"size":8,"timeout_ms":1000}]}}},
         "bindings":[{"match":{"model":"*"},"profile":"turns","admission":"batch"}]}"#;

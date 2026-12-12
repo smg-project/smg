@@ -536,7 +536,6 @@ fn a_binding_takes_the_requests_whose_priority_lies_in_its_bounds() {
 /// size among them. A canary that names its requests by their tenants
 /// reads the tenant as a match by it does, and a canary by a share reads
 /// neither.
-#[cfg(feature = "in-process")]
 #[test]
 fn the_engine_says_which_facts_of_a_caller_a_binding_asks() {
     for (bindings, asks) in [
@@ -570,6 +569,10 @@ fn the_engine_says_which_facts_of_a_caller_a_binding_asks() {
             (true, true),
         ),
     ] {
+        // A build without `in-process` refuses a match by priority.
+        if !cfg!(feature = "in-process") && bindings.contains("priority") {
+            continue;
+        }
         let engine = engine_stating(bindings);
         assert_eq!(engine.asks_of_callers(), asks, "{bindings}");
     }

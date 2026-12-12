@@ -408,11 +408,9 @@ impl InForce {
     /// (`TenantBands::unclaimed`), so a request carrying it is cut to its tenant's cap. A
     /// document with no table says nothing.
     fn warn_of_unclaimed_priorities(spec: &AppliedSpec) {
-        let Some(bands) = spec.engine().tenant_bands() else {
-            return;
-        };
-        let unclaimed: Vec<String> = bands
-            .unclaimed()
+        let unclaimed: Vec<String> = spec
+            .engine()
+            .unclaimed_priorities()
             .map(|(value, at)| format!("{value} ({at})"))
             .collect();
         if unclaimed.is_empty() {
@@ -515,8 +513,7 @@ impl InForce {
         let engine = spec.engine();
         let held_bands = engine.admitted().and_then(|admitted| admitted.held_bands());
         let cuts_bands = engine.cuts_bands();
-        let bands = engine.tenant_bands();
-        let least_cap = bands.map_or(i32::MAX, |bands| bands.least_cap());
+        let least_cap = engine.least_cap();
         let on = engine.admitted();
         let settles = on.is_some_and(|on| on.trues_up());
         let lists = on.is_some_and(|on| on.puts_out());

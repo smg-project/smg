@@ -296,8 +296,7 @@ mod labelled;
 mod pair;
 #[path = "in_process/place.rs"]
 mod place;
-#[path = "in_process/priority.rs"]
-mod priority;
+use place::priority;
 #[path = "in_process/ruled.rs"]
 mod ruled;
 #[path = "in_process/signals.rs"]
