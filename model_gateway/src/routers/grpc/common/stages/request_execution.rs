@@ -458,6 +458,7 @@ pub(crate) fn execute_plan<'a>(
                             req,
                             clients,
                             workers,
+                            workers.take_count(),
                             ledger,
                             dispatched_at.into_std(),
                             &CacheSessionHeaders::new(ctx.headers.as_ref()),
@@ -1625,7 +1626,7 @@ pub(super) async fn execute_batch_dispatch(
     let (prefill_guards, count): (Vec<Option<PrefillLoadGuard>>, _) = match kind {
         ExecutionPlanKind::Single => (
             requests.iter().map(|_| None).collect(),
-            CountAtSend::default(),
+            workers.take_count(),
         ),
         ExecutionPlanKind::PrefillDecode | ExecutionPlanKind::EncodePrefillDecode => {
             // The load is asked where it lies: one that is moved into a
@@ -1665,6 +1666,7 @@ pub(super) async fn execute_batch_dispatch(
                             request,
                             &mut clients,
                             workers,
+                            count,
                             ledger,
                             dispatched_at,
                             session_headers,
@@ -1860,6 +1862,7 @@ pub(super) async fn execute_single(
     mut proto_request: ProtoGenerateRequest,
     clients: &mut ClientSelection,
     workers: &WorkerSelection,
+    count: CountAtSend,
     ledger: &AttemptLedger,
     dispatched_at: Instant,
     session_headers: &CacheSessionHeaders<'_>,
@@ -1879,7 +1882,6 @@ pub(super) async fn execute_single(
     // The call's future is boxed, as the disaggregated sides' are: it is the
     // large part of the dispatch, and inlined in the pipeline's future it
     // put that future over the size bound.
-    let count = workers.take_count();
     let result = dispatch_single_booked(
         Box::pin(client.generate_with_cache_session(proto_request, Some(session_headers), count)),
         worker,

@@ -2299,6 +2299,28 @@ mod tests {
         assert_eq!(sends, 1, "the refused request handed the engine no frame");
     }
 
+    /// A request the client refuses for an id already in flight hears of no send.
+    #[tokio::test]
+    async fn a_second_request_of_an_id_in_flight_is_told_of_no_send() {
+        let (client, _engine, _dir) = connected_pair(RuntimeType::Sglang).await;
+        let request = || sglang_proto::GenerateRequest {
+            request_id: "r".into(),
+            tokenized: Some(sglang_proto::TokenizedInput {
+                input_ids: vec![1, 2],
+                original_text: String::new(),
+            }),
+            ..Default::default()
+        };
+        let mut sends = 0;
+        let mut told = || sends += 1;
+        let first = client.generate_sglang_at_send(request(), &mut told).await;
+        let first = first.expect("the first request goes out");
+        let second = client.generate_sglang_at_send(request(), &mut told).await;
+        assert!(second.is_err(), "the client refuses an id in flight");
+        drop(first);
+        assert_eq!(sends, 1, "only the first request handed the engine a frame");
+    }
+
     /// End-to-end over ipc:// for an SGLang backend: the adapter frames the
     /// scheduler's own `TokenizedGenerateReqInput`, and maps slim batches
     /// back to vLLM-proto responses, matched stop included.

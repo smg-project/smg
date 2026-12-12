@@ -223,6 +223,7 @@ async fn a_single_request_counts_at_its_call_and_not_at_its_guards() {
             vllm_request(1),
             &mut clients,
             &single.workers,
+            single.workers.take_count(),
             &AttemptLedger::default(),
             Instant::now(),
             &CacheSessionHeaders::new(None),
@@ -287,6 +288,7 @@ async fn a_zmq_request_refused_ahead_of_the_adapter_counts_nothing() {
         ProtoGenerateRequest::Trtllm(Box::new(request)),
         &mut clients,
         &single.workers,
+        single.workers.take_count(),
         &AttemptLedger::default(),
         Instant::now(),
         &CacheSessionHeaders::new(None),
@@ -325,6 +327,7 @@ async fn a_zmq_request_counts_at_the_adapters_send_and_not_at_its_refusal() {
             sglang_request(selected),
             &mut clients,
             &single.workers,
+            single.workers.take_count(),
             &AttemptLedger::default(),
             Instant::now(),
             &CacheSessionHeaders::new(None),
@@ -493,6 +496,32 @@ async fn a_batch_counts_once_at_its_first_sub_requests_call() {
         );
         pair.keeper.stop().await;
     }
+    engine.abort();
+}
+
+/// A batch of single requests counts once, its sub-requests sharing the
+/// placement's count.
+#[tokio::test]
+async fn a_batch_of_single_requests_counts_once() {
+    let (client, engine) = mock_backend_client("test-model").await;
+    let single = Single::placed().await;
+    let clients = ClientSelection::Single { client };
+    let sent = execute_batch_dispatch(
+        ExecutionPlanKind::Single,
+        vec![vllm_request(1), vllm_request(1)],
+        &clients,
+        &single.workers,
+        "test-model",
+        None,
+        &AttemptLedger::default(),
+        Instant::now(),
+        &CacheSessionHeaders::new(None),
+        &mut None,
+        false,
+    )
+    .await;
+    assert_eq!(counted(&single.stage), 1, "{}", sent.is_ok());
+    single.keeper.stop().await;
     engine.abort();
 }
 

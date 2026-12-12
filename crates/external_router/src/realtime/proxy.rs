@@ -32,10 +32,30 @@ struct EventTypeOnly<'a> {
 }
 
 /// Run a bidirectional WebSocket proxy between a client and upstream.
-/// `on_send` is called on the line that dials the upstream.
 ///
 /// Returns when either side closes or an error occurs.
 pub async fn run_ws_proxy(
+    client_ws: WebSocket,
+    upstream_url: &str,
+    auth_header: &str,
+    registry: Arc<RealtimeRegistry>,
+    session_id: String,
+    cancel_token: CancellationToken,
+) -> anyhow::Result<()> {
+    run_ws_proxy_on_send(
+        client_ws,
+        upstream_url,
+        auth_header,
+        registry,
+        session_id,
+        cancel_token,
+        || {},
+    )
+    .await
+}
+
+/// [`run_ws_proxy`] calling `on_send` on the line that dials the upstream.
+pub async fn run_ws_proxy_on_send(
     client_ws: WebSocket,
     upstream_url: &str,
     auth_header: &str,

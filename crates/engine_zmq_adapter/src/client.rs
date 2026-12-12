@@ -416,10 +416,9 @@ pub enum ZmqServerInfo {
     Trtllm(Box<trtllm_proto::GetServerInfoResponse>),
 }
 
-/// Run for a request's caller ahead of each frame the request hands the
-/// engine's client, past every refusal made here: a refused request never
-/// runs it.
-pub type AtSend<'a> = &'a mut (dyn FnMut() + Send);
+/// Run for a request's caller as the engine's client takes each of its
+/// frames: a request refused before that never runs it.
+pub use engine_zmq_client::AtSend;
 
 /// Direct ZMQ connection to a same-host engine (vLLM EngineCore or TokenSpeed),
 /// presented behind the vLLM gRPC client surface.
@@ -1287,9 +1286,8 @@ impl ZmqEngineClient {
             let prompt_tokens = u32::try_from(prompt_token_ids.len()).unwrap_or(u32::MAX);
             // Sub-streams submitted before a mid-loop failure are dropped with
             // the error, which auto-aborts their engine-side requests.
-            at_send();
             let stream = client
-                .submit_with_aux(request, aux_frames)
+                .submit_with_aux_at_send(request, aux_frames, &mut *at_send)
                 .await
                 .map_err(zmq_status)?;
             streams.push(VllmGenerateStream::new(
@@ -1504,13 +1502,20 @@ impl ZmqEngineClient {
                 }
                 _ => None,
             };
-            at_send();
             let stream = match session {
                 Some(
                     TokenSpeedCacheSession::Tag(id)
                     | TokenSpeedCacheSession::DemoteIdleChildren { id, .. },
-                ) => client.submit_with_cache_session(request, id).await,
-                None => client.submit(request).await,
+                ) => {
+                    client
+                        .submit_with_cache_session_at_send(request, id, &mut *at_send)
+                        .await
+                }
+                None => {
+                    client
+                        .submit_with_aux_at_send(request, Vec::new(), &mut *at_send)
+                        .await
+                }
             }
             .map_err(zmq_status)?;
             streams.push(TokenSpeedGenerateStream::new(stream, index as u32, usage));
@@ -1560,13 +1565,13 @@ impl ZmqEngineClient {
         let (payload, aux_frames) =
             encode_with_aux_frames(&request, add_request_capacity(0)).map_err(zmq_status)?;
         let residue = request.bootstrap_room.rem_euclid(encoders.len() as i64) as usize;
-        at_send();
         client
-            .send_typed(
+            .send_typed_at_send(
                 &encoders[residue],
                 TokenSpeedRequestType::Encode.to_frame(),
                 payload,
                 aux_frames,
+                at_send,
             )
             .await
             .map_err(zmq_status)
@@ -1767,8 +1772,13 @@ impl ZmqEngineClient {
                     Some((notice, outcome.sent))
                 }
             };
-            at_send();
-            let submitted = client.submit(SglangRequest::Generate(request)).await;
+            let submitted = client
+                .submit_with_aux_at_send(
+                    SglangRequest::Generate(request),
+                    Vec::new(),
+                    &mut *at_send,
+                )
+                .await;
             if let Some((notice, sent)) = dispatched {
                 // The rank first, then the dispatcher's release: a failure it
                 // reports from here on finds the rank that holds the request.

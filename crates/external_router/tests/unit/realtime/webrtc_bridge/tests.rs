@@ -360,7 +360,6 @@ async fn a_client_offer_with_no_sha256_fingerprint_fails_the_setup() {
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         None,
         "m",
-        || {},
     )
     .await
     else {

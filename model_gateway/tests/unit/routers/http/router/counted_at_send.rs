@@ -196,7 +196,12 @@ async fn a_request_its_transport_refuses_counts_nothing() {
         let url = answering_worker().await;
         let (router, keeper, _unserved) = under_no_session(under_a_stale_tls_policy(&url));
         let status = send(&router, path, "audio/wav").await;
-        assert_eq!(counted(&router), 0, "{path:?}: {status}");
+        assert_eq!(
+            status,
+            StatusCode::BAD_GATEWAY,
+            "{path:?}: the TLS check refuses it"
+        );
+        assert_eq!(counted(&router), 0, "{path:?}");
         keeper.stop().await;
     }
 }

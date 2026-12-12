@@ -182,7 +182,6 @@ impl WebRtcBridge {
     /// Create both peer connections, perform SDP exchange with upstream, and
     /// return `(bridge, client_sdp_answer)`. A client offer that names no
     /// `sha-256` fingerprint fails ahead of all of it.
-    /// `on_send` is called on the line that sends the offer upstream.
     ///
     /// The caller should then register the call, spawn `bridge.run()`, and
     /// return the SDP answer to the client.
@@ -191,6 +190,38 @@ impl WebRtcBridge {
         reason = "setup requires all connection parameters"
     )]
     pub async fn setup(
+        client_sdp_offer_str: &str,
+        upstream_url: &str,
+        auth_header: &str,
+        session_config: Option<serde_json::Value>,
+        call_id: String,
+        http_client: &reqwest::Client,
+        bind_addr: IpAddr,
+        stun_server: Option<SocketAddr>,
+        model: &str,
+    ) -> Result<(Self, String), BridgeSetupError> {
+        Self::setup_on_send(
+            client_sdp_offer_str,
+            upstream_url,
+            auth_header,
+            session_config,
+            call_id,
+            http_client,
+            bind_addr,
+            stun_server,
+            model,
+            || {},
+        )
+        .await
+    }
+
+    /// [`Self::setup`] calling `on_send` on the line that sends the offer
+    /// upstream.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "setup requires all connection parameters"
+    )]
+    pub async fn setup_on_send(
         client_sdp_offer_str: &str,
         upstream_url: &str,
         auth_header: &str,

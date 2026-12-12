@@ -122,7 +122,6 @@ async fn the_proxy_relays_an_error_event_sanitized_and_every_other_frame_as_it_c
                         registry,
                         "s".into(),
                         CancellationToken::new(),
-                        || {},
                     )
                     .await;
                 })
