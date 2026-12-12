@@ -217,6 +217,20 @@ impl Params {
         Ok(geometry)
     }
 
+    /// The patch grid of the canvas of `geometry`: its rows and columns of
+    /// patches.
+    fn patch_grid(self, geometry: Geometry) -> (usize, usize) {
+        (
+            geometry.target.0 / self.patch,
+            geometry.target.1 / self.patch,
+        )
+    }
+
+    /// The tokens of `patches` patches: one for each merged block.
+    fn tokens(self, patches: usize) -> usize {
+        patches / (self.merge * self.merge)
+    }
+
     fn geometry(
         self,
         frames: usize,
@@ -469,9 +483,8 @@ fn encode<F: RgbSource>(
         source_size.1 as usize,
         source_size.0 as usize,
     )?;
-    let (height, width) = geometry.target;
     let (content_h, content_w) = geometry.content;
-    let (grid_h, grid_w) = (height / params.patch, width / params.patch);
+    let (grid_h, grid_w) = params.patch_grid(geometry);
     let grid_t = frames.len().div_ceil(params.temporal);
     let count = product(&[grid_t, grid_h, grid_w], "GLM patch count")?;
     let features = product(
@@ -561,7 +574,7 @@ fn encode<F: RgbSource>(
         norm,
         grid: (grid_t, grid_h, grid_w),
         count,
-        tokens: count / (params.merge * params.merge),
+        tokens: params.tokens(count),
     })
 }
 
@@ -592,8 +605,8 @@ fn write_image_wire(
     writer: &WireWriter,
     band: &mut [u8],
 ) -> Result<(), TransformError> {
-    let patches = geometry.target.0 / params.patch * (geometry.target.1 / params.patch);
-    let tasks = execution::task_count(band.len(), patches, 32);
+    let (grid_h, grid_w) = params.patch_grid(geometry);
+    let tasks = execution::task_count(band.len(), grid_h * grid_w, 32);
     write_image_wire_in_bands(rgb, geometry, params, writer, band, tasks)
 }
 
@@ -607,8 +620,7 @@ fn write_image_wire_in_bands(
     band: &mut [u8],
     tasks: usize,
 ) -> Result<(), TransformError> {
-    let (height, width) = geometry.target;
-    let (grid_h, grid_w) = (height / params.patch, width / params.patch);
+    let (grid_h, grid_w) = params.patch_grid(geometry);
     let (block_rows, block_cols) = (grid_h / params.merge, grid_w / params.merge);
     let blocks = product(&[block_rows, block_cols], "GLM merged block count")?;
     let block_bytes = product(
@@ -979,17 +991,10 @@ impl Glm53FlashProcessor {
             rest = tail;
             let rgb = prepare(*image, geometry, self.pixels.filter, self.pixels.do_resize)?;
             write_image_wire(&rgb, geometry, params, writer, band)?;
-            let (grid_h, grid_w) = (
-                geometry.target.0 / params.patch,
-                geometry.target.1 / params.patch,
-            );
+            let (grid_h, grid_w) = params.patch_grid(geometry);
             let count = grid_h * grid_w;
             patches += count;
-            outputs.push(
-                (1, grid_h, grid_w),
-                count,
-                count / (params.merge * params.merge),
-            );
+            outputs.push((1, grid_h, grid_w), count, params.tokens(count));
         }
         debug_assert!(rest.is_empty(), "the image bands cover the wire");
         let features = 3 * params.temporal * params.patch * params.patch;
@@ -1129,10 +1134,8 @@ impl VisionPreProcessor for Glm53FlashProcessor {
     /// `do_resize: false`); the preprocessing error for a size it refuses.
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
         let (params, geometry) = self.image_geometry(width, height)?;
-        Ok(
-            geometry.target.0 / params.patch * (geometry.target.1 / params.patch)
-                / (params.merge * params.merge),
-        )
+        let (grid_h, grid_w) = params.patch_grid(geometry);
+        Ok(params.tokens(grid_h * grid_w))
     }
 
     fn model_name(&self) -> &'static str {
@@ -1451,7 +1454,8 @@ mod tests {
         let image = crate::test_support::lcg_rgb_image(173, 149, 11);
         let (params, geometry) = processor.image_geometry(173, 149).unwrap();
         let rgb = prepare(&image, geometry, processor.pixels.filter, true).unwrap();
-        let blocks = geometry.target.0 / 28 * (geometry.target.1 / 28);
+        let (grid_h, grid_w) = params.patch_grid(geometry);
+        let blocks = grid_h / params.merge * (grid_w / params.merge);
         let expected = processor
             .preprocess(&[&image])
             .unwrap()
