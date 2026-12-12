@@ -2,10 +2,6 @@
 
 use super::*;
 
-/// A ticket keeps the part it was issued for, and the pick of its turn puts
-/// that part on its worker, where the request states another size at its
-/// turn: an estimate at first, a count then. The send counts as its
-/// dispatch states it: the worker's load moves by the difference.
 #[tokio::test]
 async fn a_request_that_states_another_size_at_its_turn_counts_as_its_dispatch_states_it() {
     // Two workers, each overloaded at a hundred tokens.
@@ -59,4 +55,37 @@ async fn a_request_that_states_another_size_at_its_turn_counts_as_its_dispatch_s
         "the send counts the 180 that its dispatch states"
     );
     assert_eq!(stood(engine), (vec![vec![150.0, 180.0]], 0));
+}
+
+#[test]
+fn a_smaller_dispatch_wakes_the_next_ticket_before_the_next_sweep() {
+    let limits = json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }] });
+    let engine = hosted(&holding(stock("round_robin"), 1, limits, 2));
+    let members = PublishedList::new(pool(1));
+    let ids = [7_u32; 100];
+    let place = |tokens: usize, ticket: Option<Ticket>| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let lists = WorkerLists::Single(members.lent());
+        engine.place(&PlaceRequest {
+            prompt,
+            ..request(-100, 0, ticket, lists)
+        })
+    };
+    let full = place(100, None).expect("the worker has room");
+    let waiting = || match place(100, None) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        _ => panic!("the worker is full"),
+    };
+    let (first, second) = (waiting(), waiting());
+    drop(full);
+    let mut placed = place(30, Some(first)).expect("the first ticket has its turn");
+    assert_eq!(held(engine), (vec![100.0], 1));
+    assert!(!engine.tickets.turned_for(second.id, MODEL, FIRST));
+    placed.sent(Side::Single);
+    assert_eq!(held(engine), (vec![30.0], 0));
+    assert!(engine.tickets.turned_for(second.id, MODEL, FIRST));
+    engine.give_up(second, ReleaseReason::ClientGone);
 }

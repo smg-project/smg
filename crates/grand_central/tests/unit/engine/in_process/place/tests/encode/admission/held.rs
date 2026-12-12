@@ -89,13 +89,6 @@ fn request<'a>(
     }
 }
 
-/// An encode request books its part as its pair does, under its pair's
-/// lease. The prefills' part books on to the prefill's send: the load limit
-/// reads the same just ahead of that send and just behind it. The decode
-/// is issued with its prefill, so it is a send from that issue, and the
-/// decodes' part ends behind the decision. A request that finds each
-/// prefill at its limit takes a ticket and books none, with an item as
-/// with none. A request given up ends its prefill's part.
 #[test]
 fn an_encode_request_books_its_part_as_its_pair_does() {
     // Two prefills of two sends each, and two decodes of four.
@@ -158,12 +151,6 @@ fn an_encode_request_books_its_part_as_its_pair_does() {
     drop((first, fitted));
 }
 
-/// A held encode request waits on its ticket and is placed at its turn,
-/// with its item's encoder. Room opens where a placed request is given
-/// up: the upkeep's pass gives the ticket its turn, and a turn puts
-/// nothing on a worker. The request placed again with its ticket passes
-/// on that turn, its part stands on the prefill that it picks, and it is
-/// not counted a second time.
 #[tokio::test]
 async fn a_held_encode_request_is_placed_at_its_tickets_turn() {
     // One prefill of one send.
@@ -385,13 +372,6 @@ async fn an_empty_pool_of_the_encoders_gives_no_ticket_its_turn() {
     drop(placed);
 }
 
-/// A request with an item waits on a ticket, and its model's encoders all
-/// leave while it waits: their host lends an empty list from then on. The
-/// pool that emptied gives the ticket no turn. It waits on for its pair's
-/// load limit, and has its turn when a report opens that load limit. Its
-/// request is placed again with the ticket, and its decision sheds it: no
-/// encoder stands for its item. The turn ends with that answer: the
-/// prefill's room goes to the next request.
 #[tokio::test(start_paused = true)]
 async fn a_ticket_with_an_item_whose_encoders_left_waits_for_its_pairs_line() {
     // The prefills' load limit reads their reports beside this host's
@@ -469,11 +449,6 @@ async fn a_ticket_with_an_item_whose_encoders_left_waits_for_its_pairs_line() {
     task.abort();
 }
 
-/// An encoder with no room holds every request of its admission's bands,
-/// with an item as with none: one latch stands for all the load limits of a
-/// model. The encoder is overloaded while its report stands at its limit. A
-/// later report gives it room again, and the first ticket has its turn
-/// then: its request is placed with its item's encoder.
 #[tokio::test(start_paused = true)]
 async fn an_encoder_with_no_room_holds_a_request_with_an_item_and_one_with_none() {
     let engine = gated_by_encoders();

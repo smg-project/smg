@@ -1,8 +1,26 @@
 //! The measure of a turn of a band that says `best-fit`, and the sized look of `first-fit` and
-//! `best-fit`: each is set against the worker that offered the most room while a ticket waited.
+//! `best-fit`: a candidate must fit one worker in each pool.
 
 use super::*;
-use crate::engine::framework::admission::{booked::Measure, BandTerms};
+use crate::{
+    document::spec::QueueOrder,
+    engine::framework::admission::{booked::Measure, BandTerms},
+};
+
+pub(super) fn sizing(hold: Hold) -> Hold {
+    if !hold.entries.is_empty() {
+        return hold;
+    }
+    let entry = BandTerms {
+        bands: (i32::MIN, -1),
+        queue_order: QueueOrder::BestFit,
+        ..BandTerms::default()
+    };
+    Hold {
+        entries: BandEntries::of([entry]),
+        ..hold
+    }
+}
 
 /// A part of `tokens` tokens that states no tokens left to prefill.
 fn of(tokens: u32) -> Part {
@@ -13,8 +31,7 @@ fn of(tokens: u32) -> Part {
 }
 
 /// A room of `workers` workers under `hold`, with the load limits of `limits` in their order:
-/// each a metric and what a worker holds of it at the most. A ticket waits and the list was
-/// asked, so each worker's restate offered its room; each report states a queue of three.
+/// each a metric and what a worker holds of it at the most. Each report states a queue of three.
 fn limited(hold: Hold, limits: &'static [(CostTerm, f64)], workers: usize) -> Room {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rules = move |_: &mut Admitted| {
@@ -24,13 +41,13 @@ fn limited(hold: Hold, limits: &'static [(CostTerm, f64)], workers: usize) -> Ro
         };
         limits.iter().map(rule).collect()
     };
-    let room = room_holding(hold, rules, workers);
+    let room = room_holding(sizing(hold), rules, workers);
     room.load_limits.waits(true);
     restated(&room);
     room
 }
 
-/// Asks the room's list where none stands, and restates every worker: each offers its room.
+/// Restate each worker with three queued requests.
 fn restated(room: &Room) {
     let now = Instant::now();
     let queues: Vec<_> = (0..room.workers.len()).map(|worker| (worker, 3)).collect();
@@ -39,10 +56,6 @@ fn restated(room: &Room) {
 
 const TOKENS: &[(CostTerm, f64)] = &[(CostTerm::SentTokens, 1000.0)];
 
-/// The measure is the load limit under which the worker has the smallest share of its mark
-/// left, among those that size a request, and a tie goes to the first listed. A queue's load
-/// limit stands at three of four: the tightest of all, and no part adds to it, so it is never
-/// the measure.
 #[test]
 fn the_measure_is_the_tightest_load_limit_that_sizes_a_request() {
     let limits = &[
@@ -88,14 +101,12 @@ fn the_measure_is_the_tightest_load_limit_that_sizes_a_request() {
     assert_eq!(load_limits.measure(0), left);
 }
 
-/// A band reads its own mark: the worker's cap, less the reserves of the entries over the band.
-/// Here an entry reserves half, so a band under it has 300 of its 500 tokens left where a band
-/// of the entry has 800 of 1,000.
 #[test]
 fn the_measure_reads_the_bands_own_mark() {
     let entry = BandTerms {
         bands: (-10, -1),
         reserved_share: 0.5,
+        queue_order: QueueOrder::FirstFit,
         ..BandTerms::default()
     };
     let hold = Hold {
@@ -111,26 +122,15 @@ fn the_measure_reads_the_bands_own_mark() {
     assert_eq!(load_limits.measure(level).room, 300.0);
 }
 
-/// No worker is offered where no ticket waits, and where no list was asked: there is no
-/// measure, and the sized look sizes nothing. Neither is there one where no load limit sizes a
-/// request.
 #[test]
-fn no_worker_offered_and_no_load_limit_that_sizes_are_no_measure() {
+fn the_first_sized_look_uses_the_workers_current_room() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
-    let unwaited = room(vec![rule], 1);
+    let unwaited = room_holding(sizing(COUNT_ONLY), |_| vec![rule], 1);
     assert_eq!(unwaited.load_limits.measure(0), Measure::FULL, "unasked");
     restated(&unwaited);
-    assert_eq!(unwaited.load_limits.measure(0), Measure::NONE);
     assert!(unwaited.pick(1, 0, of(400)));
-    assert!(
-        unwaited.load_limits.fits(of(999), FIRST),
-        "nothing is sized"
-    );
-    // A ticket waits from here: the worker's next restate offers its room.
     unwaited.load_limits.waits(true);
-    assert_eq!(unwaited.load_limits.measure(0), Measure::NONE);
-    restated(&unwaited);
     assert_eq!(unwaited.load_limits.measure(0).room, 600.0);
     assert!(!unwaited.load_limits.fits(of(999), FIRST));
 
@@ -142,11 +142,8 @@ fn no_worker_offered_and_no_load_limit_that_sizes_are_no_measure() {
     );
 }
 
-/// The size is set against the worker that offered the most room: here the second of two, with
-/// 900 of its 1,000 tokens left where the first has 600. A part over that room does not fit
-/// while a smaller one does, and a turn sizes neither.
 #[test]
-fn a_part_is_sized_against_the_worker_that_offered_the_most_room() {
+fn a_sized_look_follows_the_worker_with_room_between_reports() {
     let room = limited(COUNT_ONLY, TOKENS, 2);
     let load_limits = &room.load_limits;
     assert!(room.pick(1, 0, of(400)) && room.pick(2, 1, of(100)));
@@ -161,18 +158,33 @@ fn a_part_is_sized_against_the_worker_that_offered_the_most_room() {
     assert!(load_limits.book(of(901), FIRST), "nor does the turn");
     load_limits.unbook(FIRST);
 
-    // The second worker fills to 300 left. No ticket waits: no restate offers the first.
-    load_limits.waits(false);
     assert!(room.pick(3, 1, of(600)));
-    restated(&room);
-    assert_eq!(load_limits.measure(0).room, 300.0);
-    load_limits.waits(true);
-    restated(&room);
     assert_eq!(load_limits.measure(0).room, 600.0, "the first worker's");
+    assert!(load_limits.fits(of(500), FIRST));
+    assert!(room.pick(4, 0, of(600)));
+    assert_eq!(load_limits.measure(0).room, 300.0);
+    assert!(!load_limits.fits(of(301), FIRST));
+    assert!(load_limits.fits(of(300), FIRST));
 }
 
-/// A part over a load limit's whole cap fits where the worker stands at or under its reopen
-/// mark, here 500 of 1,000, and nowhere over it.
+#[test]
+fn one_worker_must_fit_the_ticket_under_all_its_limits() {
+    let limits = &[
+        (CostTerm::SentRequests, 3.5),
+        (CostTerm::SentTokens, 1000.0),
+    ];
+    let room = limited(COUNT_ONLY, limits, 2);
+    for seed in 1..=3 {
+        assert!(room.pick(seed, 0, of(1)));
+    }
+    assert!(room.pick(4, 1, of(700)));
+    assert!(room.load_limits.fits(of(300), FIRST));
+    assert!(
+        !room.load_limits.fits(of(301), FIRST),
+        "the first lacks a request, the second a token"
+    );
+}
+
 #[test]
 fn a_part_over_the_whole_cap_fits_at_the_reopen_mark() {
     let room = limited(COUNT_ONLY, TOKENS, 1);
@@ -191,9 +203,6 @@ fn a_part_over_the_whole_cap_fits_at_the_reopen_mark() {
     assert!(load_limits.fits(of(499), FIRST), "what is left");
 }
 
-/// Where no worker has room beyond the turns out the measure is full, and no part fits,
-/// whatever it asks: the count's gate is closed. One token under the worker's mark it is not,
-/// and that token fits. No measure is never full.
 #[test]
 fn a_closed_gate_is_a_full_measure_that_holds_no_part() {
     let room = limited(COUNT_ONLY, TOKENS, 1);
@@ -299,16 +308,12 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
 fn weighted(hold: Hold, term: CostTerm, weight: f64, capacity: f64) -> Room {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rules = move |_: &mut Admitted| vec![load_limit(&[(term, weight)], capacity, Some(&tally))];
-    let room = room_holding(hold, rules, 1);
+    let room = room_holding(sizing(hold), rules, 1);
     room.load_limits.waits(true);
     restated(&room);
     room
 }
 
-/// A part that the measure says cannot fit is one the sized look refuses: the measure spares a
-/// look, and never decides against it. Held here at every state of three load limits as picks
-/// fill their worker: one that counts tokens, one that counts a tenth a request, whose sums
-/// round, and one whose host keeps to half of the worker.
 #[test]
 fn a_part_the_measure_says_cannot_fit_is_refused_by_the_look() {
     let half = Hold {

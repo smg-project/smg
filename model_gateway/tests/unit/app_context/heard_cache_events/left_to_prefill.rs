@@ -1,13 +1,4 @@
-//! A controller's load limit that reads the tokens left to prefill
-//! (`sent.uncached_tokens`), for the generations of a gateway's regular gRPC
-//! router. Such a limit counts a send at its prompt's tokens less what its
-//! worker holds of them. The controller reads who holds a prompt in its own
-//! index of cache events, under a profile that names holders. No load
-//! limit sizes a request: a worker under its limit takes the next one
-//! whatever its size. So the case keeps a long generation in flight and
-//! reads how the controller judges a request beside it: by what the kept
-//! one's send counts on the worker. A limit that names a request's own
-//! measure sizes the request beside it by the same rule.
+//! A held prefix lowers the send charged to a worker. A cold prompt fills the same worker.
 
 use super::*;
 
@@ -28,12 +19,6 @@ const LONG: u32 = 4_000;
 /// The most rounds in which a part of the case starts its kept generation.
 const ROUNDS: u32 = 8;
 
-/// The time a round sleeps behind the end of its kept generation: a
-/// second and a half. The controller's upkeep comes once a second, so one
-/// whole pass of it reads that end, and the worker's load is free of the
-/// round.
-const BEHIND_A_ROUND: Duration = Duration::from_millis(1_500);
-
 /// The family of the series that counts how an admission judged a request.
 const JUDGED: &str = "smg_policy_admission_requests_total{";
 
@@ -45,18 +30,8 @@ const PASSED: &[&str] = &[r#"admission="batch""#, r#"result="passed""#];
 /// would hold: the admission stands under `count-only`.
 const WOULD_HOLD: &[&str] = &[r#"admission="batch""#, r#"result="would-hold""#];
 
-/// A spec whose one admission counts under `count-only` what a load limit
-/// would hold, for every band up to zero. The limit reads
-/// `sent.uncached_tokens`, [`ROOM`] of them a worker. The profile names the
-/// holders of a prompt (`prefix-affinity`), and its `least-load` states
-/// one block as the mean prefill: a send counts no less than that, so the
-/// floor stands under every part of the case.
-///
-/// The engine's stream of cache events carries a load record with each
-/// batch, and a record sampled behind a send ends that send's count. The
-/// profile's `sent_report_delay_ms` of a minute keeps a send counted
-/// through the case: the limit reads a kept generation for as long as it
-/// runs.
+/// Keep sends counted across cache events by delaying report credit for a minute.
+/// The least-load floor is one block.
 fn sizing_by_the_tokens_left() -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -85,6 +60,26 @@ fn held_then(number: u32) -> Vec<u32> {
 }
 
 impl Heard {
+    async fn idle(&self) {
+        let none = |rows: &[LeaseRow]| rows.is_empty().then_some(());
+        leases_the_controller_holds(self.control, "the end of a round's lease", none).await;
+        let empty = async {
+            loop {
+                let page = self.metrics().await;
+                if page.lines().any(|row| {
+                    row.starts_with("smg_policy_admission_load_limit_use_ratio{")
+                        && row.contains(r#"admission="batch""#)
+                        && row.ends_with(" 0")
+                }) {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(WITHIN, empty)
+            .await
+            .expect("the controller released the previous send");
+    }
+
     /// The requests that the controller's page counts as passed, and as
     /// ones its load limit would hold.
     async fn judged(&self) -> (u64, u64) {
@@ -117,22 +112,13 @@ impl Heard {
     }
 }
 
-/// One part of the case: a long generation of the prompt that `kept`
-/// makes for a round is kept in flight, and the controller judges a
-/// generation beside it as `passes` says
-/// ([`Heard::judged_beside_the_kept_one`]). The generation beside it is
-/// [`held_then`] of `first` and the round's number. A round that the
-/// controller judges otherwise, or not at all, is let go, and the next one
-/// starts with prompts of its own, [`ROUNDS`] at the most. Each round ends
-/// its kept generation, reads the end of its lease, and sleeps past a pass
-/// of the controller's upkeep ([`BEHIND_A_ROUND`]).
+/// A fresh cache entry can take a publication to reach the controller's lookup table.
 async fn judged_beside_a_kept_one(
     heard: &Heard,
     kept: impl Fn(u32) -> Vec<u32>,
     first: u32,
     passes: bool,
 ) {
-    let none = |rows: &[LeaseRow]| rows.is_empty().then_some(());
     for round in 0..ROUNDS {
         let prompt = kept(round);
         let mut long = Box::pin(async move { heard.generated_writing(&prompt, Some(LONG)).await });
@@ -141,8 +127,7 @@ async fn judged_beside_a_kept_one(
             judged = heard.judged_beside_the_kept_one(first + round) => judged,
         };
         drop(long);
-        leases_the_controller_holds(heard.control, "the end of a round's lease", none).await;
-        tokio::time::sleep(BEHIND_A_ROUND).await;
+        heard.idle().await;
         if judged == Some(passes) {
             return;
         }
@@ -168,22 +153,12 @@ async fn judged_beside_a_kept_one(
 async fn by_the_tokens_left_to_prefill(heard: Heard) {
     let heard = &heard;
     heard.stored(&held_with(1, 0)).await;
+    heard.idle().await;
     judged_beside_a_kept_one(heard, held_then, ROUNDS, true).await;
     let unheld = |round: u32| vec![2 + round % 8; HELD + MORE];
     judged_beside_a_kept_one(heard, unheld, 2 * ROUNDS, false).await;
 }
 
-/// A controller counts a gRPC generation's send on a load limit that
-/// reads `sent.uncached_tokens` by the part of its prompt that its worker
-/// does not hold. Its spec counts under `count-only` what such a limit of
-/// eight blocks a worker would hold ([`sizing_by_the_tokens_left`]), and
-/// the gateway takes that spec. The controller hears its worker's cache
-/// events, and its page counts a generation beside one in flight as
-/// passed or as one the limit would hold, by the tokens that the worker
-/// leaves to prefill of the one in flight
-/// ([`by_the_tokens_left_to_prefill`]). No load limit sizes a request. A
-/// limit that names a request's own measure judges the generation beside
-/// the kept one by its own tokens left as well.
 #[tokio::test]
 async fn a_controller_sizes_a_grpc_generation_by_the_tokens_its_worker_leaves_to_prefill() {
     let spec = sizing_by_the_tokens_left();

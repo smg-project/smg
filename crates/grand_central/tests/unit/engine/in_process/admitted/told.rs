@@ -131,12 +131,6 @@ fn a_held_requests_end_beside_a_booking_takes_its_send_alone() {
     assert_eq!(told(engine, &list).0, 0.0);
 }
 
-/// A word of a pick that bears a booked part ends that part. A held request
-/// given up unsent leaves its worker at its release. And each dispatch
-/// ends its request's part: half of a worker's eight is four requests. So
-/// eight held requests pass one behind the other, by turns on the two
-/// workers, each sent, and the ninth is held. A part that stood on behind
-/// its dispatch would hold the fifth.
 #[test]
 fn a_dispatch_and_a_release_of_a_booked_request_end_its_part() {
     let (engine, list, members) = keeping(0.5, AdmissionMode::Enforce);

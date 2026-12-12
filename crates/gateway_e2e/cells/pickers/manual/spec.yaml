@@ -1,0 +1,19 @@
+# A manual profile leaves every placement to its binding's sessions rule.
+# The rule places a request with no pin by its assignment, `min_group`:
+# the worker with the fewest session keys in flight. The filter leaves
+# out a worker over the overload thresholds.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  by-rule:
+    filter: [not-overloaded]
+    pick: manual
+sessions:
+  fewest_keys:
+    sticky_header: x-session-id
+    assignment: min_group
+bindings:
+  - match: { model: "*" }
+    profile: by-rule
+    sessions: fewest_keys

@@ -247,16 +247,6 @@ fn behind_two_held(bed: &Bed, hand: &Hand) -> ([u64; 2], u64) {
     (own, theirs)
 }
 
-/// A process that starts again under its gateway's name holds no request,
-/// so no ticket of that gateway stands ahead of another's. Its `Hello`
-/// says that it holds nothing: the controller drops the gateway's two
-/// tickets, and then releases its two sends. The room they leave goes to
-/// the other gateway's held request. Its turn is told at the upkeep
-/// behind that `Hello`, where each worker reads no send, and it is
-/// answered a worker: a turn is no load, and its pick is one. With the
-/// two tickets left on file the two workers' room would go to them: the
-/// other request would wait a lease's dispatch deadline and one upkeep
-/// more, behind two turns that nobody takes up.
 #[test]
 fn a_gateway_that_starts_again_leaves_no_ticket_ahead_of_anothers() {
     let bed = holding();

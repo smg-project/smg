@@ -49,24 +49,18 @@ use crate::{
 /// One request as the engine makes it of what its caller stated: the one
 /// place a fact of a request is made.
 pub(super) struct Made<'r, 'a> {
-    /// The engine that decides: the size of a cache block of the request's
-    /// model is read of its record of cache events. The document is the
-    /// one each making is handed.
+    /// The deciding engine; the model's cache block size is read of it. A
+    /// making reads the document it is handed.
     pub(super) engine: &'a InProcess,
     pub(super) request: &'r PlaceRequest<'a>,
     /// The targets earlier decisions of this call named that could not be
     /// sent to.
     pub(super) missed: &'r [WorkerId],
-    /// The lists the decision is lent ([`LendsLists::workers`]): the
-    /// request's own. A pair's ask, or one of an encode request that
-    /// carries items, behind the decision that had the rule asked of the
-    /// pair's two lists is lent the same lists with each side's places
-    /// beside it (`pair`).
+    /// The lists the decision is lent ([`LendsLists::workers`]): the request's own, or, behind a
+    /// rule asked of a pair's lists, the same lists with each side's places (`pair`).
     pub(super) lists: &'r WorkerLists<'r>,
-    /// The places of a single request's list the decision is held to: the
-    /// workers the route's rule takes, where the call holds them
-    /// ([`Call::admitted`]). `None`: every
-    /// place, and for a pair, whose places stand beside its lent lists.
+    /// The places of a single request's list the decision is held to, where the call holds them
+    /// ([`Call::admitted`]). `None`: every place, and for a pair (its places are beside `lists`).
     pub(super) places: Option<&'r [u32]>,
     /// The time left for the decision, in microseconds: the request's own
     /// budget, or what its call has left of it ([`Call::left`]).
@@ -74,120 +68,70 @@ pub(super) struct Made<'r, 'a> {
     /// The prompt's block hashes, made at the request's first making and
     /// borrowed by each one after it.
     pub(super) hashes: OnceCell<PromptHashes>,
-    /// The call the request is asked in ([`Call`]): the hashes are then
-    /// made in its cell, once a call, and `hashes` stays empty. Where the
-    /// call says so, the request is made with no routing value and no
-    /// client's value, whatever its sources hold ([`Call::unkeyed`]).
+    /// The call the request is asked in: the hashes are made once in its cell, not `hashes`. Under
+    /// [`Call::unkeyed`] the request has no routing or client's value, whatever its sources hold.
     pub(super) of_call: Option<&'r Call<'r>>,
     /// The headers of the document's view that the request carries, made
     /// at the request's first making.
-    pub(super) headers: OnceCell<Vec<Header<'a>>>,
+    pub(super) headers: OnceCell<super::request::ShownHeaders<'a>>,
     /// The request's routing value in the clear, as the last making
     /// derived it ([`Made::key`]).
     pub(super) key: Cell<Option<&'a str>>,
-    /// The generation of the document the maker's word was asked under,
-    /// ahead of the request's making
-    /// ([`RequestMaker::states_session_key`]): the next making under that
-    /// document takes what the word derived ([`Self::said`]) and derives
-    /// the routing value no second time ([`Made::keys`]). None where the
-    /// word was not asked, and behind the making that took it.
+    /// The document generation [`RequestMaker::states_session_key`] was asked under: the next
+    /// making under it reuses [`Self::said`]. None if not asked, and after a making took it.
     pub(super) said_under: Cell<Option<u64>>,
-    /// The request's routing value as the maker's word derived it, with
-    /// its text as its source handed it
-    /// ([`KeySources::session`](crate::document::KeySources::session)):
-    /// none where no source of the binding holds one. Read where
-    /// [`Self::said_under`] names the making's document.
+    /// The routing value [`RequestMaker::states_session_key`] derived, with its source's text; none
+    /// binding holds one. Read only where [`Self::said_under`] names the making's document.
     pub(super) said: Cell<Option<(DerivedKey<'a>, &'a str)>>,
-    /// The request's client's value as the maker's second word found it
-    /// ([`RequestMaker::states_client_key`],
-    /// [`KeySources::client`](crate::document::KeySources::client)), which
-    /// is asked behind a first word that found no routing value, under the
-    /// same document. The inner none means the request has no value
-    /// under the spec's client sources. None where that word was not
-    /// asked, and behind the making that took it.
+    /// The client's value [`RequestMaker::states_client_key`] found after `said` found none, same
+    /// document; inner `None`: the request has none. Outer `None`: not asked, or already taken.
     pub(super) said_client: Cell<Option<Option<&'a str>>>,
-    /// The place the engine's lookup lends this request's decision, where
-    /// the call's ask ahead of the making ran that lookup and named no
-    /// pick (`picked_by_request`, `behind_pick`): the decision is
-    /// stated it over the facts this maker makes, and looks its binding
-    /// up no second time ([`Self::lent`]). None for every other request.
+    /// The place the engine's lookup lent, where the call's ask before the making ran it and named
+    /// no pick (`behind_pick`): the decision looks its binding up no second time. None otherwise.
     pub(super) lent: Cell<Option<usize>>,
-    /// Where the request's key stands on the ring its caller lends, taken
-    /// at the request's first making and borrowed by each one after it:
-    /// none where the request carries no key or is lent no ring.
+    /// The key's place on the lent ring, taken at the first making and reused: none where the
+    /// request carries no key or is lent no ring.
     pub(super) place: OnceCell<Option<u64>>,
-    /// Where the request's heads stand on that ring under the prefix form
-    /// of the ring stage: asked of the lender at the request's first
-    /// making, like the key's place.
+    /// The heads' places on that ring under the ring stage's prefix form, asked of the lender at
+    /// the first making.
     pub(super) heads: OnceCell<Places>,
-    /// Where the request's heads stand on that ring for a pair's decode
-    /// side, where the two sides cut a prompt by two rules
-    /// ([`Made::stated_apart`]) or the two sides' shadows do (`shadow_heads`):
-    /// `heads` holds the prefill side's then. Under a binding of one
-    /// profile, where its canary profile cuts the prompt by a rule of its
-    /// own, the heads of a request the canary takes
-    /// ([`Made::canary_ring`]).
+    /// The decode side's heads where a pair's sides, or their shadows, cut by two rules (`heads`
+    /// holds the prefill's; [`Made::stated_apart`]); or a canary's heads ([`Made::canary_ring`]).
     pub(super) decode_heads: OnceCell<Places>,
-    /// The first shadow profile whose heads' places this maker was asked
-    /// for ([`RequestMaker::shadow_ring`]): its rule cut `heads`, and a
-    /// shadow of another rule is stated its own in `decode_heads`.
+    /// The first shadow profile asked for heads' places ([`RequestMaker::shadow_ring`]): its rule
+    /// fills `heads`, and a shadow of another rule fills `decode_heads`.
     pub(super) shadow_heads: OnceCell<u16>,
-    /// The panic of the route's rule where it was asked inside a decision
-    /// ([`RequestMaker::sends_to`]): kept for the call, which raises it
-    /// again outside the decision (`raise`).
+    /// A panic of the route's rule inside a decision ([`RequestMaker::sends_to`]), kept for the
+    /// call to raise again outside it (`raise`).
     pub(super) panicked: OnceCell<Box<dyn Any + Send>>,
-    /// What a decision was answered on the targets it asked
-    /// ([`RequestMaker::sends_to`]): the call's pick takes these answers,
-    /// and reads none of those targets again. A noted pick's place stands
-    /// here too, on the pick's own read of its worker
-    /// ([`Self::pick_read`]).
+    /// The answers on the targets a decision asked ([`RequestMaker::sends_to`]) and a noted pick's
+    /// place ([`Self::pick_read`]); the call's pick reads none of those targets again.
     pub(super) sent: Cell<Sent>,
     /// The same on the decodes of a pair's targets, by their places in the
     /// decode list: `sent` holds the prefills' then.
     pub(super) decodes: Cell<Sent>,
-    /// What a decision was answered on the encoders it placed
-    /// ([`RequestMaker::sends_to_encoder`]): the call takes these answers,
-    /// and reads none of those encoders again.
+    /// The answers on the encoders a decision placed ([`RequestMaker::sends_to_encoder`]); the
+    /// call reads none of those encoders again.
     pub(super) encoders: RefCell<Answered>,
-    /// The instant of the request's decision with its count on the
-    /// engine's clock, where that decision is issued no lease ([`Dated`]):
-    /// the send its placement owes states the two.
+    /// The instant and clock count of the request's decision issued no lease ([`Dated`]).
     pub(super) dated: Dated,
     /// Whether the request is a pair's decode decided again: a target's
     /// prefill was sent already, and its decode alone is asked.
     pub(super) decode_alone: bool,
-    /// The count a pair's first call took for the request's estimated
-    /// uncached tokens, as the pair's guard keeps it
-    /// ([`DecisionGuard::held_blocks`](crate::tracking::DecisionGuard::held_blocks)):
-    /// the pair's decode decided again states it and takes no estimate of
-    /// its own ([`Self::held_blocks`]). `0` for every other request.
+    /// For a pair's decode decided again, the held-block count the pair's first call took, stated
+    /// instead of an estimate of its own ([`Self::held_blocks`]). `0` for every other request.
     pub(super) held_first: u16,
-    /// Whether a stage of the document the request's decisions run under
-    /// reads a request's size: a plain pick's lease sizes the text by it
-    /// ([`RequestMaker::prompt_chars`]). A call says it ([`Made::asked`]).
-    /// False outside one: the decode entry leases no plain pick.
+    /// Whether a stage of the document reads a request's size, by which a plain pick's lease sizes
+    /// the text ([`RequestMaker::prompt_chars`]). Set by [`Made::asked`]; false outside a call.
     pub(super) sized: bool,
-    /// Whether each side of the request's pair may be decided inside a
-    /// token tree its host lends, as the two lists' words said where the
-    /// call asked (`pair::ask`): a request of token ids that states its
-    /// entry is then made with no block hashed ([`Self::leaves_hashes`]).
-    /// False for every other request, and under a document whose making
-    /// leaves no list out.
+    /// Whether each side of the pair may be decided inside a token tree its host lends, as the
+    /// lists said at the ask (`pair::ask`), under a document whose making may leave the list out.
     pub(super) side_trees: bool,
-    /// The kind of source the last making derived the routing value from,
-    /// in the clear or not: none where it derived none. None too under a
-    /// document no sessions rule of which can override a picker
-    /// ([`Engine::a_rule_overrides`](crate::engine::Engine::a_rule_overrides)):
-    /// no placement under it states a word. The walk that makes the
-    /// request's placement reads it there: a pair's and an encode
-    /// request's to judge their sides (`place::states_key_read`), and a
-    /// single request's to tell its guard the kind as it is
-    /// ([`DecisionGuard::tell_key_from`](crate::tracking::DecisionGuard)).
+    /// The source kind of the routing value the last making derived, in the clear or not; none if
+    /// it derived none or [`a_rule_overrides`](crate::engine::Engine::a_rule_overrides) is false.
     pub(super) key_from: Cell<KeyRead>,
-    /// The number a pair's request names its decode by, where the decision
-    /// counts it behind the prefill it picks ([`Call::named_decode`]): the
-    /// request made states it ([`Constraints::target_worker`]). `None` for
-    /// every other request.
+    /// The decode a pair's request names where the decision counts it behind its picked prefill
+    /// ([`Call::named_decode`]); stated as [`Constraints::target_worker`]. `None` otherwise.
     pub(super) named_decode: Option<u32>,
 }
 
@@ -252,16 +196,10 @@ impl Answered {
     }
 }
 
-/// The instant of a made request's decision that is issued no lease, with
-/// that instant on the engine's clock in microseconds, as the decision wrote
-/// it into its request's facts ([`RequestFacts::now_micros`]): the number a
-/// lease of the decision carries as its issue. The send that the decision's
-/// placement owes states the lease's number and reads it here
-/// (`place::single::owing`), so the instant is counted on the clock once a
-/// decision.
-///
-/// The pass keeps the two where it writes a decision with no lease, and
-/// nowhere else: a decision that keeps its lease pays nothing for them.
+/// The instant of a made request's decision that is issued no lease, with its engine-clock count in
+/// microseconds as written to the facts ([`RequestFacts::now_micros`]): a lease's issue number. The
+/// send the placement owes reads it here (`place::single::owing`), so the clock counts the instant
+/// once a decision. Kept only for a decision with no lease; one that keeps its lease pays nothing.
 pub(super) struct Dated(Cell<Option<(Instant, u64)>>);
 
 impl Dated {
@@ -360,23 +298,16 @@ impl<'r, 'a> Made<'r, 'a> {
         self.lent.get()
     }
 
-    /// What a request that the crate's own rotation held ahead of its
-    /// call's first ask states, with the places it was held to: the
-    /// workers its route's rule takes (`hold_ahead`), or the ones that
-    /// meet its hard demand, where a copy of it that states none is asked
-    /// (`held_to_demand`). `Some` where the request is plain but for those
-    /// places, by the one test of a plain request asked with none
-    /// ([`plain_of`]). The engine's pass then picks among the workers at
-    /// the places, and makes no whole decision
-    /// ([`super::single::alone_among`]).
+    /// For a request the crate's own rotation held ahead of its call's first ask, what it states
+    /// and the places it was held to: the workers its route's rule takes (`hold_ahead`), or those
+    /// that meet its hard demand, where a copy stating none is asked (`held_to_demand`). `Some`
+    /// where the request is plain but for those places ([`plain_of`]); the pass then picks among
+    /// them and makes no whole decision ([`super::single::alone_among`]).
     ///
-    /// `None` for every other request. A call's later ask names the
-    /// workers the call missed. A request that names its worker is held to
-    /// that worker's place by its own count, not by this hold ([`target`]):
-    /// a whole decision answers it, as before. A request held under a
-    /// host's own picker that takes turns, or by a scorer that orders by
-    /// its rows, is a whole decision's too
-    /// ([`Call::held_by_rotation`]).
+    /// `None` for every other request: a call's later ask (it names the missed workers), and, each
+    /// answered by a whole decision, a request that names its worker (held to its place by
+    /// [`target`], not this hold) and one held under a host's turn-taking picker or a row-ordering
+    /// scorer ([`Call::held_by_rotation`]).
     ///
     /// [`target`]: super::place::target
     pub(super) fn held(&self) -> Option<(Plain, &'r [u32])> {
@@ -387,19 +318,12 @@ impl<'r, 'a> Made<'r, 'a> {
         plain_of(self.request, self.missed, None).map(|plain| (plain, places))
     }
 
-    /// Keeps the answer of a noted pick's one read of its worker
-    /// ([`super::single::noted`]): the pick read the worker at `place`
-    /// eligible, so the call's walk sends to it and reads it no second
-    /// time ([`Sent`]). A pick that holds no lease is handed on that one
-    /// read too.
+    /// Keeps the answer of a noted pick's one read of its worker ([`super::single::noted`]): the
+    /// worker at `place` read eligible, so the call's walk sends to it with no second read
+    /// ([`Sent`]). A pick that holds no lease is handed on that one read too.
     ///
-    /// A request that states a route's rule keeps nothing: its rule is
-    /// asked at the walk, of a worker that is ready. Every request the
-    /// rotation held to its rule's workers states one ([`Self::held`]),
-    /// and its pick over a list at rest reads no worker. A request it
-    /// held to the workers that meet a demand states none, and no pick
-    /// of one comes here: the pass answers it whole, by the word of
-    /// every document whose call holds one (`held_to_demand`).
+    /// A request that states a route's rule keeps nothing: its rule is asked at the walk, of a
+    /// worker that is ready.
     pub(super) fn pick_read(&self, place: u32) {
         if self.request.admits.is_none() {
             let mut sent = self.sent.get();
@@ -408,25 +332,14 @@ impl<'r, 'a> Made<'r, 'a> {
         }
     }
 
-    /// The bare facts of the plain request `plain` was read of, under
-    /// `seed`: what a making states ([`RequestMaker::make`]) of the facts
-    /// a whole decision reads where no stage of its profile reads a
-    /// request beside its seed and the instant, and its binding asks
-    /// nothing beside the profile
-    /// ([`AloneAsks::Bare`]).
-    /// These are the model and the phase, which name the binding, the seed,
-    /// the budget, and what a lease states of a request: the size `plain`
-    /// states and the two lengths of its text. The id is the request's own,
-    /// which a kept decision is found by.
-    ///
-    /// Every other fact stands at its default, as a making under such a
-    /// place's binding states the keys: it reads no source, so the request
-    /// has no routing value and no client's value. No header is read, no
-    /// block is hashed and the lender of a ring is asked nothing. A plain
-    /// request states no constraint, so none is stated here.
-    ///
-    /// The seed is its caller's to draw, by the function a making draws it
-    /// with ([`fresh_seed`]).
+    /// The bare facts of the plain request `plain` was read of, under `seed`: what a making
+    /// ([`RequestMaker::make`]) states of the facts a whole decision reads where no stage of its
+    /// profile reads a request beyond its seed and the instant, and its binding asks nothing beyond
+    /// the profile ([`AloneAsks::Bare`]). Set: the model and phase (they name the binding), the
+    /// seed, the budget, `plain`'s size, the text's two lengths and the request's id (a kept
+    /// decision is found by it). Every other fact is at its default, as such a binding's making
+    /// leaves it: no routing or client's value, no header, no block hashed, no ring asked, no
+    /// constraint. The caller draws `seed` as a making does ([`fresh_seed`]).
     ///
     /// [`AloneAsks::Bare`]: crate::engine::framework::AloneAsks::Bare
     /// [`fresh_seed`]: crate::fresh_seed
@@ -479,75 +392,41 @@ impl<'r, 'a> Made<'r, 'a> {
         }
     }
 
-    /// Whether the request's making leaves the prompt's block hashes to the
-    /// lookup that names the request's holders ([`Self::hashed_whole`]): a
-    /// call's request whose caller states an entry for its prompt
-    /// ([`Prompt::entry`]), of token ids or of text, over one list, under a
-    /// document none of whose stages reads the hashes itself
-    /// ([`AppliedSpec::hashes_named_alone`]). The entry is what a token
-    /// tree, a placement map or a string tree its host lends is asked by.
-    /// Whether the host lends one is not asked here. That lookup reads the
-    /// list by an index of cache events and by the record of sent prefixes,
-    /// and reads none of it for a request it decides inside a lent tree's
-    /// match or a lent placement map. A decision that is handed its
-    /// column whole is decided inside a lent tree only for a request that
-    /// carries no list, as this rule makes it: one that carries its list
-    /// reads the record by it. A request its caller's ring places
-    /// is made with no block hashed too, where no stage reads the list
-    /// ([`Self::keyed_by_no_block`]): one over one list, and a pair on
-    /// both its sides. Every other request is hashed at its making. Under
-    /// a lookup of holders a pair's sides read the list in their columns,
-    /// and the list of a prompt of more token ids, or of more bytes of
-    /// text, than a request's size counts may be what sizes it. The asks
-    /// of a call answer alike: its decisions are one document's.
-    ///
-    /// A pair's request leaves the list too where each of its two lists
-    /// says that its side may be decided inside a token tree its host lends
-    /// ([`Self::walks_its_sides`]): a side that walks its tree reads none of
-    /// the list, and a side that walks none after all asks for it as that
-    /// lookup does ([`super::overlap::decide_in_trees`]). A list's word may
-    /// turn to yes between two asks of a call. The call's one value of the
-    /// prompt's blocks stands as its first making left it, and a request
-    /// whose facts hold the list asks for none.
-    ///
-    /// [`Prompt::entry`]: super::request::Prompt::entry
+    /// Whether the making leaves the block hashes to the holders lookup ([`Self::hashed_whole`]):
+    /// a call's request with a prompt entry ([`Prompt::entry`](super::request::Prompt::entry)),
+    /// under a document no stage of which reads the hashes ([`AppliedSpec::hashes_named_alone`]),
+    /// over one list with a prompt whose length fits a request's size, or a pair whose sides may
+    /// each walk a lent token tree ([`Self::walks_its_sides`]).
+    /// # Invariants
+    /// - One list and a counted length, because under the holders lookup a pair's sides read the
+    ///   list in their columns, and a longer prompt may be sized by its list.
+    /// - Whether the host lends a tree is not asked here: a pair's side that walks none asks for
+    ///   the list as the holders lookup does ([`super::overlap::decide_in_trees`]).
+    /// - A list's word may turn to yes between two asks of a call: the call's one hash value stays
+    ///   as its first making left it, and a request whose facts hold the list asks for none.
     fn leaves_hashes(&self, spec: &AppliedSpec) -> bool {
         (self.sized_with_no_list() || self.walks_its_sides())
             && self.request.prompt.entry.is_some()
             && spec.hashes_named_alone()
     }
 
-    /// Whether the request is a pair's each side of which may walk its
-    /// tree: both lists' words said yes at its ask ([`Self::side_trees`]),
-    /// and its prompt is of token ids a request's size counts. Token ids
-    /// alone are walked: a pair's request of text reads the list in its
-    /// columns. And a prompt of more ids than a request's size counts may
-    /// be sized by its list, as a single request's.
+    /// Whether each side of the request's pair may walk its tree: both lists said yes at the ask
+    /// ([`Self::side_trees`]) and the prompt is token ids whose count fits a request's size. Only
+    /// token ids are walked (a pair's text prompt reads the list in its columns), and a longer
+    /// prompt may be sized by its list, as a single request's.
     fn walks_its_sides(&self) -> bool {
         let counted = |tokens: &[u32]| u32::try_from(tokens.len()).is_ok();
         self.side_trees && self.request.prompt.tokens.is_some_and(counted)
     }
 
-    /// Whether the request's making hashes no block that no stage reads:
-    /// a call's request over one list or over a pair's two, `placed` on a
-    /// ring its caller lends under a document whose hashes a hash ring
-    /// keyed by a prefix alone reads
-    /// ([`AppliedSpec::hashes_keyed_on_rings_alone`]). Placed, it states a
-    /// place there, and a pair one for each of its sides
-    /// ([`RequestFacts::decode_ring_positions`]). Such a ring places the
-    /// request where the lender put its heads
-    /// ([`LentRing::head_position`]) and keys it by no block. A request
-    /// the lender placed no head of is keyed on the stage's own ring, by
-    /// its blocks: it is hashed at its making. So is a pair one side of
-    /// which states no place: that side's ring keys it by its blocks. An
-    /// encode request is hashed too: the rule asks nothing of its third
-    /// side.
-    ///
-    /// The call's first making says it for the call's later asks: what it
-    /// states of the blocks is the call's one value ([`Call::hashes`]). The
-    /// rule relies on a lender that answers alike for every ask of one
-    /// call. A call borrows one lender and makes one request, and a lender
-    /// answers nothing for a head by its program, not by the head.
+    /// Whether the making hashes no block, since no stage reads one: a call's request over one list
+    /// or a pair's two, `placed` on a lent ring (a pair on each side) under a document whose prefix
+    /// hash rings alone read the hashes ([`AppliedSpec::hashes_keyed_on_rings_alone`]). Such a ring
+    /// keys it by its heads' places ([`LentRing::head_position`]); a request or side with no place
+    /// is keyed by its blocks on the stage's own ring, so hashed. An encode request is hashed too.
+    /// # Invariants
+    /// - The call's first making decides for its later asks ([`Call::hashes`]), relying on the
+    ///   call's one lender to answer alike: it declines a head by its program, not by the head.
     fn keyed_by_no_block(&self, placed: bool) -> bool {
         let lists = &self.request.lists;
         placed
@@ -593,16 +472,11 @@ impl<'r, 'a> Made<'r, 'a> {
         whole.as_ref()
     }
 
-    /// The sources of the request's key in `spec`, for its making: those
-    /// of the binding the request resolves to. Under a document none of
-    /// whose bindings reads a source there are none, and no binding is
-    /// looked up ([`AppliedSpec::names_key_source`]). Else the model's own
-    /// lookup answers first, as [`AppliedSpec::key_sources_for`] asks it,
-    /// and a lookup that finds its binding runs nothing else. Where it
-    /// finds none, under a document that matches on a fact of the request,
-    /// the binding is found by the request ([`Self::sources_by_request`]):
-    /// no one binding answers for a model whose first binding asks such a
-    /// fact.
+    /// The key sources of the binding the request resolves to in `spec`. None, with no lookup,
+    /// under a document none of whose bindings reads a source ([`AppliedSpec::names_key_source`]).
+    /// The model's own lookup answers first (as [`AppliedSpec::key_sources_for`] asks it); where it
+    /// finds none under a document that matches on request facts, the request finds it
+    /// ([`Self::sources_by_request`]).
     #[inline(always)]
     fn sources<'s>(&self, spec: &'s AppliedSpec) -> Option<&'s KeySources> {
         if !spec.names_key_source() {
@@ -627,21 +501,14 @@ impl<'r, 'a> Made<'r, 'a> {
         spec.key_sources_of(&self.matched(spec))
     }
 
-    /// What a binding's match reads of the request, in facts that hold
-    /// nothing else: its model, its phase, its tenant, its priority band,
-    /// the headers the view shows and the prompt's size. Each is stated as
-    /// the request's making states it ([`RequestMaker::make`]): the
-    /// headers are the list that making takes, and the rest is what the
-    /// request states of it by itself ([`matched_of`]). So the binding
-    /// these facts find is the one the request's decision finds by the
-    /// facts made, with no request made for the lookup. A match reads no
-    /// key and nothing a key changes, so the facts are stated ahead of the
-    /// request's keys too ([`Self::sources_by_request`]).
+    /// What a binding's match reads of the request, in facts that hold nothing else: model, phase,
+    /// tenant, priority band, the view's headers and the prompt's size, each as the making states
+    /// it ([`RequestMaker::make`], [`matched_of`]). So these facts find the binding the decision
+    /// finds, with no request made. A match reads no key and nothing a key changes, so the facts
+    /// can be stated ahead of the keys ([`Self::sources_by_request`]).
     ///
-    /// Under a document a binding of which matches by a request's
-    /// estimated uncached tokens the facts state what that estimate reads
-    /// too, the call's one ([`Self::estimated`]): the making states the
-    /// same numbers.
+    /// Under a document a binding of which matches by estimated uncached tokens, the facts also
+    /// state that estimate's inputs, the call's one ([`Self::estimated`]), as the making does.
     pub(super) fn matched(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
         let mut facts = self.matched_whole(spec);
         if spec.engine().matches_by_estimate() {
@@ -669,19 +536,13 @@ impl<'r, 'a> Made<'r, 'a> {
         spec.engine().binding_position_of(&whole, whole.phase)
     }
 
-    /// The call's one value of the prompt's block hashes, out of its cell:
-    /// the call's own cell where the maker stands in a placing call, else
-    /// this maker's. The cell's first reader makes the value of the
-    /// request's prompt, and every later one borrows it: by the block size
-    /// of the model the request's list registered under, and with no block
-    /// hashed where the lookup alone reads the list
-    /// ([`Self::leaves_hashes`]) or the request's caller's ring places it
-    /// (`placed`, [`Self::keyed_by_no_block`]).
-    ///
-    /// The request's making ([`RequestMaker::make`]) and the estimate
-    /// stated ahead of it ([`Self::estimated`]) both read the cell here,
-    /// so the value's maker stands once in the program: the making's cell
-    /// holds the code it held.
+    /// The call's one value of the prompt's block hashes, in the call's cell in a placing call,
+    /// else in this maker's. The first reader makes it and later ones borrow it: by the block size
+    /// of the model the request's list registered under, with no block hashed where the lookup
+    /// alone reads the list ([`Self::leaves_hashes`]) or the caller's ring places the request
+    /// (`placed`, [`Self::keyed_by_no_block`]). The making ([`RequestMaker::make`]) and the
+    /// estimate ahead of it ([`Self::estimated`]) both read it here, so the value is made in one
+    /// place.
     #[inline(always)]
     pub(super) fn hashes_of_call(&self, spec: &AppliedSpec, placed: bool) -> &PromptHashes {
         let cell = self.of_call.map_or(&self.hashes, |call| &call.hashes);
@@ -708,25 +569,11 @@ impl<'r, 'a> Made<'r, 'a> {
         })
     }
 
-    /// States in `facts`, the facts stated with no request made
-    /// ([`Self::matched`]), what the request's estimated uncached tokens
-    /// read under `spec`, a document a binding of which matches by them
-    /// ([`RequestFacts::uncached_tokens`]): the leading blocks of the
-    /// prompt that a worker of the request's list holds, a pair's prefill
-    /// list and an encode request's, the call's one count
-    /// ([`Self::held_blocks`]), and the size those blocks were counted
-    /// with. Where no making hashed the prompt yet it is hashed here, into
-    /// the call's one value and as its making hashes it: whole, since the
-    /// estimate itself reads the list under such a document, and placed on
-    /// no ring. The making behind this borrows the value and the count
-    /// kept with it.
-    ///
-    /// A request over no list is estimated whole with no block hashed: no
-    /// list is asked for it, and the facts stay as they are. So do those
-    /// of a call that states no prompt, whose estimate is zero.
-    ///
-    /// Out of line and cold: a request under any other document runs none
-    /// of it.
+    /// Writes into `facts` ([`Self::matched`]) what the estimate of uncached tokens reads under
+    /// `spec` ([`RequestFacts::uncached_tokens`]): the call's one held-block count
+    /// ([`Self::held_blocks`]) and its block size. A prompt no making hashed yet is hashed here
+    /// into the call's one value, whole and placed on no ring; the making then borrows it. A
+    /// request over no list, or with no prompt, leaves `facts` as they are.
     #[cold]
     #[inline(never)]
     fn estimated(&self, spec: &AppliedSpec, facts: &mut RequestFacts<'_>) {
@@ -739,47 +586,23 @@ impl<'r, 'a> Made<'r, 'a> {
         }
     }
 
-    /// The leading blocks of the request's prompt that a worker of its
-    /// list holds by the model's index of cache events
-    /// ([`super::overlap::deepest_held`]): what the estimate of the
-    /// request's uncached tokens takes off its prompt's size
-    /// ([`RequestFacts::uncached_tokens`]). A pair's list is its prefill
-    /// list, of a pair's two lists and of an encode request's three: a
-    /// prefill computes the prompt. None where the index names no worker
-    /// for the request, and for a request over no list: such a request is
-    /// estimated whole.
+    /// The leading blocks of the prompt that a worker of the request's list holds by the model's
+    /// cache-event index ([`super::overlap::deepest_held`]), which the estimate takes off the
+    /// prompt's size ([`RequestFacts::uncached_tokens`]). A pair's or encode request's list is its
+    /// prefill list: a prefill computes the prompt. Zero where the index names no worker, and for a
+    /// request over no list. The lookup is dated on the engine's clock, as a decision's is.
     ///
-    /// One estimate a call. The first count taken is kept with the call's
-    /// value of the prompt's hashes (`hashes`), and every later statement
-    /// of the request reads that number: the facts stated with no request
-    /// made, the making, and a later ask of the call. A match that found
-    /// its binding by the number finds it again.
-    ///
-    /// A request that hands back a ticket of its own is asked no list: it
-    /// states the count its ticket keeps ([`Self::held_blocks_of_ticket`]),
-    /// the one its first call took and zero where that call took none,
-    /// whatever the index learned while the ticket waited. So the ask at a
-    /// ticket's turn finds the binding whose admission issued the ticket.
-    /// The count is of blocks, read by the size this call counts its own
-    /// with: the first call's size, but where the model's workers taught
-    /// its host another between the two.
-    ///
-    /// A pair's decode decided again is asked no list either. It states
-    /// the count its pair's guard keeps of the call that placed the pair
-    /// ([`Self::held_first`]), zero where that call took none: the pair's
-    /// own prefill has moved the record since. So the decode's decision
-    /// finds the binding that the pair's first decision found.
-    ///
-    /// A request that names its worker by the spec's target source
-    /// is asked no list either ([`Self::carries_number`]). It states the
-    /// count zero. Its whole prompt found a binding before the number
-    /// was read. With no estimate, the same binding decides the request.
-    ///
-    /// The lookup is dated here, on the engine's clock: the list's table
-    /// stands by that instant, as it does by a decision's.
-    ///
-    /// Out of line and cold: a request under a document no binding of
-    /// which matches by the estimate runs none of it.
+    /// # Invariants
+    /// - One estimate a call: the first count is kept with the call's hashes and every later
+    ///   statement of the request reads it, so a match that found its binding by it finds it again.
+    /// - A ticket handed back states its count ([`Self::held_blocks_of_ticket`]; zero if its first
+    ///   call took none) and reads no list, so its turn finds the binding that issued it.
+    /// - That count is read in this call's block size, which differs from the first call's only
+    ///   where the model's workers taught the host another meanwhile.
+    /// - A pair's decode decided again reads no list (its prefill moved the record): it states
+    ///   [`Self::held_first`], zero where the first call took none, so it finds the first binding.
+    /// - A request naming its worker by the target source reads no list and states zero
+    ///   ([`Self::carries_number`]): its whole prompt found the binding before the number was read.
     #[cold]
     #[inline(never)]
     pub(super) fn held_blocks(&self, spec: &AppliedSpec, hashes: &PromptHashes) -> u16 {
@@ -822,26 +645,21 @@ impl<'r, 'a> Made<'r, 'a> {
         held
     }
 
-    /// The count that the request's ticket keeps of the call that took it
-    /// ([`Tickets::held_blocks`](super::tickets::Tickets::held_blocks)):
-    /// none for a request that hands no ticket back, and where the file
-    /// of tickets holds no ticket of the request's own under that number.
-    /// A placing call's request is its host's own, as its word of the
-    /// hold says ([`Asker::own`](super::hold::Asker::own)).
+    /// The count the request's ticket keeps of the call that took it
+    /// ([`Tickets::held_blocks`](super::tickets::Tickets::held_blocks)): none for a request that
+    /// hands no ticket back, or where the tickets hold none of the request's own under that number.
+    /// A placing call's request is its host's own ([`Asker::own`](super::hold::Asker::own)).
     fn held_blocks_of_ticket(&self) -> Option<u16> {
         let ticket = self.request.ticket?;
         let (own, model) = (GatewayId::LOCAL, self.request.model);
         self.engine.tickets.held_blocks(ticket.id, own, model)
     }
 
-    /// Whether the request names its worker by a number under the spec's
-    /// target source. The model or the whole prompt finds the binding
-    /// ([`Self::taker_whole`]). A request that finds none reads no
-    /// source. This is the lookup of `place::target::number`, and the
-    /// number is read by the same function (`place::target::named_under`):
-    /// a single request whose profile is not the plain hash ring names no
-    /// worker, and neither does a pair with no side of that ring. A
-    /// request that names one takes no estimate.
+    /// Whether the request names its worker by a number under the spec's target source, found and
+    /// read as `place::target::number` does (`place::target::named_under`), by the binding its
+    /// model or whole prompt finds ([`Self::taker_whole`]). A request that finds none reads no
+    /// source; a single request off the plain hash ring names no worker, nor a pair with no side on
+    /// it.
     fn carries_number(&self, spec: &AppliedSpec) -> bool {
         let (bindings, request) = (spec.engine(), self.request);
         let found = bindings.binding_position(request.model, request.phase());
@@ -869,7 +687,9 @@ impl<'r, 'a> Made<'r, 'a> {
             return &[];
         }
         let read = self.request.headers;
-        self.headers.get_or_init(|| shown(spec, read, |_| None))
+        self.headers
+            .get_or_init(|| shown(spec, read, |_| None))
+            .as_slice()
     }
 
     /// Whether the binding found with no request made ([`Self::matched`])
@@ -892,26 +712,15 @@ impl<'r, 'a> Made<'r, 'a> {
         ahead == engine.binding_position_of(facts, facts.phase)
     }
 
-    /// The request's routing value and its client's value, by the sources
-    /// its binding reads in `spec`, the decision's document, with where the
-    /// value a ring places it by stands on a ring, as `place` answers for
-    /// that value's text and its source, `None` for the client's value
-    /// ([`KeySources::derive_keys`](crate::document::KeySources::derive_keys)).
-    /// The routing value is the first source that holds one; none where
-    /// the binding reads no source or none holds a value. The client's
-    /// value is read only where the request has no routing value: it
-    /// places where no session does. A request its call makes with no key
-    /// has neither ([`Call::unkeyed`]).
+    /// The request's routing and client's values by its binding's sources in `spec`, with the ring
+    /// place `place` answers for the value's text and source (source `None` for the client's value;
+    /// [`KeySources::derive_keys`](crate::document::KeySources::derive_keys)). The routing value is
+    /// the first source that holds one; the client's value is read only where there is none. A
+    /// request its call makes with no key has neither ([`Call::unkeyed`]).
     ///
-    /// Where the engine asked ahead of this making whether the request
-    /// states a key ([`RequestMaker::states_session_key`]), the routing
-    /// value is the one that word derived under the same document: it is
-    /// derived once a decision, and a value the word found asks the
-    /// binding's sources no second time. Where it asked for the client's
-    /// value behind that word ([`RequestMaker::states_client_key`]), the
-    /// client's value is the one the second word found: no source is read
-    /// a second time. A making under a document of another generation
-    /// derives both by that document's own sources.
+    /// Values found ahead of this making by [`RequestMaker::states_session_key`] and
+    /// [`RequestMaker::states_client_key`] under the same document generation are reused, so no
+    /// source is read twice; under another generation both are derived by that document's sources.
     pub(super) fn keys(
         &self,
         spec: &AppliedSpec,
@@ -948,61 +757,35 @@ impl<'r, 'a> Made<'r, 'a> {
         sources.derive_keys_from(session, headers, place)
     }
 
-    /// The profile the request is placed by on a lent ring where no one
-    /// binding answers for its model and the model's bindings read the
-    /// ring by two rules: that of the binding that takes the request,
-    /// found by what a match reads of it ([`Self::matched`]), as its key's
-    /// sources are found ([`Self::sources_by_request`]). The engine says
-    /// where that is, on the miss of the model's lookup
-    /// ([`Engine::ring_profiles_by`](crate::engine::Engine::ring_profiles_by)).
-    ///
-    /// Cold and out of line: a request of any other document runs none of
-    /// it, and its making holds none of these facts in its own frame.
+    /// The profile the request is placed by on a lent ring where no one binding answers for its
+    /// model and the model's bindings read the ring by two rules: that of the binding taking the
+    /// request, found by what a match reads of it ([`Self::matched`]). The engine asks it on the
+    /// model lookup's miss ([`Engine::ring_profiles_by`](crate::engine::Engine::ring_profiles_by)).
     #[cold]
     #[inline(never)]
     fn ring_by_request(&self, spec: &AppliedSpec, phase: Phase) -> Option<usize> {
         spec.engine().asked_ring_of(&self.matched(spec), phase)
     }
 
-    /// The request's keys, the ring its decision is lent and where the
-    /// request stands on it, by the word of the profile that decides the
-    /// request. A stage that places a routing value by its own text
-    /// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place))
-    /// is stated that text's place, read with the keys. The prefix form of
-    /// the ring
-    /// ([`Engine::states_head_places`](crate::engine::Engine::states_head_places))
-    /// is stated where the lender puts each head of the request
-    /// ([`LentRing::head_position`]): the routing value where a header
-    /// handed the request one, else the prompt's heads, the deepest first.
-    /// A value the request's own id handed names the session alone
-    /// ([`RequestFacts::session_key_from_rid`]). A lender
-    /// that places no head lends no ring, a request that has no head is
-    /// lent none, and a request under any other profile lends none: its
-    /// stage places by its own. For a model whose first binding asks a
-    /// fact of the request the word is the model's first profile that reads
-    /// a ring ([`Engine::ring_profiles`](crate::engine::Engine::ring_profiles)):
-    /// a request another profile decides is stated the same places, and
-    /// reads them by the same word or none of them. Where two bindings of
-    /// such a model read the ring by two rules, the word is the request's
-    /// own binding's, found by what a match reads of the request
-    /// ([`Self::ring_by_request`]): the request is stated the
-    /// places of the profile that decides it.
-    /// The lender is asked
-    /// at the first making
-    /// of one ask of the call, and a later making of that ask borrows
-    /// what it answered. A call that asks again makes its request anew,
-    /// and asks the lender again.
+    /// The request's keys, the lent `ring` and the request's places on it, by the word of the
+    /// profile that decides it. A stage that places a routing value by its own text
+    /// ([`Engine::states_key_place`](crate::engine::Engine::states_key_place)) gets that text's
+    /// place. The prefix form
+    /// ([`Engine::states_head_places`](crate::engine::Engine::states_head_places)) gets where the
+    /// lender puts each head ([`LentRing::head_position`]): a routing value a header handed, else
+    /// the prompt's heads, deepest first. No ring is lent by a lender that places no head, to a
+    /// request with no head, or under any other profile (its stage places by its own). A pair whose
+    /// sides read the ring by two words gets each side's own ([`Self::stated_apart`]).
     ///
-    /// A pair's two profiles answer together, and their one list is both
-    /// sides'. Where they read the ring by two words no one list is, and
-    /// each side is stated its own ([`Self::stated_apart`]). The keys of
-    /// such a pair are derived here, once, as every other request's are,
-    /// and the lender is asked with them for each word a side reads
-    /// ([`Self::words_apart`]).
-    ///
-    /// `ring` is the ring the request lends. A request that lends none
-    /// states no place where it is made ([`RequestMaker::make`]), and asks
-    /// nothing here.
+    /// # Invariants
+    /// - A value the request's own id handed names the session alone, and is no head
+    ///   ([`RequestFacts::session_key_from_rid`]).
+    /// - If the model's first binding asks a request fact, the word is its first ring-reading
+    ///   profile; if two of its bindings read the ring by two rules, the request's own binding's.
+    /// - The lender is asked at an ask's first making and later makings of that ask reuse the
+    ///   answer; a call that asks again makes its request anew and asks the lender again.
+    /// - A pair's keys are derived here once, and the lender is asked with them for each word a
+    ///   side reads ([`Self::words_apart`]).
     pub(super) fn stated<'w>(
         &'w self,
         spec: &'w AppliedSpec,
@@ -1078,10 +861,9 @@ impl<'r, 'a> Made<'r, 'a> {
         heads: &'w OnceCell<Places>,
     ) -> Stated<'a, 'w> {
         let request = self.request;
-        // A routing value a header handed leads the prompt: its text is the
-        // one head. A client's value places nothing under this form, and
-        // neither does a value the request's own id handed: that request
-        // is placed by its prompt's heads.
+        // A routing value a header handed leads the prompt as its one head. A client's value, or
+        // one the request's own id handed, places nothing under this form: the prompt's heads
+        // place the request.
         let key_at = Cell::new(None);
         let first = heads.get().is_none();
         let keys = self.keys(spec, |text, source| {
@@ -1101,20 +883,11 @@ impl<'r, 'a> Made<'r, 'a> {
         (keys, ring, places, None)
     }
 
-    /// The word each side of a pair reads the lent ring by, where the two
-    /// sides read it by two words: `own` and `decode` are the pair's two
-    /// profiles
-    /// ([`Engine::ring_profiles`](crate::engine::Engine::ring_profiles)).
-    /// A side's word is the one a single request of its own profile is
-    /// stated by. A side that places a routing value by its own text
-    /// reads that text's place. A side of the prefix form reads the
-    /// places of the request's heads by its own rule. A side that reads
-    /// no ring, or reads it by two words itself, reads nothing.
-    ///
-    /// With the words, whether this making is the first to ask the lender
-    /// where the key's own text stands, and where the key stands as a
-    /// head: the lender's answers are kept at the first making, as a
-    /// single request's are.
+    /// The word each side of a pair reads the lent ring by, where the sides read it by two words
+    /// (`own`, `decode`: the pair's two profiles), each as a single request of its profile
+    /// ([`Word`]). With them, whether this making is the first to ask the lender for the key's own
+    /// place and for its place as a head: the answers are kept at the first making, as a single
+    /// request's are.
     #[inline(never)]
     fn words_apart<'e>(&self, spec: &'e AppliedSpec, (own, decode): (usize, usize)) -> Words<'e> {
         let engine = spec.engine();
@@ -1137,24 +910,11 @@ impl<'r, 'a> Made<'r, 'a> {
         }
     }
 
-    /// [`Self::stated`] for a pair whose two sides read the lent ring by
-    /// two words (`words`), so that no one list is both sides': each
-    /// side's own places, the prefill side's first. Each side is stated
-    /// what a single request of its own profile is stated. `key_place` is
-    /// where the lender put the routing value's own text, and `key_at`
-    /// its answer for that value as a head, where this making asked.
-    ///
-    /// A routing value that leads the prompt is the one head under every
-    /// rule, so two sides of the prefix form then stand at one place. A
-    /// side that has no place places by its stage's own ring: its list
-    /// is empty ([`RequestFacts::decode_ring_positions`]). So a lender
-    /// that places no head leaves the side of the prefix form alone to
-    /// its own ring, and under two rules is asked about no head behind
-    /// the one it declined.
-    ///
-    /// The keys are derived in [`Self::stated`] and not here: a statement
-    /// that an out-of-line function returns whole passes every request's
-    /// statement through memory, a single request's too.
+    /// [`Self::stated`] for a pair whose sides read the ring by two `words`: each side's places as
+    /// a single request of its profile, prefill first. `key_place`, `key_at`: the lender's answers
+    /// for the routing value's text as a place and as a head, where this making asked. A side with
+    /// no place uses its stage's own ring; a lender that declined a head under two rules is asked
+    /// none behind it. Keys stay in `stated`, else every statement would pass through memory.
     #[inline(never)]
     fn stated_apart<'w>(
         &'w self,
@@ -1189,31 +949,18 @@ impl<'r, 'a> Made<'r, 'a> {
         (places, decode_places)
     }
 
-    /// What the request states of a lent ring by the word of its binding's
-    /// canary profile alone, the profile `canary` of the document: the
-    /// ring, and the request's places on it. For a canary profile that
-    /// reads a hash ring by a place of its own
-    /// ([`Canary::ring_of_its_own`](crate::engine::framework::Canary::ring_of_its_own)),
-    /// asked for a request the canary takes, where the canary is asked
-    /// ([`super::by_canary::decide`]). The request then stands on the ring
-    /// where its deciding profile reads it, and nowhere else.
+    /// The lent ring and the request's places on it by the word of the binding's canary profile
+    /// `canary` alone, for a request that canary takes where its profile reads a hash ring by a
+    /// place of its own
+    /// ([`Canary::ring_of_its_own`](crate::engine::framework::Canary::ring_of_its_own),
+    /// [`super::by_canary::decide`]). `None` where the request is lent no ring, has no place by
+    /// that word, or the profile reads the ring by two words: the canary's ring stages then place
+    /// by their own rings, as for a host that lends none.
     ///
-    /// `None` where the request is lent no ring, where it has no place on
-    /// it by that word, and where the profile reads the ring by two words:
-    /// each ring stage of the canary then places by its own ring, as it
-    /// does for a host that lends none.
-    ///
-    /// A place of the key's own text is one place, whichever profile reads
-    /// it: the canary shares the cell the binding's own profile and its
-    /// shadow read ([`Self::stated_key`]). Its heads stand in a cell of
-    /// their own. The binding's own profile, or its shadow, may have cut
-    /// the request by another rule into `heads`, and a later making of
-    /// this ask may fall to either side of the canary. The cell is the one
-    /// a pair's decode side fills: a canary of this kind stands on a
-    /// binding of one profile, which fills it by no other road.
-    ///
-    /// Cold and out of line: a request no such canary takes holds no part
-    /// of this.
+    /// The key text's place is one cell for every profile ([`Self::stated_key`]). The canary's
+    /// heads go in `decode_heads`, as the own profile or its shadow may have cut `heads` by another
+    /// rule and a later making of this ask may fall to either side; a canary of this kind stands on
+    /// a binding of one profile, which fills that cell by no other road.
     #[cold]
     #[inline(never)]
     pub(super) fn canary_ring<'w>(
@@ -1240,21 +987,16 @@ impl<'r, 'a> Made<'r, 'a> {
 }
 
 impl Loaded<'_, '_> {
-    /// [`Made::held_blocks`] for a host that makes its requests of frames,
-    /// a controller: the leading blocks of the request of `facts` that a
-    /// worker of `members` holds by the model's index of cache events
-    /// ([`super::overlap::deepest_held`]). Such a host takes the count
-    /// where it decides a single request's frame, over the list the frame
-    /// is decided over, and states it in the request it makes of the
-    /// frame. `facts` hold the frame's block hashes and the decision's
-    /// instant.
+    /// [`Made::held_blocks`] for a host that makes its requests of frames (a controller): the
+    /// leading blocks of the request of `facts` that a worker of `members` holds by the model's
+    /// cache-event index ([`super::overlap::deepest_held`]). `facts` hold the frame's block hashes
+    /// and the decision's instant. The host takes the count where it decides a single request's
+    /// frame, over that frame's list, and states it in the request it makes of the frame.
     ///
-    /// A request that hands back a ticket of its own is asked no list, as
-    /// under a placing call: it states the count its ticket keeps
-    /// ([`Tickets::held_blocks`](super::tickets::Tickets::held_blocks)).
-    /// `asker` names the ticket and the gateway whose request it is. So
-    /// the ask at a ticket's turn finds the binding whose admission issued
-    /// the ticket.
+    /// A request handing back its own ticket reads no list, as under a placing call: it states its
+    /// ticket's count ([`Tickets::held_blocks`](super::tickets::Tickets::held_blocks)), so its turn
+    /// finds the binding that issued it. `asker` names the ticket and the gateway whose request it
+    /// is.
     #[cfg(feature = "controller")]
     #[cold]
     pub(crate) fn held_blocks_of_frame(
@@ -1406,13 +1148,9 @@ impl Places {
         self.spilled.push(place);
     }
 
-    /// The list leaves for the heap with the eight places it holds itself:
-    /// once, at the size of the `most` places it can come to hold. One
-    /// that left at the size of those eight would grow again at each
-    /// doubling: three times more for a prompt of 64 heads.
-    ///
-    /// Out of line and cold: a prompt of eight heads and fewer runs none of
-    /// it.
+    /// Moves the list to the heap with its eight inline places, reserving once for the `most` it
+    /// can come to hold: reserving for eight would regrow at each doubling, three more times for a
+    /// prompt of 64 heads. A prompt of eight heads or fewer never runs it.
     #[cold]
     #[inline(never)]
     fn leave(&mut self, most: usize) {
@@ -1481,19 +1219,15 @@ impl Made<'_, '_> {
         self.request.passed
     }
 
-    /// Writes `amount` in the cell that the call's request lends, as the
-    /// amount that a limit's refusal of it names
-    /// ([`PlaceRequest::refusal_amount_kept`]). The limits' step says it where
-    /// it refuses a made request
-    /// ([`admitted::charge`](super::admitted::charge)). A request that the
-    /// step refuses ahead of a making takes the amount from the step's
-    /// shed (`names_amount`).
+    /// Writes `amount` in the cell the call's request lends
+    /// ([`PlaceRequest::refusal_amount_kept`]), as the amount a limit's refusal of it names; the
+    /// limits' step calls it where it refuses a made request
+    /// ([`admitted::charge`](super::admitted::charge)). A request the step refuses ahead of a
+    /// making takes the amount from the step's shed (`names_amount`).
     ///
     /// The limit's `refusal` block is named beside it, by that amount
-    /// ([`PlaceRequest::refusal_block_kept`]): the block of the admission
-    /// that the binding at `at` names under the document `own` reads. The
-    /// step found the admission's limits by that place, so the block costs
-    /// no lookup of its own.
+    /// ([`PlaceRequest::refusal_block_kept`]): the block of the admission the binding at `at` names
+    /// under the document `own` reads, found by that place with no lookup of its own.
     pub(super) fn refused_for(&self, own: Loaded<'_, '_>, at: u32, amount: Option<LimitAmount>) {
         if let Some(kept) = self.request.refusal_amount_kept {
             kept.set(amount);
@@ -1554,32 +1288,17 @@ pub(super) const fn ready_by(state: RoutingState) -> bool {
     state.healthy && state.can_execute
 }
 
-/// Whether the decision of `late` is its call's first ask, or a decision
-/// a host asks by itself: the one a request is judged against its
-/// admission at. `late` is the request as the engine's own call made it,
-/// which names its call, and the call says where it asks again
-/// ([`ASKED_AGAIN`]), off the road of a first ask. A single's decision
-/// and a pair's are each handed that request. A host's own maker hands
-/// none: its decision is judged.
+/// Whether the decision of `late` is the one its request is judged against its admission at: its
+/// call's first ask, or a decision a host asks by itself (`late` is `None`: a host's own maker
+/// hands no request). `late` is the request as the engine's own call made it, naming its call.
 ///
-/// The word is the call's own, and no thread's. A stage may place a
-/// request, or ask a decision, from inside a decision of its thread:
-/// that request is judged at the first ask of its own call, inside
-/// another call's later ask too.
-///
-/// An ask that the request's host states as made again at one attempt
-/// ([`PlaceRequest::asked_again`]) is no first ask either: the request
-/// was judged at the ask before it. The word counts where the request
-/// states no ticket. A ticket handed back is the hold's to take at its
-/// turn, so its request is asked as every ticket's is.
-///
-/// Nor is the decision behind a charged pick that kept nobody, or that
-/// the pass could not note, whose road set the call's word
-/// (`behind_pick`, `charged_then`, [`unnoted`]): its request was
-/// charged ahead of that pick, at a place whose admission states no load limit
-/// to judge it against.
-///
-/// [`unnoted`]: super::place::unnoted
+/// # Invariants
+/// - The asked-again bit ([`ASKED_AGAIN`]) is the call's, not the thread's: a request placed from
+///   inside a decision is judged at its own call's first ask, even inside another call's later ask.
+/// - An ask stated as made again ([`PlaceRequest::asked_again`]) with no ticket is no first ask:
+///   it was judged at the ask before. A request with a ticket is asked as every ticket's is.
+/// - Nor is one behind a charged pick that kept nobody or went unnoted (its road, `behind_pick`
+///   or [`super::place::unnoted`], set the bit): charged ahead, where admission has no load limit.
 pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
     let again = |call: &Call| call.spent.get() & ASKED_AGAIN != 0;
     let stated = |request: &PlaceRequest<'_>| request.asked_again && request.ticket.is_none();

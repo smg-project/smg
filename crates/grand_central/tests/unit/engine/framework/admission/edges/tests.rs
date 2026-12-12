@@ -83,8 +83,6 @@ fn told(load_limits: &LoadLimits, said: &mut [Said]) -> Vec<(usize, Edge)> {
     told
 }
 
-/// A load limit over a pool that counts a worker tells nothing, at its
-/// first restate and at every later one.
 #[test]
 fn a_load_limit_over_a_counted_pool_tells_nothing() {
     let (_, load_limits) = admitted();
@@ -95,8 +93,6 @@ fn a_load_limit_over_a_counted_pool_tells_nothing() {
     }
 }
 
-/// A load limit that counts no worker is told once. The worker it counts
-/// again is told once too.
 #[test]
 fn a_load_limit_that_counts_no_worker_is_told_once_and_so_is_its_return() {
     let (_, load_limits) = admitted();
@@ -111,9 +107,6 @@ fn a_load_limit_that_counts_no_worker_is_told_once_and_so_is_its_return() {
     assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
 }
 
-/// A worker that stands over its mark tells nothing, and neither does its
-/// return under the mark: a load limit judges each worker by itself, and
-/// the log says no line a worker. The pool counts the worker throughout.
 #[test]
 fn a_worker_over_its_mark_tells_nothing() {
     let (_, load_limits) = admitted();
@@ -127,9 +120,6 @@ fn a_worker_over_its_mark_tells_nothing() {
     assert_eq!(told(&load_limits, &mut said), []);
 }
 
-/// A load limit of the encoders whose pool holds no list with a worker closes
-/// nothing. That turn is told once, in its own word. Where a list's worker
-/// is counted, the return alone is told.
 #[test]
 fn an_encoders_line_with_no_list_is_told_in_its_own_word() {
     let (_, load_limits) = admitted_over(LoadLimits::ENCODERS);
@@ -143,10 +133,6 @@ fn an_encoders_line_with_no_list_is_told_in_its_own_word() {
     assert_eq!(told(&load_limits, &mut said), [(0, Edge::Fresh)]);
 }
 
-/// A list of the encoders whose workers are not counted is told as any
-/// pool's: the load limit counts no worker. Where that list goes the load
-/// limit closes nothing, and its own word is told. The next list's worker
-/// is told where it is counted.
 #[test]
 fn an_encoders_list_that_counts_no_worker_is_told_as_any_pools() {
     let (_, load_limits) = admitted_over(LoadLimits::ENCODERS);
@@ -219,9 +205,6 @@ fn the_upkeeps_pass_writes_one_line_for_a_turn_by_its_names() {
     }
 }
 
-/// Each turn is written at its own level and in its own words: a warning
-/// where the load limit counts no worker, and a line of information for a
-/// worker counted again.
 #[test]
 fn each_turn_is_written_at_its_level_in_its_own_words() {
     let (_, lines) = admitted();

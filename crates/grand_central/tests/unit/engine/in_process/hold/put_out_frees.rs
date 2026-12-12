@@ -71,10 +71,6 @@ async fn put_out_by(metric: &str, limit: u32, sent: bool, sizes: [usize; 2]) -> 
     (true, used)
 }
 
-/// The look credits a request what its end frees: its booked estimate before its send, and
-/// what its send counts after. An arrival puts it out where the worker stands under its limit
-/// without that much; where the rest is the whole limit, a unit more, nobody is put out. Each
-/// estimate here stands above the floor of 1,024 tokens: nobody holds the prompts.
 #[tokio::test]
 async fn the_look_credits_a_request_put_out_what_its_end_frees_of_each_metric() {
     let cases = [
@@ -94,4 +90,48 @@ async fn the_look_credits_a_request_put_out_what_its_end_frees_of_each_metric() 
             }
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resized_ticket_frees_the_tokens_of_its_dispatch_when_put_out() {
+    let limits = json!({ "single": [{
+        "limit": 100, "reopen_at_percent": 50, "metrics": [{ "name": "sent.tokens" }]
+    }] });
+    let engine = hosted(&putting_out(holding(stock("round_robin"), 1, limits, 4)));
+    let members = PublishedList::new(pool(1));
+    let ids = [7; 100];
+    let place = |priority, tokens: usize, ticket| {
+        let lists = WorkerLists::Single(members.lent());
+        let ask = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            },
+            ..request(priority, 0, ticket, lists)
+        };
+        engine.preemptible(|| engine.place(&ask))
+    };
+    let (first, wait) = place(-100, 100, None);
+    let first = first.expect("the worker has room");
+    let Err(Unplaced::Held(ticket)) = place(-100, 10, None).0 else {
+        panic!("a ticket for ten tokens");
+    };
+    drop((first, wait));
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let (placed, wait) = place(-100, 100, Some(ticket));
+    let mut placed = placed.expect("a turn with a longer prompt");
+    let wait = wait.expect("a turn can be put out");
+    assert_eq!(held(engine).0, [10.0], "the ticket's estimate");
+    placed.sent(Side::Single);
+    assert_eq!(held(engine).0, [100.0], "the actual prompt");
+    let Err(Unplaced::Held(next)) = place(-5, 1, None).0 else {
+        panic!("the worker is full");
+    };
+    assert!(
+        put_out::put_out(&wait).is_some(),
+        "its end frees all 100 tokens"
+    );
+    drop((placed, wait));
+    assert_eq!(engine.turn(next).await, Turn::Now);
+    assert_eq!(held(engine).0, [0.0]);
 }

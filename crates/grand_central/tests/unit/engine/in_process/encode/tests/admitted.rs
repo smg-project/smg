@@ -299,14 +299,6 @@ fn an_encode_request_handed_made_is_asked_in_its_band_as_cut() {
     assert!(page.contains(counted), "the call is counted: {page}");
 }
 
-/// An admission under `count-only` at a `share` under 1 keeps a booking. At
-/// an entry that issues no lease the request takes the admission's step
-/// and its booking ends at once, as a pair's does there. It is counted
-/// against the room that the kept bookings leave, and no part of it stays
-/// booked: four requests in a row pass at each such entry, and leave
-/// nothing on a prefill. The entry that issues a lease keeps the booking
-/// under the pair's lease, as a pair's is kept: two requests pass there,
-/// and both parts stay booked.
 #[test]
 fn an_encode_request_under_a_share_books_under_its_lease_alone() {
     // Two prefills of two sends each: this host's half of a prefill's room

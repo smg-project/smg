@@ -128,11 +128,6 @@ pub(super) fn passing_to<'a>(
     placed.take(most + 1).collect()
 }
 
-/// A quarter of a worker's twelve is three requests: three pass on each
-/// of the two workers, and the seventh request is held. The upkeep's pass
-/// restates the six sends into their workers' parts, where they are this
-/// host's own still: no held request passes behind that pass, nor behind
-/// the next two.
 #[test]
 fn a_hosts_share_is_not_handed_out_again_at_the_upkeeps_pass() {
     let (engine, _list, members) = run(0.25);
@@ -147,10 +142,6 @@ fn a_hosts_share_is_not_handed_out_again_at_the_upkeeps_pass() {
     drop(flying);
 }
 
-/// The band that is not held uses the share up. Its sends are this
-/// host's too: with three of them out on each worker no held request
-/// passes, though each worker stands far under its limit. Behind the
-/// upkeep's pass none passes either.
 #[test]
 fn the_sends_of_a_band_not_held_use_the_share_up() {
     let (engine, _list, members) = run(0.25);
@@ -164,10 +155,6 @@ fn the_sends_of_a_band_not_held_use_the_share_up() {
     drop((flying, ahead));
 }
 
-/// With a ticket waiting, the upkeep's wake hands out no turn past the
-/// share: the ticket waits across the passes. A report that states the
-/// sends opens the share of each worker's room that is left, and the
-/// ticket's turn comes behind it.
 #[tokio::test]
 async fn the_upkeeps_wake_hands_no_turn_out_past_the_share() {
     let (engine, list, members) = run(0.25);
@@ -202,11 +189,6 @@ async fn the_upkeeps_wake_hands_no_turn_out_past_the_share() {
     drop(place(Some(ticket)).expect("its turn came"));
 }
 
-/// A report gives the share back, and the upkeep's pass behind it hands
-/// out no more. Each worker's report states four requests, the host's
-/// three sends to it among them, so the host's side falls to nothing: a
-/// quarter of the room that a worker has left is two requests, and two
-/// pass on each. The pass restates those four as the host's own.
 #[test]
 fn a_report_that_states_the_sends_gives_the_share_back_once() {
     let (engine, list, members) = run(0.25);
@@ -241,10 +223,6 @@ fn the_whole_share_passes_the_whole_room_across_the_upkeeps_pass() {
     drop((flying, more));
 }
 
-/// A send that ended leaves the host's side at its worker's next restate,
-/// and the share opens by it. Four of the six sends end, two of each
-/// worker's: one is out on each. Behind the upkeep's pass two more pass on
-/// each worker.
 #[test]
 fn an_ended_send_gives_its_share_back_at_the_next_pass() {
     let (engine, _list, members) = run(0.25);
@@ -263,11 +241,6 @@ fn an_ended_send_gives_its_share_back_at_the_next_pass() {
     drop((flying, more));
 }
 
-/// A pair keeps to its share of each side's load limit, by that side's
-/// own sends. Half of the prefill's room of 8 is four pairs: those four
-/// pass, and they use that share up while half of the decode's 16 stands
-/// open. Behind the upkeep's pass no pair passes. The prefills of two
-/// pairs end: two more pairs pass, by the prefills' load limit alone.
 #[test]
 fn a_pair_keeps_to_its_share_of_each_sides_load_limit() {
     let load_limits = json!({
@@ -305,11 +278,6 @@ fn a_pair_keeps_to_its_share_of_each_sides_load_limit() {
     drop((flying, more));
 }
 
-/// Under `count-only` at a `share` under 1 the count reads what `enforce`
-/// would hold, by the same rule. Six requests pass, a quarter of each
-/// worker's twelve, and the next three are counted `would-hold`: two
-/// ahead of the upkeep's pass and one behind it, where the sends stand in
-/// their workers' parts as this host's own.
 #[test]
 fn a_count_only_admission_counts_by_the_share_across_the_upkeeps_pass() {
     let mut document = stock("round_robin");
@@ -336,12 +304,6 @@ fn a_count_only_admission_counts_by_the_share_across_the_upkeeps_pass() {
     drop(flying);
 }
 
-/// The share's rule keeps a load limit's own metric on the host's side
-/// too: the tokens of this host's sends that are left to prefill. No
-/// worker holds a block of these prompts, so a send counts its 300
-/// tokens whole. A quarter of a worker's 1,200 is one such prompt: one
-/// passes on each worker, and the next three are counted `would-hold`,
-/// two ahead of the upkeep's pass and one behind it.
 #[test]
 fn the_tokens_left_to_prefill_stay_on_the_hosts_side_across_the_upkeeps_pass() {
     let load_limits =
@@ -490,21 +452,13 @@ fn hosts_row(engine: &InProcess) -> String {
     row.expect("the row of the count").to_owned()
 }
 
-/// Under `share: auto` the part is zero until the host states a count:
-/// each worker takes one request of the host and no second, ahead of the
-/// upkeep's pass and behind it. The count is one store, and the upkeep's pass
-/// states the amounts anew, as the first pass does: at four hosts a
-/// quarter of each worker's 12 pass, three on each. A count that moves
-/// turns the part at the next pass, up and down, and nothing placed is
-/// taken back: twelve stand at two hosts, none more at eight, and the
-/// whole room at one.
 #[test]
 fn a_count_of_hosts_turns_the_part_of_a_load_limit_at_the_upkeeps_pass() {
     let waiting = auto();
     let (_list, members) = staffed(waiting);
     assert_eq!(hosts_row(waiting), "smg_policy_hosts 0");
     let first = passing(waiting, &members);
-    assert_eq!(first.len(), 2, "a part of zero: one a worker");
+    assert_eq!(first.len(), 1, "one for the gateway");
     swept(waiting);
     assert_eq!(passing(waiting, &members).len(), 0, "no count, no second");
     drop(first);
@@ -557,7 +511,7 @@ fn the_wait_for_a_first_count_of_hosts_is_told_and_kept() {
     let (_list, members) = staffed(engine);
     assert_eq!(waited(engine), 0, "ahead of any pass");
     let first = passing(engine, &members);
-    assert_eq!(first.len(), 2, "a part of zero: one a worker");
+    assert_eq!(first.len(), 1, "one for the gateway");
     let start = Instant::now();
     let pass = |seconds: u64| {
         engine.sweep(start + Duration::from_secs(seconds));
@@ -575,12 +529,6 @@ fn the_wait_for_a_first_count_of_hosts_is_told_and_kept() {
     drop(first);
 }
 
-/// A turn of the count states the amounts anew in place: each load limit
-/// keeps its last report, and the request right behind the turn is judged
-/// on it, not held for the next one. Each worker's report says that three
-/// requests wait: six of 24. At two hosts the part is a half of the nine
-/// that a worker's report leaves: each worker takes requests while it
-/// stands under that, five on each.
 #[test]
 fn a_load_limit_keeps_its_last_report_across_a_turn_of_the_count() {
     let engine = auto();
@@ -675,12 +623,6 @@ fn an_engine_awaits_a_count_under_auto_alone() {
     assert!(!engine.awaits_hosts(), "it stands at the count");
 }
 
-/// Under `count-only` a hold whose `share` is `auto` holds nobody while
-/// no count is in force, as ever: each request is placed. Its count reads
-/// what `enforce` would do there: a part of nothing passes one request a
-/// worker, and each one behind them counts as `would-hold`. Behind the
-/// upkeep at one host the whole room is the host's, and the next request
-/// passes.
 #[test]
 fn a_count_only_hold_under_auto_counts_what_it_would_hold_until_a_count() {
     let mut document = stock("round_robin");
@@ -697,15 +639,15 @@ fn a_count_only_hold_under_auto_counts_what_it_would_hold_until_a_count() {
     let mut flying: Vec<_> = (0..4).map(|_| sent(engine, &members, -100)).collect();
     assert_eq!(
         counted(engine, Some(-100)),
-        (2, 2),
-        "a part of nothing passes one a worker, and each was placed"
+        (1, 3),
+        "all four were placed, three would have waited"
     );
     engine.set_hosts(count(1));
     swept(engine);
     flying.push(sent(engine, &members, -100));
     assert_eq!(
         counted(engine, Some(-100)),
-        (3, 2),
+        (2, 3),
         "the whole room at one host"
     );
     drop(flying);
@@ -783,12 +725,6 @@ fn applied_plain(number: u64) -> AppliedSpec {
     applied.expect("the document validates")
 }
 
-/// A request that arrives ahead of the host's first count, behind the one
-/// that each worker takes of this host, takes a ticket under `share: auto`:
-/// no worker has room for a second. The count is one
-/// store, and turns nothing by itself. The upkeep that takes it restates
-/// each worker, and its tickets' pass wakes the orders: the ticket's turn
-/// comes behind that upkeep, with no report and no other request between.
 #[tokio::test]
 async fn a_ticket_filed_ahead_of_the_first_count_takes_its_turn_at_the_upkeeps_pass() {
     let engine = auto();
@@ -801,12 +737,8 @@ async fn a_ticket_filed_ahead_of_the_first_count_takes_its_turn_at_the_upkeeps_p
         };
         engine.place(&request)
     };
-    let sent = || {
-        let mut placement = place(None).expect("a worker's first of this host");
-        placement.sent(Side::Single);
-        placement
-    };
-    let first = [sent(), sent()];
+    let mut first = place(None).expect("the gateway's first request");
+    first.sent(Side::Single);
     let waits = place(None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
         panic!("a part of zero: {waits:?}");
@@ -824,4 +756,76 @@ async fn a_ticket_filed_ahead_of_the_first_count_takes_its_turn_at_the_upkeeps_p
     );
     drop(place(Some(ticket)).expect("its turn came"));
     drop(first);
+}
+
+#[test]
+fn a_new_document_cannot_spend_the_gateways_first_pass_again() {
+    let engine = auto();
+    let (list, members) = staffed(engine);
+    let flying = passing_to(engine, &members, 1);
+    assert_eq!(flying.len(), 1);
+    drop(flying);
+    engine.apply(applied_plain(2)).expect("a later generation");
+    engine
+        .apply(following(stock("round_robin"), 3))
+        .expect("another generation");
+    asked(engine, &members);
+    reported(engine, &list, 0);
+    assert!(engine.awaits_hosts());
+    assert!(passing_to(engine, &members, 1).is_empty());
+    engine.set_hosts(count(1));
+    swept(engine);
+    assert_eq!(passing_to(engine, &members, 0).len(), 1);
+}
+
+#[test]
+fn the_use_ratio_describes_the_sum_and_the_per_worker_judgment() {
+    let (engine, _list, _members) = run(0.5);
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let of_ratio =
+        |line: &&str| line.starts_with("# HELP smg_policy_admission_load_limit_use_ratio");
+    let help = page.lines().find(of_ratio).expect("the ratio's help");
+    assert!(help.contains("Each worker is judged by itself"), "{help}");
+    assert!(
+        !help.contains("crossed"),
+        "no load limit is crossed as one: {help}"
+    );
+}
+
+#[test]
+fn no_crossing_is_logged_when_a_worker_fills() {
+    let (engine, _list, members) = run(1.0);
+    let said = logged(|| {
+        let flying = passing_to(engine, &members, 40);
+        swept(engine);
+        swept(engine);
+        drop(flying);
+    });
+    assert!(
+        !said.contains("load limit crossed"),
+        "no line a worker: {said}"
+    );
+}
+
+#[test]
+fn cancelling_a_turn_from_an_earlier_document_returns_the_gateways_first_pass() {
+    let engine = auto();
+    let (list, members) = staffed(engine);
+    reported(engine, &list, 12);
+    let asks = request(-100, 0, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(ticket)) = engine.place(&asks) else {
+        panic!("both workers are full");
+    };
+    reported(engine, &list, 0);
+    assert!(engine.tickets.turned_for(ticket.id, MODEL, 1));
+    engine.apply(applied_plain(2)).expect("a later generation");
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+    engine
+        .apply(following(stock("round_robin"), 3))
+        .expect("another generation");
+    asked(engine, &members);
+    reported(engine, &list, 0);
+    assert!(engine.awaits_hosts());
+    assert_eq!(passing_to(engine, &members, 1).len(), 1);
 }

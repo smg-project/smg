@@ -286,11 +286,12 @@ Where a worker has capacity again, a starved request goes ahead of every higher 
 A queue that states no threshold does not age.
 
 A queue's `order` says which of its waiting requests goes next: `fifo`, the default, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`, each of which needs the queue's `starvation_threshold_ms`.
-A held request keeps its size, and `first-fit` and `best-fit` set it against one worker's remaining capacity: the worker last found with the most.
-Worker reports and the ends of requests name that worker anew, so it can trail the pool's best worker by one report.
+A held request keeps its size.
+Under `first-fit` and `best-fit`, one worker in each required role must have room for it under all that role's limits.
+The queue checks the workers' current loads at each turn.
 
-Under `first-fit`, if the first request does not fit that worker, the earliest of the queue's first 32 that fits goes, then the next.
-Under `best-fit`, the request among the queue's first 32 that fits and leaves that worker the least remaining capacity goes next.
+Under `first-fit`, the earliest of the queue's first 32 requests that fits goes, then the next.
+Under `best-fit`, the request among those 32 that fits and leaves the least room on the tightest limit goes next.
 
 Under `smallest-first`, the smallest of the queue's 32 smallest that fits goes, then the next, while room lasts.
 A request's size is its tokens left to prefill where a load limit of the admission reads them, and else its prompt's tokens.

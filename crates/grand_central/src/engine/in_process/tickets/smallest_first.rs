@@ -1,13 +1,8 @@
 //! `smallest-first`: where room opens, the smallest ticket of a band that
 //! fits goes, and a tie goes to the earlier one.
 //!
-//! A ticket's size is a number of its part ([`size`]): its tokens left to
-//! prefill where a load limit reads them, and else its prompt's tokens. The
-//! ticket's part states that number from its filing. So the order reads no
-//! new fact of a request, and a ticket's record keeps nothing for it.
-//!
-//! The order sets no ticket against a worker's room: where a worker has
-//! room the band's smallest ticket goes, as the first does under `fifo`.
+//! Size orders the tickets by tokens left to prefill where counted, or
+//! prompt tokens otherwise. Only worker availability gates the turn.
 //!
 //! The order of arrival stays the one truth of the bands, the caps and the
 //! count, and a starved ticket is found there. A second order holds the

@@ -87,17 +87,17 @@ fn judged(room: &Room) -> Option<Judged> {
 fn member(room: &Room, worker: usize) -> Arc<Since> {
     let named = (room.ids[worker], 0);
     let member = room.admitted.member_of(&room.load_limits, 0, named);
-    member.expect("a load limit counts the worker").0
+    member.expect("a load limit counts the worker")
 }
 
 /// The word of `worker`: the marks it stands over.
 fn word(room: &Room, worker: usize) -> u64 {
-    member(room, worker).over.load(Relaxed)
+    member(room, worker).load.over.load(Relaxed)
 }
 
 /// What the load limit at `rule` held of `worker` at its last restate, and what it can hold.
 fn stated(room: &Room, worker: usize, rule: usize) -> ((f64, f64), f64) {
-    member(room, worker).stated[rule].read()
+    member(room, worker).load.stated[rule].read()
 }
 
 #[test]
@@ -183,8 +183,6 @@ fn a_worker_that_states_no_window_is_never_overloaded() {
     assert_eq!(stated(&room, 0, 0), ((1000.0, 0.0), f64::INFINITY));
 }
 
-/// Each worker is judged against its own window: one that states none has room whatever it
-/// runs, and one at half of its window has room beside one over its own.
 #[test]
 fn a_role_that_counts_a_worker_with_no_window_holds_nobody() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -221,8 +219,6 @@ fn a_role_that_counts_a_worker_with_no_window_holds_nobody() {
     assert_eq!(judged(&room), Some(Judged::WouldHold), "9 over 4");
 }
 
-/// A worker that went stale is counted no more, once, and the last one to go leaves nobody with
-/// room.
 #[test]
 fn a_stale_worker_leaves_once_and_the_last_to_leave_crosses_the_limit() {
     let room = windowed(
@@ -326,13 +322,12 @@ fn a_metric_of_the_report_leaves_a_worker_with_no_fresh_report_out() {
     assert_eq!(room.first(), (0.0, 0.0, 0), "the report grew stale");
 }
 
-/// A pass of `best-fit` takes no measure of a worker with no window: every part fits it. A
-/// worker that stands over its own window is said by no line.
 #[test]
 fn a_worker_with_no_window_is_no_measure_and_every_part_fits_it() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let terms = [(RUNNING, 1.0), (CostTerm::SentTokens, 1.0)];
-    let room = windowed(load_limit(&terms, 1.0, Some(&tally)), 100, &[None, None]);
+    let rule = load_limit(&terms, 1.0, Some(&tally));
+    let room = windowed_under(measure::sizing(COUNT_ONLY), rule, 100, &[None, None]);
     room.load_limits.waits(true);
     let start = Instant::now();
     let mut said = [Said::default()];
@@ -363,8 +358,6 @@ fn a_worker_with_no_window_is_no_measure_and_every_part_fits_it() {
     assert!(turns(&room).is_empty());
 }
 
-/// Over no window the share's side is zero times infinity, no number, and the worker has room
-/// behind every part. Under a window the host takes one request before a first count of hosts.
 #[test]
 fn a_share_bounds_nothing_on_a_worker_with_no_window() {
     let start = Instant::now();
@@ -382,10 +375,12 @@ fn a_share_bounds_nothing_on_a_worker_with_no_window() {
 
     let open = following(None);
     assert_eq!((open.first(), without_window(&open)), ((0.0, 0.0, 1), 1));
-    assert!(
-        (0..100).all(|seed| passes(&open, seed)),
-        "the first and the hundredth"
-    );
+    assert!(passes(&open, 0));
+    assert!(!passes(&open, 1), "the gateway still awaits the count");
+    assert_eq!(word(&open, 0) & OVER, 0);
+    open.admitted.turn(|| 4, &open.clock, start);
+    open.admitted.swept(&open.clock, start);
+    assert!((1..100).all(|seed| passes(&open, seed)));
     assert_eq!(word(&open, 0) & OVER, 0);
 
     let bound = following(Some(4));
@@ -398,8 +393,22 @@ fn a_share_bounds_nothing_on_a_worker_with_no_window() {
     assert_eq!(more, 3, "the window");
 }
 
-/// A worker under two load limits, at the mark of the first and under no window of the second:
-/// the second asks nothing of the request that an arrival puts out for the first.
+#[test]
+fn losing_the_window_clears_a_mark_even_before_the_first_host_count() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(RUNNING, 1.0), (SENT, 1.0)], 1.0, Some(&tally));
+    let room = windowed_under(FOLLOWING, rule, 100, &[None]);
+    let start = Instant::now();
+    room.staffed(&stating(&room, &[(0, 0, 1)], start), start);
+    assert!(room.pick(1, 0, Part::of(&request(-100))));
+    assert_ne!(word(&room, 0) & OVER, 0);
+    let at = start + Duration::from_secs(1);
+    room.admitted
+        .reported(&stating(&room, &[(0, 1, 0)], at), &room.clock, at);
+    assert_eq!(without_window(&room), 1);
+    assert_eq!(word(&room, 0) & OVER, 0);
+}
+
 #[test]
 fn a_load_limit_with_no_window_asks_no_victim_of_an_arrival() {
     let start = Instant::now();

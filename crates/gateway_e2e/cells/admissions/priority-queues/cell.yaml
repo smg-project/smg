@@ -81,12 +81,11 @@ script:
         name: smg_router_request_body_path_total
         labels: { path: streamed }
         is: 4
+  # No request is left in the queues.
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
 
 expect:
   - answers:
       of: prime
       status: 200
-  - metric:
-      name: smg_policy_admission_held
-      labels: { admission: gate }
-      is: 0

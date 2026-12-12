@@ -176,25 +176,7 @@ impl Road {
     }
 }
 
-/// The story each road is held to, over one worker that is overloaded at
-/// the story's three parts: two whole prompts and the road's estimate.
-///
-/// A send of a prompt nobody holds counts whole on the worker. A held
-/// request of that prompt then passes, for the worker has room, and its
-/// profile names its holder: the pick puts its estimate, `left` on this
-/// road, on the worker. One of a prompt nobody holds passes too, and books
-/// its whole prompt: the worker stands at its limit. The next request of a
-/// held band finds no room. It takes a ticket and is counted, and the road
-/// keeps nothing of it: its step answered inside its decision's naming,
-/// ahead of every stage, and a decision with no pick stores nothing.
-///
-/// The request that booked its estimate is sent, and its send counts what
-/// it booked. The worker has room again where a booked request is given
-/// up, and the ticket takes its turn, which holds no part. The request is
-/// named again at its turn, and its pick states that nobody held its
-/// prompt: a ticket that had stored the prompt would be its holder. The
-/// pick puts on the worker the part the ticket was issued for, its send
-/// counts that part, and the road keeps the prompt from then on.
+/// Two whole prompts and a pick's estimate fill the worker. A ticket must leave no cache entry.
 async fn told(road: Road) {
     let Road {
         engine,
@@ -279,12 +261,6 @@ async fn a_request_decided_inside_a_lent_tree_books_what_its_match_leaves() {
     told(Road::storing(kept(engine), FLOOR, stored)).await;
 }
 
-/// Inside a placement map its host lends under a hash index, a held
-/// request is sized by its deepest head: the map's heads end at 64 and 256
-/// tokens, so the request books its prompt less 256 tokens. A ticketed
-/// request leaves the map as it stood. The worker's limit is the story's
-/// three parts on this road: two whole prompts and a prompt less 256
-/// tokens.
 #[tokio::test]
 async fn a_request_decided_inside_a_lent_map_books_what_its_head_leaves() {
     let limit = limit_of(3 * PROMPT - 256);
@@ -383,16 +359,6 @@ async fn a_request_named_by_an_index_of_cache_events_books_what_its_holder_leave
     told(road).await;
 }
 
-/// A request of a pinned key that takes a ticket renews no pin: its key's
-/// entry in the session table stands as its last send left it, under
-/// either word of the rule. The step answers ahead of the read that
-/// follows a pin, since no key's rows answer ahead of a step. At its turn
-/// the request follows its pin, and that read renews it.
-///
-/// Two workers stand, each overloaded at a whole prompt, so that the pin
-/// is one worker of two. The pin's send takes its worker to its limit, and
-/// a send of no key takes the other there: its request names that worker,
-/// since the profile draws among the workers it reads as equally loaded.
 #[tokio::test]
 async fn a_ticketed_request_of_a_pinned_key_renews_no_pin() {
     for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {
@@ -421,7 +387,7 @@ async fn a_ticketed_request_of_a_pinned_key_renews_no_pin() {
         let idle = || {
             let document = engine.in_force();
             let sessions = document.spec.engine().sessions();
-            let told = sessions.told_at(key.session(), from);
+            let told = sessions.pins_and_idle_at(key.session(), from);
             told.expect("the key's pin").1
         };
 
@@ -501,15 +467,6 @@ fn kept_pick(engine: &InProcess, id: &str) -> (SessionVerdict, bool) {
     (pick.session_verdict, !pick.trace.drew_first())
 }
 
-/// A request of a pinned key whose step passes is answered by the rows its
-/// key names: its pin, by its one worker's record, with no pass over its
-/// list, under either word of the rule. The step stands first, inside the
-/// decision's naming: the tree that its host lends holds the key's prompt
-/// whole for its worker, so the request books the floor on that worker.
-/// The pick is handed on as a pin's that the whole pass follows. Under
-/// `told` it states what its worker holds, and under `untold` it states
-/// nothing. Its send counts as its dispatch states it: the floor under
-/// `told`, and the whole prompt under `untold`.
 #[test]
 fn a_pinned_keys_request_whose_step_passes_follows_its_pin_by_one_record() {
     for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {
@@ -935,13 +892,6 @@ fn a_canarys_request_of_a_pinned_key_is_its_forms_behind_a_step() {
     );
 }
 
-/// A ticket keeps the part it was issued for, whoever holds its prompt at
-/// its turn. The request takes its ticket while nobody holds its prompt,
-/// so its part is the whole prompt. A send of that prompt then stores it:
-/// at its turn the request's own estimate would be the floor. The pick of
-/// its turn puts the ticket's part on its worker all the same. The
-/// request's send counts as its dispatch states it: the floor, since the
-/// worker holds the prompt by then.
 #[tokio::test]
 async fn a_ticket_keeps_the_part_it_was_issued_for() {
     let (engine, _tree) = lending(sized(stock("cache_aware")));
@@ -988,13 +938,6 @@ async fn a_ticket_keeps_the_part_it_was_issued_for() {
     );
 }
 
-/// A send counts as its dispatch states it, ahead of any report, and its
-/// worker is judged by that count. A ticket is issued for a prompt of 1,000
-/// tokens, and its request states a prompt of 6,000 at its turn. The pick
-/// puts the ticket's 1,000 on the one worker, whose limit is 5,000: the
-/// worker has room still. The send counts the 6,000 that the dispatch
-/// states: the worker is overloaded from that count on, and the next
-/// arrival takes a ticket.
 #[tokio::test]
 async fn a_send_that_states_more_than_its_pick_booked_overloads_its_worker_at_its_count() {
     let document = holding(stock("cache_aware"), 1, limit_of(5_000), 8);
@@ -1039,13 +982,6 @@ async fn a_send_that_states_more_than_its_pick_booked_overloads_its_worker_at_it
     );
 }
 
-/// A queue's reserve holds over a load limit of the tokens left to prefill
-/// as over any other, on a worker by itself. A band under the queue takes
-/// a ticket where the worker stands at its band's mark, and a request of
-/// the queue's band books into the worker's reserve. The pick of the
-/// ticket's turn puts the part of its issue on the worker under that mark,
-/// and every booking ends whole: nothing stands booked behind the last
-/// request.
 #[tokio::test]
 async fn a_reserve_holds_a_band_at_its_mark_of_the_tokens_left_to_prefill() {
     // The one worker is overloaded at four whole prompts. The bands from
@@ -1111,10 +1047,6 @@ async fn a_reserve_holds_a_band_at_its_mark_of_the_tokens_left_to_prefill() {
     assert_eq!(held(engine), (vec![0.0], 0), "every booking ended whole");
 }
 
-/// An end gives back what its send put in. A send to the worker that
-/// holds its prompt whole counts the floor on that worker, and its
-/// request's end takes the floor out again. The send that nobody held
-/// stays whole until its own end.
 #[test]
 fn the_end_of_a_send_to_its_holder_gives_back_the_floor() {
     let (engine, _tree) = lending(sized(stock("cache_aware")));
@@ -1190,12 +1122,6 @@ fn a_send_of_text_alone_counts_what_its_holder_leaves() {
     assert_eq!(held(engine), (vec![0.0], 0), "a miss's end, its prompt");
 }
 
-/// A ticket that waits across a pushed spec keeps the part it was issued
-/// for. One that a load limit of `sent.tokens` issued states no tokens left to
-/// prefill. Where the later spec's load limit reads them, the pick of its
-/// turn puts its whole prompt on its worker, as a request with no estimate
-/// does. That part stands among the worker's sends from the request's
-/// send, and comes off where the request is given up.
 #[tokio::test]
 async fn a_ticket_of_a_load_limit_of_whole_tokens_books_its_whole_prompt_under_the_term() {
     // Two workers, each overloaded at a whole prompt's tokens.
@@ -1305,13 +1231,6 @@ fn a_spec_whose_load_limit_reads_the_term_is_warned_of_its_read_depth() {
     }
 }
 
-/// A spec may hold both readers of the estimate: a binding that matches
-/// by a request's estimated uncached tokens, and an admission under
-/// `count-only` whose load limit reads the tokens left to prefill. Each
-/// takes a number of its own: the match over the model's workers, ahead of
-/// the binding, and the load limit by the binding's own naming. A request
-/// finds its binding once: the binding its estimate names decides it, the
-/// admission judges it once, and its send counts on its worker.
 #[test]
 fn a_match_by_the_estimate_stands_beside_a_load_limit_of_the_term() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
@@ -1354,12 +1273,6 @@ fn a_match_by_the_estimate_stands_beside_a_load_limit_of_the_term() {
     assert_eq!(counted(engine, AdmissionResult::Passed), 2, "judged once");
 }
 
-/// A request that states no prompt puts no token on a worker under such a
-/// load limit, and waits as any other where no worker has room: a request
-/// passes by its workers' room, not by its own size. The one worker of the
-/// case is overloaded at a whole prompt. While it has room the request
-/// passes, booked at no token, and once the worker holds a whole prompt
-/// the request takes a ticket.
 #[test]
 fn a_request_of_no_prompt_waits_where_no_worker_has_room() {
     let document = holding(stock("cache_aware"), 1, limit_of(PROMPT), 8);
@@ -1387,13 +1300,6 @@ fn a_request_of_no_prompt_waits_where_no_worker_has_room() {
     assert_eq!(held(engine), (vec![0.0], 0));
 }
 
-/// A retry and a decision that a placing call makes again take no step
-/// under such load limits, as under any. The call's first decision takes
-/// the step inside its naming, and its pick books the request's part. The
-/// call can send to none of that decision's targets and gives it up, which
-/// ends the booking: the request is counted once, and placed by a later
-/// decision with nothing booked. A retry is neither judged nor counted.
-/// The send of each counts on its worker.
 #[test]
 fn a_retry_and_a_decision_made_again_take_no_step() {
     let engine = in_order(holding(stock("cache_aware"), 1, load_limits(), 8));
@@ -1427,15 +1333,6 @@ fn a_retry_and_a_decision_made_again_take_no_step() {
     assert_eq!(held(engine).1, 0);
 }
 
-/// A request that passes its step and whose decision unwinds, places it
-/// nowhere or declines it ahead of its rows leaves no part on a worker and
-/// no turn out. The step is taken inside the naming, and its turn stands
-/// outside it: the turn ends where the panic passes it, and a booking ends
-/// where the call gives up a pick it can send to no target of. A decision
-/// that reaches no naming takes the step behind it. Each of these requests
-/// is counted once, and none is held behind a part or a turn that another
-/// left: a worker that holds one whole prompt has no room, two workers are
-/// counted, and each form runs six in a row.
 #[test]
 fn a_decision_that_unwinds_or_places_nowhere_leaves_no_part_booked() {
     let tokens = prompt(0);
@@ -1485,15 +1382,6 @@ fn a_decision_that_unwinds_or_places_nowhere_leaves_no_part_booked() {
     assert_eq!(held(engine), (vec![0.0], 0), "behind six declines");
 }
 
-/// One trace of requests under `enforce` and under `count-only` at the whole
-/// `share`: under each a worker's load counts a request at the same part,
-/// its estimate, so the two pass the same requests and the count
-/// `would-hold` says what `enforce` holds. A request that passes is sent
-/// at once. The one worker is overloaded at two whole prompts and two
-/// floors ([`TRACED`]), so the last pass of the trace stands on the
-/// estimate: were a send to its holder counted whole, the worker would
-/// have no room for it. The trace ends at its first hold: behind a waiting
-/// ticket `enforce` keeps the order, which `count-only` does not count.
 #[test]
 fn count_only_counts_by_the_part_that_enforce_books() {
     // What an engine answers the trace: its passes, the requests it held
@@ -1543,13 +1431,6 @@ fn count_only_counts_by_the_part_that_enforce_books() {
     assert_eq!(traced(kept(logging)), enforced);
 }
 
-/// Under `count-only` at a `share` under 1 a pass books its estimate, as
-/// under `enforce`. The one worker is overloaded at three whole prompts,
-/// and this host's half of that is a prompt and a half: behind one whole
-/// send two requests of the held prompt take the worker to it, each at the
-/// floor, and the third is counted `would-hold`. Booked whole, the first
-/// of them would take the worker over the half, and the second would not
-/// pass.
 #[test]
 fn a_share_under_one_books_a_pass_at_its_estimate() {
     let catalog = StageRegistry::builtin().stating_priorities();
@@ -1607,15 +1488,6 @@ fn good() -> Outcome {
     }
 }
 
-/// Under a limit of tokens a host keeps the word of each request's charge
-/// to the end of its lease. A request of load limits that read the tokens left
-/// to prefill takes its step inside its decision there too. It books its
-/// estimate, and its word is kept behind the same pick, under the same
-/// key. Its send ends the booking and counts what its worker leaves, and
-/// its end takes the word. A request given up ahead of its send ends both
-/// by its one release. A request that takes a ticket leaves no word, and
-/// the pick of its turn keeps the word made again beside the part that it
-/// puts on the worker.
 #[tokio::test]
 async fn a_charged_request_books_its_estimate_and_keeps_its_word() {
     let document = charging(holding(stock("cache_aware"), 1, load_limits(), 8));
@@ -1691,9 +1563,6 @@ async fn a_charged_request_books_its_estimate_and_keeps_its_word() {
     assert_eq!((held(engine).1, words(engine)), (0, 0));
 }
 
-/// Under `count-only` at the whole `share` such a request counts on its
-/// worker at its estimate with nothing booked, and its word is kept alone
-/// behind its pick: its end takes it.
 #[test]
 fn a_charged_request_under_count_only_counts_at_its_estimate() {
     let catalog = StageRegistry::builtin().stating_priorities();
@@ -1733,17 +1602,6 @@ fn a_charged_request_under_count_only_counts_at_its_estimate() {
     assert_eq!(words(engine), 3, "the end takes the word");
 }
 
-/// A pair of a model whose one binding is of the `single` plan is asked
-/// of that binding's admission ahead of its decline: the ask reads the
-/// admission by the request's model and phase, whatever plan its binding
-/// states. Under a load limit that reads the tokens left to prefill such a
-/// pair has no estimate. It counts at its whole prompt, by the load limits'
-/// own rule, and what its booking moves in, its end moves out: no worker
-/// holds a token behind it. So it is under `count-only` at the whole
-/// `share`, which books nothing, and at a `share` under 1 and under
-/// `enforce`, where the pair books its part until its decision declines
-/// it. Six pairs in a row pass, where a worker that holds one whole prompt
-/// has no room.
 #[test]
 fn a_pair_under_a_singles_binding_counts_at_its_whole_prompt() {
     let limit = || limit_of(PROMPT);
@@ -1783,16 +1641,6 @@ fn idle(sampled: &[Instant]) -> HashMap<String, WorkerLoadResponse> {
     stated.map(|(at, report)| (url(at), report)).collect()
 }
 
-/// Each worker's load of the tokens left to prefill stands at zero behind
-/// passes, a ticket, a refusal and the reports that end the sends, with
-/// parts of three sizes among them: a whole prompt, the floor and no token.
-/// Each worker's report ends its own sends and no other's. Behind the last
-/// report no part stays on a worker, and no turn is out.
-///
-/// Two workers stand, each overloaded at a whole prompt. The first two
-/// sends take one worker over its limit, and a booked whole prompt takes
-/// the other to its limit: its request names that worker, since the
-/// profile draws among the workers it reads as equally loaded.
 #[tokio::test(start_paused = true)]
 async fn each_workers_load_stands_at_zero_behind_passes_a_ticket_a_refusal_and_the_reports() {
     let document = holding(stock("cache_aware"), 1, limit_of(PROMPT), 1);
@@ -1958,31 +1806,7 @@ fn pair_sized(document: PolicySpec) -> AppliedSpec {
     validated(&holding(document, 1, pair_load_limits(), 8))
 }
 
-/// The story each road of a pair is held to, over one prefill that is ready
-/// ([`Sides::one_prefill`]), two decodes and the load limits of
-/// [`pair_load_limits`]: a single request's ([`told`]), with the pair's
-/// part on its two sides. A road's list is the prefills'.
-///
-/// A pair under load limits that read the tokens left to prefill is sized
-/// by its prefills' column, where its own profile reads who holds the
-/// prompt at the prefill phase: one request and its prompt less what the
-/// deepest holder among its prefills holds, never under the floor. A decode
-/// worker prefills nothing: on the decodes the pair is sized at its whole
-/// prompt, and a decode's send counts whole. A decode issued with its
-/// prefill is a send from that issue, and no word takes it back.
-///
-/// A pair of a prompt nobody holds counts whole on both sides. A held pair
-/// of that prompt then passes, for the prefill has room, and books its
-/// estimate there, `left` on this road. One of a prompt nobody holds books
-/// its whole prompt: the prefill stands at its limit. The next held pair
-/// finds no room: it takes a ticket and is counted, and the road keeps
-/// nothing of it, since its step answered inside its decision, ahead of
-/// every stage. The prefill of the pair that booked its estimate is sent,
-/// and its send counts what it booked. The prefill has room again where a
-/// booked pair is given up, and the ticket takes its turn, which holds no
-/// part. The pair is named again at its turn, and its pick states that
-/// nobody held its prompt: the pick puts on the prefill the part the
-/// ticket was issued for. The road keeps the prompt from then on.
+/// The prefill credits its cached prefix. The decode always counts the whole prompt.
 async fn pair_told(road: Road) {
     let Road {
         engine,
@@ -2161,19 +1985,6 @@ fn a_pair_whose_prefill_profile_reads_no_holder_is_sized_whole() {
     assert_eq!(counted(engine, AdmissionResult::Passed), 1);
 }
 
-/// One count: an admission that keeps no booking, under `count-only` at the
-/// whole share, counts a pair on its prefill at the part that `enforce`
-/// books, its estimate off its prefills' column. Over one trace the two
-/// count the same passes, and `count-only` counts `would-hold` where
-/// `enforce` holds.
-///
-/// The one prefill that is ready is overloaded at two whole prompts and two
-/// floors ([`TRACED`]). Three prefill sends stand first, of 9,216 tokens
-/// together: two of prompts nobody held, and one to the holder of its
-/// prompt at the floor. A held pair of the prompt that the prefill holds
-/// whole then passes, for the prefill stands a floor under its limit:
-/// counted whole, the third send would have taken it over. Behind that
-/// pair the prefill has no room, for a pair of any prompt.
 #[test]
 fn a_pair_counts_at_its_estimate_under_count_only_as_under_enforce() {
     let presets = || keyed_by_block(pair_presets());
@@ -2221,20 +2032,6 @@ fn a_pair_counts_at_its_estimate_under_count_only_as_under_enforce() {
     }
 }
 
-/// The lists' own decision judges a pair as the placing call does under
-/// `count-only`, at the whole `share` and at a `share` under 1: the pair
-/// passes while a prefill has room, and is counted `would-hold` where none
-/// has. That decision issues no lease, so what its step puts on a prefill
-/// ends behind it: three pairs in a row pass on the room that the part of
-/// one would take, and the load limits read as they did.
-///
-/// This host's part of the one prefill that is ready is 6,144 tokens at
-/// either share ([`HOSTS_PART`]): the whole of a limit of as many, and
-/// three quarters of a limit of two whole prompts. Two prefill sends stand
-/// first, a miss and a send to its holder at the floor: the prefill stands
-/// a floor under that part, and the floor is the part of a pair whose
-/// prompt it holds whole. Behind one more such send the prefill has no
-/// room, and a pair of either prompt is counted `would-hold`.
 #[test]
 fn the_lists_own_decision_judges_a_pair_as_the_placing_call_does_under_count_only() {
     let (seen, unseen) = (prompt(0), prompt(1_000_000));
@@ -2381,17 +2178,6 @@ fn pair_under_sessions(kept: RulePlaced) -> PolicySpec {
     document
 }
 
-/// A pair of a pinned key that takes a ticket renews no pin: its key's
-/// entry of each side stands in the session table as its last pair left
-/// it, under either word of the rule. The step answers inside the pair's
-/// decision, where the decision is handed its prefills' column, ahead of
-/// the read that follows a pin. At its turn the pair follows its pins, and
-/// that read renews them.
-///
-/// Two prefills stand, each overloaded at a whole prompt, so that the pin
-/// is one prefill of two. The pin's send takes its prefill to its limit,
-/// and the prefill send of a pair of no key takes the other there: that
-/// pair names its prefill, as in a single request's case.
 #[tokio::test]
 async fn a_ticketed_pair_of_a_pinned_key_renews_no_pin() {
     for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {
@@ -2424,7 +2210,7 @@ async fn a_ticketed_pair_of_a_pinned_key_renews_no_pin() {
                 };
                 let document = engine.in_force();
                 let sessions = document.spec.engine().sessions();
-                let told = sessions.told_at(key.session(), from);
+                let told = sessions.pins_and_idle_at(key.session(), from);
                 told.expect("the side's pin").1
             })
         };
@@ -2470,17 +2256,6 @@ async fn a_ticketed_pair_of_a_pinned_key_renews_no_pin() {
     }
 }
 
-/// A pair that its step answers inside its decision counts no word of a
-/// side's shadow, a ticket's as a refusal's: no profile made its decision.
-/// The thread's scratch may still say that the pair before ran under a
-/// binding that names a side's shadow, and the shadows' own first test
-/// turns such a decision away. A pair that passes its step is decided as
-/// ever, and its prefill's shadow is counted once.
-///
-/// The admission holds one ticket. Three held pairs of prompts nobody holds
-/// take the one prefill that is ready over its limit, the fourth takes the
-/// ticket, and the fifth is refused. What a booking put on the prefill, its
-/// end takes off.
 #[test]
 fn a_pair_that_its_step_answers_counts_no_word_of_a_sides_shadow() {
     let mut document = keyed_by_block(pair_presets());
@@ -2548,13 +2323,6 @@ impl PairAdmission for Shut {
     }
 }
 
-/// A pair that passes its step and whose decision unwinds or places it
-/// nowhere leaves no part on a worker of either side, and no turn out. The
-/// step is taken inside the decision, and its turn stands outside it: the
-/// turn ends where the panic passes it, and where the decision picks
-/// nobody. Each of these pairs is counted once, and none is held behind a
-/// part or a turn that another left: a prefill that holds one whole prompt
-/// has no room, two prefills are counted, and each form runs six in a row.
 #[test]
 fn a_pairs_decision_that_unwinds_or_places_nowhere_leaves_no_part_booked() {
     let tokens = prompt(0);

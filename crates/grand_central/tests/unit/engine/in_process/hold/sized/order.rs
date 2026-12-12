@@ -31,16 +31,6 @@ fn ordered(order: Option<&str>) -> &'static InProcess {
     hosted(&queued(holding(presets, 1, pair_load_limits(), 8), queues))
 }
 
-/// Three prefill sends stand first on the one prefill that is ready, of
-/// 9,216 tokens together: two of prompts nobody held, and one to the holder
-/// of its prompt at the floor. The prefill stands at its limit. A pair of a
-/// prompt nobody holds waits on a ticket, and a pair of the prompt that the
-/// prefill holds whole waits behind it. The send at the floor then ends:
-/// the prefill has room for the floor, and for no whole prompt. Under
-/// `first-fit`, and under `best-fit`, the order chooses the later pair by
-/// its estimate, the floor: its pick puts the floor on its holder, and the
-/// first ticket waits on. Under `fifo`, and under a queue that states no
-/// order, the earlier ticket has the turn whatever its size.
 #[tokio::test]
 async fn a_pair_whose_estimate_fits_passes_a_waiting_ticket_under_an_order_that_fits() {
     let whole = f64::from(PROMPT);

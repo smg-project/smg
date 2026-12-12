@@ -732,6 +732,30 @@ const CELLS: &[Cell] = &[
         words: encode::words,
         ..Cell::PLAIN
     },
+    // Three presets more on the three sides of an encode request. Asked
+    // with a route's rule (`--entry place_ruled`, `--entry place_held`),
+    // each counts what its pair's hold costs, or that none stands.
+    Cell {
+        name: "encode_bucket",
+        document: || encode::of("bucket"),
+        request: encode::request,
+        words: encode::words,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "encode_power_of_two",
+        document: || encode::of("power_of_two"),
+        request: encode::request,
+        words: encode::words,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "encode_prefix_hash",
+        document: || encode::of("prefix_hash"),
+        request: encode::request,
+        words: encode::words,
+        ..Cell::PLAIN
+    },
     // An encode request whose items carry their text, each placed on the
     // ring its host lends for the items: the encode side places by the
     // plain ring.
@@ -1050,8 +1074,8 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
-    // Two presets more on both sides of a pair, each with a pair's plain
-    // request: the bucket rule and `passthrough`.
+    // Three presets more on both sides of a pair, each with a pair's plain
+    // request: the bucket rule, `passthrough` and the prefix's hash ring.
     Cell {
         name: "pair_bucket",
         document: || pair::of("bucket"),
@@ -1061,6 +1085,12 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "pair_passthrough",
         document: || pair::of("passthrough"),
+        request: pair::request,
+        ..Cell::PLAIN
+    },
+    Cell {
+        name: "pair_prefix_hash",
+        document: || pair::of("prefix_hash"),
         request: pair::request,
         ..Cell::PLAIN
     },

@@ -32,7 +32,7 @@ use std::{
     sync::{
         atomic::{
             AtomicI32, AtomicU32, AtomicU64, AtomicU8,
-            Ordering::{AcqRel, Acquire, Relaxed},
+            Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
         },
         Arc, Weak,
     },
@@ -43,7 +43,8 @@ use parking_lot::Mutex;
 
 use super::{
     booked::{Booked, Left, DECODES, FIRST},
-    Admitted, BandEntries, LoadLimitRule, LoadLimits, Part, Since, WAITS,
+    has_room, over_bit, Admitted, BandEntries, LoadLimitRule, LoadLimits, Part, WorkerLoad,
+    UNCOUNTED, WAITS,
 };
 use crate::{engine::decision::Target, tracking::lease::Side};
 
@@ -209,25 +210,15 @@ pub(crate) struct Listed {
     /// the count of the request's class.
     mark: Mark,
     band: i32,
-    tokens: u32,
-    /// The tokens left to prefill that the request holds of its load
-    /// limits' sum: its booked estimate, and from its send what that send
-    /// counts ([`LoadLimits::sent_listed`]).
-    uncached: AtomicU32,
+    /// Each side starts at the ticket estimate. Its dispatch replaces both counts together.
+    parts: [AtomicU64; 2],
     pools: u8,
     /// The pools of `pools` on which the request stands booked or its
     /// send is counted: a dispatch that sends nothing clears its pool, and
     /// a later one that is counted sets it again ([`LoadLimits::sent_listed`]).
     holding: AtomicU8,
-    /// The member that the part stands on in the first pool and in the
-    /// decodes', as the listing found them ([`Admitted::members_of`]):
-    /// `None` for a worker that no load limit counts, and for a pool that
-    /// the part does not book. An arrival asks them whether the request's
-    /// end gives it a worker ([`Self::frees`]). Each is held weakly: a
-    /// room owns its list and a member owns its room, so a listing that
-    /// kept a member kept a retired document's load limits for good. A
-    /// member that left frees nothing.
-    on: [Option<Weak<Since>>; 2],
+    /// A listing must not keep a departed membership alive.
+    on: [Option<Weak<WorkerLoad>>; 2],
     /// Its class and its shard: where its count stands.
     class: u8,
     shard: u8,
@@ -275,14 +266,18 @@ impl Listed {
     }
 
     /// The request's part as its workers' counts hold it now.
-    fn part(&self) -> Part {
+    fn packed(part: Part) -> u64 {
+        (u64::from(part.tokens) << 32) | u64::from(part.uncached)
+    }
+
+    fn part(&self, pool: usize) -> Part {
+        let word = self.parts[pool].load(Relaxed);
         Part {
-            tokens: self.tokens,
-            uncached: self.uncached.load(Relaxed),
+            tokens: (word >> 32) as u32,
+            uncached: word as u32,
         }
     }
 
-    /// The request's band.
     #[cfg(feature = "controller")]
     pub(crate) const fn band(&self) -> i32 {
         self.band
@@ -372,16 +367,13 @@ pub(crate) struct List {
     /// that call ([`Self::owe`]).
     owed: AtomicU32,
     shards: [Shard; SHARDS],
-    /// The load limits that keep the list, for a caller that holds them by
-    /// reference alone.
-    room: Weak<LoadLimits>,
     /// The model the load limits are of: its order of tickets takes the
     /// room of a request put out.
     model: Box<str>,
 }
 
 impl List {
-    /// The list of the load limits `room`, of `model`, under `entries`:
+    /// The list of `model` under `entries`:
     /// `None` where no entry states the right.
     ///
     /// Out of line, and boxed here: the list is large and its shards are
@@ -390,11 +382,7 @@ impl List {
     /// document.
     #[cold]
     #[inline(never)]
-    pub(super) fn of(
-        entries: &BandEntries,
-        model: &str,
-        room: &Weak<LoadLimits>,
-    ) -> Option<Box<Self>> {
+    pub(super) fn of(entries: &BandEntries, model: &str) -> Option<Box<Self>> {
         let over = entries.right_over()?;
         let (ranges, stated) = entries.ranges();
         Some(Box::new(Self {
@@ -404,7 +392,6 @@ impl List {
             listings: AtomicU64::new(0),
             owed: AtomicU32::new(0),
             shards: Default::default(),
-            room: Weak::clone(room),
             model: model.into(),
         }))
     }
@@ -451,7 +438,7 @@ impl List {
     fn list_as(
         &self,
         (part, pools, band): (Part, u8, i32),
-        on: [Option<Arc<Since>>; 2],
+        on: [Option<Weak<WorkerLoad>>; 2],
         mark: Mark,
         named: Option<AtomicI32>,
     ) -> Option<Arc<Listed>> {
@@ -466,11 +453,10 @@ impl List {
         let listed = Arc::new(Listed {
             mark,
             band,
-            tokens: part.tokens,
-            uncached: AtomicU32::new(part.uncached),
+            parts: [part; 2].map(|part| AtomicU64::new(Listed::packed(part))),
             pools,
             holding: AtomicU8::new(pools),
-            on: on.map(|on| on.as_ref().map(Arc::downgrade)),
+            on,
             class: u8::try_from(class).unwrap_or(0),
             shard: u8::try_from(at).unwrap_or(0),
             turn,
@@ -548,27 +534,11 @@ impl List {
         self.shards.iter().any(counts)
     }
 
-    /// Puts out one listed request of a band under `floor`, the lowest band
-    /// of the arrival's entry, that `serves` the arrival: the one put out,
-    /// or `None`.
-    ///
-    /// The counts are read first: where every class under the entry reads
-    /// zero, nothing more is read and no lock is taken. Else the classes
-    /// are walked the lowest first, each shard from its newest entry, and
-    /// [`REACH`] entries are read at the most over all of them, ended ones
-    /// too. The walk stops behind the first class that holds a request
-    /// which serves. Of the requests read there, the one of the lowest band
-    /// goes, and of that band the one placed last: one compare-and-swap
-    /// takes its mark. Where its first byte or its end took the mark first,
-    /// nobody is put out.
-    ///
-    /// `by` is the arrival's band. A lease that a controller listed takes
-    /// it ahead of its mark, by one compare-and-swap from [`UNNAMED`]: the
-    /// arrival whose band the entry takes tries the mark, and any other
-    /// gives up there, as where the mark is lost. The walk holds no lock
-    /// where it ends, so two arrivals may choose one request. The lease's
-    /// end reads the mark first, so it reads the band of the one arrival
-    /// that put the request out, and never ahead of that write.
+    /// Search up to `REACH` entries, lowest class first. Prefer the lowest
+    /// band and then the newest entry. A first byte or an end can still win
+    /// the mark. Two arrivals may choose the same entry without holding a
+    /// lock. On a controller only the one that sets the band tries the mark,
+    /// so the end sees the right band as soon as it sees the mark.
     pub(crate) fn put_out(
         &self,
         floor: i32,
@@ -679,58 +649,81 @@ impl List {
 }
 
 impl LoadLimits {
+    /// Could ending this request reopen its worker under every blocking rule?
+    /// Subtract whole units still in the tally before weighting. A restate may
+    /// already have moved some units to the reported side of the comparison.
+    fn reopens(&self, load: &WorkerLoad, level: usize, off: (i64, i64, i64)) -> bool {
+        let word = load.over.load(SeqCst);
+        let turn = load.restating.load(SeqCst);
+        if word & UNCOUNTED != 0 || has_room(word, level) || turn & 1 != 0 {
+            return false;
+        }
+        let entries = &self.hold.entries;
+        let on = load.on.read();
+        let taken = (off.0.min(on.0), off.1.min(on.1), off.2.min(on.2));
+        let stays = (on.0 - taken.0, on.1 - taken.1, on.2 - taken.2);
+        let rest = (off.0 - taken.0, off.1 - taken.1, off.2 - taken.2);
+        let rules = self.readings(load);
+        let frees = rules.enumerate().all(|(at, (rule, stated))| {
+            if word & over_bit(at, level) == 0 || !rule.reads_sends() {
+                return true;
+            }
+            let (held, cap) = stated.read();
+            let (over, back) = rule.marks(entries, level, cap);
+            let beside = self.each() * rule.added(rest);
+            let frees = self.is_back((over, back), held, rule.added(stays), beside);
+            rule.ends_free() && frees
+        });
+        // A restate that ran inside the reads moved its sends between them.
+        frees && load.restating.load(SeqCst) == turn
+    }
+
     /// The list of the requests an arrival may put out: `None` under
     /// entries that state no right.
     pub(crate) fn put_out_list(&self) -> Option<&List> {
         self.outs.as_deref()
     }
 
-    /// These load limits as their list keeps them, for a caller that holds
-    /// them by reference alone: `None` where they keep no list, or go.
+    /// The placing call leaves an owned reference for the listing.
     pub(crate) fn listing(&self) -> Option<Arc<Self>> {
-        self.outs.as_deref()?.room.upgrade()
+        self.listing.upgrade()
     }
 
-    /// A dispatch of `listed` on `side` was told, its booking on that
-    /// side's pool ended ([`Listed::pool_sent_by`]). `held` says what the
-    /// counts hold of that side behind it: the tokens of its prompt that
-    /// its worker holds where they hold its send, by which the first pool
-    /// counts what is left to prefill ([`Self::left`]), and `None` where
-    /// they hold nothing of it.
-    pub(crate) fn sent_listed(&self, listed: &Listed, side: Side, held: Option<u32>) {
+    /// A dispatch replaces this side's booking. Its listing determines the
+    /// pool. A missing credit means that side sent nothing.
+    pub(crate) fn sent_listed(&self, listed: &Listed, side: Side, held: Option<(u32, u32)>) {
         let pool = listed.pool_sent_by(side);
-        let Some(held) = held else {
-            listed.holding.fetch_and(!pool, Relaxed);
+        if pool == 0 {
+            return;
+        }
+        let Some((tokens, held)) = held else {
+            listed.holding.fetch_and(!pool, AcqRel);
             return;
         };
-        listed.holding.fetch_or(pool, Relaxed);
-        if pool & FIRST != 0 && self.sized() {
-            listed
-                .uncached
-                .store(self.left(listed.tokens, held), Relaxed);
-        }
+        let uncached = if pool == FIRST && self.sized() {
+            self.left(tokens, held)
+        } else {
+            0
+        };
+        let part = Listed::packed(Part { tokens, uncached });
+        listed.parts[usize::from(pool == DECODES)].store(part, Relaxed);
+        listed.holding.fetch_or(pool, AcqRel);
     }
 
-    /// What the end of `listed` frees of the counts of `pool`, by what its
-    /// listing holds ([`Listed::holding`]): one request, its tokens and its
-    /// tokens left to prefill, or nothing. A send to a worker that left
-    /// its pool is credited all the same.
+    /// The listing's current charge on this pool, before checking membership.
     pub(crate) fn frees(&self, listed: &Listed, pool: usize) -> [i64; 3] {
-        if listed.holding.load(Relaxed) & (1 << pool) == 0 {
+        if listed.holding.load(Acquire) & (1 << pool) == 0 {
             return [0; 3];
         }
-        let part = listed.part();
-        if !self.sized() {
+        let part = listed.part(pool);
+        if pool != 0 || !self.sized() {
             return [1, part.tokens.into(), 0];
         }
         let whole = Left(part).whole();
         [1, whole.tokens.into(), whole.uncached.into()]
     }
 
-    /// Whether the end of `listed` would give a worker room for a band of
-    /// `level` in each pool of `lacking`: the request's part stands on a
-    /// worker there ([`Self::frees`]), and that worker would have room for
-    /// the band without it ([`Since::frees`]).
+    /// The victim must reopen its own worker in every pool that lacks room.
     fn gives(&self, listed: &Listed, lacking: u8, level: usize) -> bool {
         listed.on.iter().enumerate().all(|(pool, on)| {
             if lacking & (1 << pool) == 0 {
@@ -738,7 +731,7 @@ impl LoadLimits {
             }
             let [requests, tokens, left] = self.frees(listed, pool);
             let on = on.as_ref().and_then(Weak::upgrade);
-            requests != 0 && on.is_some_and(|on| on.frees(level, (requests, tokens, left)))
+            requests != 0 && on.is_some_and(|on| self.reopens(&on, level, (requests, tokens, left)))
         })
     }
 
@@ -762,34 +755,13 @@ impl LoadLimits {
         (listed, floor.is_some_and(|floor| list.any_under(floor)))
     }
 
-    /// Puts one placed request out for an arrival of `band` that waits:
-    /// the band of the request put out, or `None`.
-    ///
-    /// Nobody is put out for a band whose entry states no right. The
-    /// request put out is of a band under the arrival's entry. It stands
-    /// on a worker that would have room for the arrival's band without it
-    /// ([`Since::frees`]), in each pool where no worker has room for that
-    /// band now ([`Self::lacking`]): its end then gives the arrival's
-    /// order a turn, by the rule of every turn ([`Self::book`]). The pools
-    /// are read once, behind the list's counts: an arrival that finds
-    /// every count at zero reads none.
-    ///
-    /// Nobody is put out for an arrival that finds a worker with room in
-    /// every pool: it waits behind a ticket, and for no worker. Nobody is
-    /// put out where the encoders' pool has no worker with room: no placed
-    /// request stands on an encoder. And nobody is put out off a worker
-    /// that stands over a load limit whose count of sends takes no end
-    /// ([`ends_free`]): no send's end frees room there, so the request
-    /// would go for nothing.
-    ///
-    /// The request is counted as put out here, by both bands. A lease that
-    /// a controller listed is only named here: the arrival's band is left
-    /// with its entry, and its controller counts it where the lease ends
-    /// with no byte sent ([`Self::count_put_out`]).
+    /// Try one lower band request only where its end could give the arrival
+    /// room. No placed request holds an encoder. A controller counts an
+    /// eviction when the named lease ends without a first byte.
     pub(crate) fn put_out(&self, band: i32) -> Option<i32> {
         let list = self.outs.as_deref()?;
         let floor = self.hold.entries.right_of(band)?;
-        if !list.any_under(floor) {
+        if self.waiting_for_count() || !list.any_under(floor) {
             return None;
         }
         let level = self.hold.entries.level_of(band);
@@ -864,12 +836,12 @@ impl Admitted {
     }
 }
 
-/// Whether the end of a sent request frees its part on `rule`: each count
-/// of sends that the load limit reads takes ends. A count with a time
-/// limit (`sent_ttl_ms`) reads a send to that limit, whatever ends.
-pub(super) fn ends_free(rule: &LoadLimitRule) -> bool {
-    let counts = [&rule.sent, &rule.untold, &rule.left];
-    counts.into_iter().flatten().all(|count| count.takes_ends())
+impl LoadLimitRule {
+    /// A time-limited count keeps its sends until their expiry, even after an end.
+    fn ends_free(&self) -> bool {
+        let counts = [&self.sent, &self.untold, &self.left];
+        counts.into_iter().flatten().all(|count| count.takes_ends())
+    }
 }
 
 #[cfg(test)]

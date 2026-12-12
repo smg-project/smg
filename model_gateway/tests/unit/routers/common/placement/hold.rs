@@ -329,11 +329,6 @@ pub(crate) async fn amount_with_no_room(refusal: Response) -> String {
     amount.to_owned()
 }
 
-/// A request that finds no room takes a ticket, and its route's hold keeps
-/// it. The route waits, and no ask stands in its frame meanwhile. Room
-/// opens where the request ahead is given up, and the turn comes behind
-/// that call. The next ask states the ticket with the wait left to it, and
-/// the engine places the request. That ask leaves nothing in its hold.
 #[tokio::test(start_paused = true)]
 async fn a_held_request_waits_for_its_turn_and_is_placed_with_its_ticket() {
     let (registry, policies) = single(60_000);
@@ -571,7 +566,8 @@ async fn a_bands_own_cap_refuses_its_next_request_while_another_band_still_takes
 fn reserving() -> (Arc<WorkerRegistry>, PolicyRegistry) {
     let words = serde_json::json!({ "reserved_share": 0.5 });
     let mut text = serde_json::to_value(banded_spec(words)).expect("the spec's text");
-    let two = serde_json::json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+    let two =
+        serde_json::json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     text["admissions"]["batch"]["load_limits"] = two;
     let document = serde_json::from_value(text).expect("a spec of two sends a worker");
     single_under(&document)
@@ -592,16 +588,6 @@ fn ask_under_the_queue(
     select_single(registry, policies, MODEL, POOL, None, inputs, stated)
 }
 
-/// A queue's reserve keeps its share of a worker's room from the bands
-/// under the queue, in a gateway alone. The admission's queue of one band
-/// names the band -100 and reserves half of the load limit, which takes
-/// two sends a worker. A request of the band -200 takes one. The next of
-/// that band finds the worker at its band's mark and takes a ticket, with
-/// one send free. A request of the queue's band is placed meanwhile: it
-/// takes the reserve's send. With the first placement given up that send
-/// still holds the worker at the lower band's mark, and the ticket waits
-/// on. Once it is given up too the held request's turn comes, and it is
-/// placed.
 #[tokio::test(start_paused = true)]
 async fn a_bands_reserve_holds_the_bands_under_it_while_its_own_band_is_placed() {
     let (registry, policies) = reserving();
@@ -832,11 +818,6 @@ fn ordered(order: &str) -> (Arc<WorkerRegistry>, PolicyRegistry) {
     single_under(&ordered_spec(order))
 }
 
-/// The time a case of a band's order sleeps behind room that opens: a
-/// second and a half. The engine's upkeep comes once a second, so one whole
-/// pass of it reads the room ahead of the case's next row.
-const PAST_A_PASS: Duration = Duration::from_millis(1_500);
-
 /// One ask of the gateway's engine for a request of the band -100 whose
 /// prompt is `size` tokens, with `hold` lent.
 fn ask_sized(
@@ -875,12 +856,6 @@ fn small_behind_large(
     ([stays, leaves], [large, small])
 }
 
-/// Under `fifo` a small request waits behind a large one of its band. The
-/// worker has room again, and the band's first ticket goes whatever its
-/// size: the large request is placed with its ticket, and the small one
-/// waits on behind it, since the worker stands over its limit. A limit
-/// that names a request's own measure holds the large one where it does
-/// not fit, and the small one behind it.
 #[tokio::test(start_paused = true)]
 async fn under_fifo_a_small_request_waits_behind_a_large_one() {
     let (registry, policies) = ordered("fifo");
@@ -889,38 +864,26 @@ async fn under_fifo_a_small_request_waits_behind_a_large_one() {
     let hold = large.await.expect("the large request's turn comes");
     let placed = ask_sized(&registry, &policies, 8, Some(&hold));
     assert!(placed.is_ok(), "the large request is placed at its turn");
-    tokio::time::sleep(PAST_A_PASS).await;
     let waits = futures::poll!(&mut small).is_pending();
     assert!(waits, "the small request waits behind the large one");
 }
 
-/// Under `first-fit` the band's requests go by arrival, as under `fifo`:
-/// every ticket fits alike where the worker has room. The large request's
-/// turn comes under the queue's threshold, and it is placed with its
-/// ticket. The small request waits on behind it. A limit that names a
-/// request's own measure lets the small one pass a large one that does
-/// not fit.
 #[tokio::test(start_paused = true)]
-async fn under_first_fit_a_small_request_waits_behind_a_large_one_too() {
+async fn under_first_fit_a_small_request_passes_a_large_one_that_cannot_fit() {
     let (registry, policies) = ordered("first-fit");
-    let ([_stays, leaves], [large, mut small]) = small_behind_large(&registry, &policies);
+    let ([_stays, leaves], [mut large, small]) = small_behind_large(&registry, &policies);
     drop(leaves);
-    let hold = large.await.expect("the large request's turn comes");
-    let placed = ask_sized(&registry, &policies, 8, Some(&hold));
-    assert!(placed.is_ok(), "the large request is placed at its turn");
-    tokio::time::sleep(PAST_A_PASS).await;
-    let waits = futures::poll!(&mut small).is_pending();
-    assert!(waits, "the small request waits behind the large one");
+    let hold = small
+        .await
+        .expect("four tokens are free for a request of two");
+    let placed = ask_sized(&registry, &policies, 2, Some(&hold));
+    assert!(placed.is_ok(), "the small request is placed at its turn");
+    assert!(
+        futures::poll!(&mut large).is_pending(),
+        "eight tokens still do not fit"
+    );
 }
 
-/// Past the queue's threshold no request passes the large one. The two
-/// requests wait eleven seconds, a second past the threshold: under a
-/// paused clock a ticket's age reads a moment short of the time slept.
-/// The worker then has room again, and the large request goes first: it
-/// is starved, and under `first-fit` no ticket passes a starved one. The
-/// small request waits on behind it. A limit that names a request's own
-/// measure holds a starved request that does not fit, and every ticket
-/// behind it.
 #[tokio::test(start_paused = true)]
 async fn past_its_threshold_no_request_passes_a_large_one_under_first_fit() {
     let (registry, policies) = ordered("first-fit");
@@ -930,7 +893,6 @@ async fn past_its_threshold_no_request_passes_a_large_one_under_first_fit() {
     let hold = large.await.expect("the starved request's turn comes");
     let placed = ask_sized(&registry, &policies, 8, Some(&hold));
     assert!(placed.is_ok(), "the starved request is placed at its turn");
-    tokio::time::sleep(PAST_A_PASS).await;
     let waits = futures::poll!(&mut small).is_pending();
     assert!(waits, "no request passes the starved one");
 }
@@ -1205,14 +1167,6 @@ fn logged(policies: &PolicyRegistry) -> [u64; 2] {
     })
 }
 
-/// The gateway's start takes an admission under `count-only` that states a
-/// share under 1, and the engine books a request that passes until its
-/// send. The one worker's load limit takes four sends, and this host's half
-/// is two. Two requests of a held band pass, and nothing of them is sent
-/// yet: their parts bring the worker to this host's half, so the third and
-/// the fourth are counted `would-hold`. Each is placed all the same, since
-/// no request waits under `count-only`. A request given up ahead of its send
-/// books its part no more: with the four given up, the next passes.
 #[tokio::test]
 async fn a_log_only_admission_at_a_share_books_a_request_until_its_send() {
     let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
@@ -1287,17 +1241,6 @@ fn pinned_then_kept(
     [(first, first_sent), (kept, kept_sent)]
 }
 
-/// An admission's load limit stands beside a sessions rule that keeps its picks
-/// from the profile, and counts the send of a request the rule kept. The
-/// gateway's table takes the two together. The load limit takes two sends
-/// a worker, and the gateway has one worker. A key's first request is the
-/// profile's own: its send takes one place on the worker and pins the key.
-/// The key's next request is placed by that pin alone: the profile is told
-/// nothing of it. Its send is said. No profile's count takes it, the
-/// admissions' own count does, and the worker stands at its limit: a
-/// request with no key finds no room and takes a ticket. Were the kept
-/// send not counted, the worker would stand at one send of two, and that
-/// request would pass.
 #[tokio::test]
 async fn a_request_a_sessions_rule_kept_from_the_profile_fills_its_admissions_line() {
     let (registry, policies) = single_under(&keeping_spec());
@@ -1307,17 +1250,6 @@ async fn a_request_a_sessions_rule_kept_from_the_profile_fills_its_admissions_li
     assert!(hold.waits(), "the kept request's send is counted");
 }
 
-/// The end of a request that a sessions rule kept from the profile is told
-/// to the admissions' own count, which took its send: the send leaves the
-/// load limit at that end, as any send does. The gateway's one worker is
-/// brought to its limit of two sends by a key's first request and by the
-/// one the rule kept, and a request with no key waits. The kept request
-/// then ends, and the turn comes at the engine's upkeep, inside five
-/// seconds of the case's own clock. No worker reports in the case, and the
-/// key's first request stays in flight: the room is of the kept request's
-/// end alone. A turn puts nothing on a worker, so the load limit reads the
-/// first request's send, one of two, until the request is placed with its
-/// ticket.
 #[tokio::test(start_paused = true)]
 async fn a_request_a_sessions_rule_kept_from_the_profile_leaves_its_line_at_its_end() {
     use smg_worker::load::state::TestFeed;

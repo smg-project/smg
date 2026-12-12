@@ -248,19 +248,6 @@ fn an_encode_request_whose_prefill_profile_reads_no_holder_is_sized_whole() {
     assert_eq!(counted(engine, AdmissionResult::Passed), 1);
 }
 
-/// One count, as a pair's: an admission that keeps no booking, under
-/// `count-only` at the whole share, counts an encode request on its prefill
-/// at the part that `enforce` books, its estimate off its prefills' column.
-/// Over one trace the two count the same passes, and `count-only` counts
-/// `would-hold` where `enforce` holds.
-///
-/// The one prefill that is ready is overloaded at two whole prompts and two
-/// floors ([`TRACED`]). Three prefill sends stand first, of 9,216 tokens
-/// together: two of prompts nobody held, and one to the holder of its
-/// prompt at the floor. A held request of the prompt that the prefill holds
-/// whole then passes, for the prefill stands a floor under its limit:
-/// counted whole, the third send would have taken it over. Behind that
-/// request the prefill has no room, for a request of any prompt.
 #[test]
 fn an_encode_request_counts_at_its_estimate_under_count_only_as_under_enforce() {
     let presets = || keyed_by_block(encode_presets());
@@ -324,21 +311,6 @@ fn decided_by_the_lists(engine: &InProcess, three: &Three, tokens: &[u32]) -> (D
     (decision, placed.encoders().len())
 }
 
-/// The lists' own decision judges an encode request as the placing call
-/// does under `count-only`, at the whole `share` and at a `share` under 1,
-/// as it judges a pair: the request passes while a prefill has room, and is
-/// counted `would-hold` where none has. That decision issues no lease, so
-/// what its step puts on a prefill ends behind it: three requests in a row
-/// pass on the room that the part of one would take, and the load limits
-/// read as they did. Each is decided with its item's encoder.
-///
-/// This host's part of the one prefill that is ready is 6,144 tokens at
-/// either share ([`HOSTS_PART`]): the whole of a limit of as many, and
-/// three quarters of a limit of two whole prompts. Two prefill sends stand
-/// first, a miss and a send to its holder at the floor: the prefill stands
-/// a floor under that part, and the floor is the part of a request whose
-/// prompt it holds whole. Behind one more such send the prefill has no
-/// room, and a request of either prompt is counted `would-hold`.
 #[test]
 fn the_lists_own_decision_judges_an_encode_request_as_the_placing_call_does_under_count_only() {
     let (seen, unseen) = (prompt(0), prompt(1_000_000));
@@ -534,19 +506,6 @@ fn no_step_takes_a_request_with_an_item_of_a_pairs_binding() {
     drop(first);
 }
 
-/// A load limit of the encoders beside two that read the tokens left to
-/// prefill, under a view that reads a report for fifteen seconds: it reads
-/// the requests that wait at the one encoder, four an encoder. A request
-/// that is sized by its prefills' column is asked of its own road's pools:
-/// its pair's two, and the encoders' too. While three wait there, a held
-/// request of a prompt that a prefill holds whole books the floor, with an
-/// item as with none. Once five wait, the encoder has no room, and each
-/// such request takes a ticket and books nothing. A later report gives the
-/// encoder room again: both tickets have their turn, and a turn holds no
-/// part. A turn counts on the two sides whose load limits read a send, and
-/// not among the encoders, whose load limit reads a report alone. Each
-/// request's pick puts its estimate on its prefill, and the first one's
-/// request is placed with its item's encoder.
 #[tokio::test(start_paused = true)]
 async fn an_encoder_with_no_room_holds_a_sized_request_with_an_item_and_one_with_none() {
     let lines = json!({

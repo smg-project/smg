@@ -75,7 +75,7 @@ Over any other it refuses the field as not in this build.
 | `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
 | `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, and a canary by `tenants`. With `stating_priorities`, a tenant's `max_priority`. |
 | `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. With `stating_tenants`, a tenant's `max_priority`. |
-| `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | No field. `share: auto` follows the count there, and hands out nothing until a first count. Without `stating_hosts` a host is one host alone and takes the whole. |
+| `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | `share: auto` follows the count. Before the first count, load limits allow one request and rate limits stay shut. Without `stating_hosts` the host takes the whole. |
 | `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
 | `holding_labels` | It decides every request through the engine over worker lists (`InProcess`). That engine holds a binding's requests to the workers that carry its labels. | `labels` on a binding. |
 | `keying_by_binding` | It reads the key by binding through `InProcess::place`, `InProcess::place_overriding`, or `AppliedSpec::key_sources_of` in its own maker. | Beside a match on a request fact, bindings that can take the same request may read different keys through their `sessions` rules. |
@@ -552,6 +552,11 @@ So does `consistent-hash` where it sets `bounded_load`.
 
 A stock picker that draws two workers spares a first attempt with no demand and no budget that cost: the draw asks the rule of the workers it lands on.
 It does so in a spec whose every single place is such a draw, over sixteen workers or more, none of several ranks.
+
+A pair and an encode request that state a rule are held the same way, where the scorer orders a prefill's rows or a decode's (`orders_at`).
+That costs one call of the rule for each prefill and for each decode, ahead of the first decision.
+The stock `bucket` answers `true` too, and it orders a prefill's rows alone.
+A stock picker that draws two workers is the exception: under it no scorer holds a pair, and the rule is asked of the pick.
 
 These methods may move behind one `hints()` value before the first release.
 [`best` with a sample](stages.md#best-with-a-sample) lists the stock scorers that work on a draw.

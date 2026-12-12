@@ -49,7 +49,7 @@ use zip::{CompressionMethod, ZipArchive};
 
 use super::*;
 use crate::{
-    kv_events,
+    kv_events::{self, KvEventRelay},
     testing::{
         assert_bucket_edges, assert_golden, bound_port, captured_logs, handshake_address, http_get,
         next_batch, reported_alive, servicer_config, Bounded,

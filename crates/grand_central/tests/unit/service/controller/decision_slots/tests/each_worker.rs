@@ -1,8 +1,4 @@
-//! The cases of a load limit that judges each worker by itself, where a
-//! controller decides: each case of the engine's own entry, played again
-//! on a controller's deciding thread with the same answers. A gateway's
-//! ask is the wire's frame, the serve's own task tells the load reports,
-//! and a turn is one that the controller tells the gateway.
+//! The per-worker cases through the controller’s decision thread and lease frames.
 
 use serde_json::{json, Value};
 use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
@@ -14,14 +10,9 @@ use crate::{
     service::controller::lifecycle::tests::{a_dispatched, a_released},
 };
 
-/// The model of one more worker, which numbers the publications. Its
-/// report tells which publication a load limit of that model has read,
-/// where two publications state the same loads of the model's own workers.
+/// A distinct load on this model distinguishes publications with identical worker counts.
 const OTHER_MODEL: &str = "model-b";
 
-/// One load limit: `capacity` for each worker, on the sum of `metrics`. It
-/// reopens at the limit itself: a worker has room again as soon as its
-/// load stands under it.
 fn limit(capacity: u64, metrics: &[&str]) -> Value {
     let metrics: Vec<Value> = metrics.iter().map(|name| json!({ "name": name })).collect();
     json!({ "limit": capacity, "metrics": metrics, "reopen_at_percent": 100 })
@@ -255,10 +246,6 @@ async fn release(bed: &Bed, answer: &proto::DecideAnswer) {
     settled(|| MemoryStore::get(&bed.store, GATEWAY, id).is_none()).await;
 }
 
-/// Four workers stand under a limit of 8 requests each, queued or sent
-/// since their report. Two report 12 queued requests and two report 4. A
-/// request of a queued priority passes, for two workers have room, and its
-/// profile places it on one of them. So does the next.
 #[tokio::test]
 async fn a_request_passes_where_a_worker_has_room_and_goes_to_such_a_worker() {
     let (mut bed, mut reports) = reporting(4, &[queued_limit()]).await;
@@ -271,17 +258,13 @@ async fn a_request_passes_where_a_worker_has_room_and_goes_to_such_a_worker() {
     reports.stop().await;
 }
 
-/// Four workers stand at their limit of 8, and four requests wait on
-/// tickets. Then the third worker reports 7. One worker has room, so one
-/// request goes: the first in line. It is placed on that worker, and its
-/// send brings the worker to its limit again. Nobody else goes.
 #[tokio::test]
 async fn one_request_goes_where_one_worker_has_room() {
     let (mut bed, mut reports) = reporting(4, &[queued_limit()]).await;
     reports.publish(&bed, [8; 4].map(queued)).await;
     let turns = turns(&bed);
     let [first, second, third, fourth] = waiting(&mut bed, [1, 2, 3, 4], 0).await;
-    reports.publish(&bed, [8, 8, 7, 8].map(queued)).await;
+    reports.publish(&bed, [8, 8, 7, 9].map(queued)).await;
     assert_turns(&turns, [&first]);
     let answer = bed.ask(first).await;
     assert_eq!(picked(&answer), bed.workers[2], "the worker with room");
@@ -293,11 +276,6 @@ async fn one_request_goes_where_one_worker_has_room() {
     reports.stop().await;
 }
 
-/// A limit that reopens at itself gives a worker room again as soon as its
-/// load stands under it. Two workers run 20 requests each under a limit of
-/// 20, and two requests wait. A report of 20 again leaves both workers
-/// overloaded. At 19 the first worker has room and one request goes,
-/// though 19 stands over nine tenths of 20.
 #[tokio::test]
 async fn a_worker_under_its_limit_again_takes_a_request_with_no_rest() {
     let running_limit = limit(20, &["load.running", "sent.requests"]);
@@ -308,7 +286,7 @@ async fn a_worker_under_its_limit_again_takes_a_request_with_no_rest() {
     let [first, second] = waiting(&mut bed, [1, 2], 0).await;
     reports.publish(&bed, [20; 2].map(running)).await;
     assert_turns(&turns, []);
-    reports.publish(&bed, [19, 20].map(running)).await;
+    reports.publish(&bed, [19, 21].map(running)).await;
     assert_turns(&turns, [&first]);
     still_waiting(&mut bed, second).await;
     let answer = bed.ask(first).await;
@@ -317,13 +295,6 @@ async fn a_worker_under_its_limit_again_takes_a_request_with_no_rest() {
     reports.stop().await;
 }
 
-/// One waiting request goes for each worker that has room, and the next
-/// when that one has been placed. Four workers stand at their limit of 8,
-/// and six requests wait. While no worker has room nobody goes. Then two
-/// workers report an empty queue: two requests go, not six, though the two
-/// workers have room for sixteen. The first is placed and sent, and the
-/// third goes. The second is placed and given up ahead of its send, and
-/// the fourth goes. The last two wait on.
 #[tokio::test]
 async fn one_turn_goes_out_for_each_worker_that_has_room() {
     let (mut bed, mut reports) = reporting(4, &[queued_limit()]).await;
@@ -350,12 +321,6 @@ async fn one_turn_goes_out_for_each_worker_that_has_room() {
     reports.stop().await;
 }
 
-/// A worker is overloaded where it stands over any one limit of its role.
-/// Two workers stand under two limits: 4 requests running or sent, and 8
-/// queued. The first reports 9 queued: it is over the second limit alone,
-/// and the other worker takes the request. Then the other reports 4
-/// running. Each worker is over one of its limits, so the next request
-/// waits.
 #[tokio::test]
 async fn a_worker_over_one_of_two_limits_takes_nothing_while_another_takes_the_request() {
     let limits = [
@@ -376,11 +341,6 @@ async fn a_worker_over_one_of_two_limits_takes_nothing_while_another_takes_the_r
     reports.stop().await;
 }
 
-/// A limit in tokens opens the same way. Two workers hold 200,000 resident
-/// tokens each under a limit of 200,000, and two requests of 150 tokens
-/// wait. A report of 200,000 again leaves both workers overloaded. At
-/// 199,999 the first worker has room and one request goes. Room is yes or
-/// no: the request's 150 tokens play no part, and its lease states them.
 #[tokio::test]
 async fn a_limit_in_tokens_opens_as_soon_as_a_worker_stands_under_it() {
     let tokens = limit(200_000, &["load.resident_tokens", "sent.tokens"]);

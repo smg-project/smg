@@ -266,13 +266,6 @@ fn counted_in(engine: &InProcess, band: Option<i32>, result: AdmissionResult) ->
     count
 }
 
-/// A queue's reserve keeps its share of each worker's room under every
-/// load limit from the bands under the queue. A request of such a band
-/// takes a ticket where every worker stands at its band's mark, while each
-/// is under its whole mark, and a request of the queue's own band is
-/// placed at once into the reserve. The ticket's turn comes where one
-/// worker has room for its band again, and puts nothing on a worker: the
-/// request's pick does.
 #[tokio::test]
 async fn a_band_under_a_reserve_waits_while_the_reserve_takes_the_band_over_it() {
     // Each worker holds two sends. The half reserve leaves one for band -100.
@@ -314,12 +307,6 @@ async fn a_band_under_a_reserve_waits_while_the_reserve_takes_the_band_over_it()
     drop((placed, low));
 }
 
-/// A starved ticket is judged by each worker's whole mark: no reserve
-/// holds it back. A request of a band under the reserve takes a ticket
-/// where its worker stands over the band's mark. At its queue's threshold
-/// the upkeep's pass gives it its turn, into the reserve. A worker at its
-/// whole mark keeps a starved ticket waiting too, until a part comes off
-/// it.
 #[tokio::test]
 async fn a_starved_ticket_takes_the_room_a_reserve_keeps_from_its_band() {
     // The worker holds two sends. A three-quarter reserve leaves a mark
@@ -387,15 +374,6 @@ async fn a_starved_ticket_takes_the_room_a_reserve_keeps_from_its_band() {
     drop((placed, taken));
 }
 
-/// The room's look says what its booking says over real load limits of
-/// each kind that the room's one dispatch tells apart
-/// ([`Room::candidate`], [`Room::book`]): with a queue's reserve over the
-/// part's band and with none, under a load limit that reads a request's
-/// whole prompt and under one that reads its tokens left to prefill. Both
-/// read the reserve: a band under it takes a turn for each worker that
-/// stands under the band's own mark. Neither reads the part's size: a
-/// turn stands while more workers have room than turns are out, and puts
-/// nothing on a worker.
 #[test]
 fn a_rooms_look_says_what_its_booking_says_over_each_kind_of_load_limit() {
     let check = |term: &str, reserves: bool| {
@@ -492,11 +470,6 @@ fn a_reserve_under_count_only_counts_what_it_would_hold_and_places_it() {
     drop((sent, over, high));
 }
 
-/// A worker is overloaded and has room again for a band by the band's own
-/// mark. At its whole mark it is overloaded for every band, and it has
-/// room first for the bands over the reserve, at the reopen mark of its
-/// whole mark. The bands under the reserve wait on, until one worker is
-/// back at the reopen mark of their own mark.
 #[tokio::test]
 async fn a_load_limit_clears_for_a_band_at_the_reopen_mark_of_its_own_ceiling() {
     // Each worker closes at eight and reopens at four. The half reserve

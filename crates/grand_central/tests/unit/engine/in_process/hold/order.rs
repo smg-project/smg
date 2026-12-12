@@ -43,12 +43,6 @@ fn ordered(order: Option<&str>) -> &'static InProcess {
     )))
 }
 
-/// A worker has room again, and the waiting ticket of its band does not
-/// fit there. A request that fits arrives behind it: it passes no waiting
-/// ticket, so it reads a ticket. Under `first-fit` the order then chooses
-/// it: its turn comes at once, and the first ticket waits on. Under a
-/// queue that states no order the first ticket took the turn, whatever
-/// its size, and the request behind it waits.
 #[tokio::test]
 async fn a_request_that_fits_passes_a_waiting_ticket_under_first_fit_alone() {
     let ids = [7_u32; 150];
@@ -96,12 +90,6 @@ async fn a_request_that_fits_passes_a_waiting_ticket_under_first_fit_alone() {
     }
 }
 
-/// A worker has room again that two waiting tickets of a band fit, each
-/// alone and not both. Under `best-fit` the larger one goes: it fills the
-/// room best, and it passes the band's earliest ticket, which fits too. A
-/// third request that fits reads a ticket, and takes the room that is left
-/// behind the first turn's pick: the one that waited fits there no more.
-/// Under `first-fit` the earliest ticket goes, and the larger one waits on.
 #[tokio::test]
 async fn the_waiting_ticket_that_fills_the_room_goes_first_under_best_fit() {
     let ids = [7_u32; 150];
@@ -155,14 +143,6 @@ async fn the_waiting_ticket_that_fills_the_room_goes_first_under_best_fit() {
     }
 }
 
-/// A band's tenants take turns from the request to the turn. One tenant's
-/// two requests wait ahead of another's one, and two workers have room
-/// again. Under `tenant-fair` each tenant's first request goes, and the
-/// first tenant's second one waits. Under `fifo` the two that came first
-/// go. A request's tenant is its own, as its host states it. The order
-/// alone has the document read it: a host that reads a caller's tenant
-/// only where the document asks reads it under `tenant-fair`, with no
-/// match, limit or cut by tenant beside the order.
 #[test]
 fn tenants_take_turns_under_tenant_fair_alone() {
     let ids = [7_u32; 150];
@@ -203,5 +183,43 @@ fn tenants_take_turns_under_tenant_fair_alone() {
         );
         // A turn puts no part on a worker: its request's pick does.
         assert_eq!(held(engine), (vec![0.0], 0), "{order}: two turns out");
+    }
+}
+
+#[test]
+fn the_next_release_can_make_a_ticket_fit_without_crossing_another_mark() {
+    let ids = [7_u32; 100];
+    for order in ["first-fit", "best-fit"] {
+        let engine = ordered(Some(order));
+        let members = PublishedList::new(pool(1));
+        let place = |tokens: usize| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            engine.place(&PlaceRequest {
+                prompt,
+                ..request(-100, 0, None, lists)
+            })
+        };
+        let stays = place(40).expect("40 of 100");
+        let next = place(30).expect("70 of 100");
+        let last = place(30).expect("100 of 100");
+        let Err(Unplaced::Held(ticket)) = place(50) else {
+            panic!("the worker is at its limit");
+        };
+        drop(last);
+        assert!(
+            !engine.tickets.turned_for(ticket.id, MODEL, FIRST),
+            "{order}"
+        );
+        drop(next);
+        assert!(
+            engine.tickets.turned_for(ticket.id, MODEL, FIRST),
+            "{order}"
+        );
+        engine.give_up(ticket, ReleaseReason::ClientGone);
+        drop(stays);
     }
 }

@@ -2757,7 +2757,7 @@ impl WorkerSelectionStage {
     /// the retry path: a drained pinned pool must not answer 404 just because
     /// other runtimes still serve the model.
     /// `media` are the request's media demands: a role with candidates but
-    /// none meeting them is a capability verdict ([`Self::media_failure`]).
+    /// none meeting them is a capability verdict ([`Self::media_failure_scoped`]).
     fn selection_failure(
         &self,
         model_id: &str,
@@ -3484,7 +3484,7 @@ impl WorkerSelectionStage {
 
     /// The placement's verdict for a failed pair, unless the failing role's
     /// pool explains it by the request's media, narrowed as
-    /// [`Self::media_failure`] narrows a pool: no worker of the role
+    /// [`Self::media_failure_scoped`] narrows a pool: no worker of the role
     /// processes references, none of those that do is on the side of the
     /// plan's pipeline pin, or none of those applies the per-item hints the
     /// references carry. Each is the request's own 400, as the regular path
@@ -10808,7 +10808,7 @@ mod tests {
         assert_eq!(retry_after(&refusal), None);
         assert_eq!(
             placement::refusal_reason(&refusal),
-            Some("the policy spec in force binds no encode plan for model 'epd-unbound'")
+            Some("the policy spec in force binds no encode plan for model 'epd-unbound'. Where an epd binding of the model stands behind a single binding that matches it, write the epd binding first")
         );
         // The stage's entry point reports it: under the case's own
         // allowance here.
@@ -20997,7 +20997,7 @@ mod tests {
         assert!(!is_retryable_response(&refused));
         assert_eq!(
             placement::refusal_reason(&refused),
-            Some("the policy spec in force binds no pair plan for model 'test-model'")
+            Some("the policy spec in force binds no pair plan for model 'test-model'. Where a pair's binding of the model stands behind a single binding that matches it, write the pair's binding first")
         );
         assert!(
             refused.extensions().get::<ReportedRefusal>().is_some(),

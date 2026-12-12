@@ -45,14 +45,6 @@ fn declaring(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// Under `enforce`, a worker is overloaded under a load limit that names a
-/// signal by what it states itself, and a request of a held band waits on
-/// a ticket while every worker is. A later snapshot the engine's task
-/// takes states less of one worker. Its restate gives that worker room at
-/// its reopen mark and the ticket its turn, with no request and no pass of
-/// the upkeep between. The document declares two signals and the load
-/// limit names the second by name: each worker's values are made under the
-/// document's whole list.
 #[tokio::test(start_paused = true)]
 async fn a_value_that_lands_gives_a_worker_room_again_and_a_ticket_its_turn() {
     // Each worker closes at 100 and reopens at 90. The load limit reads
@@ -98,16 +90,6 @@ async fn a_value_that_lands_gives_a_worker_room_again_and_a_ticket_its_turn() {
     task.abort();
 }
 
-/// A load limit may name signals alone. The validator holds every admission
-/// with load limits to one load limit that counts the engine's own sends,
-/// so the engine asks its host the load reports whatever its other load
-/// limits read, and a worker's values come with them. Here the first load
-/// limit counts sends alone, and every worker has room under it. The
-/// second reads the signal alone: each worker is overloaded by what it
-/// states, and the next snapshot the engine's task takes gives one worker
-/// room and the waiting ticket its turn. The turn puts nothing on a
-/// worker. The pick puts the request's part on its worker under the load
-/// limit that counts sends, and none under the other.
 #[tokio::test(start_paused = true)]
 async fn a_load_limit_of_signals_alone_is_fed_by_the_reports_its_admission_asks() {
     // Each worker has room for 1,000 sends. Both have zero sends, but

@@ -1147,9 +1147,8 @@ Decisions 35, 36, 52, 53, 58 and 59 are this section's.
 A ticket *fits* where a turn would stand for it now: each pool that a load limit reads has a worker with capacity for its band, beyond the turns out.
 `fifo`, `smallest-first` and `tenant-fair` ask no more: under them a ticket that fits is a *candidate*.
 `first-fit` and `best-fit` add the request's size: a candidate's part must also fit one worker's remaining capacity, in each pool of its road.
-That worker is the pool's worker last found with the most remaining capacity.
-A worker's report and a request's end on a worker name it anew, so it can trail the pool's best worker by one report.
-Where a pool names no such worker yet, the two orders set no size against it.
+One worker must have room under all the pool's limits at once.
+A look checks current worker loads, including the parts booked by picks awaiting dispatch.
 A part over a worker's whole ceiling fits where that worker stands at or under its `reopen_at_percent` mark.
 
 An order's reach is 32 tickets of one queue, and no ticket passes a starved one.
@@ -1175,7 +1174,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   It ends at the first ticket that waited its entry's threshold, and where the measure has no capacity left.
 
 - **Behind its first look a pass reads the measure**, as `best-fit` does.
-  The measure is one worker's remaining capacity under its tightest load limit, for the band.
+  The measure is the remaining room on the tightest load limit for the band.
   A part that asks more than the measure holds gets no look, and a measure with nothing left ends the pass.
   The look stays the judge of every ticket that goes, and the measure is read again behind each one.
 
@@ -1199,16 +1198,15 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 
 - Behind a pass the queue's earliest ticket takes its turn if it fits, as under every order.
 
-- The measure is one worker's remaining capacity under its tightest load limit at that turn: the one whose remaining capacity is the smallest share of its band's mark.
-  The worker is the one that a size is set against, the pool's worker last found with the most remaining capacity.
-  Only a load limit that sizes a request can be the measure.
-  A tie goes to the first by role (`single`, `prefill`, `decode`, `encode`), then by place in that role's list.
-  Where no pool names such a worker, there is no measure, and the earliest ticket that fits goes.
-  It is read once a turn.
+- For each load limit that sizes a request, find the worker with the most room for the band.
+  The measure is the remaining room on the tightest limit, the one leaving the smallest fraction of that worker's mark.
+
+- A tie goes to the first limit by role (`single`, `prefill`, `decode`, `encode`), then by place in that role's list.
+  With no such limit, the earliest ticket that fits goes.
 
 - On the measure it computes the remaining capacity less the ticket's part.
   The smallest result wins, and the fit test keeps it at zero or more.
-  A part over the whole ceiling leaves zero.
+  A part larger than the smallest whole ceiling gets a full look and scores zero room left.
 
 - A pass chooses again at each turn, among the queue's first 32 tickets as they then stand.
   A ticket whose turn did not stand is passed for the rest of the pass.
@@ -1598,11 +1596,12 @@ A number keeps its meaning.
 
 - A count that moves and moves back while one pass settles its limits can stand stale until the next upkeep: a second at the most.
 
-- **Until a first count, a host's part is nothing.**
-  Each worker then takes one request of the host at a time, where the worker has capacity: a host with nothing of its own on a worker reads that worker's whole load.
-  A worker whose ceiling is infinite bounds no part then either: it takes every request.
-  The gauge `smg_policy_hosts_wait_seconds` tells how long the spec in force waited for that count.
-  `InProcess::awaits_hosts` tells a host that it waits, for its readiness.
+- **Before the first count**, the gateway can pass one request across its auto load limits, provided each required role has capacity.
+  A queued turn reserves that pass until the caller uses it or gives it up.
+  Reloading the spec grants no extra pass.
+
+- The gauge `smg_policy_hosts_wait_seconds` records how long the spec in force has waited for the first count.
+  A host can check `InProcess::awaits_hosts` before declaring readiness.
 
 - **A count that is late errs by one part.**
   Until every host has heard of a new one the parts sum to the whole and one new part, and behind one that left to one part less.
@@ -1627,11 +1626,11 @@ A number keeps its meaning.
   A standby states 0, and so does a leader for one grace period behind its take.
   Its list fills one `Hello` at a time, and an early count would hand each early gateway the whole.
 
-- **A gateway with no count yet hands out nothing of its part** until its controller states one: a grace period behind the leader's take, at the sweep's next pass.
+- **The first count** comes at the controller's next sweep after the new leader's grace period.
   From the take that is 12 seconds: the grace period of 10 seconds, a tenth more for one pass of the sweep, and one upkeep of the engine.
 
 - **What such a gateway decides alone meanwhile**: a rate limit has room for no request, and where it refuses one, the retry hint is one second.
-  Under a load limit each worker takes one request of the gateway at a time, where the worker has capacity.
+  The gateway may pass one request under its auto load limits if the required workers have capacity.
 
 - **Such a gateway is ready all the while**: a gateway's readiness asks nothing of the count in this build.
 

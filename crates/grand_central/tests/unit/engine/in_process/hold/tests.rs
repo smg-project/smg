@@ -216,13 +216,6 @@ fn request(
     }
 }
 
-/// A request of a held band that passes books its part on the worker that
-/// its placing call picks: that worker's load holds the part ahead of its
-/// send, and no other worker's does. The send moves the part among the
-/// worker's sends, so its load does not move and the load limit reads the
-/// request once. A request given up ahead of its send comes off its worker.
-/// A request of a band the admission does not hold, and a later decision
-/// of a call, book nothing and are not counted.
 #[test]
 fn a_request_that_passes_books_its_part_until_its_send_or_its_release() {
     // Two workers, each overloaded at two sends.
@@ -288,15 +281,6 @@ fn an_unbooked_requests_words_count_its_send_and_end_no_booking() {
     assert_eq!(held(engine), (vec![1.0], 0), "the send stays counted");
 }
 
-/// Under `count-only` at a `share` under 1 a request of a held band that
-/// passes books its part as under `enforce`, in a host that does not say
-/// it holds requests. The share stands on each worker: this host's half of
-/// a worker of two sends is one, so a worker that holds one request of
-/// this host has no room for its next, and a request passes while some
-/// worker has room: the count says what `enforce` would hold. No request
-/// waits: one that does not pass is counted `would-hold` and placed at
-/// once with no part booked, and its send reaches its worker as ever. A
-/// send and a release end a booking.
 #[test]
 fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
     // Four workers, each overloaded at two sends: this host's half of each
@@ -346,10 +330,6 @@ fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
     assert_eq!(held(engine), (vec![2.0], 0), "the two sends");
 }
 
-/// Under `count-only` at the whole share a pass books nothing: requests
-/// that arrive together each find the workers as the sends left them, so
-/// the count reads low under a burst. The document hears no word of a
-/// lease for a booking, and a send reaches its worker as ever.
 #[test]
 fn a_count_only_admission_at_the_whole_share_books_nothing_behind_its_judgment() {
     // Two workers, each overloaded at two sends.
@@ -474,14 +454,6 @@ fn a_request_its_rule_keeps_from_the_profile_books_until_its_send_or_its_release
     assert_eq!(held(engine), (vec![2.0], 0));
 }
 
-/// A request of a held band that finds no worker with room takes a ticket,
-/// and the admission's one queue holds its `size` tickets at the most: the
-/// next request is shed under the admission's name, with a retry hint of
-/// the admission's range. A worker has room again where a booked request
-/// is given up, and the ticket takes its turn. The turn holds no part: it
-/// is out until its request's placing call picks a worker, and the part
-/// goes on that worker there. The request placed again with its ticket
-/// passes on that turn, and is not counted a second time.
 #[tokio::test]
 async fn a_request_with_no_room_waits_on_a_ticket_until_room_opens() {
     // Two workers, each overloaded at one send.
@@ -698,13 +670,6 @@ async fn the_close_ends_a_ticket_and_declines_what_would_wait() {
     drop(fits);
 }
 
-/// A controller states what the step reads of a gateway's ask, at the
-/// entry that issues no lease. A request that finds no worker with room
-/// takes a ticket whose number bears the term's word. Asked again with
-/// that ticket while it waits, it is answered the same ticket, and the
-/// hold is counted once. The ask of a gateway that holds no request is
-/// shed under the admission's name, as at the cap. At its turn the ask
-/// that states the ticket passes on that turn, and is not counted again.
 #[test]
 fn a_controllers_ask_states_its_ticket_its_term_and_whether_its_gateway_holds() {
     // Two workers, each overloaded at one send.
@@ -924,14 +889,6 @@ impl Sides {
     }
 }
 
-/// A pair books its part on the worker of each side that its placing call
-/// picks, under its lease. The prefill's part stands on its prefill to the
-/// prefill's send. A decode issued with its prefill is in the count of
-/// sends from that issue, so the decode's part ends behind the decision:
-/// the load limit reads the decode once. A pair given up takes its
-/// prefill's part off its worker, and no word takes a counted decode back.
-/// A pair that finds no worker with room on one side takes a ticket and
-/// books none.
 #[test]
 fn a_pair_books_its_prefill_to_its_send_and_its_decode_to_its_issue() {
     // Two prefills, each overloaded at two sends, and two decodes at four.
@@ -981,13 +938,6 @@ fn a_pair_books_its_prefill_to_its_send_and_its_decode_to_its_issue() {
     drop((first, fitted));
 }
 
-/// A pair of a held band under `count-only` at a `share` under 1 takes the
-/// road of a pair whose admission holds requests. It is judged once, and
-/// a pass books its part on its two workers under its lease, as under
-/// `enforce`. The share stands on each worker: this host's half of a
-/// prefill of four sends is two, and a pair passes while a prefill has
-/// room. The pair behind them is counted `would-hold` and placed at once,
-/// with no part booked.
 #[test]
 fn a_pair_under_count_only_at_a_share_under_one_books_as_under_enforce() {
     // Two prefills, each overloaded at four sends, and two decodes at
@@ -1515,12 +1465,6 @@ fn panicking(mut document: PolicySpec) -> &'static InProcess {
     )))
 }
 
-/// A request that passes and whose decision unwinds leaves no part on a
-/// worker and no turn out: the turn ends where the panic passes it. Over
-/// two workers, six requests in a row pass the step and fault at their
-/// decision. None is held behind a turn that a fault left: two turns left
-/// out would hold the third. The load limit reads nothing. So it is for a
-/// pair, on the workers of both its sides.
 #[test]
 fn a_decision_that_panics_leaves_no_part_booked() {
     let faulted = Some(Unplaced::Refused(DecisionRefused::Faulted));
@@ -1624,10 +1568,6 @@ fn a_document_that_may_put_a_request_out_tells_no_lease_in_line() {
     assert_eq!(words(&engine), 5);
 }
 
-/// A thread keeps a document for one entry more behind an apply, and may
-/// be told there a lease the next document issued. The document in force
-/// tells that word: the request's send ends its booking under the document
-/// that booked it, and the load limit reads the request once.
 #[test]
 fn a_lease_of_the_next_document_is_told_by_the_document_in_force() {
     let load_limits =
@@ -1673,10 +1613,6 @@ fn a_lease_of_the_next_document_is_told_by_the_document_in_force() {
     );
 }
 
-/// The hold is the admission's for a request that names its profile: it
-/// books its part under the load limits every request of its binding
-/// reads, waits on a ticket where no worker has room under them, and its
-/// send ends its booking there.
 #[test]
 fn a_request_that_names_its_profile_is_held_by_its_bindings_admission() {
     // Two workers, each overloaded at one send.
@@ -1879,11 +1815,6 @@ fn a_chosen_decode_its_host_gives_up_by_name_leaves_with_its_prefill() {
     );
 }
 
-/// A split pair whose host gives up its prefill side before it went out
-/// says that side's release alone. A decode issued with that prefill,
-/// that its sessions rule keeps from the profile, is still to go: its
-/// part stays on its decode past that release, as past its prefill's end,
-/// until its send, which the admissions' own count takes.
 #[test]
 fn a_kept_decode_issued_with_its_prefill_books_on_past_its_prefills_release() {
     let load_limits = json!({
@@ -1983,11 +1914,6 @@ fn panicking_at_an_end(mut document: PolicySpec) -> &'static InProcess {
     )))
 }
 
-/// A stage that panics at a lease's word is held and counted, and the
-/// word goes on for nobody behind it. The booking ends all the same: it
-/// ends ahead of the stages' word. A single given up ahead of its send, a
-/// pair given up whole, and a prefill that ends with its decode still
-/// chosen leave no part on a worker.
 #[test]
 fn a_stage_that_panics_at_a_leases_end_leaves_no_part_booked() {
     let load_limits =

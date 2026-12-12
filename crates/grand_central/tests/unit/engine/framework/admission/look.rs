@@ -49,11 +49,6 @@ pub(super) fn putting_out() -> Hold {
     }
 }
 
-/// What the end of a listed request frees is what its send counts, by the listing's record, and
-/// never its part as filed. One worker of 8,192 tokens left to prefill has room again at 4,096,
-/// and holds the request beside another part, 8,192 together. A request filed at 1,024 left
-/// whose worker held nothing counts 4,096: its end brings the worker back, and it is put out.
-/// One filed at 4,096 whose worker held 1,024 counts 3,072: its end leaves 5,120, and it stays.
 #[test]
 fn the_look_credits_a_sent_request_what_its_send_counts() {
     let rule = || {
@@ -90,7 +85,7 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
         };
         let moved = admitted.sent_booked(Key::Seed(1), FIRST, (room.ids[0], 0), (sent, Some(held)));
         assert!(moved, "the part stood on the worker it went to");
-        load_limits.sent_listed(&listed, Side::Single, Some(held));
+        load_limits.sent_listed(&listed, Side::Single, Some((sent.tokens, held)));
         let other = Part {
             tokens: rest,
             uncached: rest,
@@ -107,10 +102,6 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
     assert_eq!(out(4096, 1024, 5120), None, "the send's 3,072 do not");
 }
 
-/// A restate takes a send of 8 out of the worker's tally ahead of the part that states it. A
-/// look inside it would read the send in neither, and find the worker back at 0 of 10 with the
-/// listed request of 2 off it: it puts nobody out there, and nobody behind the restate, where
-/// the worker holds 8 over its reopen mark of 5.
 #[test]
 fn a_look_inside_a_restate_reads_the_send_it_moves() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -146,9 +137,6 @@ fn a_look_inside_a_restate_reads_the_send_it_moves() {
     assert_eq!(room.load_limits.put_out(0), None, "and behind it: 8 over 5");
 }
 
-/// A sent request of two to the 60th against a cap of 1, restated into what its worker holds:
-/// the part stands beside both bounds of the look, where it absorbs them, and its end empties
-/// the worker all the same.
 #[test]
 fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_cap() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));

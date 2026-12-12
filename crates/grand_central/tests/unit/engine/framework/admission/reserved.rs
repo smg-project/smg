@@ -6,11 +6,7 @@
 use super::*;
 use crate::engine::framework::admission::{booked::Under, BandTerms};
 
-/// A room of one worker and one load limit, which sums a queue depth of 8
-/// at the most and reopens at half. Its admission lists two entries that
-/// reserve a quarter of the load limit each: the bands from -10 to -1, and
-/// those from -50 to -11. So the first entry's bands read a ceiling of 8,
-/// the second's 6, and the bands under both 4.
+/// Two quarter shares give the three bands limits of 8, 6 and 4.
 fn reserving() -> Room {
     let entry = |bands: (i32, i32)| BandTerms {
         bands,
@@ -37,11 +33,6 @@ fn passes(load_limits: &LoadLimits, band: i32) -> bool {
     load_limits.open_at(level) && load_limits.candidate(part)
 }
 
-/// A worker is overloaded for a band where its load reaches the band's own
-/// mark: the limit, less the reserves of the entries over the band. The
-/// bands over a reserve pass on into it. Each level has room again at the
-/// reopen mark of its own mark, so the worker has room for the highest
-/// bands first.
 #[test]
 fn a_worker_is_overloaded_and_has_room_again_for_a_band_by_the_bands_own_mark() {
     let room = reserving();

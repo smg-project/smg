@@ -1748,22 +1748,20 @@ fn metrics_required(schema: &mut Schema) {
     }
 }
 
-/// One load limit of an admission: what each worker of one role carries against what it can
-/// carry. A worker's load is each metric times its multiplier, added up, and its ceiling is the
-/// limit less the headroom. Each worker is judged by itself: it is overloaded where its load
-/// reaches its ceiling, and has capacity again at `reopen_at_percent` of it. A request waits
-/// only where no worker of a role it needs has capacity.
+/// A load limit applies separately to each worker of a role. Its load is the sum of its
+/// metrics times their multipliers. It is overloaded when the load reaches its ceiling,
+/// the limit less headroom. It has capacity again below that ceiling and at or below
+/// `reopen_at_percent` of it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = metrics_required)]
 #[non_exhaustive]
 pub struct AdmissionLoadLimit {
-    /// The most for one worker, in the units of `metrics`: a number from
-    /// 1e-12 to 1e12, a declared signal written `signal.<name>` (a value
-    /// above zero reads within those bounds), or `load.max_running`, the most
-    /// requests the worker runs at once, by its fresh report, else by its
-    /// registration's label. A worker that states neither always has capacity under the limit:
-    /// `smg_policy_admission_load_limit_workers_without_window` counts it. Required.
+    /// Each worker's limit in metric units. Use a number from 1e-12 to 1e12, a declared
+    /// `signal.<name>` (positive values are clamped to that range), or `load.max_running`.
+    /// The running window comes from the latest fresh report or the registration label.
+    /// A worker with neither has capacity under this limit. The engine warns once and
+    /// counts it in `smg_policy_admission_load_limit_workers_without_window`. Required.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CapacityOrWindow")]
     pub limit: Option<Capacity>,
@@ -1773,15 +1771,15 @@ pub struct AdmissionLoadLimit {
     #[serde(default = "AdmissionLoadLimit::no_metrics")]
     #[schemars(extend("minItems" = 1))]
     pub metrics: Vec<LoadLimitMetric>,
-    /// The percent of its ceiling at which an overloaded worker has
-    /// capacity again: a whole number from 1 to 100 (default 90).
+    /// An overloaded worker reopens below its ceiling and at or below this percentage
+    /// of it. A whole number from 1 to 100 (default 90).
     #[serde(
         default = "AdmissionLoadLimit::default_reopen",
         skip_serializing_if = "AdmissionLoadLimit::reopens_by_default"
     )]
     #[schemars(extend("minimum" = 1, "maximum" = 100, "multipleOf" = 1))]
     pub reopen_at_percent: f64,
-    /// The percent of the limit kept free on each worker: a whole number from 0 to 99.
+    /// The percentage kept free on each worker, a whole number from 0 to 99.
     #[serde(default, skip_serializing_if = "is_default")]
     #[schemars(extend("minimum" = 0, "maximum" = 99, "multipleOf" = 1))]
     pub headroom_percent: f64,
@@ -1978,9 +1976,9 @@ impl AdmissionRateLimit {
     }
 }
 
-/// The order of a queue's waiting tickets where a worker has capacity. The higher queue goes
-/// first, but for a starved ticket. `first-fit` and `best-fit` set a ticket's size against one
-/// worker of each role: the one last found with the most capacity left. The others set none.
+/// Higher queues go first unless a ticket has starved. Within a queue, `first-fit`
+/// and `best-fit` require a ticket to fit one worker in each required role.
+/// That worker must have room under all the role's load limits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -1991,19 +1989,15 @@ pub enum QueueOrder {
     /// The earliest of the queue's first 32 tickets whose part fits goes.
     /// No ticket passes a starved one.
     FirstFit,
-    /// Of the queue's first 32 tickets whose part fits, the one that leaves
-    /// that worker the least capacity on its tightest load limit goes, at
-    /// every turn of the queue. A tie goes to the earliest. No ticket
-    /// passes a starved one.
+    /// Of the candidates in the first 32 tickets, choose the one leaving the least room on
+    /// the tightest load limit. Ties go to the earliest. No ticket passes a starved one.
     BestFit,
-    /// The smallest of the queue's 32 smallest tickets goes where a worker
-    /// has capacity: by its tokens left to prefill where a load limit of the
-    /// admission reads them, and else by its prompt's tokens. A tie goes
-    /// to the earliest. No ticket passes a starved one.
+    /// Take the smallest of the queue's 32 smallest tickets, by tokens left to prefill
+    /// where a load limit counts them, otherwise by prompt tokens. Ties go to the
+    /// earliest. No ticket passes a starved one.
     SmallestFirst,
-    /// Tenants take turns in a ring where a worker has capacity: the next tenant's earliest
-    /// ticket goes, and requests of no tenant take turns as one tenant.
-    /// No ticket passes a starved one.
+    /// Take the next tenant's earliest ticket. Requests without a tenant share a turn
+    /// in the ring. No ticket passes a starved one.
     TenantFair,
 }
 
@@ -2041,18 +2035,15 @@ pub struct AdmissionQueue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
     pub timeout_ms: Option<u32>,
-    /// The share of each worker's ceiling under every load limit that the
-    /// bands under the queue leave free, but for a starved ticket: from 0 to under 1
-    /// (default 0). A scheduler's shares sum under 1, and a queue reserves
-    /// only where another queue's band lies under it.
+    /// The share of each worker's ceiling that lower bands leave free unless starved.
+    /// From 0 to under 1 (default 0). The shares must total less than 1. Only a queue
+    /// with a band below it can reserve a share.
     #[serde(default, skip_serializing_if = "is_default")]
     #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
     pub reserved_share: f64,
-    /// The age, in milliseconds, at which the first waiting ticket of the
-    /// queue's bands is starved: where a worker has capacity, it is tried
-    /// ahead of every higher band, against each worker's whole ceiling: no
-    /// queue's `reserved_share` holds it back. From 1 to under the queue's
-    /// `timeout_ms`. Left out, the queue's tickets do not age.
+    /// After this many milliseconds, the first waiting ticket goes ahead of higher
+    /// bands when a worker has room. It can use the worker's whole ceiling. From 1
+    /// to under the queue's `timeout_ms`. Omit this field to disable ageing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
     pub starvation_threshold_ms: Option<u32>,
@@ -2180,23 +2171,18 @@ impl AdmissionScheduler {
     }
 }
 
-/// An admission of a document's `admissions`, which its bindings name: a
-/// hold, a list of rate limits, or both. With a load limit it is a hold: it
-/// states a scheduler, and keeps one cap in a host, and one order and each
-/// worker's counts for each model. An admission that a binding names is
-/// on. One that no binding names is checked for its shape and does
-/// nothing.
+/// A binding can name an admission with load limits, rate limits or both. Load limits
+/// require a scheduler. The host keeps one queue cap per admission, with separate orders
+/// and worker counts for each model. Unused admissions are checked only for their shape.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Admission {
-    /// The part of a load limit's room and of a rate limit's budget one
-    /// host may use, where several hosts decide alone: a number above 0,
-    /// at most 1, or `auto`, the default. Under `auto` the part is 1 over
-    /// the count of hosts that decide alone under the spec, as each host
-    /// states it to its engine. Until its first count a host that states one keeps each rate
-    /// limit shut and sends each worker one request (`smg_policy_hosts_wait_seconds` tells the
-    /// wait). A host that states none is one host alone, and its part is the whole.
+    /// The host's share of each worker's room and each rate limit's budget. Use a number
+    /// above 0 and at most 1, or `auto` (default) to divide by the number of hosts.
+    /// Until the first count, a host that reports counts may pass one request under its
+    /// load limits. Rate limits stay shut. `smg_policy_hosts_wait_seconds` records the wait.
+    /// A host without `stating_hosts` takes the whole share.
     //
     // The schema's text of the key ends above: it is this doc comment.
     // In Rust the field reads 0 under `auto`, written or left out
@@ -2982,10 +2968,13 @@ const SINGLE_BEHIND_A_PLAN_BY_REQUEST: &str =
 /// nothing behind any other refusal of that kind. A binding of the earlier
 /// one's plan that names its models and asks nothing takes the rest of
 /// their requests under that plan first, and the `single` binding behind
-/// the two shares none with the one that asks.
+/// the two shares none with the one that asks. The words name the
+/// `overload` block too: the binding written between the two shares a
+/// request with the one that asks, so the check holds the two to one
+/// block.
 fn cure_behind(what: &str) -> &'static str {
     if what == SINGLE_BEHIND_A_PLAN_BY_REQUEST {
-        ": behind that binding, write one of the same plan and models that asks no fact of the request"
+        ": behind that binding, write one of the same plan, overload block and models that asks no fact of the request"
     } else {
         ""
     }
@@ -3088,6 +3077,10 @@ pub enum SpecError {
     Duplicate { path: String, name: String },
     #[error("{path}: unknown profile {name:?}")]
     UnknownProfileAt { path: String, name: String },
+    /// A binding whose overload block switches the veto on or sheds, and a
+    /// profile its requests can be decided by that lists no `not-overloaded`.
+    #[error("bindings[{index}].overload asks for the decision's overload veto, which only the `not-overloaded` filter applies, and profiles.{profile}.filter does not list it: add `not-overloaded` there, or set the block's `enabled` and `shed_when_all_vetoed` to false")]
+    OverloadWithoutFilter { index: usize, profile: String },
     #[error("{path}: names {count} of percent, tenants and header; name exactly one")]
     CanaryForm { path: String, count: usize },
     /// A canary whose profiles are written in a form its binding's plan
@@ -3156,6 +3149,7 @@ impl SpecError {
                 format!("bindings[{index}].profile.{side}")
             }
             Self::BadModelGlob { index, .. } => format!("bindings[{index}].match.model"),
+            Self::OverloadWithoutFilter { index, .. } => format!("bindings[{index}].overload"),
             Self::BadSessions { rule, name, .. } => format!("sessions.{rule}.{name}"),
             Self::NoBindings { .. } => "bindings".to_owned(),
             Self::IndexOverlap { first, .. } => format!("index.{first}"),

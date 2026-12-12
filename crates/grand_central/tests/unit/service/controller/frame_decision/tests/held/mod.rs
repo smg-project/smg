@@ -543,15 +543,6 @@ fn a_stage_that_unwinds_a_lease_word_leaves_no_part_booked() {
     );
 }
 
-/// A controller reads no `share`: it keeps one room for every gateway,
-/// and says so of itself over whatever catalog it is handed. Each hold is
-/// built at the whole share under that word. The spec states a quarter,
-/// under a load limit of four requests a worker. A host that reads the
-/// share keeps each worker to a quarter of four: one request goes to each
-/// of its two workers, and the third takes a ticket. The controller
-/// places four on each, and the ninth takes a ticket. That ticket's turn
-/// comes in the call that gives one unsent request up: its worker then
-/// stands at three, under the reopen mark of 3.6.
 #[test]
 fn a_controller_reads_no_share_and_hands_out_the_whole_room() {
     let served = Controller::served_catalog(StageRegistry::builtin());

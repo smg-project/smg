@@ -74,8 +74,8 @@ fn turned(room: &Room, hosts: u32, now: Instant) {
 fn has_room(room: &Room, worker: usize) -> bool {
     let picked = (room.ids[worker], 0);
     let member = room.admitted.member_of(&room.load_limits, 0, picked);
-    let (member, _) = member.expect("a worker that the load limit counts");
-    member.over.load(Relaxed) == 0
+    let member = member.expect("a worker that the load limit counts");
+    member.load.over.load(Relaxed) == 0
 }
 
 /// Places requests of no tokens at `at`, one behind the other, each on
@@ -89,6 +89,7 @@ fn filling(room: &Room, tally: &DispatchCredit, at: Instant) -> Vec<usize> {
         }
         let free = (0..room.ids.len()).find(|&worker| has_room(room, worker));
         let worker = free.expect("a turn stands where a worker has room");
+        room.load_limits.took_first_turn();
         room.send(tally, worker, 0, at);
         room.load_limits.unbook(FIRST);
         went[worker] += 1;
@@ -125,15 +126,24 @@ fn a_hold_that_follows_the_count_keeps_a_booking_from_its_start() {
     }
 }
 
-/// Until a count is stated the part is zero. A host with nothing of its
-/// own on a worker is judged there by the worker's whole load, so each
-/// worker takes one request; at a part of zero that request reaches every
-/// mark, and the worker takes no second. A count of zero says that none
-/// is stated, and turns nothing. A first count moves the part, and the
-/// upkeep's pass behind it judges each worker by it: at one host each
-/// worker takes its whole twelve, the one it holds among them.
 #[test]
-fn until_a_count_is_stated_each_worker_takes_one_request() {
+fn a_cancelled_turn_returns_the_only_pass_before_the_first_count() {
+    let start = Instant::now();
+    let (room, _) = following(start);
+    let limits = &room.load_limits;
+    let part = sized(0);
+    assert!(limits.candidate(part));
+    assert!(limits.book(part, FIRST));
+    assert!(!limits.candidate(part));
+    assert!(!limits.open());
+    limits.unbook(FIRST);
+    assert!(limits.open());
+    assert!(!limits.open());
+    assert!(!limits.book(part, FIRST));
+}
+
+#[test]
+fn until_a_count_is_stated_the_gateway_passes_one_request() {
     let start = Instant::now();
     let (room, tally) = following(start);
     let part = Part::of(&request(-100));
@@ -145,24 +155,19 @@ fn until_a_count_is_stated_each_worker_takes_one_request() {
     assert_eq!(part_of(&room.load_limits), 0.0);
     // Behind the reports' sample: a restate keeps the sends.
     let first = start + Duration::from_millis(500);
-    assert_eq!(filling(&room, &tally, first), [1, 1], "one a worker");
-    assert!(!room.load_limits.book(part, FIRST), "no worker has room");
+    assert_eq!(filling(&room, &tally, first), [1, 0], "one for the gateway");
+    assert!(
+        !room.load_limits.book(part, FIRST),
+        "the first pass is spent"
+    );
     assert!(!room.load_limits.candidate(part), "and a look says so too");
     let sent = start + Duration::from_secs(1);
     turned(&room, 1, sent);
     assert!(!room.admitted.awaits_hosts(), "from the first turn on");
     assert_eq!(part_of(&room.load_limits), 1.0);
-    assert_eq!(filling(&room, &tally, sent), [11, 11]);
+    assert_eq!(filling(&room, &tally, sent), [11, 12]);
 }
 
-/// A turn moves the part of the load limits made so far and of those made
-/// later, and the upkeep's pass behind it judges each worker by the new
-/// part. At four hosts a quarter of a worker's twelve is three: three
-/// requests go on each worker. At two hosts each takes three more, a half
-/// of twelve. At eight hosts each stands over its part of one and a half:
-/// no worker has room, and nothing placed is taken back. Once a worker's
-/// own side has ended it takes two: one inside the part, and the one that
-/// reaches it.
 #[test]
 fn a_turn_moves_the_part_and_takes_nothing_back() {
     let start = Instant::now();
@@ -199,10 +204,6 @@ fn a_turn_moves_the_part_and_takes_nothing_back() {
     assert_eq!(filling(&room, &tally, sent), [10, 6]);
 }
 
-/// A worker's room that the count divides whole gives that whole number.
-/// One worker holds 273, and of 91 hosts each has three: three requests
-/// go on the worker, and no fourth. Times 1 over 91 the part read just
-/// over three, and a fourth went.
 #[test]
 fn a_room_that_the_count_divides_whole_gives_that_whole_number() {
     let start = Instant::now();
@@ -218,13 +219,6 @@ fn a_room_that_the_count_divides_whole_gives_that_whole_number() {
     assert_eq!(filling(&room, &tally, sent), [3], "273 among 91");
 }
 
-/// The share's rule holds under a count that moves. No load limit sizes a
-/// request: a worker under its host's part takes the next request
-/// whatever its size. So a request of 400 tokens goes at four hosts,
-/// where the part is 250, and stands over it: a second waits. At one host
-/// the worker takes two more, the third at 800 of its 1,000, and no
-/// fourth. At eight hosts the three stay, and nothing more goes. With the
-/// three ended, a request of 400 goes again, over the host's part of 125.
 #[test]
 fn the_shares_rule_holds_under_a_count_that_moves() {
     let start = Instant::now();
@@ -263,9 +257,6 @@ fn the_shares_rule_holds_under_a_count_that_moves() {
     assert!(!load_limits.book(sized(1), FIRST), "and the turn says so");
 }
 
-/// A document none of whose admissions follows the count is never turned,
-/// and awaits none: its holds keep the share they were built at. A
-/// quarter of a worker's twelve is three, on each of the two workers.
 #[test]
 fn a_hold_under_a_number_is_never_turned() {
     let start = Instant::now();
@@ -287,10 +278,6 @@ fn a_hold_under_a_number_is_never_turned() {
     assert_eq!(filling(&room, &tally, sent), [3, 3]);
 }
 
-/// Under a count of hosts no part is divided: the count stands on the
-/// use's side of the test. Three hosts share one worker bounded at 12.
-/// Three of this host's own requests leave the worker room, and the fourth
-/// reaches the mark: three times four is twelve.
 #[test]
 fn three_hosts_reach_a_mark_of_twelve_at_four_own_requests_each() {
     let start = Instant::now();
@@ -305,4 +292,18 @@ fn three_hosts_reach_a_mark_of_twelve_at_four_own_requests_each() {
     assert!(has_room(&room, 0), "three own requests: nine of twelve");
     room.send(&tally, 0, 0, start);
     assert!(!has_room(&room, 0), "the fourth reaches the mark");
+}
+
+#[test]
+fn a_pick_uses_a_smaller_share_before_the_next_restate() {
+    let start = Instant::now();
+    let (room, _) = following(start);
+    turned(&room, 1, start);
+    for key in 1..=2 {
+        assert!(room.pick(key, 0, sized(0)));
+    }
+    room.admitted.turn(|| 4, &room.clock, start);
+    assert!(has_room(&room, 0));
+    assert!(room.pick(3, 0, sized(0)));
+    assert!(!has_room(&room, 0), "three of twelve at four hosts");
 }

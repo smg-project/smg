@@ -5,7 +5,7 @@
 //! - `policy_store_journal/status_write/<plain|journaled|told>/<n>`: one
 //!   status flip of a member, which publishes nothing; `told` is the journaled
 //!   write on a log with a listener of the watched kinds, as a controller
-//!   with a watch open has: the write's telling is in the cell;
+//!   with a watch open has: the write's telling is in the cell, no thread woken;
 //! - `policy_store_journal/member_write/<plain|journaled>/<n>`: one refresh
 //!   of a member's facts, the pool derived again;
 //! - `policy_store_journal/read/<events>`: one reader's copy of a batch of
@@ -161,7 +161,7 @@ fn status_write(c: &mut Criterion) {
     group.finish();
 }
 
-/// A log with a controller's listener: one wake of the watch feed's task.
+/// A log with a controller's listener that no task waits on.
 fn told() -> Log {
     let landed = Notify::new();
     Log::new(WATCHED).on_watched(move || landed.notify_one())

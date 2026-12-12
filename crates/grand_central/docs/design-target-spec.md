@@ -402,7 +402,8 @@ One leaves: 3 times 30 is 90 until the three hear, then 3 times 40.
 
 Each gateway divides by the count that it last heard.
 A join can pass one new part too much until the others have heard, and a leave passes less.
-A gateway that watches for its peers takes a part of nothing until its first count.
+Before its first count, a gateway that watches for peers can pass one request under its auto load limits.
+Its auto rate limits stay shut.
 
 ## The filter `has-capacity`
 

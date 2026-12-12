@@ -117,12 +117,9 @@ fn arrived_at_once<R>(
     (steps.iter().map(passed).collect(), read())
 }
 
-/// The engine of the preset `round_robin` over `workers` workers, each
-/// under a limit of 64 sends that no case reaches, with room for one
-/// ticket. One request was placed and given up, so its load limits count
-/// the workers.
-fn roomy(workers: usize) -> (&'static InProcess, PublishedList) {
-    let load_limits = single(&[limit(64, &["sent.requests"])]);
+/// Prime the list, then give up the first placement before any arrivals.
+fn roomy(workers: usize, capacity: u64) -> (&'static InProcess, PublishedList) {
+    let load_limits = single(&[limit(capacity, &["sent.requests"])]);
     let engine = hosted(&fresh(holding(stock("round_robin"), 1, load_limits, 1)));
     let members = PublishedList::new(pool(workers));
     let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
@@ -130,10 +127,6 @@ fn roomy(workers: usize) -> (&'static InProcess, PublishedList) {
     (engine, members)
 }
 
-/// Four workers stand under a limit of 8 requests each, queued or sent
-/// since their report. Two report 12 queued requests and two report 4. A
-/// request of a queued priority passes, for two workers have room, and its
-/// profile places it on one of them. So does the next.
 #[tokio::test(start_paused = true)]
 async fn a_request_passes_where_a_worker_has_room_and_goes_to_such_a_worker() {
     let engine = engine_of(single(&[limit(8, &["load.queued", "sent.requests"])]));
@@ -146,7 +139,6 @@ async fn a_request_passes_where_a_worker_has_room_and_goes_to_such_a_worker() {
         let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
         engine.place(&request)
     };
-    // On main the request waits: the four loads add up to four limits.
     for _ in 0..2 {
         let mut placed = place().expect("a worker has room");
         assert!(
@@ -158,10 +150,6 @@ async fn a_request_passes_where_a_worker_has_room_and_goes_to_such_a_worker() {
     task.abort();
 }
 
-/// Four workers stand at their limit of 8, and four requests wait on
-/// tickets. Then the third worker reports 7. One worker has room, so one
-/// request goes: the first in line. It is placed on that worker, and its
-/// send brings the worker to its limit again. Nobody else goes.
 #[tokio::test(start_paused = true)]
 async fn one_request_goes_where_one_worker_has_room() {
     let engine = engine_of(single(&[limit(8, &["load.queued", "sent.requests"])]));
@@ -181,9 +169,9 @@ async fn one_request_goes_where_one_worker_has_room() {
     let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
     let tickets = [(); 4].map(|()| waits(place(None)));
 
-    feed.publish(&stating_queued(&list, &[8, 8, 7, 8]));
+    // The total stays at 32. Only the third worker has room.
+    feed.publish(&stating_queued(&list, &[8, 8, 7, 9]));
     settle().await;
-    // On main nobody goes until the four loads add up to 28 or less.
     assert_eq!(
         tickets.map(turned),
         [true, false, false, false],
@@ -204,11 +192,6 @@ async fn one_request_goes_where_one_worker_has_room() {
     task.abort();
 }
 
-/// A load limit that reopens at the limit itself gives a worker room
-/// again as soon as its load stands under its limit. Two workers run 20
-/// requests each under a limit of 20, and two requests wait. A report of
-/// 20 again leaves both workers overloaded. At 19 the first worker has
-/// room and one request goes, though 19 stands over nine tenths of 20.
 #[tokio::test(start_paused = true)]
 async fn a_worker_under_its_limit_again_takes_a_request_with_no_rest() {
     let engine = engine_of(single(&[limit(20, &["load.running", "sent.requests"])]));
@@ -235,9 +218,8 @@ async fn a_worker_under_its_limit_again_takes_a_request_with_no_rest() {
         [false, false],
         "a load at the limit is overloaded"
     );
-    feed.publish(&stating_queued_and_running(&list, &[(0, 19), (0, 20)]));
+    feed.publish(&stating_queued_and_running(&list, &[(0, 19), (0, 21)]));
     settle().await;
-    // On main nobody goes until the two loads add up to 36 or less.
     assert_eq!(
         tickets.map(turned),
         [true, false],
@@ -249,13 +231,6 @@ async fn a_worker_under_its_limit_again_takes_a_request_with_no_rest() {
     task.abort();
 }
 
-/// One waiting request goes for each worker that has room, and the next
-/// when that one has been placed. Four workers stand at their limit of 8,
-/// and six requests wait. While no worker has room nobody goes. Then two
-/// workers report an empty queue: two requests go, not six, though the two
-/// workers have room for sixteen. The first is placed and sent, and the
-/// third goes. The second is placed and given up ahead of its send, and
-/// the fourth goes.
 #[tokio::test(start_paused = true)]
 async fn one_turn_goes_out_for_each_worker_that_has_room() {
     let engine = engine_of(single(&[limit(8, &["load.queued", "sent.requests"])]));
@@ -284,7 +259,6 @@ async fn one_turn_goes_out_for_each_worker_that_has_room() {
     );
     feed.publish(&stating_queued(&list, &[0, 0, 8, 8]));
     settle().await;
-    // On main all six go here: their role stands 16 requests under its limits.
     assert_eq!(
         tickets.map(turned),
         [true, true, false, false, false, false],
@@ -313,12 +287,6 @@ async fn one_turn_goes_out_for_each_worker_that_has_room() {
     task.abort();
 }
 
-/// A worker is overloaded where it stands over any one limit of its role.
-/// Two workers stand under two limits: 4 requests running or sent, and 8
-/// queued. The first reports 9 queued: it is over the second limit alone,
-/// and the other worker takes the request. Then the other reports 4
-/// running. Each worker is over one of its limits, so the next request
-/// waits.
 #[tokio::test(start_paused = true)]
 async fn a_worker_over_one_of_two_limits_takes_nothing_while_another_takes_the_request() {
     let engine = engine_of(single(&[
@@ -343,7 +311,6 @@ async fn a_worker_over_one_of_two_limits_takes_nothing_while_another_takes_the_r
 
     feed.publish(&stating_queued_and_running(&list, &[(9, 1), (2, 4)]));
     settle().await;
-    // On main this request passes: neither limit is reached by the loads' sum.
     let waits = place().map(|_| ());
     assert!(
         matches!(waits, Err(Unplaced::Held(_))),
@@ -352,11 +319,6 @@ async fn a_worker_over_one_of_two_limits_takes_nothing_while_another_takes_the_r
     task.abort();
 }
 
-/// A limit in tokens opens the same way. Two workers hold 200,000 resident
-/// tokens each under a limit of 200,000, and two requests of 150 tokens
-/// wait. A report of 200,000 again leaves both workers overloaded. At
-/// 199,999 the first worker has room and one request goes. Room is yes or
-/// no: the request's 150 tokens play no part.
 #[tokio::test(start_paused = true)]
 async fn a_limit_in_tokens_opens_as_soon_as_a_worker_stands_under_it() {
     let tokens = limit(200_000, &["load.resident_tokens", "sent.tokens"]);
@@ -392,7 +354,6 @@ async fn a_limit_in_tokens_opens_as_soon_as_a_worker_stands_under_it() {
     );
     feed.publish(&stating_tokens(&[199_999, 200_000]));
     settle().await;
-    // On main nobody goes until the two loads add up to 360,000 or less.
     assert_eq!(
         tickets.map(turned),
         [true, false],
@@ -404,14 +365,9 @@ async fn a_limit_in_tokens_opens_as_soon_as_a_worker_stands_under_it() {
     task.abort();
 }
 
-/// Sixteen requests arrive at once over eight workers that all have room:
-/// each has passed, and none has picked a worker yet. An arrival takes no
-/// turn, so every one passes, no turn is out and no ticket is filed. A
-/// rule that gave an arrival a turn passed eight of them, one for each
-/// worker, and sent the others to the file of tickets.
 #[test]
 fn sixteen_arrivals_at_once_on_eight_workers_with_room_all_pass() {
-    let (engine, _members) = roomy(8);
+    let (engine, _members) = roomy(8, 1);
     let (passed, out) = arrived_at_once(engine, 16, || stood(engine).1);
     assert_eq!(passed, [true; 16], "every arrival passes");
     assert_eq!(out, 0, "no arrival's turn is out");
@@ -419,33 +375,20 @@ fn sixteen_arrivals_at_once_on_eight_workers_with_room_all_pass() {
     assert_eq!(counted(engine, AdmissionResult::Held), 0, "no ticket");
 }
 
-/// A queue of one ticket refuses nobody while a worker has room. Four
-/// requests arrive at once over two workers that have room: every one
-/// passes. A rule that gave an arrival a turn passed two, filed the third
-/// and refused the fourth, beside two workers with room. Four placing
-/// calls behind them are placed and sent.
 #[test]
 fn a_queue_of_one_ticket_refuses_no_arrival_while_a_worker_has_room() {
-    let (engine, members) = roomy(2);
+    let (engine, members) = roomy(1, 2);
     let (passed, ()) = arrived_at_once(engine, 4, || ());
     assert_eq!(passed, [true; 4], "nobody waits, and nobody is refused");
-    for _ in 0..4 {
+    for _ in 0..2 {
         let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
         let mut placed = engine.place(&request).expect("a worker has room");
         placed.sent(Side::Single);
     }
-    assert_eq!(counted(engine, AdmissionResult::Passed), 9);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 7);
     assert_eq!(counted(engine, AdmissionResult::Held), 0, "no ticket");
 }
 
-/// A turn that is out keeps its worker against an arrival. Two workers
-/// stand at their limit of 8, and two requests wait. Then the first worker
-/// reports an empty queue: one worker has room, so the first request's
-/// turn comes and the second waits on. A request of a higher priority
-/// arrives now. One turn is out for the one worker with room, so the
-/// arrival waits too: it takes a ticket, ahead of the request that waits.
-/// The first request is placed, the worker has room still, and the next
-/// turn is the arrival's.
 #[tokio::test(start_paused = true)]
 async fn an_arrival_waits_while_a_turn_is_out_for_the_one_worker_with_room() {
     // A queue for each of the two priorities: one queue goes by arrival.
@@ -480,7 +423,6 @@ async fn an_arrival_waits_while_a_turn_is_out_for_the_one_worker_with_room() {
         "one worker has room: one request goes"
     );
     assert_eq!(stood(engine).1, 1, "its turn is out");
-    // On main the arrival passes here: its role stands under its limits.
     let arrival = waits(place(-50, None));
     assert_eq!(
         [second, arrival].map(turned),
@@ -504,4 +446,24 @@ async fn an_arrival_waits_while_a_turn_is_out_for_the_one_worker_with_room() {
     let mut placed = place(-50, Some(arrival)).expect("its turn came");
     placed.sent(Side::Single);
     task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_release_ahead_of_its_send_wakes_the_next_ticket_in_that_call() {
+    let engine = engine_of(single(&[limit(1, &["sent.requests"])]));
+    let members = PublishedList::new(pool(1));
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    drop(place(None).expect("the worker is counted from here"));
+    let placed = place(None).expect("the worker has room");
+    let ticket = match place(None).map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("the worker holds a part at its limit: {other:?}"),
+    };
+    let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
+    assert!(!turned(ticket), "the part stands on the worker");
+    drop(placed);
+    assert!(turned(ticket), "the release is the call that wakes it");
 }

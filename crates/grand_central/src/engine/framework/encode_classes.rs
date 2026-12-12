@@ -1,65 +1,28 @@
-//! The encode classes: which encoders hand an encoded item to which
-//! prefills. A host derives them over the lists it lends a decision, and
-//! hands what they say of each encoder and of each prefill beside those
-//! lists. A worker host does so once for a generation of its lists. A
-//! decision that carries encode items reads them as the class its chosen
-//! prefill names and that class's encoders.
+//! The encode classes: which encoders hand an encoded item to which prefills.
+//! A host derives them over the lists it lends a decision; a decision that
+//! carries encode items reads them as the class its chosen prefill names and
+//! that class's encoders.
 //!
-//! One invariant: **a worker states its own end of the encode handoff, and
-//! an encoder hands to the prefills that state the same end.** An end is
-//! the worker's runtime, the form its registration states for the handoff
-//! ([`EncodeHandoff`]) and, under a push, the connector it states its role on.
-//! Under a prepared input an end is the runtime, the form and the contract
-//! the worker states ([`EncodeOffer::contract`]): a worker that states no
-//! contract states no end, as a push with no connector states none.
-//! The encoders of one end are one class, a prefill names the class of its
-//! end, and no item is handed across two classes.
+//! The rule ([`hands_to`]): **a worker states its own end of the encode
+//! handoff, and an encoder hands to the prefills that state the same end.**
+//! An end is the worker's runtime, its form ([`EncodeHandoff`]) and:
+//! - under a push, the connector it states its role on (producer for an
+//!   encoder, consumer for a prefill); no such role or no connector, no end;
+//! - under a prepared input, its [`EncodeOffer::contract`]; no contract, no end;
+//! - under a rendezvous, nothing more: it asks for no role and no connector.
 //!
-//! Nothing is read off another fact. A worker that states no form has no
-//! end, which is how a registration that never heard of the form reads. A
-//! runtime's name does not say its form and a role does not either: under a
-//! push an encoder states the producer role and a prefill the consumer
-//! role, each on a connector, and a rendezvous asks for neither.
+//! A worker that states no form, or whose runtime is empty (unknown), has no
+//! end. Nothing is read off another fact: a runtime's name does not say its
+//! form, and a role does not either. The encoders of one end are one class,
+//! and no item is handed across two classes. [`PartnerClasses`](super::super::PartnerClasses)
+//! leaves which workers pair to the caller; this rule judges which ends are one.
 //!
-//! The derivation ([`EncodeClasses::derive`]) is a function of the
-//! members it is given and of nothing else. A worker stands in it at its
-//! place in the order given, and the classes are numbered as their first
-//! encoder comes. A worker host gives each side as the list it lends, in
-//! that list's order, so a place here is a place of the list lent.
+//! Runtimes, connectors and contracts are opaque text compared for equality
+//! ([`pairing`](crate::store::pairing)). The store normalizes connector and
+//! contract on write ([`EncodeOffer::normalized`]), so a blank one states none.
 //!
-//! **A class's number is a name inside one derivation.** A list that
-//! loses a class's first encoder is numbered again at its next
-//! derivation, so a number is read with the classes of one derivation,
-//! never compared across two and never kept.
-//!
-//! Every value here is opaque text: a runtime, a connector and a contract
-//! are compared for equality and never interpreted. Deriving an offer from
-//! what an engine reports is the registration handshake's.
-//!
-//! What a stated value is follows the pairing rule
-//! ([`pairing`](crate::store::pairing)): a runtime's name is compared as
-//! it is handed and is never read, and an empty one is unknown. Whoever
-//! makes a member hands the reading: a worker host hands the worker
-//! crate's reading of a row's engine kind, and the row's own text where
-//! that crate does not know the kind. A connector is free text, and so is
-//! a contract. The store's door normalizes both once a write
-//! ([`EncodeOffer::normalized`]), so a blank one states none.
-//!
-//! The two facts a registration states, the form and the offer, are the
-//! types of the store's worker record and stand with it
-//! ([`EncodeHandoff`], [`EncodeOffer`]).
-//!
-//! Where the pair classes beside this module judge nothing
-//! ([`PartnerClasses`](super::super::PartnerClasses): which workers pair is the
-//! caller's word), this rule judges: whether a worker states an end, and
-//! which ends are one ([`hands_to`]).
-//!
-//! What one decision reads of the classes stands here too: each encoder's
-//! facts as its host states them ([`EncoderFacts`]), the sets of the encode
-//! classes and of the decodes' classes that a pass fills and asks
-//! ([`EncoderClasses`], [`OpenClasses`], [`DecodeClasses`]), the walk that
-//! numbers a mask by the rows admitted ([`number`]), and the tests of a set
-//! beside its far list ([`holds`], [`holds_in`], [`far_holds`]).
+//! [`EncodeClasses::derive`] reads only the members it is given, and **a class's
+//! number is a name inside one derivation**: never compare it across two, never keep it.
 
 use rustc_hash::FxHashMap;
 
@@ -83,12 +46,10 @@ pub struct EncodeMember<'a> {
 }
 
 impl<'a> EncodeMember<'a> {
-    /// A member's runtime and its offer. It takes every field whose silence
-    /// would change an answer with no word, as a runtime left out would read
-    /// as unknown, and a later field with a true neutral value joins by
-    /// assignment. A caller that knows no runtime states it empty. It checks
-    /// nothing. Code outside this crate starts here: the record gains fields,
-    /// so no literal of it builds there.
+    /// A member of `runtime` (empty when unknown) and `offer`; it checks nothing.
+    /// Code outside this crate builds one here, as the record gains fields. It
+    /// takes every field whose absence would change an answer; a later field
+    /// with a true neutral value joins by assignment.
     #[must_use]
     pub const fn of(runtime: &'a str, offer: &'a EncodeOffer) -> Self {
         Self { runtime, offer }
@@ -102,11 +63,10 @@ enum Part {
     Prefill,
 }
 
-/// A worker's end: its runtime, the form and one text more, the connector
-/// under a push and the contract under a prepared input. No end holds an
-/// empty name, and a rendezvous has no text at all: a key is compared once
-/// a worker, and two empty names compare slowly in some C libraries'
-/// vectorized `memcmp`.
+/// A worker's end: its runtime, the form, and the connector under a push or
+/// the contract under a prepared input. No end holds an empty name, and a
+/// rendezvous holds no text: two empty names compare slowly in some C
+/// libraries' vectorized `memcmp`, and a key is compared once a worker.
 type End<'a> = (&'a str, EncodeHandoff, Option<&'a str>);
 
 /// The end `member` states as `part`, or `None` when it states none: no
@@ -144,17 +104,10 @@ pub fn hands_to(encoder: &EncodeMember<'_>, prefill: &EncodeMember<'_>) -> bool 
 
 /// The encode classes of one model's encoders and prefills: each worker's
 /// class at its place in the order the derivation was given, and each
-/// class's encoders.
+/// class's encoders. A class's number is read only with the classes of the
+/// derivation that made it (see the module doc).
 ///
-/// A class's number is a name inside the derivation that made these
-/// classes. A later one may number the classes again, so a number is read
-/// with its list, never compared across two derivations and never kept.
-///
-/// The default holds no class and no table, and names class `0` at every
-/// place.
-///
-/// Beside the replay of the recorded rows and the cases, nothing reads a
-/// class's list or form yet.
+/// The default holds no class and no table, and names class `0` at every place.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EncodeClasses {
     /// Each encoder's class, in the order given.
@@ -261,17 +214,13 @@ impl EncodeClasses {
         self.prefills.get(place).copied().unwrap_or(0)
     }
 
-    /// What a decision reads of each encoder beside its row
-    /// ([`EncoderFacts`]), one for each of `offers`: the offers the encoders
-    /// state, in the order the classes were derived in.
+    /// The [`EncoderFacts`] of each of `offers`, the encoders' offers in the
+    /// order the classes were derived in.
     ///
     /// An encoder's class is the one it has here: `0` where it states no
     /// end, where there is no class, and for an offer past the encoders
-    /// derived. Its form is the one its registration states, with its role
-    /// or without. It takes an item's references where its offer says so.
-    ///
-    /// A host that holds its own lists of workers writes these for its
-    /// encoders by this one rule.
+    /// derived. Its form, with its role or without, and whether it takes an
+    /// item's references are its offer's.
     pub fn encoder_facts<'a, C>(&self, offers: impl IntoIterator<Item = &'a EncodeOffer>) -> C
     where
         C: FromIterator<EncoderFacts>,
@@ -330,9 +279,8 @@ impl EncodeClasses {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EncoderFacts {
-    /// The encoder's encode class; `0` when it states no end. Its host
-    /// numbers the classes from 1 over the encoders it lends, as their
-    /// first encoder stands.
+    /// The encoder's encode class; `0` when it states no end. Its host numbers
+    /// classes from 1 over the encoders it lends, as their first encoder stands.
     pub class: u32,
     /// The form its registration states for the handoff, with its role or
     /// without.
@@ -358,13 +306,11 @@ pub(super) fn number(from: &[u32], mask: &[u32], numbered: &mut Vec<u32>) {
 /// The encode classes of the encoders one decision reads: the classes with
 /// a registered encoder that takes the request's media, the classes with an
 /// open one, and the open encoders by their row. One pass fills it
-/// ([`Self::read`]), and behind it the type only answers.
+/// ([`Self::read`]); after it the type only answers.
 ///
-/// A host states each encoder's class, and no class is held to the count of
-/// the rows handed: one bit a number up to that count, and a list for the
-/// numbers above it. No number is dropped and no set is wider than the
-/// fleet. The pass sorts both lists before it ends, so no answer reads one
-/// unsorted.
+/// A class number is not held to the count of rows handed: one bit a number up
+/// to that count, and a list, sorted before the pass ends, for the numbers
+/// above it. No number is dropped and no set is wider than the fleet.
 #[derive(Debug, Default)]
 pub(super) struct EncoderClasses {
     /// The classes with an open encoder that takes the request's media: one
@@ -376,9 +322,8 @@ pub(super) struct EncoderClasses {
     far_open: Vec<u32>,
     /// The same of the classes with a registered encoder.
     far_member: Vec<u32>,
-    /// The open encoders that take the request's media, by their row,
-    /// ascending. The pass reads an encoder's hard filters once, and the
-    /// items are offered from this list.
+    /// The open encoders that take the request's media, by row, ascending. The
+    /// pass reads an encoder's hard filters once; items are offered from here.
     opened: Vec<u32>,
     /// The opened encoders at the places the request is held to, each by
     /// its index among the opened: the buffer of [`Self::hold`] alone.
@@ -454,11 +399,9 @@ impl EncoderClasses {
 
     /// Holds the opened encoders to `places`, the places of the encode pool
     /// the request's host holds it to: an encoder outside them takes no key
-    /// and opens no class. The places are numbered over the opened
-    /// encoders by the walk that numbers a mask ([`number`]). The open
-    /// classes are then read again from the encoders kept, whose facts are
-    /// `facts`, into a set `width` wide. Out of line: a request held to no
-    /// place runs none of it.
+    /// and opens no class. Then reads the open classes again from the kept
+    /// encoders, whose facts are `facts`, into a set `width` wide. Out of
+    /// line: a request held to no place runs none of it.
     #[cold]
     #[inline(never)]
     fn hold(&mut self, facts: &[EncoderFacts], width: usize, places: &[u32]) {
@@ -495,9 +438,8 @@ impl EncoderClasses {
         holds(&self.member, &self.far_member, class)
     }
 
-    /// The open classes, bound for a pass that asks them once a row. Read
-    /// through the scratch, each row loaded the set's place and its count
-    /// again.
+    /// The open classes, bound once for a pass that asks them once a row, so
+    /// no row loads the set's place and its count again.
     #[inline(always)]
     pub(super) fn open(&self) -> OpenClasses<'_> {
         OpenClasses {
@@ -541,12 +483,9 @@ impl OpenClasses<'_> {
 /// the decodes' rows under the pair table ([`Self::fill`]) and read by a
 /// class's number ([`Self::holds`], [`Self::holds_vision`]).
 ///
-/// The classes stand in sets of bits no wider than the fleet. Under a table
-/// the width is the table's own, as the pair entry keeps it, and a number
-/// above it is no class of the table. Under none a class pairs by its
-/// number, whatever the number: one bit a number up to the count of the
-/// decodes, and a list for the numbers above it, which a dense numbering
-/// never names.
+/// Under a table the sets are the table's width, and a number above it is no
+/// class of the table. Under none a class pairs by its number, whatever the
+/// number: one bit a number up to the count of decodes, a list for those above.
 #[derive(Debug, Default)]
 pub(super) struct DecodeClasses {
     /// The classes with a registered decode: one bit a class.

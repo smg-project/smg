@@ -131,15 +131,6 @@ fn room_is_owed(engine: &InProcess) -> bool {
     owed
 }
 
-/// An arrival of a band whose queue says `can_preempt` finds no worker with
-/// room: it takes a ticket, and the request of the lower band that was
-/// placed last is put out. That request's wait ends with the refusal of its
-/// own kind, under a hint of one second, and no byte of its answer may go.
-/// The request placed first stands. Where the host ends the request put
-/// out, the arrival's ticket takes its turn in that call: no report and no
-/// pass of the upkeep comes between. The turn puts nothing on a worker: the
-/// arrival's part stands on the worker that the request left from its own
-/// placing call.
 #[tokio::test]
 async fn an_arrival_with_the_right_puts_out_the_request_placed_last_and_takes_its_room() {
     let engine = engine_of_two(4);
@@ -334,13 +325,6 @@ fn an_arrival_puts_nobody_out_whose_end_leaves_the_ceiling_reached() {
     drop((small, wait));
 }
 
-/// One request put out hands one room on, once, at the end of its
-/// placement: whether its host lets the wait go ahead of that end or behind
-/// it. The end frees one worker, and the other stays full of the request
-/// placed first. So one of the two tickets that wait takes a turn. The
-/// ticket behind it waits on, across that turn and across the landing of
-/// the first one's request on the worker, and takes its own turn where
-/// that request is given up.
 #[tokio::test]
 async fn a_request_put_out_hands_one_room_on_whichever_end_comes_first() {
     for wait_first in [false, true] {
@@ -597,15 +581,6 @@ fn an_arrival_that_the_cap_refuses_puts_nobody_out() {
     drop(fitted);
 }
 
-/// Under a `share` below 1 the look judges a listed request's worker by
-/// this host's own side of the share, as every turn does, with that
-/// request's part off it. Two workers hold four sends each here, and this
-/// host keeps a half: a worker has room for it under two of its own parts.
-/// The first worker holds two requests whose host took no wait. Where the
-/// second holds three listed requests, the end of one leaves two of the
-/// host's on it: the worker stays over the host's share, and nobody is put
-/// out. Where it holds two, the end of one leaves one: the request placed
-/// last goes, and its end gives the arrival's ticket its turn.
 #[tokio::test]
 async fn under_a_share_a_request_goes_where_its_end_leaves_its_worker_room_for_the_host() {
     for (listed_there, goes) in [(3_u32, false), (2, true)] {
@@ -832,11 +807,6 @@ fn ended_ok(side: Side, served: WorkerId) -> Outcome {
     }
 }
 
-/// A listing ends where its placement ends, whatever its host does with
-/// the wait: an arrival puts out no request whose placement is gone. The
-/// wait of such a request never ends, and its first byte may go. The worker
-/// that the request left is taken here by one whose host takes no wait, so
-/// the one listing an arrival could find is the one that ended.
 #[test]
 fn a_request_whose_placement_ended_is_put_out_by_nobody() {
     let engine = engine_of_two(4);
@@ -856,9 +826,6 @@ fn a_request_whose_placement_ended_is_put_out_by_nobody() {
     drop((first, third, wait));
 }
 
-/// So does the listing of a request that was sent, at the end its host
-/// says: the upkeep's pass reads its worker less that send, and a request
-/// whose host takes no wait fills the worker.
 #[test]
 fn a_sent_request_whose_end_was_said_is_put_out_by_nobody() {
     let engine = engine_of_two(4);
@@ -880,11 +847,6 @@ fn a_sent_request_whose_end_was_said_is_put_out_by_nobody() {
     drop((first, sent, third, wait));
 }
 
-/// A pair's listing ends at the first end of either of its sides: from
-/// there the pair runs on, and nobody puts it out. Its prefill left its
-/// worker with that end, so an arrival that finds no prefill with room
-/// would free none by it. A pair whose host takes no wait fills that
-/// prefill here, behind the upkeep's pass.
 #[test]
 fn a_pair_whose_prefill_ended_is_put_out_by_nobody() {
     // Two prefills of one send each, and two decodes of four.
@@ -907,14 +869,6 @@ fn a_pair_whose_prefill_ended_is_put_out_by_nobody() {
     drop((first, listed, third, wait));
 }
 
-/// A request that was sent stands in its worker's load until a report or
-/// the upkeep's pass restates the worker. Where such a request is put out,
-/// the end of its placement restates its own worker first, and hands its
-/// room on in that call: the worker reads the request no more and has room,
-/// so the ticket takes its turn. The ticket's request is placed at once,
-/// with no report and no pass of the upkeep between, and its part stands
-/// on that worker. A pass ahead of that end changes nothing: the request
-/// still runs, and its send stands.
 #[test]
 fn a_sent_request_put_out_hands_its_room_on_at_its_end() {
     for sweeps_first in [false, true] {
@@ -1093,13 +1047,6 @@ fn engine_sweeping_at_an_end() -> &'static InProcess {
     engine
 }
 
-/// The upkeep's pass may land inside the last word of a request that was
-/// sent and put out: behind the count of its send's end. The pass restates
-/// the request's worker, which has room from there, and gives the first
-/// ticket its turn by the order's own rule. The hand-on behind the word
-/// restates the worker once more and finds its room taken: one worker has
-/// room and one turn is out, so the ticket behind waits on, and the room
-/// stands owed. A second turn there gave one worker to two requests.
 #[tokio::test]
 async fn a_refresh_inside_a_sent_requests_end_hands_its_room_on_once() {
     let engine = engine_sweeping_at_an_end();
@@ -1217,16 +1164,6 @@ fn engine_reporting_at_an_end(loads: &Arc<LoadSnapshot>) -> &'static InProcess {
     engine
 }
 
-/// A report may land inside the last word of a request that was sent and
-/// put out, as the upkeep's pass may
-/// ([`a_refresh_inside_a_sent_requests_end_hands_its_room_on_once`]): a host
-/// that reads its load monitor's channel itself tells the engine a snapshot
-/// behind the count of that send's end. The report restates the request's
-/// worker with no send of it, and wakes the tickets: the worker has room,
-/// and the first ticket takes its turn by the order's own rule. The hand-on
-/// behind the word finds one worker with room and one turn out, so the
-/// ticket behind it waits on, and the room stands owed. A second turn there
-/// gave one worker to two requests.
 #[tokio::test]
 async fn a_report_inside_a_sent_requests_end_hands_its_room_on_once() {
     // One report a worker of the two: the engine reads each for the first
@@ -1273,18 +1210,6 @@ async fn a_report_inside_a_sent_requests_end_hands_its_room_on_once() {
     drop((first, first_wait, second, second_wait));
 }
 
-/// A report may land ahead of the end of a request that was sent and put
-/// out, sampled behind its send. The worker states the send itself from
-/// there, so the engine's own count lets it go, and the request's part
-/// leaves its worker's load before its host says its end. The tickets that
-/// wait take their turns at the report, by the load limits' own rule: one
-/// turn for each worker with room. The end of the placement then frees no
-/// worker: a turn given in its place would send a third request to two
-/// workers. Two requests are sent here, and one snapshot states both
-/// workers behind the sends. Two tickets take their turns at the report,
-/// and the third waits on across the end of the request put out and the
-/// upkeep's pass behind it. Each turn's request puts its part on a worker
-/// at its own placing call.
 #[tokio::test]
 async fn a_report_ahead_of_a_sent_requests_end_hands_its_room_on_once() {
     let engine = engine_of_two(4);
@@ -2220,14 +2145,6 @@ async fn one_room_went_on(
     drop((next, placed, plain));
 }
 
-/// A pair whose prefill was sent says two words where its host gives it up
-/// whole: its prefill's end, of class cancelled, and then its decode's
-/// release by name. Put out by an arrival that finds no prefill with room,
-/// the pair leaves its prefill at the first word: that worker is restated
-/// there and has room, and the first ticket takes its turn in that call.
-/// The second word finds no listing: one room, once. It restates no worker,
-/// so the pair's decode stands in its worker's load until the upkeep's
-/// pass.
 #[tokio::test]
 async fn a_dispatched_pair_given_up_whole_hands_its_room_on_at_its_prefills_end() {
     let (engine, sides) = (engine_of_pairs_short_on(Side::Prefill), Sides::two());
@@ -2242,11 +2159,6 @@ async fn a_dispatched_pair_given_up_whole_hands_its_room_on_at_its_prefills_end(
     one_room_went_on(engine, &sides, plain, placed, tickets[1]).await;
 }
 
-/// Put out by an arrival that finds no decode with room, such a pair frees
-/// no decode at its first word: its decode stands on its worker until the
-/// second. The room is owed at the first. The second takes it back,
-/// restates the decode's worker and hands the room on in the same call: no
-/// pass of the upkeep comes between the pair's end and the ticket's turn.
 #[tokio::test]
 async fn a_dispatched_pair_given_up_whole_hands_its_room_on_at_its_decodes_release() {
     let (engine, sides) = (engine_of_pairs_short_on(Side::Decode), Sides::two());
@@ -2261,13 +2173,6 @@ async fn a_dispatched_pair_given_up_whole_hands_its_room_on_at_its_decodes_relea
     one_room_went_on(engine, &sides, plain, placed, tickets[1]).await;
 }
 
-/// The host of a dispatched pair that was put out may say its prefill's end
-/// and give the pair up behind it. Where the arrival finds no prefill with
-/// room, the room goes on at the prefill's end: the prefill's worker has
-/// room there, and the first ticket takes its turn. Its pair is placed
-/// while the decode of the pair put out still stands on its worker. The
-/// upkeep passes, and the pair's release hands nothing on: one room, once,
-/// across both words.
 #[tokio::test]
 async fn a_dispatched_pair_whose_prefill_ends_ahead_of_its_release_hands_one_room_on() {
     let (engine, sides) = (engine_of_pairs_short_on(Side::Prefill), Sides::two());
@@ -2290,11 +2195,6 @@ async fn a_dispatched_pair_whose_prefill_ends_ahead_of_its_release_hands_one_roo
     one_room_went_on(engine, &sides, plain, placed, tickets[1]).await;
 }
 
-/// Where the arrival finds no decode with room, the prefill's end of a
-/// dispatched pair that was put out frees no decode: the room is owed, and
-/// the pair's listing waits for its next word. The release takes the owed
-/// room back, restates the decode's worker and hands the room on, in its
-/// own call.
 #[tokio::test]
 async fn a_room_owed_at_a_pairs_prefills_end_goes_on_at_its_release() {
     let (engine, sides) = (engine_of_pairs_short_on(Side::Decode), Sides::two());
@@ -2317,12 +2217,6 @@ async fn a_room_owed_at_a_pairs_prefills_end_goes_on_at_its_release() {
     one_room_went_on(engine, &sides, plain, placed, tickets[1]).await;
 }
 
-/// A pass of the upkeep between the two words of such a pair, or the drop
-/// of its host's wait there, ends the pair's listing ahead of its release.
-/// The room is the upkeep's from there: the release finds no listing,
-/// restates no worker and hands nothing on in its call. The pass behind it
-/// reads the decode no more: the decode's worker has room, and the first
-/// ticket takes its turn. One room, once, whichever comes between.
 #[tokio::test]
 async fn a_room_owed_at_a_pairs_prefills_end_is_the_upkeeps_behind_a_pass_or_the_waits_drop() {
     for pass_between in [true, false] {
@@ -2360,14 +2254,6 @@ async fn a_room_owed_at_a_pairs_prefills_end_is_the_upkeeps_behind_a_pass_or_the
     }
 }
 
-/// A worker that turns not ready is counted no more from the upkeep's pass:
-/// a request that was sent to it leaves the load limit there, ahead of its
-/// end. Where that request was put out, its end frees no worker that the
-/// load limit counts: the one worker left holds its one send, so the
-/// ticket waits on. The room is owed, and it comes with the worker: where
-/// the worker stands ready again, the pass counts it with no load, and the
-/// ticket takes its turn. Its request's part stands on that worker from
-/// its own placing call.
 #[tokio::test]
 async fn a_request_put_out_whose_worker_left_the_sums_hands_on_no_room_the_load_limit_lacks() {
     let engine = engine_of_two(4);

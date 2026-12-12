@@ -153,14 +153,6 @@ fn a_pair_put_out_between_its_sends_is_counted_at_its_last_word() {
     assert!(session.take_named().is_empty(), "one arrival names one");
 }
 
-/// A pair whose decode ends as a request that ran leaves the list at that
-/// word: a byte of its answer went, and nobody puts it out from there. A
-/// try that named it is lost. Its host then ends the prefill by a
-/// completion of the class cancelled, which is the pair's last word:
-/// nothing is counted as put out, and no room is owed. Neither word tells
-/// a turn. The waiting pair's turn comes at the upkeep, which reads no
-/// send on that prefill: it has room again, and each decode stands under
-/// its four.
 #[test]
 fn a_pair_whose_decode_sent_a_byte_is_put_out_by_nobody() {
     let bed = full_at_two_pairs();

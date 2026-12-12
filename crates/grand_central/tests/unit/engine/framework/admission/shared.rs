@@ -41,8 +41,8 @@ impl Room {
     fn stated(&self, worker: usize) -> ((f64, f64), f64) {
         let picked = (self.ids[worker], 0);
         let member = self.admitted.member_of(&self.load_limits, 0, picked);
-        let (member, _) = member.expect("a worker that the load limit counts");
-        member.stated[0].read()
+        let member = member.expect("a worker that the load limit counts");
+        member.load.stated[0].read()
     }
 
     /// One request of `tokens` tokens takes its turn and is sent to
@@ -82,11 +82,6 @@ fn sharing(share: f64, start: Instant) -> (Room, Arc<DispatchCredit>) {
     (room, tally)
 }
 
-/// A restate states the host's own sends beside what its worker holds: a
-/// send is added since until its worker's restate, and is in what that
-/// worker holds from there, where the load limit keeps it apart. A report
-/// that states a worker's sends makes them the report's, on that worker
-/// alone.
 #[test]
 fn a_restate_states_the_hosts_own_sends_beside_what_its_workers_hold() {
     let start = Instant::now();
@@ -120,11 +115,6 @@ fn a_restate_states_the_hosts_own_sends_beside_what_its_workers_hold() {
     );
 }
 
-/// The host's own sends hold every `sent.` term of the use: a send's
-/// request and its tokens, each by its coefficient, and the send of a pick
-/// that a sessions rule keeps from the profile, which the admissions' own
-/// count takes. One request and 300 tokens of the side's count, one
-/// request and 100 tokens of the admissions' own: 2 and half of 400.
 #[test]
 fn the_third_word_holds_each_sent_term_and_the_admissions_own_count() {
     let start = Instant::now();
@@ -156,15 +146,6 @@ fn the_third_word_holds_each_sent_term_and_the_admissions_own_count() {
     );
 }
 
-/// The share's rule across a restate, on each worker. A quarter of a
-/// worker's twelve is three requests: the host places three on each of
-/// the two workers, and no seventh. A restate moves them from what the
-/// host added since into what each worker holds, where they are the
-/// host's own still: no request passes behind it. A send that ends gives
-/// its share back at its worker's next restate, and on that worker alone.
-/// A report that states the sends leaves the host its share of the room
-/// that is left on each worker: a quarter of nine is 2.25, so two stand
-/// inside it and the third reaches it.
 #[test]
 fn a_hosts_sends_stay_on_its_side_of_the_share_across_a_restate() {
     let start = Instant::now();
@@ -236,9 +217,6 @@ fn a_hosts_sends_stay_on_its_side_of_the_share_across_a_restate() {
     assert!(!room.load_limits.book(part, FIRST), "and no seventh");
 }
 
-/// At the whole share a worker is judged by what it holds and its own
-/// mark alone: the host's own sends in what a worker holds take nothing
-/// more from that worker's room than themselves.
 #[test]
 fn the_whole_share_books_by_what_the_workers_hold_and_the_ceiling_alone() {
     let start = Instant::now();
@@ -262,9 +240,6 @@ fn the_whole_share_books_by_what_the_workers_hold_and_the_ceiling_alone() {
     );
 }
 
-/// A worker that the load limit counts no more takes its own sends out of
-/// what the load limit holds, and a load limit that counts nobody holds
-/// nothing and has no worker with room.
 #[test]
 fn a_worker_that_is_counted_no_more_takes_its_own_sends_with_it() {
     let start = Instant::now();
@@ -335,13 +310,6 @@ fn both(load_limits: &LoadLimits) -> [bool; 2] {
     [booked, looked]
 }
 
-/// The host's own sends in what a worker holds stand on its side of the
-/// share's rule. The worker holds 400 here. Where 100 of them are the
-/// host's, a quarter of the room of 600 less three quarters of those 100
-/// leaves its other sends 75: beside 74 a request passes, and the send
-/// that makes 75 reaches the bound. Where 300 of them are the host's,
-/// nothing is left: the host stands above its share by its own sends, and
-/// every request waits.
 #[test]
 fn a_hosts_own_sends_in_what_the_workers_hold_stand_beside_its_other_parts() {
     let start = Instant::now();
@@ -370,12 +338,6 @@ fn a_hosts_own_sends_in_what_the_workers_hold_stand_beside_its_other_parts() {
     }
 }
 
-/// Under an entry's reserve the share's rule reads the band's own mark. A
-/// reserve of a fifth lies over the request's band here, so the band reads
-/// 800 of the worker's 1,000, and a quarter of that is 200: beside 199 of
-/// the host's a request of the band passes, and at 200 it waits. A starved
-/// ticket states no band: it reads the load limit's own mark, a quarter of
-/// which is 250, and passes beside the 200.
 #[test]
 fn a_part_larger_than_the_share_holds_under_its_bands_own_ceiling() {
     let start = Instant::now();
@@ -429,14 +391,6 @@ fn a_part_larger_than_the_share_holds_under_its_bands_own_ceiling() {
     }
 }
 
-/// Hosts that read one report each place up to their share of a worker,
-/// and the request that reaches it. Each host has load limits of its own
-/// here, and nothing else is on the worker. Equal requests are placed by a
-/// host until one waits. Four hosts at a quarter place three requests of
-/// 100 each: 1,200 together, where the worker holds 1,000. Two hosts at a
-/// half place five each. A request as large as the worker is placed once
-/// by each host. That is the bound between two reports: each host's share,
-/// and the one request that reaches it.
 #[test]
 fn hosts_on_one_report_each_place_their_share_and_one_part_more() {
     let start = Instant::now();
@@ -466,15 +420,6 @@ fn hosts_on_one_report_each_place_their_share_and_one_part_more() {
     }
 }
 
-/// Behind the upkeep's restate a host above its share places nothing
-/// until its own side stands inside the share again. A host at a quarter
-/// places 150 and then a request of 300, which reaches its share, and
-/// sends both. The restate moves the 450 into what its worker holds, each
-/// token the host's own: a quarter of the room of 550 less three quarters
-/// of the 450 is below zero, and every request waits. The send of 300
-/// ends. Behind the next restate the worker holds the 150, and a quarter
-/// of 850 less three quarters of 150 is 100: one request of 100 passes
-/// again, and reaches it.
 #[test]
 fn a_host_above_its_share_places_nothing_until_its_own_side_is_inside_it() {
     let start = Instant::now();

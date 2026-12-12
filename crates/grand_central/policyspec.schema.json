@@ -1557,11 +1557,11 @@
       ]
     },
     "Admission": {
-      "description": "An admission of a document's `admissions`, which its bindings name: a\nhold, a list of rate limits, or both. With a load limit it is a hold: it\nstates a scheduler, and keeps one cap in a host, and one order and each\nworker's counts for each model. An admission that a binding names is\non. One that no binding names is checked for its shape and does\nnothing.",
+      "description": "A binding can name an admission with load limits, rate limits or both. Load limits\nrequire a scheduler. The host keeps one queue cap per admission, with separate orders\nand worker counts for each model. Unused admissions are checked only for their shape.",
       "type": "object",
       "properties": {
         "share": {
-          "description": "The part of a load limit's room and of a rate limit's budget one\nhost may use, where several hosts decide alone: a number above 0,\nat most 1, or `auto`, the default. Under `auto` the part is 1 over\nthe count of hosts that decide alone under the spec, as each host\nstates it to its engine. Until its first count, a host that states\none keeps each rate limit shut and sends each worker one request\nunder a load limit; `smg_policy_hosts_wait_seconds` tells that wait.\nA host that states none is one host alone, and its part is the whole.",
+          "description": "The host's share of each worker's room and each rate limit's budget. Use a number\nabove 0 and at most 1, or `auto` (default) to divide by the number of hosts.\nUntil the first count, a host that reports counts may pass one request under its\nload limits. Rate limits stay shut. `smg_policy_hosts_wait_seconds` records the wait.\nA host without `stating_hosts` takes the whole share.",
           "anyOf": [
             {
               "type": "number",
@@ -1771,11 +1771,11 @@
       "additionalProperties": false
     },
     "AdmissionLoadLimit": {
-      "description": "One load limit of an admission: what each worker of one role carries\nagainst what it can carry. A worker's load is each metric times its\nmultiplier, added up, and its ceiling is the limit less the headroom.\nEach worker is judged by itself: it is overloaded where its own load\nreaches its ceiling, and has capacity again where that load is back at\n`reopen_at_percent` of the ceiling. A request waits only where no\nworker of a role it needs has capacity.",
+      "description": "A load limit applies separately to each worker of a role. Its load is the sum of its\nmetrics times their multipliers. It is overloaded when the load reaches its ceiling,\nthe limit less headroom. It has capacity again below that ceiling and at or below\n`reopen_at_percent` of it.",
       "type": "object",
       "properties": {
         "limit": {
-          "description": "The most for one worker, in the units of `metrics`: a number from\n1e-12 to 1e12, a declared signal written `signal.<name>` (a value\nabove zero reads within those bounds), or `load.max_running`, the most\nrequests the worker runs at once, by its fresh report, else by its\nregistration's label. A worker that states neither has no ceiling:\nit always has capacity under the limit, and the engine counts it\n(`smg_policy_admission_load_limit_workers_without_window`) and warns\nof it once. Required.",
+          "description": "Each worker's limit in metric units. Use a number from 1e-12 to 1e12, a declared\n`signal.<name>` (positive values are clamped to that range), or `load.max_running`.\nThe running window comes from the latest fresh report or the registration label.\nA worker with neither has capacity under this limit. The engine warns once and\ncounts it in `smg_policy_admission_load_limit_workers_without_window`. Required.",
           "anyOf": [
             {
               "$ref": "#/$defs/Capacity",
@@ -1796,7 +1796,7 @@
           "minItems": 1
         },
         "reopen_at_percent": {
-          "description": "The percent of its ceiling at which an overloaded worker has\ncapacity again: a whole number from 1 to 100 (default 90).",
+          "description": "An overloaded worker reopens below its ceiling and at or below this percentage\nof it. A whole number from 1 to 100 (default 90).",
           "type": "number",
           "format": "double",
           "minimum": 1,
@@ -1804,7 +1804,7 @@
           "multipleOf": 1
         },
         "headroom_percent": {
-          "description": "The percent of the limit kept free on each worker: a whole number\nfrom 0 to 99.",
+          "description": "The percentage kept free on each worker, a whole number from 0 to 99.",
           "type": "number",
           "format": "double",
           "minimum": 0,
@@ -1966,14 +1966,14 @@
           "maximum": 3599999
         },
         "reserved_share": {
-          "description": "The share of each worker's ceiling under every load limit that the\nbands under the queue leave free, but for a starved ticket: from 0 to under 1\n(default 0). A scheduler's shares sum under 1, and a queue reserves\nonly where another queue's band lies under it.",
+          "description": "The share of each worker's ceiling that lower bands leave free unless starved.\nFrom 0 to under 1 (default 0). The shares must total less than 1. Only a queue\nwith a band below it can reserve a share.",
           "type": "number",
           "format": "double",
           "minimum": 0,
           "exclusiveMaximum": 1
         },
         "starvation_threshold_ms": {
-          "description": "The age, in milliseconds, at which the first waiting ticket of the\nqueue's bands is starved: where a worker has capacity, it is tried\nahead of every higher band, against each worker's whole ceiling: no\nqueue's `reserved_share` holds it back. From 1 to under the queue's\n`timeout_ms`. Left out, the queue's tickets do not age.",
+          "description": "After this many milliseconds, the first waiting ticket goes ahead of higher\nbands when a worker has room. It can use the worker's whole ceiling. From 1\nto under the queue's `timeout_ms`. Omit this field to disable ageing.",
           "type": [
             "integer",
             "null"
@@ -2001,7 +2001,7 @@
       "additionalProperties": false
     },
     "QueueOrder": {
-      "description": "The order in which a queue's waiting tickets take their turns where a\nworker has capacity. The queue of the higher priority goes first, but\nfor a starved ticket. `first-fit` and `best-fit` set a ticket's size\nagainst the remaining capacity of one worker of each role: the one last\nfound with the most. The other orders set no size against a worker.",
+      "description": "Higher queues go first unless a ticket has starved. Within a queue, `first-fit`\nand `best-fit` require a ticket to fit one worker in each required role.\nThat worker must have room under all the role's load limits.",
       "oneOf": [
         {
           "description": "The earliest ticket goes, and no ticket passes it.",
@@ -2014,17 +2014,17 @@
           "const": "first-fit"
         },
         {
-          "description": "Of the queue's first 32 tickets whose part fits, the one that leaves\nthat worker the least capacity on its tightest load limit goes, at\nevery turn of the queue. A tie goes to the earliest. No ticket\npasses a starved one.",
+          "description": "Of the candidates in the first 32 tickets, choose the one leaving the least room on\nthe tightest load limit. Ties go to the earliest. No ticket passes a starved one.",
           "type": "string",
           "const": "best-fit"
         },
         {
-          "description": "The smallest of the queue's 32 smallest tickets goes where a worker\nhas capacity: by its tokens left to prefill where a load limit of the\nadmission reads them, and else by its prompt's tokens. A tie goes\nto the earliest. No ticket passes a starved one.",
+          "description": "Take the smallest of the queue's 32 smallest tickets, by tokens left to prefill\nwhere a load limit counts them, otherwise by prompt tokens. Ties go to the\nearliest. No ticket passes a starved one.",
           "type": "string",
           "const": "smallest-first"
         },
         {
-          "description": "Tenants take turns in a ring where a worker has capacity: the next\ntenant's earliest ticket goes, and requests of no tenant take turns\nas one tenant.\nNo ticket passes a starved one.",
+          "description": "Take the next tenant's earliest ticket. Requests without a tenant share a turn\nin the ring. No ticket passes a starved one.",
           "type": "string",
           "const": "tenant-fair"
         }

@@ -82,12 +82,6 @@ fn told(room: &Room) -> Vec<(f64, f64, u32)> {
     load_limits
 }
 
-/// A load limit sums a signal metric times its multiplier beside the fields of
-/// a report. With a signal as its limit, it holds for each worker what
-/// that worker states, less the headroom. A report restates its own
-/// worker's part in both. A worker that its values bring over such a load
-/// limit has room again at its reopen mark by the values that land, as
-/// under any load limit.
 #[test]
 fn a_load_limit_sums_a_signals_term_and_scales_its_bound_by_a_signals_capacity() {
     // The sum alone, the limit alone with 25 percent headroom, and
@@ -338,8 +332,6 @@ fn a_signal_limit_under_the_least_reads_as_the_least() {
     assert_eq!(told(&room), [(1.0, 1e-12, 1)]);
 }
 
-/// Two signal limits far apart restated to 3u and u: each worker is held to its own, under a
-/// rule charging u a request. Three requests reach the first's, and one the second's.
 #[test]
 fn two_far_apart_limits_restated_small_hold_each_worker_to_its_own() {
     let u = 2f64.powi(-39);

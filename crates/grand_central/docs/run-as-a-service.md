@@ -209,12 +209,19 @@ A controller reads its spec from one of two sources:
 A spec store with nothing in it starts too.
 Until the first `ApplyPolicySpec` call the controller decides no request: it answers `Busy`, and each gateway decides by itself.
 
+A start runs the newest stored spec that this build accepts.
+A newer one it refuses, such as one an older build stored under a looser rule, stays on file.
+The start logs it as `policy spec rejected`, with its generation and reason, and counts it in `smg_policy_spec_apply_total{result="rejected"}`.
+Alert on `smg_grand_central_spec_store_refused > 0`: the start counts before the first scrape, so the counter's rate shows nothing.
+
+To replace it, read it with `GetPolicySpec`, fix it, and apply it: the fix takes a number above the refused one.
+Where no stored spec is accepted, or the newest file cannot be read, the start is refused, naming that one and its reason.
+
 A spec store serves one controller only: the start refuses it together with `--lease-file` or `--lease-name`.
 [Updating a spec](guarantees.md#updating-a-spec) describes the calls and their modes.
 
 With a spec file, replace the file in one step: rename a new file over the old one, or swap a link as a mounted ConfigMap does.
 The controller reads a changed file once it has stood still for a second, so it reads no file half written.
-An edit in place that keeps the file's size, in the instant of the controller's last look, is seen only at the file's next change.
 
 To go back to an older spec, write the older spec to the file with no `generation` line, or with a number above the running one.
 A file that states a number under the running one is rejected as stale, and one that states the running number with changed content is rejected too.

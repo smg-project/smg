@@ -1412,11 +1412,11 @@ impl Placement<'_> {
     /// word, and its part stands on that target's workers. `None` for a
     /// placement that holds no lease.
     #[cfg(feature = "in-process")]
-    pub(crate) fn listed_as(&self) -> Option<(u64, u64, &crate::engine::Target)> {
+    pub(crate) fn listed_as(&self) -> Option<(u64, u64, crate::engine::Target)> {
         let held = self.held.guard()?;
         let leased = held.lease()?;
         let seed = held.decision().trace().seed;
-        Some((seed, leased.lease.id.0, held.target()))
+        Some((seed, leased.lease.id.0, *held.target()))
     }
 
     /// The wait of a request that its controller's answer placed, for a

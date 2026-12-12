@@ -2,11 +2,7 @@
 //! listed, who is put out, and what the list holds of the requests that
 //! left it.
 
-use std::{
-    cell::Cell,
-    sync::{atomic::AtomicBool, Weak},
-    task::Wake,
-};
+use std::{cell::Cell, sync::atomic::AtomicBool, task::Wake};
 
 use super::*;
 use crate::engine::framework::admission::BandTerms;
@@ -25,7 +21,7 @@ fn entry(lowest: i32, highest: i32) -> BandTerms {
 fn list() -> Box<List> {
     let entries = BandEntries::of([entry(100, i32::MAX), entry(0, 99), entry(-100, -1)]);
     let entries = entries.putting_out([true, true, false]);
-    List::of(&entries, "model", &Weak::new()).expect("an entry states the right")
+    List::of(&entries, "model").expect("an entry states the right")
 }
 
 /// A part of ten tokens.
@@ -55,9 +51,9 @@ impl Wake for Woken {
 #[test]
 fn entries_that_state_no_right_keep_no_list() {
     let entries = BandEntries::of([entry(100, i32::MAX), entry(0, 99)]);
-    assert!(List::of(&entries, "model", &Weak::new()).is_none());
+    assert!(List::of(&entries, "model").is_none());
     let entries = entries.putting_out([false, false]);
-    assert!(List::of(&entries, "model", &Weak::new()).is_none());
+    assert!(List::of(&entries, "model").is_none());
 }
 
 #[test]
@@ -128,7 +124,7 @@ fn a_request_whose_part_does_not_serve_stays() {
     let large = list.list(large, 1, 50).expect("listed");
     // No request of the lowest class serves: the walk goes on to the next.
     let out = list
-        .put_out(100, 0, |listed| listed.part().tokens >= 20)
+        .put_out(100, 0, |listed| listed.part(0).tokens >= 20)
         .expect("put out");
     assert!(Arc::ptr_eq(&out, &large));
     assert!(!list.ended(&small), "the small one was never put out");

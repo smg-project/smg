@@ -396,10 +396,6 @@ impl Bed {
         });
     }
 
-    /// The send of request `at`'s side on `pool`, whose word names `named`: to `worker` holding
-    /// `held` of the prompt, or by a dispatch that names no target (`None`), which takes the
-    /// side's part off its worker. A part that stood on the send's own worker moves among that
-    /// member's sends; any other send is counted on the member that stands now.
     fn send(&mut self, at: usize, pool: usize, named: Side, to: Option<(usize, u32)>) {
         let (part, key) = (self.requests[at].part, self.requests[at].key);
         let (bit, side) = ([FIRST, DECODES][pool], [Side::Single, Side::Decode][pool]);
@@ -423,26 +419,24 @@ impl Bed {
             tokens: part.tokens,
             uncached: 0,
         };
-        // As the engine counts a send: a decode's worker prefills nothing.
-        let stated = Some(if pool == 0 { held } else { 0 });
+        let stated = if pool == 0 { held } else { 0 };
         let moved = self
             .admitted
-            .sent_booked(key, bit, (id, 0), (tokens, stated));
-        let on_its_own = matches!(
-            stood,
-            Some(Stands::Picked { worker: on, joined: Some(_) }) if on == worker
-        );
-        assert_eq!(moved, on_its_own, "a part moves on the worker it stands on");
-        if !moved {
-            self.admitted.sent_left(id, 0, tokens, stated.unwrap_or(0));
-        }
+            .sent_booked(key, bit, (id, 0), (tokens, Some(stated)));
         let kept = &mut self.kept[pool][worker];
         let member = Some(Stands::Picked {
             worker,
             joined: Some(kept.joined),
         });
-        // A part that moved on a member which left its pool since is on no member that stands.
-        if kept.counted && (!moved || stood == member) {
+        assert_eq!(
+            moved,
+            kept.counted && stood == member,
+            "only the same member can convert a booking"
+        );
+        if !moved {
+            self.admitted.sent_left(id, 0, tokens, stated);
+        }
+        if kept.counted {
             let counts = [1, i64::from(part.tokens), uncached(pool, part.tokens, held)];
             add(&mut kept.since, counts);
         }
@@ -452,7 +446,8 @@ impl Bed {
             at: sent,
         });
         let listed = Arc::clone(&self.requests[at].listed);
-        self.load_limits.sent_listed(&listed, named, Some(held));
+        self.load_limits
+            .sent_listed(&listed, named, Some((part.tokens, held)));
     }
 
     /// Request `at` ends: each send ends in the counts and each part that still stands comes off
@@ -554,8 +549,8 @@ impl Bed {
                 let member = self.admitted.member_of(&self.load_limits, pool, named);
                 let counted = self.kept[pool][worker].counted;
                 assert_eq!(member.is_some(), counted, "seed {seed}, step {step}");
-                if let Some((member, _)) = member {
-                    let (requests, tokens, left) = member.on.read();
+                if let Some(member) = member {
+                    let (requests, tokens, left) = member.load.on.read();
                     assert_eq!(
                         [requests, tokens, left],
                         self.on(pool, worker),
@@ -680,9 +675,8 @@ fn drifted(seed: u64, steps: usize) {
     while !bed.requests.is_empty() {
         bed.end(0, false, (0, 0));
     }
-    for pool in 0..2 {
-        for worker in 0..SIZES[pool] {
-            let kept = &mut bed.kept[pool][worker];
+    for pool in 0..bed.kept.len() {
+        for kept in &mut bed.kept[pool] {
             (kept.counted, kept.joined) = (true, kept.joined + u32::from(!kept.counted));
         }
         bed.staff(pool);
@@ -697,12 +691,53 @@ fn drifted(seed: u64, steps: usize) {
     );
 }
 
-/// Whatever moves came in whatever order, each worker's own counts and the turns out read as
-/// counts made fresh of the live requests, each listed request's credit is what it holds, and
-/// with nothing live every use is 0.
 #[test]
 fn each_workers_counts_and_each_credit_read_as_fresh_ones_under_seeded_moves() {
     for seed in 1..=300 {
         drifted(seed, 300);
     }
+}
+
+#[test]
+fn a_send_after_the_worker_rejoins_counts_on_the_new_member_before_a_restate() {
+    let mut bed = Bed::new();
+    let part = Part {
+        tokens: 64,
+        uncached: 16,
+    };
+    bed.turn(part, false, -50);
+    bed.place(false, [0, 0]);
+    for counted in [false, true] {
+        let kept = &mut bed.kept[0][0];
+        kept.counted = counted;
+        kept.joined += 1;
+        bed.staff(0);
+    }
+    bed.send(0, 0, Side::Single, Some((0, 8)));
+    bed.check(0, 0);
+    assert_eq!(bed.on(0, 0), [1, 64, 56]);
+}
+
+#[test]
+fn each_dispatch_replaces_only_its_own_side_of_the_listing() {
+    let mut bed = Bed::new();
+    bed.turn(
+        Part {
+            tokens: 80,
+            uncached: 70,
+        },
+        true,
+        -50,
+    );
+    bed.place(false, [0, 0]);
+    let limits = &bed.load_limits;
+    let listed = &bed.requests[0].listed;
+    let credits = || [0, 1].map(|pool| limits.frees(listed, pool));
+    assert_eq!(credits(), [[1, 80, 70], [1, 80, 0]]);
+    limits.sent_listed(listed, Side::Prefill, Some((100, 20)));
+    assert_eq!(credits(), [[1, 100, 80], [1, 80, 0]]);
+    limits.sent_listed(listed, Side::Decode, None);
+    assert_eq!(credits(), [[1, 100, 80], [0; 3]]);
+    limits.sent_listed(listed, Side::Decode, Some((40, 0)));
+    assert_eq!(credits(), [[1, 100, 80], [1, 40, 0]]);
 }

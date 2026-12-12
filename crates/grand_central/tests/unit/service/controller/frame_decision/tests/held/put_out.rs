@@ -257,12 +257,6 @@ fn the_room_of_a_lease_put_out_goes_to_the_arrivals_ticket_over_a_crossed_load_l
     assert!(session.take_named().is_empty(), "one arrival names one");
 }
 
-/// A lease that was named and ends behind its first byte was put out by
-/// nobody: its gateway sent a byte first. The try is counted as lost,
-/// nothing is counted as put out and no room is owed: the call that hears
-/// the end tells no turn. The ticket waits on as any held request does,
-/// until the upkeep reads no send on that lease's worker, which has room
-/// again from there.
 #[test]
 fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
     let bed = bed_of(crossed_at_two(true));
@@ -283,11 +277,6 @@ fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
     assert_eq!(turns.take(), [ticket], "one worker has room again");
 }
 
-/// A lease that no arrival named ends as any lease does: it leaves the
-/// list, and nothing is counted of it. Of the two leases that were sent,
-/// the one heard last ends so. A request that is filed and not sent then
-/// takes the room on that lease's worker, and an arrival names the one
-/// lease that stands listed: the other one.
 #[test]
 fn a_lease_that_nobody_named_leaves_the_list_at_its_end() {
     // The load limit reopens under its ceiling, as by default.
@@ -439,11 +428,6 @@ fn a_gateway_whose_session_took_no_list_is_told_no_lease() {
     assert!(session_of(store, GATEWAY).take_named().is_empty());
 }
 
-/// Under a document whose admission states no right nobody is named. A
-/// lease that ends cancelled with no byte sent is any request's end there:
-/// nothing is counted and no room is owed, so the call that hears the end
-/// tells no turn. The ticket's turn comes at the upkeep, which reads no
-/// send on that lease's worker.
 #[test]
 fn under_a_document_that_states_no_right_nobody_is_named() {
     let bed = bed_of(crossed_at_two(false));

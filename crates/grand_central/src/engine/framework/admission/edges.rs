@@ -1,33 +1,6 @@
-//! The log lines of an admission's load limits: one at an edge, and
-//! none at a request.
-//!
-//! An operator acts on one turn of a load limit: it counts no worker. No
-//! worker of its pool can be routed to, or none has a fresh report where
-//! the load limit reads one, so no worker of the pool has room and its
-//! requests wait. The turn is said once, by the restate that finds the
-//! load limit other than as it was said last ([`LoadLimits::say`]): at a
-//! load report, at a change of a pool's lists and at the upkeep's pass.
-//! The worker that the load limit counts again is said once too.
-//!
-//! A worker that stands over its mark is said by no line: a load limit
-//! judges each worker by itself, and the series of an admission tell what
-//! its workers hold and how many requests it holds.
-//!
-//! A load limit that counts nothing in its host has no turn to say: one
-//! that reads a report, under a host that hears none
-//! ([`LoadLimits::counts_nothing`]). A host that asks a controller is such
-//! a host, and no line is written of that load limit there.
-//!
-//! A load limit of the encoders whose pool holds no list with a worker counts
-//! no worker and closes nothing ([`LoadLimits::encoders_absent`]). It has a
-//! warning of its own: where its first worker is counted, the load limit
-//! is said as it is found.
-//!
-//! A load limit that was never said stands as one that counts a worker,
-//! so a start that finds every load limit so says nothing. An applied
-//! spec's engine starts each load limit anew: a load limit that the spec
-//! before left with no counted worker is said again where the new engine
-//! finds it so.
+//! Log the loss and return of the last counted worker once per load limit.
+//! An empty encoder pool closes nothing and has a separate warning.
+//! Hosts without reports skip limits that need them. Worker crossings are silent.
 
 use std::sync::atomic::Ordering::Relaxed;
 

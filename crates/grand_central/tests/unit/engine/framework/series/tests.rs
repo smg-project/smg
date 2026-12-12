@@ -315,10 +315,6 @@ fn a_bound_of_the_wait_is_labelled_by_the_seconds_it_is_counted_by() {
     }
 }
 
-/// A load limit that counts no worker has no limit to stand under. No
-/// worker has capacity there, so its ratio reads 1 and its workers read
-/// zero: the alarm of stale reports. Workers that hold more than their
-/// summed limits read above 1.
 #[test]
 fn a_load_limit_with_no_worker_reads_one() {
     let load_limits = [

@@ -27,11 +27,6 @@ fn ordered(order: &str) -> &'static InProcess {
     hosted(&document)
 }
 
-/// Two requests wait where neither worker has room: a larger one, and then
-/// a smaller one. One worker has room again, for one of them. Under
-/// `smallest-first` the smaller one takes the turn, and the earlier one
-/// waits on. Under `first-fit` the earlier one goes, and the smaller one
-/// waits: no load limit sizes a request, so that order goes by arrival.
 #[tokio::test]
 async fn the_smaller_waiting_request_takes_the_room_under_smallest_first_alone() {
     let ids = [7_u32; 150];

@@ -109,12 +109,6 @@ fn sent<'a>(
     Ok(placement)
 }
 
-/// A load limit of the encoders reads what they report, and gates every request
-/// of the bands its admission holds: one with an item, and one with none,
-/// which goes to no encoder. Its encoder is overloaded while its report
-/// stands at its limit, and has room again by a later report. No request
-/// books on it and no send is counted to it: an encoder's load is its
-/// report's alone.
 #[tokio::test(start_paused = true)]
 async fn a_load_limit_of_the_encoders_gates_every_request_of_its_bands() {
     let engine = gating();

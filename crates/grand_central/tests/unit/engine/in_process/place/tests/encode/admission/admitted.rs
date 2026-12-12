@@ -318,13 +318,6 @@ fn a_limit_under_count_only_counts_an_encode_request_and_places_it() {
     );
 }
 
-/// At a `share` under 1 an admission under `count-only` keeps a booking. An
-/// encode request books its part as a pair does, with an item as with
-/// none: the part is kept under its pair's lease, and that lease's word
-/// ends the booking. A request that finds no room behind the kept bookings
-/// is counted as one the admission would hold, and is placed all the same
-/// with nothing booked. The host's half of each prefill's room books: the
-/// request behind those two is the one that finds no room.
 #[test]
 fn at_a_share_under_one_an_encode_request_books_as_its_pair_does() {
     // Two prefills of two sends each: this host's half of a prefill's room
