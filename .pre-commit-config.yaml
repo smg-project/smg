@@ -81,11 +81,12 @@ repos:
         pass_filenames: false
 
       - id: unit-test-layout
-        name: Unit tests under tests/unit
-        description: In a package that holds a tests/unit folder, no unit test stands under src and each file under tests/unit is named by a pointer or by a module of a named file
-        entry: python3 scripts/check_unit_test_layout.py
-        language: system
-        types: [rust]
+        name: Test files that a target builds, and unit tests under tests/unit
+        description: Each .rs file under a package's tests folder is loaded by a target of the package, and in a package that holds a tests/unit folder, no unit test stands under src and each file under tests/unit is named by a pointer or by a module of a named file
+        entry: python scripts/check_unit_test_layout.py
+        language: python
+        additional_dependencies: ['tomli']
+        types_or: [rust, toml]
         pass_filenames: false
 
       - id: branch-name-check
