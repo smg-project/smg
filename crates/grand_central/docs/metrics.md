@@ -575,7 +575,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
 
 - `amount` names the first amount that had no room, under `refused` and `would-refuse`.
-  It is `requests`, `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`.
+  It is `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`.
 
 - Each of those two results has a row for each amount that the limit states or has counted, and their sum is the result's count.
   Any other result's row bears no label.

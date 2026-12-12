@@ -1348,6 +1348,10 @@ fn a_limits_shed_names_the_amount_with_no_room() {
             decision::LimitAmount::CachedTokens,
             proto::LimitAmount::CachedTokens,
         ),
+        (
+            decision::LimitAmount::InputTokens,
+            proto::LimitAmount::InputTokens,
+        ),
     ] {
         let limited = Decision::Shed(Shed {
             reason: ShedReason::FlowLimit,

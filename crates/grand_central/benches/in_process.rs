@@ -32,7 +32,7 @@
 //! its seed's digits: past the list's untimed first requests each is its
 //! session's first. `--key-body 1` has each request of that call state the
 //! size of its body, as a gateway does under a limit of tokens: a limit
-//! that states an input kind then charges it by an estimate, which reads
+//! that states a part of the input then charges it by an estimate, which reads
 //! the naming that a key's pin spares a request of no stated size.
 //! `--unready N` takes the list's last `N` workers out of
 //! service: the list then holds a worker that publishes a veto, so it does
@@ -125,7 +125,7 @@
 //! its end by the tokens that end states. `--limit-tokens 0` has each limit
 //! state its requests alone: no request is trued up. `--limit-kinds 1` has
 //! each limit state a budget for each kind of token too, of an amount no
-//! counted run reaches: a request is charged in a counter of five numbers,
+//! counted run reaches: a request is charged in a counter of six numbers,
 //! and its end corrects each kind's. `--end-tokens N` has each end state
 //! `N` tokens of its prompt, where it states 1,024. Under `--end-tokens 0`
 //! an end states no count: a request under a limit of tokens is charged,
@@ -671,7 +671,7 @@ const CELLS: &[Cell] = &[
     // The `cache_aware_sessions` cell on a host that lends a token tree. A
     // pinned key's request is kept from the profile there too, and named
     // no holder. By the keyed call with `--key-body 1`, under a limit that
-    // states an input kind (`--limit admission --limit-kinds 1`), it is
+    // states a part of the input (`--limit admission --limit-kinds 1`), it is
     // charged by the estimate of its cached part: that reads the tree's
     // match of its prompt, the naming its pin spares it otherwise.
     Cell {

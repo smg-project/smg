@@ -168,7 +168,7 @@ fn limited(limits: serde_json::Value) -> InProcess {
 
 /// [`limited`] with the stages of the preset `cache_aware` under the
 /// document's one profile, which then reads the workers that hold a
-/// prompt. Where a limit of `limits` states an input kind, a request of
+/// prompt. Where a limit of `limits` states a part of the input, a request of
 /// the host's own that states its size is charged inside its decision
 /// there, by an estimate.
 fn limited_reading(limits: serde_json::Value) -> InProcess {

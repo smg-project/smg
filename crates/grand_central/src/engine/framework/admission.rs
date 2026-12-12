@@ -1909,7 +1909,7 @@ struct Limited {
     /// Whether a limit of the list states a kind's budget
     /// ([`Limit::counts_by_kind`]): said once, as the word above is.
     by_kind: bool,
-    /// Whether a limit of the list states the budget of an input kind
+    /// Whether a limit of the list states the budget of a part of the input
     /// ([`Limit::takes_estimate`]): said once, as the words above are.
     estimates: bool,
 }
@@ -2102,9 +2102,9 @@ impl Admitted {
         });
     }
 
-    /// Whether a limit of an admission that is on states the budget of an
-    /// input kind ([`Limit::takes_estimate`]). A request of such a list is
-    /// charged by the estimate of its cached part, where its decision
+    /// Whether a limit of an admission that is on states the budget of a
+    /// part of the input ([`Limit::takes_estimate`]). A request of such a list
+    /// is charged by the estimate of its cached part, where its decision
     /// takes one ([`Self::estimates_at`]).
     pub(crate) fn takes_estimates(&self) -> bool {
         self.limited.iter().any(|limited| limited.estimates)

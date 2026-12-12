@@ -113,6 +113,7 @@ enum LimitAmount {
   LIMIT_AMOUNT_OUTPUT_TOKENS = 3;    // a budget of output tokens
   LIMIT_AMOUNT_UNCACHED_TOKENS = 4;  // a budget of uncached input tokens
   LIMIT_AMOUNT_CACHED_TOKENS = 5;    // a budget of cached input tokens
+  LIMIT_AMOUNT_INPUT_TOKENS = 6;     // a budget of input tokens, cached or not
 }
 
 enum LeaseKind {
