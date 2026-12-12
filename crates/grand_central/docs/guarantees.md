@@ -352,8 +352,10 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   Losing sync during the wait keeps the same first check as its starting point.
   Regaining sync restores eligibility for the shorter wait.
 
-- A standby loses sync immediately when its leader requests a restore, an event is rejected, a frame cannot be read or the lease names another take.
-  A stream that only ends or times out keeps the last frame until the sync bound lapses.
+- A standby loses sync immediately when its leader requests a restore, an event is rejected, a message cannot be decoded or read, or the lease names another take.
+  So does a new stream whose first batch shows the standby behind the head.
+
+- A stream that only ends or times out keeps the last frame until the sync bound lapses.
 
 - After a restore request the standby regains sync once it applies a complete snapshot and catches up to the head the leader reports.
   A new stream after a plain break resumes from the standby's place.

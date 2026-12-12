@@ -146,8 +146,8 @@ This table says what each section of this page means for such a gateway:
 - A standby copies its leader's worker list over the leader's replication listener, `--replication-listen`.
 - It copies only where `--identity-as-told` lists `replication` and the controllers start without `--tls-cert`.
 - So under TLS no standby copies it: each replica writes `this replica follows no leader` in its log at its start, with the reason.
-- `smg_grand_central_replication_synced` drops to 0 on a restore request, a stream ending or a change of leader.
-- It returns to 1 after the standby restores the snapshot and catches up.
+- `smg_grand_central_replication_synced` drops to 0 on a restore request, a rejected event or a change of leader, and once the last frame is older than the sync bound.
+- It returns to 1 when a frame leaves the standby at its leader's head; after a restore request, once the snapshot is restored and caught up.
   [What to alert on](watch-it.md#what-to-alert-on) covers a standby that stays at 0.
 - [Run more than one controller](run-as-a-service.md#6-run-more-than-one-controller) has the setup.
 - Such a standby keeps the worker list and each worker's status: its list counts as proven at once, and a worker that a `RegisterWorker` call registered stays.

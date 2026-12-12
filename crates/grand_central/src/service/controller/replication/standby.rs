@@ -380,7 +380,10 @@ impl Staged {
 struct Takes {
     /// The take of the kept frame and of the stream that writes the next.
     stream: Option<(Take, u64)>,
+    /// The take the lease was last read to record, kept through a failed read.
     lease: Option<(Take, u64)>,
+    /// Whether the last read of the lease failed: no frame counts then.
+    unknown: bool,
     /// How many times a lease that names another take withdrew `stream`.
     withdrawn: u64,
 }
@@ -392,7 +395,12 @@ impl Takes {
             .is_some_and(|stream| self.counts(stream))
     }
 
-    fn counts(&self, (source, term): &(Take, u64)) -> bool {
+    fn counts(&self, stream: &(Take, u64)) -> bool {
+        !self.unknown && self.recorded(stream)
+    }
+
+    /// Whether `stream` counts for the take last read, whatever the reads since.
+    fn recorded(&self, (source, term): &(Take, u64)) -> bool {
         self.lease
             .as_ref()
             .is_some_and(|(held, under)| term == under && source.counts_for(held))
@@ -514,19 +522,27 @@ impl Lag {
 
     /// The take the lease records now, as this replica's elector read it;
     /// a change tells a turn, and may start the sync ([`Lag::syncs`]). An
-    /// unknown take (`None`) stops the frame counting and withdraws nothing.
+    /// unknown take (`None`) stops the frame counting and withdraws nothing;
+    /// the next take read is compared with the one read before it.
     pub(crate) fn tell(&self, lease: Option<(&Take, u64)>) {
         self.turning(|takes| {
-            let changed = takes.lease.as_ref().map(|(take, term)| (take, *term)) != lease;
-            if changed {
-                let matched = takes.matches();
-                takes.lease = lease.map(|(take, term)| (take.clone(), term));
-                // Only a frame awaiting the first read of its own take can survive.
-                if lease.is_some() && (matched || !takes.matches()) {
-                    takes.stream = None;
-                    takes.withdrawn += 1;
-                    self.clear_frame();
-                }
+            let Some((take, term)) = lease else {
+                return !std::mem::replace(&mut takes.unknown, true);
+            };
+            let moved =
+                takes.lease.as_ref().map(|(take, term)| (take, *term)) != Some((take, term));
+            let changed = moved || takes.unknown;
+            let matched = takes
+                .stream
+                .as_ref()
+                .is_some_and(|stream| takes.recorded(stream));
+            takes.lease = Some((take.clone(), term));
+            takes.unknown = false;
+            // Only a frame awaiting the first read of its own take can survive.
+            if moved && (matched || !takes.matches()) {
+                takes.stream = None;
+                takes.withdrawn += 1;
+                self.clear_frame();
             }
             changed
         });
@@ -693,6 +709,16 @@ impl LagWriter {
     /// Whether the take the lease records is the take of the stream.
     fn serves_lease(&self) -> bool {
         self.lag.takes.lock().matches()
+    }
+
+    /// Whether the stream's take stands under `term`.
+    fn serves_term(&self, term: u64) -> bool {
+        self.lag
+            .takes
+            .lock()
+            .stream
+            .as_ref()
+            .is_some_and(|(_, under)| *under == term)
     }
 
     /// The first batch of a stream states `stated`, or `dialed` stands for
@@ -1018,7 +1044,7 @@ impl Standby {
                         leader = %leader.controller_id,
                         address = %self.target(&leader.address),
                         why = %why,
-                        "this standby does not follow its leader and is out of sync"
+                        "this standby lost its stream to its leader"
                     );
                 }
                 ended.next
@@ -1037,11 +1063,12 @@ impl Standby {
 
     /// Resolves when the stream against `leader` is to be left for the
     /// lease's sake: with [`Next::Turn`] once the lease names another
-    /// holder, another term of the same one or this replica, with
+    /// holder, another term of the same one or this replica, unless it
+    /// records the take the stream's first batch stated; with
     /// [`Next::Lease`] once the election is gone.
     ///
-    /// A lease that names nobody under the stream's own term ends no
-    /// stream: the end is its leader's to say. That leader released the
+    /// A lease that names nobody under the stream's own term, dialed or
+    /// stated, ends no stream: the end is its leader's to say. That leader released the
     /// lease, or its record is gone, or this replica's look failed or
     /// read a lower term. A leader that left for a named successor says
     /// the name at that end, behind its release's write
@@ -1062,8 +1089,10 @@ impl Standby {
                 return Next::Lease;
             }
             let named = self.shared.leader(Instant::now());
-            // Nobody under the stream's own term: its leader ends it.
-            if named.controller_id.is_empty() && named.term == leader.term {
+            // Nobody under the stream's own term, dialed or stated: its leader ends it.
+            if named.controller_id.is_empty()
+                && (named.term == leader.term || self.lag.serves_term(named.term))
+            {
                 continue;
             }
             let moved = named.controller_id != leader.controller_id
@@ -1179,9 +1208,10 @@ impl Standby {
     ///
     /// An event that does not land, refused by the standby's log or its
     /// tables, ends the stream, and the next one asks to be restored
-    /// ([`Standby::lost`]). An unread value ends it for a wait. Each, and
-    /// the leader's word, ends the sync until a frame leaves the standby at
-    /// the head. A stream that only ends keeps its frame, and the next
+    /// ([`Standby::lost`]). An unread value ends it for a wait. Each, the
+    /// leader's word, a message the transport cannot decode and a first
+    /// batch behind the head end the sync until a frame leaves the standby
+    /// at the head. A stream that only ends keeps its frame, and the next
     /// resumes from the standby's place.
     /// `applied` is set once a frame of the stream landed: the loop reads it
     /// where it leaves the stream itself. A leader that opens no stream, or
@@ -1248,6 +1278,7 @@ impl Standby {
         // The leader's snapshot while its parts arrive.
         let mut staged: Option<Staged> = None;
         let mut head = 0u64;
+        let mut first = true;
         loop {
             let landed = applied.load(Ordering::Relaxed);
             let mut batch = match timeout(self.quiet, batches.message()).await {
@@ -1256,6 +1287,10 @@ impl Standby {
                     return Ended::waits(landed, "the leader ended the stream".to_owned())
                 }
                 Ok(Err(status)) => {
+                    // A message the transport could not decode leaves the standby behind.
+                    if matches!(status.code(), Code::Internal | Code::OutOfRange) {
+                        self.lag.forget();
+                    }
                     // A nomination can wake the election immediately.
                     self.shared.stream_ended(&status, as_dialed(leader));
                     return Ended::refused(&status, landed);
@@ -1356,7 +1391,11 @@ impl Standby {
             if head == 0 || (place.term != 0 && head == place.seq) {
                 head = 0;
                 self.follower.at_head(&self.lag, term, now);
+            } else if first {
+                // A new stream's replay shows the kept frame behind the head.
+                self.lag.forget();
             }
+            first = false;
         }
     }
 

@@ -10,7 +10,7 @@ use std::{
 
 use super::{
     lag::{standby_reading_stream, take},
-    stream::{heartbeat, resync, standing_by, worded, Bed, FIVE},
+    stream::{heartbeat, nobody, resync, standing_by, worded, Bed, FIVE},
     takes::take_of,
     *,
 };
@@ -135,12 +135,7 @@ async fn next_after(end: End) -> Next {
     assert_eq!(*lag.syncs().borrow(), starts, "{end:?} started a sync");
     let kept = matches!(
         end,
-        End::Eof
-            | End::Transport
-            | End::Deposed
-            | End::UnreadMessage
-            | End::Oversized
-            | End::WholeSnapshot
+        End::Eof | End::Transport | End::Deposed | End::WholeSnapshot
     );
     assert_eq!(
         standby.shared.sync(now).is_some(),
@@ -372,6 +367,12 @@ async fn a_lease_read_of_the_take_a_stream_states_keeps_the_stream_dialed_under_
             kept.is_pending(),
             "the read of the stream's own take left it"
         );
+        standing.send_replace(nobody(3));
+        let kept = Future::poll(pin!(standby.turned(&mut steps, &dialed)), &mut cx);
+        assert!(
+            kept.is_pending(),
+            "a failed read under the stated term left it"
+        );
         standing.send_take(bed.holds("leader-1", 4), &take(&holder, 9));
         let left = Future::poll(pin!(standby.turned(&mut steps, &dialed)), &mut cx);
         assert_eq!(left, Poll::Ready(Next::Turn));
@@ -380,6 +381,72 @@ async fn a_lease_read_of_the_take_a_stream_states_keeps_the_stream_dialed_under_
         () = script => {}
         _ = standby.stream(&dialed, &applied) => panic!("the stream ended"),
     }
+}
+
+#[test]
+fn a_failed_read_between_two_stamps_of_one_term_ends_an_older_builds_frame() {
+    let (writer, lag) = Lag::new(FIVE);
+    writer.follow();
+    writer.follow_take(&take("a", 0), 1);
+    lag.tell(Some((&take("a", 7), 1)));
+    writer.applied(lag.origin);
+    assert!(lag.synced(lag.origin));
+    lag.tell(None);
+    assert!(
+        lag.unsynced_at(lag.origin),
+        "an unknown lease counts no frame"
+    );
+    lag.tell(Some((&take("a", 7), 1)));
+    assert!(lag.synced(lag.origin), "the same take read again");
+    lag.tell(None);
+    lag.tell(Some((&take("a", 8), 1)));
+    assert!(
+        lag.unsynced_at(lag.origin),
+        "another stamp revived the frame"
+    );
+    writer.applied(lag.origin);
+    assert!(lag.unsynced_at(lag.origin), "a withdrawn take published");
+}
+
+#[tokio::test]
+async fn a_new_streams_first_batch_behind_the_head_ends_the_kept_frame() {
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let leader = led();
+    let lag = Arc::clone(standby.lag.lag());
+    follow(&standby.follower, &leader.1, lag.origin);
+    let place = standby.follower.place();
+    standing.send_replace(bed.holds("leader-1", 1));
+    let named = standby.shared.leader_elsewhere();
+    let mut turns = lag.turns();
+    let applied = AtomicBool::new(false);
+    let script = async {
+        let opened = bed.opened().await;
+        opened.says(heartbeat(place)).await;
+        timeout(FIVE, turns.changed())
+            .await
+            .expect("the frame at the head")
+            .expect("live lag");
+        assert!(lag.synced(lag.origin));
+    };
+    let _ = tokio::join!(standby.stream(&named, &applied), script);
+    assert!(lag.synced(lag.origin), "the end kept the frame");
+    let applied = AtomicBool::new(false);
+    let script = async {
+        let opened = bed.opened().await;
+        let behind = proto::ReplicationBatch {
+            head_seq: place.seq + 5,
+            ..heartbeat(place)
+        };
+        opened.says(behind).await;
+        timeout(FIVE, turns.changed())
+            .await
+            .expect("the frame forgotten")
+            .expect("live lag");
+    };
+    let _ = tokio::join!(standby.stream(&named, &applied), script);
+    assert!(lag.unsynced_at(lag.origin), "the replay is not at the head");
+    assert!(lag.heard().is_some());
 }
 
 /// The three fields of a take can be absent together only on an older stream.

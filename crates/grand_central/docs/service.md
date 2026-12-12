@@ -139,7 +139,7 @@ Choose exactly one of `--spec-file` and `--spec-store`.
   [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
 
 - A standby under a shared lease keeps the worker rows and statuses it has replicated when its leader restarts.
-  Its `smg_grand_central_replication_synced` drops to 0 as soon as the stream ends.
+  Its `smg_grand_central_replication_synced` drops to 0 once its last frame is older than the sync bound, or at once when the lease names another take.
 
 - The two shared lease types, the file and the named `Lease`, are exclusive.
 
@@ -1483,8 +1483,8 @@ The spec slice includes retained generations with a store.
 
 - A standby skips the wait only for the release of the leader it followed, seen within one renew deadline of its last look at that leader's lease.
 
-- Reading the name at the end of the stream also ends sync.
-  If the successor is gone, another standby that read the name still waits two renew periods from its first sight of the release.
+- If the successor is gone, another standby that read the name checks again one renew period later.
+  An unsynced one waits two renew periods from its first sight of the release.
   `Leader` says who took.
 
 - Where no standby reads the name, the take comes one look later.
@@ -1546,12 +1546,13 @@ It runs in cleartext with `--identity-as-told replication`.
 A replica under a shared lease that cannot follow logs a warning and reads `smg_grand_central_replication_off` as 1.
 It starts a takeover with no worker list and no spec generations from its old leader.
 
-A standby leaves its stream at once when its lease names another leader or another term.
+A standby leaves its stream at once when its lease names another leader or another term, unless the lease records the take the stream's first frame stated.
 A release under the same term leaves the stream open so the leader can name its successor.
 The standby leaves after 3 s without a frame.
 
-A new leader, a broken stream or a request to restore ends sync immediately.
-The standby regains it once it has restored the whole snapshot and applied the log through the leader's head.
+A request to restore, a rejected event, an unread value or a lease that names another take ends sync immediately.
+A stream that only breaks keeps the last frame until the sync bound lapses, and the next stream resumes from the standby's place.
+After a request to restore, the standby regains sync once it has restored the whole snapshot and applied the log through the leader's head.
 [Replication](guarantees.md#replication) gives the failover bounds.
 
 ### A pushed policy spec

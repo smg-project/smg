@@ -1301,7 +1301,7 @@ async fn the_loop_leaves_a_stream_once_the_lease_names_another_leader_or_this_re
 }
 
 /// What the election saw: nobody named, under `term`.
-fn nobody(term: u64) -> ElectionObservation {
+pub(super) fn nobody(term: u64) -> ElectionObservation {
     ElectionObservation {
         holder: String::new(),
         term,
@@ -1898,7 +1898,7 @@ async fn a_streak_of_streams_that_applied_nothing_is_said_once_and_again_after_o
     let _kept = tracing::subscriber::set_default(subscriber);
     // The message between the mark that ends the line's head and the name
     // of its first field: a word more behind its last is no match.
-    let line = ": this standby does not follow its leader and is out of sync controller_id=";
+    let line = ": this standby lost its stream to its leader controller_id=";
     let said = || {
         let kept = lines.0.lock();
         let text = String::from_utf8_lossy(&kept);
