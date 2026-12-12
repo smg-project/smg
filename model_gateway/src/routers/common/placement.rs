@@ -20,7 +20,7 @@ use std::{
     num::NonZeroU16,
     pin::Pin,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -3306,6 +3306,7 @@ impl Asking {
         }
         let (engine, under) = (self.engine, &*self.under);
         let profile = named_profile(engine, inputs.headers);
+        let since = Instant::now();
         let ask = with_pair_request(
             engine,
             registry,
@@ -3320,12 +3321,27 @@ impl Asking {
             encode,
             |request| {
                 let (link, objects) = (&under.link, &under.objects);
-                engine.place_asked_overriding(link, objects, request, profile, CONTROLLER_WAIT)
+                engine.place_asked_with_cancel(
+                    link,
+                    objects,
+                    request,
+                    profile,
+                    CONTROLLER_WAIT,
+                    Some((since, |start| {
+                        Metrics::record_controller_ask("pair", false, start.elapsed());
+                    })),
+                )
             },
             // The ask's frame states the issued id: its answer is placed later.
             no_id,
         );
-        Some(Box::pin(async move { AskedPair(Box::new(ask.await)) }))
+        Some(Box::pin(async move {
+            let asked = ask.await;
+            if let Some(heard) = asked.heard() {
+                Metrics::record_controller_ask("pair", heard, since.elapsed());
+            }
+            AskedPair(Box::new(asked))
+        }))
     }
 }
 
@@ -4561,12 +4577,26 @@ impl Asking {
         decode: &Placed,
     ) -> Option<AskDecode<'_>> {
         let (engine, under) = (self.engine, &*self.under);
+        let since = Instant::now();
         let ask = decode.decode_asked(|side, stated| {
             call.stated_again(engine, None, stated, |request| {
-                side.decode_asked(&under.objects, request, CONTROLLER_WAIT)
+                side.decode_asked_with_cancel(
+                    &under.objects,
+                    request,
+                    CONTROLLER_WAIT,
+                    Some((since, |start| {
+                        Metrics::record_controller_ask("decode", false, start.elapsed());
+                    })),
+                )
             })
         })?;
-        Some(Box::pin(async move { AskedDecode(ask.await) }))
+        Some(Box::pin(async move {
+            let asked = ask.await;
+            if let Some(heard) = asked.heard() {
+                Metrics::record_controller_ask("decode", heard, since.elapsed());
+            }
+            AskedDecode(asked)
+        }))
     }
 
     /// The second half: places the pair's decode by the controller's
