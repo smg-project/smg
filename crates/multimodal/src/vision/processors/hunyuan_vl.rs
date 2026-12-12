@@ -257,16 +257,24 @@ impl HunyuanVlProcessor {
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let grids = self.grids(images)?;
         let patches: usize = grids.iter().map(|(rows, columns)| rows * columns).sum();
-        let features = 3 * self.temporal * self.patch * self.patch;
         let refused = |reason: String| {
             TransformError::ReserveRefused(format!(
                 "cannot reserve {patches} hunyuan_vl patches: {reason}"
             ))
         };
-        let patch_bytes = features * writer.element_size();
-        let len = patches
-            .checked_mul(patch_bytes)
-            .ok_or_else(|| refused("their size overflows usize".to_string()))?;
+        // Every product is checked: a config may name a patch or a temporal
+        // patch whose features fit `usize` while their bytes do not, and a
+        // wrapped size would take a buffer shorter than the patches written.
+        let overflows = || refused("their size overflows usize".to_string());
+        let features = 3_usize
+            .checked_mul(self.temporal)
+            .and_then(|values| values.checked_mul(self.patch))
+            .and_then(|values| values.checked_mul(self.patch))
+            .ok_or_else(overflows)?;
+        let patch_bytes = features
+            .checked_mul(writer.element_size())
+            .ok_or_else(overflows)?;
+        let len = patches.checked_mul(patch_bytes).ok_or_else(overflows)?;
         // A pooled buffer: its bytes are a previous request's until the
         // patches are written, and the patches cover it.
         let mut wire = buffer_pool::try_take(len).map_err(|error| refused(error.to_string()))?;
@@ -770,6 +778,35 @@ mod tests {
         assert!(kept
             .preprocess_wire(&[&image], EncoderDtype::Uint8)
             .is_none());
+    }
+
+    /// A temporal patch whose features fit `usize` and whose bytes do not is
+    /// refused before a buffer is taken, in every dtype the wire is written
+    /// in: a wrapped size would take a buffer too short for the patches.
+    #[test]
+    fn the_one_pass_wire_refuses_patches_whose_bytes_overflow() {
+        // 3 x temporal x 16 x 16 features fit `usize`; two bytes each do not.
+        let temporal = usize::MAX / (3 * 16 * 16 * 2) + 1;
+        let processor = HunyuanVlProcessor::from_config(&PreProcessorConfig {
+            do_resize: Some(false),
+            temporal_patch_size: Some(temporal),
+            ..Default::default()
+        })
+        .unwrap();
+        let image = DynamicImage::ImageRgb8(seeded(32, 32, 11));
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            assert!(
+                matches!(
+                    processor.preprocess_wire(&[&image], dtype),
+                    Some(Err(TransformError::ReserveRefused(_)))
+                ),
+                "{dtype:?}"
+            );
+        }
     }
 
     #[test]
