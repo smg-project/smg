@@ -593,19 +593,31 @@ fn a_report_of_two_ranks_is_as_old_as_its_oldest_rank() {
     }
 }
 
-/// On a 2-rank decode worker, preserving the oldest rank's timestamp in
-/// `load_sampled_at_micros` keeps freshness conservative while reconciling
-/// decode dispatch credit across both heartbeat orders:
+/// On a multi-rank decode worker, preserving the oldest rank's timestamp in
+/// `load_sampled_at_micros` keeps freshness conservative while per-rank
+/// active-KV delta reconciliation handles every heartbeat order and edge case:
 /// - Order A (destination rank reports 45k before idle sibling): credit for
-///   that 45k prompt is not double-counted (worker scores 45k, beating an
-///   equally wide 60k peer), while a newer dispatch after the destination
-///   rank's heartbeat is still counted.
-/// - Order B (idle sibling reports first while destination rank is still at
-///   the older sample): full 45k credit is retained (losing to a 30k peer and
-///   beating a 60k peer).
-/// - Order B with a busy sibling (sibling already held 30k and heartbeats
-///   unchanged while destination rank is still stale): full 45k credit stays
-///   on top of the sibling's 30k (75k, losing to a 60k peer).
+///   that 45k prompt is not double-counted (beats a 60k peer), even when an
+///   older uncredited 1k handoff is also in flight (46k beats 60k, loses to
+///   45k), while a post-heartbeat 30k dispatch stays counted (75k loses to 60k).
+/// - Order B (idle or busy sibling reports first while destination rank is
+///   still stale): full 45k credit is retained (45k loses to 30k; 30k + 45k =
+///   75k loses to 60k).
+/// - Unequal dispatches (5k + 40k) when rank 0 already holds 40k and advances
+///   to 45k (+5k): only the +5k delta is deducted, keeping the 40k unreported
+///   dispatch intact (85k loses to 60k, beats 90k).
+/// - 3-rank heartbeat order: rank 0 stale at t0, rank 1 reports 60k transfer
+///   (running=0) at t1, 45k dispatched at t2, rank 2 reports idle 0 at t3:
+///   rank 1's t1 advance never cancels the t2 dispatch (105k loses to 80k).
+/// - Mixed landing on an already-busy rank (rank 1 holds 4x65k = 260k, D1+D2
+///   of 65k each dispatched, rank 1 advances to 5x65k = 325k): only +65k is
+///   deducted (390k loses to 360k, beats 400k), and an unchanged 65k transfer
+///   heartbeat (`running == 0`) never cancels a 45k dispatch on the stale rank
+///   (110k loses to 80k).
+/// - Concurrent release & snapshot isolation: racing a newer snapshot release
+///   against an older staggered snapshot never double-counts 90k, a stale
+///   pre-advance snapshot never deducts a later snapshot's advance, and
+///   releasing through the advance instant clears `decode_kv.has_advances()`.
 #[test]
 fn multi_rank_decode_credit_reconciles_both_heartbeat_orders() {
     use smg_worker::{
@@ -616,12 +628,10 @@ fn multi_rank_decode_credit_reconciles_both_heartbeat_orders() {
     use crate::{
         engine::{framework::Scorer, view::RequestFacts},
         policies::least_load::LeastLoad,
-        stages::{pickers::target_of, Lifecycle},
+        stages::pickers::target_of,
         tracking::{Lease, Side},
     };
 
-    let spec = applied("least_load");
-    let clock = DecisionClock::new();
     let decode_worker = |addr: &str| -> Arc<dyn Worker> {
         Arc::new(
             <BasicWorkerBuilder>::new(addr)
@@ -629,13 +639,8 @@ fn multi_rank_decode_credit_reconciles_both_heartbeat_orders() {
                 .build(),
         )
     };
-    let w0 = decode_worker("http://decode-0:8000");
-    let w1 = decode_worker("http://decode-1:8000");
-    let workers = vec![Arc::clone(&w0), Arc::clone(&w1)];
-    let pool = PoolRecords::new(&workers, &spec, &clock);
-
     let rank_snap = |dp_rank: i32, running: i32, active_kv: i32, at: Instant| {
-        let cap = 200_000;
+        let cap = 500_000;
         SchedulerLoadSnapshot {
             dp_rank,
             num_running_reqs: running,
@@ -646,35 +651,48 @@ fn multi_rank_decode_credit_reconciles_both_heartbeat_orders() {
             ..Default::default()
         }
     };
-    let two_rank = |r0: (i32, i32, Instant), r1: (i32, i32, Instant)| {
-        let newest = r0.2.max(r1.2);
+    let multi_rank = |ranks: &[(i32, i32, Instant)]| {
+        let newest = ranks.iter().map(|r| r.2).max().expect("at least one rank");
         let mut resp = WorkerLoadResponse {
-            dp_rank_count: 2,
-            loads: vec![
-                rank_snap(0, r0.0, r0.1, r0.2),
-                rank_snap(1, r1.0, r1.1, r1.2),
-            ],
+            dp_rank_count: ranks.len() as i32,
+            loads: ranks
+                .iter()
+                .enumerate()
+                .map(|(i, &(running, kv, at))| rank_snap(i as i32, running, kv, at))
+                .collect(),
             ..Default::default()
         };
         resp.sampled_at = Some(newest);
         resp
     };
-
-    let t0 = Instant::now();
-    let t1 = t0 + Duration::from_millis(10);
-    let t2 = t0 + Duration::from_millis(50);
-    let t3 = t0 + Duration::from_millis(60);
-    let t4 = t0 + Duration::from_millis(70);
-
-    let dispatch = |scorer: &LeastLoad, row: &Candidate, at: Instant, tokens: u32| {
+    let fresh_env = || {
+        let spec = applied("least_load");
+        let clock = DecisionClock::new();
+        let w0 = decode_worker("http://decode-0:8000");
+        let w1 = decode_worker("http://decode-1:8000");
+        let workers = vec![Arc::clone(&w0), Arc::clone(&w1)];
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let credit = Arc::clone(&spec.engine().sent_credits[0]);
+        let scorer = LeastLoad::of_profile(1.0, 1024, 1000.0, Arc::clone(&credit));
+        (spec, clock, w0, w1, workers, pool, credit, scorer)
+    };
+    let dispatch = |clock: &DecisionClock,
+                    credit: &DispatchCredit,
+                    row: &Candidate,
+                    at: Instant,
+                    tokens: u32| {
         let lease = Lease {
             issued_micros: clock.micros(at),
             tokens,
             ..Lease::default()
         };
-        scorer.on_dispatched(&lease, &target_of(row), Side::Decode, 0);
+        credit.dispatched(&lease, &target_of(row), Side::Decode, 0, || true);
     };
-    let score_pair = |scorer: &LeastLoad, rows: &[Candidate], now: Instant| -> (f32, f32) {
+    let score_pair = |clock: &DecisionClock,
+                      scorer: &LeastLoad,
+                      rows: &[Candidate],
+                      now: Instant|
+     -> (f32, f32) {
         let facts = RequestFacts {
             now_micros: clock.micros(now),
             ..RequestFacts::default()
@@ -684,79 +702,452 @@ fn multi_rank_decode_credit_reconciles_both_heartbeat_orders() {
         (out[0], out[1])
     };
 
-    // Order A: destination rank 0 reports 45k at t2; idle sibling rank 1 stays
-    // at t0. Dispatch of 45k was recorded at t1 (t0 < t1 < t2).
-    let scorer_a = LeastLoad::new(1.0, 1024, 1000.0);
-    w0.increment_load();
-    let loads_a = LoadSnapshot::from_loads_for_test(vec![
-        (w0.url().to_string(), two_rank((1, 45_000, t2), (0, 0, t0))),
-        (w1.url().to_string(), two_rank((1, 60_000, t2), (0, 0, t2))),
-    ]);
-    let mut rows = Vec::new();
-    let live_a = Live::at(spec.engine(), &clock, t3, Some(&loads_a), None);
-    let (written_a, _) = pool.write(&workers, &live_a, &mut rows);
-    dispatch(&scorer_a, &written_a[0], t1, 45_000);
-    // Oldest-rank freshness is preserved in load_sampled_at_micros.
-    assert_eq!(written_a[0].load_sampled_at_micros, clock.micros(t0));
-    let cutoff_stale = LoadReportCutoff::new(clock.micros(t3), 30);
-    assert!(
-        cutoff_stale.load(&written_a[0]).is_none(),
-        "oldest rank (60ms ago) must fail 30ms freshness cutoff"
-    );
-    let (s0_a, s1_a) = score_pair(&scorer_a, written_a, t3);
-    assert!(
-        s0_a > s1_a,
-        "Order A must not double-count 45k prompt against 60k peer (higher score wins): w0={s0_a} w1={s1_a}"
-    );
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(10);
+    let t2 = t0 + Duration::from_millis(50);
+    let t3 = t0 + Duration::from_millis(60);
+    let t4 = t0 + Duration::from_millis(70);
 
-    // A second 30k dispatch at t3 (> t2, after destination rank reported) must
-    // NOT be deducted: w0 owes 45k + 30k = 75k > w1's 60k.
-    w0.increment_load();
-    let live_a2 = Live::at(spec.engine(), &clock, t4, Some(&loads_a), None);
-    let (written_a2, _) = pool.write(&workers, &live_a2, &mut rows);
-    dispatch(&scorer_a, &written_a2[0], t3, 30_000);
-    let (s0_a2, s1_a2) = score_pair(&scorer_a, written_a2, t4);
-    assert!(
-        s0_a2 < s1_a2,
-        "post-heartbeat 30k dispatch must remain counted (75k > 60k, lower score loses): w0={s0_a2} w1={s1_a2}"
-    );
-    w0.decrement_load();
-    w0.decrement_load();
+    // 1. Order A + older 1k handoff still in transit (Codex 4897151816) +
+    //    post-heartbeat 30k dispatch.
+    {
+        let (spec, clock, w0, w1, workers, pool, credit, scorer) = fresh_env();
+        let mut rows = Vec::new();
+        // Baseline at t0: both ranks idle, older 1k handoff already released.
+        let loads_t0 = LoadSnapshot::from_loads_for_test(vec![
+            (w0.url().to_string(), multi_rank(&[(0, 0, t0), (0, 0, t0)])),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 60_000, t0), (0, 0, t0)]),
+            ),
+        ]);
+        let live_t0 = Live::at(spec.engine(), &clock, t0, Some(&loads_t0), None);
+        let (written_t0, _) = pool.write(&workers, &live_t0, &mut rows);
+        let w0_row = written_t0[0];
+        // Older 1k handoff is in flight (credit already released at t0), plus
+        // new 45k dispatch at t1 (t0 < t1 < t2).
+        w0.increment_load();
+        w0.increment_load();
+        dispatch(&clock, &credit, &w0_row, t1, 45_000);
 
-    // Order B: idle sibling rank 1 reports 0 at t2; destination rank 0 stays
-    // at t0 (still 0). Full 45k credit must be preserved: w0 (45k) loses to a
-    // 30k peer and beats a 60k peer.
-    let scorer_b = LeastLoad::new(1.0, 1024, 1000.0);
-    w0.increment_load();
-    let loads_b_vs_30k = LoadSnapshot::from_loads_for_test(vec![
-        (w0.url().to_string(), two_rank((0, 0, t0), (0, 0, t2))),
-        (w1.url().to_string(), two_rank((1, 30_000, t2), (0, 0, t2))),
-    ]);
-    let live_b = Live::at(spec.engine(), &clock, t3, Some(&loads_b_vs_30k), None);
-    let (written_b, _) = pool.write(&workers, &live_b, &mut rows);
-    dispatch(&scorer_b, &written_b[0], t1, 45_000);
-    assert_eq!(written_b[0].load_sampled_at_micros, clock.micros(t0));
-    let (s0_b, s1_b) = score_pair(&scorer_b, written_b, t3);
-    assert!(
-        s0_b < s1_b,
-        "Order B must retain full 45k credit when idle sibling reports first (45k loses to 30k): w0={s0_b} w1={s1_b}"
-    );
+        // Destination rank 0 reports 45k (running=1) at t2; sibling stays at t0.
+        let loads_a = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(1, 45_000, t2), (0, 0, t0)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 60_000, t2), (0, 0, t2)]),
+            ),
+        ]);
+        let live_a = Live::at(spec.engine(), &clock, t3, Some(&loads_a), None);
+        let (written_a, _) = pool.write(&workers, &live_a, &mut rows);
+        assert_eq!(written_a[0].load_sampled_at_micros, clock.micros(t0));
+        let cutoff_stale = LoadReportCutoff::new(clock.micros(t3), 30);
+        assert!(
+            cutoff_stale.load(&written_a[0]).is_none(),
+            "oldest rank (60ms ago) must fail 30ms freshness cutoff"
+        );
+        // w0 owes 45k + 1,024 (older handoff) = 46,024 < w1's 60,000.
+        let (s0_a, s1_a) = score_pair(&clock, &scorer, written_a, t3);
+        assert!(
+            s0_a > s1_a,
+            "Order A + older 1k handoff must score ~46k < 60k peer (not 90k): w0={s0_a} w1={s1_a}"
+        );
 
-    // Order B with busy sibling: rank 1 already held 30k (running=1) and
-    // heartbeats unchanged at t2 while destination rank 0 is still at t0 (0);
-    // with 2 in-flight requests, w0 owes 30k + 45k = 75k > w1's 60k.
-    w0.increment_load();
-    let loads_b_busy = LoadSnapshot::from_loads_for_test(vec![
-        (w0.url().to_string(), two_rank((0, 0, t0), (1, 30_000, t2))),
-        (w1.url().to_string(), two_rank((1, 60_000, t2), (0, 0, t2))),
-    ]);
-    let live_b_busy = Live::at(spec.engine(), &clock, t3, Some(&loads_b_busy), None);
-    let (written_b_busy, _) = pool.write(&workers, &live_b_busy, &mut rows);
-    let (s0_bb, s1_bb) = score_pair(&scorer_b, written_b_busy, t3);
-    assert!(
-        s0_bb < s1_bb,
-        "Order B with busy sibling must retain 45k credit on top of 30k (75k loses to 60k): w0={s0_bb} w1={s1_bb}"
-    );
-    w0.decrement_load();
-    w0.decrement_load();
+        // Against a 45k peer, the older 1k handoff keeps w0 slightly pricier
+        // (46,024 > 45,000).
+        let loads_a_vs_45k = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(1, 45_000, t2), (0, 0, t0)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 45_000, t2), (0, 0, t2)]),
+            ),
+        ]);
+        let live_a45 = Live::at(spec.engine(), &clock, t3, Some(&loads_a_vs_45k), None);
+        let (written_a45, _) = pool.write(&workers, &live_a45, &mut rows);
+        let (s0_45, s1_45) = score_pair(&clock, &scorer, written_a45, t3);
+        assert!(
+            s0_45 < s1_45,
+            "older 1k handoff must remain priced (46,024 > 45,000): w0={s0_45} w1={s1_45}"
+        );
+
+        // Post-heartbeat 30k dispatch at t3 (> t2) must NOT be deducted:
+        // w0 owes 45k + 1,024 + 30k = 76,024 > w1's 60,000.
+        w0.increment_load();
+        dispatch(&clock, &credit, &w0_row, t3, 30_000);
+        let live_a2 = Live::at(spec.engine(), &clock, t4, Some(&loads_a), None);
+        let (written_a2, _) = pool.write(&workers, &live_a2, &mut rows);
+        let (s0_a2, s1_a2) = score_pair(&clock, &scorer, written_a2, t4);
+        assert!(
+            s0_a2 < s1_a2,
+            "post-heartbeat 30k dispatch must stay counted (76k > 60k): w0={s0_a2} w1={s1_a2}"
+        );
+    }
+
+    // 2. Order B (idle sibling first, and busy sibling heartbeating unchanged).
+    {
+        let (spec, clock, w0, w1, workers, pool, credit, scorer) = fresh_env();
+        let mut rows = Vec::new();
+        let loads_b0 = LoadSnapshot::from_loads_for_test(vec![
+            (w0.url().to_string(), multi_rank(&[(0, 0, t0), (0, 0, t0)])),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 30_000, t0), (0, 0, t0)]),
+            ),
+        ]);
+        let live_b0 = Live::at(spec.engine(), &clock, t0, Some(&loads_b0), None);
+        let (written_b0, _) = pool.write(&workers, &live_b0, &mut rows);
+        let w0_row = written_b0[0];
+        w0.increment_load();
+        dispatch(&clock, &credit, &w0_row, t1, 45_000);
+
+        let loads_b = LoadSnapshot::from_loads_for_test(vec![
+            (w0.url().to_string(), multi_rank(&[(0, 0, t0), (0, 0, t2)])),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 30_000, t2), (0, 0, t2)]),
+            ),
+        ]);
+        let live_b = Live::at(spec.engine(), &clock, t3, Some(&loads_b), None);
+        let (written_b, _) = pool.write(&workers, &live_b, &mut rows);
+        let (s0_b, s1_b) = score_pair(&clock, &scorer, written_b, t3);
+        assert!(
+            s0_b < s1_b,
+            "Order B must retain full 45k credit (45k > 30k): w0={s0_b} w1={s1_b}"
+        );
+    }
+    {
+        let (spec, clock, w0, w1, workers, pool, credit, scorer) = fresh_env();
+        let mut rows = Vec::new();
+        // Sibling rank 1 already holds 30k at t0 and heartbeats unchanged at t2.
+        let loads_bb0 = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(0, 0, t0), (1, 30_000, t0)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 60_000, t0), (0, 0, t0)]),
+            ),
+        ]);
+        let live_bb0 = Live::at(spec.engine(), &clock, t0, Some(&loads_bb0), None);
+        let (written_bb0, _) = pool.write(&workers, &live_bb0, &mut rows);
+        let w0_row = written_bb0[0];
+        w0.increment_load();
+        w0.increment_load();
+        dispatch(&clock, &credit, &w0_row, t1, 45_000);
+
+        let loads_bb = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(0, 0, t0), (1, 30_000, t2)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 60_000, t2), (0, 0, t2)]),
+            ),
+        ]);
+        let live_bb = Live::at(spec.engine(), &clock, t3, Some(&loads_bb), None);
+        let (written_bb, _) = pool.write(&workers, &live_bb, &mut rows);
+        let (s0_bb, s1_bb) = score_pair(&clock, &scorer, written_bb, t3);
+        assert!(
+            s0_bb < s1_bb,
+            "Order B with busy unchanged sibling must keep 45k credit on top of 30k (75k > 60k): w0={s0_bb} w1={s1_bb}"
+        );
+    }
+
+    // 3. Unequal dispatches (40k + 5k) when rank 0 already holds 40k and
+    //    reports +5k (45k total) while rank 1 is stale (Codex 4897161224).
+    {
+        let (spec, clock, w0, w1, workers, pool, credit, scorer) = fresh_env();
+        let mut rows = Vec::new();
+        let loads_0 = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(1, 40_000, t0), (0, 0, t0)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 60_000, t0), (0, 0, t0)]),
+            ),
+        ]);
+        let live_0 = Live::at(spec.engine(), &clock, t0, Some(&loads_0), None);
+        let (written_0, _) = pool.write(&workers, &live_0, &mut rows);
+        let w0_row = written_0[0];
+        w0.increment_load();
+        w0.increment_load();
+        w0.increment_load();
+        dispatch(&clock, &credit, &w0_row, t1, 40_000);
+        dispatch(&clock, &credit, &w0_row, t1, 5_000);
+
+        let loads_vs_60k = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(2, 45_000, t2), (0, 0, t0)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 60_000, t2), (0, 0, t2)]),
+            ),
+        ]);
+        let live_1 = Live::at(spec.engine(), &clock, t3, Some(&loads_vs_60k), None);
+        let (written_1, _) = pool.write(&workers, &live_1, &mut rows);
+        let (s0, s1) = score_pair(&clock, &scorer, written_1, t3);
+        assert!(
+            s0 < s1,
+            "existing 40k must not cancel unreported 40k dispatch (45k + 40k = 85k > 60k): w0={s0} w1={s1}"
+        );
+
+        let loads_vs_90k = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(2, 45_000, t2), (0, 0, t0)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 90_000, t2), (0, 0, t2)]),
+            ),
+        ]);
+        let live_2 = Live::at(spec.engine(), &clock, t3, Some(&loads_vs_90k), None);
+        let (written_2, _) = pool.write(&workers, &live_2, &mut rows);
+        let (s0_90, s1_90) = score_pair(&clock, &scorer, written_2, t3);
+        assert!(
+            s0_90 > s1_90,
+            "reflected +5k must still be deducted (85k < 90k): w0={s0_90} w1={s1_90}"
+        );
+    }
+
+    // 4. 3-rank heartbeat order (Codex 4897161232): rank 0 stale at t0 (0),
+    //    rank 1 reports 60k transfer (running=0) at t1, 45k dispatched at t2,
+    //    rank 2 reports idle 0 at t3.
+    {
+        let (spec, clock, w0, w1, workers, pool, credit, scorer) = fresh_env();
+        let mut rows = Vec::new();
+        let loads_0 = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(0, 0, t0), (0, 0, t0), (0, 0, t0)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 80_000, t0), (0, 0, t0), (0, 0, t0)]),
+            ),
+        ]);
+        let live_0 = Live::at(spec.engine(), &clock, t0, Some(&loads_0), None);
+        let (written_0, _) = pool.write(&workers, &live_0, &mut rows);
+        let w0_row = written_0[0];
+        w0.increment_load();
+        // Dispatch at t2 is strictly after rank 1's t1 transfer sample.
+        dispatch(&clock, &credit, &w0_row, t2, 45_000);
+
+        let loads_3r = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(0, 0, t0), (0, 60_000, t1), (0, 0, t3)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 80_000, t3), (0, 0, t3), (0, 0, t3)]),
+            ),
+        ]);
+        let live_3r = Live::at(spec.engine(), &clock, t4, Some(&loads_3r), None);
+        let (written_3r, _) = pool.write(&workers, &live_3r, &mut rows);
+        let (s0, s1) = score_pair(&clock, &scorer, written_3r, t4);
+        assert!(
+            s0 < s1,
+            "rank 1's t1 60k transfer must not cancel t2 45k dispatch when rank 2 heartbeats at t3 (105k > 80k): w0={s0} w1={s1}"
+        );
+    }
+
+    // 5. Claude 4897170739 scenarios:
+    //    (a) Mixed landing: rank 1 holds 4x65k = 260k at t0; D1+D2 of 65k each
+    //        dispatched at t1; rank 1 advances to 5x65k = 325k at t2 -> 390k.
+    {
+        let (spec, clock, w0, w1, workers, pool, credit, scorer) = fresh_env();
+        let mut rows = Vec::new();
+        let loads_0 = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(0, 0, t0), (4, 260_000, t0)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(6, 360_000, t0), (0, 0, t0)]),
+            ),
+        ]);
+        let live_0 = Live::at(spec.engine(), &clock, t0, Some(&loads_0), None);
+        let (written_0, _) = pool.write(&workers, &live_0, &mut rows);
+        let w0_row = written_0[0];
+        for _ in 0..6 {
+            w0.increment_load();
+        }
+        dispatch(&clock, &credit, &w0_row, t1, 65_000);
+        dispatch(&clock, &credit, &w0_row, t1, 65_000);
+
+        let loads_vs_360k = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(0, 0, t0), (5, 325_000, t2)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(6, 360_000, t2), (0, 0, t2)]),
+            ),
+        ]);
+        let live_1 = Live::at(spec.engine(), &clock, t3, Some(&loads_vs_360k), None);
+        let (written_1, _) = pool.write(&workers, &live_1, &mut rows);
+        let (s0, s1) = score_pair(&clock, &scorer, written_1, t3);
+        assert!(
+            s0 < s1,
+            "mixed landing must keep unreported 65k dispatch (325k + 65k = 390k > 360k): w0={s0} w1={s1}"
+        );
+
+        let loads_vs_400k = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(0, 0, t0), (5, 325_000, t2)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(6, 400_000, t2), (0, 0, t2)]),
+            ),
+        ]);
+        let live_2 = Live::at(spec.engine(), &clock, t3, Some(&loads_vs_400k), None);
+        let (written_2, _) = pool.write(&workers, &live_2, &mut rows);
+        let (s0_400, s1_400) = score_pair(&clock, &scorer, written_2, t3);
+        assert!(
+            s0_400 > s1_400,
+            "mixed landing must still deduct reflected +65k (390k < 400k): w0={s0_400} w1={s1_400}"
+        );
+    }
+    //    (b) `reported == 0` with released 65k transfer on rank 1 + 45k
+    //        dispatch on stale rank 0 -> 110k > 80k peer.
+    {
+        let (spec, clock, w0, w1, workers, pool, credit, scorer) = fresh_env();
+        let mut rows = Vec::new();
+        let loads_0 = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(0, 0, t0), (0, 65_000, t0)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 80_000, t0), (0, 0, t0)]),
+            ),
+        ]);
+        let live_0 = Live::at(spec.engine(), &clock, t0, Some(&loads_0), None);
+        let (written_0, _) = pool.write(&workers, &live_0, &mut rows);
+        let w0_row = written_0[0];
+        w0.increment_load();
+        w0.increment_load();
+        dispatch(&clock, &credit, &w0_row, t1, 45_000);
+
+        let loads_1 = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(0, 0, t0), (0, 65_000, t2)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 80_000, t2), (0, 0, t2)]),
+            ),
+        ]);
+        let live_1 = Live::at(spec.engine(), &clock, t3, Some(&loads_1), None);
+        let (written_1, _) = pool.write(&workers, &live_1, &mut rows);
+        let (s0, s1) = score_pair(&clock, &scorer, written_1, t3);
+        assert!(
+            s0 < s1,
+            "unchanged 65k transfer heartbeat (running=0) must not cancel 45k dispatch (110k > 80k): w0={s0} w1={s1}"
+        );
+    }
+
+    // 6. Concurrency race & snapshot isolation (Codex 4897161235):
+    //    - A stale pre-advance snapshot S1 scored after S2 is converted must
+    //      NOT borrow S2's advance.
+    //    - Concurrent scoring of S2 (oldest=t0, rank 0 +45k at t2) against S3
+    //      (oldest=t2, releasing the t1 dispatch) must never double-count 90k.
+    //    - Releasing through t2 clears `decode_kv.has_advances()`.
+    {
+        let (spec, clock, w0, w1, workers, pool, credit, scorer) = fresh_env();
+        let mut rows_s1 = Vec::new();
+        let loads_s1 = LoadSnapshot::from_loads_for_test(vec![
+            (w0.url().to_string(), multi_rank(&[(0, 0, t0), (0, 0, t0)])),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 30_000, t0), (0, 0, t0)]),
+            ),
+        ]);
+        let live_s1 = Live::at(spec.engine(), &clock, t1, Some(&loads_s1), None);
+        let (written_s1, _) = pool.write(&workers, &live_s1, &mut rows_s1);
+        let w0_row = written_s1[0];
+        w0.increment_load();
+        dispatch(&clock, &credit, &w0_row, t1, 45_000);
+
+        let mut rows_s2 = Vec::new();
+        let loads_s2 = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(1, 45_000, t2), (0, 0, t0)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 60_000, t2), (0, 0, t2)]),
+            ),
+        ]);
+        let live_s2 = Live::at(spec.engine(), &clock, t3, Some(&loads_s2), None);
+        let (written_s2, _) = pool.write(&workers, &live_s2, &mut rows_s2);
+        assert!(credit.credits().decode_kv.has_advances());
+
+        // Stale S1 (active_kv=0) must NOT deduct S2's 45k advance: w0 owes 45k > 30k.
+        let (s0_s1, s1_s1) = score_pair(&clock, &scorer, written_s1, t3);
+        assert!(
+            s0_s1 < s1_s1,
+            "stale pre-advance snapshot must not deduct a newer snapshot's advance: w0={s0_s1} w1={s1_s1}"
+        );
+
+        // Prepare S3 (both ranks at t2): converting S3 before S2 is scored
+        // must not strip S2's reconciliation, and scoring S2 concurrently with
+        // S3's release must never double-count 90k against the 60k peer.
+        let mut rows_s3 = Vec::new();
+        let loads_s3 = LoadSnapshot::from_loads_for_test(vec![
+            (
+                w0.url().to_string(),
+                multi_rank(&[(1, 45_000, t2), (0, 0, t2)]),
+            ),
+            (
+                w1.url().to_string(),
+                multi_rank(&[(1, 60_000, t2), (0, 0, t2)]),
+            ),
+        ]);
+        let live_s3 = Live::at(spec.engine(), &clock, t3, Some(&loads_s3), None);
+        let (written_s3, _) = pool.write(&workers, &live_s3, &mut rows_s3);
+
+        let s2_rows: [Candidate; 2] = [written_s2[0], written_s2[1]];
+        let s3_rows: [Candidate; 2] = [written_s3[0], written_s3[1]];
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for i in 0..8 {
+                let scorer = &scorer;
+                let clock = &clock;
+                let rows = if i == 4 { s3_rows } else { s2_rows };
+                handles.push(scope.spawn(move || score_pair(clock, scorer, &rows, t3)));
+            }
+            for handle in handles {
+                let (s0, s1) = handle.join().expect("scorer thread");
+                assert!(
+                    s0 > s1,
+                    "concurrent S2/S3 scoring must never double-count 45k against 60k peer: w0={s0} w1={s1}"
+                );
+            }
+        });
+        assert!(
+            !credit.credits().decode_kv.has_advances(),
+            "releasing through t2 must clear stale advances back to fast path"
+        );
+    }
 }

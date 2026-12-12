@@ -81,6 +81,7 @@ use crate::{
         SignalCells, SignalColumn,
     },
     policies::round_robin::RoundRobin,
+    tracking::{rank_credit::SnapshotKey, DispatchCredit},
 };
 
 /// A worker's id in the engine's own state (a load stage's credit of
@@ -462,10 +463,21 @@ impl<'a> Live<'a> {
     /// list holds no rows of the decision's snapshot ([`Reported`]); a
     /// record read from its worker's state is [`Self::write_counted`]'s.
     /// Out of line, so a caller's frame holds only what its own rows need.
+    #[cfg(test)]
     #[inline(never)]
     fn write<const REST: bool>(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
+        self.write_with_credits::<REST>(worker, &[], row)
+    }
+
+    #[inline(never)]
+    fn write_with_credits<const REST: bool>(
+        &self,
+        worker: &dyn Worker,
+        decode_credits: &[Arc<DispatchCredit>],
+        row: &mut Candidate,
+    ) -> bool {
         self.object_as::<REST>(None, worker, row);
-        self.report_and_age(worker, row)
+        self.report_and_age(worker, decode_credits, row)
     }
 
     /// [`Self::write`] for a record not at rest whose list stands: with
@@ -476,10 +488,11 @@ impl<'a> Live<'a> {
         &self,
         state: &WorkerRuntime,
         worker: &dyn Worker,
+        decode_credits: &[Arc<DispatchCredit>],
         row: &mut Candidate,
     ) -> bool {
         self.object_as::<false>(Some(state), worker, row);
-        self.report_and_age(worker, row)
+        self.report_and_age(worker, decode_credits, row)
     }
 
     /// The report half of a record written alone, and whether the worker
@@ -489,10 +502,15 @@ impl<'a> Live<'a> {
     /// snapshot only until one decision converts its list's reports, and
     /// the question cost two or three instructions a record.
     #[inline(always)]
-    fn report_and_age(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
+    fn report_and_age(
+        &self,
+        worker: &dyn Worker,
+        decode_credits: &[Arc<DispatchCredit>],
+        row: &mut Candidate,
+    ) -> bool {
         let reported = self
             .loads
-            .is_some_and(|loads| report_into(worker, loads, self.clock, row));
+            .is_some_and(|loads| report_into(worker, loads, self.clock, decode_credits, row));
         self.stamp(row);
         reported
     }
@@ -673,26 +691,63 @@ fn report_into(
     worker: &dyn Worker,
     loads: &LoadSnapshot,
     clock: &DecisionClock,
+    decode_credits: &[Arc<DispatchCredit>],
     row: &mut Candidate,
 ) -> bool {
     let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
         return false;
     };
-    let sampled = sampled_row_with_options(
+    let (load, oldest) = sampled_row_with_options(
         report,
         row.role,
         load_row_options(worker.metadata()),
         sampled_at,
         SignalSource::Poll,
     );
-    let oldest_micros = clock.micros(sampled.oldest);
-    let newest_micros = clock.micros(sampled.newest);
-    row.load = Some(sampled.row);
+    let oldest_micros = clock.micros(oldest);
+    if row.role == Role::Decode
+        && report.loads.len() > 1
+        && load.active_kv_tokens_counted
+        && !decode_credits.is_empty()
+    {
+        observe_multi_rank_decode_kv(
+            decode_credits,
+            (row.id, row.dp_rank),
+            SnapshotKey::of(oldest_micros, &load),
+            report,
+            sampled_at,
+            clock,
+        );
+    }
+    row.load = Some(load);
     row.load_sampled_at_micros = oldest_micros;
-    row.load_newest_delta_micros =
-        u32::try_from(newest_micros.saturating_sub(oldest_micros)).unwrap_or(u32::MAX);
-    row.load_fresher_active_kv_tokens = sampled.fresher_active_kv_tokens;
     true
+}
+
+/// Feeds per-sub-rank `(dp_rank, sampled_at_micros, active_kv_tokens)` samples
+/// of a multi-rank decode report into each sent-credit tally of the spec so
+/// `least-load` can reconcile dispatch credit against newly reflected per-rank
+/// active KV deltas without weakening oldest-rank freshness.
+#[inline(never)]
+fn observe_multi_rank_decode_kv(
+    decode_credits: &[Arc<DispatchCredit>],
+    rank: (WorkerId, u16),
+    snapshot: SnapshotKey,
+    report: &WorkerLoadResponse,
+    sampled_at: Instant,
+    clock: &DecisionClock,
+) {
+    let mut samples = Vec::with_capacity(report.loads.len());
+    for sub in &report.loads {
+        let Some(active_kv) = report.rank_active_kv_tokens(sub) else {
+            return;
+        };
+        let at_micros = clock.micros(sub.sampled_at.unwrap_or(sampled_at));
+        samples.push((sub.dp_rank, at_micros, active_kv));
+    }
+    for credit in decode_credits {
+        credit.observe_decode_rank_kv(rank, snapshot, &samples);
+    }
 }
 
 /// A worker's role as its record states it, by its registration: one
@@ -740,8 +795,9 @@ pub(super) fn stated_report(
     options: LoadRowOptions,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    let sampled = sampled_row_with_options(report, role, options, sampled_at, SignalSource::Poll);
-    (sampled.row, clock.micros(sampled.oldest))
+    let (row, oldest) =
+        sampled_row_with_options(report, role, options, sampled_at, SignalSource::Poll);
+    (row, clock.micros(oldest))
 }
 
 /// Writes a report's named values into the row of `cells` at `position`,
@@ -993,6 +1049,9 @@ pub struct PoolRecords {
     /// around a worker of the crate's is the host's own here, whatever its
     /// [`Worker::as_any`] answers.
     states: Box<[Arc<WorkerRuntime>]>,
+    /// Sent-credit tallies of the spec to feed per-sub-rank active KV samples
+    /// when this list holds decode workers; empty for non-decode pools.
+    decode_credits: Box<[Arc<DispatchCredit>]>,
 }
 
 impl PoolRecords {
@@ -1129,8 +1188,15 @@ impl PoolRecords {
         let kinds = Kinds::of(fixed.len(), stated_at, |places| {
             RoundRobin::set_key(&fixed, places)
         });
+        let decode_credits: Box<[Arc<DispatchCredit>]> =
+            if fixed.iter().any(|row| row.role == Role::Decode) {
+                spec.engine().sent_credits.clone().into_boxed_slice()
+            } else {
+                Box::default()
+            };
         Self {
             states: states.unwrap_or_default(),
+            decode_credits,
             whole_key: RoundRobin::whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
             fixed,
@@ -1823,8 +1889,17 @@ impl PoolRecords {
                                 .and_then(|states| states.get(fixed.position as usize))
                                 .map(|state| state.as_ref());
                             all &= match state {
-                                Some(state) => live.write_counted(state, worker.as_ref(), &mut row),
-                                None => live.write::<REST>(worker.as_ref(), &mut row),
+                                Some(state) => live.write_counted(
+                                    state,
+                                    worker.as_ref(),
+                                    &self.decode_credits,
+                                    &mut row,
+                                ),
+                                None => live.write_with_credits::<REST>(
+                                    worker.as_ref(),
+                                    &self.decode_credits,
+                                    &mut row,
+                                ),
                             };
                             row
                         }));
@@ -2106,7 +2181,13 @@ impl PoolRecords {
             .zip(workers)
             .map(|(fixed, worker)| {
                 let mut row = *fixed;
-                all &= report_into(worker.as_ref(), loads, live.clock, &mut row);
+                all &= report_into(
+                    worker.as_ref(),
+                    loads,
+                    live.clock,
+                    &self.decode_credits,
+                    &mut row,
+                );
                 row
             })
             .collect();
@@ -2380,6 +2461,8 @@ struct Singly<'a> {
     /// The list's states, where a record not at rest reads its count
     /// alone ([`PoolRecords::counted`]).
     states: Option<&'a [Arc<WorkerRuntime>]>,
+    /// Sent-credit tallies of the list for multi-rank decode report tracking.
+    decode_credits: &'a [Arc<DispatchCredit>],
     /// The list's rows, where they are of the decision's snapshot.
     held: Option<Held>,
     /// The records this decision wrote without the list's rows.
@@ -2444,6 +2527,7 @@ impl<'a> Singly<'a> {
             workers,
             live,
             states,
+            decode_credits: &records.decode_credits,
             held,
             looked_up: Cell::new(0),
         }
@@ -2499,8 +2583,15 @@ impl<'a> Singly<'a> {
                 *row = *fixed;
                 self.looked_up.set(self.looked_up.get() + 1);
                 match state {
-                    Some(state) => self.live.write_counted(state, worker.as_ref(), row),
-                    None => self.live.write::<REST>(worker.as_ref(), row),
+                    Some(state) => {
+                        self.live
+                            .write_counted(state, worker.as_ref(), self.decode_credits, row)
+                    }
+                    None => self.live.write_with_credits::<REST>(
+                        worker.as_ref(),
+                        self.decode_credits,
+                        row,
+                    ),
                 };
             }
         }

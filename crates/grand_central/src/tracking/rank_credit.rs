@@ -16,12 +16,14 @@ use crate::{
 };
 
 mod credits;
+mod decode_kv;
 mod table;
 
 #[cfg(feature = "in-process")]
 pub(crate) use self::credits::RankSend;
 pub(crate) use self::{
     credits::Credits,
+    decode_kv::{DecodeKvTracker, SnapshotKey},
     table::{RankRows, RankTable},
 };
 
@@ -828,42 +830,105 @@ impl RankCredit {
         self.sent_behind(&held)
     }
 
-    /// Held dispatches made at or before `through_micros`, read without
-    /// releasing them from the row (used when a multi-rank decode report
-    /// carries fresher ranks ahead of its oldest rank's sample instant).
-    pub(crate) fn peek_up_to(&self, through_micros: u64) -> SentCredit {
-        if !self.reaches(through_micros) {
-            return SentCredit::default();
-        }
+    /// Atomically releases dispatches at or before `oldest_through`, reads the
+    /// remaining held credit, and reconciles multi-rank decode active-KV
+    /// advances reflected in `snapshot` under one hold of the row's lane locks.
+    ///
+    /// Holding every lane lock across release, read, and matching guarantees a
+    /// concurrent decision with a newer report cannot release held dispatches
+    /// between reading the held total and matching against per-rank KV deltas.
+    pub(crate) fn sent_through_decode(
+        &self,
+        oldest_through: u64,
+        through: &impl Fn(u64) -> u64,
+        mean_prefill: u32,
+        decode_kv: &DecodeKvTracker,
+        rank: RankKey,
+        snapshot: SnapshotKey,
+    ) -> (SentCredit, u64, u32) {
         let mut held_lanes = self.lock_lanes();
+        if self.reaches(oldest_through) {
+            self.release_held(&mut held_lanes, oldest_through);
+        }
         let folds = self.settle_under(&mut held_lanes);
-        let mut requests = 0u32;
-        let mut tokens = 0u64;
-        let mut unsized_requests = 0u32;
+        let sent = self.sent_behind(&self.held_word());
+        let advances = decode_kv.advances_and_prune(rank, snapshot, oldest_through, through);
+        if sent.requests == 0 || advances.is_empty() {
+            return (sent, 0, 0);
+        }
+        let mean = u64::from(mean_prefill);
+        let lane_len: usize = held_lanes.iter().map(|lane| lane.len()).sum();
+        let mut held: Vec<(u64, u64, u32)> = Vec::with_capacity(lane_len + 2);
         for fold in [folds.first, folds.second] {
-            if fold.stands() && fold.newest_micros <= through_micros {
-                requests = requests.saturating_add(fold.sends);
-                tokens = tokens.saturating_add(fold.tokens);
-                unsized_requests = unsized_requests.saturating_add(u32::from(fold.unsized_sends));
+            if fold.stands() {
+                let tokens = fold
+                    .tokens
+                    .saturating_add(u64::from(fold.unsized_sends).saturating_mul(mean));
+                held.push((fold.newest_micros, tokens, fold.sends));
             }
         }
         for lane in &held_lanes {
             for &(at_micros, size) in &lane.0 {
-                if at_micros > through_micros {
+                let tokens = if size.is_unsized() {
+                    mean
+                } else {
+                    u64::from(size.tokens())
+                };
+                held.push((at_micros, tokens, 1));
+            }
+        }
+        held.sort_unstable_by_key(|&(at_micros, _, _)| at_micros);
+
+        let mut deducted_tokens = 0u64;
+        let mut deducted_requests = 0u32;
+        for (at_adv, delta_kv) in advances {
+            let through_r = through(at_adv);
+            if through_r <= oldest_through {
+                continue;
+            }
+            let mut budget = delta_kv;
+            // First pass: match complete single dispatches eligible at this
+            // rank's sample so an unequal dispatch landing on a fresher rank
+            // deducts its own request count cleanly.
+            for &mut (at_i, ref mut rem_i, count_i) in &mut held {
+                if at_i > through_r {
                     break;
                 }
-                requests = requests.saturating_add(1);
-                tokens = tokens.saturating_add(u64::from(size.tokens()));
-                if size.is_unsized() {
-                    unsized_requests = unsized_requests.saturating_add(1);
+                if *rem_i > 0 && count_i == 1 && *rem_i <= budget {
+                    budget -= *rem_i;
+                    deducted_tokens = deducted_tokens.saturating_add(*rem_i);
+                    *rem_i = 0;
+                    deducted_requests = deducted_requests.saturating_add(1);
+                    if budget == 0 {
+                        break;
+                    }
+                }
+            }
+            if budget == 0 {
+                continue;
+            }
+            // Second pass: deduct any remaining KV advance against eligible
+            // dispatches or folds in timestamp order.
+            for &mut (at_i, ref mut rem_i, count_i) in &mut held {
+                if at_i > through_r {
+                    break;
+                }
+                if *rem_i == 0 {
+                    continue;
+                }
+                let take = (*rem_i).min(budget);
+                *rem_i -= take;
+                budget -= take;
+                deducted_tokens = deducted_tokens.saturating_add(take);
+                if *rem_i == 0 {
+                    deducted_requests = deducted_requests.saturating_add(count_i);
+                }
+                if budget == 0 {
+                    break;
                 }
             }
         }
-        SentCredit {
-            requests,
-            tokens,
-            unsized_requests,
-        }
+        (sent, deducted_tokens, deducted_requests)
     }
 
     /// The three numbers of [`Self::sent_through`] and the summed estimates of the held

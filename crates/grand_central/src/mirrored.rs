@@ -172,8 +172,6 @@ pub fn candidate() -> &'static [&'static str] {
             key,
             engine,
             pinned_attn_dp_width,
-            load_fresher_active_kv_tokens,
-            load_newest_delta_micros,
         }
     )
 }

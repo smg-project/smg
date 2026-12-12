@@ -2281,32 +2281,27 @@ impl WorkerLoadResponse {
         true
     }
 
+    /// Active KV tokens for a single rank snapshot using `rank.max_total_num_tokens`
+    /// or the worker's cached per-rank fallback capacity when `TOTAL_TOKENS` was
+    /// carried forward.
+    pub fn rank_active_kv_tokens(&self, rank: &SchedulerLoadSnapshot) -> Option<u64> {
+        let capacity = if rank.max_total_num_tokens > 0 {
+            rank.max_total_num_tokens
+        } else if rank.kept.contains(LoadTelemetry::TOTAL_TOKENS) {
+            self.fallback_rank_kv_capacity(rank.dp_rank)?
+        } else {
+            return None;
+        };
+        rank.active_kv_tokens_with_capacity(capacity)
+    }
+
     /// Sums per-rank active KV tokens across `self.loads` without re-checking
     /// rank coverage; callers that already verified [`Self::verified_dp_rank_count`]
     /// can call this to avoid running the coverage check twice.
     pub fn sum_active_kv_tokens(&self) -> Option<u64> {
-        self.sum_active_kv_tokens_where(|_| true)
-    }
-
-    /// Sums per-rank active KV tokens across the ranks of `self.loads`
-    /// matching `pred` without re-checking rank coverage.
-    pub fn sum_active_kv_tokens_where(
-        &self,
-        pred: impl Fn(&SchedulerLoadSnapshot) -> bool,
-    ) -> Option<u64> {
-        self.loads
-            .iter()
-            .filter(|rank| pred(rank))
-            .try_fold(0u64, |sum, rank| {
-                let capacity = if rank.max_total_num_tokens > 0 {
-                    rank.max_total_num_tokens
-                } else if rank.kept.contains(LoadTelemetry::TOTAL_TOKENS) {
-                    self.fallback_rank_kv_capacity(rank.dp_rank)?
-                } else {
-                    return None;
-                };
-                Some(sum.saturating_add(rank.active_kv_tokens_with_capacity(capacity)?))
-            })
+        self.loads.iter().try_fold(0u64, |sum, rank| {
+            Some(sum.saturating_add(self.rank_active_kv_tokens(rank)?))
+        })
     }
 
     /// Total non-evictable KV tokens held by active requests summed across all

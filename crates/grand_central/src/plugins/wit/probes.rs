@@ -207,7 +207,6 @@ pub(crate) fn all() -> Vec<Probe> {
             in_flight, load, load_sampled_at_micros, session_hit, session_in_flight,
             pair_class, has_capacity, has_room, zone, labels, ec_compatible, vision,
             host_local, active_sessions, key, engine, pinned_attn_dp_width,
-            load_fresher_active_kv_tokens, load_newest_delta_micros,
         } = &candidate,
         AffinityFacts {
             overlap_blocks, predicted_blocks, admitted_age_ms, indexed_growth, indexed_blocks,
@@ -218,8 +217,7 @@ pub(crate) fn all() -> Vec<Probe> {
             pair_class, has_capacity, has_room, admitted_age_ms, indexed_growth, zone,
             labels, ec_compatible, vision, host_local, active_sessions, key, indexed_blocks,
         ] host [
-            position, load_sampled_at_micros, engine, pinned_attn_dp_width,
-            load_fresher_active_kv_tokens, load_newest_delta_micros
+            position, load_sampled_at_micros, engine, pinned_attn_dp_width
         ]),
         probe!("media", before [], MediaCounts { images, audio, video, bytes } host [], &media),
         probe!("request", before [], RequestFacts {

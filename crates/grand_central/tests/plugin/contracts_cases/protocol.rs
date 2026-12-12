@@ -101,8 +101,6 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "load_sampled_at_micros",
                 "engine",
                 "pinned_attn_dp_width",
-                "load_fresher_active_kv_tokens",
-                "load_newest_delta_micros",
             ],
             wire_only: affinity_record(),
             wire: &[

@@ -1003,19 +1003,6 @@ pub struct Candidate {
     /// classic `LeastLoadPolicy`. Packs into `Candidate`'s existing padding.
     /// In-process only: no wire form carries it.
     pub pinned_attn_dp_width: u16,
-    /// Active KV tokens reported by ranks sampled strictly after
-    /// `load_sampled_at_micros` (the oldest rank's sample) on a multi-rank
-    /// decode report (`0` when all ranks share one sample instant or when
-    /// active KV is uncounted). Used with `load_newest_delta_micros` to
-    /// reconcile decode dispatch credit without weakening oldest-rank
-    /// freshness. Packs into `Candidate`'s existing padding. In-process only:
-    /// no wire form carries it.
-    pub load_fresher_active_kv_tokens: u32,
-    /// Microseconds from `load_sampled_at_micros` (oldest rank's sample) to
-    /// the report's newest rank's sample (`0` when all ranks share one sample
-    /// instant, saturating at `u32::MAX`). Packs into `Candidate`'s existing
-    /// padding. In-process only: no wire form carries it.
-    pub load_newest_delta_micros: u32,
 }
 
 impl Candidate {
