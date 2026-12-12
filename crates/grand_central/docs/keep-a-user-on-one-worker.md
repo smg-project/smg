@@ -235,7 +235,7 @@ Where two keyed policies need different lists, the gateway refuses the settings 
 | `--routing-key-headers`, with any other policy | Nothing without `--routing-key-override`. With it, the key is read from the list as written, then from the request's own id. |
 
 While the binding steers, a session key from a header or `rid` can [keep its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto).
-The bare ring in [the request's key](#the-requests-key) leaves this option off.
+The bare ring in [the request's key](#the-requests-key) uses the same v1 default as the preset.
 
 To see what your own flags write, run the gateway with `--print-policy-spec`.
 

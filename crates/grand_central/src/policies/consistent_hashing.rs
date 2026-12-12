@@ -63,7 +63,7 @@ pub(crate) fn profile() -> ProfileSpec {
     ProfileSpec {
         filter: standard_filters(),
         score: vec![ScoreStage::ConsistentHash(ConsistentHashParams {
-            session_key_keeps_overloaded_owner: true,
+            session_key_keeps_overloaded_owner: Some(true),
             ..ConsistentHashParams::default()
         })
         .into()],

@@ -319,7 +319,7 @@ pub(super) fn validated(document: &PolicySpec) -> AppliedSpec {
 /// A host scorer or picker means the ring no longer decides the pick alone.
 fn drop_session_exception(profile: &mut ProfileSpec) {
     if let [ScoreSpec::Params(ScoreStage::ConsistentHash(ring))] = &mut profile.score[..] {
-        ring.session_key_keeps_overloaded_owner = false;
+        ring.session_key_keeps_overloaded_owner = None;
     }
 }
 

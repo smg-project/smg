@@ -1078,9 +1078,9 @@ pub struct OverloadSpec {
     pub token_usage: Option<f32>,
     /// Return HTTP 503 when the overload filter excludes every usable worker.
     /// With shedding off, the binding steers instead. Under the `single` plan
-    /// over regular workers, a ring with `session_key_keeps_overloaded_owner: true`
-    /// can then keep a session on its overloaded owner even if another worker
-    /// is free. If the binding has a sessions rule, it must delegate to the
+    /// over regular workers, `session_key_keeps_overloaded_owner` can then
+    /// keep a session on its overloaded owner even if another worker is
+    /// free. If the binding has a sessions rule, it must delegate to the
     /// ring. A routable pin takes precedence. If the rule caps requests in
     /// flight, the host must count them per key, as the controller does.
     /// A rule with `inflight_cap: 65535` has no cap. With shedding on, an

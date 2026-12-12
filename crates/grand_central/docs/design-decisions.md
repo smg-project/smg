@@ -170,7 +170,7 @@ Inside a lent placement map a head stands by the live profile's test of a worker
 So a shadow that reads the live rows is counted as skipped too where the engine cannot tell that both profiles hold a worker to one test.
 The rule is of a request that reaches a boundary of the map.
 
-The live and shadow profiles must agree on `session_key_keeps_overloaded_owner`.
+The live and shadow profiles must agree on `session_key_keeps_overloaded_owner` after defaults apply.
 They must list the same built-in filters, or both skip the test of a holder.
 The engine cannot establish this when it calls each filter separately, as under an operator's own room rule.
 

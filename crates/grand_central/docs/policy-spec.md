@@ -2077,10 +2077,9 @@ A host that links the library says that it issues ids when it validates the spec
 
 ### The request's key
 
-A spec names the sources of a request's key once, under `view.routing_key`.
-Every binding's requests read their key by that block.
-The host reads the sources in order, and the first that holds a value is the key.
+For every binding the host reads the sources in `view.routing_key` in order and takes the first value as the request's key.
 A ring places by that key, and a sessions rule pins it.
+This ring uses the [v1 default](#a-ring-that-holds-a-key-across-the-overload-veto) for `session_key_keeps_overloaded_owner`, which the `consistent_hashing` preset writes as `true`.
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -2337,10 +2336,10 @@ A spec that [matches on a fact of the request](#what-a-match-on-the-request-chan
 
 ### A ring that holds a key across the overload veto
 
-Set `session_key_keeps_overloaded_owner: true` on `consistent-hash` to keep a session on its ring owner even when that worker reaches a load threshold.
-The `consistent_hashing` preset sets it.
-If you omit it, a session key follows the veto like a client key.
-To keep the previous behavior in a saved spec, [upgrade the ring](run-in-the-gateway.md#upgrade-a-saved-ring).
+With `session_key_keeps_overloaded_owner: true`, a session can stay on its ring owner even when that worker reaches a load threshold.
+In `smg.policy/v1` the default is `true` wherever validation allows it and `false` elsewhere.
+[Upgrade readers](run-in-the-gateway.md#upgrade-a-saved-ring) before setting `false` to make a session key follow the veto like a client key.
+An explicit `false` survives an audit and gives a different policy digest from an omitted setting.
 
 A session key can come from a configured header, `rid` or [an issued session id](#a-session-id-the-engine-issues).
 The whole ring walk skips `not-overloaded`, so an overloaded successor can win ahead of a free worker if the owner is down or already tried.
@@ -2548,7 +2547,7 @@ These rules are a `single` binding's:
 
 - It can tell too for two profiles it asks no holder's test of, as with a host-registered filter in each that is shown the whole pool.
 
-- For both kinds, the two profiles must agree on `session_key_keeps_overloaded_owner`.
+- For both kinds, the two profiles must agree on `session_key_keeps_overloaded_owner` after defaults apply.
 
 - It cannot tell for a profile whose filters it asks by a call each, as under a `has-room` rule.
   Beside such a profile the shadow is skipped and counted, also where both list the same rule.
@@ -2738,6 +2737,7 @@ It decides over what the binding's own profile is handed, with two exceptions on
 
 - It reads the cached-block rows named for the binding's profile, or none.
   So `least_load` can be a canary behind `cache_aware`.
+  Two plain rings can differ on `session_key_keeps_overloaded_owner` because neither reads cached blocks.
 
 - Where both profiles read cached blocks and the canary's would be named other rows, the validator refuses it at `canary.profile`.
   The refusal says that the profile reads affinity rows another way than its binding's profile.

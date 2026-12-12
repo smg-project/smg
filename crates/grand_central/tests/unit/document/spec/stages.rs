@@ -5,30 +5,78 @@
 use super::*;
 
 #[test]
-fn the_ring_writes_the_overload_exception_only_when_enabled() {
+fn the_ring_preserves_both_overload_settings_and_omits_only_an_unset_one() {
+    let key = "session_key_keeps_overloaded_owner";
     let omitted = spec_with_score(r#"{"consistent-hash":{}}"#);
     let disabled =
         spec_with_score(r#"{"consistent-hash":{"session_key_keeps_overloaded_owner":false}}"#);
-    assert_eq!(omitted, disabled);
-    let ScoreSpec::Params(ScoreStage::ConsistentHash(ring)) = &omitted.profiles["p"].score[0]
-    else {
-        panic!("a ring with default parameters");
-    };
-    assert!(!ring.session_key_keeps_overloaded_owner);
-    let written = serde_json::to_value(&disabled).expect("a written spec");
-    let ring = written["profiles"]["p"]["score"][0]["consistent-hash"]
-        .as_object()
-        .expect("the ring's parameters");
-    assert!(!ring.contains_key("session_key_keeps_overloaded_owner"));
-
     let preset = PolicySpec::preset("consistent_hashing").expect("the ring preset");
-    let written = serde_json::to_value(&preset).expect("the written preset");
-    let ring = &written["profiles"]["consistent_hashing"]["score"][0]["consistent-hash"];
-    assert_eq!(ring["session_key_keeps_overloaded_owner"], true);
-    assert_eq!(
-        serde_json::from_value::<PolicySpec>(written).expect("the preset reads back"),
-        preset
+    for (profile, spec, setting) in [
+        ("p", &omitted, None),
+        ("p", &disabled, Some(false)),
+        ("consistent_hashing", &preset, Some(true)),
+    ] {
+        let written = serde_json::to_value(spec).expect("a written spec");
+        let ring = &written["profiles"][profile]["score"][0]["consistent-hash"];
+        assert_eq!(ring.get(key), setting.map(serde_json::Value::Bool).as_ref());
+        let back: PolicySpec = serde_json::from_value(written).expect("the spec reads back");
+        assert_eq!(&back, spec);
+    }
+    assert_ne!(
+        omitted.digest().expect("an omitted setting"),
+        disabled.digest().expect("an explicit false"),
+        "applying an explicit false must replace a document an older reader accepts"
     );
+    let null = r#"{"consistent-hash":{"session_key_keeps_overloaded_owner":null}}"#;
+    assert!(serde_json::from_str::<ScoreSpec>(null).is_err());
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn an_audit_keeps_the_live_rings_overload_setting() {
+    use serde_json::{json, Value};
+
+    use crate::{
+        document::operator::{test_support::stock, DocumentManager, Format},
+        store::MemoryStore,
+    };
+
+    let key = "session_key_keeps_overloaded_owner";
+    let policy = |score: Value| {
+        let spec = json!({
+            "apiVersion": API_VERSION,
+            "view": {"routing_key": {"sources": [{"header": "x-smg-routing-key"}]}},
+            "profiles": {"chat": {
+                "filter": ["healthy", "not-overloaded", "not-tried"],
+                "score": [score],
+                "pick": "best"
+            }}
+        });
+        serde_json::to_vec(&spec).expect("a policy")
+    };
+    let shadow = policy(json!("least-load"));
+    for setting in [None, Some(false), Some(true)] {
+        let mut ring = json!({});
+        if let Some(value) = setting {
+            ring[key] = json!(value);
+        }
+        let live = policy(json!({"consistent-hash": ring}));
+        let manager = DocumentManager::new(Arc::new(MemoryStore::new()), stock(), Vec::new());
+        manager.apply(live, Format::Json).expect("the ring runs");
+        let audit = manager
+            .audit_unwritten("", &shadow, Format::Json, || true, |_, _, _| {})
+            .expect("the live spec is held")
+            .expect("the controller leads");
+        let (generation, digest) = audit.ran.expect("the audit runs");
+        let document = manager.document(generation).expect("the audit document");
+        assert!(document.audit);
+        assert_eq!(document.format, Format::Yaml);
+        let written: Value = serde_yaml::from_slice(&document.document).expect("the audit YAML");
+        let params = &written["profiles"]["chat"]["score"][0]["consistent-hash"];
+        assert_eq!(params.get(key), ring.get(key), "{setting:?}");
+        let back = document.format.read(&document.document).expect("a policy");
+        assert_eq!(back.digest(), Ok(digest));
+    }
 }
 
 #[test]

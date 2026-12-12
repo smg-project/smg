@@ -109,11 +109,13 @@ Some facts about the file:
 
 ## Upgrade a saved ring
 
-Earlier versions let a bare `consistent-hash` ring under `best` keep a session on its overloaded owner.
-The spec now states this with [`session_key_keeps_overloaded_owner: true`](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto), and the `consistent_hashing` preset sets it.
-A saved file without the setting now moves a session to the next free worker on the ring.
-To keep the previous routing, print the file again with the new gateway and the original flags, or add the setting to the ring.
-Older builds refuse the setting, so upgrade every gateway and controller that reads the file first.
+Keep the saved `smg.policy/v1` file during a rolling upgrade.
+With the setting omitted, a lone plain `consistent-hash` under bare `best` still [keeps a session on its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) while the binding steers.
+
+Upgrade every gateway and controller that reads the file before printing it again or adding `session_key_keeps_overloaded_owner`.
+Older builds reject either value.
+The `consistent_hashing` preset prints `true`.
+Set `false` to make a session follow `not-overloaded` like a client key.
 
 ## Check the file before a start
 

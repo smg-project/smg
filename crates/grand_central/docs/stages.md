@@ -425,7 +425,7 @@ While the binding steers, an unbounded ring can [keep a session on its overloade
 | `prefix_tokens` | Unset | At least one block of `view.block_size`, and at most `view.max_block_hashes` blocks. A host that lends its ring holds neither bound in a profile its ring places. |
 | `bounded_load.factor` | 1.25, with the `bounded_load` block present | Finite, 1 or above. |
 | `bounded_load.abs_margin` | 10, with the block present | 0 to 4,294,967,295. |
-| `session_key_keeps_overloaded_owner` | `false` | `true` requires `consistent-hash` as the only scorer, without `prefix_tokens` or `bounded_load`, and `best` without parameters. |
+| `session_key_keeps_overloaded_owner` | `true` where allowed, otherwise `false` | `true` requires `consistent-hash` as the only scorer, without `prefix_tokens` or `bounded_load`, and `best` without parameters. |
 
 ### `resident-work`
 

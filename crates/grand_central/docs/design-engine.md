@@ -592,14 +592,14 @@ The pick is the profile's own picker's (the table's first four rows).
 Under round robin such a request and a new key's first request take the turns of one rotation, the list's own.
 A request that states a key takes the full path, where the rule places it.
 
-The ring with `session_key_keeps_overloaded_owner: true` also uses one pick for a request with neither a session key nor a client key.
-The ring ranks no row for such a request, and on the full path `best` draws it a worker by the decision's seed.
+A lone `consistent-hash` under bare `best` also uses one pick for a request with neither a session key nor a client key.
+The ring must have neither `prefix_tokens` nor `bounded_load`.
 The profile holds no filter beyond the health tests, and its binding names no sessions rule, no shadow and no canary.
-The pick is the same draws (the table's last row).
+With no key the ring ranks no row, so the short path tries up to eight draws from one fresh seed on the calling thread.
+After eight misses the full path runs, where `best` uses the decision's seed to break ties.
 
 A request that states either value takes the full path, where the ring places it.
-Without the option, even a keyless request takes the full path.
-The prefix form, a load bound, a second scorer or another picker rules out this option.
+Only a session key can use `session_key_keeps_overloaded_owner`.
 
 1. The engine asks `maker.plain()`.
    The request takes the short path where all of this holds:
@@ -624,7 +624,7 @@ The prefix form, a load bound, a second scorer or another picker rules out this 
    | `random` | It draws a position below the list's size from the calling thread's own draw sequence, and again while the worker drawn is not eligible, eight draws at most. Past them the engine reads the list once and draws among the eligible workers. |
    | `passthrough` | It takes the first eligible worker in the list's order. |
    | `best` | With no scorer that orders the workers, every worker ties. It draws among them as `random` does, by the same rule. |
-   | the `manual` picker under a rule of assignment `random`, and `best` behind a ring with `session_key_keeps_overloaded_owner: true` | With no key, try up to eight draws as for `random`. If none succeeds, take the full path. Together these draw uniformly among eligible workers. |
+   | the `manual` picker under a rule of assignment `random`, and bare `best` behind a lone plain ring | With no key, try up to eight draws as for `random`. If none succeeds, take the full path. Together these draw uniformly among eligible workers. |
 
    Where no worker of the list is eligible, the request takes the full path.
    Where the engine's one read of the list found no eligible worker, the list remembers it under the process's count of published worker states.

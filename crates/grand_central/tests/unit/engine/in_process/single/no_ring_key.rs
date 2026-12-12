@@ -101,29 +101,81 @@ fn engine_of(document: &PolicySpec) -> InProcess {
     InProcess::new(AppliedSpec::validate(document).expect("the document validates"))
 }
 
-/// Under the `consistent_hashing` preset a request whose maker says it
-/// states no session's key and no client's value is decided by one pick:
-/// the place of a worker of the list, with no request made. Each word is
-/// asked once a decision, the client's behind the session's. The draw is
-/// the calling thread's own: one seed names many workers, and every worker
-/// is drawn over a run.
+fn ring_settings() -> [(&'static str, PolicySpec, bool); 3] {
+    let with_score = |score| {
+        let mut document = ring();
+        let profile = document.profiles.get_mut("consistent_hashing");
+        profile.expect("the ring profile").score = vec![score];
+        document
+    };
+    let disabled = serde_json::from_str(
+        r#"{"consistent-hash":{"weight":2,"session_key_keeps_overloaded_owner":false}}"#,
+    )
+    .expect("a weighted ring");
+    [
+        ("omitted", with_score("consistent-hash".into()), true),
+        ("false", with_score(disabled), false),
+        ("true", ring(), true),
+    ]
+}
+
+/// A fixed request seed still gives each worker its share of the thread's draws.
 #[test]
 fn a_ring_request_with_no_key_is_decided_by_one_pick_with_none_made() {
-    let engine = preset("consistent_hashing");
-    let list = pool(8);
-    let members = PublishedList::new(Arc::clone(&list));
-    let says = Says::neither(request(), &members);
-    let mut picked = [0_u32; 8];
-    for round in 1..=256 {
-        let place = match answered_to(&engine, &says) {
-            Decided::Alone(pick) => pick.place as usize,
-            Decided::Whole(decided, _) => panic!("round {round}: a place, not {decided:?}"),
-        };
-        picked[place] += 1;
-        assert_eq!(says.asked.get(), (round, round), "each word once");
+    const SHARE: u32 = 256;
+    for (setting, document, _) in ring_settings() {
+        let engine = engine_of(&document);
+        for workers in [8_u32, 64, 512] {
+            let members = PublishedList::new(pool(workers as usize));
+            let says = Says::neither(request(), &members);
+            let mut picked = vec![0_u32; workers as usize];
+            for round in 1..=workers * SHARE {
+                let answer = answered_to(&engine, &says);
+                assert_eq!(says.asked.get(), (round, round), "{setting}");
+                let Decided::Alone(pick) = answer else {
+                    panic!("{setting} at {workers} workers required a whole decision");
+                };
+                picked[pick.place as usize] += 1;
+            }
+            assert_eq!(says.asks.made.get(), 0, "{setting}");
+            // Eight standard deviations for a binomial count with mean SHARE.
+            let band = (64 * SHARE * (workers - 1) / workers).isqrt();
+            for (place, count) in picked.into_iter().enumerate() {
+                assert!(
+                    count.abs_diff(SHARE) <= band,
+                    "{setting} at {workers} workers, place {place} got {count}"
+                );
+            }
+        }
     }
-    assert_eq!(says.asks.made.get(), 0, "no request is made");
-    assert!(picked.iter().all(|&picks| picks > 0), "{picked:?}");
+}
+
+#[test]
+fn the_ring_overload_setting_applies_only_to_session_keys() {
+    for (setting, document, keeps) in ring_settings() {
+        let engine = engine_of(&document);
+        let list = pool(8);
+        let members = PublishedList::new(Arc::clone(&list));
+        let mut keyed = request();
+        keyed.facts.session_key = Identity::plain("conversation-a");
+        let mut client = request();
+        client.facts.client_key = keyed.facts.ring_key();
+        let session = Says::of(keyed, &members, true, None);
+        let client = Says::of(client, &members, false, Some(true));
+        let owner = first_place(&decided_for(&engine, &session));
+        let client_owner = first_place(&decided_for(&engine, &client));
+        assert_eq!(client_owner, owner, "{setting}");
+        assert!(list[owner].set_overloaded(true), "{setting}");
+        let next = first_place(&decided_for(&engine, &client));
+        assert_ne!(next, owner, "{setting}");
+        assert_eq!(
+            first_place(&decided_for(&engine, &session)),
+            if keeps { owner } else { next },
+            "{setting}"
+        );
+        assert_eq!(session.asked.get(), (2, 0), "{setting}");
+        assert_eq!(client.asked.get(), (2, 2), "{setting}");
+    }
 }
 
 /// Draws that all land on workers that are not ready pick nobody: the
