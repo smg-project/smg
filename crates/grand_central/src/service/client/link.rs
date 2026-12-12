@@ -559,6 +559,7 @@ struct State {
     // The session seated last: what an ended session left behind acts on nothing of the next.
     session: u64,
     welcome: Arc<Welcome>,
+    previous_term: u64,
     stopped: watch::Receiver<()>,
     line: VecDeque<(Instant, gateway_frame::Frame)>,
     dropped: usize,
@@ -698,6 +699,7 @@ impl State {
     /// and keeps the ids of asks with no answer read.
     fn close(&mut self, why: Error) -> Option<Open> {
         let open = self.open.take()?;
+        self.previous_term = self.floor;
         self.refused(&why);
         self.ended = Some(Arc::new(why));
         for (id, waiting) in &open.pending {

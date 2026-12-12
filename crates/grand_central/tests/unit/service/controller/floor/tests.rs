@@ -45,6 +45,17 @@ fn a_floor_is_said_once_and_only_a_higher_one_after_it() {
 }
 
 #[test]
+fn a_returning_gateway_at_the_current_term_costs_one_hand_over() {
+    let floors = Floors::default();
+    let (door, said) = Said::door();
+    floors.open(door);
+    assert_eq!(floors.say(1, 1), Told::Said);
+    assert_eq!(floors.say(1, 1), Told::Kept);
+    assert_eq!(floors.spent(), 1);
+    assert_eq!(said.hand_overs(), [(1, false)]);
+}
+
+#[test]
 fn the_floors_said_spend_a_budget_of_terms_counted_from_the_highest_said() {
     let floors = Floors::default();
     let (door, said) = Said::door();

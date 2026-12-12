@@ -542,6 +542,27 @@ fn a_link_past_the_hellos_bound_lists_no_lease() {
     assert_eq!(said(&link, PAGED), (0, Vec::new()));
 }
 
+#[tokio::test]
+async fn a_hello_without_pages_keeps_the_previous_term_when_the_floor_rises() {
+    let mut peer = Peer::speaking(1, PAGED);
+    let _ = taken(&mut peer, 1, picked((WELCOME_TERM << 32) | 1, &[70])).await;
+    let previous = WELCOME_TERM + 1;
+    peer.credit(previous, 1);
+    peer.at_term(previous).await;
+    peer.end_session().await;
+    let floor = previous + 1;
+    let frames = peer.link.shared.hello(GATEWAY, floor, PAGED - 1);
+    let [first] = frames.as_slice() else {
+        panic!("a hello without pages");
+    };
+    let Some(gateway_frame::Frame::Hello(hello)) = &first.frame else {
+        panic!("a hello");
+    };
+    assert_eq!(first.term_floor, floor);
+    assert_eq!(hello.term_seen, previous);
+    assert!(!hello.resume);
+}
+
 /// Whether the hello made for a controller whose replica offers `offered`
 /// says that it states all the link holds (`Hello.resume`).
 fn states_all(link: &Link, offered: u32) -> bool {

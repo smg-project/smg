@@ -20,6 +20,18 @@ fn paged(floor: u64, leases: Vec<proto::LeaseAssertion>, last: bool) -> proto::G
     frame(floor, Some(Frame::HelloPage(page(leases, last))))
 }
 
+#[tokio::test]
+async fn a_lone_controller_refuses_a_returning_gateway_if_the_election_cannot_advance() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    drop(bed.standing);
+    let mut session = open(bed.addr).await;
+    session.send(counting(1)).await;
+    let held = single((1 << LeaseId::MINTED_UNDER) | 1);
+    session.send(paged(1, vec![held], true)).await;
+    assert_eq!(session.status().await.0, Code::FailedPrecondition);
+}
+
 /// A leader that issued none of a gateway's leases learns them from the
 /// pages behind its `Hello`. The `Welcome` waits for the last page and
 /// counts what stands. A dispatched lease is on file, booked on its
@@ -502,6 +514,38 @@ fn counting_nothing(whole: bool, protocol: u32) -> proto::GatewayFrame {
         ..said
     };
     frame(0, Some(Frame::Hello(states)))
+}
+
+#[tokio::test]
+async fn a_gateway_that_cannot_list_its_leases_waits_for_a_term_past_its_last_session() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let (door, said) = Said::door();
+    bed.shared.floors.open(door);
+    let mut session = open(bed.addr).await;
+    let mut first = counting_nothing(false, PROTOCOL_VERSION);
+    let Some(Frame::Hello(hello)) = &mut first.frame else {
+        panic!("a hello");
+    };
+    first.term_floor = 1;
+    hello.term_seen = 1;
+    session.send(first).await;
+    tokio::select! {
+        answer = session.next() => panic!("answered before the handover: {answer:?}"),
+        () = async {
+            while said.hand_overs().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    assert!(bed.elector.release().expect("the release"));
+    bed.leads(2);
+    let answer = session.frame().await;
+    assert_eq!(answer.term, 2);
+    assert!(matches!(
+        answer.frame,
+        Some(controller_frame::Frame::Welcome(_))
+    ));
 }
 
 /// A gateway whose process started again says `Hello` under its name

@@ -466,7 +466,6 @@ async fn session(
             return Some(status);
         }
     }
-    // One read: the verdict and the term the Welcome carries.
     let now = Instant::now();
     let Some(term) = shared.leading(now) else {
         return Some(not_leading(shared, answers).await);
@@ -475,6 +474,18 @@ async fn session(
         return Some(status);
     }
     let gateway = principal.gateway();
+    // Even a first connection learns the current floor from Leader before it sends Hello.
+    let may_hold_leases = pages.as_ref().map_or_else(
+        || !holds_nothing(&hello, protocol) && hello.term_seen == term,
+        |pages| pages.lists_lease_from(term),
+    );
+    let (term, now) = match shared
+        .welcome_term(gateway, term, now, may_hold_leases)
+        .await
+    {
+        Ok(leading) => leading,
+        Err(status) => return Some(status),
+    };
     let seat = match shared.welcome_hello(
         gateway,
         &principal.subject,

@@ -444,10 +444,9 @@ fn numbered(seq: u64, floor: u64, frame: gateway_frame::Frame) -> GatewayFrame {
     }
 }
 
-/// The hello of `gateway_id`, numbered 1, stating `floor` as its term seen and floor.
-/// `generation` is that of the controller's spec the gateway's engine runs, 0 for none. `vetoes`
-/// is the whole standing list: the controller lifts one it leaves out. It offers every protocol
-/// version this build speaks, so a controller a version behind welcomes the session on its own.
+/// The frame carries the term floor. A link adds its last session's highest term to the hello.
+/// It offers every supported protocol and states the gateway's spec generation (0 for none)
+/// and all standing vetoes. The controller lifts any veto left out.
 fn hello(
     gateway_id: &str,
     floor: u64,
@@ -461,7 +460,6 @@ fn hello(
             gateway_id: gateway_id.to_owned(),
             protocol_min: PROTOCOL_FLOOR,
             protocol_max: PROTOCOL_VERSION,
-            term_seen: floor,
             generation,
             veto_count: u32::try_from(vetoes.len()).unwrap_or(u32::MAX),
             vetoes,
