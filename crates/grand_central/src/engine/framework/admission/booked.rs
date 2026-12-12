@@ -305,6 +305,12 @@ impl BandEntries {
         over.last().copied().unwrap_or(band)
     }
 
+    /// The queue that takes `band` and each queue above it, counted.
+    pub(crate) fn queues_from(&self, band: i32) -> usize {
+        let tops = self.tops.iter().take(usize::from(self.queues));
+        tops.filter(|&&top| top >= band).count()
+    }
+
     /// Whether the table is one plain queue's: the whole list is one queue
     /// that gives no entry, so a ticket is filed under [`Self::only`].
     pub(crate) const fn plain(&self) -> bool {
@@ -587,10 +593,9 @@ impl Hold {
 }
 
 impl LoadLimits {
-    /// The two sides of the share's test under a `share` below 1: the one
-    /// statement of the share's bound. `others` are the parts this host
-    /// added, `held` what the workers hold, `sent` this host's sends in that
-    /// ([`super::LoadLimitSums::whole_and_sent`]), `ceiling` the ceiling of
+    /// The two sides of the share's test under a `share` below 1: the one statement of the share's
+    /// bound. `others` are the parts this host added, `held` what the workers hold, `sent` this
+    /// host's sends in that ([`super::LoadLimitSums::whole_and_sent`]), `ceiling` the ceiling of
     /// the part's band. The answer is the host's side and its bound.
     ///
     /// The share is read once: the hold's own number, or above 1 from two
@@ -900,10 +905,9 @@ impl LoadLimits {
         }
     }
 
-    /// What the other requests that try to book add to a load limit. No
-    /// load limit's use counts it ([`Self::added`]). `own`, the part
-    /// judged where its booking put it among them, leaves the whole counts
-    /// ahead of the terms, so a booking reads what its look read.
+    /// What the other requests that try to book add to a load limit. No load limit's use counts it
+    /// ([`Self::added`]). `own`, the part judged where its booking put it among them, leaves the
+    /// whole counts ahead of the terms, so a booking reads what its look read.
     // In line at the judge: a look hands it nothing, and the two
     // subtractions fold away there.
     #[inline(always)]
@@ -926,13 +930,12 @@ impl LoadLimits {
         requests as f64 * rule.terms.sent_requests + tokens as f64 * rule.terms.sent_tokens
     }
 
-    /// What the load limit's own term adds to a judgment's three numbers on
-    /// `rule` ([`Self::holds_booked`]): to what the part asks, to what
-    /// the other requests that try to book add, and to what this host
-    /// added. Each is the tokens left to prefill at the station of its
-    /// whole tokens, by the term's coefficient: the booked ones are read
-    /// ahead of the sent, as [`Self::added`] reads its own. Under `among`
-    /// the part's own tokens leave the tried count ([`Self::tried`]).
+    /// What the load limit's own term adds to a judgment's three numbers on `rule`
+    /// ([`Self::holds_booked`]): to what the part asks, to what the other requests that try to book
+    /// add, and to what this host added. Each is the tokens left to prefill at the station of its
+    /// whole tokens, by the term's coefficient: the booked ones are read ahead of the sent, as
+    /// [`Self::added`] reads its own. Under `among` the part's own tokens leave the tried count
+    /// ([`Self::tried`]).
     fn left_of(
         &self,
         rule: &LoadLimitRule,
@@ -957,15 +960,13 @@ impl LoadLimits {
         [by(asked), by(tried), by(booked + sent)]
     }
 
-    /// Whether every load limit holds with `part` booked on the load limits of
-    /// `pools`. `own` says whether the tried and the booked parts are read:
-    /// they are where the load limits keep a booking ([`Self::book`],
-    /// [`Self::candidate`]), and they are not where the load limits hold
-    /// none ([`Self::fits`]). `among` says whether the part stands among
-    /// the tried ones, as [`Self::book`] puts it there: it leaves their
-    /// counts ([`Self::tried`]). In line at
-    /// its three callers, each with its own words settled: one rule in
-    /// the source, and the booking's road reads no word of the others.
+    /// Whether every load limit holds with `part` booked on the load limits of `pools`. `own` says
+    /// whether the tried and the booked parts are read: they are where the load limits keep a
+    /// booking ([`Self::book`], [`Self::candidate`]), and they are not where the load limits hold
+    /// none ([`Self::fits`]). `among` says whether the part stands among the tried ones, as
+    /// [`Self::book`] puts it there: it leaves their counts ([`Self::tried`]). In line at its three
+    /// callers, each with its own words settled: one rule in the source, and the booking's road
+    /// reads no word of the others.
     ///
     /// Under a `share` below 1 the host's own sends in what the workers
     /// hold are read with that pair, and stay on the host's side of the
@@ -1485,8 +1486,8 @@ impl Bookings {
 }
 
 impl Admitted {
-    /// Whether any admission keeps a booking ([`Hold::keeps`]). Each lease
-    /// release checks this flag before ending a booking.
+    /// Whether any admission keeps a booking ([`Hold::keeps`]). Each lease release checks this flag
+    /// before ending a booking.
     #[inline(always)]
     pub(crate) const fn holds(&self) -> bool {
         self.keeps

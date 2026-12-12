@@ -1138,6 +1138,10 @@
               "type": "null"
             }
           ]
+        },
+        "session_key_keeps_overloaded_owner": {
+          "description": "While a `single` binding steers (`shed_when_all_vetoed: false`) among regular\nworkers, let a session key bypass `not-overloaded` for the whole ring walk.\nThe owner is the first worker the key maps to. It can take the request even\nafter reaching a load threshold. If it is down, an overloaded successor can\nwin ahead of a free worker. Session keys come from a configured header,\nrequest ID (`rid`) or issued session ID. Client keys do not qualify.\nOnly a lone ring without `prefix_tokens` or `bounded_load` under bare\n`best` accepts `true`. In `smg.policy/v1` that ring defaults to `true`.\nAll others default to `false`, which keeps the overload filter in effect.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -1649,62 +1653,33 @@
       "type": "object",
       "properties": {
         "by": {
-          "description": "Whose budget the limit is (default `tenant`).",
-          "$ref": "#/$defs/RateLimitBy"
+          "description": "Use `shared: false` for `tenant` and `shared: true` for `admission`.",
+          "$ref": "#/$defs/RateLimitBy",
+          "deprecated": true
         },
         "requests_per_minute": {
           "description": "The budget in requests a minute: from 1 to 4294967295. Left out,\nrequests have no budget.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 1
+          "$ref": "#/$defs/RateLimitAmount"
         },
         "tokens_per_minute": {
           "description": "The budget in tokens a minute, of every kind together: from 1 to\n4294967295. Left out, tokens have no budget.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 1
+          "$ref": "#/$defs/RateLimitAmount"
         },
         "uncached_tokens_per_minute": {
           "description": "The budget in uncached input tokens a minute, the part of a prompt\nthat its worker computes: from 1 to 4294967295. Left out, that\nkind has no budget of its own.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 1
+          "$ref": "#/$defs/RateLimitAmount"
         },
         "cached_tokens_per_minute": {
           "description": "The budget in cached input tokens a minute, the part of a prompt\nthat its worker takes from a cache: from 1 to 4294967295. Left\nout, that kind has no budget of its own.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 1
+          "$ref": "#/$defs/RateLimitAmount"
         },
         "output_tokens_per_minute": {
           "description": "The budget in output tokens a minute, the tokens of an answer:\nfrom 1 to 4294967295. Left out, that kind has no budget of its\nown.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 1
+          "$ref": "#/$defs/RateLimitAmount"
         },
         "input_tokens_per_minute": {
           "description": "The budget in input tokens a minute, the whole prompt, cached or\nnot: from 1 to 4294967295. Left out, that kind has no budget of its\nown.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 1
+          "$ref": "#/$defs/RateLimitAmount"
         },
         "burst_s": {
           "description": "The seconds of its rate that each budget's bucket holds: from 1 to\n60 (default 60, a whole minute's amount). A wave of requests behind\na quiet spell passes that part of a minute's amount and no more.\nA request that asks more than the bucket holds, and no more than a\nwhole minute's amount, passes a full bucket.",
@@ -1720,9 +1695,20 @@
         "refusal": {
           "description": "How a request over a budget of the limit is answered: the status,\n429 where none is written, and the headers added to the answer.\nThe limits in `enforce` of one admission that state one amount\nanswer alike: a refusal is answered by the amount it names.",
           "$ref": "#/$defs/RefusalSpec"
+        },
+        "shared": {
+          "description": "Share one budget across the admission. By default each tenant has its own budget.",
+          "type": "boolean",
+          "default": false
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "shared",
+          "by"
+        ]
+      }
     },
     "RateLimitBy": {
       "description": "Whose budget a rate limit of an admission is.",
@@ -1738,6 +1724,14 @@
           "const": "admission"
         }
       ]
+    },
+    "RateLimitAmount": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 1
     },
     "AdmissionMode": {
       "description": "How an admission treats a request of a band it may hold, and how one of\nits limits treats a request over its budget.",
@@ -2407,7 +2401,7 @@
           "type": "null"
         },
         "shed_when_all_vetoed": {
-          "description": "Shed with a 503 when every usable worker is vetoed, instead of\nfalling back to the least-vetoed one. The same word decides what a\nsession key does while its own worker is vetoed, where the ring\nalone places the request: under the single plan, in a profile whose\nonly scorer is `consistent-hash` with no `prefix_tokens` and no\n`bounded_load`, picked by `best` with no parameters, under no\nsessions rule or one that delegates. A rule with an in-flight cap\nkeeps the key only under a host that counts the key's requests, as\nthe controller's own service does. A rule with\n`inflight_cap: 65535` has no cap. Set, the key moves on: under a\nsessions rule to its next routable pin, and to the ring's next\nworker where no pin stands or no rule does. Unset, the key stays\non its worker over the veto. Everywhere else a keyed request\nkeeps the veto. The word is the overload veto's alone: a worker\nthe liveness check doubts still takes a request no other worker\ncan, unless it is over its thresholds too.",
+          "description": "Return HTTP 503 when the overload filter excludes every usable worker.\nWith shedding off, the binding steers instead. Under the `single` plan\nover regular workers, `session_key_keeps_overloaded_owner` can then\nkeep a session on its overloaded owner even if another worker is\nfree. If the binding has a sessions rule, it must delegate to the\nring. A routable pin takes precedence. If the rule caps requests in\nflight, the host must count them per key, as the controller does.\nA rule with `inflight_cap: 65535` has no cap. With shedding on, an\noverloaded owner yields to the next routable pin or eligible ring\nmember. This setting affects only the overload veto. A worker the\nliveness check doubts still takes a request no other worker can,\nunless it is overloaded too.",
           "type": "boolean",
           "default": false
         }

@@ -19,7 +19,7 @@ A *soft* filter is skipped when it would remove the last workers.
 <!-- filters: end -->
 
 By default, a decision lifts the overload veto when its filters left no worker and it runs them again.
-It also lifts the veto for a key that a plain hash ring keeps on its worker.
+While the binding steers, `session_key_keeps_overloaded_owner: true` can also lift the veto for a session key.
 [Overload](policy-spec.md#overload) and [a ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) have the rules.
 
 `has-capacity` and the bare `has-room` each read a yes or no that the gateway sets for the worker.
@@ -40,7 +40,7 @@ Every scorer has a `weight`: a number above zero, 1 by default.
 | `kv-pressure` | No worker: it sets the KV pressure limits that `prefix-affinity` and `warmup-slice` read. | `spread`, `ceiling` |
 | `warmup-slice` | Young workers and workers with a thin cache, for a share of the cache misses. | `secs`, `share`, `blocks`, `thin_ratio`, `divert_every`, `miss_share` |
 | `bucket` | At prefill, the worker whose range of prompt sizes includes the prompt; the stage gives each worker a range. | `abs_threshold`, `rel_threshold`, `adjust_interval_s` |
-| `consistent-hash` | The owner of the request's key on a hash ring, then the next workers on the ring. | `prefix_tokens`, `bounded_load.factor`, `bounded_load.abs_margin` |
+| `consistent-hash` | The owner of the request's key on a hash ring, then the next workers on the ring. | `prefix_tokens`, `bounded_load.factor`, `bounded_load.abs_margin`, `session_key_keeps_overloaded_owner` |
 | `resident-work` | The least resident work: the context tokens of a worker's running requests, plus `request_tokens` for each of its requests. | `request_tokens`, required |
 | `least-cost` | The workers within `margin` of the lowest weighted sum of the fields that `terms` names. | `terms`, `margin`, `unreported` |
 <!-- scorers: end -->
@@ -89,7 +89,7 @@ The leader holds the election's *lease* and renews it.
 | `--lease-name` | None | Elects the leader through a Kubernetes `Lease` of this name, in a build with the `kubernetes` feature. |
 | `--lease-namespace` | The Kubernetes client's namespace | The namespace of that `Lease`, in a build with the same feature. |
 | `--advertise-address` | The gateway listener's address, unless that is a wildcard | The address at which gateways and standbys reach this replica. |
-| `--lease-duration-ms` | 3000 | The milliseconds a lease may stay unrenewed before a standby takes it. |
+| `--lease-duration-ms` | 3000 | The milliseconds a lease may stay unrenewed before a standby takes it. One out of sync with its leader waits two renew periods more. |
 | `--lease-renew-deadline-ms` | 2000 | The milliseconds a leader keeps leading after the start of its last renewal. |
 | `--lease-renew-period-ms` | 1000 | The milliseconds between two renewals by the leader, and between two checks by a standby. |
 | `--load-monitor-interval` | 10 | The whole seconds between two polls of a worker's load, 1 at the least. |

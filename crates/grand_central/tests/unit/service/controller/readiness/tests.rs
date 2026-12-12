@@ -70,6 +70,7 @@ fn fenced_written() -> (
         .expect("the default settings are in order");
     let (steps, stepped) = watch::channel(ElectionObservation::default());
     let (writer, lag) = Lag::new(BOUND);
+    writer.of_one_take();
     let (phase, readiness) = detached(elector.fence(), stepped, lag);
     (elector, phase, steps, readiness, writer)
 }
@@ -464,6 +465,7 @@ fn a_standby_under_a_bound_its_clock_cannot_add_stays_ready_with_no_lapse_to_wak
     // The bound of the longest interval a host states: no clock holds a
     // frame's instant plus it.
     let (writer, lag) = Lag::new(Duration::from_secs(u64::MAX));
+    writer.of_one_take();
     writer.follow();
     let (_standing, stepped) = watch::channel(ElectionObservation::default());
     let (phase, readiness) = detached(elector.fence(), stepped, Arc::clone(&lag));
@@ -524,6 +526,7 @@ async fn a_waiter_looks_again_when_a_frame_ends_a_silence_and_when_the_sync_laps
     // The sync lapses by the clock alone, under a bound short enough
     // to wait out: the waiter is at the frame well inside it.
     let (writer, short) = Lag::new(Duration::from_millis(300));
+    writer.of_one_take();
     writer.follow();
     let (_standing, stepped) = watch::channel(ElectionObservation::default());
     let (phase, mut reader) = detached(elector.fence(), stepped, Arc::clone(&short));

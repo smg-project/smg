@@ -192,7 +192,7 @@ fn grand_central_keeps_valid_tenant_policies_for_later_specs() {
         .expect("a valid spec");
     assert_caps(&config, &spec, EXPECTED_CAPS);
     assert_one_warning(&logs, &file);
-    assert!(!logs.contain("every request is in priority band 0"));
+    assert!(!logs.contain("the gateway states band 0 before the spec applies tenant caps"));
 }
 
 #[tokio::test]
@@ -226,7 +226,7 @@ fn class_errors_take_precedence_over_skipped_tenant_policies() {
         let _registry = PolicyRegistry::of_config(&config);
         assert_eq!(logs.contain("queue_timeout_secs must be > 0"), timeout == 0);
         assert_eq!(
-            logs.contain("every request is in priority band 0"),
+            logs.contain("the gateway states band 0 before the spec applies tenant caps"),
             timeout == 0
         );
         assert_eq!(logs.contain("tenant_policies"), timeout > 0);

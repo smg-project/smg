@@ -681,6 +681,7 @@ impl<'a> SelectionInputs<'a> {
             tried: &[],
             hold: None,
             asked_again: false,
+            missed: None,
         }
     }
 }
@@ -951,11 +952,11 @@ impl WorkerSelectionStage {
                 let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
                 let (pair, guard) = loop {
-                    // Made of the request's inputs for each ask, with who
-                    // lends the hold: the stage's future keeps no copy of
-                    // them across a wait.
-                    let placement = PlacementInputs {
-                        hold: self.lends_a_pair_hold().then_some(&hold),
+                    // Borrow the selection's inputs across the wait. Each
+                    // pass builds its own view with the same hold.
+                    let lent = self.lends_a_pair_hold().then_some(&hold);
+                    let placement = || PlacementInputs {
+                        hold: lent,
                         ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
                     };
                     let admitted = self
@@ -1029,15 +1030,13 @@ impl WorkerSelectionStage {
                 // for its turn here as the pair mode's does, and is asked
                 // again with its ticket. An admission of an `epd` binding
                 // holds a request the same way, with an item or with none.
-                // Each ask reads the request, its key and who lends
-                // the hold anew: the stage's future keeps none of them
-                // across a wait.
                 let accepts_refs = |worker: &dyn Worker| inputs.media.accepts_refs(worker);
                 let mut hold = placement::RequestHold::default();
                 let ((encode_assignments, prefill, decode, runtime_type), guard) = loop {
                     let request: &RequestContext = ctx;
-                    let placement = PlacementInputs {
-                        hold: self.lends_a_pair_hold().then_some(&hold),
+                    let lent = self.lends_a_pair_hold().then_some(&hold);
+                    let placement = || PlacementInputs {
+                        hold: lent,
                         ..inputs.placement(inputs.media_refs.then_some(&accepts_refs))
                     };
                     let admitting = self.admit_selection_within_budget(
@@ -1276,6 +1275,7 @@ impl WorkerSelectionStage {
                             tried: &ctx.tried,
                             hold: None,
                             asked_again: false,
+                            missed: None,
                         };
                         let ask = asking.ask(
                             &self.worker_registry,
@@ -1371,6 +1371,7 @@ impl WorkerSelectionStage {
                     tried: &ctx.tried,
                     hold: None,
                     asked_again: false,
+                    missed: None,
                 };
                 // What the attempt before stated to Grand Central of its
                 // body, as its decode's answer kept it. The body dropped at
@@ -1394,7 +1395,7 @@ impl WorkerSelectionStage {
                 let (pair, guard) = self
                     .admit_pd_pair(
                         model_id,
-                        inputs,
+                        || inputs,
                         ctx.sticky_key.as_deref(),
                         wire,
                         media,
@@ -1643,6 +1644,7 @@ impl WorkerSelectionStage {
             tried: request.tried,
             hold: None,
             asked_again: false,
+            missed: None,
         };
         let answer = call(placement::DecodeCall {
             registry: &self.worker_registry,
@@ -1732,10 +1734,10 @@ impl WorkerSelectionStage {
         clippy::too_many_arguments,
         reason = "the pair selection's own arguments, and a retry's call"
     )]
-    async fn admit_pd_pair(
+    async fn admit_pd_pair<'a>(
         &self,
         model_id: &str,
-        inputs: PlacementInputs<'_>,
+        inputs: impl Fn() -> PlacementInputs<'a> + Send + Sync,
         sticky_key: Option<&str>,
         wire: Option<WireConstraint>,
         media: MediaDemands,
@@ -1746,30 +1748,27 @@ impl WorkerSelectionStage {
         // Who decides is read ahead of the admission and held to its end:
         // an answer borrows its asking.
         let decider = self.pair_decider();
+        let mut ran = placement::Runs::default();
         let asked = if let Some(placement::Decider::Controller(asking)) = &decider {
             let stated = demand.stated(restated);
-            match self.ask_pd_pair(asking, model_id, inputs, wire, stated) {
+            match self.ask_pd_pair(asking, model_id, inputs().at_ask(&ran), wire, stated) {
                 Some(ask) => Some((ask.await, stated)),
                 None => None,
             }
         } else {
             None
         };
-        // The selection borrows what this admission holds, as it did before
-        // it took a call, and takes the call itself by value: a first
-        // selection's is one reference.
+        // Keep one copy of the inputs across the wait for a slot.
         let (stage, model, inputs, wire, demand) = (self, &model_id, &inputs, &wire, &demand);
-        // The admission's first pass places the answer, where a controller
-        // gave one. A pair that waits for a slot is the gateway's own: every
-        // later pass runs the selection as it stood, and says that it asks
-        // the engine again.
-        let (mut held, mut ran) = (asked, false);
+        // Only the first pass can use the controller's answer. At the
+        // queue head the gateway selects again under the first miss.
+        let mut held = asked;
         let admitted = acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
             |(prefill, _, _): &PlacedPdPair| prefill,
             move |capacity| {
-                let inputs = inputs.at_run(&mut ran);
+                let inputs = inputs().at_run(&mut ran);
                 match held.take() {
                     Some((answer, stated)) => stage.placed_pd_pair_asked(
                         model, inputs, *wire, capacity, *demand, stated, answer,
@@ -1779,19 +1778,17 @@ impl WorkerSelectionStage {
                     }),
                 }
             },
-            // The prefill's worker goes on behind its load, and what its
-            // answer owes its send goes with that load. The dispatch makes
-            // the decode's guard from its answer.
+            // The count follows the prefill's load until dispatch.
             |(prefill, decode, runtime)| {
-                let (prefill, unsent) = prefill.unsent();
-                ((prefill, decode, runtime), unsent)
+                let (prefill, unsent, count) = prefill.unsent();
+                ((prefill, decode, runtime), unsent, count)
             },
         )
         .await;
         admitted.map_err(|error| {
             // A pair an admission holds is judged by nobody here: its
             // route reads the hold, and sends no word of this answer.
-            if inputs.hold.is_some_and(placement::RequestHold::waits) {
+            if inputs().hold.is_some_and(placement::RequestHold::waits) {
                 return placement::decision_failed(model_id);
             }
             Self::acquire_failure(model_id, error, |failure| {
@@ -1891,10 +1888,10 @@ impl WorkerSelectionStage {
     /// a classic pair does at the pair stage ([`Self::pair_decider`]). A
     /// classic request pinned to a wire reads the cell and nothing more of
     /// who decides.
-    async fn admit_encode_prefill_decode_workers(
+    async fn admit_encode_prefill_decode_workers<'a>(
         &self,
         model_id: &str,
-        inputs: PlacementInputs<'_>,
+        inputs: impl Fn() -> PlacementInputs<'a> + Send + Sync,
         sticky_key: Option<&str>,
         encode_item_hashes: &[Vec<u8>],
         demand: EpdDemands,
@@ -1904,29 +1901,25 @@ impl WorkerSelectionStage {
         // the ask borrows it.
         let decider;
         let mut answer = None;
+        // The ask and each pass through admission share the first miss.
+        let mut ran = placement::Runs::default();
         let own = placement::OwnPlacer(self.policy_registry.engine());
         if demand.wire.is_none() || own.0.is_some() {
             decider = own.decider(&self.policy_registry);
             if let placement::Decider::Controller(asking) = &decider {
+                let asked = inputs().at_ask(&ran);
                 let ask = if encode_item_hashes.is_empty() {
-                    self.ask_pd_pair(asking, model_id, inputs, demand.wire, stated().stated)
+                    let stated = stated().stated;
+                    self.ask_pd_pair(asking, model_id, asked, demand.wire, stated)
                 } else {
-                    self.ask_encode(
-                        asking,
-                        model_id,
-                        inputs,
-                        encode_item_hashes,
-                        demand,
-                        stated(),
-                    )
+                    let items = encode_item_hashes;
+                    self.ask_encode(asking, model_id, asked, items, demand, stated())
                 };
                 if let Some(ask) = ask {
                     answer = Some(ask.await);
                 }
             }
         }
-        // A selection made again behind a wait for a slot says so.
-        let mut ran = false;
         acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
@@ -1934,7 +1927,7 @@ impl WorkerSelectionStage {
             |capacity| {
                 self.placed_encode_prefill_decode_workers(
                     model_id,
-                    inputs.at_run(&mut ran),
+                    inputs().at_run(&mut ran),
                     encode_item_hashes,
                     demand,
                     capacity,
@@ -1942,12 +1935,9 @@ impl WorkerSelectionStage {
                     answer.take(),
                 )
             },
-            // As for a PD pair: what the prefill's answer owes its send goes
-            // with its load, and the dispatch makes the decode's guard from
-            // its answer.
             |(assignments, prefill, decode, runtime)| {
-                let (prefill, unsent) = prefill.unsent();
-                ((assignments, prefill, decode, runtime), unsent)
+                let (prefill, unsent, count) = prefill.unsent();
+                ((assignments, prefill, decode, runtime), unsent, count)
             },
         )
         .await
@@ -3462,6 +3452,7 @@ impl WorkerSelectionStage {
                 tried,
                 hold,
                 asked_again: false,
+                missed: None,
             },
             stated,
             answer,
@@ -4059,6 +4050,13 @@ impl WorkerSelectionStage {
         answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+        // A retry carries the first miss to the send. A pair selected
+        // only to diagnose an encoder failure never reaches that send.
+        let local = OnceLock::new();
+        let inputs = PlacementInputs {
+            missed: Some(inputs.missed.unwrap_or(&local)),
+            ..inputs
+        };
         // The three rules of this route the engine's encode pass does not
         // hold a pair to, in the request's filter's place.
         let serving = snapshot.pool(RoutingPool::GrpcEncode);
@@ -5239,7 +5237,7 @@ impl SelectionBench {
         };
         let admitted = self.stage.admit_encode_prefill_decode_workers(
             &self.model,
-            PlacementInputs::default(),
+            PlacementInputs::default,
             None,
             items,
             demand,
@@ -5282,6 +5280,7 @@ mod encode_callers;
 
 #[cfg(test)]
 mod tests {
+    mod counted_at_send;
     mod hints;
     mod lora;
     mod partition;
@@ -5464,7 +5463,7 @@ mod tests {
         let ((prefill, selected_decode, _), guard) = stage
             .admit_pd_pair(
                 model_id,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 None,
                 MediaDemands::NONE,
@@ -5526,7 +5525,7 @@ mod tests {
                 stage
                     .admit_pd_pair(
                         model_id,
-                        inputs,
+                        || inputs,
                         None,
                         None,
                         MediaDemands::NONE,
@@ -5593,7 +5592,7 @@ mod tests {
         let response = stage
             .admit_pd_pair(
                 model_id,
-                inputs,
+                || inputs,
                 None,
                 None,
                 MediaDemands::NONE,
@@ -10663,7 +10662,7 @@ mod tests {
         let ((encoders, prefill, decode, _), _ahead) = stage
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &item,
                 demand(true),
@@ -10789,7 +10788,7 @@ mod tests {
         let refusal = stage
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &[vec![1]],
                 demand,
@@ -10953,7 +10952,7 @@ mod tests {
         let refusal = stage
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &[vec![1]],
                 demand(true),
@@ -11080,7 +11079,7 @@ mod tests {
         let refusal = stage
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &[vec![1]],
                 demand(true),
@@ -11188,7 +11187,7 @@ mod tests {
             let refusal = alone
                 .admit_encode_prefill_decode_workers(
                     model,
-                    PlacementInputs::default(),
+                    PlacementInputs::default,
                     None,
                     &[vec![1]],
                     demand,
@@ -11518,7 +11517,7 @@ mod tests {
             let refusal = stage
                 .admit_encode_prefill_decode_workers(
                     model,
-                    inputs,
+                    || inputs,
                     None,
                     &[vec![1]],
                     one_image(false),
@@ -11719,7 +11718,7 @@ mod tests {
                 let refusal = stage
                     .admit_encode_prefill_decode_workers(
                         model,
-                        inputs,
+                        || inputs,
                         None,
                         &[vec![1]],
                         asks(),
@@ -11928,7 +11927,7 @@ mod tests {
         let refusal = stage(false)
             .admit_encode_prefill_decode_workers(
                 model,
-                inputs,
+                || inputs,
                 None,
                 &[vec![1]],
                 one_image(false),
@@ -12043,7 +12042,7 @@ mod tests {
             let refusal = stage
                 .admit_encode_prefill_decode_workers(
                     model,
-                    PlacementInputs::default(),
+                    PlacementInputs::default,
                     None,
                     items,
                     demand(true),
@@ -12597,7 +12596,7 @@ mod tests {
         let refusal = stage(true, false)
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &[vec![1]],
                 one_image(false),
@@ -12850,7 +12849,7 @@ mod tests {
             let refusal = doubted_pair_stage(model, engine, false)
                 .admit_encode_prefill_decode_workers(
                     model,
-                    PlacementInputs::default(),
+                    PlacementInputs::default,
                     None,
                     &[vec![1]],
                     image_for_a_seeing_decode(),
@@ -12906,7 +12905,7 @@ mod tests {
         let refusal = stage
             .admit_encode_prefill_decode_workers(
                 model,
-                PlacementInputs::default(),
+                PlacementInputs::default,
                 None,
                 &[vec![1]],
                 image_for_a_seeing_decode(),
@@ -13064,7 +13063,7 @@ mod tests {
                 let refusal = stage(engine)
                     .admit_encode_prefill_decode_workers(
                         model,
-                        inputs,
+                        || inputs,
                         None,
                         &[vec![1]],
                         image_reference(true),
@@ -13238,7 +13237,7 @@ mod tests {
                     let admitted = stage
                         .admit_encode_prefill_decode_workers(
                             model,
-                            PlacementInputs::default(),
+                            PlacementInputs::default,
                             None,
                             &[vec![1]],
                             demand,
@@ -14778,7 +14777,7 @@ mod tests {
                 let admitted = stage
                     .admit_encode_prefill_decode_workers(
                         model,
-                        PlacementInputs::default(),
+                        PlacementInputs::default,
                         None,
                         &[vec![item]],
                         demand,
@@ -14879,7 +14878,7 @@ mod tests {
                 let refusal = stage
                     .admit_encode_prefill_decode_workers(
                         model,
-                        PlacementInputs::default(),
+                        PlacementInputs::default,
                         None,
                         &[vec![1]],
                         demand,
@@ -21575,8 +21574,8 @@ mod tests {
             Some("key"),
             |pair: &PlacedPair| &pair.prefill,
             |pair: PlacedPair| {
-                let (prefill, unsent) = pair.prefill.unsent();
-                ((prefill, pair.decode), unsent)
+                let (prefill, unsent, count) = pair.prefill.unsent();
+                ((prefill, pair.decode), unsent, count)
             },
         );
         let workers = WorkerSelection::Disaggregated {

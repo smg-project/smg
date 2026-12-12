@@ -1,6 +1,5 @@
-//! The cases of an admission's load limits: each load limit's use and ceiling
-//! as the four events restate them, the latch, the judge of a request of a
-//! held band, and the counts.
+//! Admission load limits, covering use and ceiling after each of the four
+//! events, the latch, judgments for held bands and the counts.
 
 use std::{
     cell::RefCell,
@@ -42,6 +41,7 @@ mod follows;
 mod limited;
 pub(super) mod look;
 mod measure;
+mod ranks;
 mod reserved;
 mod shared;
 mod signals;

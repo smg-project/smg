@@ -41,15 +41,21 @@ use ndarray::{self, Array3};
 use serde_json::Value;
 
 use super::qwen_vl_base::pixel_norm;
-use crate::vision::{
-    preprocessor_config::PreProcessorConfig,
-    processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
-    scratch,
-    transforms::{
-        buffer_over_decoder_limit, center_crop, crop_rgb, expand_to_square, extend_planes_by_table,
-        mean_to_rgb, paste_rgb, pil_to_filter, resize, resize_bicubic_torch_aa,
-        resize_bicubic_torch_aa_cropped, resize_bicubic_torch_aa_squared, rgb_bytes, stack_batch,
-        to_tensor_by_table, TransformError, RGB_PIXEL_BYTES, TENSOR_PIXEL_BYTES,
+use crate::{
+    buffer_pool,
+    encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
+    pixel_convert::WireWriter,
+    vision::{
+        preprocessor_config::PreProcessorConfig,
+        processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
+        scratch,
+        transforms::{
+            buffer_over_decoder_limit, center_crop, crop_rgb, expand_to_square,
+            extend_planes_by_table, mean_to_rgb, paste_rgb, pil_to_filter, resize,
+            resize_bicubic_torch_aa, resize_bicubic_torch_aa_cropped,
+            resize_bicubic_torch_aa_squared, rgb_bytes, stack_batch, to_tensor_by_table,
+            TransformError, RGB_PIXEL_BYTES, TENSOR_PIXEL_BYTES,
+        },
     },
 };
 
@@ -109,13 +115,19 @@ struct LlavaTransforms {
     center_crop: Option<(u32, u32)>,
     do_resize: bool,
     do_center_crop: bool,
-    /// The `f32` each byte maps to, per channel: the reference's rescale and
-    /// normalize in its own order and rounding (`pixel_norm`), built once.
+    /// The reference's rescale and normalize in its own order and rounding
+    /// (`pixel_norm`): what a wire is described by. Its channel block
+    /// describes no layout here; a wire sets its own.
+    norm: PixelNorm,
+    /// The `f32` each byte maps to, per channel: `norm`'s table, built once.
     table: [[f32; 256]; 3],
 }
 
 impl LlavaTransforms {
     fn new(config: &PreProcessorConfig) -> Self {
+        // The table is the norm's values; the channel block describes a patch
+        // layout and does not enter it.
+        let norm = pixel_norm(config, CLIP_MEAN, CLIP_STD, 1);
         Self {
             mean: config.get_image_mean(),
             // The reference's processors default to bicubic when the config
@@ -127,9 +139,8 @@ impl LlavaTransforms {
             center_crop: center_crop_sides(config),
             do_resize: config.do_resize.unwrap_or(true),
             do_center_crop: config.do_center_crop.unwrap_or(true),
-            // Only the table is read here; the channel block describes a
-            // patch layout and does not enter it.
-            table: pixel_norm(config, CLIP_MEAN, CLIP_STD, 1).table_f32(),
+            norm,
+            table: norm.table_f32(),
         }
     }
 }
@@ -633,7 +644,9 @@ impl LlavaNextProcessor {
     }
 
     /// Refuse a size of zero the token count, the anyres grid or the sample
-    /// crops divide by.
+    /// crops divide by, a resize target of zero (every sample would be the
+    /// crop's fill alone), and a sample whose float tensor has more bytes
+    /// than `usize` holds.
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
         self.base.validate()?;
         let crop = self.sample_crop();
@@ -641,8 +654,22 @@ impl LlavaNextProcessor {
             "image_size"
         } else if crop.0 == 0 || crop.1 == 0 {
             "crop_size (or size, when it is absent)"
+        } else if self.base.target_side() == 0 {
+            "size"
         } else {
-            return Ok(());
+            // Every patch of a batch has the sample's size (a patch of another
+            // shape is refused), so a batch's size can then overflow only
+            // through its patch count, which `batch_len` checks.
+            let (height, width) = self.sample_size();
+            let bytes = [3, height as usize, width as usize, size_of::<f32>()]
+                .iter()
+                .try_fold(1_usize, |n, &d| n.checked_mul(d));
+            return match bytes {
+                Some(_) => Ok(()),
+                None => Err(TransformError::ShapeError(format!(
+                    "LLaVA-NeXT sample of {height}x{width} has more bytes than usize holds"
+                ))),
+            };
         };
         Err(TransformError::ShapeError(format!(
             "LLaVA-NeXT {zero} must be positive"
@@ -789,24 +816,12 @@ impl LlavaNextProcessor {
             resized
         }
     }
-}
-
-impl VisionPreProcessor for LlavaNextProcessor {
-    fn default_mean(&self) -> [f64; 3] {
-        CLIP_MEAN
-    }
-
-    fn default_std(&self) -> [f64; 3] {
-        CLIP_STD
-    }
-
-    fn preprocess(
-        &self,
-        images: &[&DynamicImage],
-    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+    /// Every image's samples, token count and size: what both forms of the
+    /// encoder input are written from.
+    fn samples(&self, images: &[&DynamicImage]) -> Result<NextSamples, TransformError> {
         TransformError::if_empty(images)?;
 
-        let mut samples_per_image: Vec<Vec<DynamicImage>> = Vec::with_capacity(images.len());
+        let mut per_image: Vec<Vec<DynamicImage>> = Vec::with_capacity(images.len());
         let mut feature_token_counts = Vec::with_capacity(images.len());
         let mut item_sizes = Vec::with_capacity(images.len());
 
@@ -827,33 +842,107 @@ impl VisionPreProcessor for LlavaNextProcessor {
             let mut samples = vec![image_original_resize];
             samples.extend(self.divide_to_samples(&image_padded, sample_side));
 
-            samples_per_image.push(samples);
+            per_image.push(samples);
 
             feature_token_counts.push(self.calculate_num_tokens(original_size.0, original_size.1)?);
         }
+        Ok(NextSamples {
+            per_image,
+            feature_token_counts,
+            item_sizes,
+        })
+    }
+}
+
+/// A LLaVA-NeXT batch before its encoder input is written, one entry an
+/// image in each list.
+struct NextSamples {
+    /// The image's samples: the whole image resized, then the crops of its
+    /// padded best resolution.
+    per_image: Vec<Vec<DynamicImage>>,
+    feature_token_counts: Vec<usize>,
+    /// The image's own width and height.
+    item_sizes: Vec<(u32, u32)>,
+}
+
+/// A LLaVA-NeXT batch's outputs around its encoder input: the token counts,
+/// the sizes, and the `image_sizes` tensor as `[num_images, 2]` in (height,
+/// width) order, matching the HF LlavaNextImageProcessor output format the
+/// engine expects.
+fn with_image_sizes(
+    encoder_input: EncoderInput,
+    feature_token_counts: Vec<usize>,
+    item_sizes: Vec<(u32, u32)>,
+) -> PreprocessedEncoderInputs {
+    let num_images = item_sizes.len();
+    let image_sizes_flat: Vec<i64> = item_sizes
+        .iter()
+        .flat_map(|&(w, h)| [h as i64, w as i64])
+        .collect();
+    let mut result =
+        PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, item_sizes);
+    result.model_specific.insert(
+        "image_sizes".to_string(),
+        ModelSpecificValue::int_2d(image_sizes_flat, num_images, 2),
+    );
+    result
+}
+
+impl VisionPreProcessor for LlavaNextProcessor {
+    fn default_mean(&self) -> [f64; 3] {
+        CLIP_MEAN
+    }
+
+    fn default_std(&self) -> [f64; 3] {
+        CLIP_STD
+    }
+
+    fn preprocess(
+        &self,
+        images: &[&DynamicImage],
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        let samples = self.samples(images)?;
 
         // Build 5D encoder_input [num_images, max_patches, C, H, W] matching the
         // HF LlavaNextImageProcessor output the engine expects with Batched layout.
-        let num_images = images.len();
         let table = &self.base.transforms.table;
-        let encoder_input = batch_patches(&samples_per_image, table, |sample| {
+        let encoder_input = batch_patches(&samples.per_image, table, |sample| {
             self.patch_pixels(sample)
         })?;
+        Ok(with_image_sizes(
+            encoder_input.into(),
+            samples.feature_token_counts,
+            samples.item_sizes,
+        ))
+    }
 
-        // Build model-specific image_sizes tensor as [num_images, 2] in (height, width) order
-        // to match the HF LlavaNextImageProcessor output format the engine expects.
-        let image_sizes_flat: Vec<i64> = item_sizes
-            .iter()
-            .flat_map(|&(w, h)| [h as i64, w as i64])
-            .collect();
-
-        let mut result =
-            PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, item_sizes);
-        result.model_specific.insert(
-            "image_sizes".to_string(),
-            ModelSpecificValue::int_2d(image_sizes_flat, num_images, 2),
-        );
-        Ok(result)
+    /// The batch written once in `dtype` through the crate's writer over the
+    /// processor's table, the one the float path reads: every word is the
+    /// float path's value narrowed, or its four bytes in `float32`, and no
+    /// float tensor is made. `None` for `uint8` (the processor emits floats).
+    fn preprocess_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        let transforms = &self.base.transforms;
+        let writer = WireWriter::of_table(&transforms.table, dtype)?;
+        Some(self.samples(images).and_then(|samples| {
+            let (wire, shape) = batch_patches_into_wire(&samples.per_image, &writer, |sample| {
+                self.patch_pixels(sample)
+            })?;
+            let norm = PixelNorm {
+                channel_block: shape[3] * shape[4],
+                ..transforms.norm
+            };
+            let encoder_input = EncoderInput::wire(wire, dtype, shape.to_vec(), norm)
+                .map_err(TransformError::ShapeError)?;
+            Ok(with_image_sizes(
+                encoder_input,
+                samples.feature_token_counts,
+                samples.item_sizes,
+            ))
+        }))
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
@@ -1130,10 +1219,15 @@ fn batch_patches<'a>(
     let Some((w, h)) = first.as_ref().map(|patch| patch.dimensions()) else {
         return Err(TransformError::EmptyBatch);
     };
+    let shape = [num_images, max_patches, 3, h as usize, w as usize];
+    let len = batch_len(&shape, 1)?;
+    // A factor of `len`, which fits: both counts are at least one.
     let patch_len = 3 * h as usize * w as usize;
     // From the float pool: the batch is sent from another thread than this
     // one, and its storage comes round by the pool's shelf.
-    let mut data = scratch::take_f32_cap(num_images * max_patches * patch_len);
+    let mut data = scratch::try_take_f32_cap(len).map_err(|error| {
+        TransformError::ReserveRefused(format!("cannot reserve LLaVA-NeXT patch output: {error}"))
+    })?;
     for samples in samples_per_image {
         for sample in samples {
             // The first patch's pixels are the ones its shape was read from.
@@ -1150,7 +1244,6 @@ fn batch_patches<'a>(
         }
         data.resize(data.len() + (max_patches - samples.len()) * patch_len, 0.0);
     }
-    let shape = (num_images, max_patches, 3, h as usize, w as usize);
     #[expect(
         clippy::expect_used,
         reason = "data holds num_images * max_patches * 3 * h * w elements by construction"
@@ -1160,15 +1253,76 @@ fn batch_patches<'a>(
     Ok(tensor)
 }
 
+/// [`batch_patches`] written once through `writer` in its dtype: every
+/// patch's three planes straight into a pooled wire, the missing patches of
+/// an image as the zero words of the float path's zero padding. Its shape is
+/// `[num_images, max_patches, 3, h, w]`; a patch of another shape than the
+/// first is refused as there.
+fn batch_patches_into_wire<'a>(
+    samples_per_image: &'a [Vec<DynamicImage>],
+    writer: &WireWriter,
+    mut pixels: impl FnMut(&'a DynamicImage) -> Cow<'a, DynamicImage>,
+) -> Result<(Vec<u8>, [usize; 5]), TransformError> {
+    let num_images = samples_per_image.len();
+    let max_patches = samples_per_image.iter().map(Vec::len).max().unwrap_or(0);
+    let mut first = samples_per_image.iter().flatten().next().map(&mut pixels);
+    let Some((w, h)) = first.as_ref().map(|patch| patch.dimensions()) else {
+        return Err(TransformError::EmptyBatch);
+    };
+    let shape = [num_images, max_patches, 3, h as usize, w as usize];
+    let len = batch_len(&shape, writer.element_size())?;
+    // A factor of `len`, which fits: both counts are at least one.
+    let plane_bytes = h as usize * w as usize * writer.element_size();
+    // A pooled buffer: its bytes are a previous request's until the planes
+    // and the padding are written, and the two cover it.
+    let mut wire = buffer_pool::try_take(len).map_err(|error| {
+        TransformError::ReserveRefused(format!("cannot reserve LLaVA-NeXT patch output: {error}"))
+    })?;
+    let mut planes = wire.chunks_exact_mut(plane_bytes.max(1));
+    for samples in samples_per_image {
+        for sample in samples {
+            let patch = first.take().unwrap_or_else(|| pixels(sample));
+            let (patch_w, patch_h) = patch.dimensions();
+            if (patch_w, patch_h) != (w, h) {
+                return Err(TransformError::InvalidShape {
+                    expected: format!("[3, {h}, {w}]"),
+                    actual: vec![3, patch_h as usize, patch_w as usize],
+                });
+            }
+            let (_, _, raw) = rgb_bytes(&patch);
+            let (rgb, _) = raw.as_chunks::<3>();
+            for (channel, plane) in planes.by_ref().take(3).enumerate() {
+                writer.write_channel(plane, rgb, channel);
+            }
+        }
+        for plane in planes.by_ref().take(3 * (max_patches - samples.len())) {
+            plane.fill(0);
+        }
+    }
+    Ok((wire, shape))
+}
+
+/// The length of a batch buffer of `shape`'s elements, `element_size` units
+/// each: the float tensor in elements (`1`), the wire in bytes. The reserve's
+/// refusal when `usize` cannot count it: a wrapped length would reserve less
+/// than the patches written.
+fn batch_len(shape: &[usize; 5], element_size: usize) -> Result<usize, TransformError> {
+    shape
+        .iter()
+        .try_fold(element_size, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| {
+            TransformError::ReserveRefused(format!(
+                "cannot reserve LLaVA-NeXT patch output: {shape:?} overflows usize"
+            ))
+        })
+}
+
 #[cfg(test)]
 mod tests {
-    use image::{Rgb, RgbImage};
+    use image::{GrayImage, Rgb, RgbImage};
 
     use super::*;
-    use crate::{
-        encoder_inputs::EncoderDtype,
-        test_support::{create_test_image, gradient_rgb, hex, lcg_rgb_image},
-    };
+    use crate::test_support::{create_test_image, gradient_rgb, hex, lcg_bytes, lcg_rgb_image};
 
     #[test]
     fn test_llava_processor_default() {
@@ -1750,6 +1904,220 @@ mod tests {
             }
         }
         assert_eq!(tensor.as_slice().unwrap(), expected.as_slice().unwrap());
+    }
+
+    /// Writes `batch` in one pass through LLaVA-NeXT's `preprocess_wire` and
+    /// in two through `preprocess` and the write, in every float dtype, and
+    /// holds the two to the same bytes and the same outputs around them.
+    fn assert_the_next_wire_is_the_written_tensor(
+        processor: &LlavaNextProcessor,
+        batch: &[&DynamicImage],
+        case: &str,
+    ) {
+        let two_pass = processor.preprocess(batch).unwrap();
+        assert!(
+            matches!(two_pass.encoder_input, EncoderInput::F32(_)),
+            "{case}"
+        );
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let one_pass = processor
+                .preprocess_wire(batch, dtype)
+                .expect("a float dtype is written in one pass")
+                .unwrap();
+            assert!(
+                matches!(&one_pass.encoder_input, EncoderInput::Wire { dtype: own, .. } if *own == dtype),
+                "{case} {dtype}: no wire of its dtype"
+            );
+            assert_eq!(
+                one_pass.encoder_input.shape(),
+                two_pass.encoder_input.shape(),
+                "{case} {dtype}"
+            );
+            assert_eq!(
+                one_pass.feature_token_counts, two_pass.feature_token_counts,
+                "{case} {dtype}"
+            );
+            assert_eq!(one_pass.item_sizes, two_pass.item_sizes, "{case} {dtype}");
+            assert_eq!(
+                one_pass.model_specific.len(),
+                two_pass.model_specific.len(),
+                "{case} {dtype}"
+            );
+            for (key, value) in &two_pass.model_specific {
+                assert_eq!(
+                    format!("{:?}", one_pass.model_specific[key]),
+                    format!("{value:?}"),
+                    "{case} {dtype} {key}"
+                );
+            }
+            let expected = two_pass.encoder_input.write_as(dtype);
+            assert!(!expected.is_empty(), "{case} {dtype}");
+            let wire = one_pass.encoder_input.into_bytes_as(dtype).unwrap();
+            assert!(
+                wire == expected,
+                "{case} {dtype}: the one-pass wire differs from the written tensor"
+            );
+        }
+    }
+
+    /// LLaVA-NeXT's one-pass wire against the float path written out, byte
+    /// for byte, in `bfloat16`, `float16` and `float32`: odd sizes, a thin and
+    /// a tall image, one at the sample size, a gray and a translucent image, a
+    /// batch whose images cut different patch counts (the zero padding), the
+    /// reference config, a crop that is no square, and the config's own mean,
+    /// std and flags.
+    #[test]
+    fn the_llava_next_one_pass_wire_is_the_float_tensor_written_in_every_dtype() {
+        let gray =
+            DynamicImage::ImageLuma8(GrayImage::from_raw(99, 101, lcg_bytes(99 * 101, 7)).unwrap());
+        let translucent = DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(121, 90, lcg_bytes(121 * 90 * 4, 8)).unwrap(),
+        );
+        let odd = lcg_rgb_image(333, 197, 1);
+        let thin = lcg_rgb_image(1001, 77, 2);
+        let tall = lcg_rgb_image(77, 1001, 3);
+        let exact = lcg_rgb_image(336, 336, 4);
+        let wide = lcg_rgb_image(1000, 400, 5);
+        let square = lcg_rgb_image(700, 700, 6);
+
+        let default = LlavaNextProcessor::new();
+        let patches =
+            |image: &DynamicImage| default.preprocess(&[image]).unwrap().encoder_input.shape()[1];
+        assert!(
+            patches(&wide) < patches(&square),
+            "the batch below pads its first image"
+        );
+        for (case, batch) in [
+            ("333x197", vec![&odd]),
+            ("1001x77", vec![&thin]),
+            ("77x1001", vec![&tall]),
+            ("336x336", vec![&exact]),
+            ("gray 99x101", vec![&gray]),
+            ("rgba 121x90", vec![&translucent]),
+            ("a batch of two patch counts", vec![&wide, &square]),
+        ] {
+            assert_the_next_wire_is_the_written_tensor(&default, &batch, case);
+        }
+
+        let reference = LlavaNextProcessor::new().with_preprocessor_config(&reference_config());
+        assert_the_next_wire_is_the_written_tensor(
+            &reference,
+            &[&odd, &square],
+            "reference config",
+        );
+        assert_the_next_wire_is_the_written_tensor(
+            &anyres_with_crop(224, 300),
+            &[&odd],
+            "crop 224x300",
+        );
+        let own_norm = LlavaNextProcessor::new().with_preprocessor_config(&PreProcessorConfig {
+            image_mean: Some(vec![0.25, 0.5, 0.75]),
+            image_std: Some(vec![0.125, 0.25, 0.375]),
+            ..reference_config()
+        });
+        assert_the_next_wire_is_the_written_tensor(&own_norm, &[&odd], "own mean and std");
+        let raw = LlavaNextProcessor::new().with_preprocessor_config(&PreProcessorConfig {
+            do_rescale: Some(false),
+            do_normalize: Some(false),
+            ..reference_config()
+        });
+        assert_the_next_wire_is_the_written_tensor(&raw, &[&odd], "no rescale or normalize");
+    }
+
+    #[test]
+    fn the_llava_next_one_pass_wire_refuses_what_the_float_path_refuses_and_leaves_uint8_alone() {
+        let processor = LlavaNextProcessor::new();
+        let samples = vec![vec![
+            DynamicImage::ImageRgb8(gradient(336, 336, 3)),
+            DynamicImage::ImageRgb8(gradient(1, 336, 5)),
+        ]];
+        let writer = WireWriter::of_table(&processor.base.transforms.table, EncoderDtype::BFloat16)
+            .expect("bfloat16 has a writer");
+        assert!(matches!(
+            batch_patches_into_wire(&samples, &writer, Cow::Borrowed),
+            Err(TransformError::InvalidShape { .. })
+        ));
+        assert!(matches!(
+            processor.preprocess_wire(&[], EncoderDtype::Float32),
+            Some(Err(TransformError::EmptyBatch))
+        ));
+        let image = lcg_rgb_image(64, 48, 9);
+        assert!(processor
+            .preprocess_wire(&[&image], EncoderDtype::Uint8)
+            .is_none());
+    }
+
+    /// A `size` of zero is refused when the processor is made, beside a
+    /// `crop_size` that is positive as well as without one; the reference
+    /// config is taken.
+    #[test]
+    fn a_llava_next_resize_target_of_zero_is_refused() {
+        let refusal = |json: &str| {
+            let config = PreProcessorConfig::from_json(json).unwrap();
+            LlavaNextProcessor::new()
+                .with_preprocessor_config(&config)
+                .validate()
+                .map_err(|error| error.to_string())
+        };
+        let beside_a_crop = refusal(
+            r#"{"size": {"shortest_edge": 0}, "crop_size": {"height": 336, "width": 336}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            beside_a_crop.contains("LLaVA-NeXT size must be positive"),
+            "{beside_a_crop}"
+        );
+        let no_crop = refusal(r#"{"size": {"shortest_edge": 0}}"#).unwrap_err();
+        assert!(no_crop.contains("must be positive"), "{no_crop}");
+        assert!(LlavaNextProcessor::new()
+            .with_preprocessor_config(&reference_config())
+            .validate()
+            .is_ok());
+    }
+
+    /// A sample whose float tensor has more bytes than `usize` holds is
+    /// refused when the processor is made. `batch_len`, which sizes the float
+    /// tensor and the wire, refuses a batch whose elements fit `usize` while
+    /// its bytes in two- or four-byte words do not, and one whose elements do
+    /// not fit through its image count or its patch count; it counts the
+    /// largest batch of 336x336 patches whose `float32` bytes fit. The test
+    /// holds that length alone: it cannot see a path that sizes its buffer
+    /// some other way.
+    #[test]
+    fn the_batch_length_refuses_a_size_that_overflows() {
+        let crop =
+            |side| LlavaNextProcessor::new().with_preprocessor_config(&crop_config(side, side));
+        assert!(crop(336).validate().is_ok());
+        let refusal = crop(u32::MAX).validate().unwrap_err().to_string();
+        assert!(refusal.contains("more bytes than usize holds"), "{refusal}");
+
+        let patch = 3 * 336 * 336;
+        let refused = |result: Result<usize, TransformError>| {
+            matches!(
+                result,
+                Err(TransformError::ReserveRefused(reason)) if reason.contains("overflows usize")
+            )
+        };
+        // Elements that fit `usize`, and two bytes each that do not.
+        let images = usize::MAX / (patch * 2) + 1;
+        let shape = [images, 1, 3, 336, 336];
+        assert_eq!(batch_len(&shape, 1).ok(), Some(images * patch));
+        for element_size in [2, 4] {
+            assert!(refused(batch_len(&shape, element_size)), "{element_size}");
+        }
+        // Elements that do not fit, by the images and by the patches.
+        let over = usize::MAX / patch + 1;
+        assert!(refused(batch_len(&[over, 1, 3, 336, 336], 1)));
+        assert!(refused(batch_len(&[1, over, 3, 336, 336], 1)));
+        let most = usize::MAX / (patch * 4);
+        assert_eq!(
+            batch_len(&[1, most, 3, 336, 336], 4).ok(),
+            Some(most * patch * 4)
+        );
     }
 
     /// The checkpoint's `preprocessor_config.json` the reference ran with.

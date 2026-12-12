@@ -152,6 +152,7 @@ Every scorer has a `weight` setting: a number above 0, `1` by default.
 | `consistent-hash` | `prefix_tokens` | integer | 1 or above | Unset | The depth at which a request with no routing key is keyed by its prefix, in tokens. |
 | `consistent-hash` | `bounded_load.factor` | number | 1 or above | `1.25` | The relative part of the bounded-load rule. |
 | `consistent-hash` | `bounded_load.abs_margin` | integer | 0 or above | `10` | The absolute part of the bounded-load rule, in requests. |
+| `consistent-hash` | `session_key_keeps_overloaded_owner` | boolean | `true` requires a lone ring without `prefix_tokens` or `bounded_load` and a bare `best` | `true` where allowed, otherwise `false` | While the binding steers, a session key can [keep its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto). |
 | `resident-work` | `request_tokens` | integer | 0 or above | Required | What one request adds to a worker's resident tokens. |
 | `least-cost` | `terms` | map of value name to coefficient | At least one; no coefficient of 0; each from -1e15 to 1e15 | Required | The fields whose weighted sum is a worker's cost. |
 | `least-cost` | `margin` | number, or a map of `absolute` and `relative` | `absolute` 0 to 1e15; `relative` 0 to 1e6 | `0` | How far above the least cost a worker still ties for the top score. |
@@ -248,7 +249,8 @@ A queue that states its `size` and `timeout_ms` alone reserves nothing, does not
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `by` | string | `tenant` or `admission` | `tenant` | Whose budget the limit is. |
+| `shared` | boolean | `false` or `true` | `false` | Each tenant has its own budget. Set `true` for one budget across the admission. |
+| `by` | string | `tenant` or `admission` | Unset | Deprecated for one release. Use `shared: false` for `tenant` and `shared: true` for `admission`. A limit cannot set both keys. |
 | `requests_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in requests a minute. |
 | `tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in tokens of every kind together a minute. |
 | `uncached_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in uncached input tokens a minute: the part of a prompt that the worker computes. |

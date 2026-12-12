@@ -6104,7 +6104,7 @@ async fn gateway_under_the_limit(address: SocketAddr, url: &str) -> (Arc<AppCont
 async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_hint() {
     const BUDGET: u32 = 3;
     let spec = limited_to("requests_per_minute", BUDGET);
-    let (controller, [address, _], _file) = controller_limiting(&spec).await;
+    let (controller, [address, admin], _file) = controller_limiting(&spec).await;
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
@@ -6124,13 +6124,9 @@ async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_h
         let ((refusal, _), answered) = generated_until_refused(&router, &app, None).await;
         limits_refusal(refusal);
 
-        // The controller passed its budget and no ask more, and the worker
-        // was sent the requests that were answered and no other.
+        // A controller grant can arrive too late to prevent a local refusal.
         let budget = u64::from(BUDGET);
-        assert!(
-            answered >= budget,
-            "the controller passed its budget: {answered}"
-        );
+        assert_eq!(limit_counted(admin, "passed").await, budget);
         let by_controller = counted_for_the_controller(&series);
         assert!(by_controller <= budget, "and no ask more: {by_controller}");
         let reached = u64::try_from(sent.load(Ordering::SeqCst)).ok();

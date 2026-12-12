@@ -5285,22 +5285,39 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     let (mut written, mut in_strip) = (0, 0);
     for (index, src) in data.chunks(BAND * in_w * 3).enumerate() {
         let dst = &mut rows[(index * BAND % kept) * out_w * 3..][..src.len() / in_w * out_w];
-        // The band is filled `BAND_TILE` pixels at a time, every row of them
-        // before the next pixels. The rows of a pixel lie side by side, so a
-        // row filled across the whole width writes one value a cache line,
-        // and on a wide image the band has left the first cache level before
-        // the next row comes back to the same lines.
-        for first in (0..in_w).step_by(BAND_TILE) {
-            let tile = first..(first + BAND_TILE).min(in_w);
-            for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
-                let (pixels, _) = src.as_chunks::<3>();
-                let nexts = pixels.get(first + 1..).unwrap_or_default();
-                for ((values, &[r, g, b]), &[next, _, _]) in band[tile.clone()]
-                    .iter_mut()
-                    .zip(&pixels[tile.clone()])
-                    .zip(nexts)
-                {
-                    values[row] = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+        // A whole band is filled a pixel at a time, its eight rows together:
+        // the four values of a pixel in a row are four bytes in a row of the
+        // source, so each is one load and one conversion, the eight write the
+        // pixel's two cache lines whole, and the steps of the loop are paid
+        // once for the eight. Each row is cut to its `in_w` pixels, so a
+        // pixel and the next index it without a bounds check.
+        let (all, _) = src.as_chunks::<3>();
+        if all.len() == BAND * in_w {
+            let lines: [&[[u8; 3]]; BAND] = std::array::from_fn(|row| &all[row * in_w..][..in_w]);
+            for (at, values) in band[..in_w - 1].iter_mut().enumerate() {
+                for (values, pixels) in values.iter_mut().zip(&lines) {
+                    let ([r, g, b], [next, _, _]) = (pixels[at], pixels[at + 1]);
+                    *values = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                }
+            }
+        } else {
+            // A last band of fewer rows is filled `BAND_TILE` pixels at a time,
+            // every row of them before the next pixels. The rows of a pixel lie
+            // side by side, so a row filled across the whole width writes one
+            // value a cache line, and on a wide image the band has left the first
+            // cache level before the next row comes back to the same lines.
+            for first in (0..in_w).step_by(BAND_TILE) {
+                let tile = first..(first + BAND_TILE).min(in_w);
+                for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
+                    let (pixels, _) = src.as_chunks::<3>();
+                    let nexts = pixels.get(first + 1..).unwrap_or_default();
+                    for ((values, &[r, g, b]), &[next, _, _]) in band[tile.clone()]
+                        .iter_mut()
+                        .zip(&pixels[tile.clone()])
+                        .zip(nexts)
+                    {
+                        values[row] = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                    }
                 }
             }
         }
@@ -8605,6 +8622,106 @@ mod tests {
                     want.to_bits(),
                     "{width}x{height}: value {i}"
                 );
+            }
+        }
+    }
+
+    /// Every value of the passes, the dispatching entry and the generic body,
+    /// is its own taps in the reference's order over its bytes read through
+    /// `sample` with their own channel: a source byte in the wrong slot of
+    /// the band, or read as another channel, moves a value. Heights of whole
+    /// bands of eight rows and of a short last band, a whole band one pixel
+    /// wide, widths about the 64 pixels a short band is filled at a time,
+    /// up- and downscales of both filters.
+    #[test]
+    fn the_torch_passes_read_every_byte_through_its_own_channel() {
+        fn reference(taps: &[f32], values: impl Iterator<Item = f32>) -> f32 {
+            let plain = torch_aa_plain_until(taps.len());
+            let mut sum = 0.0_f32;
+            for (k, (&weight, value)) in taps.iter().zip(values).enumerate() {
+                sum = match k {
+                    0 => weight * value,
+                    k if k <= plain => sum + weight * value,
+                    _ => weight.mul_add(value, sum),
+                };
+            }
+            sum
+        }
+        // Each channel its own map, none of them the byte itself.
+        let sample = |channel: usize, byte: u8| match channel {
+            0 => f32::from(byte) * 0.75 - 3.0,
+            1 => 250.0 - f32::from(byte),
+            _ => f32::from(byte) * 1.5 + 0.125,
+        };
+        for filter in [TorchAaFilter::Bicubic, TorchAaFilter::Bilinear] {
+            for (width, height, out_w, out_h) in [
+                (1_usize, 1_usize, 3_usize, 2_usize),
+                (1, 9, 3, 4),
+                (2, 9, 1, 4),
+                (6, 11, 13, 4),
+                (63, 8, 21, 3),
+                (64, 7, 128, 13),
+                (65, 17, 9, 5),
+                (127, 16, 254, 6),
+                (129, 3, 43, 7),
+                (200, 25, 61, 9),
+            ] {
+                let data: Vec<u8> = (0..width * height * 3)
+                    .map(|i| u8::try_from((i * 151 + i / 7) % 256).unwrap())
+                    .collect();
+                let (x_bounds, x_weights) = torch_aa_weights(width, out_w, filter);
+                let (y_bounds, y_weights) = torch_aa_weights(height, out_h, filter);
+                let across: Vec<f32> = (0..height * out_w * 3)
+                    .map(|i| {
+                        let (y, x, c) = (i / (out_w * 3), i / 3 % out_w, i % 3);
+                        let (start, count) = x_bounds[x];
+                        let row = &data[y * width * 3..][..width * 3];
+                        let values = (start..start + count).map(|j| sample(c, row[j * 3 + c]));
+                        reference(&x_weights[x][..count], values)
+                    })
+                    .collect();
+                let want: Vec<u32> = (0..out_h * out_w * 3)
+                    .map(|i| {
+                        let (y, at) = (i / (out_w * 3), i % (out_w * 3));
+                        let (start, count) = y_bounds[y];
+                        let values = (start..start + count).map(|r| across[r * out_w * 3 + at]);
+                        reference(&y_weights[y][..count], values).to_bits()
+                    })
+                    .collect();
+                let x = TorchAaAxis {
+                    bounds: &x_bounds,
+                    weights: &x_weights,
+                };
+                let rows = || TorchAaRows {
+                    axis: TorchAaAxis {
+                        bounds: &y_bounds,
+                        weights: &y_weights,
+                    },
+                    strip: out_h,
+                    full: |_: &[f32]| (),
+                    out: Vec::new(),
+                };
+                let bodies = [
+                    (
+                        "the dispatching entry point",
+                        torch_aa_resize(&data, width, &x, rows(), sample),
+                    ),
+                    (
+                        "the generic body",
+                        torch_aa_passes(&data, width, &x, &mut rows(), sample),
+                    ),
+                ];
+                for (body, got) in bodies {
+                    let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(got.len(), want.len());
+                    if let Some(i) = (0..want.len()).find(|&i| got[i] != want[i]) {
+                        panic!(
+                            "{width}x{height} -> {out_w}x{out_h} through {body}: value {i} \
+                             is {:#010x}, the reference's {:#010x}",
+                            got[i], want[i]
+                        );
+                    }
+                }
             }
         }
     }

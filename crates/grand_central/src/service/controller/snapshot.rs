@@ -796,10 +796,9 @@ fn stands(object: &dyn Worker, status: ObjectStatus, health: Health) -> bool {
         && health.draining == (status == ObjectStatus::Draining)
 }
 
-/// The sample of the loads slice for the worker `id`. It is the report of
-/// its `object` as a decision's record states it ([`load_row`], under the
-/// role the object's registration states): the report's ranks summed, aged
-/// at `now`. `None` where the load monitor holds no report of the worker.
+/// The loads slice sums the ranks under the worker's registered role and
+/// ages the row from the oldest sample at `now` ([`load_row`]). A worker
+/// with no report contributes no sample.
 fn load_sample(
     id: WorkerId,
     object: &dyn Worker,

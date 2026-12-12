@@ -1115,9 +1115,8 @@ pub(super) fn accounting_of(profile: &ProfileSpec) -> u32 {
 type BuiltProfile = (Profile, bool, Option<Arc<DispatchCredit>>);
 
 /// One profile's stages, built, and whether the profile keeps a session
-/// key on its worker over the overload veto: the plain ring alone decides
-/// its pick. `depth` is
-/// deepened to what the built stages read of a request's block hashes.
+/// key on its worker over the overload veto. `depth` is deepened to what
+/// the built stages read of a request's block hashes.
 ///
 /// The build reads four values of the view and no header: the block size,
 /// the boundaries and the bound of block hashes off `view`, and the age
@@ -1172,7 +1171,7 @@ pub(super) fn check_profile(
         filters.push(filter);
     }
     let mut scorers = Vec::with_capacity(p.score.len());
-    let mut plain_ring = false;
+    let mut by_key = false;
     let mut kv_gate = None;
     let mut spill_gate = None;
     let mut other_spill = None;
@@ -1189,6 +1188,14 @@ pub(super) fn check_profile(
         };
         let stage_at = entry_at.sub(stage.name());
         check_stage(&stage, &stage_at)?;
+        // The veto lifts for the whole pick, so the ring must decide it alone.
+        if let ScoreStage::ConsistentHash(ring) = &stage {
+            by_key = ring
+                .keeps_overloaded_owner(p.score.len(), &p.pick)
+                .map_err(|reason| {
+                    stage_at.bad("session_key_keeps_overloaded_owner", true, reason)
+                })?;
+        }
         // A profile has one KV gate, and `gates_of` builds it from one
         // entry: an entry that writes other limits would load and do
         // nothing. At 1 and above a limit is off.
@@ -1240,11 +1247,6 @@ pub(super) fn check_profile(
         let scorer = scorer_of(&stage, gates, &view.boundaries, from, count, &stage_at)?;
         let read = HashDepth::of_scorer(&stage, &view.boundaries, scorer.needs());
         depth.deepen(read, !matches!(stage, ScoreStage::PrefixAffinity(_)));
-        plain_ring |= matches!(
-            &stage,
-            ScoreStage::ConsistentHash(ring)
-                if ring.prefix_tokens.is_none() && ring.bounded_load.is_none()
-        );
         scorers.push(WeightedScorer {
             scorer,
             weight: stage.weight(),
@@ -1273,20 +1275,6 @@ pub(super) fn check_profile(
             "weights whose sum, and one over that sum, are finite numbers",
         ));
     }
-    // The key's mark: the plain ring alone decides the profile's pick. It
-    // is the only scorer, with no bound, under `best` named bare, so the
-    // key's owner holds the best score and the picker takes it. The engine
-    // lifts the overload veto for the whole run of a marked profile, and
-    // only in this shape does that run keep the key on its owner. A bound
-    // passes an owner over and ranks no row, another scorer can outweigh
-    // the owner, and a picker that draws, turns or samples does not follow
-    // the ring: each keeps the veto for a keyed request. The prefix form
-    // takes no mark either, though a request's key leads its prefix there:
-    // the gateway's prefix hash moves a key off a worker over its
-    // thresholds.
-    let by_key = plain_ring
-        && p.score.len() == 1
-        && matches!(&p.pick, PickSpec::Name(picker) if picker == "best");
     if p.score.is_empty() && SAMPLING_PICKERS.contains(&p.pick.name()) {
         return Err(SpecError::PickerNeedsScorer {
             profile: name.to_string(),
