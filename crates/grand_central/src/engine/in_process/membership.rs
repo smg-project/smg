@@ -24,7 +24,7 @@
 //! reads of each, by the new spec's stages.
 
 use std::{
-    cell::Cell,
+    cell::RefCell,
     fmt,
     future::pending,
     mem, ptr,
@@ -32,7 +32,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock, Weak,
     },
-    time::Instant,
 };
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -54,7 +53,7 @@ use crate::{
         records::{load_row_options, stated_rank, stated_ranks, stated_role, worker_id},
         view::{FixedFacts, Role, WorkerId},
     },
-    load::LoadRowOptions,
+    load::{load_report::ReportSample, LoadRowOptions},
     stages::Lifecycle,
     tracking::lease::Membership,
 };
@@ -214,9 +213,10 @@ pub(super) struct Joined {
     pub(super) ranks: usize,
     /// Per-worker load-row conversion options (`records::load_row_options`).
     pub(super) load_options: LoadRowOptions,
-    /// The sample instant of the last report the stages were notified of
-    /// for this record: none until its first.
-    pub(super) told_at: Cell<Option<Instant>>,
+    /// The samples of the last report the stages were told for this
+    /// record ([`report_samples`](crate::load::load_report::report_samples)):
+    /// none until its first.
+    pub(super) told: RefCell<Vec<ReportSample>>,
 }
 
 impl Joined {
@@ -229,7 +229,7 @@ impl Joined {
             dp_rank: stated_rank(spec),
             ranks: stated_ranks(spec),
             load_options: load_row_options(metadata),
-            told_at: Cell::new(None),
+            told: RefCell::default(),
         }
     }
 }
@@ -285,7 +285,7 @@ pub(super) struct Follow {
     /// The subscription. None at the follow's start and after a channel
     /// closed, until the task's next upkeep takes one.
     events: Option<Receiver<WorkerEvent>>,
-    told: FxHashMap<ObjectId, Held>,
+    workers: FxHashMap<ObjectId, Held>,
     /// How many workers the follow holds under each id it notified: the
     /// current ids.
     under: FxHashMap<WorkerId, u32>,
@@ -332,7 +332,7 @@ impl Follow {
     /// it names neither: nothing says which of the two the id is now.
     pub(super) fn joined(&self) -> impl Iterator<Item = (WorkerId, &Joined)> + '_ {
         let alone = |held: &&Held| self.under.get(&held.id) == Some(&1);
-        let held = self.told.values().filter(alone);
+        let held = self.workers.values().filter(alone);
         held.filter_map(|held| Some((held.id, held.joined.as_ref()?)))
     }
 
@@ -362,15 +362,15 @@ impl Follow {
                     lost.retain(|model| !named.contains(model));
                 }
             };
-            let own = own.and_then(|own| self.told.get(&own));
+            let own = own.and_then(|own| self.workers.get(&own));
             match own.filter(|own| held == 1 && own.id == id) {
                 Some(alone) => ask(alone),
                 None => {
-                    let under = self.told.values().filter(|worker| worker.id == id);
+                    let under = self.workers.values().filter(|worker| worker.id == id);
                     under.for_each(ask);
                 }
             }
-            match left.last_mut().filter(|(told, _)| *told == id) {
+            match left.last_mut().filter(|(last, _)| *last == id) {
                 Some((_, models)) => {
                     lost.retain(|model| !models.contains(model));
                     models.append(&mut lost);
@@ -382,19 +382,19 @@ impl Follow {
         left
     }
 
-    /// One more held worker states `model` as its own (`stands`), or one
+    /// One more held worker states `model` as its own (`added`), or one
     /// fewer. Nothing for a worker whose code panicked at the ask.
-    fn states(&mut self, model: Option<&str>, stands: bool) {
+    fn states(&mut self, model: Option<&str>, added: bool) {
         let Some(model) = model else {
             return;
         };
         match self.stated.get_mut(model) {
-            Some(workers) if stands => *workers += 1,
-            Some(workers) if *workers > 1 => *workers -= 1,
+            Some(count) if added => *count += 1,
+            Some(count) if *count > 1 => *count -= 1,
             Some(_) => {
                 self.stated.remove(model);
             }
-            None if stands => {
+            None if added => {
                 self.stated.insert(model.into(), 1);
             }
             None => {}
@@ -409,7 +409,7 @@ impl Follow {
     /// The registry's next event, where one is ready on the subscription.
     fn ready(&mut self) -> Option<Result<WorkerEvent, RecvError>> {
         match self.events.as_mut()?.try_recv() {
-            Ok(word) => Some(Ok(word)),
+            Ok(event) => Some(Ok(event)),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Lagged(lost)) => Some(Err(RecvError::Lagged(lost))),
             Err(TryRecvError::Closed) => Some(Err(RecvError::Closed)),
@@ -477,7 +477,7 @@ impl InProcess {
                 members.insert(Follow {
                     registry: Arc::clone(registry),
                     events: None,
-                    told: FxHashMap::default(),
+                    workers: FxHashMap::default(),
                     under: FxHashMap::default(),
                     stated: FxHashMap::default(),
                     unread: true,
@@ -590,10 +590,10 @@ impl InProcess {
     pub(super) fn follow_so_far(&self, members: &mut Option<Follow>) {
         let ready = members.as_ref().map_or(0, Follow::waiting);
         for _ in 0..ready {
-            let Some(word) = members.as_mut().and_then(Follow::ready) else {
+            let Some(event) = members.as_mut().and_then(Follow::ready) else {
                 break;
             };
-            self.heard(members.as_mut(), word);
+            self.heard(members.as_mut(), event);
         }
     }
 
@@ -604,11 +604,11 @@ impl InProcess {
     /// counted ([`Self::upkeep_faults`]): the event is lost, so the follow
     /// owes a whole read then too. After the event the fills the follow
     /// owes are paid, once no further event is ready ([`Self::fill_owed`]).
-    pub(super) fn heard(&self, follow: Option<&mut Follow>, word: Result<WorkerEvent, RecvError>) {
+    pub(super) fn heard(&self, follow: Option<&mut Follow>, event: Result<WorkerEvent, RecvError>) {
         let Some(follow) = follow else {
             return;
         };
-        match self.held(|| self.tells(follow, word)) {
+        match self.held(|| self.tells(follow, event)) {
             Some(true) => {}
             Some(false) => {
                 follow.events = None;
@@ -664,9 +664,9 @@ impl InProcess {
 
     /// Notifies the spec's stages of one event of the registry's channel,
     /// by the rule of this file. Whether the channel is still open.
-    fn tells(&self, follow: &mut Follow, word: Result<WorkerEvent, RecvError>) -> bool {
+    fn tells(&self, follow: &mut Follow, event: Result<WorkerEvent, RecvError>) -> bool {
         let membership = matches!(
-            word,
+            event,
             Ok(WorkerEvent::Registered { .. }
                 | WorkerEvent::Replaced { .. }
                 | WorkerEvent::Removed { .. })
@@ -676,7 +676,7 @@ impl InProcess {
         if membership {
             follow.listing.clear();
         }
-        match word {
+        match event {
             Ok(WorkerEvent::Registered { worker_id, worker }) => {
                 let id = follow.id_of(&worker);
                 self.stands(follow, worker_id, &worker, id, false);
@@ -689,7 +689,7 @@ impl InProcess {
                 // A replacement of another object than the one held is
                 // older than a read that found a later one, or its worker's
                 // removal was heard first: it notifies nothing.
-                let held = follow.told.get(&worker_id);
+                let held = follow.workers.get(&worker_id);
                 let takes = held.is_some_and(|held| held.holds(&old));
                 if takes {
                     let was = held.map(|held| held.id);
@@ -769,12 +769,12 @@ impl InProcess {
         let record = Held::of(id, worker, models, first, keeps_loads);
         // A worker found as it was held states what it stated: its count
         // is unchanged.
-        let held = follow.told.get(&object);
+        let held = follow.workers.get(&object);
         let counted = held.is_some_and(|was| was.first == record.first);
         if !counted {
             follow.states(record.first.as_deref(), true);
         }
-        if let Some(was) = follow.told.insert(object, record) {
+        if let Some(was) = follow.workers.insert(object, record) {
             if !counted {
                 follow.states(was.first.as_deref(), false);
             }
@@ -800,10 +800,10 @@ impl InProcess {
     /// A whole read names none.
     fn gone(&self, follow: &mut Follow, object: &ObjectId, removed: Option<&Arc<dyn Worker>>) {
         let earlier = |held: &Held| removed.is_some_and(|removed| !held.is(removed));
-        if follow.told.get(object).is_some_and(earlier) {
+        if follow.workers.get(object).is_some_and(earlier) {
             return;
         }
-        if let Some(was) = follow.told.remove(object) {
+        if let Some(was) = follow.workers.remove(object) {
             follow.states(was.first.as_deref(), false);
             self.unnamed(follow, was.id, was.models);
         }
@@ -871,23 +871,23 @@ impl InProcess {
     fn read_whole(&self, follow: &mut Follow) {
         follow.listing.clear();
         let standing = follow.registry.standing().into_iter();
-        let stands: FxHashMap<ObjectId, (WorkerId, Arc<dyn Worker>)> = standing
+        let registered: FxHashMap<ObjectId, (WorkerId, Arc<dyn Worker>)> = standing
             .map(|(object, worker)| (object, (follow.id_of(&worker), worker)))
             .collect();
-        let held = follow.told.keys();
+        let held = follow.workers.keys();
         let gone: Vec<ObjectId> = held
-            .filter(|object| !stands.contains_key(*object))
+            .filter(|object| !registered.contains_key(*object))
             .cloned()
             .collect();
         for object in &gone {
             self.gone(follow, object, None);
         }
-        for (object, (id, worker)) in stands {
+        for (object, (id, worker)) in registered {
             // Another object of the held life with no replacement heard: judged by the models
             // it was held with, through `Self::took` as in the event's arm. A panic, or no
             // models kept, is a lost model no notification can name.
             let found = |was: &&Held| was.id == id && !was.holds(&worker) && was.is(&worker);
-            if let Some(was) = follow.told.get(&object).filter(found) {
+            if let Some(was) = follow.workers.get(&object).filter(found) {
                 let asked = || Some(lost_models(was.models.as_ref()?, worker.as_ref()));
                 let lost = self.held(asked).flatten();
                 self.took(follow, id, object.clone(), lost);

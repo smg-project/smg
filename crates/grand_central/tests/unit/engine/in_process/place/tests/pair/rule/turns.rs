@@ -239,11 +239,11 @@ fn a_pair_is_held_ahead_where_either_picker_takes_turns() {
     assert_eq!(six, in_turn);
 }
 
-/// The hold reads the pair's own two pickers, where the call's opening
+/// The hold reads the pair's own two profiles, where the call's opening
 /// reads the document's mark alone
-/// ([`Engine::some_take_turns`](crate::engine::framework::Engine::some_take_turns)).
+/// ([`Engine::some_hold_a_pair`](crate::engine::framework::Engine::some_hold_a_pair)).
 /// Under a document one of whose pickers takes turns, a pair whose
-/// binding's two pickers keep no order is not held ahead. A rule that takes
+/// binding's two profiles hold no pair is not held ahead. A rule that takes
 /// every worker of three prefills and three decodes is asked of the pick's
 /// two workers alone, where a hold would ask it of the six first.
 #[test]
@@ -255,7 +255,7 @@ fn a_pair_is_not_held_ahead_where_another_profiles_picker_takes_turns() {
     let unbound = unbound.expect("the preset's profile");
     document.profiles.insert("unbound".into(), unbound);
     let engine = hosted(engine_of(&document));
-    let marked = engine.spec().engine().some_take_turns();
+    let marked = engine.spec().engine().some_hold_a_pair();
     assert!(marked, "the unbound profile's picker takes turns");
     let lists = Lists::of(3, 3);
     let asked = Cell::new(0);
@@ -272,8 +272,8 @@ fn a_pair_is_not_held_ahead_where_another_profiles_picker_takes_turns() {
 /// refuses the second prefill and the first decode: it takes a worker of
 /// each list, and those two do not pair. The hold keeps both lists, so the
 /// call's first decision is made among those two workers and places no
-/// pair. The call answers what it answers under a document neither of
-/// whose pickers takes turns, where the same decision is its second: no
+/// pair. The call answers what it answers under a document none of whose
+/// profiles holds a pair, where the same decision is its second: no
 /// endpoint, for the decode's side. The gateway's own pair selection
 /// narrows both lists by the route's filter first, and has no worker for
 /// the decode's role there.

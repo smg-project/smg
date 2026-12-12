@@ -2,6 +2,7 @@
 //! converts, what a decision beside it reads, and the look-ups draws pay.
 
 use super::*;
+use crate::{engine::view::LoadReportCutoff, load::load_report::tests::ranked_load};
 
 #[test]
 fn a_lists_reports_are_converted_once_a_snapshot_by_the_decision_that_holds_it() {
@@ -493,10 +494,9 @@ fn a_draw_that_finds_the_claim_taken_counts_nothing() {
     assert_eq!(pool.conversions(), 1);
 }
 
-/// Multi-rank pushed reports preserve the report's own `sampled_at` for
-/// `load_sampled_at_micros` (so report staleness is unchanged across roles),
-/// and `TokenSpeed` decode workers opt out of active-KV counting even when a
-/// rank carries a retained `active_token_usage`.
+/// Multi-rank pushed reports date `load_sampled_at_micros` by their oldest
+/// rank's sample, and `TokenSpeed` decode workers opt out of active-KV
+/// counting even when a rank carries a retained `active_token_usage`.
 #[test]
 fn tokenspeed_opt_out_and_report_age_match_classic() {
     use smg_worker::{
@@ -543,7 +543,7 @@ fn tokenspeed_opt_out_and_report_age_match_classic() {
         load_row_options(sglang_worker.metadata()),
         &clock,
     );
-    assert_eq!(sampled_micros, clock.micros(t_new));
+    assert_eq!(sampled_micros, clock.micros(t_old));
     assert!(row.active_kv_tokens_counted);
     assert_eq!(row.active_kv_tokens, 45_000);
 
@@ -564,4 +564,31 @@ fn tokenspeed_opt_out_and_report_age_match_classic() {
     );
     assert!(!ts_row.active_kv_tokens_counted);
     assert_eq!(ts_row.active_kv_tokens, 0);
+}
+
+#[test]
+fn a_report_of_two_ranks_is_as_old_as_its_oldest_rank() {
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let workers = fleet(1);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let silent = Instant::now();
+    let pushed = silent + Duration::from_secs(20);
+    let report = ranked_load(pushed, &[(1, Some(silent)), (1, Some(pushed))]);
+    let loads = LoadSnapshot::from_loads_for_test(vec![(url(0), report)]);
+    let live = Live::at(spec.engine(), &clock, pushed, Some(&loads), None);
+    let mut rows = Vec::new();
+    let (written, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(written[0].load_sampled_at_micros, clock.micros(silent));
+    let load = written[0].load.expect("a report");
+    assert_eq!(load.queued, 2);
+    assert_eq!(load.report_age_ms, 20_000);
+    for (limit, fresh) in [(15_000, false), (19_999, false), (20_000, true)] {
+        let cutoff = LoadReportCutoff::new(clock.micros(pushed), limit);
+        assert_eq!(
+            cutoff.load(&written[0]).is_some(),
+            fresh,
+            "age limit {limit} ms"
+        );
+    }
 }

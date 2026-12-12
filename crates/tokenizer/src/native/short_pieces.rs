@@ -784,15 +784,17 @@ pub(crate) struct ShortVocab {
 }
 
 impl ShortVocab {
-    /// The pieces of `vocab` of 1 to [`SHORT_PIECE_MAX_BYTES`] bytes.
-    pub(crate) fn of<'a>(vocab: impl Iterator<Item = (&'a str, u32)>) -> Self {
-        let short: Vec<(ShortPieceKey, u32)> = vocab
-            .filter_map(|(piece, id)| ShortPieceKey::of(piece.as_bytes()).map(|key| (key, id)))
-            .collect();
-        let mut table = ShortPieceTable::for_entries(short.len());
+    /// The pieces of `vocab` of 1 to [`SHORT_PIECE_MAX_BYTES`] bytes. The
+    /// vocabulary is walked twice, once to count its short pieces and once
+    /// to store them, so no list of them is made on the way.
+    pub(crate) fn of<'a>(vocab: impl Iterator<Item = (&'a str, u32)> + Clone) -> Self {
+        let short =
+            |(piece, id): (&'a str, u32)| ShortPieceKey::of(piece.as_bytes()).map(|key| (key, id));
+        let count = vocab.clone().filter_map(short).count();
+        let mut table = ShortPieceTable::for_entries(count);
         let mut took_every = true;
-        for &(key, id) in &short {
-            took_every &= table.insert(key, &[id], short.len());
+        for (key, id) in vocab.filter_map(short) {
+            took_every &= table.insert(key, &[id], count);
         }
         Self { table, took_every }
     }

@@ -1,6 +1,7 @@
 //! A worker's load row from its report, for a worker list's records.
 
 use std::{
+    iter,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -46,9 +47,8 @@ impl LoadRowOptions {
     }
 }
 
-/// One worker's load row from its report, in one pass over the ranks: the
-/// request and token counts summed, the KV ratios averaged, the drain rate
-/// as the policies read it today. A prefill's drain is its measured input
+/// One worker's load row sums request and token counts and averages KV
+/// ratios across the ranks. A prefill's drain is its measured input
 /// capacity, which only a complete report with every rank's rate states: a
 /// partial report or a rank without a rate leaves it unknown (zero), and
 /// the scorer prices the worker at the fleet's nominal rate. Any other
@@ -59,8 +59,8 @@ impl LoadRowOptions {
 /// Their sum over the ranks is exact in any order of the ranks, in a count
 /// wider than a rank's: the row's field reads a sum past it as the most it
 /// states and one under zero as none, and nothing wraps.
-/// `source` is where the report came from; `report_age_ms` is `now` less
-/// `sampled_at`.
+/// `source` says where the report came from. Age runs from the oldest rank
+/// to `now`. An unstamped rank or an empty report uses `sampled_at`.
 pub fn load_row(
     report: &WorkerLoadResponse,
     role: Role,
@@ -88,6 +88,22 @@ pub(crate) fn load_row_with_options(
     sampled_at: Instant,
     source: SignalSource,
 ) -> LoadRow {
+    let (mut row, oldest) = sampled_row_with_options(report, role, options, sampled_at, source);
+    let age = now.saturating_duration_since(oldest).as_millis();
+    row.report_age_ms = u32::try_from(age).unwrap_or(u32::MAX);
+    row
+}
+
+/// The summed row with age zero and the oldest sample in the sum.
+/// A decision sets the age later on its own clock.
+pub(crate) fn sampled_row_with_options(
+    report: &WorkerLoadResponse,
+    role: Role,
+    options: LoadRowOptions,
+    sampled_at: Instant,
+    source: SignalSource,
+) -> (LoadRow, Instant) {
+    let mut oldest = None;
     let mut running: i64 = 0;
     let mut queued: i64 = 0;
     let mut uncached: i64 = 0;
@@ -105,6 +121,8 @@ pub(crate) fn load_row_with_options(
         verified_dp_ranks.and_then(|_| report.sum_active_kv_tokens())
     };
     for rank in &report.loads {
+        let own = rank.sampled_at.unwrap_or(sampled_at);
+        oldest = Some(own.min(oldest.unwrap_or(own)));
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
         uncached += i64::from(rank.num_waiting_uncached_tokens);
@@ -131,7 +149,7 @@ pub(crate) fn load_row_with_options(
         live_rate = prefill_rate.unwrap_or(0.0);
     }
     let ranks = report.loads.len().max(1) as f64;
-    LoadRow {
+    let row = LoadRow {
         running: narrow(running),
         queued: narrow(queued),
         waiting_uncached_tokens: narrow(uncached),
@@ -154,17 +172,62 @@ pub(crate) fn load_row_with_options(
         dp_ranks: verified_dp_ranks.map_or(0, |n| u16::try_from(n).unwrap_or(u16::MAX)),
         attn_dp_width: u16::try_from(options.attention_dp_divisor(verified_dp_ranks))
             .unwrap_or(u16::MAX),
-        report_age_ms: u32::try_from(now.saturating_duration_since(sampled_at).as_millis())
-            .unwrap_or(u32::MAX),
+        report_age_ms: 0,
         source,
         max_running: narrow(max_running),
-    }
+    };
+    (row, oldest.unwrap_or(sampled_at))
 }
 
 /// A summed engine count as the row's field: negative reads as none, and a
 /// sum past the field as the most it states.
 fn narrow(count: impl Into<i128>) -> u32 {
     u32::try_from(count.into().max(0)).unwrap_or(u32::MAX)
+}
+
+/// One sample of a report: its header first, then one per rank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReportSample {
+    Report { width: i32, at: Instant },
+    Rank { id: i32, at: Option<Instant> },
+}
+
+/// A poll can carry a push's time and update other ranks. Compare the
+/// report time, width and rank samples across gaps, ignoring rank order.
+/// Returns whether `report` at `at` differs from `previous` (always, when
+/// `previous` is empty), and leaves `previous` holding its samples.
+pub(crate) fn report_samples(
+    report: &WorkerLoadResponse,
+    at: Instant,
+    previous: &mut Vec<ReportSample>,
+) -> bool {
+    let header = ReportSample::Report {
+        width: report.dp_rank_count,
+        at,
+    };
+    let ranks = || {
+        report.loads.iter().map(|rank| ReportSample::Rank {
+            id: rank.dp_rank,
+            at: rank.sampled_at,
+        })
+    };
+    let mut changed = true;
+    if previous.first() == Some(&header) && previous.len() == report.loads.len() + 1 {
+        let saved = &mut previous[1..];
+        if saved.iter().copied().eq(ranks()) {
+            return false;
+        }
+        if !saved.is_sorted() || !ranks().is_sorted() {
+            let mut current: Vec<_> = ranks().collect();
+            current.sort_unstable();
+            saved.sort_unstable();
+            changed = saved != current.as_slice();
+        }
+    }
+    // Keep the input order so an unchanged snapshot needs no sort.
+    previous.clear();
+    previous.extend(iter::once(header).chain(ranks()));
+    changed
 }
 
 /// One row's values of the declared signals from its report, each handed
@@ -355,4 +418,4 @@ fn joined(across: AcrossRanks, so_far: f64, next: f64) -> f64 {
 
 #[cfg(test)]
 #[path = "../../tests/unit/load/load_report/tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -87,6 +87,10 @@ One keeps every pick or shed that is counted.
 
 ## The service's metrics
 
+The controller renders one `/metrics` page at a time on a blocking thread.
+Up to 32 scrapes can wait.
+Further scrapes receive HTTP 503 until a place opens.
+
 The admin `/metrics` endpoint exports the following series.
 A spec source adds the four spec series.
 
@@ -115,12 +119,27 @@ A spec source adds the four spec series.
 | `smg_grand_central_decide_asked_again_total` | Requests whose `again` mark the decider acted on, by `earlier_lease` (`none` or `ended`). |
 | `smg_grand_central_decide_candidates_undialed_total` | Candidates removed by the asking gateway's wire constraints. |
 | `smg_grand_central_decide_budget_outlasted_total` | Decisions cut at the final decision check because the budget or dispatch span was too short. |
+| `smg_grand_central_decide_seconds` | Histogram from receipt to the decider's last clock read before answering, by `outcome`. It excludes early stream refusals, including a full queue. The stream may send a `decision` as `Busy`. |
 | `smg_grand_central_members_outside_list` | Members whose runtime family or zone a configured list does not hold, by `list`: `engines` for `view.runtimes`, or `zones`. A member that names none is not counted. |
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
 | `smg_policy_faults_total` | Panics the engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |
 | `smg_policy_shadow_decisions_total` | Shadow decisions beside live ones, by `binding`, `side` and `kind`. |
 | `smg_worker_health_checks_total` | Health probes of the controller's workers that completed, by `worker_type` and `result` (`success` or `failure`). |
+| `smg_engine_running_requests` | Running requests by `worker`, `model`, `dp_rank` and `role`. Both request gauges require the registered worker's own report. |
+| `smg_engine_waiting_requests` | Waiting requests with the same labels. For a gateway registered as a worker, both gauges sum downstream counts by rank. |
+| `smg_workers_overloaded` | Overloaded workers by `model`. Each worker counts once per distinct label. A label with no overloaded workers shows 0 until its last worker leaves. |
+
+After a failed poll, both request gauges disappear if every rank last reported zero running and waiting requests.
+If any rank reported work, both gauges keep their last values.
+The controller drops that report when the worker answers again or leaves, or on the first poll that finds the sample at least 30 seconds old.
+
+The `worker` label masks URL user information and drops the query and fragment.
+When this changes the URL, the controller appends the registry ID in brackets to distinguish workers with the same masked address.
+A replacement at the same URL has no request gauges until it reports its own load.
+
+All three gauges share the gateway's limit of 1,024 distinct model IDs per process.
+New IDs beyond that limit and IDs longer than 256 bytes share the label `other`.
 
 **`smg_worker_health_checks_total`.**
 This is the series a gateway publishes for its own probes, under the same name, description and labels.
@@ -135,6 +154,12 @@ This is the series a gateway publishes for its own probes, under the same name, 
 
 - A probe is not counted when its worker left before the outcome came back.
   The count names a worker's type by the worker, and adds no label value a gateway does not write.
+
+**`smg_grand_central_decide_seconds`.**
+The histogram includes queue time and has bounds from 10 µs to 100 ms.
+The decider's answer sets `outcome` to `decision` or `busy`.
+The stream can answer `Busy` before a request reaches a decider or replace a decision if the term or dispatch check fails.
+Both kinds of `Busy` increase `smg_grand_central_decide_busy_total` without increasing the histogram's `busy` count.
 
 **`smg_grand_central_decide_no_decision_total`.**
 Its `document_awaited` counts the requests of a controller that holds no spec.
@@ -565,7 +590,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
 
 - `amount` names the first amount that had no room, under `refused` and `would-refuse`.
-  It is `requests`, `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`.
+  It is `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`.
 
 - Each of those two results has a row for each amount that the limit states or has counted, and their sum is the result's count.
   Any other result's row bears no label.

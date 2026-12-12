@@ -77,8 +77,8 @@ use super::{
 use crate::{
     document::spec::AppliedSpec,
     load::{
-        load_row_with_options, signal_values, LoadRowOptions, ReportSignals, SignalCells,
-        SignalColumn,
+        load_report::sampled_row_with_options, signal_values, LoadRowOptions, ReportSignals,
+        SignalCells, SignalColumn,
     },
     policies::round_robin::RoundRobin,
 };
@@ -664,13 +664,10 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
     (health, u32::try_from(state.load).unwrap_or(u32::MAX))
 }
 
-/// Writes `worker`'s report of `loads` into `row`, with the sample's
-/// instant on `clock`, and says whether the snapshot holds a report of the
-/// worker: one look-up of the worker's address, one conversion
-/// ([`crate::load::load_row`]). The report's age is left at rest: it is a decision's to
-/// state ([`Live::age`]). The report is the snapshot's own, or the last
-/// one it keeps of a worker whose load fetch fails
-/// ([`LoadSnapshot::report_or_kept`]): as old as its sample.
+/// Writes `worker`'s report into `row` and returns whether it found one.
+/// One lookup takes the current report or the last one kept after a failed
+/// fetch ([`LoadSnapshot::report_or_kept`]). The decision sets its age
+/// ([`Live::age`]).
 #[inline]
 fn report_into(
     worker: &dyn Worker,
@@ -728,10 +725,8 @@ pub(super) fn load_row_options(metadata: &WorkerMetadata) -> LoadRowOptions {
     }
 }
 
-/// A worker's report as a record states it: the row of a worker of `role`,
-/// converted at the report's own sample ([`crate::load::load_row`]), and the sample's
-/// instant on `clock`. One conversion for a list's record and for the
-/// report a stage is told ([`Signal::Load`](crate::tracking::lease::Signal)).
+/// Records, admission and stages share the row at rest and its oldest
+/// rank's sample on `clock`. Only a decision fills in the row's age.
 #[inline]
 pub(super) fn stated_report(
     report: &WorkerLoadResponse,
@@ -740,16 +735,9 @@ pub(super) fn stated_report(
     options: LoadRowOptions,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    // The conversion is asked the age of a report at its own sample.
-    let row = load_row_with_options(
-        report,
-        role,
-        options,
-        sampled_at,
-        sampled_at,
-        SignalSource::Poll,
-    );
-    (row, clock.micros(sampled_at))
+    let (row, oldest) =
+        sampled_row_with_options(report, role, options, sampled_at, SignalSource::Poll);
+    (row, clock.micros(oldest))
 }
 
 /// Writes a report's named values into the row of `cells` at `position`,
@@ -2532,29 +2520,28 @@ impl<'a> Singly<'a> {
 /// in the order of each engine's first row, which is the listing order: on
 /// every pool, also one that lists none, where each row has its own place.
 fn engines_of(workers: &[Arc<dyn Worker>], fixed: &mut [Candidate]) -> (Box<[u32]>, Box<[u32]>) {
-    let mut engine_of: FxHashMap<&str, usize> = FxHashMap::default();
-    let mut engines: Vec<Vec<u32>> = Vec::new();
-    for ((worker, row), position) in workers.iter().zip(fixed.iter_mut()).zip(0u32..) {
+    let mut engine_of: FxHashMap<&str, u32> =
+        FxHashMap::with_capacity_and_hasher(workers.len(), Default::default());
+    for (worker, row) in workers.iter().zip(fixed.iter_mut()) {
         let spec = &worker.metadata().spec;
         let address = spec.dp_base_url.as_deref().unwrap_or(&spec.url);
-        let engine = *engine_of.entry(address).or_insert(engines.len());
-        row.engine = engine as u32;
-        match engines.get_mut(engine) {
-            Some(rows) => rows.push(position),
-            None => engines.push(vec![position]),
-        }
+        let engines = engine_of.len() as u32;
+        row.engine = *engine_of.entry(address).or_insert(engines);
     }
-    if engines.iter().all(|rows| rows.len() < 2) {
+    if engine_of.len() == fixed.len() {
         return (Box::default(), Box::default());
     }
-    let mut rows = Vec::with_capacity(workers.len());
-    let mut ends = Vec::with_capacity(engines.len());
-    for mut engine in engines {
-        engine.sort_by_key(|&position| fixed.get(position as usize).map(|row| row.dp_rank));
-        rows.extend(engine);
-        ends.push(rows.len() as u32);
-    }
-    (rows.into(), ends.into())
+    let mut rows: Vec<u32> = (0..fixed.len() as u32).collect();
+    let engine = |position: &u32| fixed.get(*position as usize).map(|row| row.engine);
+    rows.sort_by_key(|&at| fixed.get(at as usize).map(|row| (row.engine, row.dp_rank)));
+    let ends = rows
+        .chunk_by(|a, b| engine(a) == engine(b))
+        .scan(0, |end, rows| {
+            *end += rows.len() as u32;
+            Some(*end)
+        });
+    let ends = ends.collect();
+    (rows.into(), ends)
 }
 
 /// A number no other rows of the process are known by: a list's fixed rows

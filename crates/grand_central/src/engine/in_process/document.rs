@@ -161,7 +161,7 @@ pub(in crate::engine) struct InForce {
     /// Whether an admission that is on states a limit: a request is then charged ahead of its
     /// judge and of its hold ([`super::admitted::charge`]). Read behind [`Self::admits`].
     pub(super) charges: bool,
-    /// Whether a limit of an admission that is on states the budget of an input kind.
+    /// Whether a limit of an admission that is on states the budget of a part of the input.
     pub(super) limits_estimate: bool,
     /// Whether a load limit of an admission that is on reads the tokens left to prefill. A pair's
     /// judge tests it once, in line ([`super::hold::pair_inside`]).
@@ -411,6 +411,27 @@ impl InForce {
                 "an admission's `share` is `auto` and this host states no count of hosts: it is one host alone, and takes the whole of each load limit and each rate limit"
             );
         }
+    }
+
+    /// Warns of each binding of `pd-pair` or `epd` that stands behind a `single` binding which can
+    /// take the prefill of a pair of a model the two share
+    /// ([`Engine::pairs_behind_singles`](crate::engine::Engine::pairs_behind_singles)): that pair
+    /// is declined, and its binding is not asked. Bindings are named by their place, counted from
+    /// zero. Nothing is refused: the order still answers the models the two do not share.
+    fn warn_of_pairs_behind_singles(spec: &AppliedSpec) {
+        let behind = spec.engine().pairs_behind_singles();
+        if behind.is_empty() {
+            return;
+        }
+        let places: Vec<String> = behind
+            .iter()
+            .map(|(pair, single)| format!("{pair} behind {single}"))
+            .collect();
+        warn!(
+            generation = spec.generation(),
+            bindings = %places.join(", "),
+            "a binding of pd-pair or epd stands behind a binding of the single plan that shares a model with it: a pair's request that the single binding matches is declined, so write the pair's bindings first"
+        );
     }
 
     /// What the engine holds of `spec`, under the next number of the
@@ -992,9 +1013,9 @@ impl<'d> Loaded<'_, 'd> {
 impl InProcess {
     /// Says what an engine says of `spec` where it takes a document: a warning for an estimate of
     /// uncached tokens its view reads at 256 block hashes or fewer, one for a hash ring no request
-    /// of its binding can key, then a line, and no warning, where an admission's `share` is `auto`
-    /// and the host states no count of hosts. Each is said once for the document; the documents
-    /// held for its named profiles say nothing.
+    /// of its binding can key, one for a pair's binding behind a `single` one, then a line, and no
+    /// warning, where an admission's `share` is `auto` and the host states no count of hosts. Each
+    /// is said once for the document; the documents held for its named profiles say nothing.
     ///
     /// An engine says them itself where it starts and where it puts a document in force, so a host
     /// that runs an engine does not call this. It is for a host that checks a document and starts
@@ -1003,6 +1024,7 @@ impl InProcess {
     pub fn warn_of_start(spec: &AppliedSpec) {
         InForce::warn_of_estimate_depth(spec);
         InForce::warn_of_keyless_rings(spec);
+        InForce::warn_of_pairs_behind_singles(spec);
         InForce::say_of_one_host_alone(spec);
     }
 

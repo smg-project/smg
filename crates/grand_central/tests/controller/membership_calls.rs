@@ -504,6 +504,11 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
     // records are fresh. The follower was given nothing: it polls nothing,
     // and its monitor has no tick to leave to a stream.
     let left = "smg_grand_central_load_polls_total{mode=\"suppressed\"}";
+    let requests = ["running", "waiting"].map(|state| {
+        format!(
+            r#"smg_engine_{state}_requests{{worker="{engine_url}",model="model-a",dp_rank="0",role="null"}}"#
+        )
+    });
     let started = Instant::now();
     let streamed = loop {
         let (status, scrape) = http_get(replicas[leader].admin, "/metrics")
@@ -511,12 +516,17 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
             .expect("the leader's scrape");
         assert_eq!(status, 200);
         let ticks = counter(&scrape, left);
-        if ticks.is_some_and(|ticks| ticks > 0) {
+        let counts = requests.each_ref().map(|name| counter(&scrape, name));
+        if ticks.is_some_and(|ticks| ticks > 0) && counts == [Some(0); 2] {
+            assert_eq!(
+                counter(&scrape, r#"smg_workers_overloaded{model="model-a"}"#),
+                Some(0)
+            );
             break ticks;
         }
         assert!(
             started.elapsed() < 2 * Config::DEFAULT_LOAD_POLL_INTERVAL + Duration::from_secs(20),
-            "the leader left no tick to the stream of the engine it was given: {ticks:?}"
+            "expected a suppressed poll and an idle engine, got {ticks:?} ticks and {counts:?} requests"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
