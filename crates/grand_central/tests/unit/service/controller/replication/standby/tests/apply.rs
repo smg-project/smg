@@ -493,7 +493,11 @@ fn an_event_that_does_not_land_halts_the_batch_where_it_stands() {
     };
     assert_eq!(follower.apply(&stray, at), lost);
     // An event of no kind, and one of a kind this build does not apply.
-    for event in [None, Some(Sent::Health(proto::HealthRow::default()))] {
+    for event in [
+        None,
+        Some(Sent::Health(proto::HealthRow::default())),
+        Some(Sent::RateLimits(proto::RateLimitCopy::default())),
+    ] {
         let unread = proto::ReplicationBatch {
             events: vec![proto::ReplicationEvent { event }],
             ..batch(registered)

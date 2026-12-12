@@ -444,6 +444,7 @@ const ONEOFS: &[(&str, &str, &str, &[&str])] = &[
             "ids",
             "lease_end",
             "term_start",
+            "rate_limits",
         ],
     ),
     (

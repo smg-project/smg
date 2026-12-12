@@ -2246,25 +2246,17 @@ message ReplicaHello {
   uint64 last_applied_seq = 2;
   // The highest term seen: the fencing floor, not the term of any position.
   uint64 term_seen = 3;
-  // Events the standby can hold unacknowledged. The leader sends it no
-  // further, and tells a standby that leaves the bound full for a second
-  // to resync. Zero asks for the leader's own bound, and a bound above
-  // the leader's is cut to it.
+  // Maximum unacknowledged events, capped at the leader's limit. Zero
+  // selects that limit. A full backlog for one second forces a resync.
   uint32 max_backlog = 4;
-  // The term the event at `last_applied_seq` was written under. A leader
-  // continues a standby only when its log holds `last_applied_seq` under
-  // `last_applied_term`; on another term, a position past its head, or one
-  // older than it retains, it answers a resync_required batch, never a
-  // continuation: two replicas that agree on a position and its term share
-  // the prefix before it. A standby restored from a snapshot stands at the
-  // snapshot's place under its term. A non-zero `last_applied_seq` with a
-  // zero term is answered resync_required as well: a standby on which its
-  // leader's event did not land states its head's number under no term, and
-  // is restored whole. A standby that
-  // applied nothing states zero for both: it is continued from the leader's
-  // first write, at the position after the place the leader's run drew,
-  // while the leader's log retains every write since.
+  // Resume only if the log holds last_applied_seq under this write term.
+  // Otherwise the leader sends resync_required. A restored standby names
+  // the snapshot's position and term. After a gap, a nonzero sequence
+  // under term zero requests a full restore. Two zeros request the first
+  // write while the log retains the whole history.
   uint64 last_applied_term = 5;
+  // Only true permits rate_limits in events or snapshot parts.
+  bool rate_limit_copies = 6;
 }
 
 message ReplicationAck {
@@ -2273,36 +2265,21 @@ message ReplicationAck {
 
 message ReplicationBatch {
   uint64 first_seq = 1;
-  // The term every event of the batch was written under, never the sender's
-  // current term: a catch-up batch splits at a term boundary, so a standby
-  // records each position under its write term.
+  // The events' write term. Replay splits batches at term boundaries.
   uint64 term = 2;
-  // No events, no part of a snapshot and no `resync_required`: the leader's
-  // heartbeat, one a second on an idle stream. `first_seq` is then the
-  // position after the leader's head and `term` the head's: a standby that
-  // applied `first_seq - 1` stands at the head.
+  // An idle stream sends one heartbeat a second, with no events, snapshot
+  // or resync_required. It states the head's term and first_seq one past it.
   repeated ReplicationEvent events = 3;
-  // The standby's backlog was cut, or its `last_applied_seq` is not held
-  // under `last_applied_term`: the leader's snapshot follows on this stream
-  // in parts (`snapshot`), then the log from the snapshot's place. The batch
-  // that says `resync_required` carries no event and no part: a standby
-  // refuses either beside it. A standby that re-syncs ends its open
-  // WatchWorkers tails with SnapshotRequired: their positions came from the
-  // log it dropped.
+  // A backlog cut or a position the log cannot resume requires a snapshot
+  // on this stream, then the log from that cut. The standby ends its open
+  // WatchWorkers tails with SnapshotRequired. It refuses any combination
+  // of events, a snapshot part and resync_required in one batch.
   bool resync_required = 4;
-  // One part of the leader's snapshot; the batch carries no event and does
-  // not say `resync_required`: a standby refuses a part beside either.
-  // `first_seq` is then the position after the snapshot's place and `term`
-  // the place's, the same on every part: a standby restored from the
-  // snapshot stands at `first_seq - 1`, and the next batch of events starts
-  // at `first_seq`.
+  // Every part states the cut's term and the same first_seq. Restore at
+  // first_seq - 1 and resume events at first_seq.
   ReplicationSnapshot snapshot = 5;
-  // The leader's head as the frame was made: the last position its log
-  // holds. A standby that applied through it stood at the head then, and
-  // its lag's instant moves at such a frame alone: inside a replay, or in
-  // the tail a restore leaves, it reads not synced however fast the frames
-  // come. 0 states no head (a leader of a build before the field): the
-  // frame moves the instant, as every applied frame did.
+  // Only reaching the head stated at send time refreshes the standby's
+  // sync time. Zero from an older leader lets each applied frame refresh it.
   uint64 head_seq = 6;
   // The acquire stamp of the take the sender leads under, as its lease
   // record states it: the same on every frame of a stream. A standby is
@@ -2320,38 +2297,30 @@ message ReplicationBatch {
   uint64 acquired_term = 9;
 }
 
-// One part of a snapshot a standby is restored from: the leader's rows and
-// load rows as one write of its log left them, cut once and sent in parts on
-// the stream that then carries the log from that place, so no gap stands
-// between a snapshot and what follows it. Rows are paged as a watch's
-// snapshot is (WorkerSnapshot: 128 rows or 2 MiB of rows, a first row
-// whatever it weighs), the load rows within the same bytes, the rows' parts
-// first. A leader of this build sends no load row and a standby reads past
-// one: the field stays until the protocol's next break.
-// A standby stages the parts and restores at the last one, whole or
-// not at all: a stream that ends inside a snapshot leaves its store as it
-// was. An empty store is one empty part.
+// The standby restores the whole snapshot on the last part. An interrupted
+// snapshot leaves its store intact. Even an empty snapshot takes one part.
+// Worker pages take up to 128 rows or 2 MiB, always including the first row.
+// Older leaders may send load rows after workers under the same byte bound.
+// This build skips load rows and sends none.
 message ReplicationSnapshot {
-  // The part's number in its snapshot: zero, then one more each part.
+  // Consecutive from zero.
   uint32 part = 1;
-  // The snapshot's last part.
   bool last = 2;
-  // The membership epoch at the snapshot's place, on every part. A standby
-  // restored from the snapshot numbers its next membership change after it,
-  // as the leader does.
+  // Every part states the cut's epoch. The next membership change follows it.
   uint64 membership_epoch = 3;
   // Each row's `admitted_age_ms` is its age at the part's send.
   repeated WorkerRow workers = 4;
   repeated LoadSample loads = 5;
-  // The generation that stands at the leader when the part is sent, with its
-  // document, on the snapshot's first part: at the snapshot's place or
-  // after it, never before. Unset where the leader holds no document. No
-  // later part states one, and a standby refuses a part that does. A
-  // standby restored from the snapshot runs the document under this number;
-  // the event of the same generation, where it follows, changes nothing.
+  // Part zero carries the leader's document at send time, if any. It may
+  // be newer than the cut. The standby runs it under this number, refuses
+  // a generation on later parts and skips reapplying the same generation.
   GenerationEvent generation = 6;
+  // One page from the cut, usable only with the matching generation and digest.
+  // A part with a copy page carries no worker rows, load rows or generation.
+  RateLimitCopy rate_limits = 7;
 }
 
+// An unknown or unset case stops replay and ends the standby's sync.
 message ReplicationEvent {
   oneof event {
     WorkerEvent membership = 1;
@@ -2365,13 +2334,45 @@ message ReplicationEvent {
     GenerationEvent generation = 6;
     IdAssignment ids = 7;
     LeaseEnd lease_end = 8;
-    // The first position of a term: the leader's take, journaled before its
-    // first write under the term. It changes no row; a standby journals the
-    // position. An event with no case set is one the reader's build does not
-    // know: a standby never skips it, it leaves the synced state at that
-    // position.
+    // The first position of a term, journaled before any row changes.
     TermStart term_start = 9;
+    RateLimitCopy rate_limits = 10;
   }
+}
+
+// Replace one limit's spending only for the matching policy and limit layout.
+message RateLimitCopy {
+  uint64 generation = 1;
+  string digest = 2;
+  string admission = 3;
+  uint32 limit_index = 4;  // Zero-based within the admission.
+  enum By {
+    BY_UNSPECIFIED = 0;
+    BY_TENANT = 1;
+    BY_ADMISSION = 2;
+  }
+  By by = 5;
+  uint64 source_seq = 6;  // Log position of the copy, even in a snapshot.
+  // Refill once for the time from sample to send, then from receipt onward.
+  uint64 age_micros = 7;
+  // Set bit n-1 for each configured LimitAmount n (1 through 6).
+  // Each row contains just those amounts in increasing number order.
+  uint32 amount_mask = 8;
+  // Only the low 16 bits may be set. Bit `(fingerprint >> 32) & 15` blocks
+  // refunds on reconstructed charges in that shard. Zero for an admission.
+  uint32 refund_mask = 9;
+  // Snapshot pages start at zero per limit, each at most 32,768 rows and
+  // 2 MiB. A live copy has page zero and last_page set.
+  uint32 page = 10;
+  bool last_page = 11;
+  // A nonzero value points to a later copy of this limit. The event has no
+  // rows and clears no spending. Sync requires the copy at that sequence.
+  uint64 replacement_seq = 12;
+  // Up to 65,536 distinct tenant fingerprints, one row each in that order,
+  // or one admission row without a key. A complete empty copy clears the
+  // limit. Spending is finite, nonnegative and includes debt above the burst.
+  repeated fixed64 tenant_fingerprints = 13 [packed = true];
+  repeated double spent = 14 [packed = true];
 }
 
 // The start of the term its batch is written under.
@@ -2380,11 +2381,11 @@ message TermStart {}
 // A generation as the leader applied it (the status, the document the
 // gateways receive), so a standby serves GetPolicySpec and RollbackPolicySpec
 // and runs it after promotion; a rollback replicates the restored one alike.
-// A leader's log keeps the generation's number alone, and the document is
-// joined at the send: an event with no document states a generation that
-// stood no longer by then. A standby applies nothing for it and journals the
-// position; a later event carries what replaced it. A leader states the
-// generation that stands again behind the start of each term it takes.
+// The log keeps the number alone. A superseded generation carries no
+// document. For a standby without rate_limit_copies, a copy's position
+// also carries its nonzero generation without a document. The standby
+// journals either position without applying a policy. A leader repeats
+// its current generation after each term starts.
 message GenerationEvent {
   SpecStatus status = 1;
   SpecPush document = 2;
