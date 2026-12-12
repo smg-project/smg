@@ -544,10 +544,6 @@ pub trait LoadConsumer: Send + Sync {
 /// for one worker incarnation.
 type PolledRankCount = (Weak<dyn Worker>, usize);
 
-/// Maximum consecutive transient width-probe failures before settling so a
-/// permanently unreachable endpoint is not probed indefinitely.
-const MAX_WIDTH_PROBE_FAILURES: u32 = 5;
-
 /// Bounded retry state for the fallback poll that discovers an unpinned decode
 /// worker's authoritative managed rank width while its push stream is fresh.
 #[derive(Clone, Copy, Debug)]
@@ -565,8 +561,8 @@ enum WidthProbeState {
         interval: Duration,
         claimed_at: Instant,
     },
-    /// A poll answered with rows (with or without verifying rank width), the
-    /// endpoint reported `Unsupported`, or retries were exhausted.
+    /// A populated poll answered (with or without verifying rank width) or the
+    /// endpoint reported `Unsupported`.
     Settled,
 }
 
@@ -2063,10 +2059,10 @@ impl<G: Generation> WorkerMonitor<G> {
 
         let desired_interval = group_interval(&workers, self.default_interval);
 
-        let needs_start = {
+        let (needs_start, restarted) = {
             let mut handles = self.group_handles.lock();
             match handles.get(key) {
-                Some(state) if state.interval == desired_interval => false,
+                Some(state) if state.interval == desired_interval => (false, false),
                 Some(_) => {
                     // Interval changed — stop the old loop and fall
                     // through to start a fresh one below.
@@ -2074,14 +2070,16 @@ impl<G: Generation> WorkerMonitor<G> {
                         debug!("Restarting load monitor group {key} with new interval {desired_interval:?}");
                         old.handle.abort();
                     }
-                    true
+                    (true, true)
                 }
-                None => true,
+                None => (true, false),
             }
         };
 
+        if restarted {
+            self.reset_group_inflight_width_probes(key);
+        }
         if needs_start {
-            self.reset_inflight_width_probes();
             self.spawn_group_loop(key.clone(), desired_interval);
         }
     }
@@ -2238,8 +2236,8 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    /// Resets any `InFlight` width probes back to `Ready` after a group loop
-    /// is aborted so a dropped fetch future never leaves width discovery stuck.
+    /// Resets every `InFlight` width probe back to `Ready` (used when stopping
+    /// all monitor groups on lag recovery or shutdown).
     fn reset_inflight_width_probes(&self) {
         let mut reports = self.pushed_reports.lock();
         for file in reports.values_mut() {
@@ -2248,6 +2246,22 @@ impl<G: Generation> WorkerMonitor<G> {
                     failures,
                     next_retry_at: None,
                 };
+            }
+        }
+    }
+
+    /// Resets `InFlight` width probes belonging to `key` back to `Ready` after
+    /// that group's loop is aborted, leaving unrelated groups' probes intact.
+    fn reset_group_inflight_width_probes(&self, key: &WorkerGroupKey) {
+        let mut reports = self.pushed_reports.lock();
+        for file in reports.values_mut() {
+            if let WidthProbeState::InFlight { failures, .. } = file.width_probe {
+                if group_keys_for_worker(&file.pusher).contains(key) {
+                    file.width_probe = WidthProbeState::Ready {
+                        failures,
+                        next_retry_at: None,
+                    };
+                }
             }
         }
     }
@@ -2263,9 +2277,10 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    /// Schedules a bounded exponential backoff retry (`1x..=16x` poll interval,
-    /// capped at [`MAX_WIDTH_PROBE_FAILURES`]) when an in-flight width probe
-    /// fails transiently or returns an inconclusive empty startup response.
+    /// Schedules a capped exponential backoff retry (`1x..=16x` poll interval)
+    /// when an in-flight width probe fails transiently or returns an
+    /// inconclusive empty startup response, so transient outages recover once
+    /// the RPC answers while `FetchFailure::Unsupported` settles immediately.
     fn record_width_probe_failure(
         reports: &mut FxHashMap<String, PushedFile>,
         worker: &Arc<dyn Worker>,
@@ -2282,10 +2297,6 @@ impl<G: Generation> WorkerMonitor<G> {
         } = file.width_probe
         {
             let next_failures = failures.saturating_add(1);
-            if next_failures >= MAX_WIDTH_PROBE_FAILURES {
-                file.width_probe = WidthProbeState::Settled;
-                return;
-            }
             let shift = (next_failures - 1).min(4);
             let backoff = interval.saturating_mul(1u32 << shift);
             file.width_probe = WidthProbeState::Ready {
@@ -2297,10 +2308,11 @@ impl<G: Generation> WorkerMonitor<G> {
 
     /// Applies the answer of an out-of-band width-only probe without invoking
     /// `sink.fetch_failed` or touching published pushed loads / overload
-    /// verdicts. Verified answers update `managed_ranks` and immediately flush
-    /// the verified pushed report; unverifiable non-empty answers and
-    /// `FetchFailure::Unsupported` settle immediately; transient failures and
-    /// empty startup responses retry with bounded exponential backoff.
+    /// verdicts. Verified answers update `managed_ranks`, backfill any missing
+    /// per-rank `max_total_num_tokens` while keeping newer pushed occupancy,
+    /// and immediately flush the verified pushed report; unverifiable non-empty
+    /// answers and `FetchFailure::Unsupported` settle immediately; transient
+    /// failures and empty startup responses retry with capped `1x..=16x` backoff.
     fn apply_width_probe_result(
         &self,
         engine: &[(Arc<dyn Worker>, Option<WorkerLoadResponse>)],
@@ -2314,51 +2326,55 @@ impl<G: Generation> WorkerMonitor<G> {
                 continue;
             }
             match response {
-                Some(load) if !load.loads.is_empty() => {
-                    self.record_polled_rank_count(worker, load);
-                    let declared = (!load.dp_rank_count_unverified && load.ranks_are_dp_ranks())
-                        .then(|| usize::try_from(load.dp_rank_count).ok())
-                        .flatten()
-                        .filter(|&n| n > 0);
-                    let mut reports = self.pushed_reports.lock();
-                    if let Some(file) = reports.get_mut(worker.url()) {
-                        if Arc::ptr_eq(&file.pusher, worker) {
-                            file.width_probe = WidthProbeState::Settled;
-                            if let Some(declared) = declared {
-                                file.record_polled_ranks(declared);
-                                needs_flush = true;
-                                if !file.queued {
-                                    file.queued = true;
-                                    flush_workers.push(Arc::clone(worker));
-                                }
-                            }
-                        }
-                    }
-                }
                 Some(load) => {
-                    // Empty startup response: verify if a declared width is
-                    // still carried, otherwise keep eligible for bounded retry.
                     let declared = (!load.dp_rank_count_unverified && load.ranks_are_dp_ranks())
                         .then(|| usize::try_from(load.dp_rank_count).ok())
                         .flatten()
                         .filter(|&n| n > 0);
-                    if let Some(declared) = declared {
-                        self.record_polled_rank_count(worker, load);
-                        let mut reports = self.pushed_reports.lock();
-                        if let Some(file) = reports.get_mut(worker.url()) {
-                            if Arc::ptr_eq(&file.pusher, worker) {
-                                file.width_probe = WidthProbeState::Settled;
-                                file.record_polled_ranks(declared);
-                                needs_flush = true;
-                                if !file.queued {
-                                    file.queued = true;
-                                    flush_workers.push(Arc::clone(worker));
-                                }
-                            }
-                        }
-                    } else {
+                    if declared.is_none() && load.loads.is_empty() {
+                        // Inconclusive empty startup response: keep retrying
+                        // with capped backoff until a populated answer arrives.
                         let mut reports = self.pushed_reports.lock();
                         Self::record_width_probe_failure(&mut reports, worker, polled_at);
+                        continue;
+                    }
+                    self.record_polled_rank_count(worker, load);
+                    let mut reports = self.pushed_reports.lock();
+                    if let Some(file) = reports
+                        .get_mut(worker.url())
+                        .filter(|file| Arc::ptr_eq(&file.pusher, worker))
+                    {
+                        file.width_probe = WidthProbeState::Settled;
+                        let mut updated = false;
+                        if let Some(declared) = declared {
+                            file.record_polled_ranks(declared);
+                            updated = true;
+                        }
+                        if load.ranks_are_dp_ranks() {
+                            for polled_row in &load.loads {
+                                if polled_row.max_total_num_tokens > 0 {
+                                    if let Ok(at) = file
+                                        .report
+                                        .loads
+                                        .binary_search_by_key(&polled_row.dp_rank, |row| {
+                                            row.dp_rank
+                                        })
+                                    {
+                                        if file.report.loads[at].max_total_num_tokens <= 0 {
+                                            file.report.loads[at].max_total_num_tokens =
+                                                polled_row.max_total_num_tokens;
+                                            updated = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if updated {
+                            needs_flush = true;
+                            if !std::mem::replace(&mut file.queued, true) {
+                                flush_workers.push(Arc::clone(worker));
+                            }
+                        }
                     }
                 }
                 None => {
@@ -2536,11 +2552,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 interval,
                 joins,
             };
-            handles.insert(key, state)
+            handles.insert(key.clone(), state)
         };
         if let Some(replaced) = replaced {
             replaced.handle.abort();
-            self.reset_inflight_width_probes();
+            self.reset_group_inflight_width_probes(&key);
         }
     }
 
@@ -3761,10 +3777,7 @@ impl OpenFetches {
         let mut polled: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers.len());
         let mut width_probes: Vec<Arc<dyn Worker>> = Vec::new();
         for worker in workers {
-            let mode = monitor.sink.poll_mode(worker, now, interval);
-            monitor
-                .poll_counts
-                .decided(worker.url(), mode, on_connection);
+            let mut mode = monitor.sink.poll_mode(worker, now, interval);
             if mode != PollMode::Suppressed {
                 polled.push(Arc::clone(worker));
             } else if worker.worker_type() == &crate::worker::WorkerType::Decode
@@ -3773,9 +3786,14 @@ impl OpenFetches {
                 // Out-of-band width-only probe for an unpinned decode worker
                 // whose push stream is fresh: kept separate from ordinary
                 // polling so a probe failure never clears overload vetoes or
-                // evicts the live pushed report.
+                // evicts the live pushed report, while still counting as a
+                // Fallback fetch in poll decision metrics.
+                mode = PollMode::Fallback;
                 width_probes.push(Arc::clone(worker));
             }
+            monitor
+                .poll_counts
+                .decided(worker.url(), mode, on_connection);
         }
         // One answer an engine, its polled members together: the sink is
         // told an engine's answer whole.
@@ -7352,42 +7370,50 @@ mod native_loads_tests {
             monitor.take_unverified_width_probe(&grpc_single, t0, probe_interval),
             "reset_inflight_width_probes must allow immediate retry"
         );
-        // Transient fetch failure keeps the live pushed report intact and backs off 1x.
-        let failed_probe = vec![(Arc::clone(&grpc_single), None)];
-        monitor.apply_width_probe_result(&failed_probe, Some(FetchFailure::Deadline), t0);
-        assert!(
-            monitor
-                .load_state
-                .snapshot()
-                .report(grpc_single.url())
-                .is_some(),
-            "failed width probe must preserve the live pushed report"
-        );
-        let t_mid = t0 + Duration::from_millis(500);
-        monitor.apply_pushed_load(&grpc_single, 0, &record(1), t_mid);
-        assert!(
-            !monitor.take_unverified_width_probe(&grpc_single, t_mid, probe_interval),
-            "retry must wait until bounded backoff elapses"
-        );
-        let t_retry = t0 + probe_interval;
-        assert!(
-            monitor.take_unverified_width_probe(&grpc_single, t_retry, probe_interval),
-            "transient failure must retry once backoff elapses while pushes continue"
-        );
-        // A ratio-only native poll (max_total_num_tokens == 0) answers, settles
-        // the probe, and clears `dp_rank_count_unverified` immediately.
-        let mut polled_ratio_only = WorkerLoadResponse {
+        // Transient fetch failures keep the live pushed report intact and retry
+        // with capped 1x..=16x exponential backoff even past 5 failures.
+        let mut retry_at = t0;
+        for step in 0..5u32 {
+            let failed_probe = vec![(Arc::clone(&grpc_single), None)];
+            monitor.apply_width_probe_result(&failed_probe, Some(FetchFailure::Deadline), retry_at);
+            assert!(
+                monitor
+                    .load_state
+                    .snapshot()
+                    .report(grpc_single.url())
+                    .is_some(),
+                "failed width probe must preserve the live pushed report"
+            );
+            let backoff = probe_interval.saturating_mul(1u32 << step.min(4));
+            let mid = retry_at + backoff / 2;
+            monitor.apply_pushed_load(&grpc_single, 0, &record(1), mid);
+            assert!(
+                !monitor.take_unverified_width_probe(&grpc_single, mid, probe_interval),
+                "retry step {step} must wait until bounded backoff elapses"
+            );
+            retry_at += backoff;
+            assert!(
+                monitor.take_unverified_width_probe(&grpc_single, retry_at, probe_interval),
+                "transient failure step {step} must still retry at capped 16x backoff"
+            );
+        }
+        let t_retry = retry_at;
+        // A populated native poll verifies width AND backfills missing
+        // `max_total_num_tokens` on core-only pushed rows while preserving
+        // their newer pushed occupancy.
+        let mut polled_with_cap = WorkerLoadResponse {
             dp_rank_count: 1,
             loads: vec![SchedulerLoadSnapshot {
                 dp_rank: 0,
-                num_running_reqs: 1,
-                token_usage: 0.25,
+                num_running_reqs: 0,
+                max_total_num_tokens: 200_000,
+                token_usage: 0.0,
                 ..Default::default()
             }],
             ..Default::default()
         };
-        polled_ratio_only.sampled_at = Some(t_retry);
-        let ok_probe = vec![(Arc::clone(&grpc_single), Some(polled_ratio_only))];
+        polled_with_cap.sampled_at = Some(t_retry);
+        let ok_probe = vec![(Arc::clone(&grpc_single), Some(polled_with_cap))];
         monitor.apply_width_probe_result(&ok_probe, None, t_retry);
         assert!(
             !monitor.take_unverified_width_probe(
@@ -7407,6 +7433,14 @@ mod native_loads_tests {
         assert_eq!(after_probe.dp_rank_count, 1);
         assert!(!after_probe.dp_rank_count_unverified);
         assert_eq!(after_probe.verified_dp_rank_count(), Some(1));
+        assert_eq!(
+            after_probe.loads[0].max_total_num_tokens, 200_000,
+            "width probe must backfill missing capacity on core-only pushed rows"
+        );
+        assert_eq!(
+            after_probe.loads[0].num_running_reqs, 1,
+            "capacity backfill must preserve newer pushed occupancy"
+        );
 
         // An answer that cannot verify width (e.g. Prometheus scrape) or
         // `FetchFailure::Unsupported` settles the probe immediately.
