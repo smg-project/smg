@@ -416,8 +416,8 @@ pub enum ZmqServerInfo {
     Trtllm(Box<trtllm_proto::GetServerInfoResponse>),
 }
 
-/// Run for a request's caller as the engine's client takes each of its
-/// frames: a request refused before that never runs it.
+/// Run for a request's caller as each of its frames is queued for the
+/// engine's input writer: a request refused before that never runs it.
 pub use engine_zmq_client::AtSend;
 
 /// Direct ZMQ connection to a same-host engine (vLLM EngineCore or TokenSpeed),

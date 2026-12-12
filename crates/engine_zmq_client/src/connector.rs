@@ -65,8 +65,8 @@ pub type TrtllmClient = Client<TrtllmProtocol>;
 /// The per-request output stream for the TensorRT-LLM connector.
 pub type TrtllmStream = RequestStream<TrtllmProtocol>;
 
-/// Run for a submit's caller when the input writer takes the request's frame,
-/// past every refusal of the client: a refused request never runs it.
+/// Run for a submit's caller once the request's frame is queued for the input
+/// writer, past every refusal of the client: a refused request never runs it.
 pub type AtSend<'a> = &'a mut (dyn FnMut() + Send);
 
 /// Per-request output channels are unbounded on purpose. The dispatcher fans
@@ -914,7 +914,7 @@ impl<P: EngineProtocol> ClientInner<P> {
     }
 
     /// Admit an Add and transfer the frame to the writer, running `at_send`
-    /// once the writer holds it. A managed owner can take the output stream
+    /// once the frame is queued for it. A managed owner can take the output stream
     /// as soon as the frame is queued.
     async fn send_add_to_engine(
         &self,
@@ -1798,9 +1798,9 @@ impl<P: EngineProtocol> Client<P> {
         self.submit_inner(request, extra_aux_frames, false).await
     }
 
-    /// [`submit_with_aux`](Self::submit_with_aux) running `at_send` when the
-    /// input writer takes the request's frame: a request refused here before
-    /// that never runs it.
+    /// [`submit_with_aux`](Self::submit_with_aux) running `at_send` once
+    /// the request's frame is queued for the input writer: a request refused
+    /// here before that never runs it.
     pub async fn submit_with_aux_at_send(
         &self,
         request: P::Request,
@@ -1996,8 +1996,9 @@ impl<P: EngineProtocol> Client<P> {
             .await
     }
 
-    /// [`send_typed`](Self::send_typed) running `at_send` when the input
-    /// writer takes the frame: a frame refused here before that never runs it.
+    /// [`send_typed`](Self::send_typed) running `at_send` once the
+    /// frame is queued for the input writer: a frame refused here before that
+    /// never runs it.
     pub async fn send_typed_at_send(
         &self,
         engine_id: &EngineId,
@@ -2030,7 +2031,7 @@ impl Client<TokenSpeedProtocol> {
     }
 
     /// [`submit_with_cache_session`](Self::submit_with_cache_session) running
-    /// `at_send` when the input writer takes the request's frame.
+    /// `at_send` once the request's frame is queued for the input writer.
     pub async fn submit_with_cache_session_at_send(
         &self,
         request: <TokenSpeedProtocol as EngineProtocol>::Request,
