@@ -376,6 +376,7 @@
       "then": {
         "required": [
           "replicas",
+          "discovery",
           "ports",
           "service",
           "logging",
@@ -397,6 +398,16 @@
         },
         "properties": {
           "replicas": { "type": "integer" },
+          "discovery": {
+            "type": "object",
+            "required": ["port", "kvConnectorAnnotation", "kvEngineIdAnnotation", "pairingProtocolLabel"],
+            "properties": {
+              "port": { "type": "integer" },
+              "kvConnectorAnnotation": { "type": "string" },
+              "kvEngineIdAnnotation": { "type": "string" },
+              "pairingProtocolLabel": { "type": "string" }
+            }
+          },
           "ports": {
             "type": "object",
             "required": ["gateway", "control", "replication", "admin"],
@@ -468,6 +479,25 @@
               "maxLength": 253,
               "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
             }
+          }
+        },
+        "discovery": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": ["boolean", "null"] },
+            "selector": { "type": ["string", "null"] },
+            "prefillSelector": { "type": ["string", "null"] },
+            "decodeSelector": { "type": ["string", "null"] },
+            "encodeSelector": { "type": ["string", "null"] },
+            "port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+            "modelIdFrom": {
+              "type": ["string", "null"],
+              "pattern": "^$|^[Nn][Aa][Mm][Ee][Ss][Pp][Aa][Cc][Ee]$|^label:.|^annotation:."
+            },
+            "kvConnectorAnnotation": { "type": ["string", "null"], "pattern": "^\\S(.*\\S)?$" },
+            "kvEngineIdAnnotation": { "type": ["string", "null"], "pattern": "^\\S(.*\\S)?$" },
+            "pairingProtocolLabel": { "type": ["string", "null"], "pattern": "^\\S(.*\\S)?$" }
           }
         },
         "spec": { "type": ["object", "null"] },
