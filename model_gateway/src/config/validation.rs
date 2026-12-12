@@ -2156,18 +2156,11 @@ impl ConfigValidator {
         Ok(())
     }
 
-    /// The refusals of a controller's address (`--grand-central-address`)
-    /// that could not be followed as it was given. The gateway decides over
-    /// the list it follows with its own engine, so the address needs Grand
-    /// Central on, in a mode that places by a routing policy. The
-    /// controller supplies the workers, so the address stands beside no
-    /// worker URL and no discovery provider. The cases of a gateway under a
-    /// controller serve one, and the controller builds on Linux and macOS
-    /// alone, so the address is refused elsewhere. The
-    /// root of the dial (`--grand-central-ca-cert-path`) proves that
-    /// controller's certificate, so it is refused where no address is
-    /// given. The validator holds a configuration to them, and so can a
-    /// start that is handed a configuration it never validated.
+    /// Check every `--grand-central-address` entry even when startup skips full validation.
+    /// The gateway needs Grand Central and a routing policy to place requests itself over the
+    /// controller's list. That list replaces worker URLs and discovery. Tests for this mode
+    /// start a controller, which builds only on Linux and macOS. The root file supplied with
+    /// `--grand-central-ca-cert-path` verifies the controller's certificate and needs an address.
     pub(crate) fn validate_grand_central_address(config: &RouterConfig) -> ConfigResult<()> {
         let Some(address) = &config.grand_central_address else {
             return match &config.grand_central_ca_cert_path {
@@ -2200,15 +2193,20 @@ impl ConfigValidator {
         if cfg!(not(any(target_os = "linux", target_os = "macos"))) {
             return refuse("a controller is followed on Linux and macOS alone");
         }
-        let shaped = address.parse::<Authority>().is_ok_and(|authority| {
-            !address.contains('@')
-                && url::Host::parse(authority.host()).is_ok()
-                && authority.port_u16().is_some_and(|port| port != 0)
-        });
-        if !shaped {
-            return refuse(
-                "the address is host:port, with a port from 1 to 65535 and brackets around an IPv6 address",
-            );
+        for (index, entry) in address.split(',').enumerate() {
+            let valid = entry.parse::<Authority>().is_ok_and(|authority| {
+                !entry.contains('@')
+                    && url::Host::parse(authority.host()).is_ok()
+                    && authority.port_u16().is_some_and(|port| port != 0)
+            });
+            if !valid {
+                let shape =
+                    "host:port, with a port from 1 to 65535 and brackets around an IPv6 address";
+                if address.contains(',') {
+                    return refuse(&format!("entry {} must be {shape}", index + 1));
+                }
+                return refuse(&format!("the address is {shape}"));
+            }
         }
         if config.mode.worker_count() != 0 {
             return refuse(

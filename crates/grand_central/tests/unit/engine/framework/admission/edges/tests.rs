@@ -65,11 +65,14 @@ fn admitted_reserving() -> (Admitted, Arc<LoadLimits>) {
 /// [`admitted_over`], under the words `hold` of its admission.
 fn admitted_holding(pool: usize, hold: Hold) -> (Admitted, Arc<LoadLimits>) {
     let rule = LoadLimitRule {
+        role: ["single", "decode", "encode"][pool],
+        index: 0,
         pool,
         terms: Coefficients::of(&[(CostTerm::Load(LoadField::Queued), 1.0)]),
         loads: true,
         bound: 4.0,
-        reopen: 0.5,
+        rest: 100,
+        reopen: 50,
         sent: None,
         untold: None,
         uncached: 0.0,
@@ -104,7 +107,7 @@ fn summed(load_limits: &LoadLimits, was: &mut Option<(f64, f64)>, now: Option<(f
 /// The turns `load_limits` tells since `said`.
 fn told(load_limits: &LoadLimits, said: &mut [Said]) -> Vec<(usize, Edge)> {
     let mut told = Vec::new();
-    load_limits.edges(said, |load_limit, edge| told.push((load_limit, edge)));
+    load_limits.edges(said, |rule, edge| told.push((rule.index, edge)));
     told
 }
 
@@ -419,7 +422,13 @@ fn the_upkeeps_pass_writes_one_line_for_a_turn_by_its_names() {
     });
     assert_eq!(text.matches("counts no worker").count(), 1, "{text}");
     assert_eq!(text.lines().count(), 1, "{text}");
-    for word in ["WARN", "admission=batch", "model=model-a", "load_limit=0"] {
+    for word in [
+        "WARN",
+        "admission=batch",
+        "model=model-a",
+        "role=single",
+        "load_limit=0",
+    ] {
         assert!(text.contains(word), "{word}: {text}");
     }
 }
@@ -462,7 +471,12 @@ fn each_turn_is_written_at_its_level_with_its_use_and_its_limit() {
     ];
     assert_eq!(text.lines().count(), wants.len(), "{text}");
     for (line, (level, words, numbers)) in text.lines().zip(wants) {
-        let names = ["admission=batch", "model=model-a", "load_limit=0"];
+        let names = [
+            "admission=batch",
+            "model=model-a",
+            "role=single",
+            "load_limit=0",
+        ];
         for word in [level, words, numbers].into_iter().chain(names) {
             assert!(line.contains(word), "{word}: {line}");
         }
@@ -489,6 +503,7 @@ fn an_encoders_line_that_closes_nothing_is_written_in_its_own_words() {
         words,
         "admission=batch",
         "model=model-a",
+        "role=encode",
         "load_limit=0",
     ] {
         assert!(text.contains(word), "{word}: {text}");
