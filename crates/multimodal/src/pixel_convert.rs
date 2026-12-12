@@ -20,10 +20,11 @@
 //! A patch layout cuts a channel into rows shorter than a vector step, read
 //! from pixels that interleave the three channels. On x86-64
 //! [`WireWriter::write_patches`] walks a whole [`PatchGrid`] with the formula:
-//! it gathers one channel of sixteen interleaved pixels with byte shuffles and
-//! runs the same arithmetic. A writer without the formula writes nothing and
-//! says so, and its processor walks the patches through the tables in a loop
-//! written for its own layout, which is cheaper there than a shared walk.
+//! it reads sixteen interleaved pixels once, gathers each channel of them with
+//! byte shuffles and runs the same arithmetic. A writer without the formula
+//! writes nothing and says so, and its processor walks the patches through
+//! the tables in a loop written for its own layout, which is cheaper there
+//! than a shared walk.
 //!
 //! The AArch64 path is the crate's only use of `core::arch` vector loads and
 //! stores, hence the local override of the workspace-wide
