@@ -818,6 +818,47 @@ fn ideographs_and_syllables_are_what_the_rules_make_of_them() {
     }
 }
 
+/// The words the encoder ends on `text` against those the library's
+/// normalizer and pre-tokenizer leave, under each of the 16 rule sets.
+fn words_are_the_library_s(text: &str) {
+    let punctuation = punctuation_of_every_code_point();
+    let (mut ours, mut theirs) = (String::new(), String::new());
+    for flags in every_rule_set() {
+        let normalizer = BertNormalizer::new(
+            flags.clean_text,
+            flags.handle_chinese_chars,
+            flags.strip_accents,
+            flags.lowercase,
+        );
+        let (_, encoder) = pair(&definition(flags));
+        direct_words(&encoder, text, &mut ours);
+        library_words(normalizer, &punctuation, text, &mut theirs);
+        assert_eq!(ours, theirs, "{text:?} under {flags:?}");
+    }
+}
+
+/// Marks the strip keeps, which the decomposition sorts by their class,
+/// compared as words (a word's text decides its ids under any vocabulary,
+/// where the ids of the small vocabulary are the unknown token either
+/// way). U+1D16D (class 226) and U+1D165 (216) on both sides of a removed
+/// character: the general run goes on past it, so the two marks swap. The
+/// decomposition of U+1D15F, U+1D158 U+1D165 (216), before U+1B44 (9): the
+/// order puts U+1B44 between them.
+#[test]
+fn kept_marks_are_sorted_as_the_library_sorts_them() {
+    let across_removed = "x\u{1d16d}\u{200b}\u{1d165}";
+    let after_decomposition = "\u{1d15f}\u{1b44}";
+    for text in [after_decomposition, across_removed] {
+        words_are_the_library_s(text);
+    }
+    let (_, uncased) = pair(&definition(UNCASED));
+    let mut words = String::new();
+    direct_words(&uncased, across_removed, &mut words);
+    assert_eq!(words, "\nx\u{1d165}\u{1d16d}");
+    direct_words(&uncased, after_decomposition, &mut words);
+    assert_eq!(words, "\n\u{1d158}\u{1b44}\u{1d165}");
+}
+
 /// The work of one encode on this thread.
 fn work_of(ours: &HuggingFaceTokenizer, text: &str) -> Work {
     WORK.with(|work| work.set(Work::default()));
