@@ -579,11 +579,12 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   A query that reads `refused` or `would-refuse` with no sum sees a row for each amount.
 
 - Behind a pushed spec a limit keeps the row of an amount that it states no more, where it took over a count under that amount.
-  A limit of another `by`, or one that gains its first kind or loses its last, takes nothing over and counts from zero.
+  A limit starts at zero if it changes scope, gains its first token kind or loses its last.
 
 - `smg_policy_admission_rate_limit_counters{admission,rate_limit}` is the counters the limit holds now.
-  A limit by admission holds one.
-  A limit by tenant holds one for each tenant whose budget is not full again: it spent within the last minute, or it is in debt.
+  A limit with `shared: true` holds one counter.
+  A per-tenant limit holds one counter per tracked tenant.
+  Upkeep drops counters whose budgets have refilled.
 
 - An end can leave a debt, and so can a request over its gateway's part, for up to one over `share` minutes.
 
@@ -602,7 +603,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - Each admission that a binding names has its series from the first scrape.
   A load limit has its two from the first request of its model, and a rate limit has its own from the first scrape.
 
-- A count never goes down while its admission's name stands in the spec in force, and a limit's while its place keeps its `by`.
+- An admission keeps its counts by name, and a rate limit also needs the same position and scope.
   A name that leaves the spec leaves the page, and one that comes back starts at zero.
 
 - A limit that gains its first kind of token, or loses its last, starts at zero too.

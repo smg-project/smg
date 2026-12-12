@@ -243,7 +243,8 @@ A queue that states its `size` and `timeout_ms` alone reserves nothing, does not
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `by` | string | `tenant` or `admission` | `tenant` | Whose budget the limit is. |
+| `shared` | boolean | `false` or `true` | `false` | Each tenant has its own budget. Set `true` for one budget across the admission. |
+| `by` | string | `tenant` or `admission` | Unset | Deprecated for one release. Use `shared: false` for `tenant` and `shared: true` for `admission`. A limit cannot set both keys. |
 | `requests_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in requests a minute. |
 | `tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in tokens of every kind together a minute. |
 | `uncached_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in uncached input tokens a minute: the part of a prompt that the worker computes. |

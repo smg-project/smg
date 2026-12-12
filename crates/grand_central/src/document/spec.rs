@@ -41,6 +41,7 @@ use crate::{
 
 mod digest;
 mod presets;
+mod rate_limit;
 mod refusal;
 pub(crate) mod routing_key;
 mod stages;
@@ -50,6 +51,7 @@ mod view_lists;
 pub use self::{
     digest::Digest,
     presets::{MANUAL_SESSION_HEADER, PRESETS},
+    rate_limit::RateLimitBy,
     refusal::RefusalSpec,
     stages::{
         AffinitySource, BestParams, BestWithTemperatureParams, BoundedLoadParams, BucketParams,
@@ -1720,64 +1722,58 @@ impl AdmissionLoadLimit {
     }
 }
 
-/// Whose budget a rate limit of an admission is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-#[non_exhaustive]
-pub enum RateLimitBy {
-    /// Each tenant's own: one budget for each tenant a request states.
-    #[default]
-    Tenant,
-    /// The admission's: one budget for every request of the bindings that
-    /// name the admission.
-    Admission,
-}
-
 /// One limit of an admission's `rate_limits`: a budget for a minute, in
 /// requests, in tokens, in the tokens of one kind, or in several of them.
 /// The validator holds its shape. The engine over worker lists runs a
 /// limit of an admission that is on: it counts each request, and refuses
 /// one over a budget in `enforce`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = rate_limit::scope_keys)]
 #[non_exhaustive]
 pub struct AdmissionRateLimit {
-    /// Whose budget the limit is (default `tenant`).
-    #[serde(default, skip_serializing_if = "is_default")]
+    /// Use `shared: false` for `tenant` and `shared: true` for `admission`.
+    #[serde(
+        default,
+        rename(serialize = "shared"),
+        serialize_with = "rate_limit::write_shared",
+        skip_serializing_if = "is_default"
+    )]
+    #[schemars(extend("deprecated" = true))]
     pub by: RateLimitBy,
     /// The budget in requests a minute: from 1 to 4294967295. Left out,
     /// requests have no budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub requests_per_minute: Option<u32>,
     /// The budget in tokens a minute, of every kind together: from 1 to
     /// 4294967295. Left out, tokens have no budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub tokens_per_minute: Option<u32>,
     /// The budget in uncached input tokens a minute, the part of a prompt
     /// that its worker computes: from 1 to 4294967295. Left out, that
     /// kind has no budget of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub uncached_tokens_per_minute: Option<u32>,
     /// The budget in cached input tokens a minute, the part of a prompt
     /// that its worker takes from a cache: from 1 to 4294967295. Left
     /// out, that kind has no budget of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub cached_tokens_per_minute: Option<u32>,
     /// The budget in output tokens a minute, the tokens of an answer:
     /// from 1 to 4294967295. Left out, that kind has no budget of its
     /// own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub output_tokens_per_minute: Option<u32>,
     /// The budget in input tokens a minute, the whole prompt, cached or
     /// not: from 1 to 4294967295. Left out, that kind has no budget of its
     /// own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub input_tokens_per_minute: Option<u32>,
     /// The seconds of its rate that each budget's bucket holds: from 1 to
     /// 60 (default 60, a whole minute's amount). A wave of requests behind
