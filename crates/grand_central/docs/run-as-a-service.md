@@ -293,6 +293,12 @@ Several controllers can run as replicas: one of them leads and decides, and the 
 They elect the leader over a *lease*, a lock that one replica holds at a time.
 With no lease flag a controller runs alone and leads itself.
 
+On each gateway, list the replicas' gateway listeners in the order to try them, as in `--grand-central-address gc-a:30100,gc-b:30100`.
+An empty or invalid entry prevents the gateway from starting.
+If a connection fails or a session ends, the gateway waits and tries the next address, starting over after the last.
+It follows up to two redirects in a row without waiting or losing its place in the list.
+[The leader changes](what-breaks-when-a-part-fails.md#the-leader-changes) explains what the new leader restores.
+
 | Flag | What it does |
 |---|---|
 | `--lease-file` | Elects a leader over a file, for the replicas on one host. |
