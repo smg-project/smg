@@ -50,10 +50,10 @@ use tokio::sync::broadcast::{
 use super::InProcess;
 use crate::{
     engine::{
-        records::{stated_rank, stated_ranks, stated_role, worker_id},
+        records::{load_row_options, stated_rank, stated_ranks, stated_role, worker_id},
         view::{FixedFacts, Role, WorkerId},
     },
-    load::load_report::ReportSample,
+    load::{load_report::ReportSample, LoadRowOptions},
     stages::Lifecycle,
     tracking::lease::Membership,
 };
@@ -211,6 +211,8 @@ pub(super) struct Joined {
     /// How many ranks the worker object stands for ([`stated_ranks`]): a report of several
     /// rows is told its named values where it lists that many.
     pub(super) ranks: usize,
+    /// Per-worker load-row conversion options (`records::load_row_options`).
+    pub(super) load_options: LoadRowOptions,
     /// The samples of the last report the stages were told for this
     /// record ([`report_samples`](crate::load::load_report::report_samples)):
     /// none until its first.
@@ -219,12 +221,14 @@ pub(super) struct Joined {
 
 impl Joined {
     fn of(worker: &dyn Worker) -> Self {
-        let spec = &worker.metadata().spec;
+        let metadata = worker.metadata();
+        let spec = &metadata.spec;
         Self {
             address: worker.url().into(),
             role: stated_role(spec),
             dp_rank: stated_rank(spec),
             ranks: stated_ranks(spec),
+            load_options: load_row_options(metadata),
             told: RefCell::default(),
         }
     }

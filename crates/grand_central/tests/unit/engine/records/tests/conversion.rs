@@ -494,6 +494,78 @@ fn a_draw_that_finds_the_claim_taken_counts_nothing() {
     assert_eq!(pool.conversions(), 1);
 }
 
+/// Multi-rank pushed reports date `load_sampled_at_micros` by their oldest
+/// rank's sample, and `TokenSpeed` decode workers opt out of active-KV
+/// counting even when a rank carries a retained `active_token_usage`.
+#[test]
+fn tokenspeed_opt_out_and_report_age_match_classic() {
+    use smg_worker::{
+        identity::{basic::RuntimeType, builder::BasicWorkerBuilder},
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType},
+    };
+
+    let clock = DecisionClock::new();
+    let t_old = Instant::now();
+    let t_new = t_old + Duration::from_millis(50);
+
+    let rank0 = SchedulerLoadSnapshot {
+        dp_rank: 0,
+        num_running_reqs: 1,
+        num_used_tokens: 45_000,
+        max_total_num_tokens: 200_000,
+        token_usage: 45_000.0 / 200_000.0,
+        sampled_at: Some(t_old),
+        ..Default::default()
+    };
+    let rank1 = SchedulerLoadSnapshot {
+        dp_rank: 1,
+        num_running_reqs: 0,
+        num_used_tokens: 0,
+        max_total_num_tokens: 200_000,
+        token_usage: 0.0,
+        sampled_at: Some(t_new),
+        ..Default::default()
+    };
+    let mut multi = WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: vec![rank0, rank1],
+        ..Default::default()
+    };
+    multi.sampled_at = Some(t_new);
+
+    let sglang_worker = <BasicWorkerBuilder>::new("http://decode-sglang:8000")
+        .worker_type(WorkerType::Decode)
+        .build();
+    let (row, sampled_micros) = stated_report(
+        &multi,
+        t_new,
+        Role::Decode,
+        load_row_options(sglang_worker.metadata()),
+        &clock,
+    );
+    assert_eq!(sampled_micros, clock.micros(t_old));
+    assert!(row.active_kv_tokens_counted);
+    assert_eq!(row.active_kv_tokens, 45_000);
+
+    let mut ts_report = one_rank_load(0, 0.1, 0.0);
+    ts_report.loads[0].num_running_reqs = 0;
+    ts_report.loads[0].max_total_num_tokens = 200_000;
+    ts_report.loads[0].active_token_usage = Some(0.1);
+    let ts_worker = <BasicWorkerBuilder>::new("http://decode-ts:8000")
+        .worker_type(WorkerType::Decode)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .build();
+    let (ts_row, _) = stated_report(
+        &ts_report,
+        t_new,
+        Role::Decode,
+        load_row_options(ts_worker.metadata()),
+        &clock,
+    );
+    assert!(!ts_row.active_kv_tokens_counted);
+    assert_eq!(ts_row.active_kv_tokens, 0);
+}
+
 #[test]
 fn a_report_of_two_ranks_is_as_old_as_its_oldest_rank() {
     let spec = applied("least_load");

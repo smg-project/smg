@@ -110,7 +110,7 @@
 //! clock (`RankClock`), so a quiet rank keeps reporting while another
 //! publishes. The record's routing core rides every
 //! batch; the engine's telemetry (cache hit rate, token counts, SGLang's
-//! sections) rides the heartbeats and the stream's first record. The
+//! sections) rides the heartbeats and each rank's first record. The
 //! gateway feeds the record where its `GetLoads` poll goes, admits nothing
 //! from a `load_only` batch, and does not poll a worker while its records
 //! arrive: `GetLoads` is the fallback. Before a rank's first batch there is
@@ -1674,6 +1674,7 @@ impl KvEventRelay {
             next_tick: tokio::time::Instant::now() + self.config.load_tick,
             due: VecDeque::new(),
             sample: 0,
+            seen_ranks: BTreeSet::new(),
         };
         Ok(Box::pin(stream::unfold(
             subscriber,
@@ -1755,6 +1756,8 @@ struct Subscriber {
     due: VecDeque<common::KvEventBatch>,
     /// Records sent on this stream.
     sample: u64,
+    /// Ranks that have already carried full telemetry on this stream.
+    seen_ranks: BTreeSet<Option<i32>>,
 }
 
 /// What the live wait ended with.
@@ -1768,7 +1771,7 @@ impl Subscriber {
     fn stamped(&mut self, mut batch: common::KvEventBatch) -> common::KvEventBatch {
         batch.load = self
             .current(batch.dp_rank)
-            .map(|record| self.record(record, false));
+            .map(|record| self.record(batch.dp_rank, record, false));
         let now = tokio::time::Instant::now();
         let index = self
             .ranks
@@ -1791,13 +1794,19 @@ impl Subscriber {
 
     /// `record`, read by [`current`](Self::current), numbered as the next
     /// one sent on this stream.
-    fn record(&mut self, mut record: common::EngineLoad, load_only: bool) -> common::EngineLoad {
+    fn record(
+        &mut self,
+        rank: Option<i32>,
+        mut record: common::EngineLoad,
+        load_only: bool,
+    ) -> common::EngineLoad {
         self.sample += 1;
         record.sample = self.sample;
         record.load_only = load_only;
-        // The telemetry rides the heartbeats and the stream's first record;
-        // an event batch, one per scheduler step, carries the core only.
-        if !load_only && self.sample > 1 {
+        // The telemetry rides the heartbeats and each rank's first record;
+        // an event batch after that, one per scheduler step, carries the core only.
+        let first_for_rank = self.seen_ranks.insert(rank);
+        if !load_only && !first_for_rank {
             smg_grpc_client::engine_load::core_only(&mut record);
         }
         record
@@ -1838,7 +1847,7 @@ impl Subscriber {
             }
             // The record read for the change check is the one sent: one
             // build per rank and tick, whether or not it goes out.
-            let record = self.record(current, true);
+            let record = self.record(Some(rank), current, true);
             if let Some(clock) = self.clocks.get_mut(index) {
                 clock.sent(&record, now);
             }

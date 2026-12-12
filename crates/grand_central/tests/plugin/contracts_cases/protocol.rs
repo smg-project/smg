@@ -55,7 +55,14 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
         ProtoMirror {
             message: "LoadRow",
             record: load_row_record(),
-            host_only: &["resident_counted"],
+            host_only: &[
+                "resident_counted",
+                "active_kv_tokens",
+                "active_kv_tokens_counted",
+                "active_kv_invalid",
+                "dp_ranks",
+                "attn_dp_width",
+            ],
             wire_only: &[],
             wire: &[
                 ("running", Type::Uint32),
@@ -89,7 +96,12 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
         ProtoMirror {
             message: "Candidate",
             record: candidate_record(),
-            host_only: &["position", "load_sampled_at_micros", "engine"],
+            host_only: &[
+                "position",
+                "load_sampled_at_micros",
+                "engine",
+                "pinned_attn_dp_width",
+            ],
             wire_only: affinity_record(),
             wire: &[
                 ("id", Type::Fixed64),

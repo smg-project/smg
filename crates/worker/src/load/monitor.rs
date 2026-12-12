@@ -329,6 +329,10 @@ fn dp_rank_token_loads(report: &WorkerLoadResponse) -> HashMap<isize, isize> {
         .collect()
 }
 
+/// Monotonic identifier assigned to each spawned group polling loop so an
+/// aborted loop resets only its own in-flight width probes.
+static NEXT_GROUP_LOOP_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Per-group polling loop state.
 struct GroupState {
     handle: JoinHandle<()>,
@@ -337,6 +341,8 @@ struct GroupState {
     /// at its next tick, and a tick ends at the next beat at the latest
     /// ([`WorkerMonitor::ask_joined`]).
     joins: Arc<Joined>,
+    /// Unique identifier of the spawned [`group_monitor_loop`] task.
+    loop_id: u64,
 }
 
 /// The workers that joined a group and that its loop has yet to ask, the
@@ -540,6 +546,58 @@ pub trait LoadConsumer: Send + Sync {
     }
 }
 
+/// Authoritative managed rank count recorded from a native `GetLoads` poll
+/// for one worker incarnation.
+type PolledRankCount = (Weak<dyn Worker>, usize, Instant);
+
+/// Monotonic claim identifier for decode width/capacity probes so late
+/// completions from superseded claims (after readiness eviction/recreation or
+/// deadline reclaim) cannot settle or adjust backoff on a newer claim.
+static NEXT_WIDTH_PROBE_CLAIM: AtomicU64 = AtomicU64::new(1);
+
+/// One engine member's decode probe outcome paired with its optional claim ID.
+type ProbeClaimAnswer = (Arc<dyn Worker>, Option<WorkerLoadResponse>, Option<u64>);
+
+/// Active claim for an out-of-band decode probe or backoff-governed membership
+/// poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DecodeProbeClaim {
+    claim_id: u64,
+    /// `true` when `managed_ranks` is already known yet pushed rows do not
+    /// match the verified rank set/width, so an ordinary poll is needed to
+    /// fetch missing rows or prune removed ranks rather than a probe-only RPC.
+    full_poll: bool,
+}
+
+/// Bounded retry state for the fallback poll that establishes a decode
+/// worker's authoritative managed rank width or recovers missing per-rank KV
+/// capacities while its push stream is fresh.
+#[derive(Clone, Copy, Debug)]
+enum WidthProbeState {
+    /// Ready to issue a probe (or retry after a transient failure once
+    /// `next_retry_at` has elapsed).
+    Ready {
+        failures: u32,
+        next_retry_at: Option<Instant>,
+    },
+    /// A probe RPC is currently in flight (reclaimed if its owning group loop
+    /// is aborted or if it outlives the poll deadline).
+    InFlight {
+        claim_id: u64,
+        failures: u32,
+        interval: Duration,
+        claimed_at: Instant,
+        owner_loop: u64,
+    },
+    /// A populated answer that lists every rank it declares arrived (with or
+    /// without verifying rank width) without discarding a positive capacity
+    /// for a live rank still lacking one, or the endpoint reported
+    /// `Unsupported`. A partial answer or a freshness conflict leaving a live
+    /// rank without capacity backs off and retries instead of settling (and
+    /// re-arms from `Settled` if hit on an ordinary poll).
+    Settled,
+}
+
 /// A worker's pushed report on file, with the incarnation whose record
 /// started it. A reset holds the report to that worker: one that left, was
 /// replaced or left `Ready` while registry events were lost is evicted
@@ -550,6 +608,19 @@ pub trait LoadConsumer: Send + Sync {
 struct PushedFile {
     report: WorkerLoadResponse,
     pusher: Arc<dyn Worker>,
+    /// Managed rank count known from the worker (`Some(1)` for a rank-pinned
+    /// worker, `dp_size` for an unpinned worker that declares it, `None` when
+    /// the worker's total rank count is unknown).
+    managed_ranks: Option<usize>,
+    /// Observation instant of `managed_ranks` when learned from an
+    /// authoritative poll/probe, used to prevent delayed replies from
+    /// restoring an obsolete worker width.
+    managed_ranks_at: Option<Instant>,
+    /// Latest complete authoritative rank list (`!dp_rank_count_unverified &&
+    /// ranks_are_dp_ranks() && lists_every_rank()`) and its observation
+    /// instant, used to filter delayed replies and reject obsolete capacities
+    /// for ranks removed by a newer complete poll.
+    authoritative_ranks: Option<(Instant, Vec<i32>)>,
     /// When each row of the report last had each of its two fixed token
     /// counts stated: one statement a row, in the rows' order. A row comes
     /// and goes with its statement ([`Self::retain_rows`]).
@@ -559,6 +630,17 @@ struct PushedFile {
     /// until a flush finds the pusher `Ready`: that one writes every
     /// rank's series, publishes the report and clears the mark.
     series_held: bool,
+    /// Fallback-poll probe state for establishing a decode worker's managed
+    /// rank width or recovering missing per-rank KV capacities with bounded
+    /// backoff on transient fetch failures.
+    width_probe: WidthProbeState,
+    /// Latest observation instant at which each rank's KV capacity was
+    /// observed (a pushed record's receipt time minus `record.age()` when
+    /// stating `TOTAL_TOKENS`, an ordinary poll's or decode probe's request
+    /// start time, or an authoritative rank removal), used to reject delayed
+    /// poll/probe values older than a newer capacity statement (including
+    /// explicit zero capacity and removed ranks).
+    rank_kv_capacity_at: FxHashMap<i32, Instant>,
     /// The pusher stands in the flush's queue: a record of the same window
     /// queues it once.
     queued: bool,
@@ -566,14 +648,225 @@ struct PushedFile {
 
 impl PushedFile {
     /// An empty report that the first record of `pusher` starts.
-    fn started_by(pusher: &Arc<dyn Worker>) -> Self {
+    fn started_by(pusher: &Arc<dyn Worker>, polled_ranks: Option<(usize, Instant)>) -> Self {
+        let (managed_ranks, managed_ranks_at) = if pusher.dp_rank().is_some() {
+            (Some(1), None)
+        } else if let Some(dp_size) = pusher.dp_size().filter(|&n| n > 0) {
+            (Some(dp_size), None)
+        } else if let Some((count, observed_at)) = polled_ranks {
+            (Some(count), Some(observed_at))
+        } else {
+            (None, None)
+        };
+        let report = WorkerLoadResponse {
+            dp_rank_count_unverified: managed_ranks.is_none(),
+            ..Default::default()
+        };
         Self {
-            report: WorkerLoadResponse::default(),
+            report,
             pusher: Arc::clone(pusher),
+            managed_ranks,
+            managed_ranks_at,
+            authoritative_ranks: None,
             counts_stated: Vec::new(),
             series_held: false,
+            width_probe: WidthProbeState::Ready {
+                failures: 0,
+                next_retry_at: None,
+            },
+            rank_kv_capacity_at: FxHashMap::default(),
             queued: false,
         }
+    }
+
+    /// Records the latest observation instant at which a rank's capacity was
+    /// explicitly stated (on the push stream with `TOTAL_TOKENS`, on an
+    /// ordinary poll row overwrite, or on an authoritative rank removal).
+    /// Returns `true` and clears any older probe-learned fallback capacity for
+    /// that rank when `observed_at` is at least as new as any prior
+    /// observation; returns `false` without clearing a newer fallback when
+    /// `observed_at` predates an existing observation.
+    fn record_stated_capacity(&mut self, dp_rank: i32, observed_at: Instant) -> bool {
+        if self
+            .rank_kv_capacity_at
+            .get(&dp_rank)
+            .is_some_and(|&prev| observed_at < prev)
+        {
+            return false;
+        }
+        self.rank_kv_capacity_at.insert(dp_rank, observed_at);
+        self.report.remove_rank_kv_capacity(dp_rank);
+        true
+    }
+
+    /// Applies per-rank KV capacities from a poll or decode probe started at
+    /// `observed_at` (ignoring any rank in `skip_ranks` and any rank whose
+    /// latest recorded capacity observation is newer than `observed_at`).
+    /// Positive capacities merge into `report.rank_kv_capacities` (and mark
+    /// matching zero-capacity rows as `TOTAL_TOKENS`-kept without copying
+    /// probe capacity into public row fields); explicit zero capacities evict
+    /// stale cached entries; complete authoritative responses also prune
+    /// cached ranks they omit. Returns `(changed, conflict_at)`, where
+    /// `changed` reports whether `report.rank_kv_capacities` or fallback row
+    /// markers changed and `conflict_at` holds the latest conflicting
+    /// observation instant when a positive capacity for a live rank lacking
+    /// capacity was discarded as stale.
+    fn apply_polled_kv_capacities(
+        &mut self,
+        load: &WorkerLoadResponse,
+        observed_at: Instant,
+        skip_ranks: &[i32],
+    ) -> (bool, Option<Instant>) {
+        if !load.ranks_are_dp_ranks() {
+            return (false, None);
+        }
+        let mut changed = false;
+        let mut conflict_at: Option<Instant> = None;
+        let mut positive: Vec<(i32, i32)> = Vec::new();
+        for entry in &load.loads {
+            if skip_ranks.contains(&entry.dp_rank) {
+                continue;
+            }
+            if let Some(&prev) = self
+                .rank_kv_capacity_at
+                .get(&entry.dp_rank)
+                .filter(|&&prev| observed_at < prev)
+            {
+                if entry.max_total_num_tokens > 0
+                    && self.report.loads.iter().any(|row| {
+                        row.dp_rank == entry.dp_rank
+                            && row.max_total_num_tokens <= 0
+                            && self.report.fallback_rank_kv_capacity(row.dp_rank).is_none()
+                    })
+                {
+                    conflict_at = Some(conflict_at.map_or(prev, |cur| cur.max(prev)));
+                }
+                continue;
+            }
+            self.rank_kv_capacity_at.insert(entry.dp_rank, observed_at);
+            if entry.max_total_num_tokens > 0 {
+                positive.push((entry.dp_rank, entry.max_total_num_tokens));
+            } else if self.report.remove_rank_kv_capacity(entry.dp_rank) {
+                changed = true;
+            }
+        }
+        if !positive.is_empty() {
+            for &(rank, _) in &positive {
+                if let Some(row) = self
+                    .report
+                    .loads
+                    .iter_mut()
+                    .find(|row| row.dp_rank == rank && row.max_total_num_tokens <= 0)
+                {
+                    if !row.kept.contains(LoadTelemetry::TOTAL_TOKENS) {
+                        row.kept.insert(LoadTelemetry::TOTAL_TOKENS);
+                        changed = true;
+                    }
+                }
+            }
+            if self.report.merge_rank_kv_capacities(positive) {
+                changed = true;
+            }
+        }
+        if !load.dp_rank_count_unverified && load.lists_every_rank() {
+            let omitted: Vec<i32> =
+                self.report
+                    .rank_kv_capacities
+                    .as_deref()
+                    .map_or_else(Vec::new, |caps| {
+                        caps.iter()
+                            .map(|&(rank, _)| rank)
+                            .filter(|&rank| {
+                                !load.loads.iter().any(|entry| entry.dp_rank == rank)
+                                    && self
+                                        .rank_kv_capacity_at
+                                        .get(&rank)
+                                        .is_none_or(|&prev| observed_at >= prev)
+                            })
+                            .collect()
+                    });
+            for rank in omitted {
+                self.rank_kv_capacity_at.insert(rank, observed_at);
+                if self.report.remove_rank_kv_capacity(rank) {
+                    changed = true;
+                }
+            }
+        }
+        (changed, conflict_at)
+    }
+
+    /// Whether this decode worker still needs a width/capacity probe or a
+    /// backoff-governed membership poll: its managed rank width is unknown,
+    /// its pushed rows do not match the known rank width/authoritative set, or
+    /// at least one core-only pushed row omitted KV capacity with no
+    /// probe-learned fallback capacity yet.
+    fn needs_decode_probe(&self) -> bool {
+        self.managed_ranks.is_none()
+            || self.report.dp_rank_count_unverified
+            || self.report.loads.iter().any(|row| {
+                row.max_total_num_tokens <= 0
+                    && row.kept.contains(LoadTelemetry::TOTAL_TOKENS)
+                    && self.report.fallback_rank_kv_capacity(row.dp_rank).is_none()
+            })
+    }
+
+    /// Records the engine's declared managed rank count from an authoritative
+    /// native `GetLoads` poll started at `observed_at` so unpinned workers
+    /// whose `spec.dp_size` was not set verify pushed rank coverage without
+    /// letting delayed replies restore an obsolete width.
+    fn record_polled_ranks(&mut self, declared: usize, observed_at: Instant) -> bool {
+        if self.pusher.dp_rank().is_none()
+            && declared > 0
+            && self.managed_ranks_at.is_none_or(|prev| observed_at >= prev)
+        {
+            self.managed_ranks = Some(declared);
+            self.managed_ranks_at = Some(observed_at);
+            self.update_dp_rank_count();
+            return true;
+        }
+        false
+    }
+
+    /// Records the latest complete authoritative rank list (`lists_every_rank`)
+    /// so delayed replies started before a rank was removed can be filtered to
+    /// the current rank set and width.
+    fn record_authoritative_ranks(&mut self, load: &WorkerLoadResponse, observed_at: Instant) {
+        if !load.dp_rank_count_unverified
+            && load.ranks_are_dp_ranks()
+            && load.lists_every_rank()
+            && self
+                .authoritative_ranks
+                .as_ref()
+                .is_none_or(|(prev_at, _)| observed_at >= *prev_at)
+        {
+            let mut ranks: Vec<i32> = load.loads.iter().map(|entry| entry.dp_rank).collect();
+            ranks.sort_unstable();
+            ranks.dedup();
+            self.authoritative_ranks = Some((observed_at, ranks));
+            self.update_dp_rank_count();
+        }
+    }
+
+    /// Updates `report.dp_rank_count` to match the rows on file (preserving
+    /// the pushed-file invariant that `dp_rank_count == loads.len()`) and
+    /// marks `report.dp_rank_count_unverified` whenever the worker's managed
+    /// rank width is unknown, the row count does not exactly match it, or the
+    /// rows on file disagree with the latest authoritative rank set.
+    fn update_dp_rank_count(&mut self) {
+        self.report.dp_rank_count = i32::try_from(self.report.loads.len()).unwrap_or(i32::MAX);
+        let exact_width = self
+            .managed_ranks
+            .is_some_and(|expected| self.report.loads.len() == expected);
+        let matches_authoritative = self.authoritative_ranks.as_ref().is_none_or(|(_, auth)| {
+            self.report.loads.len() == auth.len()
+                && self
+                    .report
+                    .loads
+                    .iter()
+                    .zip(auth)
+                    .all(|(row, &rank)| row.dp_rank == rank)
+        });
+        self.report.dp_rank_count_unverified = !(exact_width && matches_authoritative);
     }
 
     /// Keeps the rows `keep` says to, each with the statement of its two
@@ -778,6 +1071,10 @@ pub struct WorkerMonitor<G> {
     /// answer: the lock rule of [`LoadSink`]. Each report stands with the
     /// incarnation that started it ([`PushedFile`]).
     pushed_reports: Mutex<FxHashMap<String, PushedFile>>,
+    /// Authoritative managed rank counts observed from native `GetLoads` polls
+    /// for each worker incarnation, so an unpinned worker without `spec.dp_size`
+    /// retains its verified rank width across subsequent pushed heartbeats.
+    polled_rank_counts: Mutex<FxHashMap<String, PolledRankCount>>,
     /// The workers whose report changed since the last coalesced publish,
     /// each the incarnation that pushed, for the publish fence. A file's
     /// mark keeps its pusher here once a window, so a record hashes no URL
@@ -944,6 +1241,7 @@ impl<G: Generation> WorkerMonitor<G> {
             eviction_flush_task: Mutex::new(None),
             liveness_sweep_task: Mutex::new(None),
             pushed_reports: Mutex::new(FxHashMap::default()),
+            polled_rank_counts: Mutex::new(FxHashMap::default()),
             pending_pushed: Mutex::new(Vec::new()),
             pushed_notify: Arc::new(Notify::new()),
             pushed_flush_task: Mutex::new(None),
@@ -1063,7 +1361,14 @@ impl<G: Generation> WorkerMonitor<G> {
             if !self.worker_registry.is_current_handle(worker) {
                 return;
             }
-            let started = PushedFile::started_by(worker);
+            let polled_ranks = self
+                .polled_rank_counts
+                .lock()
+                .get(url)
+                .and_then(|(w, n, at)| {
+                    Weak::ptr_eq(w, &Arc::downgrade(worker)).then_some((*n, *at))
+                });
+            let started = PushedFile::started_by(worker, polled_ranks);
             if let Some(left) = reports.insert(url.to_string(), started) {
                 // The report replaced was a worker's whose eviction is still
                 // to come. The sink forgets it here, under this hold, so the
@@ -1099,23 +1404,72 @@ impl<G: Generation> WorkerMonitor<G> {
         if dropped != 0 {
             Metrics::record_engine_load_values_dropped(url, dropped);
         }
+        let mut previous_cap = 0i32;
+        let mut previous_kept_total = false;
         let at = match report
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank)
         {
             Ok(at) => {
+                previous_cap = report.loads[at].max_total_num_tokens;
+                previous_kept_total = report.loads[at].kept.contains(LoadTelemetry::TOTAL_TOKENS);
                 let previous = std::mem::replace(&mut report.loads[at], fresh);
                 keep_telemetry(&mut report.loads[at], previous, record.telemetry());
                 at
             }
             Err(at) => {
                 report.loads.insert(at, fresh);
-                report.dp_rank_count = i32::try_from(report.loads.len()).unwrap_or(i32::MAX);
+                file.update_dp_rank_count();
+                // A delayed push from a rank outside the latest authoritative
+                // membership or exceeding the known managed width contradicts
+                // our settled membership view: re-arm width/membership recheck.
+                if file.report.dp_rank_count_unverified
+                    && (file
+                        .managed_ranks
+                        .is_some_and(|expected| file.report.loads.len() > expected)
+                        || file
+                            .authoritative_ranks
+                            .as_ref()
+                            .is_some_and(|(_, auth)| !auth.contains(&dp_rank)))
+                    && matches!(file.width_probe, WidthProbeState::Settled)
+                {
+                    file.width_probe = WidthProbeState::Ready {
+                        failures: 0,
+                        next_retry_at: None,
+                    };
+                }
                 // A row that is new on the file has had nothing stated.
                 file.counts_stated.insert(at, CountsStated::default());
                 at
             }
         };
+        // When a pushed record explicitly states `max_total_num_tokens`
+        // (whether positive or explicit zero), date the capacity observation
+        // by receipt time minus `record.age()` (ignoring the extra one-way
+        // wire margin) and clear any older probe-learned fallback capacity for
+        // that rank. If an aged heartbeat predates a newer accepted capacity
+        // (whether positive or zero, on the row or in probe-learned fallback),
+        // preserve that newer capacity so delayed heartbeats never regress it.
+        if record.telemetry().contains(LoadTelemetry::TOTAL_TOKENS) {
+            let capacity_at = received_at.checked_sub(record.age()).unwrap_or(received_at);
+            let fresh_cap = file.record_stated_capacity(dp_rank, capacity_at);
+            if !fresh_cap {
+                if previous_cap > 0 {
+                    file.report.loads[at].max_total_num_tokens = previous_cap;
+                    if previous_kept_total {
+                        file.report.loads[at]
+                            .kept
+                            .insert(LoadTelemetry::TOTAL_TOKENS);
+                    }
+                } else if file.report.fallback_rank_kv_capacity(dp_rank).is_some() {
+                    file.report.loads[at].max_total_num_tokens = 0;
+                    file.report.loads[at]
+                        .kept
+                        .insert(LoadTelemetry::TOTAL_TOKENS);
+                }
+            }
+        }
+        let report = &mut file.report;
         // A token count the entry keeps is offered by name as old as its
         // last statement, for each rank of the report: the age counts back
         // from the entry's own sample.
@@ -1216,82 +1570,222 @@ impl<G: Generation> WorkerMonitor<G> {
         polled_at: Instant,
     ) -> (Vec<SchedulerLoadSnapshot>, Option<Instant>) {
         let mut reports = self.pushed_reports.lock();
+        let worker = self.worker_registry.get_by_url(url);
+        if let Some(worker) = worker.as_ref() {
+            self.record_polled_rank_count(worker, load, polled_at);
+        }
         let mut ranks = PolledRanks::default();
         if let Some(classic) = self.classic.as_ref() {
             let on_file = reports.get(url).map(|file| &file.report);
             classic.merge(url, load, on_file, polled_at, &mut ranks);
         }
-        Self::lay_polled(&mut reports, url, load, &ranks, polled_at)
+        let laid = Self::lay_polled(
+            &mut reports,
+            url,
+            worker.as_ref(),
+            load,
+            &ranks,
+            polled_at,
+            polled_at,
+        );
+        (laid.newer, laid.sampled_at)
     }
 
     /// The file's half of a poll's answer with rows for one member (`load`,
     /// the report of `url`), by the ranks the sink named for the member's
-    /// engine: the row of a rank whose stream is the newer stays and is
-    /// handed back, any other takes the answer's entry for it, and the row
-    /// of a rank that leaves is dropped, so the worker's next pushed record
-    /// does not publish it again. A worker with no pushed record on file has
-    /// no report to lay: the poll's report stands on its own. Returns the
-    /// rows of the newer ranks and, when there are any, the report on file's
-    /// sample instant, for a publish that carries them over the poll's under
-    /// their own sample boundary. `polled_at` is the instant the poll's
-    /// report is dated at: a row that takes the answer's entry is sampled
-    /// then ([`SchedulerLoadSnapshot::sampled_at`]) and has its two fixed
-    /// token counts stated then ([`CountsStated`]), whatever other ranks
-    /// the file lists.
+    /// engine: the row of a rank whose stream or prior poll is newer stays and
+    /// is handed back, any other takes the answer's entry for it (keeping
+    /// probe-derived fallback capacities in `rank_kv_capacities` rather than
+    /// copying them into public row fields), and the row of a rank that leaves
+    /// is dropped, so the worker's next pushed record does not publish it
+    /// again. A worker with no pushed record on file has no report to lay: the
+    /// poll's report stands on its own. Returns a [`LaidPolled`] carrying the
+    /// preserved newer rows, their sample instant, fallback KV capacities,
+    /// ranks whose probe-derived fallback stays out-of-band on the published
+    /// poll, the latest authoritative rank filter for delayed replies, and any
+    /// freshness-conflict instant that discarded a positive capacity for a
+    /// live rank lacking one. `polled_at` is the instant the poll's report is
+    /// dated at (response time), while `capacity_at` is the request start time
+    /// used to order capacity and width observations against pushed heartbeats,
+    /// overlapping polls, and decode probes.
     fn lay_polled(
         reports: &mut FxHashMap<String, PushedFile>,
         url: &str,
+        worker: Option<&Arc<dyn Worker>>,
         load: &WorkerLoadResponse,
         ranks: &PolledRanks,
         polled_at: Instant,
-    ) -> (Vec<SchedulerLoadSnapshot>, Option<Instant>) {
+        capacity_at: Instant,
+    ) -> LaidPolled {
         // A rollup from a gateway registered as a worker is keyed by
         // downstream worker, not by rank: its entries all say rank 0 and
         // would collapse into one slot (the sink's merge and the DP cache
         // apply the same guard).
         if !load.ranks_are_dp_ranks() {
-            return (Vec::new(), None);
+            return LaidPolled::default();
         }
         let Some(file) = reports.get_mut(url) else {
-            return (Vec::new(), None);
+            return LaidPolled::default();
         };
+        if worker.is_some_and(|handle| !Arc::ptr_eq(&file.pusher, handle)) {
+            return LaidPolled::default();
+        }
+        if !load.dp_rank_count_unverified {
+            if let Some(declared) = usize::try_from(load.dp_rank_count).ok().filter(|&n| n > 0) {
+                file.record_polled_ranks(declared, capacity_at);
+            }
+        }
+        file.record_authoritative_ranks(load, capacity_at);
+        let authoritative_ranks = file
+            .authoritative_ranks
+            .as_ref()
+            .and_then(|(auth_at, auth)| (capacity_at < *auth_at).then(|| auth.clone()));
         let on_file = file.report.loads.len();
         let mut newer = Vec::new();
+        let mut has_stream_newer = false;
+        let mut overwritten_ranks: Vec<i32> = Vec::new();
+        let mut skip_fallback_ranks: Vec<i32> = Vec::new();
+        let mut keep_fallback_ranks: Vec<i32> = Vec::new();
+        let mut preserve_row_ranks: Vec<i32> = Vec::new();
+        let mut fallback_only_ranks: Vec<(i32, bool)> = Vec::new();
+        let mut conflict_at: Option<Instant> = None;
+        if let Some(ref auth) = authoritative_ranks {
+            for entry in &load.loads {
+                if !auth.contains(&entry.dp_rank) {
+                    skip_fallback_ranks.push(entry.dp_rank);
+                }
+            }
+        }
+        for row in &file.report.loads {
+            let Some(&prev) = file
+                .rank_kv_capacity_at
+                .get(&row.dp_rank)
+                .filter(|&&prev| capacity_at < prev)
+            else {
+                continue;
+            };
+            let Some(entry) = load.loads.iter().find(|entry| entry.dp_rank == row.dp_rank) else {
+                continue;
+            };
+            if ranks.newer.contains(&row.dp_rank) {
+                // This rank's pushed row is newer than the poll and will be
+                // kept as-is, but discarding a positive polled capacity while
+                // the newer pushed row still lacks capacity (for example an
+                // explicit-zero heartbeat) must still record a conflict so
+                // `reconcile_engine` does not settle the probe.
+                if entry.max_total_num_tokens > 0
+                    && row.max_total_num_tokens <= 0
+                    && file.report.fallback_rank_kv_capacity(row.dp_rank).is_none()
+                {
+                    conflict_at = Some(conflict_at.map_or(prev, |cur| cur.max(prev)));
+                }
+                continue;
+            }
+            if row.kept.contains(LoadTelemetry::TOTAL_TOKENS) {
+                // Core-only row with a newer probe observation: keep probe
+                // capacity out-of-band in `rank_kv_capacities` instead of
+                // copying it into public fixed-count row fields.
+                let has_fallback = file.report.fallback_rank_kv_capacity(row.dp_rank).is_some();
+                if entry.max_total_num_tokens > 0 && !has_fallback {
+                    conflict_at = Some(conflict_at.map_or(prev, |cur| cur.max(prev)));
+                }
+                fallback_only_ranks.push((row.dp_rank, has_fallback));
+            } else {
+                // A newer poll or `TOTAL_TOKENS` push owns this row's capacity
+                // and occupancy together: preserve the whole row on both file
+                // and published poll so capacity and ratio never mix.
+                preserve_row_ranks.push(row.dp_rank);
+                if entry.max_total_num_tokens > 0 && row.max_total_num_tokens <= 0 {
+                    conflict_at = Some(conflict_at.map_or(prev, |cur| cur.max(prev)));
+                }
+            }
+        }
         file.retain_rows(|row, stated| {
             if ranks.newer.contains(&row.dp_rank) {
+                if row.max_total_num_tokens > 0 || !row.kept.contains(LoadTelemetry::TOTAL_TOKENS) {
+                    skip_fallback_ranks.push(row.dp_rank);
+                }
+                has_stream_newer = true;
+                newer.push(row.clone());
+                return true;
+            }
+            if preserve_row_ranks.contains(&row.dp_rank) {
+                skip_fallback_ranks.push(row.dp_rank);
                 newer.push(row.clone());
                 return true;
             }
             if let Some(entry) = load.loads.iter().find(|entry| entry.dp_rank == row.dp_rank) {
+                if fallback_only_ranks
+                    .iter()
+                    .any(|&(rank, _)| rank == row.dp_rank)
+                {
+                    row.clone_from(entry);
+                    row.max_total_num_tokens = 0;
+                    row.kept.insert(LoadTelemetry::TOTAL_TOKENS);
+                    row.sampled_at = Some(polled_at);
+                    *stated = CountsStated::default();
+                    keep_fallback_ranks.push(row.dp_rank);
+                    skip_fallback_ranks.push(row.dp_rank);
+                    return true;
+                }
                 // The row is the answer's from here: sampled at the poll's
                 // instant, with both counts stated then.
                 row.clone_from(entry);
                 row.sampled_at = Some(polled_at);
                 *stated = CountsStated::both(polled_at);
+                overwritten_ranks.push(row.dp_rank);
+                skip_fallback_ranks.push(row.dp_rank);
                 return true;
             }
             !ranks.leaving.contains(&row.dp_rank)
         });
-        let report = &mut file.report;
-        if report.loads.len() < on_file {
-            report.dp_rank_count = i32::try_from(report.loads.len()).unwrap_or(i32::MAX);
+        for rank in overwritten_ranks {
+            file.record_stated_capacity(rank, capacity_at);
         }
-        let sampled_at = if newer.is_empty() {
-            None
-        } else {
+        for &rank in &ranks.leaving {
+            file.record_stated_capacity(rank, capacity_at);
+        }
+        let (_, fallback_conflict_at) =
+            file.apply_polled_kv_capacities(load, capacity_at, &skip_fallback_ranks);
+        if let Some(at) = fallback_conflict_at {
+            conflict_at = Some(conflict_at.map_or(at, |cur| cur.max(at)));
+        }
+        if file.report.loads.len() < on_file {
+            file.update_dp_rank_count();
+        }
+        let report = &mut file.report;
+        let sampled_at = if has_stream_newer {
             report.sampled_at
+        } else {
+            newer.iter().filter_map(|row| row.sampled_at).min()
         };
-        (newer, sampled_at)
+        let fallback_caps = report.rank_kv_capacities.clone();
+        LaidPolled {
+            newer,
+            sampled_at,
+            fallback_caps,
+            keep_fallback_ranks,
+            authoritative_ranks,
+            conflict_at,
+        }
     }
 
     /// The file's half of an answer that brought a member no row: the rows
-    /// of the ranks that leave are dropped. A report left without ranks
-    /// publishes nothing.
-    fn drop_leaving(reports: &mut FxHashMap<String, PushedFile>, url: &str, leaving: &[i32]) {
+    /// of the ranks that leave are dropped and their removal observation
+    /// instant is retained so older delayed polls cannot cache obsolete
+    /// capacities. A report left without ranks publishes nothing.
+    fn drop_leaving(
+        reports: &mut FxHashMap<String, PushedFile>,
+        url: &str,
+        leaving: &[i32],
+        capacity_at: Instant,
+    ) {
         if let Some(file) = reports.get_mut(url) {
             file.retain_rows(|row, _| !leaving.contains(&row.dp_rank));
-            let report = &mut file.report;
-            report.dp_rank_count = i32::try_from(report.loads.len()).unwrap_or(i32::MAX);
+            for &rank in leaving {
+                file.record_stated_capacity(rank, capacity_at);
+            }
+            file.update_dp_rank_count();
         }
     }
 
@@ -1456,19 +1950,47 @@ impl<G: Generation> WorkerMonitor<G> {
             for (worker, response) in engine.iter() {
                 kept.push(match response {
                     Some(load) if !load.loads.is_empty() => {
-                        Self::lay_polled(&mut reports, worker.url(), load, &ranks, read_at)
+                        self.record_polled_rank_count(worker, load, polled_at);
+                        let laid = Self::lay_polled(
+                            &mut reports,
+                            worker.url(),
+                            Some(worker),
+                            load,
+                            &ranks,
+                            read_at,
+                            polled_at,
+                        );
+                        if let Some(conflict_at) = laid.conflict_at {
+                            self.rearm_width_probe_on_conflict(&mut reports, worker, conflict_at);
+                        } else if load.lists_every_rank() {
+                            Self::settle_width_probe(&mut reports, worker);
+                        }
+                        laid
                     }
                     Some(_) => {
-                        Self::drop_leaving(&mut reports, worker.url(), &ranks.leaving);
-                        (Vec::new(), None)
+                        // An empty startup poll is inconclusive and must not
+                        // settle width discovery before a populated answer arrives.
+                        Self::drop_leaving(&mut reports, worker.url(), &ranks.leaving, polled_at);
+                        LaidPolled::default()
                     }
-                    None => (Vec::new(), None),
+                    None => LaidPolled::default(),
                 });
             }
         }
         // As on file, ranks that pushed since the poll began keep their
         // rows even if the answer omitted them. The rest take the poll.
-        for ((_, response), (newer, stream_sampled_at)) in engine.iter_mut().zip(kept) {
+        for (
+            (_, response),
+            LaidPolled {
+                newer,
+                sampled_at: stream_sampled_at,
+                fallback_caps,
+                keep_fallback_ranks,
+                authoritative_ranks,
+                conflict_at: _,
+            },
+        ) in engine.iter_mut().zip(kept)
+        {
             let Some(load) = response.as_mut().filter(|load| !load.loads.is_empty()) else {
                 continue;
             };
@@ -1481,7 +2003,21 @@ impl<G: Generation> WorkerMonitor<G> {
                     row.sampled_at.get_or_insert(read_at);
                 }
             }
+            if let Some(auth_ranks) = authoritative_ranks {
+                load.loads
+                    .retain(|entry| auth_ranks.contains(&entry.dp_rank));
+                load.dp_rank_count = i32::try_from(auth_ranks.len()).unwrap_or(i32::MAX);
+            }
             let polled_rows = load.loads.len();
+            if !newer.is_empty() || !keep_fallback_ranks.is_empty() {
+                load.rank_kv_capacities = fallback_caps;
+            }
+            for rank in keep_fallback_ranks {
+                if let Some(entry) = load.loads.iter_mut().find(|entry| entry.dp_rank == rank) {
+                    entry.max_total_num_tokens = 0;
+                    entry.kept.insert(LoadTelemetry::TOTAL_TOKENS);
+                }
+            }
             for row in newer {
                 if let Some(entry) = load
                     .loads
@@ -1593,6 +2129,8 @@ impl<G: Generation> WorkerMonitor<G> {
                     loads: report.loads.clone(),
                     aggregate: None,
                     sampled_at: report.sampled_at,
+                    dp_rank_count_unverified: report.dp_rank_count_unverified,
+                    rank_kv_capacities: report.rank_kv_capacities.clone(),
                 }),
             ));
         }
@@ -1841,6 +2379,7 @@ impl<G: Generation> WorkerMonitor<G> {
             self.evict_worker_loads(pusher);
         }
         self.stop_all_groups();
+        self.polled_rank_counts.lock().clear();
     }
 
     /// Stop every per-group polling loop, evict every pusher that is no longer
@@ -1876,6 +2415,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // snapshot entry an eviction removes, and the clear below leaves
         // none.
         self.evict_lost_pushers();
+        self.reset_inflight_width_probes();
         self.flush_pending_evictions();
 
         // Always clear every cache. Skipping when `drained.is_empty()`
@@ -1889,6 +2429,15 @@ impl<G: Generation> WorkerMonitor<G> {
         // worker on a path that only runs on lag recovery.
         self.load_state.clear();
         self.native_loads_memo.clear();
+        // Retain verified polled rank counts for workers that are still the
+        // current handle in the registry across lag recovery so heartbeats
+        // arriving before the next poll keep verified rank coverage; drop
+        // removed or replaced workers immediately (`stop()` clears all).
+        self.polled_rank_counts.lock().retain(|_, (owner, _, _)| {
+            owner
+                .upgrade()
+                .is_some_and(|worker| self.worker_registry.is_current_handle(&worker))
+        });
         // What the sink keeps is void with the feed, and the sink is told:
         // the monitor's own drops its cache of rank loads and fails every
         // overload veto open.
@@ -1944,23 +2493,27 @@ impl<G: Generation> WorkerMonitor<G> {
 
         let desired_interval = group_interval(&workers, self.default_interval);
 
-        let needs_start = {
+        let (needs_start, aborted_loop) = {
             let mut handles = self.group_handles.lock();
             match handles.get(key) {
-                Some(state) if state.interval == desired_interval => false,
+                Some(state) if state.interval == desired_interval => (false, None),
                 Some(_) => {
                     // Interval changed — stop the old loop and fall
                     // through to start a fresh one below.
-                    if let Some(old) = handles.remove(key) {
+                    let aborted = handles.remove(key).map(|old| {
                         debug!("Restarting load monitor group {key} with new interval {desired_interval:?}");
                         old.handle.abort();
-                    }
-                    true
+                        old.loop_id
+                    });
+                    (true, aborted)
                 }
-                None => true,
+                None => (true, None),
             }
         };
 
+        if let Some(loop_id) = aborted_loop {
+            self.reset_loop_inflight_width_probes(loop_id);
+        }
         if needs_start {
             self.spawn_group_loop(key.clone(), desired_interval);
         }
@@ -1983,6 +2536,7 @@ impl<G: Generation> WorkerMonitor<G> {
         if let Some(state) = removed {
             info!("Stopping load monitor for empty group {key}");
             state.handle.abort();
+            self.reset_loop_inflight_width_probes(state.loop_id);
         }
     }
 
@@ -2034,6 +2588,15 @@ impl<G: Generation> WorkerMonitor<G> {
         self.native_loads_memo
             .remove_if(url, |_, file| file.is_of(worker));
         {
+            let mut polled_counts = self.polled_rank_counts.lock();
+            if polled_counts
+                .get(url)
+                .is_some_and(|(w, _, _)| Weak::ptr_eq(w, &Arc::downgrade(worker)))
+            {
+                polled_counts.remove(url);
+            }
+        }
+        {
             let mut reports = self.pushed_reports.lock();
             if reports
                 .get(url)
@@ -2062,6 +2625,391 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         self.load_state.enqueue_eviction(Arc::clone(worker));
+    }
+
+    /// Claims the probe slot for a decode worker whose pushed report still
+    /// lacks a verified rank width, disagrees with its known rank width or
+    /// authoritative membership, or lacks per-rank KV capacity. Returns
+    /// `Some(DecodeProbeClaim)` with a unique `claim_id` when no probe is in
+    /// flight (or an in-flight probe outlived the fetch deadline), no prior
+    /// answer settled the probe, and any backoff has elapsed.
+    fn take_decode_probe_claim(
+        &self,
+        worker: &Arc<dyn Worker>,
+        now: Instant,
+        interval: Duration,
+        owner_loop: u64,
+    ) -> Option<DecodeProbeClaim> {
+        let mut reports = self.pushed_reports.lock();
+        let file = reports.get_mut(worker.url())?;
+        if !Arc::ptr_eq(&file.pusher, worker) || !file.needs_decode_probe() {
+            return None;
+        }
+        let full_poll = file.managed_ranks.is_some() && file.report.dp_rank_count_unverified;
+        match file.width_probe {
+            WidthProbeState::Ready {
+                failures,
+                next_retry_at,
+            } if next_retry_at.is_none_or(|at| now >= at) => {
+                let claim_id = NEXT_WIDTH_PROBE_CLAIM.fetch_add(1, Ordering::Relaxed);
+                file.width_probe = WidthProbeState::InFlight {
+                    claim_id,
+                    failures,
+                    interval,
+                    claimed_at: now,
+                    owner_loop,
+                };
+                Some(DecodeProbeClaim {
+                    claim_id,
+                    full_poll,
+                })
+            }
+            WidthProbeState::InFlight {
+                failures,
+                claimed_at,
+                ..
+            } if now.saturating_duration_since(claimed_at) >= LOAD_POLL_DEADLINE.max(interval) => {
+                let claim_id = NEXT_WIDTH_PROBE_CLAIM.fetch_add(1, Ordering::Relaxed);
+                file.width_probe = WidthProbeState::InFlight {
+                    claim_id,
+                    failures,
+                    interval,
+                    claimed_at: now,
+                    owner_loop,
+                };
+                Some(DecodeProbeClaim {
+                    claim_id,
+                    full_poll,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn take_unverified_width_probe(
+        &self,
+        worker: &Arc<dyn Worker>,
+        now: Instant,
+        interval: Duration,
+        owner_loop: u64,
+    ) -> bool {
+        self.take_decode_probe_claim(worker, now, interval, owner_loop)
+            .is_some()
+    }
+
+    /// Resets every `InFlight` width probe back to `Ready` (used when stopping
+    /// all monitor groups on lag recovery or shutdown).
+    fn reset_inflight_width_probes(&self) {
+        let mut reports = self.pushed_reports.lock();
+        for file in reports.values_mut() {
+            if let WidthProbeState::InFlight { failures, .. } = file.width_probe {
+                file.width_probe = WidthProbeState::Ready {
+                    failures,
+                    next_retry_at: None,
+                };
+            }
+        }
+    }
+
+    /// Resets only `InFlight` width probes claimed by `aborted_loop` back to
+    /// `Ready`, leaving probes owned by other group loops intact (even for a
+    /// worker serving multiple models).
+    fn reset_loop_inflight_width_probes(&self, aborted_loop: u64) {
+        let mut reports = self.pushed_reports.lock();
+        for file in reports.values_mut() {
+            if let WidthProbeState::InFlight {
+                failures,
+                owner_loop,
+                ..
+            } = file.width_probe
+            {
+                if owner_loop == aborted_loop {
+                    file.width_probe = WidthProbeState::Ready {
+                        failures,
+                        next_retry_at: None,
+                    };
+                }
+            }
+        }
+    }
+
+    /// Marks a worker's decode probe settled once a complete populated poll
+    /// answer (`lists_every_rank()`) or `Unsupported` arrives, so subsequent
+    /// ticks stay `Suppressed` while pushes flow. When `expected_claim` is
+    /// `Some(id)`, only a matching `InFlight` claim is settled.
+    fn settle_width_probe_for_claim(
+        reports: &mut FxHashMap<String, PushedFile>,
+        worker: &Arc<dyn Worker>,
+        expected_claim: Option<u64>,
+    ) {
+        if let Some(file) = reports.get_mut(worker.url()) {
+            if Arc::ptr_eq(&file.pusher, worker)
+                && expected_claim.is_none_or(|expected| {
+                    matches!(
+                        file.width_probe,
+                        WidthProbeState::InFlight { claim_id, .. } if claim_id == expected
+                    )
+                })
+            {
+                file.width_probe = WidthProbeState::Settled;
+            }
+        }
+    }
+
+    fn settle_width_probe(reports: &mut FxHashMap<String, PushedFile>, worker: &Arc<dyn Worker>) {
+        Self::settle_width_probe_for_claim(reports, worker, None);
+    }
+
+    /// Schedules a capped exponential backoff retry (`1x..=16x` poll interval)
+    /// from `completed_at` when an in-flight width probe fails transiently or
+    /// returns an inconclusive empty/partial response, ignoring completions
+    /// from superseded claims when `expected_claim` is `Some(id)`.
+    fn record_width_probe_failure(
+        reports: &mut FxHashMap<String, PushedFile>,
+        worker: &Arc<dyn Worker>,
+        completed_at: Instant,
+        expected_claim: Option<u64>,
+    ) {
+        let Some(file) = reports.get_mut(worker.url()) else {
+            return;
+        };
+        if !Arc::ptr_eq(&file.pusher, worker) {
+            return;
+        }
+        if let WidthProbeState::InFlight {
+            claim_id,
+            failures,
+            interval,
+            ..
+        } = file.width_probe
+        {
+            if expected_claim.is_some_and(|expected| expected != claim_id) {
+                return;
+            }
+            let next_failures = failures.saturating_add(1);
+            let shift = (next_failures - 1).min(4);
+            let backoff = interval.saturating_mul(1u32 << shift);
+            file.width_probe = WidthProbeState::Ready {
+                failures: next_failures,
+                next_retry_at: Some(completed_at + backoff),
+            };
+        }
+    }
+
+    /// Re-arms a settled or ready decode probe with capped backoff when an
+    /// ordinary poll discards a stale positive capacity while a live rank
+    /// still lacks capacity, so subsequent core-only pushes can recover.
+    fn rearm_width_probe_on_conflict(
+        &self,
+        reports: &mut FxHashMap<String, PushedFile>,
+        worker: &Arc<dyn Worker>,
+        conflict_at: Instant,
+    ) {
+        let Some(file) = reports.get_mut(worker.url()) else {
+            return;
+        };
+        if !Arc::ptr_eq(&file.pusher, worker) {
+            return;
+        }
+        let interval = group_interval(std::slice::from_ref(worker), self.default_interval);
+        match file.width_probe {
+            WidthProbeState::Settled => {
+                file.width_probe = WidthProbeState::Ready {
+                    failures: 1,
+                    next_retry_at: Some(conflict_at + interval),
+                };
+            }
+            WidthProbeState::Ready {
+                failures,
+                next_retry_at,
+            } => {
+                let next_failures = failures.saturating_add(1);
+                let shift = (next_failures - 1).min(4);
+                let retry_at = conflict_at + interval.saturating_mul(1u32 << shift);
+                file.width_probe = WidthProbeState::Ready {
+                    failures: next_failures,
+                    next_retry_at: Some(next_retry_at.map_or(retry_at, |prev| prev.max(retry_at))),
+                };
+            }
+            WidthProbeState::InFlight { .. } => {}
+        }
+    }
+
+    /// Applies the answer of an out-of-band decode width/capacity probe
+    /// without invoking `sink.fetch_failed` or modifying published pushed rows
+    /// / overload verdicts. A complete populated answer (`lists_every_rank()`)
+    /// settles the probe unless a positive capacity it carried for a live
+    /// rank still lacking one was discarded as older than a newer capacity
+    /// observation; that conflict, like a partial answer (which keeps the
+    /// verified width and partial capacities), backs off so the missing ranks
+    /// can retry. Per-rank KV capacities are merged, evicted on explicit zero,
+    /// or pruned when omitted by a complete authoritative response (ignoring
+    /// samples older than a newer capacity observation), leaving
+    /// `named_values()` and `/loads` untouched while preserving newer pushed
+    /// usage. `FetchFailure::Unsupported` settles immediately; transient
+    /// failures and empty startup responses retry with capped `1x..=16x`
+    /// backoff.
+    #[cfg(test)]
+    fn apply_width_probe_result(
+        &self,
+        engine: &[(Arc<dyn Worker>, Option<WorkerLoadResponse>)],
+        failure_kind: Option<FetchFailure>,
+        polled_at: Instant,
+    ) {
+        let entries: Vec<_> = engine
+            .iter()
+            .map(|(w, r)| (Arc::clone(w), r.clone(), None))
+            .collect();
+        self.apply_width_probe_result_with_claims(&entries, failure_kind, polled_at, polled_at);
+    }
+
+    fn apply_width_probe_result_with_claims(
+        &self,
+        engine: &[ProbeClaimAnswer],
+        failure_kind: Option<FetchFailure>,
+        polled_at: Instant,
+        completed_at: Instant,
+    ) {
+        let mut flush_workers: Vec<Arc<dyn Worker>> = Vec::new();
+        let mut needs_flush = false;
+        for (worker, response, expected_claim) in engine {
+            if !self.worker_registry.is_current_handle(worker) {
+                continue;
+            }
+            match response {
+                Some(load) => {
+                    let declared = (!load.dp_rank_count_unverified && load.ranks_are_dp_ranks())
+                        .then(|| usize::try_from(load.dp_rank_count).ok())
+                        .flatten()
+                        .filter(|&n| n > 0);
+                    if declared.is_none() && load.loads.is_empty() {
+                        // Inconclusive empty startup response: keep retrying
+                        // with capped backoff from completion time.
+                        let mut reports = self.pushed_reports.lock();
+                        Self::record_width_probe_failure(
+                            &mut reports,
+                            worker,
+                            completed_at,
+                            *expected_claim,
+                        );
+                        continue;
+                    }
+                    let mut reports = self.pushed_reports.lock();
+                    let mut retry = declared.is_some() && !load.lists_every_rank();
+                    let mut accepted_claim = false;
+                    if let Some(file) = reports
+                        .get_mut(worker.url())
+                        .filter(|file| Arc::ptr_eq(&file.pusher, worker))
+                    {
+                        if let Some(expected) = *expected_claim {
+                            if !matches!(
+                                file.width_probe,
+                                WidthProbeState::InFlight { claim_id, .. } if claim_id == expected
+                            ) {
+                                continue;
+                            }
+                        }
+                        accepted_claim = true;
+                        let mut updated = false;
+                        if let Some(declared) = declared {
+                            if file.record_polled_ranks(declared, polled_at) {
+                                updated = true;
+                            }
+                        }
+                        file.record_authoritative_ranks(load, polled_at);
+                        let (caps_changed, conflict_at) =
+                            file.apply_polled_kv_capacities(load, polled_at, &[]);
+                        if caps_changed {
+                            updated = true;
+                        }
+                        if conflict_at.is_some() {
+                            retry = true;
+                        }
+                        if !retry {
+                            file.width_probe = WidthProbeState::Settled;
+                        }
+                        if updated {
+                            needs_flush = true;
+                            if !std::mem::replace(&mut file.queued, true) {
+                                flush_workers.push(Arc::clone(worker));
+                            }
+                        }
+                    }
+                    if retry && accepted_claim {
+                        // A partial probe or a freshness conflict that left a
+                        // live rank without capacity verifies the managed rank
+                        // width and caches any accepted capacities while
+                        // backing off from completion time so missing ranks can
+                        // still recover.
+                        Self::record_width_probe_failure(
+                            &mut reports,
+                            worker,
+                            completed_at,
+                            *expected_claim,
+                        );
+                    }
+                    drop(reports);
+                    if accepted_claim {
+                        self.record_polled_rank_count(worker, load, polled_at);
+                    }
+                }
+                None => {
+                    let mut reports = self.pushed_reports.lock();
+                    if failure_kind == Some(FetchFailure::Unsupported) {
+                        Self::settle_width_probe_for_claim(&mut reports, worker, *expected_claim);
+                    } else {
+                        Self::record_width_probe_failure(
+                            &mut reports,
+                            worker,
+                            completed_at,
+                            *expected_claim,
+                        );
+                    }
+                }
+            }
+        }
+        if !flush_workers.is_empty() {
+            self.pending_pushed.lock().extend(flush_workers);
+        }
+        if needs_flush {
+            self.flush_pushed();
+        }
+    }
+
+    /// Records the engine's declared managed rank count from an authoritative
+    /// single-engine native poll started at `observed_at` (excluding
+    /// Prometheus gauge scrapes, truncated answers, retired worker handles,
+    /// gateway fleet rollups, and polls older than a previously recorded width
+    /// for the same worker), including ratio-only native responses whose token
+    /// capacity is still zero.
+    fn record_polled_rank_count(
+        &self,
+        worker: &Arc<dyn Worker>,
+        load: &WorkerLoadResponse,
+        observed_at: Instant,
+    ) {
+        if worker.dp_rank().is_some()
+            || !self.worker_registry.is_current_handle(worker)
+            || load.dp_rank_count_unverified
+            || !load.ranks_are_dp_ranks()
+        {
+            return;
+        }
+        let Some(declared) = usize::try_from(load.dp_rank_count).ok().filter(|&n| n > 0) else {
+            return;
+        };
+        let mut counts = self.polled_rank_counts.lock();
+        let weak = Arc::downgrade(worker);
+        if counts
+            .get(worker.url())
+            .is_some_and(|(prev_w, _, prev_at)| {
+                Weak::ptr_eq(prev_w, &weak) && observed_at < *prev_at
+            })
+        {
+            return;
+        }
+        counts.insert(worker.url().to_string(), (weak, declared, observed_at));
     }
 
     /// Apply every queued eviction in one snapshot rebuild, and sentinel the
@@ -2178,6 +3126,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // Same `Weak<Self>` rationale as `start_event_loop`: the
         // group loop is owned by `group_handles` on the monitor, so
         // it must not own a strong reference back to the monitor.
+        let loop_id = NEXT_GROUP_LOOP_ID.fetch_add(1, Ordering::Relaxed);
         let monitor = Arc::downgrade(self);
         let group_key = key.clone();
         let joins = Arc::new(Joined::default());
@@ -2188,20 +3137,25 @@ impl<G: Generation> WorkerMonitor<G> {
             reason = "Group polling loop runs for the lifetime of the group; the JoinHandle is stored in group_handles and aborted on group removal, or at the monitor's stop or drop"
         )]
         let handle = tokio::spawn(async move {
-            group_monitor_loop(monitor, group_key, interval, joined).await;
+            group_monitor_loop(monitor, group_key, interval, joined, loop_id).await;
         });
 
-        let mut handles = self.group_handles.lock();
-        // Two reconciles of one group can each find no loop and each spawn
-        // one: the loop written over is told to end, so none polls on
-        // with no handle.
-        let state = GroupState {
-            handle,
-            interval,
-            joins,
+        let replaced = {
+            let mut handles = self.group_handles.lock();
+            // Two reconciles of one group can each find no loop and each spawn
+            // one: the loop written over is told to end, so none polls on
+            // with no handle.
+            let state = GroupState {
+                handle,
+                interval,
+                joins,
+                loop_id,
+            };
+            handles.insert(key, state)
         };
-        if let Some(replaced) = handles.insert(key, state) {
+        if let Some(replaced) = replaced {
             replaced.handle.abort();
+            self.reset_loop_inflight_width_probes(replaced.loop_id);
         }
     }
 
@@ -2430,6 +3384,8 @@ impl<G: Generation> WorkerMonitor<G> {
             loads,
             aggregate: None,
             sampled_at: answer.sampled_at,
+            dp_rank_count_unverified: false,
+            rank_kv_capacities: None,
         })
     }
 
@@ -2801,14 +3757,33 @@ impl<G: Generation> WorkerMonitor<G> {
     /// Each fetch made here is counted once in `counts` by how it ended
     /// ([`PollCounts::fetched`]): one for the engine, its ranks' shared read
     /// among them.
+    #[cfg(test)]
     async fn fetch_engine_loads(
         members: Vec<Arc<dyn Worker>>,
         connection_mode: ConnectionMode,
         native_loads_memo: &DashMap<String, NativeLoadsFile>,
         counts: &PollCounts,
     ) -> Vec<(Arc<dyn Worker>, Option<WorkerLoadResponse>)> {
+        Self::fetch_engine_loads_with_failure(members, connection_mode, native_loads_memo, counts)
+            .await
+            .0
+    }
+
+    /// [`Self::fetch_engine_loads`] paired with the [`FetchFailure`] reason
+    /// when the engine fetch failed, so width-only probes can settle
+    /// immediately on `FetchFailure::Unsupported`.
+    async fn fetch_engine_loads_with_failure(
+        members: Vec<Arc<dyn Worker>>,
+        connection_mode: ConnectionMode,
+        native_loads_memo: &DashMap<String, NativeLoadsFile>,
+        counts: &PollCounts,
+    ) -> (
+        Vec<(Arc<dyn Worker>, Option<WorkerLoadResponse>)>,
+        Option<FetchFailure>,
+    ) {
         let over_http = connection_mode == ConnectionMode::Http;
         let mut reports = Vec::with_capacity(members.len());
+        let mut failure_kind: Option<FetchFailure> = None;
         // The round starts here, ahead of the wait on the connector, and
         // takes its number: the memo file of a round another worker starts
         // during that wait is newer than this round, whichever puts first.
@@ -2829,7 +3804,10 @@ impl<G: Generation> WorkerMonitor<G> {
                         first.redacted_url()
                     );
                     counts.fetched::<()>(over_http, &Err(FetchFailure::Client));
-                    return members.into_iter().map(|member| (member, None)).collect();
+                    return (
+                        members.into_iter().map(|member| (member, None)).collect(),
+                        Some(FetchFailure::Client),
+                    );
                 };
                 source
             }
@@ -2841,7 +3819,10 @@ impl<G: Generation> WorkerMonitor<G> {
                 counts.fetched(over_http, &answer);
                 match answer {
                     Ok(load) => Self::scope_to_members(&mut reports, &members, load),
-                    Err(_) => reports.resize(members.len(), None),
+                    Err(err) => {
+                        failure_kind = Some(err);
+                        reports.resize(members.len(), None);
+                    }
                 }
             }
             (None, ConnectionMode::Http) => {
@@ -2849,7 +3830,13 @@ impl<G: Generation> WorkerMonitor<G> {
                     let answer =
                         Self::fetch_http_load(worker, Some(native_loads_memo), started).await;
                     counts.fetched(over_http, &answer);
-                    reports.push(answer.ok());
+                    match answer {
+                        Ok(load) => reports.push(Some(load)),
+                        Err(err) => {
+                            failure_kind = Some(err);
+                            reports.push(None);
+                        }
+                    }
                 } else {
                     match Self::fetch_native_loads(&members[0], Some(native_loads_memo), started)
                         .await
@@ -2876,6 +3863,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         // no load read where no route is there.
                         Err(native) => {
                             let ended = native.unwrap_or(FetchFailure::Unsupported);
+                            failure_kind = Some(ended);
                             counts.fetched::<()>(over_http, &Err(ended));
                             reports.resize(members.len(), None);
                         }
@@ -2887,7 +3875,10 @@ impl<G: Generation> WorkerMonitor<G> {
                 counts.fetched(over_http, &answer);
                 match answer {
                     Ok(load) => Self::scope_to_members(&mut reports, &members, load),
-                    Err(_) => reports.resize(members.len(), None),
+                    Err(err) => {
+                        failure_kind = Some(err);
+                        reports.resize(members.len(), None);
+                    }
                 }
             }
         }
@@ -2910,6 +3901,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 } else if one_engine && left != 0 {
                     let left = i32::try_from(left).unwrap_or(i32::MAX);
                     answer.dp_rank_count = answer.dp_rank_count.saturating_sub(left).max(0);
+                    // Rows were dropped at the rank bound, so the reduced
+                    // count no longer covers the engine's full rank set.
+                    answer.dp_rank_count_unverified = true;
                 }
             }
             let dropped: usize = report
@@ -2921,7 +3915,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 counts.dropped(member.url(), dropped);
             }
         }
-        answers
+        (answers, failure_kind)
     }
 }
 
@@ -3243,6 +4237,7 @@ async fn group_monitor_loop<G: Generation>(
     group_key: WorkerGroupKey,
     interval: Duration,
     joins: Arc<Joined>,
+    loop_id: u64,
 ) {
     let mut interval_timer = tokio::time::interval(interval);
     // A tick ends at the next one at the latest, so no fetch overruns one.
@@ -3251,7 +4246,7 @@ async fn group_monitor_loop<G: Generation>(
     // between them.
     interval_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    let mut open = OpenFetches::default();
+    let mut open = OpenFetches::for_loop(loop_id);
     // The timer's next beat: its first comes at once, ahead of any join.
     let mut next = tokio::time::Instant::now();
     loop {
@@ -3311,11 +4306,55 @@ async fn group_monitor_loop<G: Generation>(
 /// request is still open.
 #[derive(Default)]
 struct OpenFetches {
-    /// Each fetch answers with the instant it was asked at.
-    answers: FuturesUnordered<BoxFuture<'static, (Instant, EngineAnswer)>>,
+    /// Each fetch answers with the instant it was asked at, whether it was an
+    /// out-of-band width-only probe (preserving fresh pushed loads and overload
+    /// verdicts on failure), and any engine-level [`FetchFailure`].
+    answers: FuturesUnordered<BoxFuture<'static, OpenFetchOutcome>>,
     /// The first member of each of those fetches: its engine is asked no
     /// second time while the fetch is open.
     asked: Vec<Arc<dyn Worker>>,
+    /// Identifier of the owning [`group_monitor_loop`] (`0` in tests).
+    loop_id: u64,
+}
+
+impl OpenFetches {
+    /// Creates an empty fetch set owned by `loop_id`.
+    fn for_loop(loop_id: u64) -> Self {
+        Self {
+            loop_id,
+            ..Self::default()
+        }
+    }
+}
+
+/// Outcome of [`WorkerMonitor::lay_polled`]: rows kept from the push stream or
+/// newer polls, their sample instant, fallback KV capacities preserved
+/// out-of-band, ranks whose probe-derived fallback stays in
+/// `rank_kv_capacities` without copying into public row fields, the latest
+/// authoritative rank list used to filter delayed replies, and the latest
+/// conflicting observation instant when a stale positive capacity for a live
+/// rank lacking capacity was discarded.
+#[derive(Default)]
+struct LaidPolled {
+    newer: Vec<SchedulerLoadSnapshot>,
+    sampled_at: Option<Instant>,
+    fallback_caps: Option<Arc<[(i32, i32)]>>,
+    keep_fallback_ranks: Vec<i32>,
+    authoritative_ranks: Option<Vec<i32>>,
+    conflict_at: Option<Instant>,
+}
+
+/// Outcome of one open engine fetch in [`OpenFetches`].
+struct OpenFetchOutcome {
+    asked_at: Instant,
+    completed_at: Instant,
+    /// Parallel to `engine`: `Some(DecodeProbeClaim)` for members claimed by
+    /// `take_decode_probe_claim` (`full_poll == false` runs as an isolated
+    /// width/capacity probe; `full_poll == true` runs as a backoff-governed
+    /// ordinary poll to fetch missing rows or prune contradicted ranks).
+    probe_claims: Vec<Option<DecodeProbeClaim>>,
+    failure: Option<FetchFailure>,
+    engine: EngineAnswer,
 }
 
 /// The engine a worker's fetch asks, as [`polled_engines`] groups them: the
@@ -3370,32 +4409,60 @@ impl OpenFetches {
         workers: &[Arc<dyn Worker>],
     ) {
         let on_connection = group_key.connection_mode != ConnectionMode::Http;
-        let mut polled: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers.len());
+        let mut to_fetch: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers.len());
+        let mut claimed_probes: Vec<(Arc<dyn Worker>, DecodeProbeClaim)> = Vec::new();
         for worker in workers {
-            let mode = monitor.sink.poll_mode(worker, now, interval);
+            let mut mode = monitor.sink.poll_mode(worker, now, interval);
+            if mode != PollMode::Suppressed {
+                to_fetch.push(Arc::clone(worker));
+            } else if worker.worker_type() == &crate::worker::WorkerType::Decode {
+                if let Some(claim) =
+                    monitor.take_decode_probe_claim(worker, now, interval, self.loop_id)
+                {
+                    // Out-of-band width/capacity probe (or backoff-governed
+                    // membership poll when known width/membership disagrees
+                    // with pushed rows) while the push stream stays fresh.
+                    mode = PollMode::Fallback;
+                    to_fetch.push(Arc::clone(worker));
+                    claimed_probes.push((Arc::clone(worker), claim));
+                }
+            }
             monitor
                 .poll_counts
                 .decided(worker.url(), mode, on_connection);
-            if mode != PollMode::Suppressed {
-                polled.push(Arc::clone(worker));
-            }
         }
-        // One answer an engine, its polled members together: the sink is
-        // told an engine's answer whole.
-        for members in polled_engines(&polled) {
+        // One answer per engine, grouping polled and probe-only members
+        // together so sibling pinned ranks share a single GetLoads RPC and one
+        // `open.asked` entry while applying each member's requested handling.
+        for members in polled_engines(&to_fetch) {
+            let probe_claims: Vec<Option<DecodeProbeClaim>> = members
+                .iter()
+                .map(|member| {
+                    claimed_probes
+                        .iter()
+                        .find(|(p, _)| Arc::ptr_eq(p, member))
+                        .map(|&(_, claim)| claim)
+                })
+                .collect();
             self.asked.extend(members.first().cloned());
             let native_loads_memo = Arc::clone(&monitor.native_loads_memo);
             let counts = Arc::clone(&monitor.poll_counts);
             let connection_mode = group_key.connection_mode;
             self.answers.push(Box::pin(async move {
-                let answer = WorkerMonitor::<G>::fetch_engine_loads(
+                let (engine, failure) = WorkerMonitor::<G>::fetch_engine_loads_with_failure(
                     members,
                     connection_mode,
                     &native_loads_memo,
                     &counts,
                 )
                 .await;
-                (now, answer)
+                OpenFetchOutcome {
+                    asked_at: now,
+                    completed_at: Instant::now(),
+                    probe_claims,
+                    failure,
+                    engine,
+                }
             }));
         }
     }
@@ -3541,8 +4608,8 @@ async fn poll_group<G: Generation>(
         // The engines whose answer comes behind the tick that asked them.
         let late: Vec<Arc<dyn Worker>> = engines
             .iter()
-            .filter(|(asked_at, _)| *asked_at < now)
-            .filter_map(|(_, engine)| engine.first())
+            .filter(|outcome| outcome.asked_at < now)
+            .filter_map(|outcome| outcome.engine.first())
             .map(|(worker, _)| Arc::clone(worker))
             .collect();
         if open.answers.is_empty() {
@@ -3550,7 +4617,7 @@ async fn poll_group<G: Generation>(
         } else {
             let answered: FxHashSet<(bool, &str)> = engines
                 .iter()
-                .filter_map(|(_, engine)| engine.first())
+                .filter_map(|outcome| outcome.engine.first())
                 .map(|(worker, _)| engine_of(worker.as_ref()))
                 .collect();
             open.asked
@@ -3570,7 +4637,85 @@ async fn poll_group<G: Generation>(
         // answered with no row: the publish keeps a failed one's last report
         // beside the entries.
         let mut failed: Vec<Arc<dyn Worker>> = Vec::new();
-        for (asked_at, mut engine) in engines {
+        for OpenFetchOutcome {
+            asked_at,
+            completed_at,
+            probe_claims,
+            failure: failure_kind,
+            engine,
+        } in engines
+        {
+            let mut probe_members = Vec::new();
+            let mut poll_members = Vec::new();
+            let mut poll_claims: Vec<Option<u64>> = Vec::new();
+            for ((worker, response), claim) in engine.into_iter().zip(probe_claims) {
+                match claim {
+                    Some(DecodeProbeClaim {
+                        claim_id,
+                        full_poll: false,
+                    }) => probe_members.push((worker, response, Some(claim_id))),
+                    Some(DecodeProbeClaim {
+                        claim_id,
+                        full_poll: true,
+                    }) => {
+                        poll_members.push((worker, response));
+                        poll_claims.push(Some(claim_id));
+                    }
+                    None => {
+                        poll_members.push((worker, response));
+                        poll_claims.push(None);
+                    }
+                }
+            }
+            if !probe_members.is_empty() {
+                monitor.apply_width_probe_result_with_claims(
+                    &probe_members,
+                    failure_kind,
+                    asked_at,
+                    completed_at,
+                );
+            }
+            if poll_members.is_empty() {
+                continue;
+            }
+            let mut engine = poll_members;
+            // For backoff-governed full-poll claims, settle on Unsupported or
+            // schedule completion-time retry on failure / empty / partial
+            // response before `reconcile_engine` handles complete answers.
+            if poll_claims.iter().any(Option::is_some) {
+                let mut reports = monitor.pushed_reports.lock();
+                for ((worker, response), claim_id) in engine.iter().zip(&poll_claims) {
+                    let Some(claim_id) = *claim_id else {
+                        continue;
+                    };
+                    match response {
+                        None if failure_kind == Some(FetchFailure::Unsupported) => {
+                            WorkerMonitor::<G>::settle_width_probe_for_claim(
+                                &mut reports,
+                                worker,
+                                Some(claim_id),
+                            );
+                        }
+                        None => {
+                            WorkerMonitor::<G>::record_width_probe_failure(
+                                &mut reports,
+                                worker,
+                                completed_at,
+                                Some(claim_id),
+                            );
+                        }
+                        Some(load) if !load.lists_every_rank() => {
+                            WorkerMonitor::<G>::record_width_probe_failure(
+                                &mut reports,
+                                worker,
+                                completed_at,
+                                Some(claim_id),
+                            );
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
             // A fetch that failed is said to the sink for the workers it
             // was asked for, as at any tick: that word names workers and
             // lays nothing at a URL.
@@ -6806,6 +7951,11 @@ mod native_loads_tests {
             report.timestamp
         );
         assert_eq!(report.dp_rank_count, 2);
+        assert!(
+            report.dp_rank_count_unverified,
+            "unpinned worker without dp_size has unverified pushed rank coverage"
+        );
+        assert_eq!(report.verified_dp_rank_count(), None);
         let ranks: Vec<(i32, i32)> = report
             .loads
             .iter()
@@ -6818,6 +7968,1723 @@ mod native_loads_tests {
         assert!(
             Arc::ptr_eq(&snapshot, &monitor.load_state.snapshot()),
             "no record since the publish: no rebuild"
+        );
+
+        // An unpinned worker that declares `dp_size = 4` declares all 4 ranks
+        // even when only 2 have pushed, so coverage stays incomplete until the
+        // remaining ranks push; a rank-pinned worker declares 1 rank.
+        let dp4: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w-dp4:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Zmq)
+                .zmq_engine_group(4)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        dp4.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&dp4)).unwrap();
+        monitor.apply_pushed_load(&dp4, 0, &record(1), t0);
+        monitor.apply_pushed_load(&dp4, 1, &record(1), t0);
+        monitor.flush_pushed();
+        let partial_dp4 = monitor
+            .load_state
+            .snapshot()
+            .report(dp4.url())
+            .expect("dp4 partial")
+            .0
+            .clone();
+        assert_eq!(partial_dp4.dp_rank_count, 2);
+        assert!(partial_dp4.dp_rank_count_unverified);
+        assert_eq!(partial_dp4.verified_dp_rank_count(), None);
+
+        monitor.apply_pushed_load(&dp4, 2, &record(0), last);
+        monitor.apply_pushed_load(&dp4, 3, &record(0), last);
+        monitor.flush_pushed();
+        let full_dp4 = monitor
+            .load_state
+            .snapshot()
+            .report(dp4.url())
+            .expect("dp4 full")
+            .0
+            .clone();
+        assert_eq!(full_dp4.dp_rank_count, 4);
+        assert_eq!(full_dp4.verified_dp_rank_count(), Some(4));
+
+        let pinned = gauge_dp_worker("http://w-pin:8000", 1, 4);
+        pinned.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&pinned)).unwrap();
+        monitor.apply_pushed_load(&pinned, 1, &record(1), t0);
+        monitor.flush_pushed();
+        let pinned_report = monitor
+            .load_state
+            .snapshot()
+            .report(pinned.url())
+            .expect("pinned")
+            .0
+            .clone();
+        assert_eq!(pinned_report.dp_rank_count, 1);
+        assert!(!pinned_report.dp_rank_count_unverified);
+        assert_eq!(pinned_report.verified_dp_rank_count(), Some(1));
+
+        // Unpinned gRPC worker without `spec.dp_size` retains the authoritative
+        // rank width from a complete 1-rank poll across subsequent heartbeats.
+        let grpc_single: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-single:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        grpc_single.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&grpc_single)).unwrap();
+        // Pushing before the first poll leaves the unpinned worker unverified:
+        // an empty startup poll does not settle width discovery, a transient
+        // width-probe failure preserves the live pushed report and retries
+        // with capped 1x..=16x backoff, a dropped group loop resets only its
+        // own InFlight claims, and a populated native answer backfills both
+        // capacity and used tokens with sample ages for existing AND not-yet-
+        // seen ranks.
+        let probe_interval = Duration::from_secs(1);
+        let loop_a = 101u64;
+        let loop_b = 202u64;
+        monitor.apply_pushed_load(&grpc_single, 0, &record(1), t0);
+        monitor.flush_pushed();
+        let mut empty_startup = vec![(
+            Arc::clone(&grpc_single),
+            Some(WorkerLoadResponse::default()),
+        )];
+        monitor.reconcile_engine(&mut empty_startup, t0);
+        assert!(
+            monitor.take_unverified_width_probe(&grpc_single, t0, probe_interval, loop_a),
+            "empty startup poll must not settle width discovery"
+        );
+        assert!(
+            !monitor.take_unverified_width_probe(&grpc_single, t0, probe_interval, loop_a),
+            "in-flight width probe must not overlap"
+        );
+        // Aborting an unrelated loop B leaves loop A's live claim intact.
+        monitor.reset_loop_inflight_width_probes(loop_b);
+        assert!(
+            !monitor.take_unverified_width_probe(&grpc_single, t0, probe_interval, loop_b),
+            "unrelated loop abort must not clear another loop's live probe"
+        );
+        // Aborting loop A resets its claim so it can retry immediately.
+        monitor.reset_loop_inflight_width_probes(loop_a);
+        assert!(
+            monitor.take_unverified_width_probe(&grpc_single, t0, probe_interval, loop_a),
+            "aborting owning loop must reset its InFlight probe"
+        );
+        // Transient fetch failures keep the live pushed report intact and retry
+        // with capped 1x..=16x exponential backoff even past 5 failures.
+        let mut retry_at = t0;
+        for step in 0..5u32 {
+            let failed_probe = vec![(Arc::clone(&grpc_single), None)];
+            monitor.apply_width_probe_result(&failed_probe, Some(FetchFailure::Deadline), retry_at);
+            assert!(
+                monitor
+                    .load_state
+                    .snapshot()
+                    .report(grpc_single.url())
+                    .is_some(),
+                "failed width probe must preserve the live pushed report"
+            );
+            let backoff = probe_interval.saturating_mul(1u32 << step.min(4));
+            let mid = retry_at + backoff / 2;
+            monitor.apply_pushed_load(&grpc_single, 0, &record(1), mid);
+            assert!(
+                !monitor.take_unverified_width_probe(&grpc_single, mid, probe_interval, loop_a),
+                "retry step {step} must wait until bounded backoff elapses"
+            );
+            retry_at += backoff;
+            assert!(
+                monitor.take_unverified_width_probe(&grpc_single, retry_at, probe_interval, loop_a),
+                "transient failure step {step} must still retry at capped 16x backoff"
+            );
+        }
+        let t_retry = retry_at;
+        // A populated native poll verifies width (2 ranks) without altering
+        // pushed rows or invoking fallback failure paths; once rank 1's own
+        // first full record arrives, the report is verified and complete.
+        let mut polled_with_width = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 0,
+                    num_used_tokens: 45_000,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.225,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 0,
+                    num_used_tokens: 12_000,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.06,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        polled_with_width.sampled_at = Some(t_retry);
+        let ok_probe = vec![(Arc::clone(&grpc_single), Some(polled_with_width))];
+        monitor.apply_width_probe_result(&ok_probe, None, t_retry);
+        assert!(
+            !monitor.take_unverified_width_probe(
+                &grpc_single,
+                t_retry + Duration::from_secs(60),
+                probe_interval,
+                loop_a,
+            ),
+            "settled worker must stay Suppressed"
+        );
+        // Only rank 0 is on file so far, so 1 < 2 remains unverified until
+        // rank 1 pushes.
+        let after_probe = monitor
+            .load_state
+            .snapshot()
+            .report(grpc_single.url())
+            .expect("grpc single flushed")
+            .0
+            .clone();
+        assert_eq!(after_probe.dp_rank_count, 1);
+        assert!(after_probe.dp_rank_count_unverified);
+        assert_eq!(after_probe.loads[0].num_running_reqs, 1);
+        // Once rank 1 pushes its first full record, coverage is verified (2/2).
+        let t_next = t_retry + PUSHED_ONE_WAY_MARGIN + Duration::from_millis(25);
+        let rank1_first = PushedRecord::requests(1, 0)
+            .used_tokens(12_000)
+            .total_tokens(200_000);
+        monitor.apply_pushed_load(&grpc_single, 1, &rank1_first, t_next);
+        monitor.flush_pushed();
+        let complete = monitor
+            .load_state
+            .snapshot()
+            .report(grpc_single.url())
+            .expect("grpc single verified")
+            .0
+            .clone();
+        assert_eq!(complete.dp_rank_count, 2);
+        assert!(!complete.dp_rank_count_unverified);
+        assert_eq!(complete.verified_dp_rank_count(), Some(2));
+
+        // Readiness eviction clears `PushedFile` while the KV-event stream
+        // stays open, so recovery can start with core-only event batches
+        // lacking `max_total_num_tokens`. A decode probe restores the missing
+        // per-rank capacity for active-KV pricing while preserving newer pushed
+        // usage and leaving `named_values()` / fixed counts untouched.
+        let recovery_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-evict-recover:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 1)
+                .build(),
+        );
+        recovery_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&recovery_worker)).unwrap();
+        let t_rec0 = t_next + Duration::from_secs(1);
+        let mut initial_full = PushedRecord::requests(1, 0)
+            .used_tokens(50_000)
+            .total_tokens(200_000);
+        initial_full.snapshot.token_usage = 0.25;
+        monitor.apply_pushed_load(&recovery_worker, 0, &initial_full, t_rec0);
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(recovery_worker.url())
+                .expect("before eviction")
+                .0
+                .total_active_kv_tokens(),
+            Some(50_000)
+        );
+        // Normal worker with capacity does not need a decode probe.
+        assert!(!monitor.take_unverified_width_probe(
+            &recovery_worker,
+            t_rec0,
+            probe_interval,
+            loop_a
+        ));
+        monitor.evict_worker_loads(&recovery_worker);
+        // Worker recovers and its still-open stream emits a core-only event
+        // batch with newer usage (0.60) and no `max_total_num_tokens`.
+        let t_rec1 = t_rec0 + Duration::from_secs(1);
+        let mut core_after_evict = PushedRecord::requests(3, 0);
+        core_after_evict.snapshot.token_usage = 0.60;
+        monitor.apply_pushed_load(&recovery_worker, 0, &core_after_evict, t_rec1);
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(recovery_worker.url())
+                .expect("core-only after eviction")
+                .0
+                .total_active_kv_tokens(),
+            None
+        );
+        assert!(
+            monitor.take_unverified_width_probe(&recovery_worker, t_rec1, probe_interval, loop_a),
+            "recovered decode worker missing capacity must trigger a one-shot probe"
+        );
+        let probe_answer = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_used_tokens: 20_000,
+                max_total_num_tokens: 200_000,
+                token_usage: 0.10,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        monitor.apply_width_probe_result(
+            &[(Arc::clone(&recovery_worker), Some(probe_answer))],
+            None,
+            t_rec1,
+        );
+        let recovered = monitor
+            .load_state
+            .snapshot()
+            .report(recovery_worker.url())
+            .expect("recovered report flushed")
+            .0
+            .clone();
+        assert_eq!(
+            recovered.total_active_kv_tokens(),
+            Some(120_000),
+            "probe must restore capacity while preserving newer pushed usage (0.60 * 200_000)"
+        );
+        assert_eq!(recovered.loads[0].num_running_reqs, 3);
+        assert_eq!(recovered.loads[0].max_total_num_tokens, 0);
+        assert_eq!(recovered.loads[0].named_values().count(), 0);
+        // Subsequent core-only pushes continue using the restored capacity.
+        let mut core_follow_up = PushedRecord::requests(4, 0);
+        core_follow_up.snapshot.token_usage = 0.75;
+        monitor.apply_pushed_load(
+            &recovery_worker,
+            0,
+            &core_follow_up,
+            t_rec1 + Duration::from_millis(50),
+        );
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(recovery_worker.url())
+                .expect("follow-up core-only")
+                .0
+                .total_active_kv_tokens(),
+            Some(150_000)
+        );
+        assert!(
+            !monitor.take_unverified_width_probe(
+                &recovery_worker,
+                t_rec1 + Duration::from_secs(60),
+                probe_interval,
+                loop_a,
+            ),
+            "settled recovery probe must not re-fire"
+        );
+
+        // Explicit newer capacity (100k) followed by explicit zero capacity
+        // must invalidate the older probe-cached 200k instead of reviving it.
+        let mut heartbeat_100k = PushedRecord::requests(2, 0)
+            .used_tokens(40_000)
+            .total_tokens(100_000);
+        heartbeat_100k.snapshot.token_usage = 0.40;
+        let t_rec2 = t_rec1 + Duration::from_secs(2);
+        monitor.apply_pushed_load(&recovery_worker, 0, &heartbeat_100k, t_rec2);
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(recovery_worker.url())
+                .expect("100k heartbeat")
+                .0
+                .total_active_kv_tokens(),
+            Some(40_000)
+        );
+        let mut heartbeat_zero = PushedRecord::requests(2, 0).used_tokens(0).total_tokens(0);
+        heartbeat_zero.snapshot.token_usage = 0.60;
+        let t_rec3 = t_rec2 + Duration::from_secs(1);
+        monitor.apply_pushed_load(&recovery_worker, 0, &heartbeat_zero, t_rec3);
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(recovery_worker.url())
+                .expect("explicit zero heartbeat")
+                .0
+                .total_active_kv_tokens(),
+            None,
+            "explicit zero capacity must not revive obsolete probe capacity"
+        );
+        let mut core_after_zero = PushedRecord::requests(2, 0);
+        core_after_zero.snapshot.token_usage = 0.60;
+        monitor.apply_pushed_load(
+            &recovery_worker,
+            0,
+            &core_after_zero,
+            t_rec3 + Duration::from_millis(50),
+        );
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(recovery_worker.url())
+                .expect("core after explicit zero")
+                .0
+                .total_active_kv_tokens(),
+            None,
+            "core-only push after explicit zero must keep obsolete probe capacity cleared"
+        );
+
+        // Delayed ordinary poll started just 5 ms BEFORE a newer age-zero
+        // explicit-zero heartbeat (inside `PUSHED_ONE_WAY_MARGIN`) and a
+        // subsequent core-only push must not restore the older 200k capacity.
+        let t_delayed_poll = t_rec3 - Duration::from_millis(5);
+        assert!(t_delayed_poll > t_rec3 - PUSHED_ONE_WAY_MARGIN && t_delayed_poll < t_rec3);
+        let mut delayed_poll = vec![(
+            Arc::clone(&recovery_worker),
+            Some(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 1,
+                    num_used_tokens: 20_000,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.10,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )];
+        monitor.reconcile_engine(&mut delayed_poll, t_delayed_poll);
+        assert_eq!(
+            delayed_poll[0]
+                .1
+                .as_ref()
+                .expect("delayed poll reconciled")
+                .total_active_kv_tokens(),
+            None,
+            "delayed poll 5ms older than explicit-zero heartbeat must not revive 200k capacity"
+        );
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(recovery_worker.url())
+                .expect("pushed file after delayed poll")
+                .0
+                .total_active_kv_tokens(),
+            None
+        );
+
+        // Overlapping polls from two model groups on an existing row:
+        // (1) If the newer poll reports explicit zero (settling the probe) and
+        // an older poll returning 200k arrives afterward, both the published
+        // older poll and subsequent core-only pushes retain zero AND the
+        // freshness conflict re-arms the probe with backoff so capacity
+        // recovers once available.
+        let overlap_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-overlap-polls:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 1)
+                .build(),
+        );
+        overlap_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&overlap_worker)).unwrap();
+        let t_ov0 = t_rec3 + Duration::from_secs(1);
+        let mut ov_init = PushedRecord::requests(1, 0)
+            .used_tokens(20_000)
+            .total_tokens(200_000);
+        ov_init.snapshot.token_usage = 0.10;
+        monitor.apply_pushed_load(&overlap_worker, 0, &ov_init, t_ov0);
+        let t_ov_older = t_ov0 + Duration::from_millis(200);
+        let t_ov_newer = t_ov0 + Duration::from_millis(400);
+        let mut newer_zero_poll = vec![(
+            Arc::clone(&overlap_worker),
+            Some(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 2,
+                    num_used_tokens: 0,
+                    max_total_num_tokens: 0,
+                    token_usage: 0.60,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )];
+        monitor.reconcile_engine(&mut newer_zero_poll, t_ov_newer);
+        let mut older_200k_poll = vec![(
+            Arc::clone(&overlap_worker),
+            Some(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 1,
+                    num_used_tokens: 100_000,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.50,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )];
+        monitor.reconcile_engine(&mut older_200k_poll, t_ov_older);
+        assert_eq!(
+            older_200k_poll[0]
+                .1
+                .as_ref()
+                .expect("older poll reconciled")
+                .total_active_kv_tokens(),
+            None,
+            "older overlapping poll must preserve newer zero capacity on published report"
+        );
+        let mut ov_core = PushedRecord::requests(2, 0);
+        ov_core.snapshot.token_usage = 0.50;
+        let t_ov_core = t_ov_newer + Duration::from_millis(50);
+        monitor.apply_pushed_load(&overlap_worker, 0, &ov_core, t_ov_core);
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(overlap_worker.url())
+                .expect("overlap core push")
+                .0
+                .total_active_kv_tokens(),
+            None,
+            "next core-only push after overlapping zero/200k polls must keep zero capacity"
+        );
+        let ov_interval = group_interval(
+            std::slice::from_ref(&overlap_worker),
+            monitor.default_interval,
+        );
+        assert!(
+            !monitor.take_unverified_width_probe(&overlap_worker, t_ov_core, ov_interval, loop_a),
+            "re-armed probe after ordinary-poll conflict must respect backoff"
+        );
+        let t_ov_retry = t_ov_newer + ov_interval;
+        assert!(
+            monitor.take_unverified_width_probe(&overlap_worker, t_ov_retry, ov_interval, loop_a),
+            "ordinary-poll freshness conflict must re-arm settled probe so core-only push recovers"
+        );
+        monitor.apply_width_probe_result(
+            &[(
+                Arc::clone(&overlap_worker),
+                Some(WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        max_total_num_tokens: 200_000,
+                        token_usage: 0.50,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )],
+            None,
+            t_ov_retry,
+        );
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(overlap_worker.url())
+                .expect("overlap recovered")
+                .0
+                .total_active_kv_tokens(),
+            Some(100_000),
+            "retry probe after ordinary-poll conflict must recover active KV capacity"
+        );
+
+        // (2) Overlapping polls with two different positive capacities must
+        // preserve the newer poll's capacity AND occupancy ratio together
+        // (60% of 100k = 60,000, never 30% of 100k = 30,000).
+        let pos_overlap_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-pos-overlap:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 1)
+                .build(),
+        );
+        pos_overlap_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&pos_overlap_worker)).unwrap();
+        let t_po0 = t_ov_retry + Duration::from_secs(1);
+        monitor.apply_pushed_load(&pos_overlap_worker, 0, &ov_init, t_po0);
+        let t_po_older = t_po0 + Duration::from_millis(200);
+        let t_po_newer = t_po0 + Duration::from_millis(400);
+        let mut newer_100k_60pct = vec![(
+            Arc::clone(&pos_overlap_worker),
+            Some(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 2,
+                    num_used_tokens: 60_000,
+                    max_total_num_tokens: 100_000,
+                    token_usage: 0.60,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )];
+        monitor.reconcile_engine(&mut newer_100k_60pct, t_po_newer);
+        let mut older_200k_30pct = vec![(
+            Arc::clone(&pos_overlap_worker),
+            Some(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 2,
+                    num_used_tokens: 60_000,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.30,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )];
+        monitor.reconcile_engine(&mut older_200k_30pct, t_po_older);
+        assert_eq!(
+            older_200k_30pct[0]
+                .1
+                .as_ref()
+                .expect("positive overlap reconciled")
+                .total_active_kv_tokens(),
+            Some(60_000),
+            "delayed overlapping poll must keep newer capacity and occupancy together (60% of 100k)"
+        );
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(pos_overlap_worker.url())
+                .expect("stored positive overlap")
+                .0
+                .total_active_kv_tokens(),
+            Some(60_000),
+            "stored row must keep newer capacity and occupancy together"
+        );
+
+        // (3) Probe-derived fallback capacity for a core-only row reconciled
+        // against an older ratio-only poll must stay out-of-band in
+        // `rank_kv_capacities` without copying 200k into public fixed-count
+        // telemetry (`/loads` or `named_values()`).
+        let ratio_poll_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-ratio-probe-race:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 1)
+                .build(),
+        );
+        ratio_poll_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&ratio_poll_worker)).unwrap();
+        let t_rp0 = t_po_newer + Duration::from_secs(1);
+        let mut rp_core = PushedRecord::requests(2, 0);
+        rp_core.snapshot.token_usage = 0.50;
+        monitor.apply_pushed_load(&ratio_poll_worker, 0, &rp_core, t_rp0);
+        let t_rp_poll = t_rp0 + Duration::from_millis(100);
+        let t_rp_probe = t_rp0 + Duration::from_millis(200);
+        assert!(monitor.take_unverified_width_probe(
+            &ratio_poll_worker,
+            t_rp_probe,
+            probe_interval,
+            loop_a
+        ));
+        monitor.apply_width_probe_result(
+            &[(
+                Arc::clone(&ratio_poll_worker),
+                Some(WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        max_total_num_tokens: 200_000,
+                        token_usage: 0.10,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )],
+            None,
+            t_rp_probe,
+        );
+        let mut older_ratio_poll = vec![(
+            Arc::clone(&ratio_poll_worker),
+            Some(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 2,
+                    num_used_tokens: 0,
+                    max_total_num_tokens: 0,
+                    token_usage: 0.40,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )];
+        monitor.reconcile_engine(&mut older_ratio_poll, t_rp_poll);
+        let reconciled_ratio = older_ratio_poll[0]
+            .1
+            .as_ref()
+            .expect("ratio poll reconciled");
+        assert_eq!(
+            reconciled_ratio.loads[0].max_total_num_tokens, 0,
+            "probe-derived capacity must not leak into public poll row"
+        );
+        assert_eq!(
+            reconciled_ratio.loads[0].named_values().count(),
+            0,
+            "named_values() must not expose probe-derived capacity with zero used count"
+        );
+        assert_eq!(
+            reconciled_ratio.total_active_kv_tokens(),
+            Some(80_000),
+            "reconciled ratio poll must still price active KV via out-of-band rank_kv_capacities"
+        );
+        let stored_ratio = monitor
+            .pushed_reports
+            .lock()
+            .get(ratio_poll_worker.url())
+            .expect("stored ratio poll")
+            .report
+            .clone();
+        assert_eq!(stored_ratio.loads[0].max_total_num_tokens, 0);
+        assert_eq!(stored_ratio.loads[0].named_values().count(), 0);
+        assert_eq!(stored_ratio.total_active_kv_tokens(), Some(80_000));
+        let mut rp_core_next = PushedRecord::requests(2, 0);
+        rp_core_next.snapshot.token_usage = 0.35;
+        monitor.apply_pushed_load(
+            &ratio_poll_worker,
+            0,
+            &rp_core_next,
+            t_rp_probe + Duration::from_millis(50),
+        );
+        monitor.flush_pushed();
+        let flushed_ratio = monitor
+            .load_state
+            .snapshot()
+            .report(ratio_poll_worker.url())
+            .expect("flushed core push after ratio poll")
+            .0
+            .clone();
+        assert_eq!(flushed_ratio.loads[0].max_total_num_tokens, 0);
+        assert_eq!(flushed_ratio.loads[0].named_values().count(), 0);
+        assert_eq!(flushed_ratio.total_active_kv_tokens(), Some(70_000));
+
+        // Delayed poll after an authoritative complete poll removed rank 1:
+        // retaining the latest authoritative rank list and removal timestamp
+        // strips rank 1 from the delayed reply, keeps width at 1, and prevents
+        // caching rank 1's obsolete 200k capacity for a subsequent core-only push.
+        let remove_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-remove-rank:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        remove_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&remove_worker)).unwrap();
+        let t_rm0 = t_rp_probe + Duration::from_secs(1);
+        let mut rm_init = PushedRecord::requests(1, 0)
+            .used_tokens(20_000)
+            .total_tokens(200_000);
+        rm_init.snapshot.token_usage = 0.10;
+        monitor.apply_pushed_load(&remove_worker, 0, &rm_init, t_rm0);
+        monitor.apply_pushed_load(&remove_worker, 1, &rm_init, t_rm0);
+        let t_rm_older = t_rm0 + Duration::from_millis(200);
+        let t_rm_newer = t_rm0 + Duration::from_millis(400);
+        let mut complete_rank0_only = vec![(
+            Arc::clone(&remove_worker),
+            Some(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 1,
+                    num_used_tokens: 20_000,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.10,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )];
+        monitor.reconcile_engine(&mut complete_rank0_only, t_rm_newer);
+        let mut delayed_two_ranks = vec![(
+            Arc::clone(&remove_worker),
+            Some(WorkerLoadResponse {
+                dp_rank_count: 2,
+                loads: vec![
+                    SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        num_running_reqs: 1,
+                        num_used_tokens: 20_000,
+                        max_total_num_tokens: 200_000,
+                        token_usage: 0.10,
+                        ..Default::default()
+                    },
+                    SchedulerLoadSnapshot {
+                        dp_rank: 1,
+                        num_running_reqs: 1,
+                        num_used_tokens: 40_000,
+                        max_total_num_tokens: 200_000,
+                        token_usage: 0.20,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+        )];
+        monitor.reconcile_engine(&mut delayed_two_ranks, t_rm_older);
+        let reconciled_delayed = delayed_two_ranks[0]
+            .1
+            .as_ref()
+            .expect("delayed reply filtered");
+        assert_eq!(
+            reconciled_delayed.dp_rank_count, 1,
+            "delayed reply must not restore obsolete 2-rank worker width"
+        );
+        assert_eq!(
+            reconciled_delayed
+                .loads
+                .iter()
+                .map(|r| r.dp_rank)
+                .collect::<Vec<_>>(),
+            vec![0],
+            "delayed reply must drop removed rank 1"
+        );
+        assert_eq!(
+            reconciled_delayed.total_active_kv_tokens(),
+            Some(20_000),
+            "filtered delayed reply must report only rank 0's 20,000 active tokens"
+        );
+        assert_eq!(
+            monitor
+                .polled_rank_counts
+                .lock()
+                .get(remove_worker.url())
+                .map(|&(_, n, _)| n),
+            Some(1),
+            "polled_rank_counts must keep newer width 1"
+        );
+        let mut rm_rank1_core = PushedRecord::requests(1, 0);
+        rm_rank1_core.snapshot.token_usage = 0.50;
+        monitor.apply_pushed_load(
+            &remove_worker,
+            1,
+            &rm_rank1_core,
+            t_rm_newer + Duration::from_millis(50),
+        );
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(remove_worker.url())
+                .expect("rank 1 core after removal")
+                .0
+                .total_active_kv_tokens(),
+            None,
+            "delayed poll older than authoritative rank removal must not cache obsolete capacity"
+        );
+
+        // Aged zero-capacity heartbeat (1s old when arriving 5 ms after a
+        // probe starts) must NOT discard the probe's newer positive capacity
+        // (while an age-zero heartbeat arriving 5 ms after a probe starts DOES
+        // discard it and backs off for recovery below).
+        let aged_hb_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-aged-hb:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 1)
+                .build(),
+        );
+        aged_hb_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&aged_hb_worker)).unwrap();
+        let t_ag0 = t_rm_newer + Duration::from_secs(2);
+        let mut ag_core = PushedRecord::requests(2, 0);
+        ag_core.snapshot.token_usage = 0.60;
+        monitor.apply_pushed_load(&aged_hb_worker, 0, &ag_core, t_ag0);
+        assert!(monitor.take_unverified_width_probe(
+            &aged_hb_worker,
+            t_ag0,
+            probe_interval,
+            loop_a
+        ));
+        let mut aged_zero_hb = PushedRecord::requests(2, 0).used_tokens(0).total_tokens(0);
+        aged_zero_hb.snapshot.token_usage = 0.60;
+        aged_zero_hb.age = Duration::from_secs(1);
+        let t_ag_hb = t_ag0 + Duration::from_millis(5);
+        assert!(t_ag_hb.checked_sub(aged_zero_hb.age).is_some());
+        monitor.apply_pushed_load(&aged_hb_worker, 0, &aged_zero_hb, t_ag_hb);
+        let ag_probe_ans = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_total_num_tokens: 200_000,
+                token_usage: 0.10,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        monitor.apply_width_probe_result(
+            &[(Arc::clone(&aged_hb_worker), Some(ag_probe_ans))],
+            None,
+            t_ag0,
+        );
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(aged_hb_worker.url())
+                .expect("probe beats 1s-aged zero heartbeat")
+                .0
+                .total_active_kv_tokens(),
+            Some(120_000),
+            "1s-old zero-capacity heartbeat arriving 5ms after probe start must not discard newer probe capacity"
+        );
+        // A second 1s-old zero-capacity heartbeat arriving after the probe
+        // completes must also leave the newer probe fallback active.
+        monitor.apply_pushed_load(
+            &aged_hb_worker,
+            0,
+            &aged_zero_hb,
+            t_ag0 + Duration::from_millis(10),
+        );
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(aged_hb_worker.url())
+                .expect("stale aged heartbeat preserves probe fallback")
+                .0
+                .total_active_kv_tokens(),
+            Some(120_000),
+            "stale 1s-old zero heartbeat arriving after probe must not clear newer probe capacity"
+        );
+
+        // Freshness conflict during a complete probe: when a newer age-zero
+        // zero-capacity heartbeat arrives 5 ms after a complete probe starts,
+        // the stale positive probe capacity is discarded AND the probe retries
+        // with backoff once a subsequent core-only push needs capacity rather
+        // than settling permanently.
+        let conflict_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-probe-conflict:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 1)
+                .build(),
+        );
+        conflict_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&conflict_worker)).unwrap();
+        let t_cf0 = t_ag0 + Duration::from_secs(1);
+        let mut cf_core = PushedRecord::requests(2, 0);
+        cf_core.snapshot.token_usage = 0.60;
+        monitor.apply_pushed_load(&conflict_worker, 0, &cf_core, t_cf0);
+        assert!(monitor.take_unverified_width_probe(
+            &conflict_worker,
+            t_cf0,
+            probe_interval,
+            loop_a
+        ));
+        let mut cf_zero_hb = PushedRecord::requests(2, 0).used_tokens(0).total_tokens(0);
+        cf_zero_hb.snapshot.token_usage = 0.60;
+        let t_cf_hb = t_cf0 + Duration::from_millis(5);
+        monitor.apply_pushed_load(&conflict_worker, 0, &cf_zero_hb, t_cf_hb);
+        let cf_probe_ans = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_total_num_tokens: 200_000,
+                token_usage: 0.10,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        monitor.apply_width_probe_result(
+            &[(Arc::clone(&conflict_worker), Some(cf_probe_ans.clone()))],
+            None,
+            t_cf0,
+        );
+        let t_cf_after = t_cf_hb + Duration::from_millis(50);
+        monitor.apply_pushed_load(&conflict_worker, 0, &cf_core, t_cf_after);
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(conflict_worker.url())
+                .expect("conflict core push before retry")
+                .0
+                .total_active_kv_tokens(),
+            None,
+            "stale complete probe must stay discarded after newer zero-capacity heartbeat"
+        );
+        assert!(
+            !monitor.take_unverified_width_probe(
+                &conflict_worker,
+                t_cf_after,
+                probe_interval,
+                loop_a,
+            ),
+            "freshness-conflict retry must respect backoff before next retry"
+        );
+        let t_cf_retry = t_cf0 + probe_interval;
+        assert!(
+            monitor.take_unverified_width_probe(
+                &conflict_worker,
+                t_cf_retry,
+                probe_interval,
+                loop_a,
+            ),
+            "freshness conflict leaving live rank without capacity must retry after backoff"
+        );
+        monitor.apply_width_probe_result(
+            &[(Arc::clone(&conflict_worker), Some(cf_probe_ans))],
+            None,
+            t_cf_retry,
+        );
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(conflict_worker.url())
+                .expect("conflict probe recovered")
+                .0
+                .total_active_kv_tokens(),
+            Some(120_000),
+            "retry probe after freshness conflict must restore active-KV capacity"
+        );
+        assert!(
+            !monitor.take_unverified_width_probe(
+                &conflict_worker,
+                t_cf_retry + Duration::from_secs(60),
+                probe_interval,
+                loop_a,
+            ),
+            "successful retry probe must settle"
+        );
+
+        // Ordinary poll racing a newer core-only push after eviction must
+        // preserve polled capacity on both the published poll answer and the
+        // pushed file so active-KV pricing stays enabled.
+        let race_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-poll-race:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 1)
+                .build(),
+        );
+        race_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&race_worker)).unwrap();
+        let t_race_poll = t_rec3 + Duration::from_secs(5);
+        let t_race_push = t_race_poll + PUSHED_ONE_WAY_MARGIN + Duration::from_millis(50);
+        let mut race_core = PushedRecord::requests(3, 0);
+        race_core.snapshot.token_usage = 0.60;
+        monitor.apply_pushed_load(&race_worker, 0, &race_core, t_race_push);
+        let mut racing_poll = vec![(
+            Arc::clone(&race_worker),
+            Some(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 1,
+                    num_used_tokens: 20_000,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.10,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )];
+        monitor.reconcile_engine(&mut racing_poll, t_race_poll);
+        assert_eq!(
+            racing_poll[0]
+                .1
+                .as_ref()
+                .expect("reconciled poll")
+                .total_active_kv_tokens(),
+            Some(120_000),
+            "published poll response carrying newer core-only push must preserve polled capacity"
+        );
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(race_worker.url())
+                .expect("pushed file after racing poll")
+                .0
+                .total_active_kv_tokens(),
+            Some(120_000),
+            "pushed file must preserve polled capacity across racing core-only push"
+        );
+
+        // Partial probe response (dp_rank_count=2, only rank 4) verifies the
+        // width and caches rank 4's capacity without settling prematurely, so
+        // when rank 5 later pushes core-only it retries after backoff and
+        // merges rank 5's capacity alongside rank 4's.
+        let partial_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-partial-probe:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        partial_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&partial_worker)).unwrap();
+        let t_p0 = t_race_push + Duration::from_secs(5);
+        let mut p_rank4 = PushedRecord::requests(1, 0);
+        p_rank4.snapshot.token_usage = 0.50;
+        monitor.apply_pushed_load(&partial_worker, 4, &p_rank4, t_p0);
+        assert!(monitor.take_unverified_width_probe(&partial_worker, t_p0, probe_interval, loop_a));
+        let partial_ans = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 4,
+                max_total_num_tokens: 200_000,
+                token_usage: 0.10,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        monitor.apply_width_probe_result(
+            &[(Arc::clone(&partial_worker), Some(partial_ans))],
+            None,
+            t_p0,
+        );
+        // Rank 5 now pushes core-only -> missing capacity -> retry after 1x backoff.
+        let mut p_rank5 = PushedRecord::requests(1, 0);
+        p_rank5.snapshot.token_usage = 0.25;
+        let t_p1 = t_p0 + probe_interval;
+        monitor.apply_pushed_load(&partial_worker, 5, &p_rank5, t_p1);
+        assert!(
+            monitor.take_unverified_width_probe(&partial_worker, t_p1, probe_interval, loop_a),
+            "partial probe must remain eligible to retry missing rank 5 capacity after backoff"
+        );
+        let full_ans = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 4,
+                    max_total_num_tokens: 200_000,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 5,
+                    max_total_num_tokens: 200_000,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        monitor.apply_width_probe_result(
+            &[(Arc::clone(&partial_worker), Some(full_ans))],
+            None,
+            t_p1,
+        );
+        let partial_complete = monitor
+            .load_state
+            .snapshot()
+            .report(partial_worker.url())
+            .expect("partial probe completed")
+            .0
+            .clone();
+        assert_eq!(partial_complete.verified_dp_rank_count(), Some(2));
+        assert_eq!(
+            partial_complete.total_active_kv_tokens(),
+            Some(150_000),
+            "both rank 4 (0.50*200k) and rank 5 (0.25*200k) capacities must be active"
+        );
+        assert!(
+            !monitor.take_unverified_width_probe(
+                &partial_worker,
+                t_p1 + Duration::from_secs(60),
+                probe_interval,
+                loop_a,
+            ),
+            "complete answer must settle probe"
+        );
+
+        // A newer probe reporting explicit zero for a previously cached rank
+        // (or a complete authoritative response omitting a cached rank) must
+        // evict the obsolete capacity and flush the cleared report.
+        let evict_cap_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-zero-evict-cap:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        evict_cap_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&evict_cap_worker)).unwrap();
+        let t_ec0 = t_p1 + Duration::from_secs(2);
+        monitor.apply_pushed_load(&evict_cap_worker, 4, &p_rank4, t_ec0);
+        assert!(monitor.take_unverified_width_probe(
+            &evict_cap_worker,
+            t_ec0,
+            probe_interval,
+            loop_a
+        ));
+        let partial_200k = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 4,
+                max_total_num_tokens: 200_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        monitor.apply_width_probe_result(
+            &[(Arc::clone(&evict_cap_worker), Some(partial_200k))],
+            None,
+            t_ec0,
+        );
+        let t_ec1 = t_ec0 + probe_interval;
+        monitor.apply_pushed_load(&evict_cap_worker, 5, &p_rank5, t_ec1);
+        assert!(monitor.take_unverified_width_probe(
+            &evict_cap_worker,
+            t_ec1,
+            probe_interval,
+            loop_a
+        ));
+        let complete_rank4_zero = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 4,
+                    max_total_num_tokens: 0,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 5,
+                    max_total_num_tokens: 200_000,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        monitor.apply_width_probe_result(
+            &[(Arc::clone(&evict_cap_worker), Some(complete_rank4_zero))],
+            None,
+            t_ec1,
+        );
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .report(evict_cap_worker.url())
+                .expect("zero-evicted probe flushed")
+                .0
+                .total_active_kv_tokens(),
+            None,
+            "newer probe reporting zero for rank 4 must evict older 200k capacity"
+        );
+
+        // Sibling pinned ranks on the same engine where rank 0 needs an
+        // ordinary poll and rank 1 needs a capacity probe must share a single
+        // GetLoads fetch, publish rank 0's poll, and recover rank 1's capacity
+        // while retaining rank 1's pushed usage.
+        use crate::test_support::ScriptedAnswers;
+        let pinned_base = "grpc://decode-shared-pinned:8000";
+        let shared_answer = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 7,
+                    num_used_tokens: 80_000,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.40,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 0,
+                    num_used_tokens: 20_000,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.10,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let shared_rank0: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(pinned_base)
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 2)
+                .engine_connection(ScriptedAnswers::answering_loads(shared_answer.clone()))
+                .build(),
+        );
+        let shared_rank1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(pinned_base)
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(1, 2)
+                .engine_connection(ScriptedAnswers::answering_loads(shared_answer))
+                .build(),
+        );
+        shared_rank0.set_status(WorkerStatus::Ready);
+        shared_rank1.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&shared_rank0)).unwrap();
+        registry.register(Arc::clone(&shared_rank1)).unwrap();
+        let t_sh = t_ec1 + Duration::from_secs(5);
+        // Rank 1 pushes a fresh core-only record (Suppressed + needs capacity
+        // probe), while rank 0 has never pushed (needs ordinary Poll).
+        let mut rank1_core = PushedRecord::requests(3, 0);
+        rank1_core.snapshot.token_usage = 0.25;
+        monitor.apply_pushed_load(&shared_rank1, 1, &rank1_core, t_sh);
+        let group_key = WorkerGroupKey {
+            model_id: "a".to_string(),
+            worker_type: WorkerType::Decode,
+            connection_mode: ConnectionMode::Grpc,
+        };
+        let mut open = OpenFetches::for_loop(loop_a);
+        open.ask(
+            &monitor,
+            &group_key,
+            probe_interval,
+            t_sh,
+            &[Arc::clone(&shared_rank0), Arc::clone(&shared_rank1)],
+        );
+        assert_eq!(
+            open.asked.len(),
+            1,
+            "sibling pinned ranks on one engine must share one open.asked entry"
+        );
+        assert_eq!(
+            open.answers.len(),
+            1,
+            "sibling pinned ranks must share one GetLoads RPC instead of overlapping fetches"
+        );
+        // Complete the shared fetch through `poll_group` and verify both
+        // members received their respective handling from the single answer.
+        poll_group(
+            &monitor,
+            &group_key,
+            probe_interval,
+            t_sh,
+            &mut open,
+            None,
+            None,
+        )
+        .await;
+        let snap_after_shared = monitor.load_state.snapshot();
+        let r0 = snap_after_shared
+            .report(shared_rank0.url())
+            .expect("rank 0 ordinary poll published")
+            .0;
+        assert_eq!(r0.loads[0].num_running_reqs, 7);
+        assert_eq!(r0.total_active_kv_tokens(), Some(80_000));
+        let r1 = snap_after_shared
+            .report(shared_rank1.url())
+            .expect("rank 1 probe recovered capacity")
+            .0;
+        assert_eq!(
+            r1.loads[0].num_running_reqs, 3,
+            "rank 1 must retain its pushed running count"
+        );
+        assert_eq!(
+            r1.total_active_kv_tokens(),
+            Some(50_000),
+            "rank 1 must recover 200k capacity while retaining pushed 0.25 usage"
+        );
+
+        // An answer that cannot verify width (e.g. Prometheus scrape) or
+        // `FetchFailure::Unsupported` settles the probe immediately.
+        let unverified_answer_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-scrape-only:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        unverified_answer_worker.set_status(WorkerStatus::Ready);
+        registry
+            .register(Arc::clone(&unverified_answer_worker))
+            .unwrap();
+        monitor.apply_pushed_load(&unverified_answer_worker, 0, &record(1), t0);
+        assert!(monitor.take_unverified_width_probe(
+            &unverified_answer_worker,
+            t0,
+            probe_interval,
+            loop_a,
+        ));
+        let scrape_answer = WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: true,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                token_usage: 0.25,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let settled_probe = vec![(Arc::clone(&unverified_answer_worker), Some(scrape_answer))];
+        monitor.apply_width_probe_result(&settled_probe, None, t0);
+        assert!(
+            !monitor.take_unverified_width_probe(
+                &unverified_answer_worker,
+                t0 + Duration::from_secs(60),
+                probe_interval,
+                loop_a,
+            ),
+            "an unverifiable answer must settle the probe and stop overriding Suppressed"
+        );
+
+        let unsupported_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-unsupported:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        unsupported_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&unsupported_worker)).unwrap();
+        monitor.apply_pushed_load(&unsupported_worker, 0, &record(1), t0);
+        assert!(monitor.take_unverified_width_probe(
+            &unsupported_worker,
+            t0,
+            probe_interval,
+            loop_a,
+        ));
+        let unsupported_probe = vec![(Arc::clone(&unsupported_worker), None)];
+        monitor.apply_width_probe_result(&unsupported_probe, Some(FetchFailure::Unsupported), t0);
+        assert!(
+            !monitor.take_unverified_width_probe(
+                &unsupported_worker,
+                t0 + Duration::from_secs(60),
+                probe_interval,
+                loop_a,
+            ),
+            "Unsupported must settle the probe immediately without retrying"
+        );
+
+        // Registry lag recovery (`stop_all_groups`) retains verified polled
+        // rank counts for live current-handle workers while pruning removed
+        // workers, so a polled-only live worker whose first heartbeat arrives
+        // after lag recovery starts verified; `stop()` clears the whole map.
+        let post_lag_grpc: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-post-lag:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        post_lag_grpc.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&post_lag_grpc)).unwrap();
+        let mut polled_single = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_used_tokens: 50_000,
+                max_total_num_tokens: 200_000,
+                token_usage: 0.25,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        polled_single.sampled_at = Some(t0);
+        monitor.apply_polled_load(post_lag_grpc.url(), &polled_single, t0);
+
+        let removed_grpc: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-removed:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        removed_grpc.set_status(WorkerStatus::Ready);
+        let removed_id = registry.register(Arc::clone(&removed_grpc)).unwrap();
+        monitor.apply_polled_load(removed_grpc.url(), &polled_single, t0);
+        registry.remove(&removed_id);
+
+        monitor.stop_all_groups();
+        assert!(
+            monitor
+                .polled_rank_counts
+                .lock()
+                .contains_key(post_lag_grpc.url()),
+            "lag recovery must retain verified polled rank count for live worker"
+        );
+        assert!(
+            !monitor
+                .polled_rank_counts
+                .lock()
+                .contains_key(removed_grpc.url()),
+            "lag recovery must prune polled rank counts for removed workers"
+        );
+        let after_lag = last + Duration::from_secs(1);
+        monitor.apply_pushed_load(&post_lag_grpc, 0, &record(2), after_lag);
+        monitor.flush_pushed();
+        let post_lag = monitor
+            .load_state
+            .snapshot()
+            .report(post_lag_grpc.url())
+            .expect("post-lag heartbeat")
+            .0
+            .clone();
+        assert_eq!(post_lag.verified_dp_rank_count(), Some(1));
+
+        // Additional edge-case regressions:
+        // (A) Delayed push from a removed rank after an authoritative 1-rank
+        // poll must stay unverified and re-arm a full membership poll.
+        let rm_after_push = monitor
+            .load_state
+            .snapshot()
+            .report(remove_worker.url())
+            .expect("removed rank 1 delayed push")
+            .0
+            .clone();
+        assert_eq!(
+            rm_after_push.verified_dp_rank_count(),
+            None,
+            "delayed push from removed rank 1 must not certify width 2 against authoritative [0]"
+        );
+        let rm_claim = monitor
+            .take_decode_probe_claim(
+                &remove_worker,
+                t_rm_newer + Duration::from_secs(1),
+                probe_interval,
+                loop_a,
+            )
+            .expect("contradicting delayed push must re-arm membership recheck");
+        assert!(
+            rm_claim.full_poll,
+            "contradicting delayed push must trigger full membership poll"
+        );
+
+        // (B) Aged heartbeat with positive capacity (100k) predating a newer
+        // probe (200k) must preserve 200k so 60% usage bills 120,000 tokens.
+        let pos_hb_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-aged-pos-hb:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 1)
+                .build(),
+        );
+        pos_hb_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&pos_hb_worker)).unwrap();
+        let t_ph0 = after_lag + Duration::from_secs(2);
+        let mut ph_core = PushedRecord::requests(1, 0);
+        ph_core.snapshot.token_usage = 0.60;
+        monitor.apply_pushed_load(&pos_hb_worker, 0, &ph_core, t_ph0);
+        let ph_claim = monitor
+            .take_decode_probe_claim(&pos_hb_worker, t_ph0, probe_interval, loop_a)
+            .expect("claim probe for aged positive heartbeat test");
+        monitor.apply_width_probe_result_with_claims(
+            &[(
+                Arc::clone(&pos_hb_worker),
+                Some(WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        max_total_num_tokens: 200_000,
+                        token_usage: 0.10,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                Some(ph_claim.claim_id),
+            )],
+            None,
+            t_ph0,
+            t_ph0,
+        );
+        let mut aged_pos_hb = PushedRecord::requests(1, 0).total_tokens(100_000);
+        aged_pos_hb.snapshot.token_usage = 0.60;
+        aged_pos_hb.age = Duration::from_secs(1);
+        monitor.apply_pushed_load(
+            &pos_hb_worker,
+            0,
+            &aged_pos_hb,
+            t_ph0 + Duration::from_millis(5),
+        );
+        monitor.flush_pushed();
+        let ph_after = monitor
+            .load_state
+            .snapshot()
+            .report(pos_hb_worker.url())
+            .expect("aged positive hb flushed")
+            .0
+            .clone();
+        assert_eq!(
+            ph_after.total_active_kv_tokens(),
+            Some(120_000),
+            "aged 100k heartbeat must not override newer 200k probe capacity"
+        );
+
+        // (C) Ordinary poll carrying positive capacity that loses to a newer
+        // explicit-zero heartbeat (in `ranks.newer`) must record a conflict
+        // and re-arm the probe instead of settling.
+        let newer_zero_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-newer-zero-poll:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .dp_config(0, 1)
+                .build(),
+        );
+        newer_zero_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&newer_zero_worker)).unwrap();
+        let t_nz_poll = t_ph0 + Duration::from_secs(2);
+        let t_nz_push = t_nz_poll + PUSHED_ONE_WAY_MARGIN + Duration::from_millis(50);
+        let zero_hb = PushedRecord::requests(1, 0).total_tokens(0);
+        monitor.apply_pushed_load(&newer_zero_worker, 0, &zero_hb, t_nz_push);
+        let mut older_pos_poll = vec![(
+            Arc::clone(&newer_zero_worker),
+            Some(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    max_total_num_tokens: 200_000,
+                    token_usage: 0.25,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )];
+        monitor.reconcile_engine(&mut older_pos_poll, t_nz_poll);
+        let mut nz_core = PushedRecord::requests(1, 0);
+        nz_core.snapshot.token_usage = 0.50;
+        let t_nz_core = t_nz_push + Duration::from_secs(5);
+        monitor.apply_pushed_load(&newer_zero_worker, 0, &nz_core, t_nz_core);
+        assert!(
+            monitor
+                .take_decode_probe_claim(&newer_zero_worker, t_nz_core, probe_interval, loop_a)
+                .is_some(),
+            "older positive poll conflicting with newer explicit-zero push must re-arm probe"
+        );
+
+        // (D) Partial probe on 2-rank decode worker with only rank 0 pushing
+        // stays actionable for `full_poll` recovery, starts retry delay from
+        // `completed_at`, and rejects completions from superseded `claim_id`s.
+        let claim_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://decode-claim-backoff:8000")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("a"))
+                .build(),
+        );
+        claim_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&claim_worker)).unwrap();
+        let t_cl0 = t_nz_core + Duration::from_secs(5);
+        let mut cl_r0 = PushedRecord::requests(1, 0);
+        cl_r0.snapshot.token_usage = 0.25;
+        monitor.apply_pushed_load(&claim_worker, 0, &cl_r0, t_cl0);
+        let c1 = monitor
+            .take_decode_probe_claim(&claim_worker, t_cl0, Duration::from_secs(1), loop_a)
+            .expect("initial probe claim");
+        assert!(!c1.full_poll);
+        // Simulate 3s RPC timeout: completion at t_cl0 + 3s must schedule
+        // retry at t_cl0 + 4s (not expired t_cl0 + 1s).
+        let t_cl_done = t_cl0 + Duration::from_secs(3);
+        monitor.apply_width_probe_result_with_claims(
+            &[(Arc::clone(&claim_worker), None, Some(c1.claim_id))],
+            Some(FetchFailure::Deadline),
+            t_cl0,
+            t_cl_done,
+        );
+        assert!(
+            monitor
+                .take_decode_probe_claim(&claim_worker, t_cl_done, Duration::from_secs(1), loop_a)
+                .is_none(),
+            "retry delay must start at completion time, not request start time"
+        );
+        let c2 = monitor
+            .take_decode_probe_claim(
+                &claim_worker,
+                t_cl_done + Duration::from_secs(1),
+                Duration::from_secs(1),
+                loop_a,
+            )
+            .expect("retry eligible after 1s past completion");
+        // Partial probe learns width 2 + rank 0 capacity while only rank 0 pushes.
+        let t_cl_partial = t_cl_done + Duration::from_secs(1);
+        monitor.apply_width_probe_result_with_claims(
+            &[(
+                Arc::clone(&claim_worker),
+                Some(WorkerLoadResponse {
+                    dp_rank_count: 2,
+                    loads: vec![SchedulerLoadSnapshot {
+                        dp_rank: 0,
+                        max_total_num_tokens: 200_000,
+                        token_usage: 0.25,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                Some(c2.claim_id),
+            )],
+            None,
+            t_cl_partial,
+            t_cl_partial,
+        );
+        let c3 = monitor
+            .take_decode_probe_claim(
+                &claim_worker,
+                t_cl_partial + Duration::from_secs(2),
+                Duration::from_secs(1),
+                loop_a,
+            )
+            .expect("partial probe must stay actionable while rank 1 is missing");
+        assert!(
+            c3.full_poll,
+            "known width 2 with only 1 pushed rank must request full poll"
+        );
+        // Superseded claim `c2` returning `Unsupported` must NOT settle `c3`.
+        monitor.apply_width_probe_result_with_claims(
+            &[(Arc::clone(&claim_worker), None, Some(c2.claim_id))],
+            Some(FetchFailure::Unsupported),
+            t_cl_partial,
+            t_cl_partial + Duration::from_secs(2),
+        );
+        assert!(
+            matches!(
+                monitor
+                    .pushed_reports
+                    .lock()
+                    .get(claim_worker.url())
+                    .expect("claim worker file")
+                    .width_probe,
+                WidthProbeState::InFlight { claim_id, .. } if claim_id == c3.claim_id
+            ),
+            "superseded claim completion must not settle active claim"
+        );
+
+        monitor.stop().await;
+        assert!(
+            monitor.polled_rank_counts.lock().is_empty(),
+            "stop() must clear all polled rank counts"
         );
     }
 

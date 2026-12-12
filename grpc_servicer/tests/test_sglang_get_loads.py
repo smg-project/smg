@@ -8,11 +8,14 @@ never received load reports from PD SGLang workers.
 Run with: pytest grpc_servicer/tests/test_sglang_get_loads.py
 """
 
+import asyncio
 import importlib.util
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_selected_token_logprobs import manager_mod, servicer  # noqa: F401
 
 pytest.importorskip("smg_grpc_proto")
 
@@ -165,3 +168,39 @@ class TestLoadRecord:
 
     def test_no_published_snapshot_means_no_record(self, loads_mod):
         assert loads_mod.load_record([], 0) is None
+
+
+class TestGetLoadsRankCount:
+    """GetLoads reports the authoritative scheduler count on unfiltered polls
+    and 1 on rank-filtered polls so incomplete polls cannot self-certify."""
+
+    def test_unfiltered_partial_and_filtered_dp_rank_count(self, monkeypatch, servicer):  # noqa: F811
+        from smg_grpc_proto import sglang_scheduler_pb2 as pb
+
+        monkeypatch.setattr(sys.modules["sglang"], "__version__", "0.0-test", raising=False)
+        servicer.server_args = SimpleNamespace(
+            dp_size=2,
+            attn_dp_size=4,
+            enable_dp_attention=True,
+        )
+
+        # Only 2 of 8 schedulers have published a snapshot so far.
+        published = [_snapshot(None), _snapshot(None)]
+        published[1].dp_rank = 1
+
+        async def _get_loads(*, include, dp_rank):
+            if dp_rank is not None:
+                return [s for s in published if s.dp_rank == dp_rank]
+            return list(published)
+
+        servicer.request_manager = SimpleNamespace(get_loads=_get_loads)
+
+        unfiltered = asyncio.run(servicer.GetLoads(pb.GetLoadsRequest(), context=None))
+        assert unfiltered.dp_rank_count == 8
+        assert len(unfiltered.loads) == 2
+        assert unfiltered.dp_rank_count > len(unfiltered.loads)
+
+        filtered = asyncio.run(servicer.GetLoads(pb.GetLoadsRequest(dp_rank=1), context=None))
+        assert filtered.dp_rank_count == 1
+        assert len(filtered.loads) == 1
+        assert filtered.loads[0].dp_rank == 1

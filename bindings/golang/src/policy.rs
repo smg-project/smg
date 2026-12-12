@@ -81,6 +81,7 @@ impl GrpcWorker {
         let metadata = WorkerMetadata {
             pd_pairing: PdPairing::derive(&spec),
             running_window: running_window(&spec.labels, &redacted_url),
+            attention_dp_width: WorkerMetadata::resolve_attention_dp_width(&spec),
             redacted_url,
             decoding: DecodingLabels::of(&spec),
             spec: Arc::new(spec),

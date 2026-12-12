@@ -88,6 +88,10 @@ pub struct WorkerMetadata {
     /// model for it on every request, so nothing on a request path looks a
     /// label up.
     pub running_window: Option<u16>,
+    /// Shared SGLang attention-DP group width (`attn_dp_size` /
+    /// `enable_dp_attention`), resolved once at construction so decode
+    /// `least_load` never hashes `spec.labels` on the request hot path.
+    pub attention_dp_width: Option<u32>,
 }
 
 /// A worker's constrained-decoding labels as the routers read them, parsed
@@ -167,6 +171,59 @@ impl WorkerMetadata {
     /// Get DP size if this worker is part of a DP group.
     pub fn dp_size(&self) -> Option<usize> {
         self.spec.dp_size
+    }
+
+    /// Shared SGLang attention-DP group width: `Some(k)` when `attn_dp_size > 1`
+    /// or when legacy `enable_dp_attention=true` carries `dp_size > 1`,
+    /// `Some(0)` when legacy `enable_dp_attention=true` has no `dp_size` (so
+    /// all schedulers in an unpinned report share one group), or `None` for
+    /// plain DP. Resolved once at construction ([`Self::resolve_attention_dp_width`]).
+    #[inline]
+    pub fn attention_dp_width(&self) -> Option<u32> {
+        self.attention_dp_width
+    }
+
+    /// Resolves [`Self::attention_dp_width`] once from `spec` at construction.
+    pub fn resolve_attention_dp_width(spec: &WorkerSpec) -> Option<u32> {
+        if let Some(width) = spec
+            .labels
+            .get("attn_dp_size")
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|&width| width > 1)
+        {
+            return Some(width);
+        }
+        if spec
+            .labels
+            .get("enable_dp_attention")
+            .is_some_and(|value| value == "true")
+        {
+            return Some(
+                spec.dp_size
+                    .and_then(|size| u32::try_from(size).ok())
+                    .filter(|&size| size > 1)
+                    .unwrap_or(0),
+            );
+        }
+        None
+    }
+
+    /// Divisor (`>= 1`) applied to a decode worker's `dp_ranks`-scaled drain
+    /// rate so attention-DP schedulers sharing one tensor-parallel group
+    /// divide one replica's rate across the group — both when grouped
+    /// (`4 / 4 = 1.0x`, `8 / 4 = 2.0x`) and when expanded into rank-pinned
+    /// workers (`1 / 4 = 0.25x`).
+    ///
+    /// Only a rank-pinned worker (`dp_rank.is_some()`) takes a fractional
+    /// `< 1x` drain rate. An unpinned worker with an unverified report, a
+    /// missing report, or a single-row `/metrics` aggregate stays at `>= 1x`
+    /// (`width.min(schedulers)` when verified, `1` when unverified).
+    pub fn attention_dp_divisor(&self, verified_schedulers: Option<u32>) -> u32 {
+        attention_dp_divisor(
+            self.spec.dp_rank.is_some(),
+            self.attention_dp_width(),
+            verified_schedulers,
+        )
     }
 
     /// Number of ZMQ engines this worker's handshake awaits. A grouped ZMQ
@@ -279,6 +336,25 @@ impl WorkerMetadata {
     /// Check if this worker is in wildcard mode (accepts any model).
     pub fn is_wildcard(&self) -> bool {
         self.spec.models.is_wildcard()
+    }
+}
+
+/// Divisor (`>= 1`) applied to a decode worker's `dp_ranks`-scaled drain rate
+/// so attention-DP schedulers sharing one tensor-parallel group divide one
+/// replica's rate across the group without ever penalizing an unpinned worker
+/// below `1x` on an unverified, missing, or single-row aggregate report.
+pub fn attention_dp_divisor(
+    rank_pinned: bool,
+    attention_dp_width: Option<u32>,
+    verified_schedulers: Option<u32>,
+) -> u32 {
+    match (rank_pinned, attention_dp_width, verified_schedulers) {
+        (_, None, _) => 1,
+        (true, Some(width), _) if width > 1 => width,
+        (true, _, _) => 1,
+        (false, Some(0), Some(schedulers)) => schedulers.max(1),
+        (false, Some(width), Some(schedulers)) => width.min(schedulers).max(1),
+        (false, _, None) => 1,
     }
 }
 

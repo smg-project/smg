@@ -201,7 +201,8 @@ impl InProcess {
         }
         self.held(move || {
             let clock = &self.clock;
-            let (row, sampled_at_micros) = stated_report(report, sampled_at, worker.role, clock);
+            let (row, sampled_at_micros) =
+                stated_report(report, sampled_at, worker.role, worker.load_options, clock);
             let signals = if document.keepers_read_signals {
                 let columns = document.spec.signal_columns();
                 stated_signals(report, sampled_at, worker.ranks, columns, clock, cells)

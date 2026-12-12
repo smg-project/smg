@@ -6,13 +6,46 @@ use std::{
     time::{Duration, Instant},
 };
 
-use smg_worker::worker::{NamedValue, WorkerLoadResponse};
+use smg_worker::{
+    identity::metadata::attention_dp_divisor,
+    worker::{NamedValue, WorkerLoadResponse},
+};
 
 use crate::{
     document::spec::AcrossRanks,
     engine::view::{permille, LoadRow, Role, SignalSource},
     load::signals::SignalColumn,
 };
+
+/// Per-worker interpretation options for [`load_row_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LoadRowOptions {
+    /// Disable active-KV token counting for runtimes whose telemetry cannot
+    /// yet supply fresh per-rank active occupancy (for example, TokenSpeed).
+    pub disable_active_kv: bool,
+    /// Whether the worker is pinned to a single DP rank (`dp_rank.is_some()`).
+    pub rank_pinned: bool,
+    /// Shared attention-DP group width: `None` for plain DP (every verified
+    /// scheduler is an independent replica), `Some(0)` when legacy
+    /// `enable_dp_attention=true` places all schedulers in one group, or
+    /// `Some(k)` for `attn_dp_size = k`.
+    pub attention_dp_width: Option<u32>,
+}
+
+impl LoadRowOptions {
+    /// Divisor (`>= 1`) applied to a decode worker's scheduler-scaled drain
+    /// rate so attention-DP schedulers sharing one tensor-parallel group
+    /// divide one replica's rate across the group — both grouped (`k / k`)
+    /// and rank-pinned (`1 / k`) — without scaling an unpinned worker below
+    /// `1x` on an unverified or single-row aggregate report.
+    fn attention_dp_divisor(self, verified_schedulers: Option<u32>) -> u32 {
+        attention_dp_divisor(
+            self.rank_pinned,
+            self.attention_dp_width,
+            verified_schedulers,
+        )
+    }
+}
 
 /// One worker's load row sums request and token counts and averages KV
 /// ratios across the ranks. A prefill's drain is its measured input
@@ -35,7 +68,27 @@ pub fn load_row(
     sampled_at: Instant,
     source: SignalSource,
 ) -> LoadRow {
-    let (mut row, oldest) = sampled_row(report, role, sampled_at, source);
+    load_row_with_options(
+        report,
+        role,
+        LoadRowOptions::default(),
+        now,
+        sampled_at,
+        source,
+    )
+}
+
+/// [`load_row`] with per-worker [`LoadRowOptions`] controlling active-KV
+/// opt-out and attention-DP replica scaling.
+pub(crate) fn load_row_with_options(
+    report: &WorkerLoadResponse,
+    role: Role,
+    options: LoadRowOptions,
+    now: Instant,
+    sampled_at: Instant,
+    source: SignalSource,
+) -> LoadRow {
+    let (mut row, oldest) = sampled_row_with_options(report, role, options, sampled_at, source);
     let age = now.saturating_duration_since(oldest).as_millis();
     row.report_age_ms = u32::try_from(age).unwrap_or(u32::MAX);
     row
@@ -43,9 +96,10 @@ pub fn load_row(
 
 /// The summed row with age zero and the oldest sample in the sum.
 /// A decision sets the age later on its own clock.
-pub(crate) fn sampled_row(
+pub(crate) fn sampled_row_with_options(
     report: &WorkerLoadResponse,
     role: Role,
+    options: LoadRowOptions,
     sampled_at: Instant,
     source: SignalSource,
 ) -> (LoadRow, Instant) {
@@ -58,8 +112,14 @@ pub(crate) fn sampled_row(
     let mut active_kv = 0.0f64;
     let mut live_rate = 0.0f64;
     let complete = report.lists_every_rank();
+    let verified_dp_ranks = report.verified_dp_rank_count();
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
+    let active_kv_tokens: Option<u64> = if options.disable_active_kv {
+        None
+    } else {
+        verified_dp_ranks.and_then(|_| report.sum_active_kv_tokens())
+    };
     for rank in &report.loads {
         let own = rank.sampled_at.unwrap_or(sampled_at);
         oldest = Some(own.min(oldest.unwrap_or(own)));
@@ -105,6 +165,13 @@ pub(crate) fn sampled_row(
         resident_tokens: resident.map_or(0, narrow),
         // Counted when the report is complete and every rank it lists sends it.
         resident_counted: resident.is_some(),
+        active_kv_tokens: active_kv_tokens
+            .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX)),
+        active_kv_tokens_counted: active_kv_tokens.is_some(),
+        active_kv_invalid: active_kv.is_nan(),
+        dp_ranks: verified_dp_ranks.map_or(0, |n| u16::try_from(n).unwrap_or(u16::MAX)),
+        attn_dp_width: u16::try_from(options.attention_dp_divisor(verified_dp_ranks))
+            .unwrap_or(u16::MAX),
         report_age_ms: 0,
         source,
         max_running: narrow(max_running),

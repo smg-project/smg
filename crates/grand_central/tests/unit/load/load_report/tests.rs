@@ -1,6 +1,6 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use smg_worker::worker::SchedulerLoadSnapshot;
+use smg_worker::worker::{LoadTelemetry, SchedulerLoadSnapshot};
 
 use super::*;
 
@@ -549,5 +549,298 @@ fn the_fixed_token_counts_are_offered_under_their_names() {
     assert_eq!(
         made(&report(vec![rank(0)]), &columns, received),
         [value("kv_tokens_used", "tokens", 0.0, 50)]
+    );
+}
+
+#[test]
+fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
+    let now = Instant::now();
+    let mut busy = rank(3, 0, 136_557.0 / 220_783.0, 1_200.0, None);
+    busy.num_used_tokens = 136_557;
+    busy.max_total_num_tokens = 220_783;
+
+    let mut idle_cached = rank(0, 0, 0.0, 0.0, None);
+    idle_cached.dp_rank = 1;
+    idle_cached.num_used_tokens = 0;
+    idle_cached.max_total_num_tokens = 220_783;
+
+    // Sum across two distinct reported ranks: 136_557 + 0 = 136_557, dp_ranks = 2.
+    let row = load_row(
+        &report(vec![busy.clone(), idle_cached]),
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (
+            row.active_kv_tokens,
+            row.active_kv_tokens_counted,
+            row.dp_ranks
+        ),
+        (136_557, true, 2)
+    );
+
+    // Duplicate rank IDs leave active_kv uncounted and dp_ranks unset.
+    let dup = load_row(
+        &report(vec![busy.clone(), busy.clone()]),
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (
+            dup.active_kv_tokens,
+            dup.active_kv_tokens_counted,
+            dup.dp_ranks
+        ),
+        (0, false, 0)
+    );
+
+    // Nested-gateway fleet rollup (`worker.is_some()`) leaves active_kv uncounted.
+    let mut fleet_rank = busy.clone();
+    fleet_rank.worker = Some("http://decode-1:8000".to_string());
+    let fleet = load_row(
+        &report(vec![fleet_rank]),
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (fleet.active_kv_tokens, fleet.active_kv_tokens_counted),
+        (0, false)
+    );
+
+    // Ratio-only rank (max_total_num_tokens == 0) with a distinct dp_rank still
+    // reports 2 verified ranks while leaving active_kv_tokens uncounted.
+    let mut ratio_only = rank(1, 0, 0.2, 100.0, None);
+    ratio_only.dp_rank = 1;
+    let mixed = load_row(
+        &report(vec![busy.clone(), ratio_only]),
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (
+            mixed.active_kv_tokens,
+            mixed.active_kv_tokens_counted,
+            mixed.dp_ranks,
+        ),
+        (0, false, 2)
+    );
+
+    // SGLang attention-DP (`dp_size=1, attn_dp_size=4`): 4 scheduler snapshots
+    // sum all 4 ranks' active KV for coverage while scaling replica drain rate
+    // by 1 independent replica rather than 4.
+    let mut attn_ranks = Vec::new();
+    for dp_rank in 0..4 {
+        let mut r = rank(1, 0, 0.1, 200.0, None);
+        r.dp_rank = dp_rank;
+        r.num_used_tokens = 10_000;
+        r.max_total_num_tokens = 100_000;
+        attn_ranks.push(r);
+    }
+    let attn_row = load_row_with_options(
+        &report(attn_ranks),
+        Role::Decode,
+        LoadRowOptions {
+            disable_active_kv: false,
+            rank_pinned: false,
+            attention_dp_width: Some(4),
+        },
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (
+            attn_row.active_kv_tokens,
+            attn_row.active_kv_tokens_counted,
+            attn_row.dp_ranks,
+            attn_row.attn_dp_width,
+        ),
+        (40_000, true, 4, 4)
+    );
+
+    // Unpinned attention-DP worker with an unverified/partial report or a
+    // single-row aggregate scrape (`dp_rank_count = 1`) must stay at neutral
+    // 1x (`attn_dp_width = 1`) instead of dividing by `width`.
+    let mut unverified_attn = report(vec![busy.clone()]);
+    unverified_attn.dp_rank_count_unverified = true;
+    let unverified_attn_row = load_row_with_options(
+        &unverified_attn,
+        Role::Decode,
+        LoadRowOptions {
+            disable_active_kv: false,
+            rank_pinned: false,
+            attention_dp_width: Some(4),
+        },
+        now,
+        now,
+        SignalSource::Events,
+    );
+    assert_eq!(
+        (
+            unverified_attn_row.dp_ranks,
+            unverified_attn_row.attn_dp_width
+        ),
+        (0, 1)
+    );
+    let scrape_agg_row = load_row_with_options(
+        &report(vec![busy.clone()]),
+        Role::Decode,
+        LoadRowOptions {
+            disable_active_kv: false,
+            rank_pinned: false,
+            attention_dp_width: Some(4),
+        },
+        now,
+        now,
+        SignalSource::Scrape,
+    );
+    assert_eq!(
+        (scrape_agg_row.dp_ranks, scrape_agg_row.attn_dp_width),
+        (1, 1)
+    );
+
+    // Rank-pinned attention-DP worker (1 scheduler of 4 sharing one TP group)
+    // carries `dp_ranks = 1, attn_dp_width = 4` so its drain rate is 1/4x.
+    let mut pinned_attn = rank(1, 0, 0.06, 200.0, None);
+    pinned_attn.num_used_tokens = 6_000;
+    pinned_attn.max_total_num_tokens = 100_000;
+    let pinned_attn_row = load_row_with_options(
+        &report(vec![pinned_attn]),
+        Role::Decode,
+        LoadRowOptions {
+            disable_active_kv: false,
+            rank_pinned: true,
+            attention_dp_width: Some(4),
+        },
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (
+            pinned_attn_row.active_kv_tokens,
+            pinned_attn_row.active_kv_tokens_counted,
+            pinned_attn_row.dp_ranks,
+            pinned_attn_row.attn_dp_width,
+        ),
+        (6_000, true, 1, 4)
+    );
+
+    // Incomplete DP report (`dp_rank_count > loads.len()`) is uncounted.
+    let mut incomplete = report(vec![busy.clone()]);
+    incomplete.dp_rank_count = 2;
+    let partial = load_row(&incomplete, Role::Decode, now, now, SignalSource::Poll);
+    assert_eq!(
+        (partial.active_kv_tokens, partial.active_kv_tokens_counted),
+        (0, false)
+    );
+
+    // `disable_active_kv` (TokenSpeed) leaves active KV uncounted even when a
+    // rank carries a retained `active_token_usage` ratio while idle.
+    let mut stale_ts_rank = rank(0, 0, 0.1, 0.0, None);
+    stale_ts_rank.max_total_num_tokens = 200_000;
+    stale_ts_rank.active_token_usage = Some(0.1);
+    let ts_opt_out = load_row_with_options(
+        &report(vec![stale_ts_rank]),
+        Role::Decode,
+        LoadRowOptions {
+            disable_active_kv: true,
+            rank_pinned: false,
+            attention_dp_width: None,
+        },
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (
+            ts_opt_out.active_kv_tokens,
+            ts_opt_out.active_kv_tokens_counted,
+            ts_opt_out.active_kv_invalid,
+        ),
+        (0, false, false)
+    );
+
+    // NaN active_token_usage marks active_kv_invalid so expected-wait skips it.
+    let mut nan_rank = busy.clone();
+    nan_rank.active_token_usage = Some(f64::NAN);
+    let invalid = load_row(
+        &report(vec![nan_rank]),
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert!(invalid.active_kv_invalid);
+    assert!(!invalid.active_kv_tokens_counted);
+
+    // Decode transfer-queue occupancy stays visible in `active_kv_tokens`
+    // while `LoadRow.queued` stays pure `num_waiting_reqs`.
+    let mut transfer = rank(0, 2, 260_000.0 / 733_386.0, 0.0, None);
+    transfer.decode_queue_reqs = Some(3);
+    transfer.num_used_tokens = 260_000;
+    transfer.max_total_num_tokens = 733_386;
+    let handoff = load_row(
+        &report(vec![transfer]),
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        (
+            handoff.queued,
+            handoff.active_kv_tokens,
+            handoff.active_kv_tokens_counted,
+        ),
+        (2, 260_000, true)
+    );
+
+    // Probe-learned `rank_kv_capacities` fallback restores active-KV tokens
+    // for core-only rows (kept TOTAL_TOKENS, max_total_num_tokens == 0) in
+    // parity with Classic, while explicit zero capacity (`!kept`) stays uncounted.
+    let mut recovered_rank = rank(3, 0, 0.60, 0.0, None);
+    recovered_rank.kept = LoadTelemetry::TOTAL_TOKENS;
+    let mut recovered_report = report(vec![recovered_rank.clone()]);
+    recovered_report.rank_kv_capacities = Some(Arc::from([(0, 200_000)]));
+    let recovered_row = load_row(
+        &recovered_report,
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Events,
+    );
+    assert_eq!(
+        (
+            recovered_row.active_kv_tokens,
+            recovered_row.active_kv_tokens_counted,
+        ),
+        (120_000, true)
+    );
+    let mut explicit_zero_rank = recovered_rank;
+    explicit_zero_rank.kept = LoadTelemetry::empty();
+    let mut explicit_zero_report = report(vec![explicit_zero_rank]);
+    explicit_zero_report.rank_kv_capacities = Some(Arc::from([(0, 200_000)]));
+    let explicit_zero_row = load_row(
+        &explicit_zero_report,
+        Role::Decode,
+        now,
+        now,
+        SignalSource::Events,
+    );
+    assert_eq!(
+        (
+            explicit_zero_row.active_kv_tokens,
+            explicit_zero_row.active_kv_tokens_counted,
+        ),
+        (0, false)
     );
 }

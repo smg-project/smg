@@ -502,6 +502,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
             pd_pairing: PdPairing::derive(&self.spec),
             running_window: running_window(&self.spec.labels, &redacted_url),
+            attention_dp_width: WorkerMetadata::resolve_attention_dp_width(&self.spec),
             redacted_url,
             decoding: DecodingLabels::of(&self.spec),
             spec: Arc::new(self.spec),

@@ -31,6 +31,11 @@ fn candidate_row() -> Candidate {
             live_rate: 13,
             resident_tokens: 14,
             resident_counted: true,
+            active_kv_tokens: 0,
+            active_kv_tokens_counted: false,
+            active_kv_invalid: false,
+            dp_ranks: 0,
+            attn_dp_width: 0,
             report_age_ms: 15,
             source: SignalSource::Relay,
             max_running: 16,
@@ -49,6 +54,7 @@ fn candidate_row() -> Candidate {
         active_sessions: 24,
         key: 25,
         engine: 27,
+        pinned_attn_dp_width: 0,
     }
 }
 

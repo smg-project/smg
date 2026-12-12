@@ -1187,7 +1187,7 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                 } else {
                     mean
                 };
-                ll.wait_of(report, ll.owed_work(report, work), drain)
+                ll.wait_of(report, ll.owed_work(report, work, false), drain)
             })
         };
         let reported: Vec<Option<f32>> = pool.iter().map(cost).collect();
@@ -1337,4 +1337,448 @@ fn decode_rows_drain_at_default_throughput_and_ignore_live_rate() {
     );
     assert_eq!(mixed_scores[0], 1.0);
     assert_eq!(mixed_scores[1], 1.0);
+}
+
+/// Decode candidates with active KV token counts steer long-context bursts to
+/// the lighter decode peer until KV balances, price unaccounted in-transit
+/// requests at `mean_prefill_tokens` while pricing running work from active KV
+/// tokens, and fall back uniformly (including in `score_front`) when any
+/// reporting decode peer lacks active KV counts.
+#[test]
+fn decode_rows_with_active_kv_tokens_steer_long_context_bursts_and_reconcile_mixed_pools() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut heavy = candidate(0, 3);
+    heavy.role = Role::Decode;
+    heavy.load = Some(LoadRow {
+        running: 3,
+        kv_usage_permille: 619,
+        active_kv_permille: 619,
+        live_rate: 600,
+        active_kv_tokens: 136_557,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    heavy.load_sampled_at_micros = 1_000;
+
+    let mut light = candidate(1, 0);
+    light.role = Role::Decode;
+    light.load = Some(LoadRow {
+        running: 0,
+        kv_usage_permille: 0,
+        active_kv_permille: 0,
+        live_rate: 0,
+        active_kv_tokens: 0,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    light.load_sampled_at_micros = 1_000;
+
+    let pool = [heavy, light];
+    let facts = RequestFacts::default();
+    let mut scores = [0.0f32; 2];
+
+    // Light absorbs 4 consecutive 45.5k dispatches before heavy wins the 5th.
+    for dispatch in 0..4u64 {
+        ll.score(&facts, &pool, &kept(2), &mut scores);
+        assert!(
+            scores[1] > scores[0],
+            "dispatch {dispatch} must still prefer lighter decode worker: {scores:?}"
+        );
+        send_to(&ll, &pool[1], 2_000 + dispatch, 45_519);
+    }
+    ll.score(&facts, &pool, &kept(2), &mut scores);
+    assert!(
+        scores[0] > scores[1],
+        "once light reaches 182k credited tokens, heavy (136.6k) takes the 5th turn: {scores:?}"
+    );
+
+    // Poll-release continuity: a fresher report on light sampled at 3_000
+    // releases all 4 credited dispatches and moves their 182k tokens into
+    // `active_kv_tokens`; light must stay heavier than heavy instead of
+    // dropping to `4 * 1024`.
+    let mut light_after = pool[1];
+    light_after.in_flight = 4;
+    light_after.load = Some(LoadRow {
+        running: 4,
+        kv_usage_permille: 825,
+        active_kv_permille: 825,
+        live_rate: 800,
+        active_kv_tokens: 182_076,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    light_after.load_sampled_at_micros = 3_000;
+    let pool_after = [pool[0], light_after];
+    ll.score(&facts, &pool_after, &kept(2), &mut scores);
+    assert_eq!(ll.held(light_after.id), 0);
+    assert!(
+        scores[0] > scores[1],
+        "after poll releases credit into active_kv_tokens, heavy (136.6k) must still beat light (182k): {scores:?}"
+    );
+
+    // Prealloc handoffs have not allocated KV yet (`active_kv_tokens = 0`)
+    // and are absent from `running + queued`; leaving `in_flight` charged at
+    // `mean_prefill_tokens` keeps a worker holding 4 prealloc handoffs heavier
+    // than an idle peer instead of scoring it as 0.
+    let prealloc_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut prealloc_worker = candidate(0, 4);
+    prealloc_worker.role = Role::Decode;
+    prealloc_worker.load = Some(LoadRow {
+        running: 0,
+        queued: 0,
+        kv_usage_permille: 0,
+        active_kv_permille: 0,
+        active_kv_tokens: 0,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let mut idle_worker = candidate(1, 0);
+    idle_worker.role = Role::Decode;
+    idle_worker.load = Some(LoadRow {
+        running: 0,
+        queued: 0,
+        kv_usage_permille: 0,
+        active_kv_permille: 0,
+        active_kv_tokens: 0,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let prealloc_pool = [prealloc_worker, idle_worker];
+    prealloc_ll.score(&facts, &prealloc_pool, &kept(2), &mut scores);
+    assert!(
+        scores[1] > scores[0],
+        "idle peer must beat a decode worker holding 4 prealloc handoffs: {scores:?}"
+    );
+
+    // KV-holding transfer-queue occupancy stays visible in `active_kv_tokens`
+    // while `reported = running + queued` keeps `unaccounted_requests` exact:
+    // 5 in-flight with 0 running + 2 waiters = 260k + 2*1024 + 3*1024 = 265_120
+    // beats a 270_000 peer.
+    let xfer_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut xfer_a = candidate(0, 5);
+    xfer_a.role = Role::Decode;
+    xfer_a.load = Some(LoadRow {
+        running: 0,
+        queued: 2,
+        kv_usage_permille: 355,
+        active_kv_permille: 355,
+        active_kv_tokens: 260_000,
+        active_kv_tokens_counted: true,
+        dp_ranks: 1,
+        ..LoadRow::default()
+    });
+    let mut xfer_b = candidate(1, 3);
+    xfer_b.role = Role::Decode;
+    xfer_b.load = Some(LoadRow {
+        running: 3,
+        queued: 0,
+        kv_usage_permille: 355,
+        active_kv_permille: 355,
+        active_kv_tokens: 270_000,
+        active_kv_tokens_counted: true,
+        dp_ranks: 1,
+        ..LoadRow::default()
+    });
+    let xfer_pool = [xfer_a, xfer_b];
+    xfer_ll.score(&facts, &xfer_pool, &kept(2), &mut scores);
+    assert!(
+        scores[0] > scores[1],
+        "KV-holding transfers (265,120) must beat 270,000: {scores:?}"
+    );
+
+    // Heterogeneous DP widths: a DP=2 worker holding 6k + 6k = 12k active KV
+    // drains at 2 * default_throughput (3.0s) and beats a DP=1 worker holding
+    // 10k active KV (5.0s).
+    let dp_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut dp2 = candidate(0, 2);
+    dp2.role = Role::Decode;
+    dp2.load = Some(LoadRow {
+        running: 2,
+        kv_usage_permille: 100,
+        active_kv_permille: 100,
+        active_kv_tokens: 12_000,
+        active_kv_tokens_counted: true,
+        dp_ranks: 2,
+        ..LoadRow::default()
+    });
+    let mut dp1 = candidate(1, 1);
+    dp1.role = Role::Decode;
+    dp1.load = Some(LoadRow {
+        running: 1,
+        kv_usage_permille: 100,
+        active_kv_permille: 100,
+        active_kv_tokens: 10_000,
+        active_kv_tokens_counted: true,
+        dp_ranks: 1,
+        ..LoadRow::default()
+    });
+    let dp_pool = [dp2, dp1];
+    dp_ll.score(&facts, &dp_pool, &kept(2), &mut scores);
+    assert!(
+        scores[0] > scores[1],
+        "DP=2 worker (12k / 2 ranks) must beat DP=1 worker (10k / 1 rank): {scores:?}"
+    );
+
+    // Rank-pinned attention-DP worker (1 scheduler sharing a 4-way TP group,
+    // 6k tokens -> 6k / (2000 / 4) = 12.0s) must lose to a single-rank peer
+    // holding 10k tokens (10k / 2000 = 5.0s), matching the grouped result.
+    let mut pinned_attn = candidate(0, 1);
+    pinned_attn.role = Role::Decode;
+    pinned_attn.load = Some(LoadRow {
+        running: 1,
+        kv_usage_permille: 60,
+        active_kv_permille: 60,
+        active_kv_tokens: 6_000,
+        active_kv_tokens_counted: true,
+        dp_ranks: 1,
+        attn_dp_width: 4,
+        ..LoadRow::default()
+    });
+    let pinned_attn_pool = [pinned_attn, dp1];
+    dp_ll.score(&facts, &pinned_attn_pool, &kept(2), &mut scores);
+    assert!(
+        scores[1] > scores[0],
+        "single-rank peer (10k / 1x) must beat rank-pinned attn-DP rank (6k / 0.25x): {scores:?}"
+    );
+
+    // Mixed pool: worker 0 (2 running, 100k active KV) + worker 1 (1 running,
+    // 120k active KV) + worker 2 (ratio-only, 3 running, uncounted). Because
+    // worker 2 lacks active KV counts, all three fall back to running * p̄,
+    // so worker 1 (1 running) beats worker 0 (2 running) even though worker 1
+    // has higher active KV tokens — in both whole score and score_front(&[0, 1]).
+    let mixed_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut d0 = candidate(0, 2);
+    d0.role = Role::Decode;
+    d0.load = Some(LoadRow {
+        running: 2,
+        kv_usage_permille: 400,
+        active_kv_permille: 400,
+        active_kv_tokens: 100_000,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let mut d1 = candidate(1, 1);
+    d1.role = Role::Decode;
+    d1.load = Some(LoadRow {
+        running: 1,
+        kv_usage_permille: 400,
+        active_kv_permille: 400,
+        active_kv_tokens: 120_000,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let mut d2 = candidate(2, 3);
+    d2.role = Role::Decode;
+    d2.load = Some(LoadRow {
+        running: 3,
+        kv_usage_permille: 400,
+        active_kv_permille: 400,
+        active_kv_tokens: 0,
+        active_kv_tokens_counted: false,
+        ..LoadRow::default()
+    });
+    let mixed_pool = [d0, d1, d2];
+    let mut whole_scores = [0.0f32; 3];
+    mixed_ll.score(&facts, &mixed_pool, &kept(3), &mut whole_scores);
+    assert!(
+        whole_scores[1] > whole_scores[0] && whole_scores[0] > whole_scores[2],
+        "mixed pool must fall back uniformly to running * mean_prefill: {whole_scores:?}"
+    );
+    let mut front_scores = [0.0f32; 2];
+    let (_, word) = mixed_ll.score_front(&facts, &mixed_pool, &kept(3), &[0, 1], &mut front_scores);
+    assert_eq!(word, ScoreFront::Unsaid);
+    assert!(
+        front_scores[1] > front_scores[0],
+        "score_front must match whole pass when a ratio-only decode peer sits outside asked: {front_scores:?}"
+    );
+
+    // Monotonicity: adding a queued waiter while keeping one unaccounted
+    // request must raise the decode worker's owed work instead of halving its
+    // per-running active context estimate.
+    let mono_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut no_waiter = candidate(0, 2);
+    no_waiter.role = Role::Decode;
+    no_waiter.load = Some(LoadRow {
+        running: 1,
+        queued: 0,
+        kv_usage_permille: 400,
+        active_kv_permille: 400,
+        active_kv_tokens: 90_000,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let mut with_waiter = candidate(1, 3);
+    with_waiter.role = Role::Decode;
+    with_waiter.load = Some(LoadRow {
+        running: 1,
+        queued: 1,
+        kv_usage_permille: 400,
+        active_kv_permille: 400,
+        active_kv_tokens: 90_000,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let mono_pool = [no_waiter, with_waiter];
+    let mut mono_scores = [0.0f32; 2];
+    mono_ll.score(&facts, &mono_pool, &kept(2), &mut mono_scores);
+    assert!(
+        mono_scores[0] > mono_scores[1],
+        "adding a waiter must increase cost (lower normalized score): {mono_scores:?}"
+    );
+
+    // One NaN active-usage row (`active_kv_invalid`) must be treated as missing
+    // without disabling active KV pricing on healthy decode peers, must release
+    // its dispatch credit, and must request ScoreFront::Whole when asked.
+    let nan_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut healthy_heavy = candidate(0, 1);
+    healthy_heavy.role = Role::Decode;
+    healthy_heavy.load = Some(LoadRow {
+        running: 1,
+        kv_usage_permille: 500,
+        active_kv_permille: 500,
+        active_kv_tokens: 100_000,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    healthy_heavy.load_sampled_at_micros = 1_000;
+    let mut healthy_light = candidate(1, 2);
+    healthy_light.role = Role::Decode;
+    healthy_light.load = Some(LoadRow {
+        running: 2,
+        kv_usage_permille: 50,
+        active_kv_permille: 50,
+        active_kv_tokens: 10_000,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    healthy_light.load_sampled_at_micros = 1_000;
+    let mut nan_peer = candidate(2, 5);
+    nan_peer.role = Role::Decode;
+    nan_peer.load = Some(LoadRow {
+        running: 0,
+        active_kv_tokens: 0,
+        active_kv_tokens_counted: false,
+        active_kv_invalid: true,
+        ..LoadRow::default()
+    });
+    nan_peer.load_sampled_at_micros = 2_000;
+    send_to(&nan_ll, &nan_peer, 1_500, 64_000);
+    assert_eq!(nan_ll.held(nan_peer.id), 1);
+
+    let nan_pool = [healthy_heavy, healthy_light, nan_peer];
+    let mut nan_scores = [0.0f32; 3];
+    nan_ll.score(&facts, &nan_pool, &kept(3), &mut nan_scores);
+    // Healthy light (10k active KV, 2 running) beats healthy heavy (100k active
+    // KV, 1 running) — proving active KV pricing stayed active despite nan_peer.
+    assert!(
+        nan_scores[1] > nan_scores[0],
+        "NaN peer must not disable active KV pricing on healthy decode peers: {nan_scores:?}"
+    );
+    // nan_peer scores from healthy_light's baseline + 5 * 1024 / 2000 (below healthy_light).
+    assert!(
+        nan_scores[1] > nan_scores[2],
+        "NaN peer must score as unreported over peer_baseline: {nan_scores:?}"
+    );
+    assert_eq!(
+        nan_ll.held(nan_peer.id),
+        0,
+        "NaN report must still release dispatch credit at or before its sample"
+    );
+
+    // score_front on healthy peers alone stays Unsaid and keeps active KV pricing.
+    let mut healthy_front = [0.0f32; 2];
+    let (_, word) = nan_ll.score_front(&facts, &nan_pool, &kept(3), &[0, 1], &mut healthy_front);
+    assert_eq!(word, ScoreFront::Unsaid);
+    assert!(
+        healthy_front[1] > healthy_front[0],
+        "score_front must keep active KV pricing when NaN peer sits outside asked: {healthy_front:?}"
+    );
+    // score_front asking the NaN peer requests ScoreFront::Whole.
+    let mut with_nan_front = [0.0f32; 2];
+    let (_, word) = nan_ll.score_front(&facts, &nan_pool, &kept(3), &[0, 2], &mut with_nan_front);
+    assert_eq!(word, ScoreFront::Whole);
+
+    // Rank-pinned attention-DP worker with a missing report scales its
+    // in-flight cost by `pinned_attn_dp_width` (matching classic LeastLoad):
+    // 1 in-flight at 1/4x (2.048s) loses to an unpinned dark peer with 2
+    // in-flight at 1x (1.024s).
+    let mut reporting_peer = candidate(0, 1);
+    reporting_peer.role = Role::Decode;
+    reporting_peer.load = Some(LoadRow {
+        running: 1,
+        active_kv_tokens: 1_024,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let mut dark_pinned = candidate(1, 1);
+    dark_pinned.role = Role::Decode;
+    dark_pinned.pinned_attn_dp_width = 4;
+    let mut dark_plain = candidate(2, 2);
+    dark_plain.role = Role::Decode;
+    let dark_pool = [reporting_peer, dark_pinned, dark_plain];
+    let mut dark_scores = [0.0f32; 3];
+    dp_ll.score(&facts, &dark_pool, &kept(3), &mut dark_scores);
+    assert!(
+        dark_scores[2] > dark_scores[1],
+        "unpinned dark peer (2 req / 1x) must beat rank-pinned attn-DP dark peer (1 req / 0.25x): {dark_scores:?}"
+    );
+
+    // Short-context transfer floor: with 4 running, 1 in-flight handoff, and
+    // 512 active KV tokens (5 in-flight total), running work floors at 4 * 1024
+    // plus 1 unaccounted * 1024 = 5120, losing to a 4-running, 4-in-flight peer
+    // (4096 tokens).
+    let mut short_xfer = candidate(0, 5);
+    short_xfer.role = Role::Decode;
+    short_xfer.load = Some(LoadRow {
+        running: 4,
+        active_kv_tokens: 512,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let mut four_running = candidate(1, 4);
+    four_running.role = Role::Decode;
+    four_running.load = Some(LoadRow {
+        running: 4,
+        active_kv_tokens: 512,
+        active_kv_tokens_counted: true,
+        ..LoadRow::default()
+    });
+    let short_xfer_pool = [short_xfer, four_running];
+    let mut short_xfer_scores = [0.0f32; 2];
+    dp_ll.score(&facts, &short_xfer_pool, &kept(2), &mut short_xfer_scores);
+    assert!(
+        short_xfer_scores[1] > short_xfer_scores[0],
+        "reconciled short transfer must still count in the running+transfer floor: {short_xfer_scores:?}"
+    );
+
+    // Non-decode rows with `active_kv_invalid` keep their reported running
+    // workload visible instead of falling back to the missing-report path.
+    let single_ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut single_busy_nan = candidate(0, 0);
+    single_busy_nan.role = Role::Single;
+    single_busy_nan.load = Some(LoadRow {
+        running: 100,
+        live_rate: 2_000,
+        active_kv_invalid: true,
+        ..LoadRow::default()
+    });
+    let mut single_light = candidate(1, 0);
+    single_light.role = Role::Single;
+    single_light.load = Some(LoadRow {
+        running: 1,
+        live_rate: 2_000,
+        ..LoadRow::default()
+    });
+    let single_pool = [single_busy_nan, single_light];
+    let mut single_scores = [0.0f32; 2];
+    single_ll.score(&facts, &single_pool, &kept(2), &mut single_scores);
+    assert!(
+        single_scores[1] > single_scores[0],
+        "Single worker with 100 running and NaN pressure must lose to 1 running peer: {single_scores:?}"
+    );
+    let mut single_front = [0.0f32; 2];
+    let (_, single_word) =
+        single_ll.score_front(&facts, &single_pool, &kept(2), &[0, 1], &mut single_front);
+    assert_eq!(single_word, ScoreFront::Unsaid);
+    assert!(single_front[1] > single_front[0]);
 }

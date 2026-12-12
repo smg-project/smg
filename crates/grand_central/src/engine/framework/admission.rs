@@ -327,8 +327,8 @@ use crate::{
     document::spec::RateLimitBy,
     engine::{
         records::{
-            object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
-            DecisionClock,
+            load_row_options, object_stated, stated_rank, stated_ranks, stated_report, stated_role,
+            stated_signals, DecisionClock,
         },
         view::{Candidate, LoadRow, Phase, RequestFacts, Role, WorkerId},
     },
@@ -1449,7 +1449,13 @@ impl Held {
         if !report_samples(report, sampled_at, &mut self.samples) {
             return false;
         }
-        self.report = Some(stated_report(report, sampled_at, self.role, clock));
+        self.report = Some(stated_report(
+            report,
+            sampled_at,
+            self.role,
+            load_row_options(self.worker.metadata()),
+            clock,
+        ));
         if !columns.is_empty() {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
             stated_signals(report, sampled_at, ranks, columns, clock, cells);

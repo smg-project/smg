@@ -202,14 +202,27 @@ fn reported_entry(
         .shared
         .loads
         .estimate(load.dp_rank, load.num_waiting_reqs);
+    // `vllm::SchedulerLoad` has no separate `active_token_usage` field; once
+    // final completion confirms the rank is idle (`active_token_usage ==
+    // Some(0.0)`), clear the reported occupancy so retained prefix cache is
+    // not billed as active decode KV indefinitely.
+    let (usage, used_tokens) = match load.active_token_usage {
+        Some(active) => {
+            let tokens = (active * f64::from(capacity.max_total_num_tokens))
+                .round()
+                .clamp(0.0, f64::from(i32::MAX)) as i32;
+            (active, tokens)
+        }
+        None => (figures.usage, figures.used_tokens),
+    };
     vllm::SchedulerLoad {
         dp_rank: figures.dp_rank,
         num_running_reqs: figures.running,
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
-        num_used_tokens: figures.used_tokens,
-        token_usage: figures.usage,
-        utilization: figures.usage,
+        num_used_tokens: used_tokens,
+        token_usage: usage,
+        utilization: usage,
         max_running_requests: capacity.max_running_requests,
         max_total_num_tokens: capacity.max_total_num_tokens,
         num_waiting_uncached_tokens: estimate.queued_token_work,

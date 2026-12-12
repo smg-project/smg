@@ -855,6 +855,7 @@ impl<P: EngineProtocol> ClientInner<P> {
                 load.num_waiting = 0;
                 load.num_resident_tokens = load.num_resident_tokens.map(|_| 0);
                 load.num_waiting_uncached_tokens = load.num_waiting_uncached_tokens.map(|_| 0);
+                load.active_kv_usage = Some(0.0);
             }
         }
         drop(routing);

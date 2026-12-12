@@ -3331,6 +3331,8 @@ fn load_report(ranks: &[(i32, i32, i32, f64)]) -> WorkerLoadResponse {
         aggregate: None,
         loads,
         sampled_at: None,
+        dp_rank_count_unverified: false,
+        rank_kv_capacities: None,
     }
 }
 

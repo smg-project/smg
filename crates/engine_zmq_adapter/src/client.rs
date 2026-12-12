@@ -2234,6 +2234,9 @@ impl ZmqEngineClient {
         WorkerLoadResponse {
             timestamp: String::new(),
             dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
+            // Direct ZMQ `get_loads` counts only engines that have produced an
+            // output batch so far, not an independently managed rank width.
+            dp_rank_count_unverified: true,
             loads,
             ..Default::default()
         }
@@ -2256,6 +2259,7 @@ impl ZmqEngineClient {
         WorkerLoadResponse {
             timestamp: String::new(),
             dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
+            dp_rank_count_unverified: true,
             loads,
             ..Default::default()
         }
@@ -2288,6 +2292,7 @@ impl ZmqEngineClient {
                 num_running_reqs: i32::try_from(load.num_running).unwrap_or(i32::MAX),
                 num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
                 token_usage: load.kv_cache_usage,
+                active_token_usage: load.active_kv_usage,
                 num_resident_tokens: load
                     .num_resident_tokens
                     .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),

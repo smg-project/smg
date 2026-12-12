@@ -898,7 +898,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         return sglang_scheduler_pb2.GetLoadsResponse(
             timestamp=datetime.now(timezone.utc).isoformat(),
             version=sglang.__version__,
-            dp_rank_count=len(loads),
+            dp_rank_count=1 if dp_rank is not None else self._rank_count(),
             loads=loads,
             aggregate=_compute_aggregate_protobuf(loads),
         )

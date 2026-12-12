@@ -78,8 +78,9 @@ pub struct PollTotals {
     /// Ticks at which a worker on a connection was polled with no pushed
     /// record on file ([`PollMode::Poll`]).
     pub polls: u64,
-    /// Ticks at which a worker on a connection was polled because a
-    /// pushing rank's records went quiet ([`PollMode::Fallback`]).
+    /// Ticks at which a worker on a connection was polled because a pushing
+    /// rank's records went quiet or to verify an unpinned decode worker's DP
+    /// rank width ([`PollMode::Fallback`]).
     pub fallbacks: u64,
     /// Ticks at which a worker on a connection was left to its stream
     /// ([`PollMode::Suppressed`]): no call was made.

@@ -640,6 +640,92 @@ async fn every_batch_a_subscriber_receives_carries_the_load_record() {
     assert!(read(&mut bare).await.load.is_none());
 }
 
+/// On a multi-rank relay, each rank's first event batch carries full telemetry
+/// (including `max_total_num_tokens` and `cache_hit_rate`) so later ranks do
+/// not start without KV capacity, while each rank's subsequent event batches
+/// carry the core fields only.
+#[tokio::test]
+async fn each_rank_carries_full_telemetry_on_its_first_batch_then_core_only() {
+    let mut pub0 = PubSocket::new();
+    let ep0 = pub0
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("pub0 binds")
+        .to_string();
+    let mut pub1 = PubSocket::new();
+    let ep1 = pub1
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("pub1 binds")
+        .to_string();
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![
+            RankSource {
+                rank: 0,
+                endpoint: ep0,
+                replay_endpoint: None,
+                topic: None,
+            },
+            RankSource {
+                rank: 1,
+                endpoint: ep1,
+                replay_endpoint: None,
+                topic: None,
+            },
+        ],
+        topic: "kv".to_string(),
+        history_batches: 100,
+        history_bytes: 64 << 20,
+        replay_timeout: Duration::from_secs(2),
+        load_tick: Duration::from_secs(10),
+        heartbeat_interval: Duration::from_secs(10),
+        heartbeat_backoff: Duration::from_secs(10),
+    });
+    relay.set_load_source(StubLoads::new(2, 0));
+    relay.start();
+
+    let batch1 = golden::bytes(golden::BATCH1);
+    // Prime both ranks so both sources are connected and have seq 0 + 1 in history.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while relay.counts().relayed < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "prime timed out");
+        pub0.send(golden::frame(b"kv", 0, &batch1)).await.unwrap();
+        pub1.send(golden::frame(b"kv", 0, &batch1)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    pub0.send(golden::frame(b"kv", 1, &batch1)).await.unwrap();
+    pub1.send(golden::frame(b"kv", 1, &batch1)).await.unwrap();
+    wait_relayed(&relay, 4).await;
+
+    let mut stream = relay
+        .subscribe(common::SubscribeKvEventsRequest::default())
+        .expect("history");
+    let mut per_rank: BTreeMap<i32, Vec<common::EngineLoad>> = BTreeMap::new();
+    for _ in 0..4 {
+        let item = read(&mut stream).await;
+        let rank = item.dp_rank.expect("dp_rank");
+        per_rank
+            .entry(rank)
+            .or_default()
+            .push(record_of(&item).clone());
+    }
+    for rank in [0, 1] {
+        let records = &per_rank[&rank];
+        assert_eq!(records.len(), 2, "rank {rank} must emit 2 batches");
+        assert_eq!(
+            records[0].max_total_num_tokens,
+            Some(4_096),
+            "rank {rank}'s first batch must carry full telemetry"
+        );
+        assert_eq!(records[0].cache_hit_rate, Some(0.5));
+        assert_eq!(
+            records[1].max_total_num_tokens, None,
+            "rank {rank}'s second batch must be core-only"
+        );
+        assert_eq!(records[1].cache_hit_rate, None);
+    }
+}
+
 /// While the publisher is quiet the stream still speaks: a `load_only`
 /// batch (no events, the last sequence repeated) when the record moved,
 /// a heartbeat after the interval, and after two unchanged heartbeats

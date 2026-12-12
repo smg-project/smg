@@ -48,7 +48,10 @@ use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
-    identity::basic::{BasicWorker, Worker},
+    identity::{
+        basic::{BasicWorker, RuntimeType, Worker},
+        metadata::WorkerMetadata,
+    },
     load::state::LoadSnapshot,
     runtime::{published_word, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
@@ -73,7 +76,10 @@ use super::{
 };
 use crate::{
     document::spec::AppliedSpec,
-    load::{load_report::sampled_row, signal_values, ReportSignals, SignalCells, SignalColumn},
+    load::{
+        load_report::sampled_row_with_options, signal_values, LoadRowOptions, ReportSignals,
+        SignalCells, SignalColumn,
+    },
     policies::round_robin::RoundRobin,
 };
 
@@ -672,7 +678,13 @@ fn report_into(
     let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
         return false;
     };
-    let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
+    let (load, sampled_at_micros) = stated_report(
+        report,
+        sampled_at,
+        row.role,
+        load_row_options(worker.metadata()),
+        clock,
+    );
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;
     true
@@ -695,10 +707,21 @@ pub(super) fn stated_rank(spec: &WorkerSpec) -> u16 {
 /// width it states where it registers no rank, and one where it registers
 /// a rank or states no width. One reading for a list's cells and for the
 /// report a stage is told ([`whole`]).
-pub(super) fn stated_ranks(spec: &WorkerSpec) -> usize {
+pub(crate) fn stated_ranks(spec: &WorkerSpec) -> usize {
     match (spec.dp_rank, spec.dp_size) {
         (None, Some(width)) => width.max(1),
         _ => 1,
+    }
+}
+
+/// Per-worker load-row conversion options derived from `metadata`: whether
+/// active-KV pricing is disabled (TokenSpeed) and any shared SGLang
+/// attention-DP width.
+pub(super) fn load_row_options(metadata: &WorkerMetadata) -> LoadRowOptions {
+    LoadRowOptions {
+        disable_active_kv: metadata.spec.runtime_type == RuntimeType::TokenSpeed,
+        rank_pinned: metadata.is_dp_aware(),
+        attention_dp_width: metadata.attention_dp_width(),
     }
 }
 
@@ -709,9 +732,11 @@ pub(super) fn stated_report(
     report: &WorkerLoadResponse,
     sampled_at: Instant,
     role: Role,
+    options: LoadRowOptions,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    let (row, oldest) = sampled_row(report, role, sampled_at, SignalSource::Poll);
+    let (row, oldest) =
+        sampled_row_with_options(report, role, options, sampled_at, SignalSource::Poll);
     (row, clock.micros(oldest))
 }
 
@@ -1044,6 +1069,10 @@ impl PoolRecords {
                     // The low 32 bits of the registration key's
                     // fingerprint.
                     key: address.0 as u32,
+                    pinned_attn_dp_width: u16::try_from(
+                        worker.metadata().attention_dp_divisor(None),
+                    )
+                    .unwrap_or(u16::MAX),
                     ..Candidate::default()
                 }
             })

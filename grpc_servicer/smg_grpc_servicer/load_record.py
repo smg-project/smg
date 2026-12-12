@@ -25,7 +25,7 @@ data-parallel ranks wants the Rust servicer. What is mirrored:
   (any of the three protos) to the record, as ``crates/grpc_client``'s
   ``engine_load.rs`` does;
 - :class:`LoadRecorder` numbers and paces one stream's records: the record
-  on every batch, telemetry on the first record and the heartbeats only,
+  on every batch, telemetry on each rank's first record and the heartbeats only,
   a ``load_only`` batch when the record moved or after
   :data:`HEARTBEAT_INTERVAL` of silence (:data:`HEARTBEAT_BACKOFF` once the
   engine has been idle for two heartbeats), checked every :data:`LOAD_TICK`;
@@ -75,7 +75,7 @@ LoadSource = Callable[["int | None"], "common_pb2.EngineLoad | None"]
 #: same names as the record's.
 _SECTIONS = ("memory", "queues", "speculative", "lora", "disaggregation")
 #: The record's telemetry beyond the routing core: what rides the heartbeats
-#: and the first record, not every event batch.
+#: and each rank's first record, not every event batch.
 _TELEMETRY = ("cache_hit_rate", "num_used_tokens", "max_total_num_tokens", *_SECTIONS)
 
 
@@ -198,6 +198,8 @@ class LoadRecorder:
         # The rank and sequence of the last batch sent: what a heartbeat names.
         self._last_rank: int | None = None
         self._last_sequence: int | None = None
+        # Ranks that have already carried full telemetry on this stream.
+        self._seen_ranks: set[int | None] = set()
         # Failed reads of the source in a row, per rank: the outages being reported.
         self._failed_reads: dict[int | None, int] = {}
 
@@ -268,16 +270,18 @@ class LoadRecorder:
         return record
 
     def _numbered(
-        self, current: common_pb2.EngineLoad, *, load_only: bool
+        self, current: common_pb2.EngineLoad, *, load_only: bool, rank: int | None
     ) -> common_pb2.EngineLoad:
         record = common_pb2.EngineLoad()
         record.CopyFrom(current)
         self._sample += 1
         record.sample = self._sample
         record.load_only = load_only
-        # The telemetry rides the heartbeats and the stream's first record; an
-        # event batch, one per scheduler step, carries the core only.
-        if not load_only and self._sample > 1:
+        # The telemetry rides the heartbeats and each rank's first record; an
+        # event batch after that, one per scheduler step, carries the core only.
+        first_for_rank = rank not in self._seen_ranks
+        self._seen_ranks.add(rank)
+        if not load_only and not first_for_rank:
             core_only(record)
         self._last_record = current
         return record
@@ -292,7 +296,7 @@ class LoadRecorder:
         self._idle_heartbeats = 0
         current = self._read(rank)
         if current is not None:
-            batch.load.CopyFrom(self._numbered(current, load_only=False))
+            batch.load.CopyFrom(self._numbered(current, load_only=False, rank=rank))
         return batch
 
     def heartbeat(self) -> common_pb2.KvEventBatch | None:
@@ -312,7 +316,7 @@ class LoadRecorder:
         )
         if not changed and self._clock() - self._last_sent_at < due_after:
             return None
-        record = self._numbered(current, load_only=True)
+        record = self._numbered(current, load_only=True, rank=self._last_rank)
         self._last_sent_at = self._clock()
         self._idle_heartbeats = 0 if changed else self._idle_heartbeats + 1
         batch = common_pb2.KvEventBatch(sequence_number=self._last_sequence, timestamp=time.time())

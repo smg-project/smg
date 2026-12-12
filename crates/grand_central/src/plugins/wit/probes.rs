@@ -194,14 +194,19 @@ pub(crate) fn all() -> Vec<Probe> {
     vec![
         probe!("load", before [], LoadRow {
             running, queued, waiting_uncached_tokens, kv_usage_permille, active_kv_permille,
-            live_rate, resident_tokens, resident_counted, report_age_ms, source, max_running,
-        } host [resident_counted], &load),
+            live_rate, resident_tokens, resident_counted, active_kv_tokens,
+            active_kv_tokens_counted, active_kv_invalid, dp_ranks, attn_dp_width,
+            report_age_ms, source, max_running,
+        } host [
+            resident_counted, active_kv_tokens, active_kv_tokens_counted, active_kv_invalid,
+            dp_ranks, attn_dp_width
+        ], &load),
         probe!("candidate", before [],
             Candidate {
                 position, id, role, dp_rank, dp_size, health, wire_modes, engine_kind, connector,
                 in_flight, load, load_sampled_at_micros, session_hit, session_in_flight,
                 pair_class, has_capacity, has_room, zone, labels, ec_compatible, vision,
-                host_local, active_sessions, key, engine,
+                host_local, active_sessions, key, engine, pinned_attn_dp_width,
             } = &candidate,
             AffinityFacts {
                 overlap_blocks, predicted_blocks, admitted_age_ms, indexed_growth, indexed_blocks,
@@ -211,7 +216,7 @@ pub(crate) fn all() -> Vec<Probe> {
                 load, overlap_blocks, predicted_blocks, session_hit, session_in_flight,
                 pair_class, has_capacity, has_room, admitted_age_ms, indexed_growth, zone,
                 labels, ec_compatible, vision, host_local, active_sessions, key, indexed_blocks,
-            ] host [position, load_sampled_at_micros, engine]),
+            ] host [position, load_sampled_at_micros, engine, pinned_attn_dp_width]),
         probe!("media", before [], MediaCounts { images, audio, video, bytes } host [], &media),
         probe!("request", before [], RequestFacts {
             model, namespace_seed, tenant, priority, streaming, max_output_tokens,

@@ -171,6 +171,7 @@ pub fn candidate() -> &'static [&'static str] {
             active_sessions,
             key,
             engine,
+            pinned_attn_dp_width,
         }
     )
 }
@@ -246,6 +247,11 @@ pub fn load_row() -> &'static [&'static str] {
             live_rate,
             resident_tokens,
             resident_counted,
+            active_kv_tokens,
+            active_kv_tokens_counted,
+            active_kv_invalid,
+            dp_ranks,
+            attn_dp_width,
             report_age_ms,
             source,
             max_running,
