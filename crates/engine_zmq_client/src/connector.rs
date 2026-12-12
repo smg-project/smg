@@ -27,7 +27,8 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures::Stream;
+use omq_tokio::Socket;
 use parking_lot::Mutex;
 use tokio::{
     sync::{mpsc, oneshot, watch, Notify},
@@ -35,7 +36,6 @@ use tokio::{
     time::Instant,
 };
 use tracing::{info, trace, warn};
-use zeromq::{RouterSendHalf, SocketRecv};
 
 use crate::{
     codec::{FrameStr, OpaqueValue},
@@ -47,7 +47,8 @@ use crate::{
         EngineLoad, EngineOutput, EngineProtocol, UtilityReply, WaveEvent,
     },
     transport::{
-        run_output_loop_stamped, send_message, ConnectedEngine, ConnectedTransport, EngineId,
+        run_output_loop_stamped, send_message, ConnectedEngine, ConnectedTransport,
+        EngineConnections, EngineId,
     },
 };
 
@@ -1754,7 +1755,7 @@ impl<P: EngineProtocol> ClientInner<P> {
                     .engines
                     .iter()
                     .position(|e| e.engine_id == *engine_id)
-                    .ok_or(zeromq::ZmqError::Other("abort target is not connected"))?;
+                    .ok_or(omq_tokio::Error::Unroutable)?;
                 if entry
                     .and_then(|e| e.engine_position)
                     .is_some_and(|pos| pos != target)
@@ -1849,15 +1850,20 @@ pub struct Client<P: EngineProtocol> {
     tasks: Vec<JoinHandle<()>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The connection generation the link's watcher last compared with the admission.
+    static WATCHED_GENERATION: watch::Sender<u64> = watch::Sender::new(0);
+}
+
 impl<P: EngineProtocol> Client<P> {
     /// Build a client over a connected transport, spawning the input writer, the output loop and
     /// the dispatcher.
     pub fn new(transport: ConnectedTransport) -> Self {
         let ConnectedTransport {
             engines,
-            input_send,
-            mut input_events,
-            mut input_recv,
+            input_socket,
+            input_connections,
             output_socket,
             ..
         } = transport;
@@ -1919,30 +1925,9 @@ impl<P: EngineProtocol> Client<P> {
             load_signal: OnceLock::new(),
         });
 
-        // A disconnect queued before an identity's last accept belongs to a replaced earlier
-        // connection and is not this link's; one after it is the engine's own loss.
-        let mut gone: HashSet<Bytes> = HashSet::new();
-        while let Ok(event) = input_events.try_recv() {
-            match event {
-                zeromq::SocketEvent::Accepted(_, peer) => {
-                    gone.remove(&peer[..]);
-                }
-                zeromq::SocketEvent::Disconnected(peer) => {
-                    info!(
-                        ?peer,
-                        "an input peer disconnected before this link was admitted"
-                    );
-                    gone.insert(Bytes::from(peer));
-                }
-                _ => {}
-            }
-        }
-        let lost_at_admission = inner
-            .engines
-            .iter()
-            .map(|engine| &engine.engine_id)
-            .find(|engine_id| gone.contains(&engine_id[..]))
-            .cloned();
+        // An engine whose registered connection is gone or taken over at the admission causes no
+        // later change of the socket's connections, so its loss ends the link here.
+        let lost_at_admission = input_connections.missing().cloned();
 
         let writer_inner = inner.clone();
         #[expect(
@@ -1951,18 +1936,18 @@ impl<P: EngineProtocol> Client<P> {
         )]
         let input_task = tokio::spawn(async move {
             tokio::select! {
-                () = run_input_writer::<P>(input_send, input_rx, writer_inner.clone()) => {}
+                () = run_input_writer::<P>(input_socket.clone(), input_rx, writer_inner.clone()) => {}
                 () = async {
-                    // Polling the receive half drives read-side EOF detection even
-                    // when no more writes are sent to a disconnected engine.
+                    // Engines send nothing after their registration; anything else would fill the
+                    // socket's receive queue.
                     loop {
-                        match input_recv.recv().await {
+                        match input_socket.recv().await {
                             Ok(message) => trace!(
                                 frames = message.len(),
                                 "ignoring unexpected post-registration input message"
                             ),
                             Err(error) => {
-                                warn!(%error, "input receiver ended; idle disconnect detection stopped");
+                                warn!(%error, "input socket receive ended");
                                 break;
                             }
                         }
@@ -1979,27 +1964,37 @@ impl<P: EngineProtocol> Client<P> {
                         writer_inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
                         return;
                     }
-                    while let Some(event) = input_events.next().await {
-                        let zeromq::SocketEvent::Disconnected(peer) = event else {
-                            continue;
-                        };
-                        if !writer_inner
-                            .engines
-                            .iter()
-                            .any(|engine| engine.engine_id[..] == peer[..])
-                        {
-                            info!(
-                                ?peer,
-                                "an input peer that is not an engine of this link disconnected; ignored"
-                            );
-                            continue;
+                    // A connection that takes over a held identity never leaves it unheld, and the
+                    // requests of the earlier connection are lost with it.
+                    let mut seen = input_connections.generation();
+                    let closed = loop {
+                        if let Err(error) = input_socket.connections_changed(seen).await {
+                            break Error::from(error);
                         }
-                        warn!(?peer, "engine input transport disconnected after queue admission");
-                        writer_inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
-                        return;
-                    }
-                    // Monitor closure alone does not prove engine death.
-                    std::future::pending::<()>().await;
+                        let now = match EngineConnections::snapshot(
+                            &input_socket,
+                            &writer_inner.engines,
+                        )
+                        .await
+                        {
+                            Ok(now) => now,
+                            Err(error) => break error,
+                        };
+                        if let Some(engine_id) = now.lost_since(&input_connections) {
+                            warn!(
+                                ?engine_id,
+                                "engine input transport disconnected after queue admission"
+                            );
+                            writer_inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
+                            return;
+                        }
+                        seen = now.generation();
+                        #[cfg(test)]
+                        WATCHED_GENERATION.with(|watched| watched.send_replace(seen));
+                    };
+                    // Only a caller that closed a clone of the input socket ends the watch.
+                    warn!(error = %closed, "engine input socket closed");
+                    writer_inner.fail_in_flight(Arc::new(closed));
                 } => {}
             }
         });
@@ -2036,14 +2031,14 @@ impl<P: EngineProtocol> Client<P> {
         self.inner.closed_tx.subscribe()
     }
 
-    /// Bound how long a submit, abort or utility call waits for zeromq to accept its frame in the
-    /// local peer queue (`ENGINE_SEND_TIMEOUT` by default).
+    /// Bound how long a submit, abort or utility call waits for the socket to accept its frame in
+    /// the local peer queue (`ENGINE_SEND_TIMEOUT` by default).
     pub fn set_send_timeout(&self, timeout: Duration) {
         *self.inner.send_timeout.lock() = timeout;
     }
 
-    /// Bound how long admission to a full zeromq peer queue may stall before the engine is treated
-    /// as dead and the client closes (`ENGINE_INPUT_DEATH_TIMEOUT` by default).
+    /// Bound how long admission to a full peer queue may stall before the engine is treated as dead
+    /// and the client closes (`ENGINE_INPUT_DEATH_TIMEOUT` by default).
     pub fn set_input_death_timeout(&self, timeout: Duration) {
         *self.inner.input_death_timeout.lock() = timeout;
     }
@@ -2973,7 +2968,7 @@ async fn run_dispatcher<P: EngineProtocol>(
 }
 
 async fn run_input_writer<P: EngineProtocol>(
-    mut input_send: RouterSendHalf,
+    input_socket: Socket,
     mut frames: mpsc::UnboundedReceiver<InputWork>,
     inner: Arc<ClientInner<P>>,
 ) {
@@ -3007,7 +3002,7 @@ async fn run_input_writer<P: EngineProtocol>(
                 inner.mark_admitted(&frame.engine_id, request_id, seq, attempt);
             }
             send_message(
-                &mut input_send,
+                &input_socket,
                 &frame.engine_id,
                 credit.wrap(frame.request_type),
                 credit.wrap(frame.payload),
@@ -3028,7 +3023,7 @@ async fn run_input_writer<P: EngineProtocol>(
             Err(_elapsed) => {
                 warn!(
                     timeout = ?death_timeout,
-                    "local zeromq admission stalled for the whole death window; \
+                    "local socket admission stalled for the whole death window; \
                      treating engine as dead"
                 );
                 inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
@@ -3059,7 +3054,7 @@ async fn run_input_writer<P: EngineProtocol>(
             if refused > 0 {
                 warn!(
                     refused,
-                    "zeromq accepted a frame locally again; requests were refused while admission was \
+                    "the socket accepted a frame locally again; requests were refused while admission was \
                      blocked and the queue at the bound"
                 );
             }
