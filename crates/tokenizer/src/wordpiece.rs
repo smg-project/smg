@@ -577,7 +577,9 @@ impl WordPieceEncoder {
 
     /// A character beyond ASCII under rules without the strip, which the
     /// table did not answer: itself lowercased where the rules say so, and
-    /// cut. No decomposition joins it to its neighbors.
+    /// cut. No decomposition joins it to its neighbors. Kept out of line:
+    /// inlined, the lowercase and the cut grow the pass, and a text of
+    /// ASCII runs more instructions in it.
     #[inline(never)]
     fn unstripped(&self, c: char, run: &mut Run<'_>) {
         self.lowercased(c, run);
