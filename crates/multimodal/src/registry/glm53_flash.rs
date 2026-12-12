@@ -582,11 +582,13 @@ mod tests {
     /// usable top-level mean beside a malformed nested one loads with the
     /// top-level values. Built by hand without the nested object applied
     /// (typed field empty, the nested value in `extra`), a nested list of
-    /// numbers loads and an unreadable nested value is refused. So does the
-    /// config an override of `null` makes, by the steps the gateway lays an
-    /// engine's processor kwargs over a config with: the parsed config
-    /// serialized, the `null` laid over the key, and the result read back
-    /// without the nested object applied.
+    /// numbers loads and an unreadable nested value is refused. The config
+    /// an override of `null` makes beside a nested mean or std that reads
+    /// also loads, for image and video: built by the steps the gateway lays
+    /// an engine's processor kwargs over a config with (the parsed config
+    /// serialized, the `null` laid over the key, the result read back
+    /// without the nested object applied), it has the typed field empty
+    /// beside the nested value.
     #[test]
     fn a_config_with_no_usable_normalization_is_refused_at_load() {
         let config = json!({"model_type":"glm53_flash", "image_token_id":IMAGE_ID});
