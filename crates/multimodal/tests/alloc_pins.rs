@@ -1791,3 +1791,48 @@ fn one_pixtral_image_takes_its_planes_behind_its_resize() {
         most - held
     );
 }
+
+/// A glm53_flash plan past the image decoder's limit is refused before any buffer
+/// of the image's scale is taken, by `preprocess` and by the one-pass wire in each
+/// float dtype.
+#[test]
+fn a_glm53_flash_plan_past_the_decoder_limit_is_refused_before_a_buffer_is_taken() {
+    let _window = window();
+    let config = serde_json::json!({ "model_type": "glm53_flash" });
+    let metadata = ModelMetadata {
+        model_id: "glm-5.3-flash",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
+    // A pixel floor this large plans an ordinary image far past the decoder's limit.
+    let budget =
+        PreProcessorConfig::from_json(r#"{"min_image_tokens":1000000,"max_image_tokens":2000000}"#)
+            .unwrap();
+    let processor = spec
+        .vision_processor(&config, &budget, Modality::Image)
+        .expect("the glm53_flash processor");
+    let image = DynamicImage::ImageRgb8(RgbImage::new(640, 480));
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (result, count) = counted(|| processor.preprocess(&[&image]).map(drop));
+    assert!(result.is_err());
+    assert_eq!(count.large, 0, "{count:?}");
+    for dtype in [
+        EncoderDtype::BFloat16,
+        EncoderDtype::Float16,
+        EncoderDtype::Float32,
+    ] {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (result, count) = counted(|| {
+            processor
+                .preprocess_wire(&[&image], dtype)
+                .map(|answer| answer.map(drop))
+        });
+        assert!(
+            matches!(result, Some(Err(_))),
+            "{dtype}: the wire path answers with the refusal"
+        );
+        assert_eq!(count.large, 0, "{dtype}: {count:?}");
+    }
+}

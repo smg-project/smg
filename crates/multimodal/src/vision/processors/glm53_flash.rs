@@ -634,7 +634,10 @@ fn write_image_wire(
 }
 
 /// [`write_image_wire`] in `tasks` bands of whole merged blocks, one task
-/// each.
+/// each. Each band's scratch (one sub-patch's three channel planes, sized by
+/// the config's patch) is reserved here, fallibly and before any band is
+/// dispatched, so a refused reserve is the crate's refusal rather than an
+/// abort inside a task.
 fn write_image_wire_in_bands(
     rgb: &[u8],
     geometry: Geometry,
@@ -664,27 +667,41 @@ fn write_image_wire_in_bands(
             band.len()
         )));
     }
-    let write_blocks = |first_block: usize, band: &mut [u8]| {
+    // A sub-patch's planes: within the patch row checked at load.
+    let scratch_len = 3 * params.patch * params.patch;
+    let scratch = || {
+        let mut planes = Vec::new();
+        planes.try_reserve_exact(scratch_len).map_err(|error| {
+            TransformError::ReserveRefused(format!("cannot reserve GLM patch planes: {error}"))
+        })?;
+        planes.resize(scratch_len, 0);
+        Ok::<_, TransformError>(planes)
+    };
+    let write_blocks = |first_block: usize, band: &mut [u8], planes: &mut [u8]| {
         write_wire_blocks(
             rgb,
             geometry.content,
             params,
             writer,
-            block_cols,
-            first_block,
+            (block_cols, first_block),
             band,
             block_bytes,
+            planes,
         );
     };
     if tasks <= 1 {
-        write_blocks(0, band);
+        write_blocks(0, band, &mut scratch()?);
         return Ok(());
     }
     let band_blocks = blocks.div_ceil(tasks).max(1);
+    let mut scratches = (0..blocks.div_ceil(band_blocks))
+        .map(|_| scratch())
+        .collect::<Result<Vec<_>, _>>()?;
     execution::scope(|spawner| {
         let write_blocks = &write_blocks;
-        for (index, band) in band.chunks_mut(band_blocks * block_bytes).enumerate() {
-            spawner.spawn(move |_| write_blocks(index * band_blocks, band));
+        let bands = band.chunks_mut(band_blocks * block_bytes);
+        for (index, (band, planes)) in bands.zip(&mut scratches).enumerate() {
+            spawner.spawn(move |_| write_blocks(index * band_blocks, band, planes));
         }
     });
     Ok(())
@@ -692,20 +709,21 @@ fn write_image_wire_in_bands(
 
 /// [`write_image_wire`] over the merged blocks from `first_block` on, as
 /// many as `band` holds (`block_bytes` each), `block_cols` blocks to a row
-/// of the canvas.
+/// of the canvas, splitting each sub-patch into `planes` (three planes of
+/// `patch` x `patch`, reserved by the caller).
 #[expect(
     clippy::too_many_arguments,
-    reason = "one band of an image's wire: the bytes, their size, the layout, the writer and the band"
+    reason = "one band of an image's wire: the bytes, their size, the layout, the writer, the band and its scratch"
 )]
 fn write_wire_blocks(
     rgb: &[u8],
     (content_h, content_w): (usize, usize),
     params: Params,
     writer: &WireWriter,
-    block_cols: usize,
-    first_block: usize,
+    (block_cols, first_block): (usize, usize),
     band: &mut [u8],
     block_bytes: usize,
+    planes: &mut [u8],
 ) {
     let patch = params.patch;
     let merged_patch = params.merge * patch;
@@ -713,8 +731,6 @@ fn write_wire_blocks(
     let plane_bytes = plane * writer.element_size();
     let channel_bytes = params.temporal * plane_bytes;
     let splitter = RgbSplitter::detect();
-    // One sub-patch's three channel planes as pixel bytes.
-    let mut planes = vec![0u8; 3 * plane];
     for (index, block) in band.chunks_exact_mut(block_bytes).enumerate() {
         let block_index = first_block + index;
         let y0 = block_index / block_cols * merged_patch;
@@ -1004,21 +1020,33 @@ impl Glm53FlashProcessor {
         let mut wire = buffer_pool::try_take(len).map_err(|error| {
             TransformError::ReserveRefused(format!("cannot reserve GLM image batch: {error}"))
         })?;
-        let mut outputs = ImageOutputs::with_capacity(images.len());
-        let mut patches = 0;
-        let mut rest = wire.as_mut_slice();
-        for ((image, &geometry), elements) in images.iter().zip(&geometries).zip(elements) {
-            // A part of `len`, whose sum and product are checked.
-            let (band, tail) = rest.split_at_mut(elements * writer.element_size());
-            rest = tail;
-            let rgb = prepare(*image, geometry, self.pixels.filter, self.pixels.do_resize)?;
-            write_image_wire(&rgb, geometry, params, writer, band)?;
-            let (grid_h, grid_w) = params.patch_grid(geometry);
-            let count = grid_h * grid_w;
-            patches += count;
-            outputs.push((1, grid_h, grid_w), count, params.tokens(count));
-        }
-        debug_assert!(rest.is_empty(), "the image bands cover the wire");
+        let written = (|| {
+            let mut outputs = ImageOutputs::with_capacity(images.len());
+            let mut patches = 0;
+            let mut rest = wire.as_mut_slice();
+            for ((image, &geometry), elements) in images.iter().zip(&geometries).zip(elements) {
+                // A part of `len`, whose sum and product are checked.
+                let (band, tail) = rest.split_at_mut(elements * writer.element_size());
+                rest = tail;
+                let rgb = prepare(*image, geometry, self.pixels.filter, self.pixels.do_resize)?;
+                write_image_wire(&rgb, geometry, params, writer, band)?;
+                let (grid_h, grid_w) = params.patch_grid(geometry);
+                let count = grid_h * grid_w;
+                patches += count;
+                outputs.push((1, grid_h, grid_w), count, params.tokens(count));
+            }
+            debug_assert!(rest.is_empty(), "the image bands cover the wire");
+            Ok((outputs, patches))
+        })();
+        // A refusal past the take (a resize, a scratch reserve) gives the
+        // wire back to the pool.
+        let (outputs, patches) = match written {
+            Ok(written) => written,
+            Err(error) => {
+                buffer_pool::recycle(wire);
+                return Err(error);
+            }
+        };
         let encoder_input = EncoderInput::wire(
             wire,
             dtype,
@@ -1518,6 +1546,39 @@ mod tests {
             let mut wire = vec![0xA5; expected.len()];
             write_image_wire_in_bands(&rgb, geometry, params, &writer, &mut wire, tasks).unwrap();
             assert!(wire == expected, "{tasks} bands");
+        }
+    }
+
+    /// A config with a large patch (512, so each band's planes are 768 KiB),
+    /// the resize off and merge and temporal sizes of one writes the
+    /// two-pass bytes in every float dtype, through the whole one-pass path
+    /// and through one band, two and four bands of the band writer.
+    #[test]
+    fn a_large_patch_writes_the_two_pass_bytes_in_any_band_count() {
+        let config = PreProcessorConfig::from_json(
+            r#"{"do_resize":false,"patch_size":512,"merge_size":1,"temporal_patch_size":1,
+            "patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304}"#,
+        )
+        .unwrap();
+        let processor = Glm53FlashProcessor::from_config_for(&config, Modality::Image).unwrap();
+        let image = crate::test_support::lcg_rgb_image(1024, 1024, 5);
+        assert_the_one_pass_wire_is_the_written_bytes(&processor, &[&image], "patch 512");
+        let (params, geometry) = processor.image_geometry(1024, 1024).unwrap();
+        let rgb = prepare(&image, geometry, processor.pixels.filter, false).unwrap();
+        let two_pass = processor.preprocess(&[&image]).unwrap().encoder_input;
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let expected = two_pass.clone().into_bytes_as(dtype).unwrap();
+            let writer = WireWriter::new(&processor.pixels.norm, dtype).unwrap();
+            for tasks in [1, 2, 4] {
+                let mut wire = vec![0xA5; expected.len()];
+                write_image_wire_in_bands(&rgb, geometry, params, &writer, &mut wire, tasks)
+                    .unwrap();
+                assert!(wire == expected, "{dtype} {tasks} bands");
+            }
         }
     }
 
