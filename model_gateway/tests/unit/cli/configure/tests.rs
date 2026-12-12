@@ -13,7 +13,7 @@ use smg_grand_central::document::{PolicySpec, RoutingSettingsError, SpecError, P
 use smg_worker::identity::basic::ConnectionMode;
 
 use super::{
-    super::{url_port::CommandLine, Cli, CliArgs, Commands},
+    super::{url_port::CommandLine, Cli, CliArgs},
     PolicySpecPrint,
 };
 use crate::config::{validation::ConfigValidator, RouterConfig, RoutingMode};
@@ -22,16 +22,11 @@ use crate::config::{validation::ConfigValidator, RouterConfig, RoutingMode};
 /// bootstrap port.
 type Urls = Vec<(String, Option<u16>)>;
 
-/// A command line parsed by the binary's own steps: the url and port
-/// occurrences split off, then clap. The prefill and the encode urls come
-/// beside the arguments.
+/// Parse a gateway launch after splitting out the prefill and encode URLs.
 fn parsed(argv: &[String]) -> Result<(CliArgs, Urls, Urls), String> {
     let line = CommandLine::split(argv);
     let cli = Cli::try_parse_from(line.clap_args).map_err(|err| err.to_string())?;
-    let args = match cli.command {
-        Some(Commands::Launch { args }) => args,
-        None => cli.router_args,
-    };
+    let args = cli.launch_args().map_err(|err| err.to_string())?;
     Ok((args, line.prefill_urls, line.encode_urls))
 }
 

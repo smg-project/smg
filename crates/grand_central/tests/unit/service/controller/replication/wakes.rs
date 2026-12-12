@@ -31,7 +31,7 @@ struct Driven {
 }
 
 impl Driven {
-    async fn open(leader: &Leader, source: &Replication, place: Position) -> Self {
+    async fn open(leader: &Leader, source: &Replication, place: Position, copies: bool) -> Self {
         let (frames, sent) = mpsc::channel(1);
         let hello = proto::ReplicaFrame {
             frame: Some(Frame::Hello(proto::ReplicaHello {
@@ -40,7 +40,7 @@ impl Driven {
                 term_seen: leader.term,
                 max_backlog: 0,
                 last_applied_term: place.term,
-                rate_limit_copies: false,
+                rate_limit_copies: copies,
             })),
         };
         let size = u32::try_from(hello.encoded_len()).expect("a small frame");
@@ -64,9 +64,10 @@ impl Driven {
             .replicate(&Floors::default(), leader.term, STANDBY, inbound)
             .await
             .expect("the stream opens");
+        assert_eq!(batches.metadata().contains_key(RATE_LIMIT_COPIES), copies);
         Self {
             _frames: frames,
-            batches,
+            batches: batches.into_inner(),
             wakes: Arc::default(),
         }
     }
@@ -115,7 +116,7 @@ async fn an_idle_stream_is_woken_by_a_write_and_its_beat_alone() {
     leader.writes(1);
     to_the_take(&leader).await;
     let head = leader.log.head();
-    let mut stream = Driven::open(&leader, &leader.replication(), head).await;
+    let mut stream = Driven::open(&leader, &leader.replication(), head, true).await;
     assert!(
         stream.poll().is_pending(),
         "a standby at the head is sent nothing"
@@ -170,13 +171,37 @@ async fn an_idle_stream_is_woken_by_a_write_and_its_beat_alone() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_beat_sends_changed_spending_without_a_worker_write() {
+    let leader = Leader::leading();
+    let source = rate_limits::source(&leader);
+    to_the_take(&leader).await;
+    let mut stream = Driven::open(&leader, &source, leader.log.head(), true).await;
+    let Poll::Ready(Some(Ok(first))) = stream.poll() else {
+        panic!("the baseline");
+    };
+    assert_eq!(first.events.len(), 2);
+    assert!(stream.poll().is_pending());
+    assert!(rate_limits::passes(&leader.store, 7, 0, leader.at));
+    assert_eq!(leader.log.head().seq, first.head_seq);
+    tokio::time::advance(BEAT).await;
+    let Poll::Ready(Some(Ok(next))) = stream.poll() else {
+        panic!("the changed limit");
+    };
+    assert_eq!(next.events.len(), 1);
+    let Some(Sent::RateLimits(copy)) = &next.events[0].event else {
+        panic!("the tenant copy");
+    };
+    assert_eq!(copy.tenant_fingerprints, [7]);
+}
+
 /// The role's word ends an idle stream whose lead ended, with no tick.
 #[tokio::test(start_paused = true)]
 async fn an_idle_stream_ends_at_the_roles_word_where_the_lead_ends() {
     let mut leader = Leader::leading();
     to_the_take(&leader).await;
     let head = leader.log.head();
-    let mut stream = Driven::open(&leader, &leader.replication(), head).await;
+    let mut stream = Driven::open(&leader, &leader.replication(), head, false).await;
     assert!(
         stream.poll().is_pending(),
         "a standby at the head is sent nothing"
@@ -201,12 +226,12 @@ async fn a_stream_waiting_for_restore_room_is_woken_when_a_restore_ends() {
     let mut held: Vec<_> = (0..4)
         .map(|_| {
             source
-                .restore(leader.term, leader.at)
+                .restore(leader.term, leader.at, false)
                 .expect("the term is served")
         })
         .collect();
     assert!(held.iter().all(Option::is_some));
-    let mut stream = Driven::open(&leader, &source, past_the_head(&leader)).await;
+    let mut stream = Driven::open(&leader, &source, past_the_head(&leader), false).await;
     match stream.poll() {
         Poll::Ready(Some(Ok(word))) => assert!(word.resync_required),
         other => panic!("the word to re-sync, not {other:?}"),
@@ -228,10 +253,10 @@ async fn a_restores_end_leaves_a_caught_up_stream_asleep() {
     to_the_take(&leader).await;
     let source = leader.replication();
     let held = source
-        .restore(leader.term, leader.at)
+        .restore(leader.term, leader.at, false)
         .expect("the term is served")
         .expect("a restore holds a slot");
-    let mut stream = Driven::open(&leader, &source, leader.log.head()).await;
+    let mut stream = Driven::open(&leader, &source, leader.log.head(), false).await;
     assert!(
         stream.poll().is_pending(),
         "a caught-up standby is sent nothing"

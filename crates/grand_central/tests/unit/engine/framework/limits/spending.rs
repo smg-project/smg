@@ -1,0 +1,126 @@
+use super::{
+    super::spending::{sample, Replacement},
+    *,
+};
+
+#[test]
+fn a_copy_pays_the_age_once_and_keeps_only_the_receivers_totals() {
+    let make = || Limit::new(RateLimitBy::Admission, Some(240), None, 1.0);
+    let leader = make();
+    assert_eq!(leader.passes(241, MINUTE), 240);
+    let before = leader.tally();
+    let (keys, spent, blocked) = sample(&leader, MINUTE + SECOND).expect("one admission");
+    assert!(keys.is_empty());
+    assert_eq!(blocked, 0);
+    assert_eq!(spent, [236.0]);
+    assert_eq!(leader.tally(), before);
+    assert_eq!(
+        leader.passes(1, MINUTE),
+        0,
+        "sampling left the bucket alone"
+    );
+
+    let standby = make();
+    assert_eq!(standby.passes(3, 0), 3);
+    let replacement = Replacement::prepare(&standby, &[], &spent, 0, SECOND, 10).expect("one row");
+    assert!(replacement.install(&standby));
+    assert_eq!(standby.tally(), ([3, 0, 0, 0, 0], 1));
+    assert_eq!(standby.passes(20, 10 + 2 * SECOND), 16);
+}
+
+#[test]
+fn refilling_in_two_steps_does_not_look_like_a_new_charge_or_a_refund() {
+    let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
+    assert_eq!(limit.charge(7, 0, 0, |_| ()), Answer::Passed);
+    let (_, first, _) = sample(&limit, SECOND).expect("one tenant");
+    for second in 2..60 {
+        let at = second * SECOND;
+        let (_, next, _) = sample(&limit, at).expect("one tenant");
+        assert!(
+            limit.refilled_to(&first, at - SECOND, &next),
+            "second {second}"
+        );
+    }
+    for changed in [[1.0], [0.5], [0.0]] {
+        assert!(!limit.refilled_to(&first, SECOND, &changed));
+    }
+}
+
+#[test]
+fn a_tenants_copy_keeps_debt_and_blocks_unsafe_refunds_even_after_a_second_take() {
+    let make = || Limit::new(RateLimitBy::Tenant, None, Some(60), 1.0);
+    let key = (3_u64 << 32) + 1;
+    let limit = make();
+    let replacement =
+        Replacement::prepare(&limit, &[key], &[90.5], 1 << 3, 0, SECOND).expect("a debt");
+    assert!(replacement.install(&limit));
+    limit.true_up(key, -60.0, SECOND, true);
+    let (keys, spent, blocked) = sample(&limit, 2 * SECOND).expect("one tenant");
+    assert_eq!(blocked, 1 << 3);
+    assert_eq!(keys, [key]);
+    assert_eq!(spent, [89.5]);
+    assert_eq!(limit.counted("past-bound"), 0);
+
+    let next = make();
+    assert!(Replacement::prepare(&next, &keys, &spent, 1 << 3, 0, 0)
+        .expect("one tenant")
+        .install(&next));
+    assert_eq!(next.charge(key, 1, 0, |_| ()), Answer::WouldRefuse);
+    assert_eq!(next.charge(tenant(1), 1, 0, |_| ()), Answer::Passed);
+    assert_eq!(next.held(), 2);
+    assert!(Replacement::prepare(&next, &[], &[], 0, 0, 0)
+        .expect("an empty copy")
+        .install(&next));
+    assert_eq!(next.held(), 0);
+    assert_eq!(next.charge(key, 60, 0, |_| ()), Answer::Passed);
+}
+
+#[test]
+fn a_copy_keeps_the_configured_amounts_in_order_and_drops_a_refilled_tenant() {
+    let limit = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0)
+        .with_kinds([Some(60), None, Some(60), Some(60)], 1.0);
+    assert_eq!(limit.amount_mask(), 0b11_0101);
+    let row = [1.0, 2.0, 3.0, 4.0];
+    assert!(Replacement::prepare(&limit, &[7], &row, 0, 0, 0)
+        .expect("a sparse row")
+        .install(&limit));
+    for (at, expected) in [(0, row.as_slice()), (MINUTE, &[][..])] {
+        let (keys, spent, blocked) = sample(&limit, at).expect("a tenant table");
+        assert_eq!(blocked, 0);
+        assert_eq!(spent, expected);
+        assert_eq!(keys.len(), usize::from(at == 0));
+    }
+    assert_eq!(limit.held(), 1, "sampling is not a sweep");
+    limit.sweep(MINUTE);
+    assert_eq!(limit.held(), 0);
+}
+
+#[test]
+fn a_tenant_refilled_in_transit_gives_its_place_back() {
+    let limit = Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0);
+    let ready = Replacement::prepare(&limit, &[7, 8], &[0.75, 1.5], 0, SECOND, 50)
+        .expect("one counter has refilled");
+    assert!(ready.install(&limit));
+    assert_eq!(limit.held(), 1);
+    assert_eq!(sample(&limit, 50), Some((vec![8], vec![0.5], 0)));
+    assert!(Replacement::prepare(&limit, &[7, 7], &[0.5, 0.5], 0, SECOND, 50).is_none());
+}
+
+#[test]
+fn a_bad_replacement_leaves_the_last_spending_in_place() {
+    let limit = Limit::new(RateLimitBy::Tenant, Some(1), None, 1.0);
+    assert_eq!(limit.charge(7, 0, 0, |_| ()), Answer::Passed);
+    for (keys, spent, refunds) in [
+        (vec![0], vec![1.0], 0),
+        (vec![7, 7], vec![1.0, 1.0], 0),
+        (vec![7], vec![], 0),
+        (vec![7], vec![1.0, 1.0], 0),
+        (vec![7], vec![f64::NAN], 0),
+        (vec![7], vec![f64::INFINITY], 0),
+        (vec![7], vec![-1.0], 0),
+        (vec![], vec![], 1 << SHARDS),
+    ] {
+        assert!(Replacement::prepare(&limit, &keys, &spent, refunds, 0, 0).is_none());
+    }
+    assert_eq!(limit.charge(7, 0, 0, |_| ()), Answer::WouldRefuse);
+}

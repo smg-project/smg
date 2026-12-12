@@ -2813,17 +2813,17 @@ impl Admitted {
         }
     }
 
-    /// Tells `each` every limit of each admission that states one: the
-    /// admission's name, the limit's place in its list, and what it has
-    /// counted ([`limits::Counts`]): its counts in the order of
-    /// [`limits::RESULTS`], a count of zero too, a refusal's two by the
-    /// first amount with no room, the counters it holds now, and under a
-    /// limit that states a kind the tokens its ends told, by kind.
+    /// Each active limit in policy order, with its admission and position.
+    pub(crate) fn rate_limits(&self) -> impl Iterator<Item = (&str, usize, &Limit)> {
+        self.limited.iter().flat_map(|list| {
+            let limits = list.limits.iter().enumerate();
+            limits.map(move |(at, limit)| (list.name.as_ref(), at, limit))
+        })
+    }
+
     pub(crate) fn limit_counts(&self, mut each: impl FnMut(&str, usize, &limits::Counts)) {
-        for limited in &self.limited {
-            for (place, limit) in limited.limits.iter().enumerate() {
-                each(&limited.name, place, &limit.read());
-            }
+        for (name, place, limit) in self.rate_limits() {
+            each(name, place, &limit.read());
         }
     }
 

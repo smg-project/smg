@@ -409,7 +409,7 @@ async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowle
             term_seen: 7,
             max_backlog: 0,
             last_applied_term: 1,
-            rate_limit_copies: false,
+            rate_limit_copies: true,
         };
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
         // The leader's beat draws no acknowledgement; a batch of
@@ -608,7 +608,7 @@ async fn a_standby_that_applied_nothing_says_so_and_joins_at_its_leaders_first_w
             term_seen: 1,
             max_backlog: 0,
             last_applied_term: 0,
-            rate_limit_copies: false,
+            rate_limit_copies: true,
         };
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
         // The leader's log from its first write, a term's start at the
@@ -681,7 +681,7 @@ async fn a_resync_is_the_leaders_snapshot_in_parts_on_the_stream_it_holds() {
 }
 
 #[tokio::test]
-async fn a_standby_that_declines_rate_limit_copies_refuses_them_in_any_snapshot_part() {
+async fn a_standby_refuses_a_rate_limit_page_among_worker_rows() {
     let mut bed = Bed::new().await;
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let lag = standby.lag.lag();
@@ -701,7 +701,7 @@ async fn a_standby_that_declines_rate_limit_copies_refuses_them_in_any_snapshot_
             let Some(Frame::Hello(hello)) = opened.frame().await else {
                 panic!("the stream starts with a hello");
             };
-            assert!(!hello.rate_limit_copies);
+            assert!(hello.rate_limit_copies);
             opened.says(resync()).await;
             for earlier in &parts {
                 opened.says(earlier.clone()).await;
@@ -1023,7 +1023,7 @@ async fn an_event_that_does_not_land_asks_a_restore_and_two_in_a_row_wait_a_stre
             term_seen: 7,
             max_backlog: 0,
             last_applied_term: term,
-            rate_limit_copies: false,
+            rate_limit_copies: true,
         }))
     };
 
@@ -1190,7 +1190,7 @@ async fn an_ask_states_the_floor_its_place_no_longer_names() {
             term_seen: 9,
             max_backlog: 0,
             last_applied_term: 0,
-            rate_limit_copies: false,
+            rate_limit_copies: true,
         };
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
         opened.refuses(Status::failed_precondition("deposed")).await;
@@ -1216,7 +1216,7 @@ async fn a_stream_that_ends_after_a_restore_resumes_from_the_restored_place() {
             term_seen: 1,
             max_backlog: 0,
             last_applied_term: place.term,
-            rate_limit_copies: false,
+            rate_limit_copies: true,
         }))
     };
     // An event did not land: the hello asks, and the snapshot answers.

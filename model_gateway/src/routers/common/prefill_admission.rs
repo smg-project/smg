@@ -10,7 +10,7 @@ use tokio::sync::Notify;
 
 use crate::{
     observability::metrics::Metrics,
-    routers::common::placement::{Placed, RequestEnd, Unsent},
+    routers::common::placement::{CountAtSend, Placed, RequestEnd, Unsent},
 };
 
 const HEAD_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -122,6 +122,11 @@ pub struct PrefillAhead {
     /// What the prefill's answer owes its send ([`Placed::unsent`]).
     /// `None` of an answer the classic policies gave.
     unsent: Option<Unsent>,
+    /// The count the request owes where the gateway placed the pair in its
+    /// controller's stead ([`CountAtSend`]), for the first of its legs that
+    /// goes out: beside `unsent`, so a classic answer that owes it reads as
+    /// classic.
+    count: CountAtSend,
 }
 
 impl PrefillAhead {
@@ -131,15 +136,31 @@ impl PrefillAhead {
     /// left. For an answer of Grand Central the engine hears the
     /// dispatch, the load's guard keeps the engine's side to the load's
     /// release, and from here on it counts the worker under the routing
-    /// value the engine names ([`Unsent::sent`]).
+    /// value the engine names ([`Unsent::sent`]). The count the request
+    /// owes comes beside the load, for the prefill's send to make.
     #[inline]
-    pub(crate) fn sent(mut self) -> PrefillLoadGuard {
+    pub(crate) fn sent(mut self) -> (PrefillLoadGuard, CountAtSend) {
         // The engine's arm alone writes the load again: the load of a
         // classic answer goes on as it stands.
         if let Some(unsent) = self.unsent {
             self.load = self.load.sent_by(unsent);
         }
-        self.load
+        (self.load, self.count)
+    }
+
+    /// The count, taken out for a leg that goes out ahead of the prefill,
+    /// or in its stead: the request's encoders, or a decode sent with no
+    /// prefill.
+    #[inline]
+    pub(crate) fn take_count(&mut self) -> CountAtSend {
+        std::mem::take(&mut self.count)
+    }
+
+    /// A share of the count, for legs that go out beside the prefill: the
+    /// first of them or of the prefill to go out makes it.
+    #[inline]
+    pub(crate) fn share_count(&mut self) -> CountAtSend {
+        self.count.share()
     }
 
     /// Asks `refusal` ahead of this load's send, where that send says
@@ -168,7 +189,11 @@ impl PrefillAhead {
     /// not yet sent.
     #[cfg(test)]
     pub(crate) fn classic(load: PrefillLoadGuard) -> Self {
-        Self { load, unsent: None }
+        Self {
+            load,
+            unsent: None,
+            count: CountAtSend::default(),
+        }
     }
 }
 
@@ -300,14 +325,19 @@ pub(crate) fn hold_unbounded<C, A>(
     candidate: C,
     routing_key: Option<&str>,
     prefill_of: impl Fn(&C) -> &Placed,
-    hand_on: impl FnOnce(C) -> (A, Option<Unsent>),
+    hand_on: impl FnOnce(C) -> (A, Option<Unsent>, CountAtSend),
 ) -> (A, PrefillAhead) {
     let prefill = Arc::clone(prefill_of(&candidate).worker());
     let load = PrefillLoadGuard::Unbounded {
         _guard: WorkerLoadGuard::with_key(prefill, routing_key),
     };
-    let (handed_on, unsent) = hand_on(candidate);
-    (handed_on, PrefillAhead { load, unsent })
+    let (handed_on, unsent, count) = hand_on(candidate);
+    let ahead = PrefillAhead {
+        load,
+        unsent,
+        count,
+    };
+    (handed_on, ahead)
 }
 
 /// Select a Prefill worker for one client request and hold its load ahead
@@ -343,7 +373,7 @@ pub(crate) async fn acquire_prefill<C, A, E, S, P, H>(
 where
     S: for<'a> FnMut(Option<&PrefillSelectionContext<'a>>) -> Result<C, E> + Send,
     P: Fn(&C) -> &Placed + Send + Sync,
-    H: FnOnce(C) -> (A, Option<Unsent>) + Send,
+    H: FnOnce(C) -> (A, Option<Unsent>, CountAtSend) + Send,
     E: PrefillCandidateError + Send,
 {
     let Some(admission) = admission else {
@@ -373,8 +403,13 @@ where
             let load = PrefillLoadGuard::Admission {
                 _reservation: Arc::new(admitted.reservation),
             };
-            let (handed_on, unsent) = hand_on(admitted.selected);
-            Ok((handed_on, PrefillAhead { load, unsent }))
+            let (handed_on, unsent, count) = hand_on(admitted.selected);
+            let ahead = PrefillAhead {
+                load,
+                unsent,
+                count,
+            };
+            Ok((handed_on, ahead))
         }
         (Err(PrefillAdmissionRejection::Unavailable), Some(error)) => {
             Err(PrefillAcquireError::Candidate(error))

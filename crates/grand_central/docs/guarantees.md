@@ -337,6 +337,19 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - A shared lease keeps a ring of watched events for replication.
   Load reports are not replicated.
 
+- A standby requests rate-limit spending with `ReplicaHello.rate_limit_copies`.
+  The leader confirms with the response header `x-smg-rate-limit-copies` set to `1`.
+  Older peers can still follow without copies.
+
+- When both replicas agree to copy spending, the leader samples on connection, on policy changes and about once a second.
+  Only changed limits need another log entry.
+  A snapshot sends each page separately, with at most 32,768 tenants and 2 MiB per page.
+
+- With copies enabled, sync requires all limits for the matching policy generation and digest.
+  A split update suspends sync until the standby reaches the reported head.
+  Spending includes debt and refills over time.
+  Charges and refunds after the last applied sample can be lost.
+
 - History gaps require a snapshot.
 
 - The leader can release a stalled restore after 60 seconds.

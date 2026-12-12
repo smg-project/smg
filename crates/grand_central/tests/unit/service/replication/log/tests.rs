@@ -74,6 +74,7 @@ fn marks(entries: &[Entry]) -> Vec<u32> {
             Event::Generation { generation } => {
                 GENERATION + u32::try_from(*generation).expect("a test's generation")
             }
+            Event::RateLimits { limit, .. } => 3_000_000 + u32::try_from(*limit).expect("a limit"),
         })
         .collect()
 }
@@ -129,6 +130,9 @@ fn applies(follower: &Log, led: &[Entry]) {
             Event::Term => follower.term_followed(entry.at),
             Event::Generation { generation } => {
                 follower.generation(Some(entry.at), *generation);
+            }
+            Event::RateLimits { generation, limit } => {
+                assert!(adopting.rate_limits(*generation, *limit, || true));
             }
             Event::Member {
                 epoch,
@@ -1611,6 +1615,26 @@ fn a_write_under_a_term_lands_only_while_the_log_leads_that_term() {
         assert_eq!(log.head(), at(5, 0));
         assert_eq!(marks(&all(&log)), [TERM, mark + 1, TERM, 3, 4]);
     }
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_copy_is_journaled_under_its_leading_term_and_never_installed_after_a_take() {
+    let leader = Log::new(8);
+    leader.term_rose(3);
+    assert_eq!(leader.publish_limits(3, 7, &[1, 4]), Some(2));
+    assert_eq!(marks(&all(&leader)), [TERM, 3_000_001, 3_000_004]);
+    let standby = Log::new(8);
+    applies(&standby, &all(&leader));
+    assert_eq!(all(&standby), all(&leader));
+    assert_eq!(standby.publish_limits(3, 7, &[2]), None);
+    let cut = standby.head();
+    let late = standby.adopt(at(4, 3)).expect("the next copy");
+    standby.term_rose(4);
+    assert!(!late.rate_limits(7, 1, || panic!("the take won")));
+    assert!(!standby.restore_limits(cut, || panic!("the cut is old")));
+    assert_eq!(standby.publish_limits(3, 7, &[2]), None);
+    assert_eq!(standby.head(), at(4, 4));
 }
 
 /// A write refused for its term ends no applier's hold: the leader's

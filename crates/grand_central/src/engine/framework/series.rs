@@ -47,13 +47,13 @@ const TICKETS: Family = Family {
     kind: "counter",
     help: "Tickets by their end.",
 };
-/// Placed requests that an arrival put out ahead of their first byte, by
-/// `admission`, by their own `band` and by the band of that arrival,
-/// `by_band`: under a queue that says `can_preempt`.
+/// Placed requests that an arrival put out, ahead of their first byte or
+/// behind it, by `admission`, by their own `band` and by the band of that
+/// arrival, `by_band`: under a queue that says `can_preempt`.
 const PREEMPTED: Family = Family {
     name: "smg_policy_admission_preempted_total",
     kind: "counter",
-    help: "Placed requests put out ahead of their first byte.",
+    help: "Placed requests that an arrival put out.",
 };
 /// The tickets an admission holds now: those that wait, the count its
 /// cap bounds. A ticket whose turn came is not in it, taken up or not.
@@ -148,6 +148,13 @@ const SHEDS: Family = Family {
     kind: "counter",
     help: "Sheds answered, by reason and by the stage or check that stopped the decision.",
 };
+/// The requests a host placed in its controller's stead, by [`crate::engine::ByHost`].
+#[cfg(feature = "follower")]
+const PLACED_WITHOUT_CONTROLLER: Family = Family {
+    name: "smg_policy_placed_without_controller_total",
+    kind: "counter",
+    help: "Requests a gateway under a controller placed by itself, by why.",
+};
 
 /// A shed's reason as [`SHEDS`] labels it: lower case, as the page's other
 /// labels read. The contract's own words for a reason stand on the wire and
@@ -214,6 +221,19 @@ impl Engine {
                 out,
                 "{name}{{reason=\"{reason}\",name=\"{stage}\"}} {count}"
             );
+        }
+    }
+
+    /// Appends [`PLACED_WITHOUT_CONTROLLER`]'s rows above zero to `out`.
+    #[cfg(feature = "follower")]
+    pub(crate) fn render_placed_without_controller(rows: &[(&str, u64)], out: &mut String) {
+        if rows.iter().all(|&(_, count)| count == 0) {
+            return;
+        }
+        let Family { name, kind, help } = PLACED_WITHOUT_CONTROLLER;
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+        for &(reason, count) in rows.iter().filter(|&&(_, count)| count > 0) {
+            let _ = writeln!(out, "{name}{{reason=\"{reason}\"}} {count}");
         }
     }
 

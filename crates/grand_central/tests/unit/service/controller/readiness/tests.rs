@@ -640,7 +640,7 @@ fn a_handle_reads_the_logs_head_and_the_writes_behind_a_mark() {
     assert_eq!(readiness.log_after(mark, Log::BATCH, &mut out), Ok(()));
     let epochs = out.iter().filter_map(|entry| match entry.event {
         Event::Member { epoch, .. } | Event::Status { epoch, .. } => Some(epoch),
-        Event::Term | Event::Generation { .. } => None,
+        Event::Term | Event::Generation { .. } | Event::RateLimits { .. } => None,
     });
     assert_eq!(epochs.collect::<Vec<_>>(), [2, 3]);
     assert_eq!(out.last().map(|entry| entry.at), Some(readiness.log_head()));

@@ -1,0 +1,683 @@
+use super::*;
+use crate::{
+    engine::framework::limits::{judge, TENANTS},
+    service::controller::{
+        policy::generations::Format,
+        replication::standby::{Follower, Halt, Lag},
+        Controller,
+    },
+};
+
+const POLICY: &str = r#"apiVersion: smg.policy/v1
+profiles:
+  turns:
+    filter: [healthy]
+    pick: round-robin
+admissions:
+  batch:
+    rate_limits:
+      - { requests_per_minute: 1, mode: enforce }
+      - { shared: true, tokens_per_minute: 10, mode: enforce }
+bindings:
+  - { match: { model: "*" }, profile: turns, admission: batch }
+"#;
+
+fn policies(store: &Arc<MemoryStore>) -> Arc<Generations> {
+    let catalog = Controller::served_catalog(registry::StageRegistry::builtin());
+    Arc::new(Generations::new(Arc::clone(store), Arc::new(catalog)))
+}
+
+pub(super) fn source(leader: &Leader) -> Replication {
+    let documents = policies(&leader.store);
+    documents
+        .apply(POLICY.into(), Format::Yaml)
+        .expect("the rate limits");
+    leader.replication().telling(documents)
+}
+
+fn follows_from(source: &Replication, leader: &Leader, place: Position, copies: bool) -> Feed {
+    let hello = proto::ReplicaHello {
+        replica_id: STANDBY.to_owned(),
+        last_applied_seq: place.seq,
+        last_applied_term: place.term,
+        rate_limit_copies: copies,
+        ..proto::ReplicaHello::default()
+    };
+    source
+        .joins(&Floors::default(), leader.term, STANDBY, &hello, leader.at)
+        .expect("the leader accepts the hello")
+}
+
+fn standby() -> (Arc<MemoryStore>, Follower) {
+    let (store, log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
+    let follower = Follower::new(Arc::clone(&store), log, holder(&store)).through(policies(&store));
+    follower.expect_copies(true);
+    (store, follower)
+}
+
+pub(super) fn passes(store: &MemoryStore, tenant: u64, tokens: u32, at: Instant) -> bool {
+    store.with_snapshot(|world| {
+        let admitted = world
+            .spec()
+            .engine()
+            .admitted()
+            .expect("a limited admission");
+        let now = world.front().clock().micros(at);
+        judge(admitted.limits_of(0), true, tenant, tokens, now, |_| ()).is_none()
+    })
+}
+
+fn copies(batch: &proto::ReplicationBatch) -> Vec<&proto::RateLimitCopy> {
+    batch
+        .events
+        .iter()
+        .filter_map(|row| match &row.event {
+            Some(Sent::RateLimits(copy)) => Some(copy),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_promoted_standby_refuses_the_tenant_and_admission_its_leader_exhausted() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let (store, follower) = standby();
+    let mut feed = follows_from(&source, &leader, START, true);
+    let initial = batch(feed.look(leader.at));
+    assert_eq!(copies(&initial).len(), 2);
+    follower.apply(&initial, leader.at).expect("the baseline");
+    let (writer, lag) = Lag::new(3 * BEAT);
+    writer.follow();
+    writer.of_one_take();
+    follower.at_head(&writer, leader.term, leader.at);
+    assert!(!lag.unsynced_at(leader.at));
+    let before = leader.log.head();
+    assert!(passes(&leader.store, 7, 10, leader.at));
+    assert!(!passes(&leader.store, 7, 0, leader.at));
+    assert!(!passes(&leader.store, 8, 1, leader.at));
+    assert_eq!(leader.log.head(), before, "no journal write at a decision");
+
+    let now = leader.at + BEAT;
+    let mut live = batch(feed.look(now));
+    assert_eq!(copies(&live).len(), 2);
+    assert_eq!(live.first_seq, before.seq + 1);
+    let last = proto::ReplicationBatch {
+        first_seq: live.first_seq + 1,
+        events: live.events.split_off(1),
+        ..live.clone()
+    };
+    follower.apply(&live, now).expect("the tenant limit");
+    follower.at_head(&writer, leader.term, now);
+    assert!(lag.unsynced_at(now), "the admission limit is still due");
+    follower.apply(&last, now).expect("the admission limit");
+    assert_eq!(follower.place(), leader.log.head());
+    follower.at_head(&writer, leader.term, now);
+    assert!(!lag.unsynced_at(now));
+    assert!(election::taken(&store, leader.term + 1));
+    assert!(!passes(&store, 7, 0, now));
+    assert!(!passes(&store, 8, 1, now));
+    assert!(passes(&store, 8, 0, now));
+}
+
+#[test]
+fn an_unnegotiated_copy_rejects_the_whole_batch_before_the_term_or_policy_lands() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let mut feed = follows_from(&source, &leader, START, true);
+    let initial = batch(feed.look(leader.at));
+    assert_eq!(copies(&initial).len(), 2);
+    let (store, follower) = standby();
+    follower.expect_copies(false);
+    assert!(matches!(
+        follower.apply(&initial, leader.at),
+        Err(Halt::Unread(_))
+    ));
+    assert_eq!(follower.place(), START);
+    assert_eq!(store.snapshot().spec().generation(), 0);
+}
+
+#[test]
+fn a_hello_cannot_resume_at_a_position_its_own_sample_creates() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    assert!(passes(&leader.store, 7, 10, leader.at));
+    let head = leader.log.head();
+    let claimed = Position {
+        seq: head.seq + 2,
+        ..head
+    };
+    let mut feed = follows_from(&source, &leader, claimed, true);
+    assert_eq!(leader.log.head(), claimed, "two new limit positions");
+    assert_eq!(
+        source.standing.said(leader.term, STANDBY, claimed.seq),
+        Some(false),
+        "the hello acknowledged neither copy"
+    );
+    assert_eq!(resync(&mut feed, leader.at), Why::Place(claimed));
+}
+
+#[test]
+fn only_a_capable_standby_gets_spending_and_an_idle_limit_writes_no_new_copy() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let before = leader.log.head();
+    let mut old = follows_from(&source, &leader, START, false);
+    let first_old = batch(old.look(leader.at));
+    assert_eq!(cases(&first_old), ["term", "generation"]);
+    let (_, earlier) = standby();
+    earlier.expect_copies(false);
+    earlier
+        .apply(&first_old, leader.at)
+        .expect("an older receiver");
+    assert_eq!(leader.log.head(), before);
+    let mut new = follows_from(&source, &leader, START, true);
+    let first = batch(new.look(leader.at));
+    assert_eq!(copies(&first).len(), 2);
+    let unsolicited = proto::ReplicationBatch {
+        first_seq: before.seq + 1,
+        events: first.events[2..].to_vec(),
+        ..first.clone()
+    };
+    assert!(matches!(
+        earlier.apply(&unsolicited, leader.at),
+        Err(Halt::Unread(_))
+    ));
+    assert_eq!(earlier.place(), before);
+    let marked = batch(old.look(leader.at));
+    assert_eq!(cases(&marked), ["generation", "generation"]);
+    for marker in &marked.events {
+        assert_eq!(generation(marker), worker_wire::generation_told(1));
+    }
+    earlier
+        .apply(&marked, leader.at)
+        .expect("positions without copies");
+    assert_eq!(earlier.place(), leader.log.head());
+    let (store, follower) = standby();
+    follower.apply(&first, leader.at).expect("the baseline");
+    let head = leader.log.head();
+    assert_eq!(follower.place(), head);
+    let heartbeat = batch(new.look(leader.at + BEAT));
+    assert!(heartbeat.events.is_empty());
+    assert_eq!(leader.log.head(), head);
+    assert!(passes(&store, 7, 10, leader.at));
+}
+
+#[test]
+fn two_streams_share_one_changed_limit_after_many_decisions() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let mut one = follows_from(&source, &leader, START, true);
+    let mut two = follows_from(&source, &leader, START, true);
+    assert_eq!(batch(one.look(leader.at)), batch(two.look(leader.at)));
+    let before = leader.log.head();
+    for tenant in 1..=10_000 {
+        assert!(passes(&leader.store, tenant, 0, leader.at));
+    }
+    assert!(matches!(one.look(leader.at + BEAT / 2), Step::Idle));
+    assert_eq!(leader.log.head(), before);
+    let now = leader.at + BEAT;
+    let live = batch(one.look(now));
+    assert_eq!(live, batch(two.look(now)));
+    assert_eq!(live.events.len(), 1);
+    assert_eq!(copies(&live)[0].tenant_fingerprints.len(), 10_000);
+    assert_eq!(leader.log.head().seq, before.seq + 1);
+    let mut entries = Vec::new();
+    leader
+        .log
+        .read(before, Log::BATCH, &mut entries)
+        .expect("one change");
+    assert_eq!(entries.len(), 1);
+    assert!(worker_wire::member(&entries[0]).is_none());
+}
+
+#[test]
+fn a_join_between_sampling_and_replay_needs_no_snapshot() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let mut feed = follows_from(&source, &leader, START, true);
+    let initial = batch(feed.look(leader.at));
+    let wake = source
+        .sample(leader.term, leader.at, false)
+        .expect("the first stream's sample")
+        .wake(leader.at + BEAT);
+    assert!(passes(&leader.store, 7, 0, leader.at));
+    let _joining = follows_from(&source, &leader, START, true);
+    let live = batch(feed.replay(leader.at, wake));
+    assert!(!live.resync_required);
+    assert_eq!(live.first_seq, initial.head_seq + 1);
+    assert_eq!(copies(&live)[0].tenant_fingerprints, [7]);
+}
+
+#[test]
+fn the_snapshot_and_the_next_policy_each_carry_their_own_spending() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    assert!(passes(&leader.store, 7, 10, leader.at));
+    let mut feed = follows_from(&source, &leader, past_the_head(&leader), true);
+    assert!(batch(feed.look(leader.at)).resync_required);
+    let (store, follower) = standby();
+    let mut staged = follower.staging();
+    let (parts, cut) = source
+        .restore(leader.term, leader.at, true)
+        .expect("the leader's cut")
+        .expect("room for a restore");
+    assert_eq!(cut.at, leader.log.head());
+    let mut older = follows_from(&source, &leader, past_the_head(&leader), false);
+    assert!(batch(older.look(leader.at)).resync_required);
+    let (without_copies, _) = source
+        .restore(leader.term, leader.at, false)
+        .expect("the same cut")
+        .expect("room for the older peer");
+    let changed = POLICY.replace("tokens_per_minute: 10", "tokens_per_minute: 9");
+    let documents = source.documents.as_ref().expect("a policy");
+    documents
+        .apply(changed.into_bytes(), Format::Yaml)
+        .expect("the next policy");
+    let latest = batch(older.part(without_copies, leader.at))
+        .snapshot
+        .expect("the older peer's snapshot");
+    assert!(latest.last && latest.rate_limits.is_none());
+    assert_eq!(
+        latest.generation.as_deref(),
+        documents.standing_sent().as_ref()
+    );
+    let first = batch(feed.part(parts, leader.at));
+    assert!(staged.take(&first, leader.at).expect("part zero").is_none());
+    for index in 0..2 {
+        let sent = batch(feed.look(leader.at));
+        let part = sent.snapshot.as_ref().expect("one copy per part");
+        let copy = part.rate_limits.as_ref().expect("a copy");
+        assert!(part.workers.is_empty() && part.loads.is_empty() && part.generation.is_none());
+        assert_eq!((copy.generation, copy.limit_index), (1, index));
+        assert_eq!(follower.place(), START, "no partial restore");
+        let whole = staged.take(&sent, leader.at).expect("a page");
+        if index == 0 {
+            assert!(whole.is_none());
+        } else {
+            let (stored, policy, spending) = whole.expect("the complete snapshot");
+            assert_eq!(stored.at, cut.at);
+            let number = policy
+                .as_ref()
+                .and_then(|event| event.status.as_ref())
+                .map(|status| status.generation);
+            assert_eq!(number, Some(1));
+            assert!(follower
+                .restore(stored, policy.as_ref(), spending)
+                .expect("a valid cut"));
+        }
+    }
+    assert!(!passes(&store, 7, 0, leader.at));
+    assert!(!passes(&store, 8, 1, leader.at));
+    let next = batch(feed.look(leader.at));
+    assert_eq!(copies(&next).len(), 2);
+    assert!(copies(&next).iter().all(|copy| copy.generation == 2));
+    follower
+        .apply(&next, leader.at)
+        .expect("replay after the cut");
+    assert_eq!(follower.place(), leader.log.head());
+    assert!(election::taken(&store, leader.term + 1));
+    assert!(!passes(&store, 7, 0, leader.at));
+    assert!(!passes(&store, 8, 1, leader.at));
+}
+
+#[test]
+fn a_full_tenant_table_fits_a_live_frame_and_two_separate_snapshot_pages() {
+    let leader = Leader::leading();
+    let policy = POLICY.replace(
+        "requests_per_minute: 1",
+        concat!(
+            "requests_per_minute: 1, tokens_per_minute: 1, output_tokens_per_minute: 1, ",
+            "uncached_tokens_per_minute: 1, cached_tokens_per_minute: 1, input_tokens_per_minute: 1"
+        ),
+    );
+    let documents = policies(&leader.store);
+    documents
+        .apply(policy.into_bytes(), Format::Yaml)
+        .expect("all six amounts");
+    let source = leader.replication().telling(documents);
+    for n in 1..=TENANTS as u64 {
+        assert!(passes(
+            &leader.store,
+            n.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            0,
+            leader.at
+        ));
+    }
+    let mut feed = follows_from(&source, &leader, START, true);
+    let live = batch(feed.look(leader.at));
+    assert!(live.encoded_len() <= MESSAGE_BYTES);
+    let full = copies(&live)[0];
+    assert_eq!(full.amount_mask, 63);
+    assert_eq!(full.spent.len(), 6 * TENANTS);
+    let keys = &full.tenant_fingerprints;
+    assert_eq!(keys.len(), TENANTS);
+    let mut late = follows_from(&source, &leader, past_the_head(&leader), true);
+    assert!(batch(late.look(leader.at)).resync_required);
+    let first = batch(late.look(leader.at));
+    let (store, follower) = standby();
+    let mut staged = follower.staging();
+    assert!(staged
+        .take(&first, leader.at)
+        .expect("the document")
+        .is_none());
+    let mut restored = Vec::new();
+    for page in 0..2 {
+        let sent = batch(late.look(leader.at));
+        assert!(sent.encoded_len() <= MESSAGE_BYTES);
+        assert!(staged.take(&sent, leader.at).expect("a page").is_none());
+        let part = sent.snapshot.expect("a snapshot part");
+        let copy = part.rate_limits.expect("a tenant page");
+        assert_eq!((copy.page, copy.last_page), (page, page == 1));
+        assert!(copy.encoded_len() <= MESSAGE_BYTES / 2);
+        assert_eq!(copy.tenant_fingerprints.len(), TENANTS / 2);
+        restored.extend(copy.tenant_fingerprints);
+    }
+    assert_eq!(&restored, keys);
+    let shared = batch(late.look(leader.at));
+    let (cut, policy, spending) = staged
+        .take(&shared, leader.at)
+        .expect("one limit")
+        .expect("the last part");
+    assert!(follower
+        .restore(cut, policy.as_ref(), spending)
+        .expect("the full table"));
+    assert!(election::taken(&store, leader.term + 1));
+    for key in [keys[0], keys[TENANTS - 1]] {
+        assert!(!passes(&store, key, 0, leader.at));
+    }
+}
+
+#[test]
+fn only_an_older_leader_can_omit_the_whole_baseline() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let mut old = follows_from(&source, &leader, START, false);
+    let policy = batch(old.look(leader.at));
+    let mut late = follows_from(&source, &leader, past_the_head(&leader), false);
+    assert!(batch(late.look(leader.at)).resync_required);
+    let snapshot = batch(late.look(leader.at));
+
+    for confirmed in [false, true] {
+        let (_, follower) = standby();
+        follower.expect_copies(confirmed);
+        let result = follower.apply(&policy, leader.at);
+        assert_eq!(result.is_err(), confirmed);
+        let (writer, lag) = Lag::new(3 * BEAT);
+        writer.follow();
+        writer.of_one_take();
+        follower.at_head(&writer, leader.term, leader.at);
+        assert_eq!(lag.unsynced_at(leader.at), confirmed);
+
+        let (_, late) = standby();
+        late.expect_copies(confirmed);
+        let (cut, policy, incoming) = late
+            .staging()
+            .take(&snapshot, leader.at)
+            .expect("one part")
+            .expect("last");
+        let result = late.restore(cut, policy.as_ref(), incoming);
+        if confirmed {
+            assert!(result.is_err());
+            assert_eq!(late.place(), START);
+        } else {
+            assert_eq!(result, Ok(true));
+        }
+    }
+}
+
+#[test]
+fn a_skipped_copy_keeps_the_standby_unsynced_until_its_replacement_lands() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let mut feed = follows_from(&source, &leader, START, true);
+    assert!(passes(&leader.store, 7, 0, leader.at));
+    let _second = follows_from(&source, &leader, START, true);
+    let mut earlier = batch(feed.look(leader.at));
+    let latest = earlier.events.pop().expect("the replacing value");
+    let next = copies(&earlier)[0].replacement_seq;
+    assert_eq!(next, earlier.head_seq);
+    let (store, follower) = standby();
+    let (writer, lag) = Lag::new(3 * BEAT);
+    writer.follow();
+    writer.of_one_take();
+    follower
+        .apply(&earlier, leader.at)
+        .expect("the replacement is still due");
+    follower.at_head(&writer, leader.term, leader.at);
+    assert!(lag.unsynced_at(leader.at));
+
+    drop(feed);
+    let mut resumed = follows_from(&source, &leader, follower.place(), true);
+    follower.expect_copies(true);
+    let last = batch(resumed.look(leader.at));
+    assert_eq!(last.first_seq, next);
+    assert_eq!(last.events, [latest]);
+    follower
+        .apply(&last, leader.at)
+        .expect("the replacement landed");
+    follower.at_head(&writer, leader.term, leader.at);
+    assert!(!lag.unsynced_at(leader.at));
+    assert!(!passes(&store, 7, 0, leader.at));
+    assert!(election::taken(&store, leader.term + 1));
+    assert!(passes(&store, 8, 0, leader.at));
+    assert!(matches!(
+        follower.apply(&last, leader.at),
+        Err(Halt::Lost(_))
+    ));
+    assert!(
+        !passes(&store, 8, 0, leader.at),
+        "a late copy cannot erase the new charge"
+    );
+}
+
+#[test]
+fn a_reconnect_cannot_shorten_the_tail_announced_with_the_first_limit() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    assert!(passes(&leader.store, 7, 10, leader.at));
+    let mut feed = follows_from(&source, &leader, START, true);
+    let _worker = leader.writes(0);
+    let mut first = batch(feed.look(leader.at));
+    first.events.truncate(first.events.len() - 2);
+    assert_eq!(copies(&first).len(), 1);
+    let (store, follower) = standby();
+    follower.apply(&first, leader.at).expect("the tenant copy");
+    let before = follower.place();
+    drop(feed);
+
+    let mut resumed = follows_from(&source, &leader, before, true);
+    follower.expect_copies(true);
+    let rest = batch(resumed.look(leader.at));
+    assert_eq!(rest.events.len(), 2, "the admission copy and the worker");
+    let mut short = rest.clone();
+    short.events.truncate(1);
+    short.head_seq = short.first_seq;
+    assert!(matches!(
+        follower.apply(&short, leader.at),
+        Err(Halt::Unread(_))
+    ));
+    assert_eq!(follower.place(), before);
+    let (writer, lag) = Lag::new(3 * BEAT);
+    writer.follow();
+    writer.of_one_take();
+    follower.at_head(&writer, leader.term, leader.at);
+    assert!(lag.unsynced_at(leader.at));
+    follower.apply(&rest, leader.at).expect("the whole tail");
+    follower.at_head(&writer, leader.term, leader.at);
+    assert!(!lag.unsynced_at(leader.at));
+    assert!(!passes(&store, 8, 1, leader.at));
+}
+
+#[test]
+fn an_invalid_live_copy_moves_neither_the_log_nor_the_spending() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    assert!(passes(&leader.store, 7, 0, leader.at));
+    let (store, follower) = standby();
+    let mut feed = follows_from(&source, &leader, START, true);
+    follower
+        .apply(&batch(feed.look(leader.at)), leader.at)
+        .expect("the baseline");
+    let before = follower.place();
+    assert!(passes(&leader.store, 8, 0, leader.at));
+    let now = leader.at + BEAT;
+    let live = batch(feed.look(now));
+    let valid = copies(&live)[0];
+    assert_eq!(valid.tenant_fingerprints, [7, 8]);
+    for head_seq in [0, before.seq] {
+        let wrong = proto::ReplicationBatch {
+            head_seq,
+            ..live.clone()
+        };
+        assert!(matches!(follower.apply(&wrong, now), Err(Halt::Unread(_))));
+        assert_eq!(follower.place(), before);
+    }
+    for bad in [
+        proto::RateLimitCopy {
+            generation: 2,
+            ..valid.clone()
+        },
+        proto::RateLimitCopy {
+            digest: String::new(),
+            ..valid.clone()
+        },
+        proto::RateLimitCopy {
+            admission: "other".to_owned(),
+            ..valid.clone()
+        },
+        proto::RateLimitCopy {
+            limit_index: 1,
+            ..valid.clone()
+        },
+        proto::RateLimitCopy {
+            by: 0,
+            ..valid.clone()
+        },
+        proto::RateLimitCopy {
+            amount_mask: 2,
+            ..valid.clone()
+        },
+        proto::RateLimitCopy {
+            refund_mask: 1 << 16,
+            ..valid.clone()
+        },
+        proto::RateLimitCopy {
+            source_seq: before.seq,
+            ..valid.clone()
+        },
+        proto::RateLimitCopy {
+            page: 1,
+            ..valid.clone()
+        },
+        proto::RateLimitCopy {
+            last_page: false,
+            ..valid.clone()
+        },
+        proto::RateLimitCopy {
+            replacement_seq: live.head_seq + 1,
+            ..valid.clone()
+        },
+        proto::RateLimitCopy {
+            tenant_fingerprints: vec![8, 8],
+            ..valid.clone()
+        },
+        proto::RateLimitCopy {
+            spent: vec![1.0, f64::NAN],
+            ..valid.clone()
+        },
+    ] {
+        let mut wrong = live.clone();
+        wrong.events[0].event = Some(Sent::RateLimits(bad));
+        assert!(matches!(follower.apply(&wrong, now), Err(Halt::Unread(_))));
+        assert_eq!(follower.place(), before);
+        assert!(!passes(&store, 7, 0, now));
+    }
+    follower.apply(&live, now).expect("the right copy");
+    assert!(!passes(&store, 8, 0, now));
+}
+
+#[test]
+fn a_partial_or_mismatched_snapshot_changes_neither_the_policy_nor_the_cut() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    assert!(passes(&leader.store, 7, 0, leader.at));
+    let mut feed = follows_from(&source, &leader, past_the_head(&leader), true);
+    assert!(batch(feed.look(leader.at)).resync_required);
+    let first = batch(feed.look(leader.at));
+    let tenants = batch(feed.look(leader.at));
+    let admission = batch(feed.look(leader.at));
+    let (store, follower) = standby();
+    let start = || {
+        let mut staged = follower.staging();
+        assert!(staged
+            .take(&first, leader.at)
+            .expect("the policy")
+            .is_none());
+        staged
+    };
+    follower.expect_copies(false);
+    assert!(start().take(&tenants, leader.at).is_err());
+    follower.expect_copies(true);
+    let part = tenants.snapshot.as_ref().expect("a tenant page");
+    for mixed in [
+        proto::ReplicationSnapshot {
+            workers: vec![proto::WorkerRow::default()],
+            ..part.clone()
+        },
+        proto::ReplicationSnapshot {
+            loads: vec![proto::LoadSample::default()],
+            ..part.clone()
+        },
+        proto::ReplicationSnapshot {
+            generation: Some(Box::default()),
+            ..part.clone()
+        },
+    ] {
+        let batch = proto::ReplicationBatch {
+            snapshot: Some(mixed),
+            ..tenants.clone()
+        };
+        let refused = start().take(&batch, leader.at).expect_err("a mixed page");
+        assert_eq!(refused.path, "batch.snapshot.rate_limits");
+    }
+    let mut wrong = tenants.clone();
+    let page = wrong
+        .snapshot
+        .as_mut()
+        .expect("the part")
+        .rate_limits
+        .as_mut()
+        .expect("the page");
+    page.page = 1;
+    assert!(start().take(&wrong, leader.at).is_err());
+    let mut short = tenants.clone();
+    short.snapshot.as_mut().expect("the part").last = true;
+    let (cut, policy, received) = start()
+        .take(&short, leader.at)
+        .expect("a page")
+        .expect("last");
+    assert!(follower.restore(cut, policy.as_ref(), received).is_err());
+    let mut other = admission;
+    other
+        .snapshot
+        .as_mut()
+        .expect("the part")
+        .rate_limits
+        .as_mut()
+        .expect("the page")
+        .digest
+        .clear();
+    let mut staged = start();
+    assert!(staged
+        .take(&tenants, leader.at)
+        .expect("the tenants")
+        .is_none());
+    let (cut, policy, received) = staged
+        .take(&other, leader.at)
+        .expect("a page")
+        .expect("last");
+    assert!(follower.restore(cut, policy.as_ref(), received).is_err());
+    assert_eq!(follower.place(), START);
+    assert_eq!(store.snapshot().spec().generation(), 0);
+}

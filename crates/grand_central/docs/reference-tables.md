@@ -19,7 +19,7 @@ A *soft* filter is skipped when it would remove the last workers.
 <!-- filters: end -->
 
 By default, a decision lifts the overload veto when its filters left no worker and it runs them again.
-It also lifts the veto for a key that a plain hash ring keeps on its worker.
+While the binding steers, `session_key_keeps_overloaded_owner: true` can also lift the veto for a session key.
 [Overload](policy-spec.md#overload) and [a ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) have the rules.
 
 `has-capacity` and the bare `has-room` each read a yes or no that the gateway sets for the worker.
@@ -40,7 +40,7 @@ Every scorer has a `weight`: a number above zero, 1 by default.
 | `kv-pressure` | No worker: it sets the KV pressure limits that `prefix-affinity` and `warmup-slice` read. | `spread`, `ceiling` |
 | `warmup-slice` | Young workers and workers with a thin cache, for a share of the cache misses. | `secs`, `share`, `blocks`, `thin_ratio`, `divert_every`, `miss_share` |
 | `bucket` | At prefill, the worker whose range of prompt sizes includes the prompt; the stage gives each worker a range. | `abs_threshold`, `rel_threshold`, `adjust_interval_s` |
-| `consistent-hash` | The owner of the request's key on a hash ring, then the next workers on the ring. | `prefix_tokens`, `bounded_load.factor`, `bounded_load.abs_margin` |
+| `consistent-hash` | The owner of the request's key on a hash ring, then the next workers on the ring. | `prefix_tokens`, `bounded_load.factor`, `bounded_load.abs_margin`, `session_key_keeps_overloaded_owner` |
 | `resident-work` | The least resident work: the context tokens of a worker's running requests, plus `request_tokens` for each of its requests. | `request_tokens`, required |
 | `least-cost` | The workers within `margin` of the lowest weighted sum of the fields that `terms` names. | `terms`, `margin`, `unreported` |
 <!-- scorers: end -->
@@ -150,7 +150,7 @@ Grand Central refuses under these names of its own, which no built-in stage has:
 | `admission` | The hold that the request would wait in is full, or the request's queue holds as many requests as its `size` allows. |
 | `admission-limit` | The request is over a rate limit of its admission. |
 | `admission-closed` | The request would wait in a hold, but its host is shutting down. |
-| `admission-preempted` | A request of a queue that says `can_preempt` put the placed request out before its first data frame. `smg_policy_admission_preempted_total` counts it, and `smg_policy_sheds_total` does not. |
+| `admission-preempted` | A placed request was put out and not put back: behind its first byte, by its controller, or with no ticket filed. `smg_policy_admission_preempted_total` counts it, and `smg_policy_sheds_total` does not. |
 | `partners` | A prefill worker was picked, and no decode worker can [pair with it](prefill-decode-and-encode.md#how-a-pair-is-picked). |
 | `partnered` | In a pair, the workers that passed one side's filters have no partner left on the other side: no worker they can pair with. |
 | `prefill-gone` | The decode is [picked again after the prefill](prefill-decode-and-encode.md#pick-the-decode-after-the-prefill), and since the first pick its prefill worker left the worker list, its registration changed, or a new leader took over. |

@@ -616,7 +616,7 @@ pub(crate) fn member(entry: &Entry) -> Option<proto::WorkerEvent> {
             to,
             ..
         } => (*epoch, status_changed(*id, *from, *to)),
-        Written::Term | Written::Generation { .. } => return None,
+        Written::Term | Written::Generation { .. } | Written::RateLimits { .. } => return None,
     };
     Some(event(told, entry.at.seq, epoch, entry.at.term))
 }
@@ -629,7 +629,9 @@ pub(crate) fn replication(entry: &Entry) -> proto::ReplicationEvent {
     let event = match &entry.event {
         Written::Member { .. } | Written::Status { .. } => member(entry).map(Sent::Membership),
         Written::Term => Some(Sent::TermStart(proto::TermStart {})),
-        Written::Generation { generation } => Some(Sent::Generation(generation_told(*generation))),
+        Written::Generation { generation } | Written::RateLimits { generation, .. } => {
+            Some(Sent::Generation(generation_told(*generation)))
+        }
     };
     proto::ReplicationEvent { event }
 }

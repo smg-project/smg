@@ -113,6 +113,16 @@ Some facts about the file:
 - Once the gateway has taken the spec, one log line says `Grand Central decides in process, by the policy spec policy.yaml`.
 - Under `--enable-igw`, or a discovery flag that turns IGW mode on, the start prints no `Policy:` line.
 
+## Upgrade a saved ring
+
+Keep the saved `smg.policy/v1` file during a rolling upgrade.
+With the setting omitted, a lone plain `consistent-hash` under bare `best` still [keeps a session on its overloaded owner](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) while the binding steers.
+
+Upgrade every gateway and controller that reads the file before printing it again or adding `session_key_keeps_overloaded_owner`.
+Older builds reject either value.
+The `consistent_hashing` preset prints `true`.
+Set `false` to make a session follow `not-overloaded` like a client key.
+
 ## Check the file before a start
 
 Add `--check-policy-spec` to your start line, and the gateway checks the file without a start:
@@ -287,6 +297,7 @@ Some families are new with Grand Central:
 | `smg_policy_faults_total` | Panics that Grand Central held and counted. |
 | `smg_policy_admission_*` | What a spec's admissions count. |
 | `smg_policy_sheds_total` | Refusals that Grand Central answered, by reason and name. |
+| `smg_policy_placed_without_controller_total` | Requests a gateway under a controller placed by itself, by why. |
 | `smg_policy_spec_generation`, `smg_policy_spec_apply_total` | The number of the spec the gateway's own engine runs, and the specs it took or refused. |
 | `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by. The gateway states none of its own in this build: it reads its controller's count, and 0 with none. |
 

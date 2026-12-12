@@ -1931,11 +1931,11 @@ impl GrandCentral for Service {
     ) -> Result<Response<Self::ReplicateStream>, Status> {
         let standby = self.admit(Call::Replicate, &request)?.subject.clone();
         let term = self.leading(Instant::now())?;
+        let inbound = request.into_inner();
         self.shared
             .replication
-            .replicate(&self.shared.floors, term, &standby, request.into_inner())
+            .replicate(&self.shared.floors, term, &standby, inbound)
             .await
-            .map(Response::new)
     }
 }
 

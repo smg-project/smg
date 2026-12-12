@@ -39,6 +39,7 @@ fn told(log: &Log) -> Vec<(Position, String)> {
                 } => format!("{epoch} {id:?} {from:?} to {to:?} serving {models:?}"),
                 Event::Term => "term".to_owned(),
                 Event::Generation { generation } => format!("generation {generation}"),
+                Event::RateLimits { generation, limit } => format!("limit {limit} of {generation}"),
             };
             (entry.at, what)
         })
@@ -141,7 +142,10 @@ fn a_standby_fed_the_leaders_log_holds_each_rows_object() {
 fn a_standby_restored_from_the_snapshot_holds_each_rows_object() {
     let ((leader, _), follower, _) = pair();
     first(&leader);
-    assert_eq!(follower.restore(leader.checkpoint(), None), Ok(true));
+    assert_eq!(
+        follower.restore(leader.checkpoint(), None, Default::default()),
+        Ok(true)
+    );
     each_row_has_its_object(&follower, &leader);
 }
 
@@ -339,7 +343,10 @@ fn a_standby_restored_from_the_snapshot_continues_from_its_place() {
     // The standby held a row of its own, under no term.
     standby.upsert(facts("http://stale:8000", 1));
     let first = snapshot(&leader, at);
-    assert_eq!(follower.restore(staged(&first, at), None), Ok(true));
+    assert_eq!(
+        follower.restore(staged(&first, at), None, Default::default()),
+        Ok(true)
+    );
     assert_eq!(follower.place(), leader.1.head());
     assert_eq!(held_by(&follower), held(&leader.0));
     rest(&leader.0);
@@ -348,7 +355,10 @@ fn a_standby_restored_from_the_snapshot_continues_from_its_place() {
     // A snapshot of the term it followed before is a history it left:
     // refused, the store as it was.
     let place = follower.place();
-    assert_eq!(follower.restore(staged(&first, at), None), Ok(false));
+    assert_eq!(
+        follower.restore(staged(&first, at), None, Default::default()),
+        Ok(false)
+    );
     assert_eq!(follower.place(), place);
     assert_eq!(held_by(&follower), held(&leader.0));
 }
@@ -551,7 +561,7 @@ fn the_standbys_numbers() {
             .map(|_| {
                 let began = Instant::now();
                 assert_eq!(
-                    follower.restore(staged(&parts, at), None),
+                    follower.restore(staged(&parts, at), None, Default::default()),
                     Ok(true),
                     "a restore"
                 );
@@ -703,13 +713,13 @@ fn a_snapshot_restores_its_leaders_standing_generation_or_nothing() {
         }
         whole.expect("the last part")
     };
-    let (cut, stated) = stage();
+    let (cut, stated, _) = stage();
     assert_eq!(stated, told);
     // A document this replica does not read: nothing is restored.
     let mut unread = told.clone().expect("a held document");
     unread.document.as_mut().expect("a document").format = "toml".to_owned();
     let before = follower.place();
-    let refused = follower.restore(cut, Some(&unread));
+    let refused = follower.restore(cut, Some(&unread), Default::default());
     assert_eq!(
         refused.expect_err("no such form").path,
         "generation.document.format"
@@ -717,7 +727,10 @@ fn a_snapshot_restores_its_leaders_standing_generation_or_nothing() {
     assert_eq!(follower.place(), before);
     assert_eq!(following.generation(), 0);
     // The generation lands behind the restore, at no place of its own.
-    assert_eq!(follower.restore(stage().0, stated.as_ref()), Ok(true));
+    assert_eq!(
+        follower.restore(stage().0, stated.as_ref(), Default::default()),
+        Ok(true)
+    );
     assert_eq!(follower.place(), leader.1.head());
     assert_eq!(held_by(&follower), held(&leader.0));
     assert_eq!(
@@ -744,7 +757,7 @@ fn a_snapshot_of_one_part_hands_on_the_generation_its_part_states() {
     let mut parts = snapshot(&leader, at);
     assert_eq!(parts.len(), 1, "one part of rows");
     parts[0].snapshot.as_mut().expect("a part").generation = Some(Box::new(told.clone()));
-    let (_, stated) = Staged::default()
+    let (_, stated, _) = Staged::default()
         .take(&parts[0], at)
         .expect("the snapshot's one part")
         .expect("the last part");
@@ -760,7 +773,7 @@ fn a_snapshot_that_states_no_generation_hands_on_none() {
     first(&leader.0);
     let parts = snapshot(&leader, at);
     assert_eq!(parts.len(), 1, "one part of rows");
-    let (_, stated) = Staged::default()
+    let (_, stated, _) = Staged::default()
         .take(&parts[0], at)
         .expect("the snapshot's one part")
         .expect("the last part");
@@ -915,7 +928,7 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
     let revision = leader.0.row(row).expect("the row").revision;
     leader.0.set_status(row, WorkerStatus::Ready, revision);
     let cut = staged(&snapshot(&leader, at), at);
-    assert_eq!(follower.restore(cut, None), Ok(true));
+    assert_eq!(follower.restore(cut, None, Default::default()), Ok(true));
     assert_eq!(object(a).metadata().overload, start);
     let id = objects.registry().get_id_by_url(a);
     object(a).increment_load();
@@ -928,7 +941,10 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
     leader.0.upsert(facts(b, 1));
     let told = leading.standing_sent();
     let cut = staged(&snapshot(&leader, at), at);
-    assert_eq!(follower.restore(cut, told.as_ref()), Ok(true));
+    assert_eq!(
+        follower.restore(cut, told.as_ref(), Default::default()),
+        Ok(true)
+    );
     assert_eq!(object(a).metadata().overload, none);
     assert_eq!(object(b).metadata().overload, none);
     assert_eq!(objects.registry().get_id_by_url(a), id, "the same id");

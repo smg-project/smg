@@ -1367,6 +1367,11 @@ pub(crate) struct Following<'a> {
 }
 
 impl Following<'_> {
+    /// The policy a snapshot's counters must fit before any of its rows land.
+    pub(crate) fn spec<'a>(&'a self, standing: &'a AppliedSpec) -> &'a AppliedSpec {
+        self.change.as_ref().map_or(standing, |(next, _)| next)
+    }
+
     /// Applies it. `at` is the place of the leader's event, which the
     /// store's entry journals; none beside a restore, whose snapshot stands
     /// at one place for all it holds. An event that changes nothing

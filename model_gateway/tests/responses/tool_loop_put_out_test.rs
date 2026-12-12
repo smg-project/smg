@@ -86,7 +86,8 @@ async fn gateway() -> Gateway {
                 "queues": [
                     { "priority": 200, "size": 2, "timeout_ms": 60_000,
                       "can_preempt": true },
-                    { "priority": -1, "size": 2, "timeout_ms": 60_000 },
+                    { "priority": -1, "size": 2, "timeout_ms": 60_000,
+                      "preemptible": "before_first_byte" },
                 ],
             },
         } },

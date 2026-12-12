@@ -217,8 +217,8 @@ pub enum ReleaseReason {
     Expired,
     /// An immediate deregistration released the worker's leases.
     WorkerRemoved,
-    /// The placed request was evicted: an arrival whose queue may preempt took its room ahead
-    /// of the first byte of its answer. No release states it yet.
+    /// The placed request was evicted: an arrival whose queue may preempt took its room. No
+    /// release states it yet.
     Preempted,
 }
 

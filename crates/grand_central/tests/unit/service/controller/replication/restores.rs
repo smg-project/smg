@@ -145,13 +145,15 @@ fn a_leader_holds_four_restores_and_the_next_waits_for_one_to_end() {
     let source = leader.replication();
     let (term, at) = (leader.term, leader.at);
     let restore = |now| {
-        let admitted = source.restore(term, now).expect("the term is served");
+        let admitted = source
+            .restore(term, now, false)
+            .expect("the term is served");
         admitted.map(|(parts, _)| parts)
     };
     // A cut that is refused gives its room back: five refusals leave
     // the leader's four rooms free.
     for _ in 0..5 {
-        assert!(source.restore(term + 1, at).is_err());
+        assert!(source.restore(term + 1, at, false).is_err());
     }
     // Four restores under way, each at a head of its own: four by the
     // case's own count, the number the contract tells a standby.
@@ -163,7 +165,7 @@ fn a_leader_holds_four_restores_and_the_next_waits_for_one_to_end() {
     // One more waits, and the leader cuts nothing for it. A term that
     // is not served is refused there as its cut would be.
     assert!(restore(at).is_none());
-    assert!(source.restore(term + 1, at).is_err());
+    assert!(source.restore(term + 1, at, false).is_err());
     // A stream that ends inside its restore gives its room up,
     drop(held.pop());
     let mut fifth = restore(at).expect("room once a restore ended");
@@ -195,7 +197,7 @@ fn a_restore_that_waits_for_room_is_told_the_word_again_each_beat() {
     // Four restores under way: the leader holds as many as it may.
     let mut held = Vec::new();
     for _ in 0..4 {
-        held.push(source.restore(term, at).expect("the term is served"));
+        held.push(source.restore(term, at, false).expect("the term is served"));
     }
     assert!(held.iter().all(Option::is_some));
     // The fifth standby is told the word half a beat after its
@@ -236,7 +238,7 @@ fn a_room_with_no_cut_yet_is_held_through_a_sweep() {
     source.cuts.sweep(leader.at + STALLED + STALLED);
     assert_eq!(source.cuts.holds.lock().len(), RESTORES);
     let fifth = source
-        .restore(leader.term, leader.at)
+        .restore(leader.term, leader.at, false)
         .expect("the term is served");
     assert!(fifth.is_none(), "a restore beside four rooms waits");
 }
@@ -279,12 +281,16 @@ fn a_part_taken_renews_its_hold() {
     let cut = leader.replication().cut(leader.term).expect("a cut");
     let hold = Hold::of(cut, at);
     let taken = at + STALLED - BEAT;
-    assert!(hold.take(taken).is_some());
+    let mut part = proto::ReplicationSnapshot::default();
+    assert!(hold.take(taken, &mut part).is_some());
     // The bound counts from the part, not from the hold's start.
     assert!(hold.keeps(at + STALLED));
     assert!(hold.keeps(taken + STALLED - Duration::from_millis(1)));
     assert!(!hold.keeps(taken + STALLED));
-    assert!(hold.take(taken + STALLED).is_none(), "the cut was let go");
+    assert!(
+        hold.take(taken + STALLED, &mut part).is_none(),
+        "the cut was let go"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -294,7 +300,7 @@ async fn the_restores_clock_lets_a_stalled_cut_go_with_no_look() {
     let source = leader.replication();
     let now = tokio::time::Instant::now().into_std();
     let (mut parts, _) = source
-        .restore(leader.term, now)
+        .restore(leader.term, now, false)
         .expect("the term is served")
         .expect("room");
     let (stop, stopped) = watch::channel(false);

@@ -312,7 +312,7 @@ fn a_row_laid_in_place_tells_the_status_its_object_took() {
             Event::Status { id, from, to, .. } => {
                 Some(MembershipChange::StatusChanged { id, from, to })
             }
-            Event::Term | Event::Generation { .. } => None,
+            Event::Term | Event::Generation { .. } | Event::RateLimits { .. } => None,
         })
         .collect();
     assert_eq!(

@@ -83,8 +83,8 @@ pub struct MemoryStore {
     /// The world's write side: every world is built and published under it, so deciders see
     /// worlds in build order. Taken last: the workers lock, then health, then this.
     loads: Mutex<Loads>,
-    /// The lease files, one per decider, each behind its turn ([`turn`]).
     files: turn::Files,
+    notifier: OnceLock<turn::Notifier<Self, StoreSnapshot>>,
     /// The leading term's counter blocks, each block's file, and the tables
     /// kept for terms that led ([`blocks`]): how a lease id names its file.
     blocks: Blocks,
@@ -169,6 +169,7 @@ impl MemoryStore {
             health: Mutex::default(),
             loads: Mutex::new(Loads { writer }),
             files: turn::Files::one(leases),
+            notifier: OnceLock::new(),
             blocks: Blocks::default(),
             world,
             counted: OnceLock::new(),
@@ -3900,9 +3901,8 @@ impl MemoryStore {
     /// The store with one lease file per decision slot, for a caller that
     /// decides on `deciders` named threads ([`crate::engine::DecisionSlot`]):
     /// each slot issues into its own file under its own turn, and a lease's
-    /// events are notified under its file's decider's name. The files start
-    /// empty, under the store's term, and keep the store's engine notice and
-    /// fault count.
+    /// events are notified under its file's decider's name. The new files start empty
+    /// under the store's term. The store keeps its notifier and fault count.
     ///
     /// # Panics
     ///

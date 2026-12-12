@@ -27,6 +27,7 @@ use crate::{
     worker_host::tests::stand,
 };
 
+mod rate_limits;
 mod restores;
 mod synced_waits;
 mod wakes;
@@ -65,7 +66,7 @@ impl Hold {
     /// A hold of `cut` from `now`, with no room taken first: a case's own.
     fn of(cut: Arc<StoreCheckpoint>, now: Instant) -> Self {
         Self {
-            held: Mutex::new(Held::Cut(cut, now)),
+            held: Mutex::new(Held::Cut(cut, now, Pages::default())),
             freed: watch::Sender::default(),
         }
     }
@@ -200,6 +201,7 @@ impl Leader {
             next_look: self.at + BEAT,
             room: None,
             entries: Vec::new(),
+            rate_limit_copies: false,
             source: self.replication(),
             standby: STANDBY.to_owned(),
             restore: Restore::No,
@@ -747,7 +749,8 @@ fn a_batch_stops_at_its_bound_to_the_byte_and_holds_its_first_event_whatever_it_
     assert!(read.is_ok());
     let first = entries.first().expect("the take's event").at;
     let head = leader.log.head();
-    let (all, last) = fitting(first, head.seq, &entries, usize::MAX, None);
+    let (all, last) =
+        fitting(first, head.seq, &entries, usize::MAX, None, None).expect("no copies");
     assert_eq!((all.len(), last), (5, head));
     // What a batch of the first `count` events weighs on the wire.
     let weighs = |count: usize| {
@@ -766,14 +769,16 @@ fn a_batch_stops_at_its_bound_to_the_byte_and_holds_its_first_event_whatever_it_
         .encoded_len()
     };
     for count in 2..=5 {
-        let (fits, last) = fitting(first, head.seq, &entries, weighs(count), None);
+        let (fits, last) =
+            fitting(first, head.seq, &entries, weighs(count), None, None).expect("no copies");
         assert_eq!(fits.len(), count);
         assert_eq!(last.seq, first.seq + count as u64 - 1);
-        let (short, _) = fitting(first, head.seq, &entries, weighs(count) - 1, None);
+        let (short, _) =
+            fitting(first, head.seq, &entries, weighs(count) - 1, None, None).expect("no copies");
         assert_eq!(short.len(), count - 1, "one byte under {count} events");
     }
     // No bound is under the first event: a batch always moves the place.
-    let (alone, last) = fitting(first, head.seq, &entries, 0, None);
+    let (alone, last) = fitting(first, head.seq, &entries, 0, None, None).expect("no copies");
     assert_eq!((alone.len(), last), (1, first));
 }
 
@@ -1393,7 +1398,10 @@ fn a_status_entry_names_the_models_its_row_served_at_the_write() {
         .expect("the log holds its start");
     let statuses = entries.iter().filter_map(|entry| match &entry.event {
         Written::Status { to, models, .. } => Some((*to, models.to_vec())),
-        Written::Member { .. } | Written::Term | Written::Generation { .. } => None,
+        Written::Member { .. }
+        | Written::Term
+        | Written::Generation { .. }
+        | Written::RateLimits { .. } => None,
     });
     let (m, n) = ("m".to_owned(), "n".to_owned());
     let told = [

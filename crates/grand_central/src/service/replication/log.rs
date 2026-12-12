@@ -51,6 +51,13 @@ pub enum Event {
     /// A generation applied, by its number; told to no watch. The log holds the number, never the
     /// spec the generation runs from.
     Generation { generation: u64 },
+    /// One limit in the generation's list of active limits. Only the sender keeps its rows.
+    RateLimits {
+        /// The policy generation at the sample.
+        generation: u64,
+        /// Zero-based across admissions, in policy order.
+        limit: usize,
+    },
 }
 
 /// An event at its place in the history.
@@ -702,6 +709,37 @@ impl Log {
         }
     }
 
+    /// Publish a sample in one turn so no reader sees a head inside its baseline.
+    #[cfg(feature = "controller")]
+    pub(crate) fn publish_limits(
+        &self,
+        term: u64,
+        generation: u64,
+        limits: &[usize],
+    ) -> Option<u64> {
+        let mut ring = self.ring.lock();
+        self.leads_in(&ring, term).ok()?;
+        ring.adopting = None;
+        let first = ring.head.seq + 1;
+        for (&limit, seq) in limits.iter().zip(first..) {
+            self.append(
+                &mut ring,
+                Position { seq, term },
+                Event::RateLimits { generation, limit },
+            );
+        }
+        drop(ring);
+        self.tell();
+        Some(first)
+    }
+
+    /// A take between restoring the rows and installing the counters wins.
+    #[cfg(feature = "controller")]
+    pub(crate) fn restore_limits(&self, at: Position, install: impl FnOnce() -> bool) -> bool {
+        let ring = self.ring.lock();
+        !ring.leads && ring.head == at && install()
+    }
+
     /// A standby's application of the leader's event at `at`: while the returned guard stands, the
     /// applier's write that names that place ([`Journal::member`], [`Journal::status`]) is
     /// journaled there under the leader's term, so a position and its term name one history on
@@ -826,13 +864,32 @@ impl AdoptionGuard<'_> {
     /// store keeps no load row. The listener is told at its end, under no
     /// lock of the log.
     pub fn mark(&self) {
+        self.record(Event::Term, || true);
+    }
+
+    #[cfg(any(feature = "controller", test))]
+    pub(crate) fn rate_limits(
+        &self,
+        generation: u64,
+        limit: usize,
+        install: impl FnOnce() -> bool,
+    ) -> bool {
+        self.record(Event::RateLimits { generation, limit }, install)
+    }
+
+    fn record(&self, event: Event, install: impl FnOnce() -> bool) -> bool {
         let mut ring = self.log.ring.lock();
-        if let Some(at) = self.pending(&mut ring) {
-            self.log.follow(&mut ring, at);
-            self.log.append(&mut ring, at, Event::Term);
+        let Some(at) = self.pending(&mut ring) else {
+            return false;
+        };
+        if !install() {
+            return false;
         }
+        self.log.follow(&mut ring, at);
+        self.log.append(&mut ring, at, event);
         drop(ring);
         self.log.tell();
+        true
     }
 
     /// The place this guard asked for, taken from the log: none once a

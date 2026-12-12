@@ -1,4 +1,4 @@
-//! The cases of the three warnings a document gets at its start: for a
+//! These cases cover three warnings at the start of a document, for a
 //! hash ring that no request of its binding can key
 //! ([`InForce::warn_of_keyless_rings`]), for an estimate of a request's
 //! uncached tokens that its view reads at 256 block hashes or fewer
@@ -7,7 +7,8 @@
 //! ([`InForce::warn_of_pairs_behind_singles`]). The engine says each where
 //! it takes the document, and a document that is checked and not taken
 //! says none. The rule of the second has its rows beside the load limit
-//! that reads the estimate.
+//! that reads the estimate. The warning for a queue's `preemptible` that
+//! no higher queue acts on is tested in `hold::tests::put_out`.
 
 use std::{collections::BTreeMap, fmt};
 

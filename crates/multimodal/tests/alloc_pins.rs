@@ -1716,7 +1716,10 @@ impl Tokenizer for NoTokenizer {
 
 /// An image whose planned whole target or thumbnail holds more patches than a
 /// tile is refused before the patch reservation and the resize allocate
-/// anything large.
+/// anything large: on the float path, and on the one-pass wire path in each
+/// float dtype, which answers with the refusal before its pooled wire is
+/// taken. Each call is counted with nothing idle in the pool, so a take ahead
+/// of the refusal would be an allocation the count sees.
 #[test]
 fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
     let _window = window();
@@ -1732,14 +1735,33 @@ fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
         .vision_processor(&config, &PreProcessorConfig::default(), Modality::Image)
         .expect("the lfm2_vl processor");
     let narrow = DynamicImage::ImageRgb8(RgbImage::new(1, 10_000));
-    let (result, count) = counted(|| processor.preprocess(&[&narrow]).map(drop));
-    assert!(result.is_err());
-    assert_eq!(count.large, 0, "{count:?}");
     // Split in 1 x 10 tiles, with a thumbnail of 14,308 patches.
     let long = DynamicImage::ImageRgb8(RgbImage::new(2, 100_000));
-    let (result, count) = counted(|| processor.preprocess(&[&long]).map(drop));
-    assert!(result.is_err());
-    assert_eq!(count.large, 0, "{count:?}");
+    for image in [&narrow, &long] {
+        // Nothing idle in the byte pool or on the float shelf: a buffer another
+        // test left there would serve a take without an allocation to count.
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (result, count) = counted(|| processor.preprocess(&[image]).map(drop));
+        assert!(result.is_err());
+        assert_eq!(count.large, 0, "{count:?}");
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+            let (result, count) = counted(|| {
+                processor
+                    .preprocess_wire(&[image], dtype)
+                    .map(|answer| answer.map(drop))
+            });
+            assert!(
+                matches!(result, Some(Err(_))),
+                "{dtype}: the wire path answers with the refusal"
+            );
+            assert_eq!(count.large, 0, "{dtype}: {count:?}");
+        }
+    }
 }
 
 /// One image's planes are taken behind its resize, so the resize's own buffers (its

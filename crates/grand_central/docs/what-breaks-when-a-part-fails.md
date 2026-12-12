@@ -70,6 +70,10 @@ This table says what each section of this page means for such a gateway:
 - `smg_grand_central_decide_busy_total` counts the controller's `Busy` answers, and `smg_grand_central_decide_budget_outlasted_total` the decisions it dropped because too little time was left.
 - A controller that is down raises neither counter: its `/readiness` no longer answers 200.
 - On a gateway, `smg_worker_selection_total` counts a request that the controller placed under `policy="controller"`, and a request the gateway decided by itself under another name.
+- `smg_policy_placed_without_controller_total{reason}` counts each request the gateway placed by itself, by why.
+- Its `reason` is `no-session`, `late`, `busy`, `no-credit`, `in-flight` or `unsent` for an ask with no answer.
+- It is `past-deadline` or `no-target-held` for an answer the gateway gave up.
+- It is `not-asked` where the placing call asks no controller by its own rule; a route that never asks counts nothing.
 - No fixed fraction under `controller` is normal: a gateway never asks about a few kinds of request.
 - [A gateway that calls the service](service.md#a-gateway-that-calls-the-service) lists those kinds of request, route by route.
 - The choice of an encode worker, which turns an image or other media item into a model's input, never counts under `controller` either.
@@ -151,6 +155,8 @@ This table says what each section of this page means for such a gateway:
   [What to alert on](watch-it.md#what-to-alert-on) covers a standby that stays at 0.
 - [Run more than one controller](run-as-a-service.md#6-run-more-than-one-controller) has the setup.
 - Such a standby keeps the worker list and each worker's status: its list counts as proven at once, and a worker that a `RegisterWorker` call registered stays.
+- When both replicas support rate-limit copies, the standby keeps the spending it last received for each limit.
+  A charge or refund after that sample can be lost.
 - A standby that copied nothing takes over with no worker, as a restarted controller does.
 - Once a standby leads, it applies its own spec file: give every replica the same file, or the spec changes with the leader.
 - The leader keeps its requests in flight in memory, and no standby keeps a copy of them.
@@ -170,7 +176,7 @@ What a new leader does not keep:
 
 | What | What happens |
 |---|---|
-| Rate-limit counters | None is copied to a standby. Each starts full on a replica that has not led before. A replica that led before keeps its own counters from then, refilled since. |
+| Rate-limit spending without a matching copy | The limit starts full or keeps its earlier spending on that replica, with the usual refill. |
 | Circuit breakers | Each starts closed; a worker the old leader held back is tried again. |
 | Failed-probe counts | They start from nothing. |
 | Kept decision records | They can no longer be read. |

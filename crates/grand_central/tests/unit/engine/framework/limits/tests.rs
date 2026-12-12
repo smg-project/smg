@@ -13,6 +13,8 @@ mod estimated;
 mod follows;
 mod kinds;
 mod over_share;
+#[cfg(feature = "controller")]
+mod spending;
 mod trued;
 
 /// A second on the engine's clock.
