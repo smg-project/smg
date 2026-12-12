@@ -2082,22 +2082,35 @@ class RustLauncher:
             facts,
             listener_ports=listener_ports,
         )
-        server = getattr(servicer, self.server_class)(
-            bind_address=self.bind_address(args),
-            ipc_base_url=ipc_base_url,
-            handshake_address=handshake_address,
-            engine_count=engine_count,
-            tokenizer_dir=tokenizer_dir,
-            engine_startup_timeout_secs=knobs.startup_timeout_secs,
-            engine_startup_ceiling_secs=knobs.startup_ceiling_secs,
-            engine_silence_timeout_secs=knobs.silence_timeout_secs,
-            engine_prefill_tokens_per_sec=knobs.prefill_tokens_per_sec,
-            metrics_bind_address=metrics_bind_address,
-            warmup_nonce=warmup_nonce,
-            tls=tls,
-            **self.server_extras(args, tokenizer_dir),
-            **facts,
-        )
+        # The listener's TLS is named only when it is set. A binding from
+        # before the keyword then still builds a plain server, and one asked
+        # for TLS says it has none: a servicer meant for TLS is refused.
+        listener_tls = {} if tls is None else {"tls": tls}
+        try:
+            server = getattr(servicer, self.server_class)(
+                bind_address=self.bind_address(args),
+                ipc_base_url=ipc_base_url,
+                handshake_address=handshake_address,
+                engine_count=engine_count,
+                tokenizer_dir=tokenizer_dir,
+                engine_startup_timeout_secs=knobs.startup_timeout_secs,
+                engine_startup_ceiling_secs=knobs.startup_ceiling_secs,
+                engine_silence_timeout_secs=knobs.silence_timeout_secs,
+                engine_prefill_tokens_per_sec=knobs.prefill_tokens_per_sec,
+                metrics_bind_address=metrics_bind_address,
+                warmup_nonce=warmup_nonce,
+                **listener_tls,
+                **self.server_extras(args, tokenizer_dir),
+                **facts,
+            )
+        except TypeError as error:
+            if tls is None or "unexpected keyword argument 'tls'" not in str(error):
+                raise
+            raise ServicerConfigError(
+                f"{TLS_CERT_PATH_ENV} is set, and the installed smg package's "
+                f"{self.server_class} takes no TLS: it is from before the servicer's TLS. "
+                "Install the smg release this package came with"
+            ) from error
         supervision: dict[str, Any] = {}
         if plan is not None:
             # Readiness is held from the first probe: the health flips to

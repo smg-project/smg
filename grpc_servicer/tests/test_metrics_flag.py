@@ -334,9 +334,73 @@ def test_serve_passes_the_listeners_tls_and_plans_no_warmup_under_it(
         assert launcher.planned == 0
         assert caplog.text.count(said) == 1
     else:
-        assert created["tls"] is None
+        assert "tls" not in created, "a plain listener names no TLS to the binding"
         assert launcher.planned == 1
         assert said not in caplog.text
+
+
+@pytest.mark.parametrize("under_tls", [False, True], ids=["plain", "tls"])
+def test_serve_with_a_binding_from_before_the_tls_keyword(monkeypatch, tmp_path, under_tls):
+    """A binding from before the ``tls`` keyword still builds a plain server.
+    Asked for TLS it has none to give, and the launch is refused by name: a
+    servicer meant for TLS does not come up plain."""
+    built: list = []
+
+    class OlderServer:
+        """The keywords the launcher passed before the listener's TLS, and
+        no other."""
+
+        def __init__(
+            self,
+            *,
+            bind_address,
+            ipc_base_url,
+            handshake_address,
+            engine_count,
+            tokenizer_dir,
+            engine_startup_timeout_secs,
+            engine_startup_ceiling_secs,
+            engine_silence_timeout_secs,
+            engine_prefill_tokens_per_sec,
+            metrics_bind_address,
+            warmup_nonce,
+            data_parallel_size,
+            kv_events_endpoint,
+            model_path,
+        ):
+            built.append(bind_address)
+            self.address = bind_address
+            self.metrics_address = metrics_bind_address
+
+        def stop(self, timeout_secs=5.0):
+            pass
+
+    for name in rust_lifecycle.TLS_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    if under_tls:
+        monkeypatch.setenv("SMG_SERVICER_TLS_CERT_PATH", "/tls/chain.pem")
+        monkeypatch.setenv("SMG_SERVICER_TLS_KEY_PATH", "/tls/key.pem")
+        monkeypatch.setenv("SMG_SERVICER_TLS_CA_CERT_PATHS", "/tls/roots.pem")
+        monkeypatch.setenv(
+            "SMG_SERVICER_TLS_CALLERS", "spiffe://example/router=/pkg.Engine/Generate"
+        )
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    _install(monkeypatch, "smg")
+    _install(
+        monkeypatch,
+        "smg.servicer",
+        TestGrpcServer=OlderServer,
+        init_servicer_tracing=lambda level=None: None,
+    )
+    args = SimpleNamespace(host="127.0.0.1", port=50051)
+    if under_tls:
+        with pytest.raises(rust_lifecycle.ServicerConfigError, match="takes no TLS"):
+            asyncio.run(_Launcher().serve(args))
+        assert not built
+    else:
+        with pytest.raises(RuntimeError, match="the launch is where this test stops"):
+            asyncio.run(_Launcher().serve(args))
+        assert built == ["127.0.0.1:50051"]
 
 
 def test_serve_refuses_a_part_of_the_listeners_tls_before_the_server_is_built(
