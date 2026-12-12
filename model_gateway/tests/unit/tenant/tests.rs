@@ -16,7 +16,8 @@ fn non_canonical_forms_rejected() {
     // Empty id after a valid prefix.
     assert!(!is_canonical_serving_tenant_key("auth:"));
     assert!(!is_canonical_serving_tenant_key("header:"));
-    // Padded id -- the header value is always trimmed first.
+    assert!(!is_canonical_serving_tenant_key("auth: team-red"));
+    assert!(!is_canonical_serving_tenant_key("auth:team-red "));
     assert!(!is_canonical_serving_tenant_key("header: team-red"));
     assert!(!is_canonical_serving_tenant_key("header:team-red "));
     // Outside to_str()'s alphabet.
@@ -63,9 +64,10 @@ fn a_key_past_the_stack_buffer_keeps_its_form() {
     let long = "x".repeat(300);
     let key = TenantIdentity::Header(Arc::from(long.as_str())).into_key();
     assert_eq!(key.as_str(), format!("header:{long}"));
-    assert!(is_canonical_serving_tenant_key(key.as_str()));
+    assert!(!is_canonical_serving_tenant_key(key.as_str()));
     let short = TenantIdentity::Header(Arc::from("team-red")).into_key();
     assert_eq!(short.as_str(), "header:team-red");
+    assert!(is_canonical_serving_tenant_key(short.as_str()));
 }
 
 /// An IPv4 caller's key, laid out by hand, reads as the formatted address:
