@@ -666,7 +666,8 @@ mod tests {
         assert!(keyed.engine_connection_if_initialized().is_none());
         assert!(keyed.inherit_shared_state_from(&plain));
         assert!(keyed.engine_connection_if_initialized().is_none());
-        assert!(keyed.engine_connection().await.is_err());
+        let error = keyed.engine_connection().await.err().expect("refused");
+        assert!(error.to_string().contains("authenticated TLS"), "{error}");
         assert_eq!(connector.connects(), 0);
     }
 

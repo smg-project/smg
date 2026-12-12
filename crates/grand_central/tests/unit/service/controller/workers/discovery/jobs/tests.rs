@@ -187,7 +187,8 @@ async fn a_replica_with_a_key_refuses_an_existing_plain_grpc_worker() {
         .expect("the worker row");
     let worker = objects.registry().get_by_url(&url).expect("a worker");
     assert_eq!(worker.api_key().map(String::as_str), Some(WORKER_KEY));
-    assert!(worker.engine_connection().await.is_err());
+    let error = worker.engine_connection().await.err().expect("refused");
+    assert!(error.to_string().contains("authenticated TLS"), "{error}");
     assert!(worker.engine_connector().is_none());
 }
 
@@ -244,27 +245,23 @@ async fn a_keyed_grpc_probe_refuses_plaintext_even_when_the_engine_answers() {
     assert!(!error.contains(WORKER_KEY));
     let bare = url.trim_start_matches("grpc://");
     let error = keyed_probe(jobs, bare).await.expect_err("plaintext");
+    assert!(error.contains("answers gRPC"), "{error}");
+    assert!(error.contains("authenticated TLS"), "{error}");
     assert!(!error.contains(WORKER_KEY));
 }
 
 #[tokio::test]
-async fn the_first_http_probe_sends_a_key_only_to_an_explicit_http_worker() {
+async fn the_first_http_probe_sends_the_key_to_an_http_worker_at_a_bare_address_too() {
     use std::sync::mpsc;
 
     use axum::{http::HeaderMap, Router};
 
     let (_store, jobs) = host(true, ENDED_RUN_KEPT);
-    for (scheme, grpc) in [("", true), ("", false), ("http://", false)] {
+    for scheme in ["", "http://"] {
         let (sent, received) = mpsc::channel();
         let app = Router::new().fallback(move |headers: HeaderMap| {
             let _ = sent.send(headers.contains_key("authorization"));
-            async move {
-                if grpc {
-                    [("grpc-status", "12")]
-                } else {
-                    [("content-type", "text/plain")]
-                }
-            }
+            async move { [("content-type", "text/plain")] }
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
         let address = listener.local_addr().expect("the address");
@@ -273,15 +270,13 @@ async fn the_first_http_probe_sends_a_key_only_to_an_explicit_http_worker() {
             axum::serve(listener, app).await.expect("the probe server");
         });
         let result = keyed_probe(Arc::clone(&jobs), &format!("{scheme}{address}")).await;
-        if grpc {
-            let error = result.expect_err("a gRPC answer");
-            assert!(!error.contains(WORKER_KEY));
-        } else {
-            assert_eq!(result, Ok(ConnectionMode::Http));
-        }
-        let expected = !scheme.is_empty();
-        assert_eq!(received.try_recv(), Ok(expected));
-        assert!(received.try_iter().all(|key| key == expected));
+        assert_eq!(result, Ok(ConnectionMode::Http), "{scheme}");
+        let keys: Vec<bool> = received.try_iter().collect();
+        assert_eq!(
+            keys.last(),
+            Some(&true),
+            "{scheme}: the HTTP probe carries the key"
+        );
     }
 }
 

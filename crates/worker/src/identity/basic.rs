@@ -2243,6 +2243,12 @@ impl Worker for BasicWorker {
         match self.metadata.spec.connection_mode {
             ConnectionMode::Http => Ok(None),
             ConnectionMode::Grpc => {
+                if let Err(reason) = self.metadata.spec.check_key() {
+                    return Err(WorkerError::ConnectionFailed {
+                        url: self.metadata.spec.url.clone(),
+                        reason: reason.to_owned(),
+                    });
+                }
                 let stale_err = || WorkerError::ConnectionFailed {
                     url: self.metadata.spec.url.clone(),
                     reason: STALE_POOL_TLS_POLICY.to_string(),

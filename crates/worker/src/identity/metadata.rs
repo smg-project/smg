@@ -123,6 +123,10 @@ impl DecodingLabels {
     }
 }
 
+/// Why a keyed gRPC worker is refused.
+pub const KEYED_GRPC_NEEDS_TLS: &str =
+    "a gRPC worker with an API key requires authenticated TLS. The worker channel supports only plaintext.";
+
 /// A gRPC dial can use an HTTP URI. Check both the address and the worker's transport.
 pub fn check_worker_key(
     url: &str,
@@ -136,9 +140,7 @@ pub fn check_worker_key(
                 Some((Scheme::Grpc | Scheme::Grpcs, _))
             ))
     {
-        return Err(
-            "a gRPC worker with an API key requires authenticated TLS. The worker channel supports only plaintext.",
-        );
+        return Err(KEYED_GRPC_NEEDS_TLS);
     }
     Ok(())
 }

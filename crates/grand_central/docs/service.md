@@ -339,7 +339,7 @@ The stock image holds neither command, so the provider cannot start there: run i
   A key flag with no provider is refused.
 
 - The controller sends the key on registration reads, health probes and load polls for discovered HTTP workers.
-  Registration probes `/health` without the key at a bare address.
+  With a key, a bare address is probed over gRPC first, without the key, and refused if gRPC answers.
   Use an explicit `https://` URL to protect the key in transit.
 
 - The controller and gateway refuse gRPC workers with an API key because the worker channel lacks authenticated TLS.
@@ -422,7 +422,7 @@ The stock image holds neither command, so the provider cannot start there: run i
   It probes HTTP/2 by prior knowledge beside HTTP/1.1, and the worker's row states what answered.
   No flag turns that probe off.
 
-- At a bare address the controller probes HTTP/1.1 and, only without a worker key, gRPC.
+- At a bare address the controller probes HTTP/1.1 and gRPC.
   It skips HTTP/2 because a gRPC server can answer that probe with a success status.
 
 - A registration's own reads of a worker follow the version its probe found.

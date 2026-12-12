@@ -855,6 +855,7 @@ impl WorkerService {
         let url = existing.url().to_string();
         let shown_url = existing.redacted_url();
         validate_spec(&config)?;
+        self.check_key_for(&url, config.api_key.is_some())?;
         Self::require_provider_router(&config)?;
 
         // A data-parallel engine registers as one worker per rank, each
@@ -1103,6 +1104,22 @@ impl WorkerService {
         Ok(DeleteWorkerResult { worker_id, url })
     }
 
+    /// A key is checked against the transport of every worker a write replaces, each rank of a
+    /// data-parallel group included.
+    fn check_key_for(&self, url: &str, has_key: bool) -> Result<(), WorkerServiceError> {
+        if !has_key {
+            return Ok(());
+        }
+        let workers = find_workers_by_url(&self.worker_registry, url);
+        check_worker_key(url, None, true)
+            .and_then(|()| {
+                workers.iter().try_for_each(|worker| {
+                    check_worker_key(worker.url(), Some(*worker.connection_mode()), true)
+                })
+            })
+            .map_err(|why| bad_request(why.to_owned()))
+    }
+
     /// Update a worker by ID (submits async job)
     pub async fn update_worker(
         &self,
@@ -1125,9 +1142,7 @@ impl WorkerService {
             refuse_discovery_owned(worker.as_ref())?;
         }
         validate_update(&update)?;
-        let mode = worker.as_ref().map(|worker| *worker.connection_mode());
-        check_worker_key(&url, mode, update.api_key.is_some())
-            .map_err(|why| bad_request(why.to_owned()))?;
+        self.check_key_for(&url, update.api_key.is_some())?;
         if let (Some(labels), Some(worker)) = (&update.labels, &worker) {
             validate_merged_labels(&worker.metadata().spec.labels, labels)?;
         }

@@ -1302,7 +1302,7 @@ async fn a_probe_delay_past_the_schedules_bound_is_refused_on_post_put_and_patch
 }
 
 #[tokio::test]
-async fn a_keyed_grpc_worker_requires_tls_on_post_put_and_patch() {
+async fn a_keyed_grpc_worker_requires_tls_on_post_put_and_patch_whatever_the_body_states() {
     use openai_protocol::worker::ConnectionMode;
 
     let registry = Arc::new(WorkerRegistry::new());
@@ -1315,6 +1315,15 @@ async fn a_keyed_grpc_worker_requires_tls_on_post_put_and_patch() {
         .build();
     registry.register(Arc::new(scheduler)).expect("scheduler");
     let scheduler_id = registry.reserve_id_for_url(dial_url);
+    let group_url = "http://group:50051";
+    for rank in 0..2 {
+        let worker = BasicWorkerBuilder::new(group_url)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .build();
+        registry.register(Arc::new(worker)).expect("a rank");
+    }
+    let group_id = registry.reserve_id_for_url(group_url);
     let service = make_service(registry);
     let keyed = |url: &str| {
         let mut spec = worker_spec(url);
@@ -1345,6 +1354,14 @@ async fn a_keyed_grpc_worker_requires_tls_on_post_put_and_patch() {
             .update_worker(scheduler_id.as_str(), patch())
             .await
             .expect_err("PATCH with a gRPC dial URL"),
+        service
+            .replace_worker(scheduler_id.as_str(), keyed(dial_url))
+            .await
+            .expect_err("PUT that omits the mode of a gRPC worker"),
+        service
+            .update_worker(group_id.as_str(), patch())
+            .await
+            .expect_err("PATCH of a gRPC data-parallel group"),
     ] {
         assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{error}");
         assert!(error.to_string().contains("authenticated TLS"), "{error}");

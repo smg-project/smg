@@ -9,12 +9,7 @@ use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smg_worker::identity::url_door::listed_worker_url_refusal;
 use smg_worker::{
-    identity::{
-        basic::ConnectionMode,
-        endpoint::{grpc_registration_url, Endpoint},
-        metadata::check_worker_key,
-        url_door::worker_url_refusal,
-    },
+    identity::{basic::ConnectionMode, endpoint::Endpoint, url_door::worker_url_refusal},
     load::monitor::LEAST_POLL_INTERVAL,
 };
 use tokio::sync::Semaphore;
@@ -249,8 +244,9 @@ fn require_at_least_one<T: Copy + Into<f64> + std::fmt::Display>(
 /// Validate a single worker URL: non-empty, an allowed scheme, a parseable
 /// host, and one address to both of its readers (`read_two_ways`: the URL
 /// library a client dials by and the gateway's own type every line names
-/// by), as written and in the form routes are joined to. Shared by the
-/// startup config and the worker-management API so both reject schemeless or
+/// by), as written and in the form routes are joined to. Shared by
+/// `ConfigValidator::validate_urls` (startup
+/// config) and the worker-management API so both reject schemeless or
 /// unparsable URLs identically. Rejecting at the API boundary prevents
 /// the orphaned `url_to_id` reservation from #1533: the AddWorker
 /// workflow rewrites schemeless input via `normalize_url`, so a
@@ -440,7 +436,7 @@ impl ConfigValidator {
     /// The shapes of the routing part: the mode, the bounds, the policy, the
     /// routing-key headers and the cache boundaries. A start's first checks.
     fn validate_routing_shapes(config: &RouterConfig) -> ConfigResult<()> {
-        Self::validate_mode(config)?;
+        Self::validate_mode(&config.mode)?;
         if config.is_sglang_epd()
             && (config.enable_igw
                 || config.connection_mode != ConnectionMode::Grpc
@@ -1119,29 +1115,17 @@ impl ConfigValidator {
         Ok(())
     }
 
-    fn validate_mode(config: &RouterConfig) -> ConfigResult<()> {
-        let validate = |url: &str| -> ConfigResult<()> {
-            validate_worker_url(url)?;
-            if config.api_key.is_some() {
-                let registered = config.is_sglang_epd().then(|| grpc_registration_url(url));
-                check_worker_key(registered.as_deref().unwrap_or(url), None, true).map_err(
-                    |reason| {
-                        ConfigError::invalid_value(
-                            "worker_url",
-                            Endpoint::redacted_str(url),
-                            reason,
-                        )
-                    },
-                )?;
-            }
-            Ok(())
-        };
-        match &config.mode {
+    fn validate_mode(mode: &RoutingMode) -> ConfigResult<()> {
+        match mode {
+            // Allow empty URLs to support dynamic worker addition
+            // URLs will be validated if provided
             RoutingMode::Regular { worker_urls }
             | RoutingMode::OpenAI { worker_urls }
             | RoutingMode::Anthropic { worker_urls }
             | RoutingMode::Gemini { worker_urls } => {
-                worker_urls.iter().try_for_each(|url| validate(url))?;
+                if !worker_urls.is_empty() {
+                    Self::validate_urls(worker_urls)?;
+                }
             }
             RoutingMode::PrefillDecode {
                 prefill_urls,
@@ -1149,8 +1133,12 @@ impl ConfigValidator {
                 prefill_policy,
                 decode_policy,
             } => {
-                prefill_urls.iter().try_for_each(|(url, _)| validate(url))?;
-                decode_urls.iter().try_for_each(|url| validate(url))?;
+                // Allow empty URLs even without service discovery to support dynamic worker addition
+                // URLs will be validated if provided
+                Self::validate_url_port_urls(prefill_urls)?;
+                if !decode_urls.is_empty() {
+                    Self::validate_urls(decode_urls)?;
+                }
                 Self::validate_bootstrap_ports(prefill_urls)?;
 
                 if let Some(p_policy) = prefill_policy {
@@ -1169,10 +1157,12 @@ impl ConfigValidator {
                 decode_policy,
             } => {
                 for urls in [encode_urls, prefill_urls] {
-                    urls.iter().try_for_each(|(url, _)| validate(url))?;
+                    Self::validate_url_port_urls(urls)?;
                     Self::validate_bootstrap_ports(urls)?;
                 }
-                decode_urls.iter().try_for_each(|url| validate(url))?;
+                if !decode_urls.is_empty() {
+                    Self::validate_urls(decode_urls)?;
+                }
                 if let Some(policy) = encode_policy {
                     Self::validate_policy(policy)?;
                     validate_encode_policy(policy)?;
@@ -1186,6 +1176,11 @@ impl ConfigValidator {
             }
         }
         Ok(())
+    }
+
+    fn validate_url_port_urls(urls: &[(String, Option<u16>)]) -> ConfigResult<()> {
+        urls.iter()
+            .try_for_each(|(url, _)| validate_worker_url(url))
     }
 
     fn validate_bootstrap_ports(urls: &[(String, Option<u16>)]) -> ConfigResult<()> {
@@ -2306,6 +2301,13 @@ impl ConfigValidator {
         // does not know. A policy that compares two workers picks the one
         // it has where there is one.
         Self::validate_mtls(config)
+    }
+
+    fn validate_urls(urls: &[String]) -> ConfigResult<()> {
+        for url in urls {
+            validate_worker_url(url)?;
+        }
+        Ok(())
     }
 }
 

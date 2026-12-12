@@ -2289,6 +2289,14 @@ impl RouterConfig {
             .and_then(|s| s.client_key_path.as_deref())
     }
 
+    /// The gateway's own key, handed to a worker it starts with or discovers. A gRPC worker is
+    /// handed none: a key is sent to a gRPC worker only over authenticated TLS.
+    pub fn worker_key_for(&self, url: &str) -> Option<String> {
+        let grpc = self.connection_mode == ConnectionMode::Grpc
+            || ConnectionMode::from_url(url) == Some(ConnectionMode::Grpc);
+        self.api_key.clone().filter(|_| !grpc)
+    }
+
     /// SGLang's explicit EPD routing mode selects the managed protocol, without a second switch.
     pub fn is_sglang_epd(&self) -> bool {
         matches!(self.mode, RoutingMode::EncodePrefillDecode { .. })

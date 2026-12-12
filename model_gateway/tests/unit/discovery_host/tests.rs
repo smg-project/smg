@@ -54,6 +54,27 @@ fn the_context_stamps_its_credential_and_the_discovered_budget() {
     assert_eq!(spec.max_connection_attempts, 40);
 }
 
+#[test]
+fn the_context_hands_its_key_to_no_grpc_worker() {
+    let grpc = RouterConfig::builder()
+        .api_key("router-key")
+        .grpc_connection()
+        .build_unchecked();
+    let http = RouterConfig::builder()
+        .api_key("router-key")
+        .build_unchecked();
+    for (router_config, url) in [
+        (http, "grpc://10.0.0.1:50051"),
+        (grpc.clone(), "10.0.0.1:50051"),
+        (grpc, "http://10.0.0.1:50051"),
+    ] {
+        let context = app_context_for_tests(router_config, Arc::new(WorkerRegistry::new()));
+        let mut spec = WorkerSpec::new(url);
+        context.stamp(&mut spec);
+        assert_eq!(spec.api_key, None, "{url}");
+    }
+}
+
 /// The context answers a worker's origin as the registry holds it: `Local`
 /// for a worker this node registered, `Mesh` for one a peer published, and
 /// nothing for an id it does not hold. A peer's discovered worker carries the
