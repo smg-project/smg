@@ -90,6 +90,20 @@ impl HunyuanVlProcessor {
                  be positive"
             ));
         }
+        // One patch's features, in the widest element a path writes, fit
+        // `usize`: a size the paths compute can then overflow only through
+        // its patch count, which each path checks.
+        let patch_bytes = 3_usize
+            .checked_mul(temporal)
+            .and_then(|values| values.checked_mul(patch))
+            .and_then(|values| values.checked_mul(patch))
+            .and_then(|values| values.checked_mul(size_of::<f32>()));
+        if patch_bytes.is_none() {
+            return Err(format!(
+                "patch_size {patch} and temporal_patch_size {temporal} give a patch whose bytes \
+                 overflow usize"
+            ));
+        }
         let min_pixels = config
             .min_pixels
             .or_else(|| config.get_shortest_edge())
@@ -365,14 +379,18 @@ impl VisionPreProcessor for HunyuanVlProcessor {
         let grids = self.grids(images)?;
         let patches: usize = grids.iter().map(|(rows, columns)| rows * columns).sum();
         let features = 3 * self.temporal * self.patch * self.patch;
+        let refused = |reason: String| {
+            TransformError::ReserveRefused(format!(
+                "cannot reserve {patches} hunyuan_vl patches: {reason}"
+            ))
+        };
+        let len = patches
+            .checked_mul(features)
+            .ok_or_else(|| refused("their size overflows usize".to_string()))?;
         let mut values = Vec::new();
         values
-            .try_reserve_exact(patches * features)
-            .map_err(|error| {
-                TransformError::ReserveRefused(format!(
-                    "cannot reserve {patches} hunyuan_vl patches: {error}"
-                ))
-            })?;
+            .try_reserve_exact(len)
+            .map_err(|error| refused(error.to_string()))?;
         let table = self.norm.table_f32();
         for (&image, &grid) in images.iter().zip(&grids) {
             let source = self.patch_pixels(image, grid);
@@ -780,20 +798,32 @@ mod tests {
             .is_none());
     }
 
-    /// A temporal patch whose features fit `usize` and whose bytes do not is
-    /// refused before a buffer is taken, in every dtype the wire is written
-    /// in: a wrapped size would take a buffer too short for the patches.
+    /// A config whose patch, in the widest element, has more bytes than
+    /// `usize` holds is refused when the processor is made. The largest
+    /// temporal patch that is accepted then has every path refuse the four
+    /// patches of an image: their size overflows, and a wrapped size would
+    /// take a buffer too short for the patches written.
     #[test]
-    fn the_one_pass_wire_refuses_patches_whose_bytes_overflow() {
-        // 3 x temporal x 16 x 16 features fit `usize`; two bytes each do not.
-        let temporal = usize::MAX / (3 * 16 * 16 * 2) + 1;
-        let processor = HunyuanVlProcessor::from_config(&PreProcessorConfig {
+    fn sizes_that_overflow_are_refused_on_every_path() {
+        let config = |temporal| PreProcessorConfig {
             do_resize: Some(false),
             temporal_patch_size: Some(temporal),
             ..Default::default()
-        })
-        .unwrap();
+        };
+        // 3 x temporal x 16 x 16 features of four bytes each.
+        let most = usize::MAX / (3 * 16 * 16 * size_of::<f32>());
+        assert!(HunyuanVlProcessor::from_config(&config(most + 1)).is_err());
+        // Features that fit `usize` and two bytes each that do not.
+        assert!(
+            HunyuanVlProcessor::from_config(&config(usize::MAX / (3 * 16 * 16 * 2) + 1)).is_err()
+        );
+
+        let processor = HunyuanVlProcessor::from_config(&config(most)).unwrap();
         let image = DynamicImage::ImageRgb8(seeded(32, 32, 11));
+        assert!(matches!(
+            processor.preprocess(&[&image]),
+            Err(TransformError::ReserveRefused(_))
+        ));
         for dtype in [
             EncoderDtype::BFloat16,
             EncoderDtype::Float16,
