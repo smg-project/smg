@@ -145,9 +145,7 @@ impl LeastLoad {
 
     /// A reporting candidate's dispatch credit as token-work: the since-report
     /// tokens plus the host's in-flight requests no report or credit accounts
-    /// for, at the mean prefill. When `include_transfers` is set (decode
-    /// active-KV pricing), fresh KV-holding transfer-queue requests are counted
-    /// as already reflected in `active_kv_tokens` so they are not billed twice.
+    /// for, at the mean prefill.
     #[inline(always)]
     fn credit_work(
         &self,
@@ -155,14 +153,8 @@ impl LeastLoad {
         in_flight: u32,
         credit_tokens: u64,
         credit_requests: u64,
-        include_transfers: bool,
     ) -> f32 {
-        let transfers = if include_transfers {
-            u64::from(report.decode_transfer_reqs)
-        } else {
-            0
-        };
-        let reported = u64::from(report.running) + u64::from(report.queued) + transfers;
+        let reported = u64::from(report.running) + u64::from(report.queued);
         let unaccounted = u64::from(in_flight).saturating_sub(reported + credit_requests);
         unaccounted as f32 * self.mean_prefill_tokens as f32 + credit_tokens as f32
     }
@@ -193,8 +185,7 @@ impl LeastLoad {
         };
         let mut running = r.running as f32 * mean;
         if active_kv {
-            let floor = r.running.saturating_add(r.decode_transfer_reqs) as f32 * mean;
-            running = floor.max(r.active_kv_tokens as f32);
+            running = running.max(r.active_kv_tokens as f32);
         }
         queued + running + credit_work
     }
@@ -384,7 +375,6 @@ impl LeastLoad {
                                 facts.in_flight(c),
                                 tokens,
                                 u64::from(sent.requests),
-                                active_kv,
                             );
                             let owed = self.owed_work(report, work, active_kv);
                             self.wait_of(report, owed, self.decode_drain_rate(report))
@@ -396,7 +386,6 @@ impl LeastLoad {
                             facts.in_flight(c),
                             tokens,
                             u64::from(sent.requests),
-                            false,
                         );
                         let owed = self.owed_work(report, work, false);
                         if report.live_rate > 0 {

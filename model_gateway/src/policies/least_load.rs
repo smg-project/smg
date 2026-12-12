@@ -373,9 +373,6 @@ struct ReportFacts {
     running_estimated_tokens: f64,
     /// Running plus waiting requests: what the report says the worker holds.
     reported_requests: u64,
-    /// Fresh KV-holding PD decode transfer-queue requests for reconciliation
-    /// when decode active-KV pricing is active.
-    decode_transfer_requests: u64,
     /// Verified DP scheduler count (`>= 1`) scaling decode drain rate.
     decode_dp_ranks: u32,
     /// Shared SGLang attention-DP group divisor (`>= 1`) dividing decode drain
@@ -541,7 +538,7 @@ impl LeastLoadPolicy {
     ) -> Candidate {
         let url = worker.url();
         let report = snapshot.and_then(|snapshot| snapshot.report(url));
-        let sampled_at = report.map(|(load, sampled_at)| load.credit_sampled_at(sampled_at));
+        let sampled_at = report.map(|(_, sampled_at)| sampled_at);
         let (since_poll_tokens, since_poll_requests, release) = read_credit(url, sampled_at);
         Candidate {
             idx,
@@ -601,11 +598,6 @@ impl LeastLoadPolicy {
             verified_schedulers
                 .and_then(|_| load.sum_active_kv_tokens().map(|tokens| tokens as f64))
         };
-        let decode_transfer_requests = if active_kv_tokens.is_some() {
-            load.fresh_decode_transfer_reqs()
-        } else {
-            0
-        };
         let decode_dp_ranks = verified_schedulers.unwrap_or(1).max(1);
         let decode_attn_dp_width = if is_decode {
             worker
@@ -620,7 +612,6 @@ impl LeastLoadPolicy {
             running_estimated_tokens: self.running_estimated_tokens(load),
             reported_requests: u64::try_from(load.total_running_reqs() + load.total_waiting_reqs())
                 .unwrap_or(0),
-            decode_transfer_requests,
             decode_dp_ranks,
             decode_attn_dp_width,
             kv_pressure: load.effective_kv_pressure(),
@@ -696,13 +687,11 @@ impl LeastLoadPolicy {
         } = *inputs;
         match candidate.report {
             Some(report) => {
-                let reported_requests =
-                    Self::reconciled_reported_requests(worker, &report, decode_uses_active_kv);
                 let queued_tokens = report.queued_tokens
-                    + self.running_tokens(worker, &report, decode_uses_active_kv)
+                    + Self::running_tokens(worker, &report, decode_uses_active_kv)
                     + Self::unaccounted_requests(
                         worker,
-                        reported_requests,
+                        report.reported_requests,
                         candidate.since_poll_requests,
                     ) as f64
                         * self.mean_prefill_tokens as f64;
@@ -979,38 +968,16 @@ impl LeastLoadPolicy {
     /// to `running * mean_prefill_tokens` on poll release. Other roles and
     /// mixed ratio-only decode pools keep `running * mean_prefill_tokens`.
     fn running_tokens(
-        &self,
         worker: &Arc<dyn Worker>,
         report: &ReportFacts,
         decode_uses_active_kv: bool,
     ) -> f64 {
         if decode_uses_active_kv && worker.worker_type() == &WorkerType::Decode {
             if let Some(active_kv) = report.active_kv_tokens {
-                let floor = report.running_estimated_tokens
-                    + report.decode_transfer_requests as f64 * self.mean_prefill_tokens as f64;
-                return active_kv.max(floor);
+                return active_kv.max(report.running_estimated_tokens);
             }
         }
         report.running_estimated_tokens
-    }
-
-    /// Reported request count reconciled against live in-flight requests:
-    /// `running + waiting`, plus fresh KV-holding PD decode transfers when
-    /// active-KV pricing is active (so transfers already counted in active KV
-    /// are not billed a second time, while 0-KV prealloc handoffs and
-    /// mixed-pool fallback stay billed at `mean_prefill_tokens`).
-    fn reconciled_reported_requests(
-        worker: &Arc<dyn Worker>,
-        report: &ReportFacts,
-        decode_uses_active_kv: bool,
-    ) -> u64 {
-        if decode_uses_active_kv && worker.worker_type() == &WorkerType::Decode {
-            report
-                .reported_requests
-                .saturating_add(report.decode_transfer_requests)
-        } else {
-            report.reported_requests
-        }
     }
 
     /// Requests the router holds on `worker` beyond what its report and the
@@ -1250,7 +1217,7 @@ impl LeastLoadPolicy {
                     "score_unit": if inputs.fleet_has_loads { "seconds" } else { "requests" },
                     "queued_tokens": report.map(|report| report.queued_tokens),
                     "running_estimated_tokens": report.map(|report| {
-                        self.running_tokens(worker, &report, inputs.decode_uses_active_kv)
+                        Self::running_tokens(worker, &report, inputs.decode_uses_active_kv)
                     }),
                     "kv_pressure": report.map(|report| report.kv_pressure),
                     "resident_token_usage": report.map(|report| report.token_usage),
@@ -1267,11 +1234,7 @@ impl LeastLoadPolicy {
                     "unaccounted_requests": report.map(|report| {
                         Self::unaccounted_requests(
                             worker,
-                            Self::reconciled_reported_requests(
-                                worker,
-                                &report,
-                                inputs.decode_uses_active_kv,
-                            ),
+                            report.reported_requests,
                             candidate.since_poll_requests,
                         )
                     }),
@@ -1912,9 +1875,10 @@ mod tests {
             "idle peer must beat a worker holding 4 prealloc handoffs"
         );
 
-        // Fresh KV-holding transfer-queue requests reconcile to 0 unaccounted:
-        // 5 in-flight = 0 running + 2 waiters + 3 KV-holding transfers ->
-        // 260_000 + 2 * 1024 = 262_048 tokens (not 265_120).
+        // KV-holding transfer-queue occupancy stays visible in `active_kv_tokens`
+        // while `reported_requests = running + waiting` preserves exact
+        // unaccounted-request accounting: 5 in-flight = 2 waiters + 3 unaccounted
+        // -> 260_000 + 2 * 1024 + 3 * 1024 = 265_120 tokens.
         let xfer_policy = LeastLoadPolicy::new();
         let xfer_feed = TestFeed::attached_to(|rx| xfer_policy.set_load_receiver(rx));
         let xfer_workers: Vec<Arc<dyn Worker>> =
@@ -1927,18 +1891,17 @@ mod tests {
         xfer.loads[0].num_running_reqs = 0;
         xfer.loads[0].num_waiting_reqs = 2;
         xfer.loads[0].decode_queue_reqs = Some(3);
-        xfer.loads[0].decode_transfer_queue_reqs = 3;
         xfer.loads[0].num_used_tokens = 260_000;
         xfer.loads[0].max_total_num_tokens = 733_386;
         xfer_feed.publish(&HashMap::from([(xfer_workers[0].url().to_string(), xfer)]));
         let xc = xfer_policy.resolve_for_test(&xfer_workers, &[0]);
         let xi = xfer_policy.score_inputs(&xfer_workers, &xc);
         let expected_xfer =
-            (260_000.0 + 2.0 * 1024.0) / DEFAULT_THROUGHPUT + 0.15 * kv_usage / (1.0 - kv_usage);
+            (260_000.0 + 5.0 * 1024.0) / DEFAULT_THROUGHPUT + 0.15 * kv_usage / (1.0 - kv_usage);
         let actual_xfer = xfer_policy.score(&xfer_workers[0], &xc[0], &xi);
         assert!(
             (actual_xfer - expected_xfer).abs() < 1e-4,
-            "KV-holding transfers must not be double-billed: got {actual_xfer}, expected {expected_xfer}"
+            "KV-holding transfers must price active KV + unaccounted handoffs: got {actual_xfer}, expected {expected_xfer}"
         );
     }
 
@@ -2254,140 +2217,6 @@ mod tests {
                 < het_policy.score(&dark_pool[2], &dc[2], &di),
             "unpinned dark attn-DP worker (2 req / 1x) must beat rank-pinned dark attn-DP worker (1 req / 0.25x)"
         );
-
-        // Multi-rank pushed report: an idle heartbeat on rank 1 keeps rank 0's
-        // unchanged 3 KV-holding transfers (90k active KV) reconciled against
-        // the 3 live in-flight requests without double-charging them.
-        let t_now = Instant::now();
-        let t_old = t_now - std::time::Duration::from_secs(1);
-        let mut rank0_xfer = make_rank(0, 0, 90_000, 200_000);
-        rank0_xfer.sampled_at = Some(t_old);
-        rank0_xfer.decode_transfer_queue_reqs = 3;
-        let mut rank1_idle = make_rank(1, 0, 0, 200_000);
-        rank1_idle.sampled_at = Some(t_now);
-        let mut pushed_xfer = WorkerLoadResponse {
-            dp_rank_count: 2,
-            loads: vec![rank0_xfer, rank1_idle],
-            ..Default::default()
-        };
-        pushed_xfer.sampled_at = Some(t_now);
-        let xfer_facts = het_policy
-            .report_facts(&het_workers[0], &pushed_xfer, true)
-            .expect("valid report");
-        assert_eq!(xfer_facts.decode_transfer_requests, 3);
-        assert_eq!(xfer_facts.active_kv_tokens, Some(90_000.0));
-        let xfer_worker = Arc::new(
-            BasicWorkerBuilder::new("http://decode-dp2-push-xfer:8000")
-                .worker_type(WorkerType::Decode)
-                .build(),
-        );
-        for _ in 0..3 {
-            xfer_worker.increment_load();
-        }
-        let xfer_ref = Arc::new(
-            BasicWorkerBuilder::new("http://decode-dp2-push-ref:8000")
-                .worker_type(WorkerType::Decode)
-                .build(),
-        );
-        let mut ref_report = WorkerLoadResponse {
-            dp_rank_count: 2,
-            loads: vec![
-                make_rank(0, 0, 90_000, 200_000),
-                make_rank(1, 0, 0, 200_000),
-            ],
-            ..Default::default()
-        };
-        ref_report.loads[0].num_running_reqs = 3;
-        for _ in 0..3 {
-            xfer_ref.increment_load();
-        }
-        het_feed.publish(&HashMap::from([
-            (xfer_worker.url().to_string(), pushed_xfer),
-            (xfer_ref.url().to_string(), ref_report),
-        ]));
-        let xfer_pool: Vec<Arc<dyn Worker>> = vec![xfer_worker, xfer_ref];
-        let xc = het_policy.resolve_for_test(&xfer_pool, &[0, 1]);
-        let xi = het_policy.score_inputs(&xfer_pool, &xc);
-        assert!(
-            (het_policy.score(&xfer_pool[0], &xc[0], &xi)
-                - het_policy.score(&xfer_pool[1], &xc[1], &xi))
-            .abs()
-                < 1e-6,
-            "idle rank-1 heartbeat must not double-charge rank-0's 3 unchanged transfers"
-        );
-
-        // Multi-rank credit release: if rank 0's old 1k transfer finishes and a
-        // new 45k request is dispatched before rank 0 reports again, an idle
-        // rank-1 heartbeat must not release the 45k dispatch credit (cutoff is
-        // the oldest participating rank sample, rank 0's `t_old`).
-        let stale_xfer_worker = worker_of("http://decode-dp2-stale-xfer:8000", WorkerType::Decode);
-        let stale_busy_peer = worker_of("http://decode-dp2-stale-peer:8000", WorkerType::Decode);
-        let t_rank0 = Instant::now() - std::time::Duration::from_secs(2);
-        let mut stale_r0 = make_rank(0, 0, 1_024, 200_000);
-        stale_r0.sampled_at = Some(t_rank0);
-        stale_r0.decode_transfer_queue_reqs = 1;
-        let mut peer_load = WorkerLoadResponse {
-            dp_rank_count: 1,
-            loads: vec![make_rank(0, 1, 180_000, 200_000)],
-            ..Default::default()
-        };
-        peer_load.sampled_at = Some(t_rank0);
-        let mut initial_stale = WorkerLoadResponse {
-            dp_rank_count: 2,
-            loads: vec![stale_r0.clone(), make_rank(1, 0, 0, 200_000)],
-            ..Default::default()
-        };
-        initial_stale.loads[1].sampled_at = Some(t_rank0);
-        initial_stale.sampled_at = Some(t_rank0);
-        het_feed.publish(&HashMap::from([
-            (stale_xfer_worker.url().to_string(), initial_stale),
-            (stale_busy_peer.url().to_string(), peer_load.clone()),
-        ]));
-        let stale_pool: Vec<Arc<dyn Worker>> =
-            vec![stale_xfer_worker.clone(), stale_busy_peer.clone()];
-        let prompt_45k = vec![1u32; 45_000];
-        let info_45k = SelectWorkerInfo {
-            tokens: Some(&prompt_45k),
-            ..Default::default()
-        };
-        assert_eq!(het_policy.select_worker(&stale_pool, &info_45k), Some(0));
-        stale_xfer_worker.increment_load();
-        let t_rank1 = Instant::now() + std::time::Duration::from_millis(5);
-        let mut fresh_r1 = make_rank(1, 0, 0, 200_000);
-        fresh_r1.sampled_at = Some(t_rank1);
-        let mut stale_pushed = WorkerLoadResponse {
-            dp_rank_count: 2,
-            loads: vec![stale_r0, fresh_r1.clone()],
-            ..Default::default()
-        };
-        stale_pushed.sampled_at = Some(t_rank1);
-        het_feed.publish(&HashMap::from([
-            (stale_xfer_worker.url().to_string(), stale_pushed),
-            (stale_busy_peer.url().to_string(), peer_load.clone()),
-        ]));
-        let sc = het_policy.resolve_for_test(&stale_pool, &[0, 1]);
-        assert_eq!(
-            sc[0].since_poll_tokens, 45_000,
-            "idle rank-1 heartbeat must not release credit for a dispatch newer than rank-0's sample"
-        );
-        assert_eq!(sc[0].sampled_at, Some(t_rank0));
-        // Once rank 0 reports past the dispatch, credit releases cleanly.
-        let t_rank0_after = t_rank1 + std::time::Duration::from_millis(5);
-        let mut updated_r0 = make_rank(0, 1, 45_000, 200_000);
-        updated_r0.sampled_at = Some(t_rank0_after);
-        let mut updated_pushed = WorkerLoadResponse {
-            dp_rank_count: 2,
-            loads: vec![updated_r0, fresh_r1],
-            ..Default::default()
-        };
-        updated_pushed.sampled_at = Some(t_rank0_after);
-        het_feed.publish(&HashMap::from([
-            (stale_xfer_worker.url().to_string(), updated_pushed),
-            (stale_busy_peer.url().to_string(), peer_load),
-        ]));
-        let sc_after = het_policy.resolve_for_test(&stale_pool, &[0, 1]);
-        assert_eq!(sc_after[0].since_poll_tokens, 0);
-        assert_eq!(sc_after[0].sampled_at, Some(t_rank1));
     }
 
     /// Reclaimable prefix cache does not inflate active KV work on decode
@@ -2478,7 +2307,6 @@ mod tests {
         transfer.loads[0].num_running_reqs = 0;
         transfer.loads[0].num_waiting_reqs = 0;
         transfer.loads[0].decode_queue_reqs = Some(4);
-        transfer.loads[0].decode_transfer_queue_reqs = 4;
         transfer.loads[0].num_used_tokens = 260_000;
         transfer.loads[0].max_total_num_tokens = 733_386;
         feed.publish(&HashMap::from([
@@ -2486,7 +2314,6 @@ mod tests {
             (handoff_workers[1].url().to_string(), prom),
         ]));
         let hc = policy.resolve_for_test(&handoff_workers, &[0, 1]);
-        assert_eq!(hc[0].report.unwrap().decode_transfer_requests, 4);
         let hi = policy.score_inputs(&handoff_workers, &hc);
         assert!(!hi.decode_uses_active_kv);
         // 4 unaccounted * 1024 = 4096 tokens > 3 running * 1024 = 3072 tokens.
@@ -2496,9 +2323,9 @@ mod tests {
             "mixed-pool fallback must still bill in-flight handoffs at mean_prefill"
         );
 
-        // Short-context transfer floor: 4 running + 1 KV-holding transfer with
-        // 512 active KV tokens and 5 in-flight requests must charge (4 + 1) * p̄
-        // = 5120 tokens, losing to a 4-running, 0-transfer peer (4096 tokens).
+        // Short-context transfer floor: 4 running + 1 in-flight handoff with
+        // 512 active KV tokens and 5 in-flight requests charges 4 * p̄ + 1 * p̄
+        // = 5120 tokens, losing to a 4-running, 4-in-flight peer (4096 tokens).
         let short_workers: Vec<Arc<dyn Worker>> = vec![
             worker_of("http://decode-short-xfer:8000", WorkerType::Decode),
             worker_of("http://decode-four-run:8000", WorkerType::Decode),
@@ -2511,7 +2338,6 @@ mod tests {
         }
         let mut with_xfer = one_rank_load(0, 512.0 / 200_000.0, 0.0);
         with_xfer.loads[0].num_running_reqs = 4;
-        with_xfer.loads[0].decode_transfer_queue_reqs = 1;
         with_xfer.loads[0].num_used_tokens = 512;
         with_xfer.loads[0].max_total_num_tokens = 200_000;
         let mut no_xfer = one_rank_load(0, 512.0 / 200_000.0, 0.0);
@@ -2528,7 +2354,7 @@ mod tests {
         assert!(
             policy.score(&short_workers[0], &sc[0], &si)
                 > policy.score(&short_workers[1], &sc[1], &si),
-            "reconciled short transfer must stay visible in the running+transfer floor"
+            "in-flight short transfer must stay visible above a 4-running peer"
         );
     }
 
@@ -2576,7 +2402,6 @@ mod tests {
         transfer.loads[0].num_running_reqs = 0;
         transfer.loads[0].num_waiting_reqs = 2;
         transfer.loads[0].decode_queue_reqs = Some(3);
-        transfer.loads[0].decode_transfer_queue_reqs = 3;
         transfer.loads[0].num_used_tokens = 260_000;
         transfer.loads[0].max_total_num_tokens = 733_386;
 

@@ -493,12 +493,12 @@ fn a_draw_that_finds_the_claim_taken_counts_nothing() {
     assert_eq!(pool.conversions(), 1);
 }
 
-/// Multi-rank pushed reports use the oldest participating rank's sample for
-/// `load_sampled_at_micros` so a newer idle peer heartbeat does not advance
-/// dispatch-credit release ahead of an older rank, and `TokenSpeed` decode
-/// workers opt out of active-KV counting even with retained `active_token_usage`.
+/// Multi-rank pushed reports preserve the report's own `sampled_at` for
+/// `load_sampled_at_micros` (so report staleness is unchanged across roles),
+/// and `TokenSpeed` decode workers opt out of active-KV counting even when a
+/// rank carries a retained `active_token_usage`.
 #[test]
-fn multi_rank_credit_cutoff_and_tokenspeed_opt_out_match_classic() {
+fn tokenspeed_opt_out_and_report_age_match_classic() {
     use smg_worker::{
         identity::{basic::RuntimeType, builder::BasicWorkerBuilder},
         worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType},
@@ -510,11 +510,10 @@ fn multi_rank_credit_cutoff_and_tokenspeed_opt_out_match_classic() {
 
     let rank0 = SchedulerLoadSnapshot {
         dp_rank: 0,
-        num_running_reqs: 0,
-        num_used_tokens: 1_024,
+        num_running_reqs: 1,
+        num_used_tokens: 45_000,
         max_total_num_tokens: 200_000,
-        token_usage: 1_024.0 / 200_000.0,
-        decode_transfer_queue_reqs: 1,
+        token_usage: 45_000.0 / 200_000.0,
         sampled_at: Some(t_old),
         ..Default::default()
     };
@@ -537,16 +536,16 @@ fn multi_rank_credit_cutoff_and_tokenspeed_opt_out_match_classic() {
     let sglang_worker = <BasicWorkerBuilder>::new("http://decode-sglang:8000")
         .worker_type(WorkerType::Decode)
         .build();
-    let (row, cutoff_micros) = stated_report(
+    let (row, sampled_micros) = stated_report(
         &multi,
         t_new,
         Role::Decode,
         load_row_options(sglang_worker.metadata()),
         &clock,
     );
-    assert_eq!(cutoff_micros, clock.micros(t_old));
+    assert_eq!(sampled_micros, clock.micros(t_new));
     assert!(row.active_kv_tokens_counted);
-    assert_eq!(row.decode_transfer_reqs, 1);
+    assert_eq!(row.active_kv_tokens, 45_000);
 
     let mut ts_report = one_rank_load(0, 0.1, 0.0);
     ts_report.loads[0].num_running_reqs = 0;
@@ -565,5 +564,4 @@ fn multi_rank_credit_cutoff_and_tokenspeed_opt_out_match_classic() {
     );
     assert!(!ts_row.active_kv_tokens_counted);
     assert_eq!(ts_row.active_kv_tokens, 0);
-    assert_eq!(ts_row.decode_transfer_reqs, 0);
 }

@@ -378,12 +378,6 @@ pub struct LoadRow {
     /// pricing on healthy decode peers. The host's own reading of the report,
     /// in no plugin's view.
     pub active_kv_invalid: bool,
-    /// Fresh PD decode transfer-queue depth on ranks holding active KV (`0`
-    /// when absent or when active KV is zero); reconciled against in-flight
-    /// requests when decode active-KV pricing is active so transfers already
-    /// counted in `active_kv_tokens` are not billed a second time. The host's
-    /// own reading of the report, in no plugin's view.
-    pub decode_transfer_reqs: u32,
     /// Verified DP scheduler count behind this report (`0` when unverified,
     /// incomplete, or a fleet rollup, which scorers treat as `1`); paired with
     /// `attn_dp_width` to scale decode drain capacity across heterogeneous DP

@@ -729,10 +729,9 @@ pub(super) fn load_row_options(metadata: &WorkerMetadata) -> LoadRowOptions {
 }
 
 /// A worker's report as a record states it: the row of a worker of `role`,
-/// converted at the report's own sample ([`crate::load::load_row`]), and the
-/// credit-release sample instant on `clock` (oldest participating rank sample
-/// for multi-rank pushed reports). One conversion for a list's record and for
-/// the report a stage is told ([`Signal::Load`](crate::tracking::lease::Signal)).
+/// converted at the report's own sample ([`crate::load::load_row`]), and the sample's
+/// instant on `clock`. One conversion for a list's record and for the
+/// report a stage is told ([`Signal::Load`](crate::tracking::lease::Signal)).
 #[inline]
 pub(super) fn stated_report(
     report: &WorkerLoadResponse,
@@ -741,7 +740,6 @@ pub(super) fn stated_report(
     options: LoadRowOptions,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    let credit_at = report.credit_sampled_at(sampled_at);
     // The conversion is asked the age of a report at its own sample.
     let row = load_row_with_options(
         report,
@@ -751,7 +749,7 @@ pub(super) fn stated_report(
         sampled_at,
         SignalSource::Poll,
     );
-    (row, clock.micros(credit_at))
+    (row, clock.micros(sampled_at))
 }
 
 /// Writes a report's named values into the row of `cells` at `position`,

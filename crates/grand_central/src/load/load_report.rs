@@ -130,11 +130,6 @@ pub(crate) fn load_row_with_options(
             .zip(rank.active_kv_tokens())
             .map(|(sum, count)| sum.saturating_add(count));
     }
-    let decode_transfer_reqs = if role == Role::Decode && active_kv_tokens.is_some() {
-        u32::try_from(report.fresh_decode_transfer_reqs()).unwrap_or(u32::MAX)
-    } else {
-        0
-    };
     if role == Role::Prefill {
         live_rate = prefill_rate.unwrap_or(0.0);
     }
@@ -159,7 +154,6 @@ pub(crate) fn load_row_with_options(
             .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX)),
         active_kv_tokens_counted: active_kv_tokens.is_some(),
         active_kv_invalid: active_kv.is_nan(),
-        decode_transfer_reqs,
         dp_ranks: verified_dp_ranks.map_or(0, |n| u16::try_from(n).unwrap_or(u16::MAX)),
         attn_dp_width: u16::try_from(options.attention_dp_divisor(verified_dp_ranks))
             .unwrap_or(u16::MAX),

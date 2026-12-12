@@ -152,7 +152,7 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
         let ll = LeastLoad::new(0.15, mean, 2000.0);
         // Two requests in flight that no report and no credit account
         // for cost the stage's mean each.
-        let in_flight = ll.credit_work(report, 2, 0, 0, false);
+        let in_flight = ll.credit_work(report, 2, 0, 0);
         assert_eq!(in_flight, 2.0 * mean as f32);
         // The first dispatch to a rank enters it and the second finds
         // it: each is credited at that mean, so the two cost dispatched
@@ -163,10 +163,7 @@ fn a_dispatch_that_states_no_size_is_credited_at_the_stages_own_mean() {
         }
         let (tokens, requests) = ll.held_word_at(pool[0].id, 0);
         assert_eq!((tokens, requests), (2 * u64::from(mean), 2));
-        assert_eq!(
-            ll.credit_work(report, 2, tokens, requests, false),
-            in_flight
-        );
+        assert_eq!(ll.credit_work(report, 2, tokens, requests), in_flight);
         // A stated size is credited as stated.
         assert_eq!(ll.held_word_at(pool[1].id, 0), (96, 2));
     }
@@ -1184,13 +1181,7 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                 let sent = ll.sent.read(&facts, row);
                 let tokens = sent.tokens
                     + u64::from(sent.unsized_requests) * u64::from(ll.mean_prefill_tokens);
-                let work = ll.credit_work(
-                    report,
-                    row.in_flight,
-                    tokens,
-                    u64::from(sent.requests),
-                    false,
-                );
+                let work = ll.credit_work(report, row.in_flight, tokens, u64::from(sent.requests));
                 let drain = if report.live_rate > 0 {
                     report.live_rate as f32
                 } else {
@@ -1459,16 +1450,16 @@ fn decode_rows_with_active_kv_tokens_steer_long_context_bursts_and_reconcile_mix
         "idle peer must beat a decode worker holding 4 prealloc handoffs: {scores:?}"
     );
 
-    // Fresh KV-holding transfer-queue requests are reconciled so 5 in-flight
-    // (0 running + 2 waiters + 3 KV-holding transfers = 260k + 2 * 1024 =
-    // 262_048) beat a 263_000 peer instead of being double-charged to 265_120.
+    // KV-holding transfer-queue occupancy stays visible in `active_kv_tokens`
+    // while `reported = running + queued` keeps `unaccounted_requests` exact:
+    // 5 in-flight with 0 running + 2 waiters = 260k + 2*1024 + 3*1024 = 265_120
+    // beats a 270_000 peer.
     let xfer_ll = LeastLoad::new(0.15, 1024, 2000.0);
     let mut xfer_a = candidate(0, 5);
     xfer_a.role = Role::Decode;
     xfer_a.load = Some(LoadRow {
         running: 0,
         queued: 2,
-        decode_transfer_reqs: 3,
         kv_usage_permille: 355,
         active_kv_permille: 355,
         active_kv_tokens: 260_000,
@@ -1483,7 +1474,7 @@ fn decode_rows_with_active_kv_tokens_steer_long_context_bursts_and_reconcile_mix
         queued: 0,
         kv_usage_permille: 355,
         active_kv_permille: 355,
-        active_kv_tokens: 263_000,
+        active_kv_tokens: 270_000,
         active_kv_tokens_counted: true,
         dp_ranks: 1,
         ..LoadRow::default()
@@ -1492,7 +1483,7 @@ fn decode_rows_with_active_kv_tokens_steer_long_context_bursts_and_reconcile_mix
     xfer_ll.score(&facts, &xfer_pool, &kept(2), &mut scores);
     assert!(
         scores[0] > scores[1],
-        "KV-holding transfers (262,048) must beat 263,000 without double billing: {scores:?}"
+        "KV-holding transfers (265,120) must beat 270,000: {scores:?}"
     );
 
     // Heterogeneous DP widths: a DP=2 worker holding 6k + 6k = 12k active KV
@@ -1732,15 +1723,14 @@ fn decode_rows_with_active_kv_tokens_steer_long_context_bursts_and_reconcile_mix
         "unpinned dark peer (2 req / 1x) must beat rank-pinned attn-DP dark peer (1 req / 0.25x): {dark_scores:?}"
     );
 
-    // Short-context transfer floor: with 4 running, 1 KV-holding transfer,
-    // 512 active KV tokens, and 5 in-flight requests, the request-count floor
-    // covers both running and reconciled transfers (5 * 1024 = 5120 > 4 * 1024),
-    // beating a 4-running, 0-transfer peer with 4096 tokens.
+    // Short-context transfer floor: with 4 running, 1 in-flight handoff, and
+    // 512 active KV tokens (5 in-flight total), running work floors at 4 * 1024
+    // plus 1 unaccounted * 1024 = 5120, losing to a 4-running, 4-in-flight peer
+    // (4096 tokens).
     let mut short_xfer = candidate(0, 5);
     short_xfer.role = Role::Decode;
     short_xfer.load = Some(LoadRow {
         running: 4,
-        decode_transfer_reqs: 1,
         active_kv_tokens: 512,
         active_kv_tokens_counted: true,
         ..LoadRow::default()

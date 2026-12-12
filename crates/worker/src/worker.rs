@@ -1805,15 +1805,6 @@ pub struct SchedulerLoadSnapshot {
     pub prefill_queue_reqs: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decode_queue_reqs: Option<i32>,
-    /// Fresh PD decode transfer-queue depth (`decode_transfer_queue_reqs` only,
-    /// excluding prealloc and retracted requests; `0` when absent or
-    /// non-positive). Never serialized over `/loads` and never carried forward
-    /// by `keep_telemetry`, so it is present only on the rank's own direct
-    /// sample that carried disaggregation telemetry. Packed into existing
-    /// struct padding so `size_of::<SchedulerLoadSnapshot>()` stays pinned.
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub decode_transfer_queue_reqs: u16,
     /// "prefill", "decode", or "null" as reported by the backend.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disagg_mode: Option<String>,
@@ -1977,18 +1968,6 @@ impl SchedulerLoadSnapshot {
         }
         let tokens = (ratio.clamp(0.0, 1.0) * f64::from(self.max_total_num_tokens)).round();
         Some(tokens as u64)
-    }
-
-    /// Fresh PD decode transfer-queue requests that already hold active KV on
-    /// this rank (`0` when absent, non-positive, or when active KV is absent
-    /// or zero). Because `decode_transfer_queue_reqs` is neither serialized
-    /// over `/loads` nor carried across core-only pushes, this count never
-    /// goes stale and never zeroes out 0-KV preallocation handoffs.
-    pub fn fresh_decode_transfer_reqs(&self) -> u32 {
-        if self.active_kv_tokens().is_none_or(|kv| kv == 0) {
-            return 0;
-        }
-        u32::from(self.decode_transfer_queue_reqs)
     }
 }
 
@@ -2225,38 +2204,6 @@ impl WorkerLoadResponse {
         self.loads.iter().try_fold(0u64, |sum, rank| {
             Some(sum.saturating_add(rank.active_kv_tokens()?))
         })
-    }
-
-    /// Fresh PD decode transfer-queue requests summed across all ranks of this
-    /// report (consistent with `total_running_reqs`, `total_waiting_reqs`, and
-    /// `sum_active_kv_tokens`). Each rank's contribution is gated on
-    /// `active_kv_tokens > 0`, and both scorers floor active KV against
-    /// `(running + decode_transfer_reqs) * mean_prefill_tokens` so unchanged
-    /// transfers on a quiet rank are neither double-charged nor dropped below
-    /// the per-request fallback.
-    pub fn fresh_decode_transfer_reqs(&self) -> u64 {
-        self.loads
-            .iter()
-            .map(|rank| u64::from(rank.fresh_decode_transfer_reqs()))
-            .sum()
-    }
-
-    /// Effective sample instant for releasing worker-wide dispatch credit
-    /// against this report: the oldest participating rank's `sampled_at` when
-    /// ranks carry per-rank push timestamps (clamped at `<= report_sampled_at`),
-    /// or `report_sampled_at` for single-rank and polled reports.
-    ///
-    /// An unpinned multi-rank worker's `report.sampled_at` advances on every
-    /// rank's heartbeat, so releasing credit at `report.sampled_at` can drop a
-    /// dispatch routed to a rank whose own snapshot is still older than the
-    /// dispatch. Using the oldest participating rank's sample keeps pending
-    /// dispatches credited until every rank has reported past them.
-    pub fn credit_sampled_at(&self, report_sampled_at: std::time::Instant) -> std::time::Instant {
-        self.loads
-            .iter()
-            .filter_map(|rank| rank.sampled_at)
-            .min()
-            .map_or(report_sampled_at, |oldest| oldest.min(report_sampled_at))
     }
 
     /// Total non-evictable KV tokens held by active requests summed across all
@@ -3293,8 +3240,6 @@ mod debug_tests {
 
     #[test]
     fn active_kv_tokens_handles_capacity_ratios_core_only_pushes_and_partial_ranks() {
-        use std::time::{Duration, Instant};
-
         use super::{LoadTelemetry, SchedulerLoadSnapshot, WorkerLoadResponse};
         // Ratio-only snapshot (no KV capacity) returns None.
         let ratio_only = SchedulerLoadSnapshot {
@@ -3410,15 +3355,6 @@ mod debug_tests {
         assert_eq!(two_ranks.verified_dp_rank_count(), Some(2));
         assert_eq!(two_ranks.total_active_kv_tokens(), Some(186_557));
 
-        // Credit release cutoff uses the oldest participating rank's sample.
-        let t_now = Instant::now();
-        let t_old = t_now - Duration::from_secs(2);
-        let mut multi_stamped = two_ranks.clone();
-        multi_stamped.loads[0].sampled_at = Some(t_old);
-        multi_stamped.loads[1].sampled_at = Some(t_now);
-        assert_eq!(multi_stamped.credit_sampled_at(t_now), t_old);
-        assert_eq!(two_ranks.credit_sampled_at(t_now), t_now);
-
         // Duplicate rank IDs must not multiply summed active KV or drain rate.
         let duplicate_ranks = WorkerLoadResponse {
             dp_rank_count: 2,
@@ -3435,22 +3371,6 @@ mod debug_tests {
         };
         assert_eq!(unverified.verified_dp_rank_count(), None);
         assert_eq!(unverified.total_active_kv_tokens(), None);
-
-        // Fresh transfer-queue count applies only when active KV > 0 and is
-        // skipped on JSON round-trips (stacked gateways).
-        let transfer_fresh = SchedulerLoadSnapshot {
-            decode_transfer_queue_reqs: 3,
-            ..transfer_core_only.clone()
-        };
-        assert_eq!(transfer_fresh.fresh_decode_transfer_reqs(), 3);
-        let transfer_zero_kv = SchedulerLoadSnapshot {
-            token_usage: 0.0,
-            ..transfer_fresh.clone()
-        };
-        assert_eq!(transfer_zero_kv.fresh_decode_transfer_reqs(), 0);
-        let transfer_json = serde_json::to_string(&transfer_fresh).unwrap();
-        let transfer_stacked: SchedulerLoadSnapshot = serde_json::from_str(&transfer_json).unwrap();
-        assert_eq!(transfer_stacked.fresh_decode_transfer_reqs(), 0);
 
         let partial = WorkerLoadResponse {
             dp_rank_count: 2,

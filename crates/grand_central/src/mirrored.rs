@@ -250,7 +250,6 @@ pub fn load_row() -> &'static [&'static str] {
             active_kv_tokens,
             active_kv_tokens_counted,
             active_kv_invalid,
-            decode_transfer_reqs,
             dp_ranks,
             attn_dp_width,
             report_age_ms,

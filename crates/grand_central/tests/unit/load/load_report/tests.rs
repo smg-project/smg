@@ -665,9 +665,8 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
             ts_opt_out.active_kv_tokens,
             ts_opt_out.active_kv_tokens_counted,
             ts_opt_out.active_kv_invalid,
-            ts_opt_out.decode_transfer_reqs,
         ),
-        (0, false, false, 0)
+        (0, false, false)
     );
 
     // NaN active_token_usage marks active_kv_invalid so expected-wait skips it.
@@ -684,15 +683,13 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
     assert!(!invalid.active_kv_tokens_counted);
 
     // Decode transfer-queue occupancy stays visible in `active_kv_tokens`
-    // while `LoadRow.queued` stays pure `num_waiting_reqs`, and fresh
-    // `decode_transfer_queue_reqs` is carried separately only when KV > 0.
+    // while `LoadRow.queued` stays pure `num_waiting_reqs`.
     let mut transfer = rank(0, 2, 260_000.0 / 733_386.0, 0.0, None);
     transfer.decode_queue_reqs = Some(3);
-    transfer.decode_transfer_queue_reqs = 3;
     transfer.num_used_tokens = 260_000;
     transfer.max_total_num_tokens = 733_386;
     let handoff = load_row(
-        &report(vec![transfer.clone()]),
+        &report(vec![transfer]),
         Role::Decode,
         now,
         now,
@@ -703,38 +700,7 @@ fn active_kv_tokens_are_counted_only_when_every_rank_reports_capacity() {
             handoff.queued,
             handoff.active_kv_tokens,
             handoff.active_kv_tokens_counted,
-            handoff.decode_transfer_reqs,
         ),
-        (2, 260_000, true, 3)
+        (2, 260_000, true)
     );
-
-    // Prealloc-only handoffs with zero allocated KV report 0 decode_transfer_reqs.
-    let mut prealloc = transfer.clone();
-    prealloc.token_usage = 0.0;
-    prealloc.num_used_tokens = 0;
-    let prealloc_row = load_row(
-        &report(vec![prealloc]),
-        Role::Decode,
-        now,
-        now,
-        SignalSource::Poll,
-    );
-    assert_eq!(prealloc_row.decode_transfer_reqs, 0);
-
-    // Multi-rank pushed report: an idle heartbeat on rank 1 keeps rank 0's
-    // unchanged KV-holding transfer count aligned with rank 0's active KV
-    // tokens so those transfers are not double-charged as unaccounted work.
-    let earlier = now - Duration::from_secs(1);
-    let mut rank0_xfer = transfer.clone();
-    rank0_xfer.dp_rank = 0;
-    rank0_xfer.sampled_at = Some(earlier);
-    rank0_xfer.decode_transfer_queue_reqs = 3;
-    let mut rank1_idle = rank(0, 0, 0.0, 0.0, None);
-    rank1_idle.dp_rank = 1;
-    rank1_idle.max_total_num_tokens = 733_386;
-    rank1_idle.sampled_at = Some(now);
-    let mut multi_push = report(vec![rank0_xfer, rank1_idle]);
-    multi_push.sampled_at = Some(now);
-    let multi_row = load_row(&multi_push, Role::Decode, now, now, SignalSource::Events);
-    assert_eq!(multi_row.decode_transfer_reqs, 3);
 }
