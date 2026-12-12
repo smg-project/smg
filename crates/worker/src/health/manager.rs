@@ -66,9 +66,8 @@ use crate::{
     runtime::WorkerRuntime,
     settings::UnhealthyRemovalScope,
     worker::{
-        EngineAggregateMetricsSnapshot, FlushCacheResult, HealthCheckConfig, LoadTelemetry,
-        NamedValue, ProfileOptions, ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse,
-        WorkerStatus, KV_TOKENS_CAPACITY, KV_TOKENS_USED,
+        EngineAggregateMetricsSnapshot, FlushCacheResult, HealthCheckConfig, ProfileOptions,
+        ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
     },
 };
 
@@ -2160,25 +2159,6 @@ impl WorkerManager {
         model_id: Option<&str>,
         version: &str,
     ) -> WorkerLoadResponse {
-        Self::fleet_loads_at(
-            worker_registry,
-            snapshot,
-            model_id,
-            version,
-            std::time::Instant::now(),
-        )
-    }
-
-    /// Builds the fleet-wide `/loads` snapshot as of `now`, preserving the
-    /// response-time ages of retained/backfilled fixed token counts so stacked
-    /// gateways expire them at the same instant as this gateway.
-    pub(crate) fn fleet_loads_at<G: Generation>(
-        worker_registry: &WorkerRegistry<G>,
-        snapshot: &LoadSnapshot,
-        model_id: Option<&str>,
-        version: &str,
-        now: std::time::Instant,
-    ) -> WorkerLoadResponse {
         let mut workers = worker_registry.get_all();
         workers.sort_by(|a, b| a.url().cmp(b.url()));
 
@@ -2191,55 +2171,10 @@ impl WorkerManager {
                 continue;
             };
             let worker_type = worker.worker_type().to_string();
-            loads.extend(report.loads.iter().map(|rank| {
-                let mut out = SchedulerLoadSnapshot {
-                    worker: Some(worker.redacted_url().to_string()),
-                    worker_type: Some(worker_type.clone()),
-                    ..rank.clone()
-                };
-                if rank.max_total_num_tokens > 0
-                    && rank
-                        .kept
-                        .intersects(LoadTelemetry::USED_TOKENS | LoadTelemetry::TOTAL_TOKENS)
-                {
-                    let elapsed_ms = rank.sampled_at.or(report.sampled_at).map_or(0, |at| {
-                        u32::try_from(
-                            now.saturating_duration_since(at)
-                                .as_nanos()
-                                .div_ceil(1_000_000),
-                        )
-                        .unwrap_or(u32::MAX)
-                    });
-                    let fixed = [
-                        (
-                            KV_TOKENS_USED,
-                            rank.num_used_tokens,
-                            LoadTelemetry::USED_TOKENS,
-                            rank.kept_used_tokens_age_ms,
-                        ),
-                        (
-                            KV_TOKENS_CAPACITY,
-                            rank.max_total_num_tokens,
-                            LoadTelemetry::TOTAL_TOKENS,
-                            rank.kept_total_tokens_age_ms,
-                        ),
-                    ];
-                    for (name, count, part, kept_age_ms) in fixed {
-                        if rank.kept.contains(part)
-                            && !out.values.iter().any(|value| &*value.name == name)
-                        {
-                            if let Some(age) = kept_age_ms {
-                                out.values.push(NamedValue {
-                                    name: Arc::from(name),
-                                    unit: Arc::from("tokens"),
-                                    value: f64::from(count),
-                                    age_ms: Some(age.saturating_add(elapsed_ms)),
-                                });
-                            }
-                        }
-                    }
-                }
-                out
+            loads.extend(report.loads.iter().map(|rank| SchedulerLoadSnapshot {
+                worker: Some(worker.redacted_url().to_string()),
+                worker_type: Some(worker_type.clone()),
+                ..rank.clone()
             }));
         }
 

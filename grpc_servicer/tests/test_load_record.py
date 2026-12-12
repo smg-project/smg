@@ -255,6 +255,24 @@ def test_the_telemetry_rides_the_first_record_and_the_heartbeats_only():
     assert beat.load.cache_hit_rate == 0.5 and beat.load.num_used_tokens == 100
 
 
+def test_multi_rank_stream_sends_full_telemetry_on_each_ranks_first_record():
+    source, clock = Source(), Clock()
+    recorder = _recorder(source, clock)
+    rank0_first = recorder.stamp(_batch(1, rank=0))
+    rank1_first = recorder.stamp(_batch(2, rank=1))
+    rank0_second = recorder.stamp(_batch(3, rank=0))
+    rank1_second = recorder.stamp(_batch(4, rank=1))
+    for first in (rank0_first, rank1_first):
+        assert first.load.max_total_num_tokens == 400
+        assert first.load.num_used_tokens == 100
+        assert first.load.cache_hit_rate == 0.5
+    for follow_up in (rank0_second, rank1_second):
+        assert not follow_up.load.HasField("max_total_num_tokens")
+        assert not follow_up.load.HasField("num_used_tokens")
+        assert not follow_up.load.HasField("cache_hit_rate")
+        assert follow_up.load.token_usage == 0.25
+
+
 def test_no_heartbeat_before_the_first_batch_went_out():
     source, clock = Source(), Clock()
     recorder = _recorder(source, clock)
