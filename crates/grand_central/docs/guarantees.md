@@ -521,13 +521,14 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A row is restored by its id alone where it states no key, or one the controller lists no worker under.
   So is a row whose key's fingerprint two of the controller's workers share.
 
-- A controller that runs alone leads the same term at each start.
+- Each controller process starts at a term no earlier start took: the wall clock's whole seconds since 2026-01-01.
+  This holds while the wall clock does not go back across restarts.
   Where it decides on several threads, it counts its lease ids on behind the highest one it restored.
 
 - So one listed id can bring that count to the last quarter of a term's ids, where a leader hands its term over once.
 
-- A controller started anew that restored no lease counts its lease ids from the first again, and so does one that decides on one thread.
-  So it can hand a gateway an id that the gateway still holds from the run before, and that it did not restore.
+- A controller started anew counts its lease ids from the first of its new term.
+  So it hands no gateway an id that the gateway still holds from the run before.
 
 - A replica that does not lead reads no page.
   It answers `NotLeader` where a page is owed.

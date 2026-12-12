@@ -97,7 +97,7 @@ use crate::{
     service::{
         elector::{
             term_said, ElectError, ElectionSettings, Elector, Fence, FileLease, LeaseBackend, Take,
-            TickOutcome, TERM_CEILING,
+            TickOutcome, TERMS_FROM, TERM_CEILING,
         },
         replication::{Log, NotLeading},
     },
@@ -224,17 +224,15 @@ pub enum LeaseError {
     ClockPastLastTerm(u64),
 }
 
-/// The date a controller's start term counts its seconds from.
+/// The date a controller's start term counts its seconds from, as [`TERMS_FROM`] is.
 const TERMS_FROM_DATE: &str = "2026-01-01T00:00:00Z";
-/// [`TERMS_FROM_DATE`] as seconds since the Unix epoch.
-const TERMS_FROM: Duration = Duration::from_secs(1_767_225_600);
 
 /// The term a controller process starts at: the whole seconds `wall` reads
 /// since [`TERMS_FROM`]. It returns once `wall` has passed into the next
 /// second, so the run issues no lease in the second it read, and a later
 /// start reads a higher term. A term no lease id holds refuses the start.
 pub(crate) async fn start_term(wall: impl Fn() -> SystemTime) -> Result<u64, LeaseError> {
-    let term = clock_term(wall())?;
+    let term = term_at(wall())?;
     loop {
         let since = since_terms_from(wall())?;
         if since.as_secs() > term {
@@ -252,7 +250,7 @@ fn since_terms_from(at: SystemTime) -> Result<Duration, LeaseError> {
         .map_err(|_| LeaseError::ClockBeforeTerms)
 }
 
-fn clock_term(at: SystemTime) -> Result<u64, LeaseError> {
+fn term_at(at: SystemTime) -> Result<u64, LeaseError> {
     let term = since_terms_from(at)?.as_secs();
     if term >= TERM_CEILING {
         return Err(LeaseError::ClockPastLastTerm(term));
@@ -269,7 +267,7 @@ pub(crate) async fn elector(
 ) -> Result<Elector, LeaseError> {
     let start = start_term(SystemTime::now).await?;
     let mut elector = opened(election, identity).await?;
-    elector.starts_at(start)?;
+    elector.starts_at(start, SystemTime::now)?;
     Ok(elector)
 }
 

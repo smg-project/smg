@@ -179,7 +179,7 @@ async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() 
                     .session(stating(Some(GATEWAY), ReceiverStream::new(sent)))
                     .await?
                     .into_inner();
-                frames
+                let sent = frames
                     .send({
                         let mut built = GatewayFrame::default();
                         built.seq = 0;
@@ -193,8 +193,11 @@ async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() 
                         }));
                         built
                     })
-                    .await
-                    .expect("the stream takes the Hello");
+                    .await;
+                // A replica between its takes may end the stream first.
+                if sent.is_err() {
+                    return Ok(None);
+                }
                 let answer = answers.message().await?;
                 Ok::<_, tonic::Status>(answer.and_then(|answer| match answer.frame {
                     Some(controller_frame::Frame::Welcome(_)) => Some(answer.term),

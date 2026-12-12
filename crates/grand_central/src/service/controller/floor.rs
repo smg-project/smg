@@ -53,7 +53,7 @@ pub(crate) fn unbelieved(floor: u64, term: u64) -> Option<String> {
 }
 
 /// How many terms the floors one process says move the lease up, in all:
-/// sixteen times the believed range, a sixteenth of the terms an election
+/// sixteen times the believed range, a 2,048th of the terms an election
 /// can take. Each believed floor spends terms for good, and words
 /// alone could spend them all. Nothing honest comes near the budget: a
 /// fault costs a floor or two. Past it a floor above the term moves
@@ -63,7 +63,7 @@ pub(crate) const FLOORS_SPENT_MAX: u64 = 16 * FLOOR_BELIEVED;
 
 /// The highest term a floor's word moves the lease to, in every process:
 /// half the terms an election can take. A budget renews when its process
-/// starts again and the lease keeps the term, so the budgets of sixteen
+/// starts again and the lease keeps the term, so the budgets of 2,048
 /// process lifetimes would spend every term, and no replica could take the
 /// lease after that. The terms above the reach are kept for hand-overs. A
 /// floor whose take would land past it is refused as before and moves

@@ -1164,7 +1164,7 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
         let lease = row.lease.as_ref().expect("the side's lease");
         assert_eq!(
             (lease.id, lease.side(), lease.term),
-            (lease_id, Side::Single, 1),
+            (lease_id, Side::Single, lease_id >> 32),
             "{row:?}"
         );
         assert!(lease.dispatch_ttl_ms > 0, "it waits for its dispatch");

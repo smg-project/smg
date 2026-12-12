@@ -652,6 +652,34 @@ pub struct Elector {
     took_unsynced: bool,
     /// Whether this run's last step waited out a release for its sync alone.
     waits_out_of_sync: bool,
+    /// The clock this run's takes are paced by ([`Elector::starts_at`]).
+    pace: Option<Pace>,
+}
+
+/// A run's takes by the clock: none under a term below `start`, and none
+/// under a term the wall clock has not passed, counted in whole seconds
+/// since [`TERMS_FROM`]. A later process reads a later second, so it starts
+/// above every term an earlier one led under, as long as the clock does not
+/// go back across the restart.
+struct Pace {
+    start: u64,
+    wall: Box<dyn Fn() -> SystemTime + Send>,
+}
+
+impl Pace {
+    fn passed(&self, term: u64) -> bool {
+        clock_term((self.wall)()).is_some_and(|now| now > term)
+    }
+}
+
+/// The date terms count their seconds from: 2026-01-01T00:00:00Z.
+pub(crate) const TERMS_FROM: Duration = Duration::from_secs(1_767_225_600);
+
+/// The whole seconds `at` reads since [`TERMS_FROM`]; `None` before it.
+pub(crate) fn clock_term(at: SystemTime) -> Option<u64> {
+    at.duration_since(UNIX_EPOCH + TERMS_FROM)
+        .ok()
+        .map(|since| since.as_secs())
 }
 
 impl fmt::Debug for Elector {
@@ -708,6 +736,7 @@ impl Elector {
             take_in_doubt: false,
             took_unsynced: false,
             waits_out_of_sync: false,
+            pace: None,
         })
     }
 
@@ -991,13 +1020,21 @@ impl Elector {
         self.observed.as_ref().map(|o| &o.record)
     }
 
-    /// This run takes no term below `term`, the term its process starts at.
-    /// A `term` the ceiling leaves no room for is refused.
+    /// This run takes no term below `term`, the term its process starts at,
+    /// and none `wall` has not passed ([`Pace`]). The terms it saw stay as
+    /// read, so a holder under a lower term is followed. A `term` the ceiling
+    /// leaves no room for is refused.
     #[cfg(feature = "controller")]
-    pub(crate) fn starts_at(&mut self, term: u64) -> Result<(), ElectError> {
-        let below = term.saturating_sub(1);
-        term_said(Some(below))?;
-        self.highest_term = self.highest_term.max(below);
+    pub(crate) fn starts_at(
+        &mut self,
+        term: u64,
+        wall: impl Fn() -> SystemTime + Send + 'static,
+    ) -> Result<(), ElectError> {
+        term_said(Some(term.saturating_sub(1)))?;
+        self.pace = Some(Pace {
+            start: term,
+            wall: Box::new(wall),
+        });
         Ok(())
     }
 
@@ -1516,7 +1553,10 @@ impl Elector {
         // A new term is the one after the highest this run saw, whatever the
         // record in front of it says: a record that vanished and came back
         // lower (a deleted object recreated, a lost file) never lowers it.
-        let next_term = self.highest_term.saturating_add(1);
+        let next_term = self
+            .highest_term
+            .saturating_add(1)
+            .max(self.pace.as_ref().map_or(0, |pace| pace.start));
         self.waits_out_of_sync = false;
         let mut unsynced = self.unsynced_since(current.as_ref());
         let behind = if unsynced {
@@ -1658,6 +1698,11 @@ impl Elector {
         // This run's turn has not come: it left on a word and takes nothing
         // until its hold ends. A write of its own that landed is no take.
         if !landed && self.hold.is_some_and(|until| now < until) {
+            return Ok(TickOutcome::Waiting {
+                term: self.highest_term,
+            });
+        }
+        if !landed && self.pace.as_ref().is_some_and(|pace| !pace.passed(term)) {
             return Ok(TickOutcome::Waiting {
                 term: self.highest_term,
             });

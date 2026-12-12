@@ -1552,7 +1552,7 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 - A new leader files an older leader's tickets by queue priority, then by number, ahead of its own in the same queue.
   A ticket a gateway minted counts as a new arrival.
 
-- A controller that runs alone leads the same term at each start, and each run starts its count of tickets at a number it draws.
+- A controller starts at a new term at each start, and each run starts its count of tickets at a number it draws.
   So a number of the run before names no ticket of the new run, and the request that states it is a new arrival.
 
 - Two draws can still meet: the odds are about the tickets that both runs issue inside one longest wait, in 2^31.
