@@ -324,7 +324,10 @@ pub(crate) fn execute_plan<'a>(
             .as_ref()
             .and_then(WorkerSelection::decode_worker)
         {
-            Some(decode) => pd_admission::admit_decode(decode, &ctx.model_id, sub_requests).await?,
+            Some(decode) => {
+                let pairs = || selection.pd_pairs(&ctx.model_id);
+                pd_admission::admit_decode(decode, pairs, &ctx.model_id, sub_requests).await?
+            }
             None => None,
         };
 

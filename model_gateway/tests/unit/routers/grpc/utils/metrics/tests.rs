@@ -162,8 +162,12 @@ fn a_response_names_the_reason_behind_its_class() {
             REASON_NO_AVAILABLE_WORKERS,
         ),
         (
-            overload::shed_pd_admission("decode-1", "m", 4, 5),
+            overload::shed_pd_admission("decode-1", "m", 4, 2),
             REASON_OVERLOAD_SHED,
+        ),
+        (
+            overload::refuse_wider_than_decode_window("m", 4, 5),
+            REASON_INVALID_REQUEST,
         ),
         (prefill_queue_full(), REASON_OVERLOAD_SHED),
         (
@@ -283,11 +287,9 @@ fn a_response_names_the_reason_behind_its_class() {
     }
 }
 
-/// A refusal the gateway answers on its own counts as `unavailable`,
-/// whatever its status; a worker's answer with the same status keeps its
-/// class; the client-facing type of either is the status's, unchanged.
+/// Capacity refusals count as unavailable without changing the client-visible type.
 #[test]
-fn a_refusal_the_gateway_answers_on_its_own_counts_as_unavailable() {
+fn a_gateway_capacity_refusal_counts_as_unavailable() {
     use crate::routers::{
         common::{overload, placement},
         error,
@@ -295,7 +297,7 @@ fn a_refusal_the_gateway_answers_on_its_own_counts_as_unavailable() {
 
     let refusals = [
         placement::no_available_workers("every worker is down"),
-        overload::shed_pd_admission("decode-1", "m", 4, 5),
+        overload::shed_pd_admission("decode-1", "m", 4, 2),
         error::service_unavailable(SELECTION_QUEUE_TIMEOUT_ERROR_CODE, "waited too long"),
     ];
     for refusal in &refusals {
@@ -335,17 +337,21 @@ fn a_refusal_the_gateway_answers_on_its_own_counts_as_unavailable() {
             extract_error_code_from_response(&response)
         );
     }
-    // Two refusals of the gateway's own are no capacity refusal: a spec
-    // that binds no plan of the request's kind, and a decision Grand
-    // Central itself failed. No wait clears either, and each keeps its
-    // class by status.
-    for response in [
-        placement::no_plan_bound("m", "single-request"),
-        placement::decision_failed("m"),
+    // Waiting cannot fix an unbound plan, a failed decision or an oversized request.
+    for (response, error_type) in [
+        (
+            placement::no_plan_bound("m", "single-request"),
+            "backend_error",
+        ),
+        (placement::decision_failed("m"), "backend_error"),
+        (
+            overload::refuse_wider_than_decode_window("m", 4, 5),
+            "validation_error",
+        ),
     ] {
         assert_eq!(
             error_type_for_response(&response),
-            "backend_error",
+            error_type,
             "{}",
             extract_error_code_from_response(&response)
         );
