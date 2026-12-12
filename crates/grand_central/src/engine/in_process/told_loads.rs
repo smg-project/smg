@@ -123,6 +123,8 @@
 //! cost no allocation. Those of a report of several ranks cost one list of
 //! the document's columns.
 
+use std::sync::Arc;
+
 use smg_worker::load::state::LoadSnapshot;
 
 use super::{
@@ -148,28 +150,28 @@ impl InProcess {
     /// one at hand already. An upkeep tells that one where the upkeep
     /// before it owed a whole read of the registry and did not make it.
     ///
-    /// An engine with no such stage returns at once. Else the registry's
-    /// ready words are heard first ([`Self::follow_so_far`]), and nothing
-    /// is told while the task follows no registry. Each new report is
-    /// found once and told to every such stage, ahead of the next: its
-    /// named values stand in `cells`, the one row the task keeps for them.
-    /// A stage's panic at a report is held and counted
-    /// ([`Self::upkeep_faults`]), each report under a catch of its own:
-    /// the stage hears the ones behind it.
+    /// Load limits take the snapshot even when no stage needs reports.
+    /// Stages hear reports only after pending registry events, and only
+    /// while the task follows a registry. They share one conversion per
+    /// report in `cells`. A stage's panic counts toward [`Self::upkeep_faults`]
+    /// and does not prevent the stage from hearing later reports.
     pub(super) fn tell_loads(
         &self,
         members: &mut Option<Follow>,
         cells: &mut SignalCells,
-        newest: &LoadSnapshot,
+        newest: &Arc<LoadSnapshot>,
     ) {
         let document = self.document.load();
         let engine = document.spec.engine();
-        // The load limits of an admission that is on read the snapshot first,
-        // under the task's catch: each worker's new report restates its
-        // part ([`Self::admitted_loads`]).
-        if engine.admitted().is_some() {
+        if let Some(admitted) = engine
+            .admitted()
+            .filter(|admitted| admitted.has_load_limits())
+        {
             let now = tokio::time::Instant::now().into_std();
-            let _restated = self.held(|| self.admitted_loads(newest, now));
+            let _restated = self.held(|| {
+                admitted.publish(newest, &self.clock, now);
+                self.tickets.reported(document.as_ref(), now);
+            });
         }
         if !engine.keeps_loads() {
             return;

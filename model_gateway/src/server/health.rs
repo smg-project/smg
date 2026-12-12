@@ -23,8 +23,8 @@
 //!    `StatusChanged` (`ActivateWorkersStep`, the worker manager's health
 //!    state machine, the mesh inbound refresh in
 //!    `WorkerRegistry::on_remote_worker_state`), so the checkpoint covers
-//!    what no event carries: tokenizer registrations and removals. (A
-//!    lagged broadcast recomputes in the event arm itself.)
+//!    tokenizer changes and the first load reports. A lagged broadcast
+//!    triggers a recompute too.
 //!
 //! 2. **Dedicated probe listener.** When `--health-check-port` (config
 //!    `health_check_port`) is set, `/liveness`, `/readiness`, and `/health`
@@ -76,6 +76,7 @@
 //! the list it last followed.
 
 use std::{
+    collections::HashSet,
     net::SocketAddr,
     sync::{Arc, Weak},
     time::Duration,
@@ -96,10 +97,11 @@ use openai_protocol::{
 };
 use serde::Serialize;
 use serde_json::json;
+use smg_grand_central::engine::Role;
 use smg_worker::{
-    identity::basic::{Worker, WorkerType},
+    identity::basic::{ConnectionMode, Worker, WorkerType},
     pd::prepared_input,
-    registry::event::WorkerEvent,
+    registry::{event::WorkerEvent, worker_model_ids, Generation},
 };
 use tokio::{
     sync::broadcast::{
@@ -121,19 +123,15 @@ use crate::{
     routers::{
         common::{
             overload,
-            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
+            pair_index::PdWire,
+            snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         grpc::multimodal::{mm_settings, models_without_media_processing},
     },
     server::{connection_timeouts::ConnectionTimeouts, http_acceptor},
 };
 
-/// How often the maintainer re-derives readiness from the registry even
-/// without worker events. This bounds the staleness of what no event
-/// carries (tokenizer registrations and removals, and the pairing mode and
-/// the shed word in force) and is deliberately
-/// shorter than the metrics collectors' 3s checkpoint: readiness gates
-/// traffic, so a flip should land within one probe interval.
+/// Recheck tokenizers, load reports and routing settings even without worker events.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The reason `/readiness` gives while a gateway under a controller has
@@ -152,6 +150,8 @@ pub struct ReadinessSnapshot {
     /// registered (`true` when autoload is disabled — the gateway does not
     /// manage tokenizers at all then).
     pub tokenizers_ready: bool,
+    /// Only startup waits for reports. Worker and tokenizer checks continue.
+    pub startup_complete: bool,
     /// Number of healthy workers (reported in the ready response body).
     pub healthy_workers: usize,
     /// Total number of registered workers (reported in the ready response
@@ -179,14 +179,14 @@ pub struct ReadinessSnapshot {
 /// body. The same predicates the gateway-level decision reads, over the
 /// workers of this model alone: a Ready worker (one per role the PD/EPD mode
 /// needs; the fleet-level thresholds stay the gateway's), then the tokenizer
-/// of every healthy worker on the gRPC pipeline.
+/// of every healthy worker on the gRPC pipeline and any required load reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelReadiness {
     pub model: String,
     pub ready: bool,
     /// Why the model is not ready (`no_healthy_worker`, `draining` when every
     /// worker of it drains, `no_healthy_prefill_worker` and its encode and
-    /// decode siblings, `tokenizer_not_ready`); absent on a ready model.
+    /// decode siblings, `tokenizer_not_ready`, `load_report_not_kept`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
     pub healthy_workers: usize,
@@ -342,6 +342,40 @@ impl std::fmt::Debug for ProbeState {
     }
 }
 
+fn model_less_http_pools(
+    fleet: &[Arc<dyn Worker>],
+    config: &RouterConfig,
+    pairing: PdPairingMode,
+) -> &'static [RoutingPool] {
+    if config.enable_igw || config.connection_mode != ConnectionMode::Http {
+        return &[];
+    }
+    // Registration publishes the fleet before the model index.
+    match config.mode {
+        RoutingMode::Regular { .. } => {
+            let mut ids = fleet.iter().flat_map(worker_model_ids);
+            if ids.next().is_some_and(|first| ids.any(|id| id != first)) {
+                return &[RoutingPool::HttpRegular];
+            }
+        }
+        RoutingMode::PrefillDecode { .. } => {
+            // A compatible untagged pair takes precedence over the fleet.
+            let untagged = fleet.iter().filter(|worker| {
+                worker_model_ids(worker).iter().any(|id| id == UNKNOWN_MODEL_ID)
+            });
+            let literal = ModelWorkerSnapshot::of(untagged.cloned().collect());
+            if !literal.pd_pairs(PdWire::Http, pairing).can_pair() {
+                return &[RoutingPool::HttpPrefill, RoutingPool::HttpDecode];
+            }
+        }
+        RoutingMode::EncodePrefillDecode { .. }
+        | RoutingMode::OpenAI { .. }
+        | RoutingMode::Anthropic { .. }
+        | RoutingMode::Gemini { .. } => {}
+    }
+    &[]
+}
+
 impl ProbeState {
     /// Create probe state with an all-not-ready snapshot (matches the
     /// previous behaviour for an empty registry). The first recompute by
@@ -367,6 +401,46 @@ impl ProbeState {
             follower: follower.map(Arc::downgrade),
             policies: policies.map(Arc::downgrade),
         })
+    }
+
+    fn models_awaiting_reports(
+        &self,
+        fleet: &[Arc<dyn Worker>],
+        healthy: &[&Arc<dyn Worker>],
+        config: &RouterConfig,
+        pairing: PdPairingMode,
+    ) -> HashSet<String> {
+        let mut waiting = HashSet::new();
+        let engine = self
+            .policies
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .and_then(|p| p.engine());
+        let Some(missing) = engine.and_then(|engine| engine.missing_load_reports()) else {
+            return waiting;
+        };
+        let wildcard = model_less_http_pools(fleet, config, pairing);
+        for &worker in healthy {
+            let member = worker.as_ref();
+            if RoutingPool::External.matches(member) {
+                continue;
+            }
+            let role = Role::from(*member.worker_type());
+            let counts_tokens = RoutingPool::HttpPrefill.matches(member);
+            for model in worker_model_ids(worker) {
+                if missing(&model, role, member)
+                    || (counts_tokens && missing(&model, Role::Single, member))
+                {
+                    waiting.insert(model);
+                }
+            }
+            if wildcard.iter().any(|pool| pool.matches(member))
+                && missing(UNKNOWN_MODEL_ID, role, member)
+            {
+                waiting.insert(UNKNOWN_MODEL_ID.to_owned());
+            }
+        }
+        waiting
     }
 
     /// The pairing mode in force, which a prepared-input pipeline is judged
@@ -537,7 +611,7 @@ impl ProbeState {
         model_ids.sort_unstable();
         let pairing = self.pairing_in_force(router_config);
         let shed = worker_registry.overload_shed_enabled();
-        let models: Vec<_> = model_ids
+        let mut models: Vec<_> = model_ids
             .into_iter()
             .filter(|model| model != UNKNOWN_MODEL_ID)
             .filter_map(|model| {
@@ -554,7 +628,7 @@ impl ProbeState {
                 })
             })
             .collect();
-        {
+        let started = {
             let previous = self.readiness.load();
             if media_unserved != previous.models_without_media_processing {
                 if media_unserved.is_empty() {
@@ -574,12 +648,26 @@ impl ProbeState {
                     );
                 }
             }
-        }
+            previous.startup_complete
+        };
 
+        let workers_ready =
+            workers_ready && (!router_config.is_sglang_epd() || models.iter().any(|m| m.ready));
+        let startup_complete = started || {
+            let waiting =
+                self.models_awaiting_reports(&workers, &healthy_workers, router_config, pairing);
+            for model in &mut models {
+                if model.ready && waiting.contains(&model.model) {
+                    model.ready = false;
+                    model.reason = Some("load_report_not_kept");
+                }
+            }
+            workers_ready && tokenizers_ready && waiting.is_empty()
+        };
         self.readiness.store(Arc::new(ReadinessSnapshot {
-            workers_ready: workers_ready
-                && (!router_config.is_sglang_epd() || models.iter().any(|m| m.ready)),
+            workers_ready,
             tokenizers_ready,
+            startup_complete,
             healthy_workers: healthy_workers.len(),
             total_workers: workers.len(),
             roles,
@@ -634,7 +722,7 @@ impl ProbeState {
         }
 
         let snapshot = self.readiness.load();
-        if snapshot.workers_ready && snapshot.tokenizers_ready {
+        if snapshot.workers_ready && snapshot.tokenizers_ready && snapshot.startup_complete {
             let mut body = json!({
                 "status": "ready",
                 "healthy_workers": snapshot.healthy_workers,
@@ -650,10 +738,12 @@ impl ProbeState {
             body["models"] = json!(snapshot.models);
             mark_probe((StatusCode::OK, Json(body)).into_response())
         } else {
-            let reason = if snapshot.workers_ready {
+            let reason = if !snapshot.workers_ready {
+                "insufficient healthy workers"
+            } else if !snapshot.tokenizers_ready {
                 "tokenizer not yet registered"
             } else {
-                "insufficient healthy workers"
+                "load report not yet kept"
             };
             let mut body = json!({"status": "not ready", "reason": reason});
             if let Some(roles) = snapshot.roles {
@@ -748,8 +838,7 @@ pub fn spawn_readiness_maintainer(
                     }
                 }
                 _ = checkpoint.tick() => {
-                    // Catch what no event carries: tokenizer registrations
-                    // and removals, and the two words in force.
+                    // Recheck state that has no worker event.
                 }
             }
 

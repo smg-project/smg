@@ -21,7 +21,10 @@ use std::{
 
 use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
-use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
+use smg_worker::{
+    identity::basic::Worker,
+    load::state::{LoadReceiver, LoadSnapshot},
+};
 use tokio::time::{self, MissedTickBehavior};
 
 use super::{
@@ -32,6 +35,7 @@ use crate::{
     engine::{
         decision_engine::{DecisionEngine, RequestMaker},
         framework::release,
+        view::Role,
     },
     load::SignalCells,
     stages::Lifecycle,
@@ -83,14 +87,8 @@ impl Loads {
         (feed.0 != taken).then(|| feed.clone())
     }
 
-    /// Keeps the newest snapshot of `feed` at hand, behind `tell`, which
-    /// is handed it first: a decision reads no report of it in the
-    /// engine's snapshot until `tell` has ended. A list first asked
-    /// between the telling and the keep enters its workers in its load
-    /// limits' pool with the reports of the snapshot before. They read the
-    /// newer reports at the next telling: as a rule the monitor's next
-    /// publication.
-    fn keep(&self, feed: Option<&mut LoadReceiver>, tell: impl FnOnce(&LoadSnapshot)) {
+    /// Stages hear the reports before decisions can read the snapshot.
+    fn keep(&self, feed: Option<&mut LoadReceiver>, tell: impl FnOnce(&Arc<LoadSnapshot>)) {
         if let Some(feed) = feed {
             let newest = Arc::clone(&feed.borrow_and_update());
             tell(&newest);
@@ -333,6 +331,34 @@ impl InProcess {
             }
         };
         self.loads.keep(feed, tell);
+    }
+
+    /// Returns a check for missing reports under one policy and one kept snapshot.
+    /// A gateway that asks a controller or has no load limits needs no check.
+    pub fn missing_load_reports(&self) -> Option<impl Fn(&str, Role, &dyn Worker) -> bool + '_> {
+        let document = self.document.load();
+        if self.asks.load(Ordering::Acquire)
+            || !document.spec.engine().admitted()?.has_load_limits()
+        {
+            return None;
+        }
+        let snapshot = self.loads.newest();
+        Some(move |model: &str, role: Role, worker: &dyn Worker| {
+            if snapshot
+                .as_ref()
+                .is_some_and(|loads| loads.report_for(worker).is_some())
+            {
+                return false;
+            }
+            let spec = &document.spec;
+            let Some(mask) = spec.engine().report_labels(model, role) else {
+                return false;
+            };
+            mask == 0
+                || spec
+                    .lists()
+                    .matches_labels(mask, &worker.metadata().spec.labels)
+        })
     }
 
     /// Whether the document in force has a use for a load snapshot: it

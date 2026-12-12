@@ -47,6 +47,8 @@ use crate::{
     },
 };
 
+mod first_report;
+
 pub(in crate::engine::in_process) const MODEL: &str = "model-a";
 
 /// The engine of a stock document, as a host that spawns its task holds it.

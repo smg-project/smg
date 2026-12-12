@@ -3,9 +3,8 @@
 //!
 //! Each program is a process of its own on free loopback ports, with its
 //! output in a file of the cell's run folder. The workers start first, then
-//! the gateway with their addresses and the cell's spec. The bed is up once
-//! the gateway reads every worker as healthy, and every program ends when
-//! the bed is stopped or dropped.
+//! the gateway with their addresses and the cell's spec. Every program ends
+//! when the bed is stopped or dropped.
 
 use std::{
     collections::BTreeSet,
@@ -199,7 +198,7 @@ pub struct Bed {
 
 impl Bed {
     /// Starts the cell's programs under `dir`, the cell's run folder, and
-    /// waits until the gateway reads every worker as healthy. A start that
+    /// waits for healthy workers and a ready gateway. A start that
     /// fails leaves no program behind. The run folder is the harness's own
     /// before any file in it is removed or written: see `own_run_folder`.
     /// The cell's own folder is refused first, by a message that says so.
@@ -312,6 +311,9 @@ impl Bed {
             .collect();
         let workers = format!("{}/workers", bed.gateway);
         bed.until_ready(client, &workers, deadline, |list| all_healthy(list, &urls))
+            .await?;
+        let readiness = format!("{}/readiness", bed.gateway);
+        bed.until_ready(client, &readiness, deadline, |_| true)
             .await?;
         // An answer can come from another process that holds a port of this
         // bed: the bed is up only with every program of its own alive on

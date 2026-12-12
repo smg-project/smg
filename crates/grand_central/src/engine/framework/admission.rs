@@ -5,8 +5,7 @@
 //! can hold. The engine keeps each load limit's use and ceiling for an
 //! admission and a model ([`LoadLimits`]) and restates them at four events:
 //!
-//! - **A load report lands** ([`Admitted::reported`]). A report restates
-//!   its own worker's part alone.
+//! - **A load report lands.** Only the reporting worker's part changes.
 //! - **A send is counted** ([`Admitted::sent`]), on its request's road:
 //!   two adds a pool. It ends at its worker's next restate, where the
 //!   side's count of sends lets it go, or where its request has ended
@@ -340,6 +339,7 @@ use crate::{
 pub(crate) mod booked;
 pub(crate) mod edges;
 pub(crate) mod put_out;
+mod readiness;
 
 pub(crate) use booked::{BandEntries, BandTerms, Hold, DECODES, ENCODERS, FIRST};
 
@@ -1434,18 +1434,13 @@ impl Held {
         }
     }
 
-    /// Takes the worker's report of `loads` where its sample is new, and
-    /// its named values under `columns`: the document's, where a load limit
-    /// names a signal, and none where no load limit does. The values are made
-    /// by the crate's one conversion of a report, so a load limit reads what a
-    /// decision reads of the same report.
     fn read(
         &mut self,
         loads: &LoadSnapshot,
         clock: &DecisionClock,
         columns: &[SignalColumn],
     ) -> bool {
-        let Some((report, sampled_at)) = loads.report_or_kept(self.worker.url()) else {
+        let Some((report, sampled_at)) = loads.report_for(&*self.worker) else {
             return false;
         };
         if self.sampled_at == Some(sampled_at) {
@@ -1589,6 +1584,7 @@ struct Known {
 /// beyond a list's first ask.
 #[derive(Debug, Default)]
 struct Kept {
+    latest: Option<Arc<LoadSnapshot>>,
     known: Vec<Known>,
     workers: FxHashMap<Key, Held>,
 }
@@ -2072,6 +2068,12 @@ impl Admitted {
         *self.of_binding.get(at as usize)?
     }
 
+    fn report_bands(&self, index: usize, pool: usize) -> Option<(i32, i32)> {
+        let admission = self.admissions.get(index)?;
+        let reads = |rule: &LoadLimitRule| rule.pool == pool && rule.reads_report();
+        (admission.hold.enforce && admission.rules.iter().any(reads)).then_some(admission.bands)
+    }
+
     /// What the load limits ask of the engine's host, as a stage states its
     /// needs: the load reports, and each request's size. A report ends the
     /// sends before it, so a load limit that counts sends needs the reports
@@ -2188,17 +2190,8 @@ impl Admitted {
         Some(load_limits)
     }
 
-    /// A list of `load_limits`' pool `pool` was asked first: its workers, known
-    /// to decisions by the ids beside them, stand in the pool from here
-    /// on, beside those of every other list of the pool that still stands.
-    /// Each is read its report of `loads` and restated, so the request
-    /// that asked first is judged over the pool it reads.
-    ///
-    /// `cut` are the places of the list that stand in the pool, ascending,
-    /// where the admission's bindings hold their workers to labels: the
-    /// workers a decision of theirs can take. No other worker of the list
-    /// is a member, so no report and no send of one moves a load limit. `None`
-    /// is the whole list.
+    /// Adds the list to its pool on first use. Only positions in the binding's label
+    /// cut join, in ascending order. Without a cut the whole list joins.
     pub(crate) fn staffed(
         &self,
         load_limits: &Arc<LoadLimits>,
@@ -2212,6 +2205,7 @@ impl Admitted {
         let Kept {
             known,
             workers: held,
+            ..
         } = &mut *kept;
         let Some(known) = known
             .iter_mut()
@@ -2230,27 +2224,27 @@ impl Admitted {
         for ((_, key), worker) in members {
             let held = held.entry(key).or_insert_with(|| Held::of(worker));
             if !held.holds(worker) {
-                // The address registered again: the list asked last holds
-                // the object that stands, and its report is read anew. A
-                // list asked behind its successor holds it only while it
-                // stands: a whole pass gives the entry of a list that fell
-                // the object a standing list names.
+                // The last list to join chooses the worker at this address.
+                // A whole pass replaces it if no live list still names it.
                 held.stand_as(worker);
             }
             held.join(load_limits, pool);
         }
-        // The pool's members are listed ahead of the pass that reads their
-        // counts of sends: a place over a list that names one of them
-        // owes its send from the next number on ([`Self::lists_one`]).
+        // List the members before reading their sends so later sends reach the pool.
         self.list(keys.iter().map(|(_, (id, _))| *id));
         known.lists[pool].push((Arc::downgrade(workers), keys));
-        self.restated(&mut kept, loads, clock, now, true);
+        // Publication and first use share the lock. A request may have read an older snapshot.
+        let latest = kept.latest.clone();
+        self.restated(&mut kept, latest.as_deref().or(loads), clock, now, true);
     }
 
-    /// A load snapshot was published: each worker whose report is new in
-    /// `loads` is restated, and no other. A host calls it at each
-    /// publication of its load channel; a snapshot told twice restates
-    /// nothing the second time.
+    pub(crate) fn publish(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {
+        let mut kept = self.kept.lock();
+        kept.latest = Some(Arc::clone(loads));
+        self.restated(&mut kept, Some(loads), clock, now, false);
+    }
+
+    /// A host without an engine task supplies snapshots itself.
     pub(crate) fn reported(&self, loads: &LoadSnapshot, clock: &DecisionClock, now: Instant) {
         self.restated(&mut self.kept.lock(), Some(loads), clock, now, false);
     }
@@ -2413,7 +2407,7 @@ impl Admitted {
         whole: bool,
     ) {
         let now_micros = clock.micros(now);
-        let Kept { known, workers } = kept;
+        let Kept { known, workers, .. } = kept;
         if whole {
             // Each pool's workers: those of its lists that still stand.
             let mut standing = FxHashSet::default();
@@ -2545,7 +2539,7 @@ impl Admitted {
         let now_micros = clock.micros(now);
         let decode = went.pair.map(|pair| (pair.decode_id, pair.decode_dp_rank));
         let mut kept = self.kept.lock();
-        let Kept { known, workers } = &mut *kept;
+        let Kept { known, workers, .. } = &mut *kept;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
             .flatten()
@@ -3062,27 +3056,26 @@ impl Engine {
         }
     }
 
-    /// Whether a binding a request of `model` can take at `phase` names
-    /// an admission that is on, one that states a load limit or one that states
-    /// a rate limit ([`Admitted::named_at`]). Such a request is asked a word
-    /// ahead of its decision: it is charged there, and judged. Where no
-    /// binding of the model asks a fact of a request, its first binding
-    /// takes every request of it.
+    fn admission_bindings<'a>(
+        &'a self,
+        model: &'a str,
+        phase: Phase,
+    ) -> impl Iterator<Item = u32> + 'a {
+        let first = if self.matches_requests() {
+            None
+        } else {
+            self.binding_position(model, phase)
+        };
+        let places = self.taker_places(model, phase);
+        let positions = places.filter_map(|at| u32::try_from(at).ok());
+        first.into_iter().chain(positions)
+    }
+
     pub(crate) fn admits_for(&self, model: &str, phase: Phase) -> bool {
-        let Some(admitted) = self.admitted.as_ref() else {
-            return false;
-        };
-        let named = |at: usize| u32::try_from(at).is_ok_and(|at| admitted.named_at(at));
-        let at_of = |taker: &super::Entry| {
-            let mut bindings = self.bindings.iter();
-            bindings.position(|entry| std::ptr::eq(entry, taker))
-        };
-        let mut takers = self.takers(model, phase).peekable();
-        if takers.peek().is_none() {
-            let first = self.binding_position(model, phase);
-            return first.is_some_and(|at| named(at as usize));
-        }
-        takers.any(|(taker, _)| at_of(taker).is_some_and(named))
+        self.admitted().is_some_and(|admitted| {
+            self.admission_bindings(model, phase)
+                .any(|at| admitted.named_at(at))
+        })
     }
 
     /// Whether an admission that is on states a limit by tenant: the
@@ -3102,37 +3095,18 @@ impl Engine {
         admissions.any(|of| of.hold.entries.by_tenant())
     }
 
-    /// The admission that the bindings of `model` at `phase` name, where
-    /// it is on and states a load limit, and whether every binding a request
-    /// of the model can take there names it. A document's check holds
-    /// those bindings to one such admission among them: each names it, or
-    /// names none. One that names an admission with no load limit names none
-    /// here. Where one names none, a request is held by its own binding's
-    /// word ([`Self::binding_position_of`]).
-    ///
-    /// The third word is the mask of labels the bindings that name it hold
-    /// their workers to ([`Self::hold_to_labels`]), zero where they list
-    /// none. The same check holds those bindings to the same labels, so
-    /// the first of them answers for all.
+    /// Bindings that name a load limit share one admission and label mask.
+    /// Unless all name it, a request checks its own binding.
     pub(crate) fn admission_for(&self, model: &str, phase: Phase) -> Option<(usize, bool, u64)> {
-        let admitted = self.admitted.as_ref()?;
-        let named = |at: usize| admitted.of_binding(u32::try_from(at).ok()?);
-        let at_of = |taker: &super::Entry| {
-            let mut bindings = self.bindings.iter();
-            bindings.position(|entry| std::ptr::eq(entry, taker))
-        };
-        let takers = self.takers(model, phase);
-        let (mut admission, mut every, mut any) = (None, true, false);
-        for (taker, _) in takers {
-            let name = at_of(taker).and_then(named);
-            let held = name.map(|name| (name, taker.labels));
-            (admission, every, any) = (admission.or(held), every && name.is_some(), true);
-        }
-        if !any {
-            // No binding of the model asks a fact of a request: its first
-            // binding takes every request of it.
-            let at = self.binding_position(model, phase)?;
-            admission = named(at as usize).map(|name| (name, self.labels_at(at)));
+        let admitted = self.admitted()?;
+        let mut admission = None;
+        let mut every = true;
+        for at in self.admission_bindings(model, phase) {
+            if let Some(name) = admitted.of_binding(at) {
+                admission.get_or_insert_with(|| (name, self.labels_at(at)));
+            } else {
+                every = false;
+            }
         }
         let (admission, labels) = admission?;
         Some((admission, every, labels))
