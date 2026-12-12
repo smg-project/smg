@@ -181,6 +181,37 @@ fn assert_each_blend(pixels: &[[u8; 4]]) {
     }
 }
 
+/// The 256-bit words of eight pixels: on a core with AVX2 (and a build
+/// without it on for all of its code) they take every whole group of eight
+/// and write the reference's blend of each of its pixels, and nothing behind
+/// the last group; elsewhere they take none and write nothing. Every channel
+/// value at every alpha, and every length up to two groups and a tail.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_words_of_eight_pixels_blend_every_whole_group() {
+    let rgba = image::RgbaImage::from_fn(256, 256, |value, alpha| {
+        image::Rgba([value as u8, !(value as u8), value as u8 ^ 0x5a, alpha as u8])
+    });
+    let (pixels, _) = rgba.as_raw().as_chunks::<4>();
+    let kernel = std::arch::is_x86_feature_detected!("avx2") && !cfg!(target_feature = "avx2");
+    for len in (0..=23).chain([pixels.len() - 5, pixels.len()]) {
+        // Every alpha but the last rows' near 255 for the short lengths.
+        let start = (pixels.len() - len).min(12_345);
+        let pixels = &pixels[start..start + len];
+        let mut out = vec![0x5a; 3 * len];
+        let done = blend_avx2::in_eights(pixels, &mut out);
+        assert_eq!(done, if kernel { len / 8 * 8 } else { 0 }, "of {len}");
+        let (blended, behind) = out.split_at(3 * done);
+        for (rgb, px) in blended.as_chunks::<3>().0.iter().zip(pixels) {
+            assert_eq!(*rgb, blend(*px), "{px:?} of {len}");
+        }
+        assert!(
+            behind.iter().all(|&byte| byte == 0x5a),
+            "behind the groups of {len}"
+        );
+    }
+}
+
 /// Every channel value at every alpha, 65,536 pixels: the composite and each
 /// loop of the blend are the reference's blend.
 #[test]

@@ -7177,16 +7177,147 @@ fn blend_over_white_by_arithmetic(pixels: &[[u8; 4]], out: &mut [u8]) {
 
 /// The blend of [`composite_over_white`]. `multiversion` compiles it with
 /// AVX2 and without and selects the clone at the first call. With AVX2 the
-/// arithmetic takes fewer instructions than the table reads; in the narrower
-/// vectors of the clone without AVX2 it takes more, so that clone reads the
-/// table. A build with AVX2 on for all of its code runs the arithmetic in
-/// both clones and never reads the table.
+/// whole groups of eight pixels take [`blend_avx2::in_eights`] and the
+/// pixels behind them the arithmetic, both fewer instructions than the table
+/// reads; in the narrower vectors of the clone without AVX2 the arithmetic
+/// takes more, so that clone reads the table. A build with AVX2 on for all of
+/// its code runs the arithmetic over every pixel in both clones and never
+/// reads the table (`kernel_or_plain!` says why it calls no kernel).
 #[cfg(target_arch = "x86_64")]
 #[multiversion::multiversion(targets("x86_64+avx2"))]
 fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
     multiversion::target::match_target! {
-        "x86_64+avx2" => blend_over_white_by_arithmetic(pixels, out),
+        "x86_64+avx2" => {
+            let done = blend_avx2::in_eights(pixels, out);
+            let (_, rest) = pixels.split_at(done);
+            let (_, rest_out) = out.split_at_mut(3 * done);
+            blend_over_white_by_arithmetic(rest, rest_out);
+        },
         _ => blend_over_white_by_table(pixels, out),
+    }
+}
+
+/// The blend of [`blend_over_white_by_arithmetic`] eight pixels to a 256-bit
+/// word: each pixel's four bytes widen to sixteen-bit lanes where they stand,
+/// its alpha is copied into the lanes of its three colors, the sum and its
+/// quotient by 255 are those of the arithmetic, and the color bytes of each
+/// half of the word are packed together and written as the twelve bytes of
+/// its four pixels. No `unsafe`: the words move through `bytemuck` casts of
+/// exact-size arrays.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    target_feature = "avx2",
+    expect(
+        dead_code,
+        reason = "a build with AVX2 on for all of its code calls no kernel"
+    )
+)]
+mod blend_avx2 {
+    use core::arch::x86_64::{
+        __m256i, _mm256_add_epi16, _mm256_mullo_epi16, _mm256_packus_epi16, _mm256_set1_epi16,
+        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_sub_epi16,
+        _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+    };
+
+    use multiversion::multiversion;
+
+    use crate::vision::rgb_runs::avx2::kernel_or_plain;
+
+    /// The leading whole groups of eight pixels of `pixels` blended over
+    /// white into `out` (three bytes a pixel); returns the pixels done, the
+    /// rest (fewer than eight) is the caller's. Zero, with nothing written,
+    /// on a core without AVX2 and in a build with AVX2 on for all of its
+    /// code.
+    pub(super) fn in_eights(pixels: &[[u8; 4]], out: &mut [u8]) -> usize {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return 0;
+        }
+        eights(pixels, out)
+    }
+
+    #[multiversion(targets("x86_64+avx2"))]
+    fn eights(pixels: &[[u8; 4]], out: &mut [u8]) -> usize {
+        kernel_or_plain!(blend_eights(pixels, out), {
+            let _ = (pixels, out);
+            0
+        })
+    }
+
+    /// In each half of a word of two pixels in sixteen-bit lanes, every lane
+    /// takes its pixel's alpha (lanes 3 and 7, bytes 6-7 and 14-15 of the
+    /// half; a byte shuffle reads within its half).
+    const ALPHA_LANES: [u8; 32] = {
+        let mut mask = [0u8; 32];
+        let mut byte = 0;
+        while byte < 32 {
+            let in_half = byte % 16;
+            mask[byte] = (in_half / 8 * 8 + 6 + in_half % 2) as u8;
+            byte += 1;
+        }
+        mask
+    };
+
+    /// In each half of a word of four packed pixels, the three color bytes
+    /// of each pixel moved to the front (twelve bytes), the alpha bytes
+    /// behind them dropped.
+    const COLORS_FIRST: [u8; 32] = {
+        let mut mask = [0x80u8; 32];
+        let mut half = 0;
+        while half < 2 {
+            let mut i = 0;
+            while i < 12 {
+                mask[16 * half + i] = (i / 3 * 4 + i % 3) as u8;
+                i += 1;
+            }
+            half += 1;
+        }
+        mask
+    };
+
+    /// Each sixteen-bit lane of `colors` (a channel value) blended over
+    /// white at the alpha in the same lane of `alpha`: the sum `value *
+    /// alpha + 255 * (255 - alpha) + 127` is at most 65,152 and `sum + 1 +
+    /// (sum >> 8)` at most 65,407, both within a lane, and the latter's high
+    /// byte is the quotient by 255.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn over_white(colors: __m256i, alpha: __m256i) -> __m256i {
+        let white = _mm256_sub_epi16(
+            _mm256_set1_epi16((255 * 255 + 127_u16).cast_signed()),
+            _mm256_mullo_epi16(alpha, _mm256_set1_epi16(255)),
+        );
+        let sum = _mm256_add_epi16(_mm256_mullo_epi16(colors, alpha), white);
+        let rounded = _mm256_add_epi16(
+            _mm256_add_epi16(sum, _mm256_set1_epi16(1)),
+            _mm256_srli_epi16::<8>(sum),
+        );
+        _mm256_srli_epi16::<8>(rounded)
+    }
+
+    /// [`in_eights`] in the clone with AVX2.
+    #[target_feature(enable = "avx2")]
+    fn blend_eights(pixels: &[[u8; 4]], out: &mut [u8]) -> usize {
+        let (groups, _) = pixels.as_chunks::<8>();
+        let (outs, _) = out.as_chunks_mut::<24>();
+        let alpha_lanes: __m256i = bytemuck::must_cast(ALPHA_LANES);
+        let colors_first: __m256i = bytemuck::must_cast(COLORS_FIRST);
+        let zero = _mm256_setzero_si256();
+        let mut done = 0;
+        for (group, rgb) in groups.iter().zip(outs) {
+            // Pixels 0-1 and 4-5 widen into `low`, 2-3 and 6-7 into `high`.
+            let word: __m256i = bytemuck::must_cast(*group);
+            let low = _mm256_unpacklo_epi8(word, zero);
+            let high = _mm256_unpackhi_epi8(word, zero);
+            let low = over_white(low, _mm256_shuffle_epi8(low, alpha_lanes));
+            let high = over_white(high, _mm256_shuffle_epi8(high, alpha_lanes));
+            // Each half holds pixels 0-3 (and 4-7) in order again.
+            let packed = _mm256_shuffle_epi8(_mm256_packus_epi16(low, high), colors_first);
+            let [first, second]: [[u8; 16]; 2] = bytemuck::must_cast(packed);
+            rgb[..12].copy_from_slice(&first[..12]);
+            rgb[12..].copy_from_slice(&second[..12]);
+            done += 8;
+        }
+        done
     }
 }
 
