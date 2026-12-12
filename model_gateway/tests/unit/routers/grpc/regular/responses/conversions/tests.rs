@@ -1,6 +1,6 @@
 use openai_protocol::{
     chat::ChatCompletionMessage,
-    common::{ChatLogProbs, StreamOptions, StringOrArray},
+    common::{StreamOptions, StringOrArray},
     responses::ReasoningEffort,
 };
 
@@ -8,6 +8,8 @@ use super::*;
 use crate::routers::grpc::common::responses::utils::{
     assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
 };
+
+mod logprobs;
 
 #[test]
 fn chat_to_responses_serializes_responses_api_usage() {
@@ -523,102 +525,107 @@ fn a_responses_request_s_sampling_knobs_reach_the_chat_request_only_when_set() {
 
 #[test]
 fn the_logprobs_include_entry_asks_the_chat_request_for_logprobs() {
-    let asked = ResponsesRequest {
-        input: ResponseInput::Text("What is 2+2?".to_string()),
-        model: "local-model".to_string(),
-        include: Some(vec![IncludeField::MessageOutputTextLogprobs]),
-        top_logprobs: Some(2),
-        ..Default::default()
-    };
-    let chat = responses_to_chat(&asked).unwrap();
-    assert!(chat.logprobs, "the include entry asks for logprobs");
-    assert_eq!(chat.top_logprobs, Some(2), "top_logprobs crosses as set");
+    use IncludeField::{MessageOutputTextLogprobs, ReasoningEncryptedContent};
 
-    let count_alone = ResponsesRequest {
-        include: None,
-        ..asked.clone()
-    };
-    assert!(
-        !responses_to_chat(&count_alone).unwrap().logprobs,
-        "top_logprobs alone attaches none"
-    );
-
-    let streamed = ResponsesRequest {
-        stream: Some(true),
-        ..asked
-    };
-    assert!(
-        !responses_to_chat(&streamed).unwrap().logprobs,
-        "a streamed request does not ask for them"
-    );
+    let scores = Some(vec![MessageOutputTextLogprobs]);
+    let both = Some(vec![ReasoningEncryptedContent, MessageOutputTextLogprobs]);
+    let reasoning = Some(vec![ReasoningEncryptedContent]);
+    for (include, stream, count, expected, alternatives) in [
+        (scores.clone(), None, None, true, None),
+        (scores.clone(), None, Some(0), true, None),
+        (both, Some(false), Some(2), true, Some(2)),
+        (scores.clone(), Some(true), Some(0), false, Some(0)),
+        (scores, Some(true), Some(2), false, Some(2)),
+        (reasoning, None, Some(2), false, Some(2)),
+        (None, None, Some(2), false, Some(2)),
+    ] {
+        let request = ResponsesRequest {
+            include,
+            stream,
+            top_logprobs: count,
+            ..items_request(
+                "local-model",
+                serde_json::json!([{"role": "user", "content": "What is 2+2?"}]),
+            )
+        };
+        for converted in [
+            responses_to_chat(&request),
+            responses_to_chat_in_tool_loop(&request, &[], &mut FoldedInput::default()),
+        ] {
+            let chat = converted.expect("a chat request");
+            assert_eq!(chat.logprobs, expected, "{:?}, {stream:?}", request.include);
+            assert_eq!(chat.top_logprobs, alternatives);
+        }
+    }
 }
 
-/// The wire output of a one-token answer scored with one alternative.
-fn scored_answer_output(reasoning_content: Option<&str>) -> serde_json::Value {
-    let logprobs: ChatLogProbs = serde_json::from_value(serde_json::json!({
-        "content": [{
-            "token": "Hi",
-            "logprob": -0.25,
-            "bytes": [72, 105],
-            "top_logprobs": [{"token": "Hey", "logprob": -1.5, "bytes": [72, 101, 121]}]
-        }]
-    }))
-    .expect("the chat logprobs parse");
-    let chat_response = ChatCompletionResponse::builder("chatcmpl_logprobs", "test-model")
-        .choices(vec![ChatChoice {
-            index: 0,
-            message: ChatCompletionMessage {
-                role: "assistant".to_string(),
-                content: Some("Hi".to_string()),
-                refusal: None,
-                annotations: Vec::new(),
-                tool_calls: None,
-                reasoning_content: reasoning_content.map(str::to_string),
-            },
-            logprobs: Some(logprobs),
-            finish_reason: Some("stop".to_string()),
-            matched_stop: None,
-            hidden_states: None,
-        }])
-        .usage(Usage::from_counts(5, 1))
+#[test]
+fn the_output_text_carries_the_list_of_token_entries_only_when_requested() {
+    use serde_json::{json, Value};
+
+    let entries = json!([{
+        "token": "Hi", "logprob": -0.25, "bytes": [72, 105],
+        "top_logprobs": [{"token": "Hey", "logprob": -1.5, "bytes": [72, 101, 121]}]
+    }]);
+    let lossy = |tokens: &[&str]| {
+        Value::Array(
+            tokens
+                .iter()
+                .map(|token| json!({"token": token, "logprob": -0.5, "top_logprobs": []}))
+                .collect(),
+        )
+    };
+    let ambiguous = lossy(&["�", "��", "�", "�"]);
+    let literal = lossy(&["��", "��", "�"]);
+    let trailing_control = lossy(&["Hi", ""]);
+    let mut unknown_candidate = entries.clone();
+    unknown_candidate[0]["top_logprobs"][0]["bytes"] = Value::Null;
+    let split_bytes = json!([
+        {"token": "�", "bytes": [0xc3], "logprob": -1.0, "top_logprobs": []},
+        {"token": "�", "bytes": [0xa9], "logprob": -2.0, "top_logprobs": []}
+    ]);
+    let scores = Some("message.output_text.logprobs");
+    let reasoning = Some("reasoning.encrypted_content");
+    for (include, stream, text, rows, expected) in [
+        (scores, false, "Hi", &entries, Some(&entries)),
+        (scores, false, "é", &split_bytes, Some(&split_bytes)),
+        (scores, false, "Hi", &json!([]), None),
+        (scores, false, "Hi", &Value::Null, None),
+        (scores, false, "Hi", &trailing_control, None),
+        (scores, false, "Hi", &lossy(&["Hi"]), None),
+        (scores, false, "Hi", &unknown_candidate, None),
+        (scores, false, "Ho", &entries, None),
+        (scores, false, "你好", &ambiguous, None),
+        (scores, false, "�中�", &literal, None),
+        (scores, true, "Hi", &entries, None),
+        (reasoning, false, "Hi", &entries, None),
+        (None, false, "Hi", &entries, None),
+    ] {
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "model": "test-model", "input": "Say hi", "include": include.map(|field| [field]),
+            "top_logprobs": 1, "stream": stream
+        }))
+        .expect("a Responses request");
+        let choice = serde_json::from_value(json!({
+            "index": 0, "message": {"role": "assistant", "content": text},
+            "logprobs": {"content": rows}, "finish_reason": "stop"
+        }))
+        .expect("a scored chat choice");
+        let output = scored_output(choice, &request);
+        let part = &output[0]["content"][0];
+        assert_eq!(part["text"], text);
+        assert_eq!(part.get("logprobs"), expected, "{output}");
+    }
+}
+
+fn scored_output(choice: ChatChoice, request: &ResponsesRequest) -> serde_json::Value {
+    let chat = ChatCompletionResponse::builder("chat_test", &request.model)
+        .created(0)
+        .choices(vec![choice])
         .build();
-
-    let response = chat_to_responses(
-        &chat_response,
-        &ResponsesRequest::default(),
-        None,
-        Some("resp_logprobs".to_string()),
-    )
-    .expect("chat response should convert");
-    serde_json::to_value(response).expect("response should serialize")["output"].take()
-}
-
-#[test]
-fn the_output_text_holds_its_logprobs_as_the_list_of_token_entries() {
-    let output = scored_answer_output(None);
-    let logprobs = &output[0]["content"][0]["logprobs"];
-    assert_eq!(
-        logprobs.as_array().map(Vec::len),
-        Some(1),
-        "one entry a token: {logprobs}"
-    );
-    assert_eq!(logprobs[0]["token"], "Hi");
-    assert_eq!(logprobs[0]["logprob"], -0.25);
-    assert_eq!(logprobs[0]["bytes"], serde_json::json!([72, 105]));
-    assert_eq!(logprobs[0]["top_logprobs"][0]["token"], "Hey");
-    assert_eq!(logprobs[0]["top_logprobs"][0]["logprob"], -1.5);
-}
-
-#[test]
-fn a_turn_that_reasoned_attaches_no_logprobs_to_its_output_text() {
-    let output = scored_answer_output(Some("plan"));
-    assert_eq!(output[0]["type"], "reasoning");
-    let text = &output[1]["content"][0];
-    assert_eq!(text["text"], "Hi");
-    assert!(
-        text.get("logprobs").is_none(),
-        "the reasoning's tokens would stand in the text's list: {text}"
-    );
+    let response =
+        chat_to_responses(&chat, request, request.tools.as_deref(), None).expect("a response");
+    serde_json::to_value(response.output).expect("output items")
 }
 
 #[test]
