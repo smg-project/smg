@@ -38,15 +38,14 @@
 //! the snapshot at hand at that upkeep: a channel's hand-over the earlier
 //! upkeep took was told ahead of the read.
 //!
-//! **Which reports.** The follow keeps, with each worker it holds, the
-//! sample instant of the report told last ([`Joined::told_at`]). A report is
-//! told where its sample instant is not that one: a worker's first report,
-//! a report that arrives again with the same counts and a new sample
-//! instant, and a sample earlier than the one told last. The report told
-//! last is not told again, however many snapshots in a row show it: a
-//! store's host tells every record at every publication and leaves a stage
-//! to tell new from old, and here a stage is handed the new ones alone. The
-//! follow writes what it holds of a worker again at a registration or a
+//! **Which reports.** Stages hear the first report and each change of
+//! report time, rank count or rank samples, even one that moves back. A
+//! poll can carry a push's time and change the ranks. The task compares
+//! each report with the last one told for the worker ([`Joined::told`]),
+//! so a snapshot with no report for it in between changes nothing.
+//! A store's host tells every record at every publication and leaves a
+//! stage to tell new from old.
+//! The follow reads a worker again at a registration or a
 //! replacement it hears of it, and at a whole read of the registry: the
 //! worker's report is then told once more, by the role and the rank read
 //! there. A snapshot answers by address. So a worker registered at the
@@ -58,8 +57,8 @@
 //! **What is told.** The worker under the id of its join, which is the id
 //! its lists name it by, its rank, and its report as a list's record states
 //! it ([`stated_report`]): the row at rest, its age left for a decision to
-//! state, and the sample's instant on the engine's decision clock. A worker
-//! object that stands for several ranks is told as its one record: the
+//! state, and the oldest rank's sample on the engine's decision clock. A
+//! worker object that stands for several ranks is told as its one record: the
 //! ranks' sum, under the rank its registration states.
 //!
 //! **Its named values.** The report is told with the values it states
@@ -84,9 +83,8 @@
 //! snapshot keeps one report a worker. So of two reports of one worker the
 //! task took no snapshot between, the earlier is told to no stage. The
 //! sample instants it is told do not say whether a report was passed over,
-//! and nothing counts them. A report whose counts change under a sample
-//! instant that stands is not told again: the worker crate states one
-//! instant for a worker object's several ranks. The task tells at a
+//! and nothing counts them. A change in counts alone under the same rank
+//! samples and report time is passed over. The task tells at a
 //! snapshot, and at the upkeep behind a whole read that was put off: a
 //! worker told as joined behind the last snapshot of a channel that
 //! publishes no more is told no report, unless such an upkeep tells the
@@ -115,13 +113,12 @@
 //! document owes a whole read of the registry ([`InProcess::apply`]),
 //! so each worker's report is told to its stages. Where a stage keeps reports,
 //! a snapshot is at hand for decisions behind its telling: the registry's
-//! ready words, one look-up for each joined worker, one conversion of each
-//! new report, its named values where a stage reads them, and the stages'
-//! own work at each. The values' row is the task's and keeps its room. It
-//! takes room at the first report, and again only under a document that
-//! declares more signals. Behind that, the values of a report of one rank
-//! cost no allocation. Those of a report of several ranks cost one list of
-//! the document's columns.
+//! ready words, a lookup for each joined worker, a comparison of its rank
+//! samples, one conversion of each new report, its named values where a
+//! stage reads them, and the stages' own work at each. The task allocates
+//! its row of named values at the first report and grows it only for a
+//! document with more signals. After that, one rank costs no allocation
+//! for its values. Several ranks cost one list of the document's columns.
 
 use smg_worker::load::state::LoadSnapshot;
 
@@ -135,18 +132,15 @@ use crate::{
         records::{stated_report, stated_signals},
         view::WorkerId,
     },
-    load::{ReportSignals, SignalCells},
+    load::{load_report::report_samples, ReportSignals, SignalCells},
     stages::Lifecycle,
     tracking::lease::Signal,
 };
 
 impl InProcess {
-    /// Tells the stages that keep load reports what is new in `newest`. For
-    /// each worker the follow told them as joined, that is its report
-    /// where the sample instant is not the one told last. `newest` is the
-    /// snapshot the task is about to keep at hand. At one call it is the
-    /// one at hand already. An upkeep tells that one where the upkeep
-    /// before it owed a whole read of the registry and did not make it.
+    /// Tells the stages each joined worker's new report before keeping
+    /// `newest`. An upkeep repeats the snapshot at hand if the previous
+    /// upkeep owed a whole read of the registry and did not make it.
     ///
     /// An engine with no such stage returns at once. Else the registry's
     /// ready words are heard first ([`Self::follow_so_far`]), and nothing
@@ -188,15 +182,11 @@ impl InProcess {
         }
     }
 
-    /// The report of `newest` for `worker`, which the stages know as `id`,
-    /// as a stage is told it, where its sample instant is not the one told
-    /// last of the worker: one look-up, and one conversion of a report that
-    /// is new. The instant counts as told from here on. Its named values
-    /// are written into `cells` where a stage that keeps reports keeps a
-    /// signal's column too ([`InForce::keepers_read_signals`]), and nothing
-    /// is converted for them elsewhere. A conversion that panics is held
-    /// and counted ([`Self::upkeep_faults`]), and its report is told to no
-    /// stage.
+    /// The new report of `worker`, known to the stages as `id`. Only a
+    /// stage that keeps a signal's column needs the named values in
+    /// `cells` ([`InForce::keepers_read_signals`]). A panic in conversion
+    /// counts as a fault ([`Self::upkeep_faults`]) and the report counts
+    /// as told, though no stage hears it.
     fn new_report<'c>(
         &self,
         document: &InForce,
@@ -206,7 +196,7 @@ impl InProcess {
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
         let (report, sampled_at) = newest.report(&worker.address)?;
-        if worker.told_at.replace(Some(sampled_at)) == Some(sampled_at) {
+        if !report_samples(report, sampled_at, &mut worker.told.borrow_mut()) {
             return None;
         }
         self.held(move || {

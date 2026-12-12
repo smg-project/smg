@@ -1,7 +1,4 @@
-//! The cases of a document's `admissions` and of a binding's `admission`:
-//! the forms a binding writes, each field at an edge of its range, a
-//! limit's four words and their bounds, the refusals the policy spec page
-//! lists and the three words the bindings of one model state alike.
+//! Admission fields, rate limits, host requirements and binding rules.
 
 use serde_json::{json, Value};
 
@@ -10,6 +7,7 @@ use crate::{document::spec::LOAD_LIMITS_LISTED, stages::registry::StageRegistry}
 
 mod bands;
 mod refusal;
+mod share;
 
 /// The least admission as a document writes it: one load limit that counts
 /// sends, and a scheduler with the retry range and one queue of the bands
@@ -678,16 +676,92 @@ fn an_empty_list_of_limits_reads_as_left_out() {
     }
 }
 
-/// A limit states four words: whose budget it is, an amount of requests, an
-/// amount of tokens and its mode. An admission that is off validates with
-/// its rate limits, beside its load limits or alone, and the document
-/// writes each rate limit back as it was written: a word left out where it
-/// is the default stays out.
+#[cfg(feature = "in-process")]
+#[test]
+fn shared_true_keeps_one_budget_for_every_tenant() {
+    use crate::engine::{framework::limits::judge, Engine};
+
+    let host = StageRegistry::builtin().stating_tenants();
+    let build = |key: &str, value: Value| {
+        let limit = json!({ key: value, "requests_per_minute": 1, "mode": "enforce" });
+        let document = holding(json!({ "rate_limits": [limit] }));
+        document.validate_in(&host, &[]).expect("a valid limit")
+    };
+    let refused = |engine: &Engine, tenant| {
+        let admitted = engine.admitted().expect("an active admission");
+        let (limits, enforces, _) = admitted.limited_of(0).expect("the binding's limits");
+        judge(limits, enforces, tenant, 0, 0, |_| ()).is_some()
+    };
+    for (by, shared) in [("admission", true), ("tenant", false)] {
+        let before = build("by", json!(by));
+        assert!(!refused(&before, 1));
+        let after = build("shared", json!(shared));
+        after.succeed(&before);
+        assert_eq!(after.asks_of_callers(), (!shared, false));
+        assert!(refused(&after, 1));
+        assert_eq!(refused(&after, 2), shared);
+        assert_eq!(refused(&after, 0), shared);
+
+        let changed = build("shared", json!(!shared));
+        changed.succeed(&after);
+        assert!(!refused(&changed, 1));
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_shared_limit_charges_cached_and_uncached_estimates_across_tenants() {
+    use crate::engine::framework::limits::{judge_estimated, Held};
+
+    let document = holding(json!({ "rate_limits": [{
+        "shared": true, "mode": "enforce",
+        "uncached_tokens_per_minute": 6, "cached_tokens_per_minute": 5
+    }] }));
+    let engine = document.validate().expect("a shared limit needs no tenant");
+    let admitted = engine.admitted().expect("an active admission");
+    assert!(admitted.takes_estimates());
+    let (limits, _, _) = admitted.limited_of(0).expect("the binding's limits");
+    let charge = |tenant, tokens, cached| {
+        judge_estimated(limits, tenant, Held::of(tokens, cached), 0, |_| ())
+    };
+    assert_eq!(charge(1, 10, 4), Ok(1));
+    assert!(charge(2, 1, 0).is_err(), "no uncached tokens remain");
+    assert_eq!(charge(2, 1, 1), Ok(1), "one cached token remains");
+    assert!(charge(3, 1, 1).is_err(), "no cached tokens remain");
+}
+
+#[test]
+fn a_limit_refuses_two_scope_keys() {
+    let read = serde_yaml::from_str::<AdmissionRateLimit>;
+    let conflict = "cannot set both `shared` and `by`";
+    for keys in [
+        "shared: false\nby: tenant",
+        "by: admission\nshared: true",
+        "shared: true\nby: tenant",
+        "by: admission\nshared: false",
+    ] {
+        let error = read(keys).expect_err("two scope keys").to_string();
+        assert!(error.contains(conflict), "{keys} gave {error}");
+    }
+    for key in [
+        "shared: false\nshared: true",
+        "by: tenant\nby: admission",
+        "shared: 1",
+        "shared: admission",
+        "shared: 'true'",
+        "shared: null",
+        "by: true",
+        "by: null",
+    ] {
+        assert!(read(key).is_err(), "{key}");
+    }
+}
+
 #[test]
 fn a_limit_states_four_words_and_is_written_back_as_written() {
     let limits = json!([
         { "requests_per_minute": 600, "tokens_per_minute": 2_000_000, "mode": "enforce" },
-        { "by": "admission", "tokens_per_minute": 30_000_000 }
+        { "shared": true, "tokens_per_minute": 30_000_000 }
     ]);
     let both = listing(admission(json!({ "rate_limits": limits })));
     assert!(both.validate().is_ok());
@@ -706,12 +780,13 @@ fn a_limit_states_four_words_and_is_written_back_as_written() {
     assert_eq!(by_admission.mode, AdmissionMode::CountOnly);
     let back = serde_json::to_value(held).expect("JSON");
     assert_eq!(back, json!({ "rate_limits": limits }));
-    // Each default, written out, reads as the same limit.
     let written = json!({ "rate_limits": [
         { "by": "tenant", "requests_per_minute": 600, "tokens_per_minute": 2_000_000, "mode": "enforce" },
         { "by": "admission", "tokens_per_minute": 30_000_000, "mode": "count-only" }
     ]});
-    assert_eq!(&listing(written).admissions["held"], held);
+    let legacy = &listing(written).admissions["held"];
+    assert_eq!(legacy, held);
+    assert_eq!(serde_json::to_value(legacy).expect("JSON"), back);
     // A word no limit has is refused where the document is read.
     let unknown = json!({ "rate_limits": [{ "requests_per_minute": 1, "per": "tenant" }] });
     assert!(serde_json::from_value::<Admission>(unknown).is_err());
@@ -757,17 +832,13 @@ fn each_bound_of_a_limit_is_held_at_its_path() {
     assert_eq!(refused_field(&second), told);
 }
 
-/// A limit may state its seconds of burst, from 1 to 60: what each of its
-/// buckets holds of its rate. A number outside them is refused at the
-/// word's own path, and one that is no count of seconds where the document
-/// is read. A limit that states none holds sixty, a whole minute's amount.
-/// Sixty written out reads as the same limit, down to the document's bytes
-/// and its digest, and another number is written back as it was written.
+/// Omitting the 60-second default preserves the digest across both scope spellings.
 #[test]
 fn a_limits_seconds_of_burst_are_held_from_one_to_sixty_at_their_path() {
     // No binding names the admission: the word's shape is checked in every
     // build, also in one that runs no limit.
-    let stating = |seconds: Value| json!({ "by": "admission", "requests_per_minute": 600, "burst_s": seconds });
+    let stating =
+        |seconds: Value| json!({ "shared": true, "requests_per_minute": 600, "burst_s": seconds });
     let limit = |written: Value| listing(json!({ "rate_limits": [written] }));
     let none = limit(json!({ "by": "admission", "requests_per_minute": 600 }));
     assert!(none.validate().is_ok());
@@ -818,12 +889,7 @@ fn a_limits_seconds_of_burst_are_held_from_one_to_sixty_at_their_path() {
     assert_eq!(refused_field(&second), told);
 }
 
-/// A limit may state a budget for each kind of token, alone or beside its
-/// two amounts: the uncached input's, the cached input's, the output's and
-/// the whole input's.
-/// Each is an amount: a limit of one kind alone states one, and the
-/// document writes the limit back as it was written. Each is held to the
-/// bounds of an amount, at its own path.
+/// The six amounts keep the order used for refusals.
 #[test]
 fn a_limit_states_a_budget_for_each_kind_of_token() {
     let limits = json!([
@@ -835,7 +901,12 @@ fn a_limit_states_a_budget_for_each_kind_of_token() {
             "input_tokens_per_minute": 20_000_000,
             "mode": "enforce"
         },
-        { "by": "admission", "output_tokens_per_minute": 9 }
+        { "shared": true, "output_tokens_per_minute": 9 },
+        {
+            "shared": true, "requests_per_minute": 1, "tokens_per_minute": 2,
+            "output_tokens_per_minute": 3, "uncached_tokens_per_minute": 4,
+            "cached_tokens_per_minute": 5, "input_tokens_per_minute": 6
+        }
     ]);
     let alone = listing(json!({ "rate_limits": limits }));
     assert!(alone.validate().is_ok());
@@ -847,6 +918,10 @@ fn a_limit_states_a_budget_for_each_kind_of_token() {
     assert_eq!(by_tenant.input_tokens_per_minute, Some(20_000_000));
     assert_eq!(by_tenant.tokens_per_minute, None);
     assert_eq!(by_admission.output_tokens_per_minute, Some(9));
+    assert_eq!(
+        held.rate_limits[2].amounts().map(|(_, amount)| amount),
+        [Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)]
+    );
     assert!(by_tenant.counts_tokens() && by_admission.counts_tokens());
     let of_requests: AdmissionRateLimit =
         serde_json::from_value(json!({ "requests_per_minute": 1 })).expect("a limit");
@@ -1170,33 +1245,27 @@ fn the_old_caps_refusal_names_the_priority_that_holds_the_old_bands() {
     assert_eq!(bands(queue("")), (i32::MIN, i32::MAX));
 }
 
-/// A named admission with only rate limits needs a host that states tenants
-/// for a limit by tenant. If no binding names it, the host can omit that fact.
+/// An unbound per-tenant limit needs no tenant information from its host.
 #[test]
 fn an_admission_of_rate_limits_alone_that_a_binding_names_is_on() {
-    let limits = json!({ "rate_limits": [{ "tokens_per_minute": 2_000_000 }] });
     let stock = StageRegistry::builtin();
     let told = SpecError::NotInBuild {
-        path: "admissions.held.rate_limits[0].by".to_owned(),
+        path: "admissions.held.rate_limits[0].shared".to_owned(),
         what: BY_TENANT_WITH_NO_TENANT,
     };
-    let named = holding(limits.clone()).validate_in(&stock, &[]);
-    assert_eq!(named.expect_err("a refused document"), told);
-    assert!(listing(limits).validate_in(&stock, &[]).is_ok());
+    for limit in [
+        json!({ "tokens_per_minute": 2_000_000 }),
+        json!({ "shared": false, "tokens_per_minute": 2_000_000 }),
+        json!({ "by": "tenant", "tokens_per_minute": 2_000_000 }),
+    ] {
+        let limits = json!({ "rate_limits": [limit] });
+        let named = holding(limits.clone()).validate_in(&stock, &[]);
+        assert_eq!(named.expect_err("a refused document"), told, "{limit}");
+        assert!(listing(limits).validate_in(&stock, &[]).is_ok(), "{limit}");
+    }
 }
 
-/// The engine over worker lists counts a limit of an admission that is
-/// on, in either mode. A build without that engine counts none, and is
-/// told so at `rate_limits`, as not in this build, behind every check of the
-/// limit's shape. A host that reads no `share` counts a rate limit as every
-/// other does, alone and beside a load limit: the standalone controller is such
-/// a host. A limit in `enforce` is taken,
-/// but for one with an amount that the admission's `share`, written as a
-/// number, brings under 1:
-/// it is told so at its own `mode`, by a host that reads no `share` as by
-/// every other. A limit by tenant under a host that states no tenant is
-/// told so first, at its `by`. The band is the hold's word, so an admission
-/// with no load limit asks no host for one.
+/// A shared limit needs no tenant information, even in enforce mode.
 #[test]
 fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     let on = |limits: Value| holding(json!({ "rate_limits": limits }));
@@ -1208,7 +1277,7 @@ fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
         path: path.to_owned(),
         what,
     };
-    let by_admission = on(json!([{ "by": "admission", "requests_per_minute": 600 }]));
+    let by_admission = on(json!([{ "shared": true, "requests_per_minute": 600 }]));
     let by_tenant = on(json!([
         { "by": "admission", "requests_per_minute": 600 },
         { "tokens_per_minute": 2_000_000 }
@@ -1222,7 +1291,7 @@ fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     #[cfg(not(feature = "in-process"))]
     assert_eq!(refused(&by_admission, &stock), uncounted());
     let unstated = lacks(
-        "admissions.held.rate_limits[1].by",
+        "admissions.held.rate_limits[1].shared",
         BY_TENANT_WITH_NO_TENANT,
     );
     assert_eq!(refused(&by_tenant, &stock), unstated);
@@ -1787,179 +1856,4 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
             );
         }
     }
-}
-
-/// An admission's `share` is a number above 0, at most 1, or the word
-/// `auto`, which a `share` left out reads as too. Under `auto` the field
-/// reads 0, and the admission says that its part follows the count of
-/// hosts. A number reads as itself, and 1 is the whole. A number outside
-/// the range is refused at the admission's `share` under every host,
-/// whether a binding names the admission or none does. The read of the key
-/// takes no other word, and no written 0, which would read as the word.
-#[test]
-fn a_share_is_a_number_or_auto_which_a_share_left_out_is_too() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
-    let sharing = |share: Value| holding(json!({ "share": share, "rate_limits": limits }));
-    let left_out = holding(json!({ "rate_limits": limits }));
-    for auto in [&sharing(json!("auto")), &left_out] {
-        let held = &auto.admissions["held"];
-        assert!(held.share_is_auto());
-        assert_eq!(held.share.to_bits(), 0.0_f64.to_bits());
-    }
-    for (number, written) in [(json!(0.5), 0.5_f64), (json!(1), 1.0), (json!(1.0), 1.0)] {
-        let numbered = sharing(number);
-        let held = &numbered.admissions["held"];
-        assert!(!held.share_is_auto(), "{written}");
-        assert_eq!(held.share.to_bits(), written.to_bits());
-    }
-    let hosts = || {
-        [
-            StageRegistry::builtin(),
-            StageRegistry::builtin().stating_hosts(),
-            StageRegistry::builtin().reading_no_share(),
-        ]
-    };
-    for (number, value) in [(json!(1.5), "1.5"), (json!(-0.5), "-0.5"), (json!(2), "2")] {
-        let refusal = SpecError::BadField {
-            path: "admissions.held.share".to_owned(),
-            value: value.to_owned(),
-            reason: SHARE_FORM,
-        };
-        let on = sharing(number.clone());
-        let off = listing(json!({ "share": number, "rate_limits": limits }));
-        for host in hosts() {
-            for document in [&on, &off] {
-                let refused = document.validate_in(&host, &[]);
-                assert_eq!(refused.expect_err("a refused share"), refusal, "{value}");
-            }
-        }
-    }
-    // The read takes no word but `auto`, no 0 in any of its forms, and
-    // nothing that is neither a number nor a word.
-    let takes = "expected a number above 0, at most 1, or the word `auto`";
-    for other in [
-        json!("half"),
-        json!("Auto"),
-        json!(""),
-        json!(0),
-        json!(0.0),
-        json!(-0.0),
-        json!(true),
-        json!(null),
-        json!([0.5]),
-        json!({ "auto": 1 }),
-    ] {
-        let written = admission(json!({ "share": other }));
-        let refused = serde_json::from_value::<Admission>(written);
-        let refused = refused.expect_err("no share").to_string();
-        assert!(refused.contains(takes), "{other}: {refused}");
-    }
-}
-
-/// No host refuses `auto`. A host that states its count of hosts follows
-/// it: an admission that is on and has the share, the word written or the
-/// key left out, awaits the first count. A host that states none is one
-/// host alone: the admission is built at the whole and awaits nothing, and
-/// the engine keeps the word that the host stands alone. A host that reads
-/// no share judges at the whole, and keeps no such word. A `share` that is
-/// a number asks nothing of any host.
-#[cfg(feature = "in-process")]
-#[test]
-fn no_host_refuses_auto_and_a_host_that_states_no_count_is_alone() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
-    let written = holding(json!({ "share": "auto", "rate_limits": limits }));
-    let left_out = holding(json!({ "rate_limits": limits }));
-    let held = holding(admission(json!({ "share": "auto" })));
-    let numbered = holding(admission(json!({ "share": 0.5 })));
-    // Whether the engine awaits a count under `document`, and whether it
-    // holds that its host stands alone.
-    let kept = |document: &PolicySpec, host: StageRegistry| {
-        let built = document.validate_in(&host, &[]);
-        let built = built.expect("no host refuses the share");
-        let admitted = built.admitted().expect("an admission is on");
-        (admitted.awaits_hosts(), admitted.alone())
-    };
-    for document in [&written, &left_out, &held] {
-        assert_eq!(kept(document, banded_host()), (false, true));
-        let stating = banded_host().stating_hosts();
-        assert_eq!(kept(document, stating), (true, false));
-        let unread = banded_host().reading_no_share();
-        assert_eq!(kept(document, unread), (false, false));
-        let unread = banded_host().reading_no_share().stating_hosts();
-        assert_eq!(kept(document, unread), (false, false));
-    }
-    for host in [banded_host(), banded_host().stating_hosts()] {
-        assert_eq!(kept(&numbered, host), (false, false), "a number");
-    }
-    let off = listing(admission(json!({ "share": "auto" })));
-    assert!(off.validate().is_ok());
-}
-
-/// The check of a limit in `enforce` whose amount times `share` is under 1
-/// reads a number alone. Under `auto`, written or left out, no count is
-/// known where a document is checked: such a limit is taken, and passes
-/// one request on each full counter where the count brings its part under
-/// one.
-#[test]
-fn a_limit_in_enforce_under_auto_is_not_held_to_one_request_a_host() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
-    let sharing = |share: Value| holding(json!({ "share": share, "rate_limits": limits }));
-    let stating = StageRegistry::builtin().stating_hosts();
-    assert!(taken_where_built(&sharing(json!("auto")), &stating));
-    let left_out = holding(json!({ "rate_limits": limits }));
-    assert!(taken_where_built(&left_out, &stating));
-    let told = SpecError::NotInBuild {
-        path: "admissions.held.rate_limits[0].mode".to_owned(),
-        what: ENFORCED_UNDER_ONE,
-    };
-    let refused = sharing(json!(0.25)).validate_in(&stating, &[]);
-    assert_eq!(refused.expect_err("under one request a host"), told);
-}
-
-/// A document writes its `share` back as it stands: a number, or nothing
-/// under `auto`, which is the default. The word and a key left out read
-/// as one admission. A program states a number by writing it into the
-/// field: 1 is the whole, and it stays written. A program that writes 0
-/// there states `auto`.
-#[test]
-fn a_share_is_written_back_as_it_stands() {
-    let read = |share: Option<Value>| {
-        let changed = share.map_or_else(|| json!({}), |share| json!({ "share": share }));
-        serde_json::from_value::<Admission>(admission(changed)).expect("an admission")
-    };
-    let written = |admission: &Admission| {
-        let value = serde_json::to_value(admission).expect("a value");
-        value.get("share").cloned()
-    };
-    let (auto, left_out) = (read(Some(json!("auto"))), read(None));
-    assert_eq!(auto, left_out, "the word is the default");
-    assert_eq!(written(&auto), None, "the default stays out");
-    assert_eq!(written(&read(Some(json!(0.25)))), Some(json!(0.25)));
-    assert_eq!(written(&read(Some(json!(1)))), Some(json!(1.0)));
-    assert_ne!(
-        auto,
-        read(Some(json!(1))),
-        "the word is not the whole share"
-    );
-    let again = serde_json::to_value(&auto).expect("a value");
-    let again: Admission = serde_json::from_value(again).expect("an admission");
-    assert_eq!(again, auto);
-    assert!(again.share_is_auto());
-    // A program states the whole by writing 1, and any other part by its
-    // number.
-    let mut whole = auto.clone();
-    whole.share = 1.0;
-    assert!(!whole.share_is_auto());
-    assert_eq!(written(&whole), Some(json!(1.0)));
-    assert_eq!(whole, read(Some(json!(1))));
-    let mut moved = auto.clone();
-    moved.share = 0.5;
-    assert!(!moved.share_is_auto());
-    assert_eq!(written(&moved), Some(json!(0.5)));
-    // And `auto` by writing 0.
-    let mut numbered = read(Some(json!(0.25)));
-    numbered.share = 0.0;
-    assert!(numbered.share_is_auto());
-    assert_eq!(written(&numbered), None);
-    assert_eq!(numbered, auto);
 }

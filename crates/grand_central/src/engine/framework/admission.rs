@@ -217,7 +217,10 @@ use crate::{
         },
         view::{Candidate, LoadRow, Phase, RequestFacts, Role, WorkerId},
     },
-    load::signals::{SignalCell, SignalCells, SignalColumn, SignalTerm},
+    load::{
+        load_report::{report_samples, ReportSample},
+        signals::{SignalCell, SignalCells, SignalColumn, SignalTerm},
+    },
     stages::cost_terms::Coefficients,
     tracking::{
         dispatch_credit::{left, DispatchCredit, SentSettings},
@@ -540,14 +543,10 @@ impl LoadLimitRule {
         ranks: (u16, u16),
         (worker, report): (&Arc<dyn Worker>, Option<&(LoadRow, u64)>),
         cells: &[SignalCell],
-        now_micros: u64,
-        max_age_micros: u64,
+        (now_micros, max_age_micros): (u64, u64),
+        before_end: Option<&put_out::Restated>,
     ) -> Option<(f64, f64, f64)> {
         let mut used = 0.0;
-        // The host's own sends in the use: the same products, summed
-        // apart. The use is not made of this sum, so no rounding of it
-        // moves the use.
-        let mut sends = 0.0;
         if self.loads {
             let (row, sampled_at_micros) = report?;
             if now_micros.saturating_sub(*sampled_at_micros) > max_age_micros {
@@ -555,6 +554,9 @@ impl LoadLimitRule {
             }
             used = self.terms.report_sum(row)?;
         }
+        let reported = used;
+        let mut sends = 0.0;
+        let mut units = [0_i128; 3];
         // The side's count and the admission's own, one sum: a send is in
         // one of the two, by whether its pick's stages heard of it, and
         // its end is told to that one. The load limit's own term reads the
@@ -593,40 +595,35 @@ impl LoadLimitRule {
                 if whole {
                     self.terms.add_sent(&mut used, counted);
                     self.terms.add_sent(&mut sends, counted);
+                    units[0] += i128::from(counted.requests);
+                    units[1] += i128::from(counted.tokens);
                 }
                 if left {
+                    units[2] += i128::from(counted.tokens);
                     let remainder = counted.tokens as f64 * self.uncached;
                     used += remainder;
                     sends += remainder;
                 }
             }
         }
-        if !self.signals.is_empty() || self.capacity.is_some() {
+        let (used, bound, reported) = if !self.signals.is_empty() || self.capacity.is_some() {
             let window = || running_window(&**worker, report, now_micros, max_age_micros);
-            return self.by_own((used, sends), cells, now_micros, window);
+            self.by_own((used, reported), cells, now_micros, window)?
+        } else {
+            (used, self.bound, reported)
+        };
+        if let Some(before_end) = before_end {
+            before_end.state(reported, units);
         }
-        Some((used, self.bound, sends))
+        Some((used, bound, sends))
     }
 
-    /// [`Self::part`] of a load limit that reads what each worker states of
-    /// its own: a signal, among its metrics or as its limit, or the running
-    /// window as its limit. `used` is closed by the signals' terms, beside
-    /// the worker's bound and the host's own sends in `used`, which no
-    /// signal moves. `None` where a signal the load limit names holds no
-    /// fresh value among `cells`. Fresh is the signal's own maximum age,
-    /// counted from the value's own sample: the view's age reaches a
-    /// report's fields alone, as in `has-room`. Under a signal's capacity
-    /// the bound is worked a worker: the worker's capacity at the percent
-    /// that the headroom leaves, read from [`LOAD_LIMIT_MIN`] to
-    /// [`LOAD_LIMIT_MAX`] as a fixed limit is written. A capacity that reads
-    /// zero or less states none, so
-    /// that worker is not counted either: `has-room` says of such a row that
-    /// it has no room, and its work is not what the pool's other workers
-    /// wait for. Under the running window a worker that states none is
-    /// counted, under a ceiling of infinity.
+    /// Add the signals to both the total load and the report alone. A missing
+    /// or stale signal, or a nonpositive capacity, leaves the worker uncounted.
+    /// A missing running window instead gives it an infinite ceiling.
     fn by_own(
         &self,
-        (mut used, sends): (f64, f64),
+        (mut used, mut reported): (f64, f64),
         cells: &[SignalCell],
         now_micros: u64,
         window: impl FnOnce() -> Option<u32>,
@@ -640,17 +637,18 @@ impl LoadLimitRule {
             let value = signal.among(cells, signal.oldest(&facts))?;
             let value = if value < 0.0 { 0.0 } else { value };
             used += value * coefficient;
+            reported += value * coefficient;
         }
         let capacity = match &self.capacity {
-            None => return Some((used, self.bound, sends)),
+            None => return Some((used, self.bound, reported)),
             Some(OwnLimit::Signal(signal)) => signal.among(cells, signal.oldest(&facts))?,
             Some(OwnLimit::RunningWindow) => {
                 let bound = |window| percent_of(f64::from(window), self.rest);
-                return Some((used, window().map_or(f64::INFINITY, bound), sends));
+                return Some((used, window().map_or(f64::INFINITY, bound), reported));
             }
         };
         let bound = percent_of(capacity.clamp(LOAD_LIMIT_MIN, LOAD_LIMIT_MAX), self.rest);
-        (capacity > 0.0).then_some((used, bound, sends))
+        (capacity > 0.0).then_some((used, bound, reported))
     }
 
     /// Whether the load limit counts a worker by its report alone
@@ -689,9 +687,12 @@ impl LoadLimitRule {
     /// which `left` are left to prefill.
     #[inline(always)]
     fn added(&self, (requests, tokens, left): (i64, i64, i64)) -> f64 {
-        let terms = &self.terms;
-        let whole = requests as f64 * terms.sent_requests + tokens as f64 * terms.sent_tokens;
-        whole + left as f64 * self.uncached
+        self.weighed([requests as f64, tokens as f64, left as f64])
+    }
+
+    #[inline(always)]
+    fn weighed(&self, [requests, tokens, left]: [f64; 3]) -> f64 {
+        requests * self.terms.sent_requests + tokens * self.terms.sent_tokens + left * self.uncached
     }
 
     /// Lowers `most`, the counts of a member's tally at which a pick or a
@@ -748,8 +749,7 @@ struct PoolRoom {
     sizing: Option<Box<Sizing>>,
 }
 
-/// What one load limit held of a worker at the worker's last restate, as
-/// a send to that worker reads it: two `f64`s' bits.
+/// What one load limit held of a worker at its last restate.
 #[derive(Debug)]
 struct Stated {
     /// The worker's load under the load limit, with nothing that the host
@@ -762,6 +762,7 @@ struct Stated {
     /// highest level. Infinite while the load limit does not count the
     /// worker: no send brings such a worker over a mark.
     cap: AtomicU64,
+    before_end: Option<Box<put_out::Restated>>,
 }
 
 /// How the engine judged a request of a held band.
@@ -1261,12 +1262,13 @@ impl LoadLimits {
     /// What each load limit states of a member ahead of its first restate
     /// ([`Stated`]): no load, under a capacity that no send reaches.
     fn unstated(&self) -> Box<[Stated]> {
-        let unstated = || Stated {
+        let unstated = |rule: &LoadLimitRule| Stated {
             load: AtomicU64::new(0.0_f64.to_bits()),
             sends: AtomicU64::new(0.0_f64.to_bits()),
             cap: AtomicU64::new(f64::INFINITY.to_bits()),
+            before_end: (self.outs.is_some() && rule.reads_sends()).then(Box::default),
         };
-        self.rules.iter().map(|_| unstated()).collect()
+        self.rules.iter().map(unstated).collect()
     }
 
     /// What a member holds of each load limit ahead of its first restate:
@@ -1386,11 +1388,10 @@ struct Held {
     role: Role,
     /// How many ranks the object stands for, from its first.
     ranks: u16,
-    /// Its newest report as a list's record states it, with the sample's
-    /// instant on the engine's clock.
+    /// The summed row and its oldest rank's sample on the engine's clock.
     report: Option<(LoadRow, u64)>,
-    /// The instant of that report's sample, which tells a new report.
-    sampled_at: Option<Instant>,
+    /// The report and rank samples at full precision for detecting repeats.
+    samples: Vec<ReportSample>,
     /// That report's named values, one row of them, where a load limit of the
     /// document names a signal: empty until a report is read.
     cells: SignalCells,
@@ -1407,17 +1408,13 @@ impl Held {
             role: stated_role(spec),
             ranks: u16::try_from(stated_ranks(spec)).unwrap_or(u16::MAX),
             report: None,
-            sampled_at: None,
+            samples: Vec::new(),
             cells: SignalCells::default(),
             of: Vec::new(),
         }
     }
 
-    /// Takes the worker's report of `loads` where its sample is new, and
-    /// its named values under `columns`: the document's, where a load limit
-    /// names a signal, and none where no load limit does. The values are made
-    /// by the crate's one conversion of a report, so a load limit reads what a
-    /// decision reads of the same report.
+    /// Reads each new report and its named values as a decision does.
     fn read(
         &mut self,
         loads: &LoadSnapshot,
@@ -1427,10 +1424,9 @@ impl Held {
         let Some((report, sampled_at)) = loads.report_or_kept(self.worker.url()) else {
             return false;
         };
-        if self.sampled_at == Some(sampled_at) {
+        if !report_samples(report, sampled_at, &mut self.samples) {
             return false;
         }
-        self.sampled_at = Some(sampled_at);
         self.report = Some(stated_report(report, sampled_at, self.role, clock));
         if !columns.is_empty() {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
@@ -1485,8 +1481,8 @@ impl Held {
                         ranks,
                         (worker, report.as_ref()),
                         cells,
-                        now_micros,
-                        max_age_micros,
+                        (now_micros, max_age_micros),
+                        stated.before_end.as_deref(),
                     )
                 };
                 *part = ready.then(part_now).flatten();
@@ -3253,6 +3249,14 @@ impl Engine {
             return first.is_some_and(|at| named(at as usize));
         }
         takers.any(|(taker, _)| at_of(taker).is_some_and(named))
+    }
+
+    pub(super) fn admissions_with_queues_above(&self, band: i32) -> impl Iterator<Item = &str> {
+        self.admitted
+            .iter()
+            .flat_map(|on| &on.admissions)
+            .filter(move |of| of.hold.entries.queues_from(band) > 1)
+            .map(|of| &*of.name)
     }
 
     /// Whether an admission that is on states a limit by tenant: the

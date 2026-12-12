@@ -1,7 +1,7 @@
 //! Queue bands and the marks they reserve. Both admission and booking
 //! use the same levels, from the whole capacity down to the smallest share.
 
-use crate::document::spec::QueueOrder;
+use crate::document::spec::{QueueOrder, QueuePreemptible};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct BandTerms {
@@ -38,6 +38,7 @@ pub(crate) struct BandEntries {
     factors: [f64; Self::LEVELS],
     chosen: u8,
     rights: u8,
+    reaches: [QueuePreemptible; Self::MOST],
     banded: bool,
     apart: bool,
     queues: u8,
@@ -84,6 +85,7 @@ impl BandEntries {
         factors: [1.0; Self::LEVELS],
         chosen: 0,
         rights: 0,
+        reaches: [QueuePreemptible::Never; Self::MOST],
         banded: false,
         apart: false,
         queues: 0,
@@ -162,6 +164,12 @@ impl BandEntries {
         let tops = self.tops.iter().take(usize::from(self.queues));
         let over = tops.take_while(|&&top| top >= band);
         over.last().copied().unwrap_or(band)
+    }
+
+    /// The queue that takes `band` and each queue above it, counted.
+    pub(crate) fn queues_from(&self, band: i32) -> usize {
+        let tops = self.tops.iter().take(usize::from(self.queues));
+        tops.filter(|&&top| top >= band).count()
     }
 
     pub(crate) const fn plain(&self) -> bool {
@@ -271,10 +279,14 @@ impl BandEntries {
     }
 
     /// Rights line up with the original entries, before sorting for preemption.
-    pub(crate) fn putting_out(mut self, rights: impl IntoIterator<Item = bool>) -> Self {
-        let listed = rights.into_iter().take(usize::from(self.listed));
-        for (index, right) in listed.enumerate() {
+    pub(crate) fn putting_out(
+        mut self,
+        words: impl IntoIterator<Item = (bool, QueuePreemptible)>,
+    ) -> Self {
+        let listed = words.into_iter().take(usize::from(self.listed));
+        for ((index, (right, reach)), kept) in listed.enumerate().zip(&mut self.reaches) {
             self.rights |= u8::from(right) << index;
+            *kept = reach;
         }
         self.banded |= self.rights != 0;
         self.apart |= self.rights != 0;
@@ -293,11 +305,14 @@ impl BandEntries {
     }
 
     /// Preemption classes use the lowest bands first.
-    pub(crate) fn ranges(&self) -> ([(i32, i32); Self::MOST], usize) {
+    pub(crate) fn ranges(&self) -> ([(i32, i32, QueuePreemptible); Self::MOST], usize) {
         let listed = usize::from(self.listed);
-        let mut ranges = self.entries.map(|entry| entry.bands);
+        let mut reach = self.reaches.into_iter();
+        let with_reach =
+            |BandTerms { bands, .. }| (bands.0, bands.1, reach.next().unwrap_or_default());
+        let mut ranges = self.entries.map(with_reach);
         if let Some(stated) = ranges.get_mut(..listed) {
-            stated.sort_unstable_by_key(|&(lowest, _)| lowest);
+            stated.sort_unstable_by_key(|&(lowest, _, _)| lowest);
         }
         (ranges, listed)
     }

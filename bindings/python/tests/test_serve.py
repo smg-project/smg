@@ -289,6 +289,15 @@ class TestParseServeArgs:
         assert args.router_pd_disaggregation is False
         assert args.router_disable_retries is False
 
+    @pytest.mark.parametrize("backend", ["trtllm", "tokenspeed"])
+    @pytest.mark.parametrize("switch", ["--router-print-policy-spec", "--print-policy-spec"])
+    def test_a_policy_spec_switch_is_refused_and_reaches_no_worker(self, backend, switch, capsys):
+        # These backends hand unknown tokens to the worker command.
+        with pytest.raises(SystemExit) as refused:
+            parse_serve_args(["--backend", backend, switch])
+        assert refused.value.code == 2
+        assert f"{switch} is taken by smg launch alone" in capsys.readouterr().err
+
     def test_default_backend_is_sglang_exits(self):
         """Default backend (sglang) is not installed, so should exit with error."""
         with pytest.raises(SystemExit) as exc_info:

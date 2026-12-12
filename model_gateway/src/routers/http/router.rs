@@ -90,7 +90,7 @@ use crate::{
             header_utils, overload,
             place_request::Callers,
             placement,
-            placement::{PlacementFailure, PlacementInputs, RefusalSite},
+            placement::{CountAtSend, PlacementFailure, PlacementInputs, RefusalSite},
             realtime::{
                 rest::forward_realtime_rest, webrtc, webrtc::handle_realtime_webrtc,
                 ws::handle_realtime_ws, RealtimeLabels, RealtimeRegistry,
@@ -1401,6 +1401,7 @@ impl Router {
                     tried: &tried,
                     hold: None,
                     asked_again: false,
+                    missed: None,
                 };
                 place(inputs, view.request)
             })
@@ -1494,7 +1495,7 @@ impl Router {
                     upstream_route,
                     mode,
                     RelaySource::new(attempt.model_id, route, Arc::clone(worker)),
-                    load_guard,
+                    (load_guard, placed.take_count()),
                     attempt.scope,
                 )
                 .await
@@ -2227,6 +2228,7 @@ impl Router {
                 tried: &tried,
                 hold: None,
                 asked_again: false,
+                missed: None,
             })
         })
     }
@@ -2380,6 +2382,7 @@ impl Router {
         let held = resend.then_some(audio);
 
         WorkerMetrics::record_worker_request(worker);
+        placed.take_count().count();
         let sent = match send_with_stale_conn_retry(first).await {
             // The form's streamed body cannot be cloned, so the helper's own
             // resend never fires for it: build the request again (the inputs
@@ -2456,6 +2459,7 @@ impl Router {
     // Send an already-serialized request body. The stale-connection resend
     // guard inside `send_with_stale_conn_retry` shares the body allocation by
     // refcount, so the bytes live exactly until the response head arrives.
+    // The send makes the count the request owes.
     #[expect(
         clippy::too_many_arguments,
         reason = "internal HTTP dispatch helper threading route, relay mode, and optional InferencePool scope"
@@ -2467,7 +2471,7 @@ impl Router {
         route: &'static str,
         mode: StreamRelayMode,
         source: RelaySource,
-        load_guard: WorkerLoadGuard,
+        (load_guard, count): (WorkerLoadGuard, CountAtSend),
         scope: Option<&InferencePoolScope>,
     ) -> Response {
         let worker = source.worker();
@@ -2495,6 +2499,7 @@ impl Router {
         );
 
         WorkerMetrics::record_worker_request(worker);
+        count.count();
         let res = match send_with_stale_conn_retry(request_builder).await {
             Ok(res) => res,
             Err(e) => {
@@ -2683,7 +2688,7 @@ impl Router {
         route: &'static str,
         usage: Option<TenantUsageTarget>,
         source: RelaySource,
-        load_guard: WorkerLoadGuard,
+        (load_guard, count): (WorkerLoadGuard, CountAtSend),
         scope: Option<&InferencePoolScope>,
     ) -> Response {
         let worker = source.worker();
@@ -2715,6 +2720,7 @@ impl Router {
         );
 
         WorkerMetrics::record_worker_request(worker);
+        count.count();
         let send = send_with_stale_conn_retry(request_builder);
         tokio::pin!(send);
         let sent = tokio::select! {
@@ -3957,7 +3963,7 @@ impl Router {
                 route,
                 usage_target,
                 RelaySource::new(model_id, route, Arc::clone(worker)),
-                load_guard,
+                (load_guard, placed.take_count()),
                 scope,
             )
             .await;
@@ -4584,6 +4590,10 @@ pub(super) mod body_sizes;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/callers.rs"]
 mod callers;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/counted_at_send.rs"]
+mod counted_at_send;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/holds.rs"]
@@ -11634,10 +11644,10 @@ mod upstream_span_tests {
         net::TcpListener,
     };
     use tracing::Instrument;
-    use tracing_subscriber::{layer::SubscriberExt, Layer, Registry};
+    use tracing_subscriber::Layer;
 
     use super::send_with_stale_conn_retry;
-    use crate::server::http_client;
+    use crate::{observability::logging::test_support::test_subscriber, server::http_client};
 
     /// Counts how often any span is entered on this thread's subscriber.
     struct EnterCounter(Arc<AtomicUsize>);
@@ -11660,9 +11670,7 @@ mod upstream_span_tests {
     #[tokio::test]
     async fn a_connection_created_under_a_request_span_does_not_enter_it_per_chunk() {
         let enters = Arc::new(AtomicUsize::new(0));
-        let _guard = tracing::subscriber::set_default(
-            Registry::default().with(EnterCounter(enters.clone())),
-        );
+        let _subscriber = test_subscriber(EnterCounter(enters.clone()));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("address");
         let chunks = 64usize;

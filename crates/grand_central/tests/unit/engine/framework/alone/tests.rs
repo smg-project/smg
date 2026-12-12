@@ -2,8 +2,6 @@ use super::{
     super::{DecisionScope, Picker, Scorer, TieBand, WeightedScorer, PICKS_BY_NO_SCORE},
     *,
 };
-#[cfg(feature = "in-process")]
-use crate::{document::spec::ProfileNames, engine::sticky_sessions::SessionVerdict};
 use crate::{
     document::spec::{PolicySpec, ProfileSpec, ShadowSpec},
     engine::{
@@ -16,6 +14,11 @@ use crate::{
         Lifecycle,
     },
     tracking::lease::EventSet,
+};
+#[cfg(feature = "in-process")]
+use crate::{
+    document::spec::{ProfileNames, ScoreSpec},
+    engine::sticky_sessions::SessionVerdict,
 };
 
 const MODEL: &str = "model-a";
@@ -582,53 +585,62 @@ fn ring_of(document: &mut PolicySpec) -> &mut ProfileSpec {
     profile.expect("the preset's profile")
 }
 
-/// A profile whose one scorer is the hash ring keyed by a key's own text,
-/// under the picker that takes the best score, is one pick's for a request
-/// that states no key the ring places by: the ring ranks no row for it.
-/// The short path of an engine in a gateway's own process is answered so,
-/// with the word that it asks for both of a request's keys. A caller that
-/// asks for picks of a picker alone cannot say whether a request states a
-/// key: both of its answers name the scorer, as they did.
+#[cfg(feature = "in-process")]
+fn ring_with_overload_veto() -> ScoreSpec {
+    serde_json::from_str(r#"{"consistent-hash":{"session_key_keeps_overloaded_owner":false}}"#)
+        .expect("a ring that passes over an overloaded owner")
+}
+
+/// Only a caller that can ask about both keys knows when the ring ranks no row.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_plain_ring_alone_leaves_a_request_with_no_key_to_one_pick() {
-    let document = preset("consistent_hashing");
-    let engine = engine_of(&document);
+    let mut bare = preset("consistent_hashing");
+    ring_of(&mut bare).score = vec!["consistent-hash".into()];
+    let mut disabled = bare.clone();
+    ring_of(&mut disabled).score = vec![ring_with_overload_veto()];
     let in_the_way = InTheWay::Scorer("consistent-hash");
-    let place = engine.place_for(MODEL, Phase::Single);
-    assert_eq!(
-        place,
-        Place::NotAlone {
-            profile: "consistent_hashing",
-            in_the_way
-        }
-    );
-    let named = engine
-        .not_alone()
-        .map(|place| (place.phase, place.in_the_way));
-    assert_eq!(named, Some((Phase::Single, in_the_way)));
-    let asked = Some((AloneProfile(0), AloneAsks::RingKey));
-    assert_eq!(short_path(&document), asked);
+    for (what, document) in [
+        ("omitted", bare),
+        ("false", disabled),
+        ("true", preset("consistent_hashing")),
+    ] {
+        let engine = engine_of(&document);
+        let asked = Some((AloneProfile(0), AloneAsks::RingKey));
+        assert_eq!(engine.alone_for(MODEL, Phase::Single), asked, "{what}");
+        assert_eq!(
+            engine.place_for(MODEL, Phase::Single),
+            Place::NotAlone {
+                profile: "consistent_hashing",
+                in_the_way
+            },
+            "{what}"
+        );
+        let named = engine
+            .not_alone()
+            .map(|place| (place.phase, place.in_the_way));
+        assert_eq!(named, Some((Phase::Single, in_the_way)), "{what}");
+    }
 }
 
-/// One pick decides a request with no key under that one shape of profile
-/// alone, at a place that asks nothing beside it. A sessions rule places
-/// such a request by its assignment, a shadow runs beside a whole
-/// decision, and a canary decides a share of the requests. A profile that
-/// leaves a health test out is no one pick's. The
-/// prefix form keys a request by its prompt, a bounded load passes an
-/// owner over by every row's count, a second scorer orders the rows, and
-/// another picker than the one that takes the best score does not follow
-/// the ring. The short path is answered no place under any of these, and
-/// a caller is named what stands in the way of each as before.
+/// A keyless draw must respect the binding and the profile's own rules for ranking and picking.
 #[cfg(feature = "in-process")]
 #[test]
 fn no_other_place_of_a_ring_is_one_picks() {
-    use crate::document::spec::{BoundedLoadParams, ConsistentHashParams, ScoreStage};
+    use crate::document::spec::{
+        BestParams, BestWithTemperatureParams, BoundedLoadParams, ConsistentHashParams, PickStage,
+        ScoreStage,
+    };
 
     let scorer = InTheWay::Scorer("consistent-hash");
     let mut unfiltered = preset("consistent_hashing");
     ring_of(&mut unfiltered).filter.remove(1);
+    let mut prefixed = preset("consistent_hashing");
+    let prefix = ConsistentHashParams {
+        prefix_tokens: Some(256),
+        ..ConsistentHashParams::default()
+    };
+    ring_of(&mut prefixed).score = vec![ScoreStage::ConsistentHash(prefix).into()];
     let mut bounded = preset("consistent_hashing");
     let rule = ConsistentHashParams {
         bounded_load: Some(BoundedLoadParams::default()),
@@ -636,7 +648,7 @@ fn no_other_place_of_a_ring_is_one_picks() {
     };
     ring_of(&mut bounded).score = vec![ScoreStage::ConsistentHash(rule).into()];
     let mut second = preset("consistent_hashing");
-    ring_of(&mut second).score.push("least-load".into());
+    ring_of(&mut second).score = vec!["consistent-hash".into(), "least-load".into()];
     // A rule under a `view.routing_key` block takes its key from the block's
     // sources and names no header of its own.
     let mut ruled = preset("consistent_hashing");
@@ -648,6 +660,12 @@ fn no_other_place_of_a_ring_is_one_picks() {
     assert!(rule.is_some(), "the preset's rule");
     ruled.set_rule(0, rule);
     let mut drawn = preset("consistent_hashing");
+    ring_of(&mut drawn).score = vec!["consistent-hash".into()];
+    let mut sampled = drawn.clone();
+    ring_of(&mut sampled).pick = PickStage::Best(BestParams { sample: 8 }).into();
+    let mut cold = drawn.clone();
+    let zero = BestWithTemperatureParams { temperature: 0.0 };
+    ring_of(&mut cold).pick = PickStage::BestWithTemperature(zero).into();
     ring_of(&mut drawn).pick = "random".into();
     // A canary's profile decides a share of the binding's requests, each
     // drawn by a fact one pick does not read.
@@ -657,22 +675,30 @@ fn no_other_place_of_a_ring_is_one_picks() {
     let canary = serde_json::json!({ "profile": "next", "percent": 5 });
     canaried.bindings[0].canary = serde_json::from_value(canary).ok();
     assert!(canaried.bindings[0].canary.is_some(), "the canary parses");
+    let mut mixed = canaried.clone();
+    let mut other = profile_of("consistent_hashing");
+    other.score = vec![ring_with_overload_veto()];
+    mixed.profiles.insert("next".into(), other);
     let places = [
-        ("a sessions rule", ruled, scorer),
+        ("a sessions rule can assign the request", ruled, scorer),
         (
-            "a shadow",
+            "a shadow needs a whole decision",
             shadowed_by("consistent_hashing", "random"),
             scorer,
         ),
         ("a canary", canaried, scorer),
+        ("a canary with a different overload setting", mixed, scorer),
         (
             "a health test left out",
             unfiltered,
             InTheWay::NoFilter("not-overloaded"),
         ),
         ("the prefix form", preset("prefix_hash"), scorer),
-        ("a bounded load", bounded, scorer),
-        ("a second scorer", second, scorer),
+        ("a prompt can supply a key", prefixed, scorer),
+        ("a load bound reads every worker's count", bounded, scorer),
+        ("a second scorer can break the tie", second, scorer),
+        ("sampled best", sampled, scorer),
+        ("zero temperature", cold, scorer),
         ("another picker", drawn, scorer),
     ];
     for (what, document, in_the_way) in &places {

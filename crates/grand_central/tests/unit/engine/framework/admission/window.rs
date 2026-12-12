@@ -6,7 +6,8 @@ use super::*;
 use crate::engine::framework::admission::{
     booked::Measure,
     edges::{self, Said},
-    BandTerms, Since, OVER,
+    put_out::Carried,
+    Since, OVER,
 };
 
 const RUNNING: CostTerm = CostTerm::Load(LoadField::Running);
@@ -413,14 +414,9 @@ fn losing_the_window_clears_a_mark_even_before_the_first_host_count() {
 fn a_load_limit_with_no_window_asks_no_victim_of_an_arrival() {
     let start = Instant::now();
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // Two entries, the higher first: its bands may put a request out.
-    let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
-        bands,
-        ..BandTerms::default()
-    });
     let hold = Hold {
-        entries: BandEntries::of(entries).putting_out([true, false]),
-        ..FOLLOWING
+        share: Hold::FOLLOWS,
+        ..look::putting_out()
     };
     let terms = [(RUNNING, 1.0), (SENT, 1.0)];
     let full = LoadLimitRule {
@@ -452,7 +448,7 @@ fn a_load_limit_with_no_window_asks_no_victim_of_an_arrival() {
     let listed = (part, FIRST, -50);
     let listed = room
         .admitted
-        .list_placed(&room.load_limits, listed, &target);
+        .list_placed(&room.load_limits, listed, &target, Carried::default());
     assert!(listed.is_some(), "listed");
     assert_ne!(word(&room, 0) & OVER, 0, "over the first's mark");
     assert_eq!(room.load_limits.put_out(0), Some(-50));
