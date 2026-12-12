@@ -622,14 +622,23 @@ impl Lfm2VlProcessor {
     }
 
     /// [`VisionPreProcessor::preprocess`] written once in `dtype` through
-    /// `writer` into a pooled wire, one band of `max_patches` patches a tile.
+    /// `writer`, the writer of `self.norm` in that dtype, into a pooled wire,
+    /// one band of `max_patches` patches a tile. It holds only where one
+    /// table serves the three channels ([`one_table`]): [`Self::write_tile`]
+    /// converts each interleaved patch row as one run of channel 0. The
+    /// writer stays a parameter because the dtype decides whether there is
+    /// one, and so whether this runs at all.
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
         dtype: EncoderDtype,
         writer: &WireWriter,
-        norm: PixelNorm,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        debug_assert!(
+            one_table(&self.norm),
+            "the channels' means or stds differ: the wire would normalize channels 1 and 2 \
+             with channel 0's mean and std"
+        );
         let Plan {
             layouts,
             tiles,
@@ -667,8 +676,8 @@ impl Lfm2VlProcessor {
             )));
         }
         let shape = vec![tiles, self.params.max_patches(), features];
-        let encoder_input =
-            EncoderInput::wire(wire, dtype, shape, norm).map_err(TransformError::ShapeError)?;
+        let encoder_input = EncoderInput::wire(wire, dtype, shape, self.norm)
+            .map_err(TransformError::ShapeError)?;
         Ok(self.with_layouts(images, &layouts, shapes, encoder_input))
     }
 }
@@ -733,7 +742,7 @@ impl VisionPreProcessor for Lfm2VlProcessor {
             return None;
         }
         let writer = WireWriter::new(&self.norm, dtype)?;
-        Some(self.preprocess_into_wire(images, dtype, &writer, self.norm))
+        Some(self.preprocess_into_wire(images, dtype, &writer))
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
