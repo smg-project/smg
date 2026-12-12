@@ -1148,7 +1148,7 @@ class RouterArgs:
                 default=RouterArgs.check_policy_spec,
                 help=(
                     "Check --policy-spec as startup would. On success, list each profile's"
-                    " filters, scorers and picker. Exit without starting the gateway."
+                    " stages and built-in picker settings. Exit without starting the gateway."
                 ),
             )
         routing_group.add_argument(

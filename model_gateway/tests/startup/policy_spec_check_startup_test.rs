@@ -1,5 +1,5 @@
 //! `--check-policy-spec` checks the file as startup would and starts nothing.
-//! Success prints a pass line and each profile's stage names to stdout and exits 0.
+//! Success prints a pass line, the stages and built-in picker settings to stdout and exits 0.
 //! A refusal prints the startup error to stderr and exits 1. A parser error exits 2.
 //! Warnings from the check go to stderr as `WARNING:` rows and leave the exit code unchanged.
 
@@ -144,6 +144,58 @@ fn a_passing_check_lists_stages_by_profile_and_exits_zero() {
         let said = text(&answer.stdout);
         assert_eq!(rows_behind_the_pass(&said, path), [row]);
     }
+}
+
+#[test]
+fn the_same_profile_shows_which_picker_parameters_the_spec_sets() {
+    let (_held, port) = held_port().expect("a held port");
+    for (pick, expected) in [
+        ("best", r#""best""#),
+        ("{best: {sample: 4}}", r#"{"best":{"sample":4}}"#),
+        (
+            "{best-with-temperature: {temperature: 0.5}}",
+            r#"{"best-with-temperature":{"temperature":0.5}}"#,
+        ),
+    ] {
+        let document = format!(
+            r#"apiVersion: smg.policy/v1
+profiles:
+  live:
+    filter: [healthy]
+    score: [least-requests]
+    pick: {pick}
+bindings:
+  - match: {{ model: "*" }}
+    profile: live
+"#
+        );
+        let file = file_of(&document).expect("a spec file");
+        let path = file.path().to_str().expect("a UTF-8 path");
+        let answer =
+            run(&line(path, &["--port", &port, "--check-policy-spec"])).expect("the binary runs");
+        assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
+        let row =
+            format!(r#"- "live": filter=["healthy"] score=["least-requests"] pick={expected}"#);
+        assert_eq!(
+            rows_behind_the_pass(&text(&answer.stdout), path),
+            [row.as_str()]
+        );
+    }
+}
+
+#[test]
+fn a_closed_stdout_pipe_leaves_a_passing_check_successful() {
+    let file = file_of(HOLDING).expect("a spec file");
+    let path = file.path().to_str().expect("a UTF-8 path");
+    let (reader, writer) = io::pipe().expect("a stdout pipe");
+    drop(reader);
+    let answer = Command::new(env!("CARGO_BIN_EXE_smg"))
+        .args(line(path, &["--check-policy-spec"]))
+        .stdout(writer)
+        .output()
+        .expect("the binary runs");
+    assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
+    assert_eq!(text(&answer.stderr), "");
 }
 
 #[test]

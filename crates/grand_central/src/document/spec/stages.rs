@@ -468,16 +468,6 @@ impl ConsistentHashParams {
 }
 
 impl PolicySpec {
-    /// One line per profile in name order, with stage names in declaration order.
-    pub fn profile_stage_rows(&self) -> impl Iterator<Item = String> + '_ {
-        self.profiles.iter().map(|(name, profile)| {
-            let filters: Vec<_> = profile.filter.iter().map(FilterSpec::name).collect();
-            let scores: Vec<_> = profile.score.iter().map(ScoreSpec::name).collect();
-            let picker = profile.pick.name();
-            format!("{name:?}: filter={filters:?} score={scores:?} pick={picker:?}")
-        })
-    }
-
     /// Compare settings in the saved ring's spelling so the supplied policy keeps its digest.
     pub(in crate::document) fn match_saved_ring_defaults(&mut self, given: &Self) {
         for (name, profile) in &mut self.profiles {

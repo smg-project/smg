@@ -146,7 +146,15 @@ A line that the command line itself refuses exits 2, as at a start.
 The check lists every profile in `profiles` once, in name order, including shadows, canaries and profiles that no binding names.
 Each row gives the stage names under `filter`, `score` and `pick` in the order the spec lists them.
 An empty list appears as `[]`.
-The rows omit stage parameters and make no prediction about which workers a request will read.
+Only built-in pickers show their parameters, in compact JSON.
+
+For `pick: best`, the row ends in `pick="best"`.
+For `pick: {best: {sample: 4}}`, it ends in `pick={"best":{"sample":4}}`.
+The row shows the configured sample size.
+Whether a request [can use the sample](stages.md#best-with-a-sample) also depends on the other stages, the pool size and the lists the host supplies.
+
+A script can read just the pass line and close the pipe.
+Other errors writing or flushing stdout make the command fail.
 
 The check starts nothing: it binds no port and reaches no worker, so a pipeline can run it before a rollout.
 Keep the rest of the start line as you run it, because [the start's refusals](#what-the-start-refuses) read it too.

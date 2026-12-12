@@ -70,12 +70,13 @@ kind: PolicySpec
 
 
 def launcher(
-    *line: str, env: dict[str, str] | None = None, cwd=None
+    *line: str, env: dict[str, str] | None = None, cwd=None, stdout=subprocess.PIPE
 ) -> subprocess.CompletedProcess:
     """The launcher's whole answer to ``line``, by the image's entry point."""
     return subprocess.run(
         [sys.executable, "-m", "smg.launch_router", *line],
-        capture_output=True,
+        stdout=stdout,
+        stderr=subprocess.PIPE,
         check=False,
         text=True,
         timeout=60,
@@ -133,9 +134,13 @@ def test_the_passing_line_names_the_file_as_the_line_wrote_it(printed, tmp_path)
     assert answer.stdout == passes("policy.yaml", ROUND_ROBIN_ROW)
 
 
-def test_a_check_starts_nothing(spec):
+@pytest.mark.parametrize(
+    ("pick", "expected"),
+    [("best", '"best"'), ("{best: {sample: 4}}", '{"best":{"sample":4}}')],
+)
+def test_a_check_shows_the_picker_and_starts_nothing(spec, pick, expected):
     # The port is held: a start of this line could not bind it.
-    path = spec(HOLDING)
+    path = spec(HOLDING.replace("pick: best", f"pick: {pick}"))
     with socket.socket() as held:
         held.bind(("127.0.0.1", 0))
         port = str(held.getsockname()[1])
@@ -145,7 +150,7 @@ def test_a_check_starts_nothing(spec):
     assert answer.stdout == passes(
         path,
         '"default": filter=["healthy", "not-overloaded", "not-tried"] '
-        'score=["least-load"] pick="best"',
+        f'score=["least-load"] pick={expected}',
     )
 
 
@@ -233,16 +238,18 @@ def test_the_print_validates_static_workers_alongside_discovery():
 @pytest.mark.skipif(sys.platform != "linux", reason="uses Linux /dev/full")
 def test_the_print_reports_a_failed_stdout_write():
     with open("/dev/full", "wb") as full:
-        answer = subprocess.run(
-            [sys.executable, "-m", "smg.launch_router", *WORKER, "--print-policy-spec"],
-            stdout=full,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=60,
-        )
+        answer = launcher(*WORKER, "--print-policy-spec", stdout=full)
     assert answer.returncode == 1, answer.stderr
     assert answer.stderr.startswith("error: failed to write policy spec"), answer.stderr
     assert len(answer.stderr.splitlines()) == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses Linux /dev/full")
+def test_the_check_returns_a_write_error_to_the_launcher(spec):
+    with open("/dev/full", "wb") as full:
+        answer = launcher(*START, str(spec(HOLDING)), "--check-policy-spec", stdout=full)
+    assert answer.returncode == 1, answer.stderr
+    assert "RuntimeError: failed to write policy spec check:" in answer.stderr, answer.stderr
 
 
 def test_the_print_refuses_buckets_that_a_start_refuses(capfd):

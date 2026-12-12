@@ -235,7 +235,7 @@ Check a spec in the program that will run it, because each program supports a di
   The gateway accepts that print unchanged as a spec file.
 
 When the spec passes, the gateway lists each profile's filters, scorers and picker.
-Use the rows to check the stage names and their order against the file.
+Use the rows to check stage order and any `sample` or `temperature` set on a built-in picker.
 
 A refusal gives the reason, and usually the place of the fault.
 The place is a field's path, a binding's number or a profile's name.

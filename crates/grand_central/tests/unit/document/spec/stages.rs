@@ -5,33 +5,6 @@
 use super::*;
 
 #[test]
-fn profile_rows_keep_stage_names_in_order_and_omit_parameters() {
-    let spec: PolicySpec = serde_json::from_str(
-        r#"{
-            "apiVersion": "smg.policy/v1",
-            "profiles": {
-                "team\none": {
-                    "filter": ["healthy", {"local-filter": {"limit": 9}}],
-                    "score": [{"price": {"unit": 7}}, {"least-load": {"weight": 2}}, "price"],
-                    "pick": {"best": {"sample": 4}}
-                },
-                "plain": {"pick": {"local\"pick": {"size": 3}}}
-            }
-        }"#,
-    )
-    .expect("a document with host stages");
-
-    let rows: Vec<_> = spec.profile_stage_rows().collect();
-    assert_eq!(
-        rows,
-        [
-            r#""plain": filter=[] score=[] pick="local\"pick""#,
-            r#""team\none": filter=["healthy", "local-filter"] score=["price", "least-load", "price"] pick="best""#,
-        ]
-    );
-}
-
-#[test]
 fn the_ring_preserves_both_overload_settings_and_omits_only_an_unset_one() {
     let key = "session_key_keeps_overloaded_owner";
     let omitted = spec_with_score(r#"{"consistent-hash":{}}"#);
