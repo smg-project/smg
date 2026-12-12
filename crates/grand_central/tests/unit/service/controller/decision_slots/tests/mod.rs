@@ -282,7 +282,7 @@ pub(crate) fn holding_under(name: &str, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a preset of this build");
     document.generation = generation;
     let load_limits =
-        serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+        serde_json::json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     holding_with(document, load_limits, StageRegistry::builtin())
 }
 

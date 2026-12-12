@@ -7,9 +7,9 @@ use crate::stages::cost_terms::CostTerm;
 
 impl AdmissionLoadLimit {
     fn uses_load_term(&self) -> bool {
-        self.used
-            .keys()
-            .filter_map(|name| CostTerm::named(name))
+        self.metrics
+            .iter()
+            .filter_map(|metric| CostTerm::named(&metric.name))
             .any(CostTerm::reads_load)
     }
 }
@@ -29,10 +29,10 @@ impl PolicySpec {
             if !self.names_admission(name) {
                 continue;
             }
-            for (index, limit) in admission.load_limits.iter().enumerate() {
+            for (role, index, limit) in admission.load_limits_listed() {
                 if limit.uses_load_term() {
                     warnings.push(format!(
-                        "admissions.{name}.load_limits[{index}] may count no workers between \
+                        "admissions.{name}.load_limits.{role}[{index}] may count no workers between \
                          polls. view.max_report_age_ms ({age_ms} ms) is at or below the default \
                          load poll interval of {poll_ms} ms. Allow for worker group overrides. \
                          Poll more often or set the age above the longest gap between reports \
