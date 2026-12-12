@@ -282,11 +282,19 @@ async fn producer_hook_publishes_delta_on_select_worker() {
 /// policy on this node" and drives spurious repair traffic.
 #[tokio::test]
 async fn bridge_returns_fallbacks_when_no_cache_aware_policy() {
-    use crate::mesh::adapters::tree_sync::TreeRepairPage;
+    use crate::{mesh::adapters::tree_sync::TreeRepairPage, policies::TreeSeedState};
 
     let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
     let handle = PolicyRegistryTreeHandle::new(policy_registry);
 
+    assert_eq!(
+        handle.tree_seed_state("no-such-model", TreeKind::String),
+        TreeSeedState::NoPolicy,
+    );
+    assert!(!handle.supports_hash_lookup("no-such-model"));
+    assert!(handle
+        .lookup_repair_entry("no-such-model", TreeKind::String, 42)
+        .is_none());
     assert!(
         !handle.apply_known_remote_insert("no-such-model", TreeKind::String, 42, "http://w"),
         "apply_known_remote_insert must return false when no cache-aware policy is reachable",
@@ -372,4 +380,543 @@ async fn bridge_dispatches_through_default_policy() {
         is_last: true,
     };
     assert_eq!(handle.apply_repair_page(&page), 0);
+}
+
+#[tokio::test]
+async fn bridge_lookup_repair_entry_resolves_hashed_path() {
+    use kv_index::hash_token_path;
+
+    use crate::mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage};
+
+    let policy_registry = Arc::new(PolicyRegistry::new(cache_aware_policy_config()));
+    let default_policy = policy_registry.get_default_policy();
+    let cache_aware =
+        as_cache_aware(default_policy.as_ref()).expect("default policy is cache-aware");
+    let tokens: Vec<u32> = (0..32).collect();
+    let path_hash = hash_token_path(&tokens);
+    let seed = TreeRepairPage {
+        session_id: uuid::Uuid::nil(),
+        model_id: "glm-5".into(),
+        tree_kind: TreeKind::Token,
+        page_index: 0,
+        entries: vec![RepairEntry::Token {
+            tokens: tokens.clone(),
+            tenants: vec![(Arc::from("http://p0:8000"), 1)],
+        }],
+        next_cursor: None,
+        is_last: true,
+    };
+    assert_eq!(cache_aware.apply_repair_page(&seed), 1);
+
+    let handle = PolicyRegistryTreeHandle::new(policy_registry);
+    let entry = handle
+        .lookup_repair_entry("glm-5", TreeKind::Token, path_hash)
+        .expect("hashed path resolves through bridge");
+    assert!(matches!(
+        entry,
+        RepairEntry::Token { tokens: found, tenants }
+            if found == tokens && tenants.len() == 1 && tenants[0].0.as_ref() == "http://p0:8000"
+    ));
+    assert!(handle
+        .lookup_repair_entry("glm-5", TreeKind::Token, 12345)
+        .is_none());
+}
+
+#[tokio::test]
+async fn bridge_lookup_repair_entry_merges_tenants_across_policies() {
+    use kv_index::hash_token_path;
+
+    use crate::{
+        mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage},
+        policies::{CacheAwareConfig, CacheAwarePolicy},
+    };
+
+    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let prefill = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+    let decode = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+    policy_registry.set_prefill_policy(prefill.clone());
+    policy_registry.set_decode_policy(decode.clone());
+
+    let tokens: Vec<u32> = (0..32).collect();
+    let path_hash = hash_token_path(&tokens);
+    let prefill_page = TreeRepairPage {
+        session_id: uuid::Uuid::nil(),
+        model_id: "glm-5".into(),
+        tree_kind: TreeKind::Token,
+        page_index: 0,
+        entries: vec![RepairEntry::Token {
+            tokens: tokens.clone(),
+            tenants: vec![(Arc::from("http://p0:8000"), 1)],
+        }],
+        next_cursor: None,
+        is_last: true,
+    };
+    let decode_page = TreeRepairPage {
+        session_id: uuid::Uuid::nil(),
+        model_id: "glm-5".into(),
+        tree_kind: TreeKind::Token,
+        page_index: 0,
+        entries: vec![RepairEntry::Token {
+            tokens: tokens.clone(),
+            tenants: vec![(Arc::from("http://d0:8000"), 2)],
+        }],
+        next_cursor: None,
+        is_last: true,
+    };
+    assert_eq!(prefill.apply_repair_page(&prefill_page), 1);
+    assert_eq!(decode.apply_repair_page(&decode_page), 1);
+
+    let handle = PolicyRegistryTreeHandle::new(policy_registry);
+    let entry = handle
+        .lookup_repair_entry("glm-5", TreeKind::Token, path_hash)
+        .expect("merged entry across prefill and decode policies");
+    match entry {
+        RepairEntry::Token {
+            tokens: found,
+            tenants,
+        } => {
+            assert_eq!(found, tokens);
+            let urls: Vec<&str> = tenants.iter().map(|(t, _)| t.as_ref()).collect();
+            assert_eq!(urls, vec!["http://d0:8000", "http://p0:8000"]);
+        }
+        other @ RepairEntry::String { .. } => panic!("expected Token entry, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn bridge_seeded_state_clears_when_policy_is_replaced() {
+    use crate::policies::TreeSeedState;
+
+    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let handle = PolicyRegistryTreeHandle::new(policy_registry.clone());
+
+    // No cache-aware policy yet: must report NoPolicy so repairs are skipped.
+    assert_eq!(
+        handle.tree_seed_state("llama-3", TreeKind::Token),
+        TreeSeedState::NoPolicy
+    );
+    handle.mark_tree_seeded("llama-3", TreeKind::Token, 1);
+    assert_eq!(
+        handle.tree_seed_state("llama-3", TreeKind::Token),
+        TreeSeedState::NoPolicy
+    );
+
+    // Register a per-model cache-aware policy and mark it seeded using its
+    // generation token.
+    policy_registry.on_worker_added("llama-3", Some("cache_aware"));
+    let gen1 = match handle.tree_seed_state("llama-3", TreeKind::Token) {
+        TreeSeedState::Unseeded(g) => g,
+        other => panic!("expected Unseeded, got {other:?}"),
+    };
+    handle.mark_tree_seeded("llama-3", TreeKind::Token, gen1);
+    assert_eq!(
+        handle.tree_seed_state("llama-3", TreeKind::Token),
+        TreeSeedState::Seeded(gen1)
+    );
+
+    // Removing and re-registering the model policy creates a fresh tree
+    // instance with a new generation token; stale generation marks must be
+    // ignored and the replacement must start unseeded.
+    policy_registry.on_model_unserved("llama-3");
+    policy_registry.on_worker_added("llama-3", Some("cache_aware"));
+    let gen2 = match handle.tree_seed_state("llama-3", TreeKind::Token) {
+        TreeSeedState::Unseeded(g) => g,
+        other => panic!("replacement policy instance must start Unseeded, got {other:?}"),
+    };
+    assert_ne!(gen1, gen2);
+    handle.mark_tree_seeded("llama-3", TreeKind::Token, gen1);
+    assert_eq!(
+        handle.tree_seed_state("llama-3", TreeKind::Token),
+        TreeSeedState::Unseeded(gen2),
+        "stale generation from replaced policy must not mark replacement seeded"
+    );
+}
+
+#[tokio::test]
+async fn bridge_propagates_deltas_and_repairs_across_prefill_and_decode_policies() {
+    use kv_index::hash_token_path;
+
+    use crate::{
+        mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage},
+        policies::{CacheAwareConfig, CacheAwarePolicy},
+    };
+
+    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let prefill = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+    let decode = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+    policy_registry.set_prefill_policy(prefill.clone());
+    policy_registry.set_decode_policy(decode.clone());
+
+    let prefill_tokens: Vec<u32> = (0..32).collect();
+    let decode_only_tokens: Vec<u32> = (100..132).collect();
+    let decode_only_hash = hash_token_path(&decode_only_tokens);
+    assert_eq!(
+        prefill.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: vec![RepairEntry::Token {
+                tokens: prefill_tokens.clone(),
+                tenants: vec![(Arc::from("http://p0:8000"), 1)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        }),
+        1
+    );
+    assert_eq!(
+        decode.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: vec![RepairEntry::Token {
+                tokens: decode_only_tokens.clone(),
+                tenants: vec![(Arc::from("http://d0:8000"), 2)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        }),
+        1
+    );
+
+    let handle = PolicyRegistryTreeHandle::new(policy_registry);
+    // Targeted lookup hits decode-only entry; single-stream full repair walks
+    // the primary tree policy without failing on Random default.
+    assert!(handle
+        .lookup_repair_entry("glm-5", TreeKind::Token, decode_only_hash)
+        .is_some());
+    let streamed: Vec<Vec<u32>> = handle
+        .open_repair_stream("glm-5", TreeKind::Token)
+        .expect("primary tree policy stream")
+        .filter_map(|e| match e {
+            RepairEntry::Token { tokens, .. } => Some(tokens),
+            RepairEntry::String { .. } => None,
+        })
+        .collect();
+    assert!(
+        streamed.contains(&prefill_tokens),
+        "open_repair_stream must include primary tree policy entries"
+    );
+
+    // After full repair populates both policies with decode-only tokens, a
+    // subsequent remote delta for another decode worker must update BOTH
+    // policies that know the hash, not stop after prefill accepts it.
+    let repair_page = TreeRepairPage {
+        session_id: uuid::Uuid::nil(),
+        model_id: "glm-5".into(),
+        tree_kind: TreeKind::Token,
+        page_index: 0,
+        entries: vec![RepairEntry::Token {
+            tokens: decode_only_tokens.clone(),
+            tenants: vec![(Arc::from("http://d0:8000"), 2)],
+        }],
+        next_cursor: None,
+        is_last: true,
+    };
+    assert_eq!(handle.apply_repair_page(&repair_page), 2);
+    assert!(handle.apply_known_remote_insert(
+        "glm-5",
+        TreeKind::Token,
+        decode_only_hash,
+        "http://d1:8000",
+    ));
+    let decode_entry = decode
+        .lookup_repair_entry("glm-5", TreeKind::Token, decode_only_hash)
+        .expect("decode policy retains decode-only path");
+    match decode_entry {
+        RepairEntry::Token { tenants, .. } => {
+            let urls: Vec<&str> = tenants.iter().map(|(t, _)| t.as_ref()).collect();
+            assert!(
+                urls.contains(&"http://d1:8000"),
+                "decode policy must receive remote delta even when prefill also knows the hash: {urls:?}"
+            );
+        }
+        other @ RepairEntry::String { .. } => panic!("expected Token entry, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn bridge_lookup_repair_entry_merges_unhashed_split_nodes() {
+    use kv_index::{hash_node_path, hash_token_path};
+
+    use crate::{
+        mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage},
+        policies::{CacheAwareConfig, CacheAwarePolicy},
+    };
+
+    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let prefill = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+    let decode = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+    policy_registry.set_prefill_policy(prefill.clone());
+    policy_registry.set_decode_policy(decode.clone());
+
+    // StringTree: prefill hashes "abc" directly, while decode splits "abc"
+    // via "abcX" and "abcY" so decode's "abc" node has path_hash == 0.
+    let shared_str = "abc";
+    let str_hash = hash_node_path(shared_str);
+    assert_eq!(
+        prefill.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::String,
+            page_index: 0,
+            entries: vec![RepairEntry::String {
+                path: shared_str.into(),
+                tenants: vec![(Arc::from("http://p0:8000"), 1)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        }),
+        1
+    );
+    for (suffix, url, epoch) in [("abcX", "http://d0:8000", 1), ("abcY", "http://d1:8000", 2)] {
+        assert_eq!(
+            decode.apply_repair_page(&TreeRepairPage {
+                session_id: uuid::Uuid::nil(),
+                model_id: "glm-5".into(),
+                tree_kind: TreeKind::String,
+                page_index: 0,
+                entries: vec![RepairEntry::String {
+                    path: suffix.into(),
+                    tenants: vec![(Arc::from(url), epoch)],
+                }],
+                next_cursor: None,
+                is_last: true,
+            }),
+            1
+        );
+    }
+    assert!(
+        decode
+            .lookup_repair_entry("glm-5", TreeKind::String, str_hash)
+            .is_none(),
+        "split prefix node in decode must not carry a hash"
+    );
+
+    // TokenTree: prefill hashes [0..32], while decode splits [0..32] via two
+    // longer continuations so decode's [0..32] node has path_hash == 0.
+    let shared_tok: Vec<u32> = (0..32).collect();
+    let tok_hash = hash_token_path(&shared_tok);
+    assert_eq!(
+        prefill.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: vec![RepairEntry::Token {
+                tokens: shared_tok.clone(),
+                tenants: vec![(Arc::from("http://p0:8000"), 1)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        }),
+        1
+    );
+    let ext_a: Vec<u32> = (0..32).chain(100..116).collect();
+    let ext_b: Vec<u32> = (0..32).chain(200..216).collect();
+    for (ext, url, epoch) in [(ext_a, "http://d0:8000", 1), (ext_b, "http://d1:8000", 2)] {
+        assert_eq!(
+            decode.apply_repair_page(&TreeRepairPage {
+                session_id: uuid::Uuid::nil(),
+                model_id: "glm-5".into(),
+                tree_kind: TreeKind::Token,
+                page_index: 0,
+                entries: vec![RepairEntry::Token {
+                    tokens: ext,
+                    tenants: vec![(Arc::from(url), epoch)],
+                }],
+                next_cursor: None,
+                is_last: true,
+            }),
+            1
+        );
+    }
+    assert!(
+        decode
+            .lookup_repair_entry("glm-5", TreeKind::Token, tok_hash)
+            .is_none(),
+        "split token prefix node in decode must not carry a hash"
+    );
+
+    let handle = PolicyRegistryTreeHandle::new(policy_registry);
+    match handle
+        .lookup_repair_entry("glm-5", TreeKind::String, str_hash)
+        .expect("merged string entry")
+    {
+        RepairEntry::String { path, tenants } => {
+            assert_eq!(path, shared_str);
+            let urls: Vec<&str> = tenants.iter().map(|(t, _)| t.as_ref()).collect();
+            assert_eq!(
+                urls,
+                vec!["http://d0:8000", "http://d1:8000", "http://p0:8000"]
+            );
+        }
+        other @ RepairEntry::Token { .. } => panic!("expected String entry, got {other:?}"),
+    }
+    match handle
+        .lookup_repair_entry("glm-5", TreeKind::Token, tok_hash)
+        .expect("merged token entry")
+    {
+        RepairEntry::Token { tokens, tenants } => {
+            assert_eq!(tokens, shared_tok);
+            let urls: Vec<&str> = tenants.iter().map(|(t, _)| t.as_ref()).collect();
+            assert_eq!(
+                urls,
+                vec!["http://d0:8000", "http://d1:8000", "http://p0:8000"]
+            );
+        }
+        other @ RepairEntry::String { .. } => panic!("expected Token entry, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn bridge_lookup_repair_entry_respects_different_block_sizes() {
+    use kv_index::hash_token_path;
+
+    use crate::{
+        mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage},
+        policies::{CacheAwareConfig, CacheAwarePolicy},
+    };
+
+    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let prefill_32 = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 32,
+        eviction_interval_secs: 0,
+        ..Default::default()
+    }));
+    let decode_16 = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 16,
+        eviction_interval_secs: 0,
+        ..Default::default()
+    }));
+    policy_registry.set_prefill_policy(prefill_32.clone());
+    policy_registry.set_decode_policy(decode_16.clone());
+
+    let handle = PolicyRegistryTreeHandle::new(policy_registry);
+    let tokens_48: Vec<u32> = (0..48).collect();
+    let hash_48 = hash_token_path(&tokens_48);
+    let hash_32 = hash_token_path(&tokens_48[..32]);
+    let page = TreeRepairPage {
+        session_id: uuid::Uuid::nil(),
+        model_id: "glm-5".into(),
+        tree_kind: TreeKind::Token,
+        page_index: 0,
+        entries: vec![RepairEntry::Token {
+            tokens: tokens_48.clone(),
+            tenants: vec![(Arc::from("http://w0:8000"), 1)],
+        }],
+        next_cursor: None,
+        is_last: true,
+    };
+    assert_eq!(handle.apply_repair_page(&page), 2);
+
+    assert!(
+        prefill_32
+            .lookup_repair_entry("glm-5", TreeKind::Token, hash_48)
+            .is_none(),
+        "32-token-block policy must not index 48-token hash on truncated 32-token node"
+    );
+    match handle
+        .lookup_repair_entry("glm-5", TreeKind::Token, hash_48)
+        .expect("48-token hash resolves via 16-token-block policy")
+    {
+        RepairEntry::Token { tokens, tenants } => {
+            assert_eq!(tokens, tokens_48);
+            let urls: Vec<&str> = tenants.iter().map(|(t, _)| t.as_ref()).collect();
+            assert_eq!(urls, vec!["http://w0:8000"]);
+        }
+        other @ RepairEntry::String { .. } => panic!("expected Token entry, got {other:?}"),
+    }
+    match handle
+        .lookup_repair_entry("glm-5", TreeKind::Token, hash_32)
+        .expect("32-token hash resolves via 32-token-block policy")
+    {
+        RepairEntry::Token { tokens, tenants } => {
+            assert_eq!(tokens, tokens_48[..32]);
+            let urls: Vec<&str> = tenants.iter().map(|(t, _)| t.as_ref()).collect();
+            assert_eq!(urls, vec!["http://w0:8000"]);
+        }
+        other @ RepairEntry::String { .. } => panic!("expected Token entry, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn bridge_excludes_hash_mode_policies_from_mesh_trees() {
+    use kv_index::hash_node_path;
+
+    use crate::{
+        config::CacheIndexKind,
+        mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage},
+        policies::{CacheAwareConfig, CacheAwarePolicy, TreeSeedState},
+    };
+
+    let mut hash_policy_cfg = cache_aware_policy_config();
+    if let PolicyConfig::CacheAware { cache_index, .. } = &mut hash_policy_cfg {
+        *cache_index = CacheIndexKind::Hash;
+    }
+    let hash_only_registry = Arc::new(PolicyRegistry::new(hash_policy_cfg.clone()));
+    let hash_handle = PolicyRegistryTreeHandle::new(hash_only_registry);
+
+    let text = "hash-mode-prefix";
+    let text_hash = hash_node_path(text);
+    let page = TreeRepairPage {
+        session_id: uuid::Uuid::nil(),
+        model_id: "glm-5".into(),
+        tree_kind: TreeKind::String,
+        page_index: 0,
+        entries: vec![RepairEntry::String {
+            path: text.into(),
+            tenants: vec![(Arc::from("http://w0:8000"), 1)],
+        }],
+        next_cursor: None,
+        is_last: true,
+    };
+
+    assert_eq!(
+        hash_handle.tree_seed_state("glm-5", TreeKind::String),
+        TreeSeedState::NoPolicy
+    );
+    assert!(!hash_handle.supports_hash_lookup("glm-5"));
+    assert_eq!(hash_handle.apply_repair_page(&page), 0);
+    assert!(hash_handle
+        .open_repair_stream("glm-5", TreeKind::String)
+        .is_none());
+    assert!(hash_handle
+        .lookup_repair_entry("glm-5", TreeKind::String, text_hash)
+        .is_none());
+    assert!(!hash_handle.apply_known_remote_insert(
+        "glm-5",
+        TreeKind::String,
+        text_hash,
+        "http://w1:8000"
+    ));
+
+    // Mixed deployment: hash-mode default + tree-mode prefill routes mesh
+    // reads, writes, and seed tracking strictly through the tree-mode policy.
+    let mixed_registry = Arc::new(PolicyRegistry::new(hash_policy_cfg));
+    let default_policy = mixed_registry.get_default_policy();
+    let default_hash = as_cache_aware(default_policy.as_ref()).expect("hash-mode default");
+    let prefill_tree = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+    mixed_registry.set_prefill_policy(prefill_tree.clone());
+
+    let mixed_handle = PolicyRegistryTreeHandle::new(mixed_registry);
+    assert!(mixed_handle.supports_hash_lookup("glm-5"));
+    let gen = match mixed_handle.tree_seed_state("glm-5", TreeKind::String) {
+        TreeSeedState::Unseeded(g) => g,
+        other => panic!("expected Unseeded for tree-mode prefill, got {other:?}"),
+    };
+    assert_eq!(mixed_handle.apply_repair_page(&page), 1);
+    assert!(default_hash
+        .open_repair_stream("glm-5", TreeKind::String)
+        .is_none());
+    assert!(prefill_tree
+        .open_repair_stream("glm-5", TreeKind::String)
+        .is_some());
+    mixed_handle.mark_tree_seeded("glm-5", TreeKind::String, gen);
+    assert_eq!(
+        mixed_handle.tree_seed_state("glm-5", TreeKind::String),
+        TreeSeedState::Seeded(gen)
+    );
 }

@@ -37,7 +37,7 @@ use smg_worker::identity::endpoint::Endpoint;
 use tracing::{debug, error, trace, warn};
 use uuid::Uuid;
 
-use crate::policies::{TreeHandle, TreeKind};
+use crate::policies::{TreeHandle, TreeKind, TreeSeedState};
 
 const PREFIX: &str = "td:";
 pub(crate) const REPAIR_REQUEST_PREFIX: &str = "tree:req:";
@@ -816,6 +816,16 @@ impl TreeSyncAdapter {
                     worker_url = %Endpoint::redacted_str(&delta.worker_url),
                     epoch = delta.epoch,
                     "applied remote tenant delta against local tree",
+                );
+            } else if matches!(
+                self.tree.tree_seed_state(model_id, delta.tree_kind),
+                TreeSeedState::NoPolicy
+            ) {
+                trace!(
+                    model_id,
+                    kind = ?delta.tree_kind,
+                    hash = delta.node_hash,
+                    "skipping repair request without local prefix-tree policy",
                 );
             } else {
                 debug!(

@@ -22,7 +22,9 @@ use super::adapters::{
     WorkerSyncAdapter,
 };
 use crate::{
-    policies::{as_cache_aware, CacheAwarePolicy, PolicyRegistry, TreeHandle, TreeKind},
+    policies::{
+        as_cache_aware, CacheAwarePolicy, PolicyRegistry, TreeHandle, TreeKind, TreeSeedState,
+    },
     routers::common::snapshot::WorkerRegistry,
 };
 
@@ -38,10 +40,10 @@ const TD_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// reason enum) so this stays modest.
 const REPAIR_REQ_BUFFER_BYTES: usize = 256 * 1024;
 
-/// Buffer budget for the targeted repair-page namespace. Cold-start replay
-/// pages can span megabytes per session — keep this generous so a slow peer
-/// draining pages doesn't drop earlier ones.
-const REPAIR_PAGE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+/// Buffer budget for the targeted repair-page namespace. Raised from 32 MiB to
+/// 64 MiB for extra headroom in the shared drop-oldest send buffer before the
+/// next gossip round drains it.
+const REPAIR_PAGE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 /// Owns the started mesh sync adapters. Mesh on means every adapter here is
 /// constructed, its namespace registered, and its inbound loop running —
@@ -187,34 +189,28 @@ impl PolicyRegistryTreeHandle {
         Self { registry }
     }
 
-    /// Visit every distinct [`CacheAwarePolicy`] the registry could
-    /// dispatch requests through for `model_id`, in
-    /// most-specific-first order (per-model → default → PD/EPD roles),
-    /// invoking `f` on each. The `Arc<dyn ...>` is held for the
-    /// duration of each `f` call, so downcast borrows are safe
-    /// against concurrent registry churn.
-    ///
-    /// Emits a single `debug!` when the chain contains no
-    /// cache-aware policy so operators can distinguish a legitimate
-    /// empty result from "this node is not authoritative for that
-    /// model" — the two look identical on the wire otherwise, and
-    /// the second case can drive spurious repair traffic.
-    fn for_each_cache_aware(&self, model_id: &str, mut f: impl FnMut(&CacheAwarePolicy)) {
+    /// Visit all distinct tree-mode [`CacheAwarePolicy`] instances reachable for
+    /// `model_id` (excluding hash-mode policies, which never sweep radix trees),
+    /// in most-specific-first order (per-model → default → PD/EPD roles).
+    fn with_tree_policies<R>(
+        &self,
+        model_id: &str,
+        log_if_empty: bool,
+        f: impl FnOnce(&[&CacheAwarePolicy]) -> R,
+    ) -> R {
         let policies = self.registry.policies_for_model(model_id);
-        let mut hit = false;
-        for policy in &policies {
-            if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
-                hit = true;
-                f(cache_aware);
-            }
-        }
-        if !hit {
+        let tree_policies: Vec<&CacheAwarePolicy> = policies
+            .iter()
+            .filter_map(|p| as_cache_aware(p.as_ref()).filter(|ca| ca.uses_prefix_tree()))
+            .collect();
+        if log_if_empty && tree_policies.is_empty() {
             debug!(
                 model_id,
                 candidate_policies = policies.len(),
                 "tree-sync bridge: no cache-aware policy for model on this node",
             );
         }
+        f(&tree_policies)
     }
 }
 
@@ -233,19 +229,87 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         node_hash: u64,
         worker_url: &str,
     ) -> bool {
-        // First cache-aware policy in the chain that knows this
-        // hash wins; further policies are skipped because the delta
-        // has already been applied where it belongs.
-        let mut applied = false;
-        self.for_each_cache_aware(model_id, |policy| {
-            if applied {
+        // Apply the delta to every tree-mode cache-aware policy in the chain
+        // that knows this hash so PD/EPD deployments keep both prefill and
+        // decode trees updated when a shared or decode-only prefix gains a
+        // new worker.
+        self.with_tree_policies(model_id, true, |policies| {
+            let mut applied = false;
+            for policy in policies {
+                if policy.apply_known_remote_insert(model_id, tree_kind, node_hash, worker_url) {
+                    applied = true;
+                }
+            }
+            applied
+        })
+    }
+
+    fn tree_seed_state(&self, model_id: &str, tree_kind: TreeKind) -> TreeSeedState {
+        self.with_tree_policies(model_id, false, |policies| {
+            if policies.is_empty() {
+                return TreeSeedState::NoPolicy;
+            }
+            let generation = policy_set_generation(policies);
+            if policies.iter().all(|policy| {
+                matches!(
+                    policy.tree_seed_state(model_id, tree_kind),
+                    TreeSeedState::Seeded(_)
+                )
+            }) {
+                TreeSeedState::Seeded(generation)
+            } else {
+                TreeSeedState::Unseeded(generation)
+            }
+        })
+    }
+
+    fn mark_tree_seeded(&self, model_id: &str, tree_kind: TreeKind, expected_generation: u64) {
+        self.with_tree_policies(model_id, false, |policies| {
+            if policies.is_empty() || policy_set_generation(policies) != expected_generation {
                 return;
             }
-            if policy.apply_known_remote_insert(model_id, tree_kind, node_hash, worker_url) {
-                applied = true;
+            for policy in policies {
+                policy.mark_tree_seeded(model_id, tree_kind, policy.instance_id());
             }
         });
-        applied
+    }
+
+    fn supports_hash_lookup(&self, model_id: &str) -> bool {
+        self.with_tree_policies(model_id, false, |policies| !policies.is_empty())
+    }
+
+    fn lookup_repair_entry(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        node_hash: u64,
+    ) -> Option<RepairEntry> {
+        // Merge tenant sets across all tree-mode policies holding this path:
+        // first resolve by hash, then check any policy that missed hash lookup
+        // by exact path so unhashed split nodes are included too.
+        self.with_tree_policies(model_id, true, |policies| {
+            let mut merged: Option<RepairEntry> = None;
+            let mut missed: Vec<&CacheAwarePolicy> = Vec::new();
+            for &policy in policies {
+                if let Some(entry) = policy.lookup_repair_entry(model_id, tree_kind, node_hash) {
+                    match &mut merged {
+                        Some(dst) => merge_repair_entry(dst, entry),
+                        None => merged = Some(entry),
+                    }
+                } else {
+                    missed.push(policy);
+                }
+            }
+            if let Some(ref mut entry) = merged {
+                for policy in missed {
+                    let tenants = policy.lookup_tenants_for_entry(model_id, entry);
+                    if !tenants.is_empty() {
+                        merge_repair_tenants(repair_entry_tenants_mut(entry), tenants);
+                    }
+                }
+            }
+            merged
+        })
     }
 
     fn open_repair_stream(
@@ -253,31 +317,85 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         model_id: &str,
         tree_kind: TreeKind,
     ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
-        // Return the first non-empty stream in the chain: the
-        // returned iterator is self-contained (underlying tree is
-        // Arc-shared) so the policy borrow can end when the closure
-        // returns.
-        let mut stream: Option<Box<dyn Iterator<Item = RepairEntry> + Send>> = None;
-        self.for_each_cache_aware(model_id, |policy| {
-            if stream.is_some() {
-                return;
-            }
-            stream = policy.open_repair_stream(model_id, tree_kind);
-        });
-        stream
+        // Defer multi-policy stream merging until bounded repair-page windows
+        // land in the downstream `tree_sync` responder PR; meanwhile, skip
+        // non-tree policies and serve the first populated tree stream.
+        self.with_tree_policies(model_id, true, |policies| {
+            policies
+                .iter()
+                .find_map(|policy| policy.open_repair_stream(model_id, tree_kind))
+        })
     }
 
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize {
-        // Seed every cache-aware policy in the chain from the same
-        // page: in PD/EPD deployments both the prefill role and the
-        // decode role maintain their own routing tree and each needs
-        // the peer's state; delivering the page once per role is
-        // cheap (per-entry `insert_text` / `insert_tokens`).
-        let mut total: usize = 0;
-        self.for_each_cache_aware(&page.model_id, |policy| {
-            total = total.saturating_add(policy.apply_repair_page(page));
-        });
-        total
+        // Seed every tree-mode cache-aware policy in the chain from the same
+        // page: in PD/EPD deployments both the prefill role and the decode
+        // role maintain their own routing tree and each needs the peer's state.
+        self.with_tree_policies(&page.model_id, true, |policies| {
+            let mut total: usize = 0;
+            for policy in policies {
+                total = total.saturating_add(policy.apply_repair_page(page));
+            }
+            total
+        })
+    }
+}
+
+fn policy_set_generation(policies: &[&CacheAwarePolicy]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for policy in policies {
+        for byte in policy.instance_id().to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+fn merge_repair_entry(dst: &mut RepairEntry, src: RepairEntry) {
+    match (dst, src) {
+        (
+            RepairEntry::String {
+                path: dst_path,
+                tenants: dst_tenants,
+            },
+            RepairEntry::String {
+                path: src_path,
+                tenants: src_tenants,
+            },
+        ) if *dst_path == src_path => merge_repair_tenants(dst_tenants, src_tenants),
+        (
+            RepairEntry::Token {
+                tokens: dst_tokens,
+                tenants: dst_tenants,
+            },
+            RepairEntry::Token {
+                tokens: src_tokens,
+                tenants: src_tenants,
+            },
+        ) if *dst_tokens == src_tokens => merge_repair_tenants(dst_tenants, src_tenants),
+        _ => {}
+    }
+}
+
+fn merge_repair_tenants(dst: &mut Vec<(Arc<str>, u64)>, src: Vec<(Arc<str>, u64)>) {
+    for (tenant, epoch) in src {
+        if let Some((_, existing)) = dst.iter_mut().find(|(t, _)| *t == tenant) {
+            *existing = (*existing).max(epoch);
+        } else {
+            dst.push((tenant, epoch));
+        }
+    }
+    dst.sort_by(|a, b| a.0.cmp(&b.0));
+}
+
+fn repair_entry_tenants_mut(entry: &mut RepairEntry) -> &mut Vec<(Arc<str>, u64)> {
+    match entry {
+        RepairEntry::String { tenants, .. } | RepairEntry::Token { tenants, .. } => tenants,
     }
 }
 

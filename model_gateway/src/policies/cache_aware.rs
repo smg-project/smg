@@ -143,6 +143,10 @@ use crate::{
 /// recomputing it costs less than keeping a returned worker idle.
 const WARMUP_MISS_BLOCKS: f64 = 4.0;
 
+/// Monotonic instance identifier source for [`CacheAwarePolicy`] so mesh repair
+/// can detect when a model's policy instance is replaced mid-sync.
+static NEXT_POLICY_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A hit whose best overlap is at most this share of the request is a
 /// shallow one: diverting it to a thin worker recomputes little, so these go
 /// first (see [`CacheAwarePolicy::warmup_divert`]).
@@ -284,6 +288,13 @@ pub struct CacheAwarePolicy {
     /// at startup); `None` when mesh is disabled, in which case
     /// `sync_local_insert` is a no-op.
     mesh_tree_sync: RwLock<Option<Arc<TreeSyncAdapter>>>,
+    /// `(model_id, tree_kind)` trees that have completed a cold-start full
+    /// mesh repair into this policy instance. Lives on the policy so replacing
+    /// or re-registering the policy automatically clears seeded state.
+    seeded_trees: RwLock<HashSet<(String, TreeKind)>>,
+    /// Unique identifier for this policy instance, used to detect mid-sync
+    /// policy replacement before marking a tree seeded.
+    instance_id: u64,
     /// Hash-mode placement index (`cache_index = hash`): model →
     /// (boundary, head hash) → live holders, in the index crate's store
     /// ([`ModelPlacements`]). Empty in tree mode. A holder is live while
@@ -442,7 +453,69 @@ impl CacheAwarePolicy {
             pool_table_building: AtomicBool::new(false),
             mesh_attached: AtomicBool::new(false),
             mesh_tree_sync: RwLock::new(None),
+            seeded_trees: RwLock::new(HashSet::new()),
+            instance_id: NEXT_POLICY_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             placement_index,
+        }
+    }
+
+    /// Unique identifier for this policy instance, used by mesh wiring to
+    /// detect mid-repair policy replacement.
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    /// Whether this policy stores prefix state in radix trees (`Tree` mode)
+    /// rather than the TTL'd `placement_index` (`Hash` mode). Hash-mode
+    /// policies never sweep `self.trees`, so mesh tree sync skips them.
+    pub(crate) fn uses_prefix_tree(&self) -> bool {
+        self.config.cache_index != CacheIndexKind::Hash
+    }
+
+    /// Look up live tenants holding the exact path named by `entry` when a
+    /// policy missed hash lookup (for example, an unhashed split prefix node).
+    pub(crate) fn lookup_tenants_for_entry(
+        &self,
+        model_id: &str,
+        entry: &RepairEntry,
+    ) -> Vec<(Arc<str>, u64)> {
+        if !self.uses_prefix_tree() {
+            return Vec::new();
+        }
+        let model_id = normalize_model_key(model_id);
+        match entry {
+            RepairEntry::String { path, .. } => {
+                if path.is_empty() {
+                    return Vec::new();
+                }
+                let Some(tree) = self.trees.string_tree(model_id) else {
+                    return Vec::new();
+                };
+                let result = tree.match_prefix_with_counts(path);
+                if result.matched_char_count == result.input_char_count
+                    && !result.matched_tenants.is_empty()
+                {
+                    result.matched_tenants.into_iter().map(|t| (t, 0)).collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            RepairEntry::Token { tokens, .. } => {
+                let Some(tree) = self.trees.token_tree(model_id) else {
+                    return Vec::new();
+                };
+                if tokens.is_empty() || tree.aligned_len(tokens.len()) != tokens.len() {
+                    return Vec::new();
+                }
+                let result = tree.match_prefix_with_counts(tokens);
+                if result.matched_token_count == result.input_token_count
+                    && !result.matched_tenants.is_empty()
+                {
+                    result.matched_tenants.into_iter().map(|t| (t, 0)).collect()
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 
@@ -844,6 +917,22 @@ pub enum TreeKind {
     Token,
 }
 
+/// Local seeding status for a `(model_id, tree_kind)` tree in a [`TreeHandle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeSeedState {
+    /// No local cache-aware policy serves this model (for example a Random or
+    /// RoundRobin policy); repair requests should be skipped rather than
+    /// pulling pages that nothing can apply.
+    NoPolicy,
+    /// At least one local cache-aware policy serves this model and has not yet
+    /// completed a cold-start full repair. Carries the current policy-set
+    /// generation token so mid-sync policy replacement can be detected.
+    Unseeded(u64),
+    /// Every local cache-aware policy serving this model has completed a
+    /// cold-start full repair.
+    Seeded(u64),
+}
+
 /// Handle the policy exposes so mesh-adjacent consumers can apply
 /// remote tenant inserts against the local tree without reaching
 /// into private fields. Defined here (not in the adapter) to keep
@@ -868,6 +957,40 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
         node_hash: u64,
         worker_url: &str,
     ) -> bool;
+
+    /// Inspect whether a local cache-aware policy exists for `(model_id,
+    /// tree_kind)` and whether its tree instance has completed a cold-start
+    /// full repair. Defaults to [`TreeSeedState::Unseeded`] with generation `1`
+    /// so mock handles without policy lifecycle tracking still exercise full
+    /// syncs.
+    fn tree_seed_state(&self, _model_id: &str, _tree_kind: TreeKind) -> TreeSeedState {
+        TreeSeedState::Unseeded(1)
+    }
+
+    /// Record that the local `(model_id, tree_kind)` tree instance has
+    /// completed a cold-start full repair, provided its current policy-set
+    /// generation still matches `expected_generation`.
+    fn mark_tree_seeded(&self, _model_id: &str, _tree_kind: TreeKind, _expected_generation: u64) {}
+
+    /// Whether this handle maintains a hash-indexed prefix tree for `model_id`,
+    /// distinguishing "no hash index available" from "hash missing or evicted"
+    /// when [`Self::lookup_repair_entry`] returns `None`.
+    fn supports_hash_lookup(&self, _model_id: &str) -> bool {
+        false
+    }
+
+    /// Resolve one [`RepairEntry`] by its `node_hash` via the hash index,
+    /// reconstructing the root-to-node path in `O(depth)` without scanning the
+    /// full tree. Returns `None` when the hash is absent/evicted or when
+    /// [`Self::supports_hash_lookup`] is `false`.
+    fn lookup_repair_entry(
+        &self,
+        _model_id: &str,
+        _tree_kind: TreeKind,
+        _node_hash: u64,
+    ) -> Option<RepairEntry> {
+        None
+    }
 
     /// Open a stream of `RepairEntry` for one `(model_id,
     /// tree_kind)`, in the deterministic pre-order produced by
@@ -901,6 +1024,9 @@ impl TreeHandle for CacheAwarePolicy {
         node_hash: u64,
         worker_url: &str,
     ) -> bool {
+        if !self.uses_prefix_tree() {
+            return false;
+        }
         // Normalize empty → UNKNOWN_MODEL_ID so lookups match the
         // key shape every insert site already uses.
         let model_id = normalize_model_key(model_id);
@@ -916,11 +1042,67 @@ impl TreeHandle for CacheAwarePolicy {
         }
     }
 
+    fn tree_seed_state(&self, model_id: &str, tree_kind: TreeKind) -> TreeSeedState {
+        if !self.uses_prefix_tree() {
+            return TreeSeedState::NoPolicy;
+        }
+        let model_id = normalize_model_key(model_id);
+        if self
+            .seeded_trees
+            .read()
+            .contains(&(model_id.to_owned(), tree_kind))
+        {
+            TreeSeedState::Seeded(self.instance_id)
+        } else {
+            TreeSeedState::Unseeded(self.instance_id)
+        }
+    }
+
+    fn mark_tree_seeded(&self, model_id: &str, tree_kind: TreeKind, expected_generation: u64) {
+        if !self.uses_prefix_tree() || expected_generation != self.instance_id {
+            return;
+        }
+        let model_id = normalize_model_key(model_id);
+        self.seeded_trees
+            .write()
+            .insert((model_id.to_owned(), tree_kind));
+    }
+
+    fn supports_hash_lookup(&self, _model_id: &str) -> bool {
+        self.uses_prefix_tree()
+    }
+
+    fn lookup_repair_entry(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        node_hash: u64,
+    ) -> Option<RepairEntry> {
+        if !self.uses_prefix_tree() {
+            return None;
+        }
+        let model_id = normalize_model_key(model_id);
+        match tree_kind {
+            TreeKind::String => {
+                let (path, tenants) = self.trees.string_tree(model_id)?.entry_by_hash(node_hash)?;
+                Some(RepairEntry::String { path, tenants })
+            }
+            TreeKind::Token => {
+                let (tokens, tenants) =
+                    self.trees.token_tree(model_id)?.entry_by_hash(node_hash)?;
+                Some(RepairEntry::Token { tokens, tenants })
+            }
+        }
+    }
+
     fn open_repair_stream(
         &self,
         model_id: &str,
         tree_kind: TreeKind,
     ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+        if !self.uses_prefix_tree() {
+            return None;
+        }
         let model_id = normalize_model_key(model_id);
         match tree_kind {
             TreeKind::String => {
@@ -939,6 +1121,9 @@ impl TreeHandle for CacheAwarePolicy {
     }
 
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize {
+        if !self.uses_prefix_tree() {
+            return 0;
+        }
         let model_id = normalize_model_key(&page.model_id);
         let mut applied: usize = 0;
         match page.tree_kind {
@@ -976,15 +1161,22 @@ impl TreeHandle for CacheAwarePolicy {
                 for entry in &page.entries {
                     match entry {
                         RepairEntry::Token { tokens, tenants } => {
-                            // A request names the sequence it routed, a repair
-                            // the page-aligned path the tree holds: the node
-                            // keeps the hash this gateway recorded itself and the
-                            // repair fills the rest.
-                            let path_hash = kv_index::hash_token_path(tokens);
-                            for (tenant, _epoch) in tenants {
-                                tree.insert_tokens_with_hash_unless_named(
-                                    tokens, tenant, path_hash,
-                                );
+                            // Hash only the prefix aligned to this policy's
+                            // `block_size`: `TokenTree` truncates `tokens` to
+                            // that aligned prefix before storing the hash, so
+                            // hashing unaligned extra tokens would bind a
+                            // longer path's hash to a shorter node.
+                            let aligned = tree.aligned_len(tokens.len());
+                            if aligned > 0 {
+                                let aligned_tokens = &tokens[..aligned];
+                                let path_hash = kv_index::hash_token_path(aligned_tokens);
+                                for (tenant, _epoch) in tenants {
+                                    tree.insert_tokens_with_hash_unless_named(
+                                        aligned_tokens,
+                                        tenant,
+                                        path_hash,
+                                    );
+                                }
                             }
                             applied += 1;
                         }
