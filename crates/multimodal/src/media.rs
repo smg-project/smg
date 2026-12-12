@@ -7336,8 +7336,9 @@ fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
 /// integer blend ([`blend_over_white`]). A full alpha blends to the value it
 /// is given, so the leading blocks in which every pixel is opaque keep their
 /// stored colour without that blend, and the blend takes the image from the
-/// first block that holds a transparent pixel. The output is a buffer of the
-/// pool, and every pixel of the image writes its three bytes.
+/// first block that holds a transparent pixel; an image opaque throughout
+/// calls no blend. The output is a buffer of the pool, and every pixel of the
+/// image writes its three bytes.
 fn composite_over_white(rgba: &image::RgbaImage) -> image::RgbImage {
     let (width, height) = rgba.dimensions();
     let (pixels, _) = rgba.as_raw()[..4 * width as usize * height as usize].as_chunks::<4>();
@@ -7345,7 +7346,9 @@ fn composite_over_white(rgba: &image::RgbaImage) -> image::RgbImage {
     let lead = opaque_lead(pixels, &mut out);
     let (_, blended) = pixels.split_at(lead);
     let (_, rest) = out.split_at_mut(3 * lead);
-    blend_over_white(blended, rest);
+    if !blended.is_empty() {
+        blend_over_white(blended, rest);
+    }
     #[expect(
         clippy::expect_used,
         reason = "out holds exactly width * height * 3 bytes by construction"
