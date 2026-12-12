@@ -29,10 +29,10 @@ use crate::{
     },
 };
 
-/// One load limit over the plan's one pool that counts this host's sends
+/// One load limit of the `single` role that counts this host's sends
 /// alone, eight a worker: a worker with no report is counted too.
 fn sends() -> Value {
-    json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 8 }])
+    json!({ "single": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }] })
 }
 
 /// The stock `least_load` whose first binding names the admission

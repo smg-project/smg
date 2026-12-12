@@ -70,7 +70,7 @@ const WAIT: Family = Family {
     help: "How long a ticket waited.",
 };
 /// A load limit's use over its ceiling in one model's pool, by `admission`,
-/// `model` and `load_limit`.
+/// `model`, `role` and `load_limit`, its index in the role's list.
 const LOAD_LIMIT_USE: Family = Family {
     name: "smg_policy_admission_load_limit_use_ratio",
     kind: "gauge",
@@ -265,18 +265,22 @@ impl Engine {
             text.tickets(&tickets, held.map_or(0, |(_, waiting)| *waiting));
         });
         let mut load_limits = Vec::new();
-        admitted.uses_told(|load_limit, idle| {
-            let names = (load_limit.admission.to_owned(), load_limit.model.to_owned());
+        admitted.uses_told(|load_limit, idle, reached| {
+            let names = (
+                load_limit.admission.to_owned(),
+                load_limit.model.to_owned(),
+                load_limit.role.to_owned(),
+            );
             // A load limit of the encoders that closes nothing reads 0.
             let ratio = if idle {
                 0.0
             } else {
-                ratio(load_limit.used, load_limit.ceiling)
+                ratio(load_limit.used, load_limit.ceiling, reached)
             };
             load_limits.push((names, load_limit.load_limit, ratio, load_limit.workers));
         });
-        for ((admission, model), load_limit, ratio, workers) in &load_limits {
-            text.load_limit((admission, model, *load_limit), *ratio, *workers);
+        for ((admission, model, role), load_limit, ratio, workers) in &load_limits {
+            text.load_limit((admission, model, role, *load_limit), *ratio, *workers);
         }
         admitted.limit_counts(|admission, limit, counts| {
             text.limit((admission, limit), counts);
@@ -311,13 +315,23 @@ pub(crate) fn render_hosts(hosts: u32, out: &mut String) {
     let _ = writeln!(out, "{name} {hosts}");
 }
 
-/// A load limit's use over its ceiling. A load limit that counts no worker
-/// has no ceiling to stand under: it reads 1, the ratio a crossed load
-/// limit begins at. A load limit of the encoders that closes nothing is not
-/// read here: its caller writes 0 for it ([`Engine::render_series`]).
-fn ratio(used: f64, ceiling: f64) -> f64 {
+/// A load limit's use over its ceiling. A use at its ceiling reads 1 at the
+/// least: `reached` is the latch's own test of the two
+/// ([`admission::reaches`]), made where the use is read
+/// ([`admission::Admitted::uses_told`]). A sum that stands a step under
+/// its ceiling is crossed, and its ratio says so. A load limit that
+/// counts no worker has no ceiling to stand under: it reads 1, the ratio
+/// a crossed load limit begins at. A load limit of the encoders that
+/// closes nothing is not read here: its caller writes 0 for it
+/// ([`Engine::render_series`]).
+fn ratio(used: f64, ceiling: f64, reached: bool) -> f64 {
     if ceiling > 0.0 {
-        used / ceiling
+        let plain = used / ceiling;
+        if reached {
+            plain.max(1.0)
+        } else {
+            plain
+        }
     } else {
         1.0
     }
@@ -425,12 +439,12 @@ impl Text {
     /// its use over its ceiling, and the workers it counts.
     fn load_limit(
         &mut self,
-        (admission, model, load_limit): (&str, &str, usize),
+        (admission, model, role, load_limit): (&str, &str, &str, usize),
         ratio: f64,
         workers: u32,
     ) {
         let labels = format!(
-            "{{admission=\"{}\",model=\"{}\",load_limit=\"{load_limit}\"}}",
+            "{{admission=\"{}\",model=\"{}\",role=\"{role}\",load_limit=\"{load_limit}\"}}",
             escaped(admission),
             escaped(model)
         );

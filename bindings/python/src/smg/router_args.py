@@ -1084,12 +1084,12 @@ class RouterArgs:
         )
         routing_group.add_argument(
             f"--{prefix}grand-central-address",
-            metavar="HOST:PORT",
+            metavar="HOST:PORT[,...]",
             default=RouterArgs.grand_central_address,
             help=(
-                "Put this gateway under a Grand Central controller: the address of the"
-                " controller's gateway listener. The controller supplies the workers. The"
-                " gateway follows its worker list, and registers, discovers and health-checks"
+                "List the Grand Central controller's gateway listeners in the order to try"
+                " them. Separate addresses with commas. The controller supplies the workers."
+                " The gateway follows its worker list, and registers, discovers and health-checks"
                 " no worker of its own and polls no load. The controller decides a request's"
                 " worker on the routes that ask it (crates/grand_central/docs/service.md lists"
                 " them). The gateway's own engine places every other request over that list."
@@ -1147,8 +1147,8 @@ class RouterArgs:
                 action="store_true",
                 default=RouterArgs.check_policy_spec,
                 help=(
-                    "Check the file of --policy-spec as a start of this command line"
-                    " would, say the result in one line, then exit. Nothing is started."
+                    "Check --policy-spec as startup would. On success, list each profile's"
+                    " stages and built-in picker settings. Exit without starting the gateway."
                 ),
             )
         routing_group.add_argument(

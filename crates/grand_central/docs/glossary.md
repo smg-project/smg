@@ -76,7 +76,7 @@ Every word here is one the crate's own pages use.
 |---|---|---|
 | in process | Grand Central running inside the gateway's own program. The pages also say a gateway's own process, and a host's own process for any program that embeds the engine. | A gateway that runs alone, which has no controller. A gateway that decides by itself, which it does under a controller too, for the requests left to it. |
 | `--print-policy-spec` | The gateway flag that prints the spec that the routing flags amount to, then exits. | |
-| `--check-policy-spec` | The gateway flag that checks the file of `--policy-spec` as a start would, says the result in one line, then exits. | `--print-policy-spec`, which reads no spec file. |
+| `--check-policy-spec` | The gateway flag that checks the file of `--policy-spec` as startup would, lists each profile's stages on success, then exits. | `--print-policy-spec`, which reads no spec file. |
 
 ## As a service
 
@@ -185,7 +185,7 @@ Every word here is one the crate's own pages use.
 | load limit | One check of an admission's `load_limits`: it compares the summed load of one pool of workers with its ceiling. | |
 | pool | The workers of one side of a plan, for one model. | |
 | crossed | A load limit's state from the moment its use reaches its ceiling; no ticket gets a turn under a crossed load limit. | |
-| `reopen` | The share of a load limit's ceiling at which a crossed load limit clears; 0.9 by default. | |
+| `reopen_at_percent` | The percent of a load limit's ceiling at which a crossed load limit clears; 90 by default. | |
 | ticket | A held request's place in the queue. | |
 | turn | The moment a held request may go on to its profile. | A step of a `round-robin` rotation, and a suffix that `strip_lineage` takes off a key. |
 | `count-only` | The mode of a scheduler or of a rate limit that judges and counts, and holds or refuses nothing; no log line comes at a request. | |

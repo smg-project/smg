@@ -1,12 +1,58 @@
-//! The check of a configuration that a host built itself.
+//! The policy check shared by the gateway and hosts that build their own configuration.
+
+use std::io::{BufWriter, ErrorKind};
 
 use smg_grand_central::document::PolicySpec;
 
+use super::write_policy_check;
 use crate::{
     check_policy_spec,
     config::RouterConfig,
     server::{Extensions, ServerConfig},
 };
+
+#[test]
+fn profile_rows_escape_names_keep_stage_order_and_omit_host_parameters() {
+    let spec: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "profiles": {
+                "team\none": {
+                    "filter": ["healthy", {"local-filter": {"limit": 9}}],
+                    "score": [{"price": {"unit": 7}}, {"least-load": {"weight": 2}}, "price"],
+                    "pick": {"best": {"sample": 4}}
+                },
+                "plain": {"pick": {"local\"pick": {"size": 3}}}
+            }
+        }"#,
+    )
+    .expect("a document with host stages");
+
+    let mut output = Vec::new();
+    write_policy_check(&mut output, "(inline)", &spec).expect("a report");
+    assert_eq!(
+        String::from_utf8(output).expect("a UTF-8 report"),
+        r#"Grand Central: the policy spec (inline) passes this gateway's checks
+Grand Central: stages named by each profile
+- "plain": filter=[] score=[] pick="local\"pick"
+- "team\none": filter=["healthy", "local-filter"] score=["price", "least-load", "price"] pick={"best":{"sample":4}}
+"#
+    );
+}
+
+#[test]
+fn a_check_propagates_write_and_flush_errors_after_the_pass_line() {
+    const PASS: &[u8] = b"Grand Central: the policy spec file.yaml passes this gateway's checks\n";
+    let spec = PolicySpec::preset("round_robin").expect("a stock policy");
+    for capacity in [0, 1024] {
+        let mut bytes = [0; PASS.len()];
+        let out = BufWriter::with_capacity(capacity, bytes.as_mut_slice());
+        let error = write_policy_check(out, "file.yaml", &spec)
+            .expect_err("only the pass line fits in the output");
+        assert_eq!(error.kind(), ErrorKind::WriteZero);
+        assert_eq!(bytes.as_slice(), PASS);
+    }
+}
 
 #[test]
 fn a_check_requires_a_supplied_policy_document() {

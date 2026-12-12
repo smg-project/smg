@@ -78,7 +78,7 @@ fn admitting(mode: &str) -> PolicySpec {
         },
     );
     let written = json!({
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 64 }],
+        "load_limits": { "single": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
             "mode": mode,
             "retry_after_s": { "min": HINT, "max": HINT },

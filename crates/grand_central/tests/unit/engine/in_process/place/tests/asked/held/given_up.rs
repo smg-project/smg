@@ -12,8 +12,7 @@ use crate::{document::spec::TenantSpec, engine::framework::admission::booked::te
 /// no worker: a request the engine judged by it would wait out a ticket.
 fn reading() -> InProcess {
     let mut document = admitting("enforce");
-    let limit =
-        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 64 }]);
+    let limit = json!({ "single": [{ "limit": 64, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let batch = document.admissions.get_mut("batch").expect("the admission");
     batch.load_limits = serde_json::from_value(limit).expect("a load limit");
     // A spec whose load limit reads a report states a report's oldest age.
@@ -116,7 +115,7 @@ async fn a_pick_given_up_is_placed_over_the_hosts_full_load_limit() {
     peer.read_hello().await;
     // Two workers of one send each: the load limit's ceiling is two.
     let mut tight = admitting("enforce");
-    let limit = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let limit = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let batch = tight.admissions.get_mut("batch").expect("the admission");
     batch.load_limits = serde_json::from_value(limit).expect("a load limit");
     let host = Host::of(holds(tight), 2, &peer);
