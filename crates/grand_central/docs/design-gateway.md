@@ -463,7 +463,7 @@ The bar for that change:
 | `--grand-central on\|off` | who decides, for the whole process; default `off` |
 | `--policy-spec FILE` | run this document in place of the one the routing flags mean |
 | `--print-policy-spec` | print the document the routing flags mean, as a gateway's own process runs it, and exit. A controller refuses some prefix rings of it, or keys them short (section 3.3) |
-| `--check-policy-spec` | beside `--policy-spec FILE`: check that document as a start under this command line checks it, say the result in one line, and exit |
+| `--check-policy-spec` | Checks `--policy-spec FILE` as startup would, lists each profile's stages on success, then exits. |
 
 The first three came back with the change (decision 9), and the fourth came later.
 No released version has them.

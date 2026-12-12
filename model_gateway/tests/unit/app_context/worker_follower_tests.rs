@@ -2441,18 +2441,20 @@ const NOT_LED: [&str; 2] = ["does not lead", "no longer leads"];
 /// answers ahead of that open too.
 #[tokio::test]
 async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() {
+    use tracing_subscriber::{filter::LevelFilter, Layer};
+
+    use crate::observability::logging::test_support::test_subscriber;
+
     const CASE: &str = "a gateway reads a restarted controller's list at once behind its word";
     // How soon a watch opens behind the word.
     const AT_ONCE: Duration = Duration::from_millis(2500);
     let lines = Stamped::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(lines.clone())
-        .finish();
-    // A second subscriber stays registered beside it: with one alone a
-    // line is on or off by the thread that reaches it first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _subscriber = test_subscriber(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(lines.clone())
+            .with_filter(LevelFilter::INFO),
+    );
     let began = Instant::now();
 
     let dir = lease_dir();
@@ -3371,7 +3373,7 @@ async fn a_request_its_controller_holds_waits_where_this_gateways_spec_holds_not
 fn holding_spec_at_a_quarter_share() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
-    batch["load_limits"][0]["capacity_per_worker"] = 2.into();
+    batch["load_limits"]["single"][0]["limit"] = 2.into();
     batch["share"] = 0.25.into();
     serde_json::from_value(text).expect("a policy spec")
 }
@@ -3466,7 +3468,7 @@ async fn a_controller_fills_a_lines_whole_room_at_a_share_under_one() {
 fn reserving_spec() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
-    batch["load_limits"][0]["capacity_per_worker"] = 2.into();
+    batch["load_limits"]["single"][0]["limit"] = 2.into();
     let under = serde_json::json!({ "priority": -1, "size": 1, "timeout_ms": 60_000 });
     let own = serde_json::json!({
         "priority": 0,
@@ -4183,7 +4185,7 @@ const HOLDS_BY_A_REPORT: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "view":{"max_report_age_ms":15000},
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
     "admissions":{"batch":{
-        "load_limits":[{"used":{"load.queued":1,"sent.requests":1},"capacity_per_worker":4}],
+        "load_limits":{"single":[{"limit":4,"metrics":[{"name":"load.queued"},{"name":"sent.requests"}]}]},
         "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
             "queues":[{"priority":0,"size":1,"timeout_ms":300}]}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
