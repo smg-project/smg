@@ -1325,7 +1325,7 @@ fn decide_named_pair(
     };
     match reached {
         ReachedPair::Places(places) => {
-            let held_to = places.held(&pair);
+            let held_to = pair.held_to(&places);
             let lists = match &three {
                 Some(three) => WorkerLists::Encode(EncodeLists {
                     pair: held_to,
