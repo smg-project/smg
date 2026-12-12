@@ -57,7 +57,8 @@
 //! A step that finds its own replica's fence leading stands under that
 //! term from there, and ends as a watch opened there does. A step between
 //! that replica's take and the opening of its fence ends the watch: the
-//! standby's loop forgets its frame once the replica holds the lease.
+//! take's write tells the lag this replica's own take, for which no frame
+//! of the last leader counts.
 //!
 //! No write wakes a watcher either. A stream the log holds nothing for
 //! parks its waker with the feed. A watched write wakes one task of the

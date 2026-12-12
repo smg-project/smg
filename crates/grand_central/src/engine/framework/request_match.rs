@@ -1233,13 +1233,13 @@ impl Engine {
     /// a document a binding of which matches by a fact of the request: a
     /// binding of the request's phase reads the holders, and the profile
     /// the request resolves to reads them by its own stages
-    /// ([`Self::profile_reads_affinity`] by a request). A request whose
+    /// (`Self::profile_reads_affinity` by a request). A request whose
     /// profile reads none is named no holder, and nothing is kept of where
     /// its prompt went. The answer is the word of the request's rows
     /// ([`Self::resolves_to_holders`]): zero where it is named none, and
     /// where no binding takes the request.
-    /// A host asks it of a request whose list keeps [`Self::SECOND_BY_REQUEST`]
-    /// or [`Self::SHADOW_BY_REQUEST`], and the lookup that names holders asks
+    /// A host asks it of a request whose list keeps `Self::SECOND_BY_REQUEST`
+    /// or `Self::SHADOW_BY_REQUEST`, and the lookup that names holders asks
     /// it for a caller that brings its whole decision.
     #[cfg_attr(
         not(any(test, feature = "in-process")),
@@ -1432,6 +1432,20 @@ impl Engine {
         let bands = self.tenant_bands.as_deref();
         bands.map_or(band, |bands| bands.cut(tenant, band))
     }
+
+    /// The highest band before binding selection and the active admissions with
+    /// queues above it. `band_for` resolves both the host's keys and the spec's.
+    pub fn queues_out_of_reach<'a>(
+        &self,
+        unlisted: i32,
+        keys: impl IntoIterator<Item = &'a str>,
+        band_for: impl Fn(&str) -> Option<i32>,
+    ) -> (i32, impl Iterator<Item = &str>) {
+        let unbounded = TenantBands::default();
+        let bands = self.tenant_bands.as_deref().unwrap_or(&unbounded);
+        let highest = bands.highest_cut(unlisted, keys, band_for);
+        (highest, self.admissions_with_queues_above(highest))
+    }
 }
 
 /// The highest band of each tenant that a document's `tenants` names, and
@@ -1443,7 +1457,7 @@ impl Engine {
 /// A binding's match cuts the band it reads by itself, whatever facts it is
 /// asked (`ByModel::walked`). A document that states no band holds none.
 #[cfg(feature = "in-process")]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct TenantBands {
     /// The tenants named, each with its highest band (`None` bounds nothing),
     /// sorted by fingerprint so two ids of one fingerprint stand side by side.
@@ -1482,6 +1496,21 @@ impl TenantBands {
         let named = alike.find(|(named, _)| named.is(tenant));
         let highest = named.map_or(self.others, |(_, highest)| *highest);
         highest.map_or(band, |highest| band.min(highest))
+    }
+
+    /// Cut each tenant's own class before taking the maximum. Only `*` caps
+    /// `unlisted`, which includes requests without a caller.
+    fn highest_cut<'a>(
+        &self,
+        unlisted: i32,
+        keys: impl IntoIterator<Item = &'a str>,
+        band_for: impl Fn(&str) -> Option<i32>,
+    ) -> i32 {
+        let cut = |key: &str| band_for(key).map(|band| self.cut(Identity::plain(key), band));
+        let named = self.named.iter().map(|(tenant, _)| tenant.id.as_ref());
+        let host = keys.into_iter().filter_map(cut);
+        let others = self.cut(Identity::NONE, unlisted);
+        named.filter_map(cut).chain(host).fold(others, i32::max)
     }
 }
 

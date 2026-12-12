@@ -332,7 +332,7 @@ async fn pushed_under(catalog: Arc<StageRegistry>, text: &str) -> (SpecAck, usiz
 /// and the host that says no word puts that document in force too.
 #[tokio::test]
 async fn a_host_that_does_not_key_by_binding_holds_a_pushed_spec_to_one_key() {
-    use crate::document::{operator::test_support::Logged, spec::SpecError};
+    use crate::{document::spec::SpecError, tests::logs::CapturedLogs};
 
     const RULED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\n\
         profiles:\n  default:\n    filter: [healthy]\n    pick: random\n\
@@ -344,20 +344,11 @@ async fn a_host_that_does_not_key_by_binding_holds_a_pushed_spec_to_one_key() {
         same model";
     let one_key = format!("{RULED}  sessions: sticky\n");
 
-    // The lines this thread logs: each reader below is polled on it. A
-    // second subscriber stays registered beside the taker, so the line is
-    // on whichever thread reached it first.
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _taken = tracing::subscriber::set_default(subscriber);
+    // The lines this thread logs: each reader below is polled on it.
+    let logs = CapturedLogs::start();
     let warned = || {
-        let said = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
-        said.matches("a pushed policy spec is refused: the spec in force stays")
+        logs.text()
+            .matches("a pushed policy spec is refused: the spec in force stays")
             .count()
     };
 

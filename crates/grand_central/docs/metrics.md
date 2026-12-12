@@ -87,6 +87,10 @@ One keeps every pick or shed that is counted.
 
 ## The service's metrics
 
+The controller renders one `/metrics` page at a time on a blocking thread.
+Up to 32 scrapes can wait.
+Further scrapes receive HTTP 503 until a place opens.
+
 The admin `/metrics` endpoint exports the following series.
 A spec source adds the four spec series.
 
@@ -115,12 +119,27 @@ A spec source adds the four spec series.
 | `smg_grand_central_decide_asked_again_total` | Requests whose `again` mark the decider acted on, by `earlier_lease` (`none` or `ended`). |
 | `smg_grand_central_decide_candidates_undialed_total` | Candidates removed by the asking gateway's wire constraints. |
 | `smg_grand_central_decide_budget_outlasted_total` | Decisions cut at the final decision check because the budget or dispatch span was too short. |
+| `smg_grand_central_decide_seconds` | Histogram from receipt to the decider's last clock read before answering, by `outcome`. It excludes early stream refusals, including a full queue. The stream may send a `decision` as `Busy`. |
 | `smg_grand_central_members_outside_list` | Members whose runtime family or zone a configured list does not hold, by `list`: `engines` for `view.runtimes`, or `zones`. A member that names none is not counted. |
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
 | `smg_policy_faults_total` | Panics the engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |
 | `smg_policy_shadow_decisions_total` | Shadow decisions beside live ones, by `binding`, `side` and `kind`. |
 | `smg_worker_health_checks_total` | Health probes of the controller's workers that completed, by `worker_type` and `result` (`success` or `failure`). |
+| `smg_engine_running_requests` | Running requests by `worker`, `model`, `dp_rank` and `role`. Both request gauges require the registered worker's own report. |
+| `smg_engine_waiting_requests` | Waiting requests with the same labels. For a gateway registered as a worker, both gauges sum downstream counts by rank. |
+| `smg_workers_overloaded` | Overloaded workers by `model`. Each worker counts once per distinct label. A label with no overloaded workers shows 0 until its last worker leaves. |
+
+After a failed poll, both request gauges disappear if every rank last reported zero running and waiting requests.
+If any rank reported work, both gauges keep their last values.
+The controller drops that report when the worker answers again or leaves, or on the first poll that finds the sample at least 30 seconds old.
+
+The `worker` label masks URL user information and drops the query and fragment.
+When this changes the URL, the controller appends the registry ID in brackets to distinguish workers with the same masked address.
+A replacement at the same URL has no request gauges until it reports its own load.
+
+All three gauges share the gateway's limit of 1,024 distinct model IDs per process.
+New IDs beyond that limit and IDs longer than 256 bytes share the label `other`.
 
 **`smg_worker_health_checks_total`.**
 This is the series a gateway publishes for its own probes, under the same name, description and labels.
@@ -135,6 +154,12 @@ This is the series a gateway publishes for its own probes, under the same name, 
 
 - A probe is not counted when its worker left before the outcome came back.
   The count names a worker's type by the worker, and adds no label value a gateway does not write.
+
+**`smg_grand_central_decide_seconds`.**
+The histogram includes queue time and has bounds from 10 µs to 100 ms.
+The decider's answer sets `outcome` to `decision` or `busy`.
+The stream can answer `Busy` before a request reaches a decider or replace a decision if the term or dispatch check fails.
+Both kinds of `Busy` increase `smg_grand_central_decide_busy_total` without increasing the histogram's `busy` count.
 
 **`smg_grand_central_decide_no_decision_total`.**
 Its `document_awaited` counts the requests of a controller that holds no spec.
@@ -245,6 +270,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}`, `smg_policy_admission_load_limit_workers{admission,model,load_limit}`, `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}`, `smg_policy_admission_rate_limit_counters{admission,rate_limit}`, `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
 | — | `smg_policy_admission_preempted_total{admission,band,by_band}` | New with the engine: the placed requests that a request of a queue that says `can_preempt` put out. See [Admissions](#admissions). |
 | — | `smg_policy_sheds_total{reason,name}` | New with the engine: the refusals it answered, by reason and name. See [Refusals by reason and name](#refusals-by-reason-and-name). |
+| — | `smg_policy_placed_without_controller_total{reason}` | New with the engine, on a gateway under a controller: the requests the gateway placed by itself, by why. See [Requests a gateway placed by itself](#requests-a-gateway-placed-by-itself). |
 | — | `smg_policy_spec_generation`, `smg_policy_spec_apply_total{result}` | New with the engine: the spec the gateway's engine runs, and the specs it was handed. See [The spec's generation](#the-specs-generation). |
 | — | `smg_policy_hosts` | New with the engine: the count of hosts that an admission's `share: auto` divides by. See [The spec's generation](#the-specs-generation). |
 | — | — | Planned addition. An embedded writer is pending for `smg_policy_leases{kind,state}`. |
@@ -483,14 +509,20 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - An admission that states no threshold writes that row only where its name counted one under an earlier spec.
 
-- `smg_policy_admission_preempted_total{admission,band,by_band}` counts the placed requests that an arrival put out, ahead of their first data frame.
+- `smg_policy_admission_preempted_total{admission,band,by_band}` counts the placed requests that an arrival put out, ahead of their first byte or behind it.
   `band` is the band of the request put out, and `by_band` the band of the arrival.
+
+- A request that an arrival put out counts once, whether it is put back in its queue or ends.
+  No label tells the two apart, so a counted request may never have been refused.
 
 - An admission writes it under a queue that says `can_preempt`, at zero too, for each pair of the four named bands that the queue allows.
   A pair with a band outside the four is written where it counted a request.
 
 - An arrival that looked and put nobody out counts nothing.
   The two counters above do not move for a request put out: its first answer was `passed` or `held`.
+
+- The ticket of a request that is put back counts its end in `smg_policy_admission_tickets_total`, as any ticket.
+  One that its host never took counts no end.
 
 - Under a controller the request's own gateway puts it out, so the count is written at the end of the lease that the controller named.
   That end is a release as abandoned, or an end as cancelled that states no time to a first token.
@@ -515,6 +547,8 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - `smg_policy_admission_held{admission}` is the tickets that wait now: the count that the scheduler's cap bounds, or two such counts in a gateway under a controller, as below.
   A ticket whose turn came is not in it, taken up or not.
+
+- The ticket of a request that is put back counts in `smg_policy_admission_held`, over the scheduler's cap too.
 
 - The histogram `smg_policy_admission_wait_seconds{admission}` holds one wait a ticket, from its issue to the instant its waiting ended.
   Its count equals the sum of the admission's ticket rows.
@@ -565,18 +599,19 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
 
 - `amount` names the first amount that had no room, under `refused` and `would-refuse`.
-  It is `requests`, `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`.
+  It is `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`.
 
 - Each of those two results has a row for each amount that the limit states or has counted, and their sum is the result's count.
   Any other result's row bears no label.
   A query that reads `refused` or `would-refuse` with no sum sees a row for each amount.
 
 - Behind a pushed spec a limit keeps the row of an amount that it states no more, where it took over a count under that amount.
-  A limit of another `by`, or one that gains its first kind or loses its last, takes nothing over and counts from zero.
+  A limit starts at zero if it changes scope, gains its first token kind or loses its last.
 
 - `smg_policy_admission_rate_limit_counters{admission,rate_limit}` is the counters the limit holds now.
-  A limit by admission holds one.
-  A limit by tenant holds one for each tenant whose budget is not full again: it spent within the last minute, or it is in debt.
+  A limit with `shared: true` holds one counter.
+  A per-tenant limit holds one counter per tracked tenant.
+  Upkeep drops counters whose budgets have refilled.
 
 - An end can leave a debt, and so can a request over its gateway's part, for up to one over `share` minutes.
 
@@ -595,7 +630,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - Each admission that a binding names has its series from the first scrape.
   A load limit has its two from the first request of its model, and a rate limit has its own from the first scrape.
 
-- A count never goes down while its admission's name stands in the spec in force, and a limit's while its place keeps its `by`.
+- An admission keeps its counts by name, and a rate limit also needs the same position and scope.
   A name that leaves the spec leaves the page, and one that comes back starts at zero.
 
 - A limit that gains its first kind of token, or loses its last, starts at zero too.
@@ -720,3 +755,49 @@ The engine writes it with the admissions' families, under any spec.
 
 - The gateway's own error series keep their names and labels, with a spec or without.
   A classic gateway publishes no such family.
+
+### Requests a gateway placed by itself
+
+A gateway under a controller counts each request that its own engine placed in the controller's stead.
+
+- `smg_policy_placed_without_controller_total{reason}` counts each attempt of such a request once, when the attempt's first leg goes out to a worker.
+  An attempt none of whose legs goes out counts nothing, so a refused, queued or dropped selection adds nothing.
+
+- A leg is the request itself, or for a pair its encoders, its prefill or its decode.
+  A leg goes out when the gateway hands it to the transport, so a send that then fails to connect still counts.
+
+- A fan-out that sends no prefill counts at its decode.
+  A batch counts at its first sub-request that is sent past its own refusals.
+
+- The reason is why the controller's answer did not place the request.
+  A later selection of the same request, such as the one at the head of the prefill queue, carries the first one's reason.
+  Behind a pick that lost its prefill slot, that reason is `no-target-held`.
+
+- `reason` has nine values:
+
+  | `reason` | When |
+  |---|---|
+  | `not-asked` | The gateway asks no controller about such a request, by the rule of its placing call. |
+  | `no-session`, `late`, `no-credit`, `unsent` | The link failed the ask: no session, no answer in time, no credit, or a send that failed. |
+  | `busy` | The controller answered `Busy` and left the request to the gateway. |
+  | `in-flight` | An ask under the same request id was still out. |
+  | `past-deadline` | The answer came past its dispatch deadline. |
+  | `no-target-held` | The gateway could send to none of the answer's workers. |
+
+- `no-target-held` rises with a healthy controller too.
+  A pair whose picked prefill has no free slot at the gateway gives the pick up, and the gateway places the pair itself.
+  So it rises with prefill queueing.
+
+- A pair whose prefills are all full counts when it is sent from the head of the prefill queue.
+  A pair that the queue refuses, or that times out in it, counts nothing.
+
+- A request that the controller placed, or that was refused, counts nothing.
+  A pair's decode asked again counts nothing: with no answer the decode that the controller first picked is sent.
+
+- Routes that never ask count nothing, such as the pair router's health probe and its token count.
+
+- A row shows from its first count, and the family from the first row.
+  A gateway that asks no controller, and a classic gateway, never write it.
+
+- A retried request asks its controller again at each attempt, on HTTP and gRPC routes alike.
+  So each attempt that the gateway places by itself and sends counts again.

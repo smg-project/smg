@@ -44,7 +44,7 @@ A request passes four steps, and each step can end it:
     |
  1. binding ......... no binding takes it ............ refused, 501
     |
- 2. rate limits ..... over a budget ................... refused, 429
+ 2. rate limits ..... over an enforced budget ......... refused, 429
     |
  3. scheduler ....... every worker is at a limit ...... waits, if its priority has a queue
     |                 the queue is full, or the wait
@@ -71,6 +71,7 @@ admissions:
   chat:
     rate_limits:
       - requests_per_minute: 60
+        mode: enforce
     load_limits:
       single:
         - limit: 4                    # the most for one worker
@@ -146,6 +147,7 @@ An example first:
 rate_limits:
   - requests_per_minute: 60
     tokens_per_minute: 200000
+    mode: enforce
     tenants:
       team-a:
         requests_per_minute: 300
@@ -159,9 +161,9 @@ Its answer of 300 tokens takes 300 more when the request ends.
 
 The rules:
 
-- **Every limit is each tenant's own budget, unless it writes `shared: true`.**
-  The requests of no tenant share one budget, of the limit's own amounts.
-  A gateway that states no tenant counts every request under that one budget.
+- **By default each tenant has its own budget.**
+  The host must support tenant identities.
+  Requests that name no tenant share a separate budget with the limit's own amounts.
 
 - **A limit that writes `shared: true` is one budget for all tenants.**
   Every request of the admission draws from it, whatever its tenant.
@@ -173,17 +175,18 @@ The rules:
 - **An entry states one amount at least.**
   Its id is listed under the top-level `tenants`, and `*` is no entry here.
 
-- **A limit that is written is enforced.**
-  No key switches it to counting alone.
+- **A limit counts by default.**
+  Set `mode: enforce` to refuse requests over budget.
 
 - **The limits come ahead of the scheduler.**
   They are checked once for a request, and they read no worker's load.
 
-- **A request over a budget is refused with 429**, and `Retry-After` says when to come back.
+- **An enforced limit refuses a request over budget with 429 by default.**
+  `Retry-After` says when to come back.
   The header is left out where no retry can help, as on main.
 
 **`shared: true`, with numbers.**
-A spec writes two limits: 60 requests a minute, and 100 a minute with `shared: true`.
+A spec enforces 60 requests a minute per tenant and 100 a minute across the admission with `shared: true`.
 Tenant `a` sends 60 requests at once, and tenant `b` sends 60 right behind them.
 All 60 of `a` pass.
 The first 40 of `b` pass, and its other 20 are refused with 429: the shared budget is spent.
@@ -200,10 +203,14 @@ A rate limit has these keys:
 
 | Key | Meaning | Default |
 |---|---|---|
-| `requests_per_minute` | The requests that one tenant may send in a minute. | Unset: no budget |
+| `requests_per_minute` | The request budget per minute for each tenant or for the whole admission. | Unset: no budget |
 | `tokens_per_minute` | The tokens of every kind together. A request is charged its prompt when it is decided, and its answer when it ends. | Unset: no budget |
+| `input_tokens_per_minute` | The whole prompt, including cached tokens. | Unset |
 | `output_tokens_per_minute` | The tokens of the answers. | Unset: no budget |
-| `burst_s` | How many seconds of each amount a tenant may spend at once: 1 to 60. | `60` |
+| `cached_tokens_per_minute` | The cached part of the prompt. The worker's count corrects the estimate at completion. | Unset |
+| `uncached_tokens_per_minute` | The rest of the prompt, after subtracting the cached part. | Unset |
+| `mode` | `count-only` records what the limit would refuse. `enforce` also refuses. | `count-only` |
+| `burst_s` | How many seconds of each amount a budget can hold, from 1 to 60. | `60` |
 | `shared` | Whether the limit is one budget for all tenants. | `false` |
 | `tenants` | Amounts of their own for named tenants, by tenant id. | None |
 | `refusal` | The status and the headers of the refusal: [The refusal](#the-refusal). | Status 429 |
@@ -842,7 +849,7 @@ Three places refuse a request, and each may write this block:
 
 | Place | It refuses when | Default status |
 |---|---|---|
-| A rate limit | The request is over a budget. | 429 |
+| A rate limit in `enforce` mode | The request is over a budget. | 429 |
 | The scheduler | A queue is full, or a request waited its queue's `timeout_ms`. | 429 |
 | The filter `has-capacity` | Every worker is overloaded, under `refuse_when_all_overloaded: true`. | 503 |
 
@@ -1096,14 +1103,14 @@ The interfaces that a gateway or a plugin builds on stay.
 | A role with two load limits | Requests wait once the role's workers reach a limit together. A limit that few workers reach makes nobody wait. | Each worker is judged under each of its limits, and one that reaches either is overloaded. Requests can wait that never waited. |
 | Load limits and a scheduler | Each needs the other. | Load limits may stand with no scheduler. |
 | Shares of a load limit | Numbers from 0 to 1: `reopen`, 0.9 by default, and `headroom`. | Percents: `reopen_at_percent`, 100 by default, and `headroom_percent`. A written 90 keeps main's rest. |
-| The switch `mode` | A scheduler and a rate limit only count until `mode: enforce` is written. | The key goes: what is written is enforced. |
+| `scheduler.mode` | A scheduler only counts until `mode: enforce` is written. | A scheduler that is written holds requests. |
 | Room for a higher queue | `reserved_share`, written on the queue that gains. | `limit_percent`, written on the queue that is limited. |
 | `starvation_threshold_ms` | Two jobs: it lets a queue's first request go ahead, and every order but `fifo` needs it. | One job, the first. Half of `timeout_ms` bounds the passing inside a queue. |
 | Eviction | A request can be evicted until its answer's first data frame. It is refused with 503, or its stream ends where the head has already left. | It is put back in its queue. `preemptible` says how far an eviction reaches. |
 | The default of `preemptible` | Main reaches every request of a lower queue, until its answer's first data frame. | `never`. A spec that evicts today writes `before_first_byte` on the queue that may be evicted. |
 | A request's priority | The gateway's four classes, by the header `x-smg-priority`. | A table under `view`, with a header and values of the spec's own, and a tenant's `priority`. |
 | A tenant that writes no `max_priority` | Its requests have no cap. | Its cap is that of the entry `"*"`, and the table's `default` where `"*"` writes none. |
-| A rate limit | `by` names whose budget it is, and a limit states up to five amounts. | Each tenant's own budget, or one for all under `shared: true`, with up to three amounts. A named tenant may have amounts of its own. |
+| A rate limit | Up to six amounts per tenant or one budget for all under `shared: true`. | A named tenant may override any of the six amounts. The rest come from the limit. |
 | A request of no tenant, at a rate limit | It passes a limit by tenant uncounted. | It counts under one budget that such requests share. |
 | A refusal's status | Fixed: 429 for a rate limit and for a queue, 503 for overload. | A block `refusal` at each place. |
 | Several gateways with no controller | `share` is `auto` by default, and a gateway states no count of gateways: under `auto` each takes the whole. | Under `share: auto` a gateway takes one part in as many as there are gateways. |

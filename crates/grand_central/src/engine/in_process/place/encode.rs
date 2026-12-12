@@ -13,8 +13,8 @@
 //! - A rule the request states is asked of the pair's two lists, of no encoder, and no item is
 //!   held to its places. It is asked once behind a first decision that takes no target or whose
 //!   shed or wait goes to the rule ([`pair::goes_to_the_rule`]), later decisions then held to the
-//!   workers it takes on each list ([`pair::again`]). Where a picker that may decide a side of the
-//!   pair takes turns, it is asked ahead of the first decision too, every decision then held to the
+//!   workers it takes on each list ([`pair::again`]). Where a profile that may decide a side of the
+//!   pair holds it, it is asked ahead of the first decision too, every decision then held to the
 //!   workers it takes on a list it refuses a worker of ([`held_first`]). A shed made for the
 //!   encoders stands.
 //! - Three lists with no item stated are placed as their pair ([`super::pair`]).
@@ -272,8 +272,8 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
 /// first ask of a request that states none is lent the request's own
 /// lists, by the instance that asks no rule. One that states a rule opens
 /// its call out of line ([`held_first`]), under a document one of whose
-/// pickers takes turns
-/// ([`Engine::some_take_turns`](crate::engine::framework::Engine::some_take_turns)).
+/// profiles holds a pair
+/// ([`Engine::some_hold_a_pair`](crate::engine::framework::Engine::some_hold_a_pair)).
 /// Under any other no call is held ahead, and the request is asked at
 /// once by the instance that asks its rule.
 ///
@@ -293,9 +293,9 @@ pub(super) fn place<'a>(
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
     if request.admits.is_some() {
-        // Under a document none of whose pickers takes turns no call is
+        // Under a document none of whose profiles holds a pair no call is
         // held ahead: one read of the build's mark, and the asks at once.
-        if engine.document.spec.engine().some_take_turns() {
+        if engine.document.spec.engine().some_hold_a_pair() {
             // A request that lends a cell with its rule has an instance of
             // its own: one that lends none runs the lines it ran.
             if request.admits_kept.is_some() {
@@ -308,8 +308,8 @@ pub(super) fn place<'a>(
     asks::<false, false>(engine, request, lists, items, &request.lists, call)
 }
 
-/// [`asks`] for a request that states a route's rule, behind its pair's hold of a picker that
-/// takes turns ([`pair::Ahead`]; its time is the request's), or under `LENT`, where
+/// [`asks`] for a request that states a route's rule, behind its pair's hold of a profile that
+/// holds a pair ([`pair::Ahead`]; its time is the request's), or under `LENT`, where
 /// [`pair::kept_held`] answers, the places and word of the cell it lends with its rule (filled by
 /// a request that asked the rule there, on its own time). A rule taking a worker of each of the
 /// pair's lists marks the call held to them: an ask's shed or wait answers it ([`pair::again`]).
