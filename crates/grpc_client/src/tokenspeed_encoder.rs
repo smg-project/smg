@@ -18,7 +18,7 @@ use tonic::Request;
 use tracing::{debug, warn};
 
 use crate::{
-    channel::{Channel, DEFAULT_CONNECT_TIMEOUT},
+    channel::{tls_dial_changes, Channel, DEFAULT_CONNECT_TIMEOUT},
     BoxedTraceInjector, NoopTraceInjector,
 };
 
@@ -34,9 +34,20 @@ use crate::{
 /// head-of-line-block on one HTTP/2 connection's write buffer + flow-control
 /// credit. So hold a small POOL of independent connections per endpoint and
 /// round-robin RPCs across them (independent sockets = independent windows).
-fn channel_cache() -> &'static Mutex<HashMap<String, Vec<Channel>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Vec<Channel>>>> = OnceLock::new();
+fn channel_cache() -> &'static Mutex<HashMap<String, Pool>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Pool>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// One endpoint's channels, and the process's dial they were made under.
+///
+/// The cache is the process's and outlives the host that filled it. A
+/// channel keeps the dial it was made with: a pool made under an earlier
+/// dial, or before the process required TLS, is not handed out.
+struct Pool {
+    /// [`tls_dial_changes`] as it stood before the channels were made.
+    dial: u64,
+    channels: Vec<Channel>,
 }
 
 /// How many independent HTTP/2 connections to keep per encode endpoint.
@@ -66,6 +77,9 @@ impl TokenSpeedEncoderClient {
     /// A new endpoint's pool is built under the cache lock, of channels that
     /// dial on their first call: built with the lock released, every request
     /// of a burst dialled a pool of its own and dropped it.
+    ///
+    /// A pool made under another dial of the process is made again here:
+    /// the cache outlives the host that set the dial (see `Pool`).
     ///
     /// The pool's channels are bound to no model here. A caller that knows
     /// its worker's models uses [`Self::connect_cached_for`].
@@ -115,23 +129,30 @@ impl TokenSpeedEncoderClient {
                 }
             }
         };
+        // Read before any channel is made (`tls_dial_changes`).
+        let dial = tls_dial_changes();
         let mut cache = channel_cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(pool) = cache.get(endpoint) {
-            bind(pool);
-            return Ok(Self::from_channel(pick(pool)));
+            if pool.dial == dial {
+                bind(&pool.channels);
+                return Ok(Self::from_channel(pick(&pool.channels)));
+            }
+            // Made under another dial of the process: its connections
+            // close once the calls in flight on them end.
+            cache.remove(endpoint);
         }
-        let pool = (0..ENCODE_CONNS_PER_ENDPOINT)
+        let channels = (0..ENCODE_CONNS_PER_ENDPOINT)
             .map(|_| Channel::unconnected(endpoint, DEFAULT_CONNECT_TIMEOUT))
             .collect::<Result<Vec<_>, _>>()?;
-        bind(&pool);
+        bind(&channels);
         debug!(
             "pooling {ENCODE_CONNS_PER_ENDPOINT} connections to the TokenSpeed encoder at {}, each dialled on its first call",
-            pool[0].peer()
+            channels[0].peer()
         );
-        let client = Self::from_channel(pick(&pool));
-        cache.insert(endpoint.to_string(), pool);
+        let client = Self::from_channel(pick(&channels));
+        cache.insert(endpoint.to_string(), Pool { dial, channels });
         Ok(client)
     }
 

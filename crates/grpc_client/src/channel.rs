@@ -232,6 +232,25 @@ fn tls_dial() -> Option<Connector> {
 /// Whether the process dials under TLS alone ([`require_tls`]).
 static TLS_ONLY: AtomicBool = AtomicBool::new(false);
 
+/// How many times the process's dial or its requirement of TLS changed.
+static TLS_DIAL_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// The count of the changes of the process's dial and of its requirement
+/// of TLS, for a cache of channels that outlives a host: a channel keeps
+/// the dial it was made with, so one made under an earlier count is made
+/// again.
+///
+/// The count is read before the channels are made. Each change is counted
+/// after it is in place, so channels made across a change carry the count
+/// of before it and are made again.
+pub(crate) fn tls_dial_changes() -> u64 {
+    TLS_DIAL_CHANGES.load(Ordering::Acquire)
+}
+
+fn count_a_change_of_the_dial() {
+    TLS_DIAL_CHANGES.fetch_add(1, Ordering::AcqRel);
+}
+
 /// Has every channel of this process made from here on dial under TLS: an
 /// endpoint that is not `grpcs://` (`https://`) is refused where its
 /// channel is made, before any dial. For a host that requires TLS to its
@@ -240,6 +259,7 @@ static TLS_ONLY: AtomicBool = AtomicBool::new(false);
 /// takes its dial back ([`unset_tls_dial`]).
 pub fn require_tls() {
     TLS_ONLY.store(true, Ordering::Release);
+    count_a_change_of_the_dial();
 }
 
 /// Sets the dial of every `https://` and `grpcs://` endpoint of the process:
@@ -263,6 +283,8 @@ pub fn set_tls_dial(tls: Connector) -> Result<(), TlsDialAlreadySet> {
         return Err(TlsDialAlreadySet);
     }
     *dial = Some(tls);
+    drop(dial);
+    count_a_change_of_the_dial();
     Ok(())
 }
 
@@ -270,10 +292,12 @@ pub fn set_tls_dial(tls: Connector) -> Result<(), TlsDialAlreadySet> {
 /// TLS ([`require_tls`]): for the host that set them, once it has ended, or
 /// once its start failed after it set them. The process may then start a
 /// host again, which sets its own. A channel made before keeps the dial it
-/// was made with.
+/// was made with; the encoder's cached pools are made again at their next
+/// use.
 pub fn unset_tls_dial() {
     *TLS_DIAL.write().unwrap_or_else(PoisonError::into_inner) = None;
     TLS_ONLY.store(false, Ordering::Release);
+    count_a_change_of_the_dial();
 }
 
 /// [`set_tls_dial`] was called a second time.
