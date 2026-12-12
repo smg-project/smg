@@ -2980,3 +2980,204 @@ async fn a_collected_symphony_answer_builds_its_logprob_rows_a_chunk_between_two
     );
     assert_eq!(chat_row_stretches(spec).await, STRETCHES);
 }
+
+#[tokio::test]
+async fn kimi_internal_content_uses_xtml_and_keeps_the_sse_tail() {
+    const ANSWER_PROMPT: &str = "<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>";
+    const THINK_PROMPT: &str = "<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>";
+    for (enabled, declared_name, thinks, argument_closer) in [
+        (false, "lookup", false, "<|close|>argument<|sep|>"),
+        (true, "lookup", false, "<|close|>argument<|sep|>"),
+        (true, "other", false, "<|close|>argument<|sep|>"),
+        (true, "other", true, "<|close|>argument<|sep|>"),
+        (true, "lookup", false, "<|close|>argument"),
+    ] {
+        let call = [
+            "<|open|>call tool=\"",
+            "lookup\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"text\" type=\"string\"<|sep|>",
+            r#"a"b\c"#,
+            argument_closer,
+            "<|close|>call<|sep|>",
+        ];
+        let mut output = Vec::new();
+        if thinks {
+            output.extend(["<|close|>think<|sep|>", "<|open|>response<|sep|>"]);
+        }
+        output.extend(["<|close|>response<|sep|>", "<|open|>tools<|sep|>"]);
+        output.extend_from_slice(&call);
+        output.extend(["<|close|>tools<|sep|>", "<|close|>message<|sep|>"]);
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "kimi-k3.1-pro", "messages": [], "stream": true,
+            "stream_options": {"include_usage": true, "include_internal_content": enabled},
+            "tools": [{
+                "type": "function", "function": {
+                    "name": declared_name,
+                    "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}
+                }
+            }]
+        }))
+        .unwrap();
+        let spec = assigned(
+            ChatResponseSpec::from(&request),
+            symphony::formats::kimi_k3(),
+            if thinks { THINK_PROMPT } else { ANSWER_PROMPT },
+        );
+        let mut frames = scheduler_choice_frames(0, &output, SETTLED, 0);
+        for frame in &mut frames {
+            if let Some(SchedulerEvent::Chunk(chunk)) = frame.response.as_mut() {
+                chunk.output_logprobs = Some(scheduler::OutputLogProbs {
+                    token_ids: chunk.token_ids.clone(),
+                    token_logprobs: chunk.token_ids.iter().map(|&id| -(id as f32)).collect(),
+                    ..Default::default()
+                });
+            }
+        }
+        let (stream, server) = scheduler_stream(frames).await;
+        let metadata = dispatch();
+        let response = Arc::new(processor())
+            .process_streaming_response(
+                context::ExecutionResult::Single {
+                    stream,
+                    dispatch_start: Instant::now(),
+                },
+                spec,
+                metadata.clone(),
+                tokenizer(),
+                false,
+                None,
+                None,
+                utils::StreamSource::new(None, &metadata, metrics_labels::ENDPOINT_CHAT),
+            )
+            .await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let wire = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        server.abort();
+        let mut events: Vec<_> = std::str::from_utf8(&wire)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .collect();
+        assert_eq!(events.pop(), Some("[DONE]"));
+        let events: Vec<Value> = events
+            .into_iter()
+            .map(|event| serde_json::from_str(event).unwrap())
+            .collect();
+        let finish = &events[events.len() - 2]["choices"][0]["finish_reason"];
+        assert_eq!(finish, "tool_calls");
+        let usage = usage_chunk(&events);
+        assert_eq!(usage["completion_tokens"], output.concat().len());
+
+        let mut tool = String::new();
+        let mut arguments = String::new();
+        let mut ids = Vec::new();
+        let mut scores = Vec::new();
+        for event in &events {
+            let choice = &event["choices"][0];
+            if let Some(calls) = choice["delta"]["tool_calls"].as_array() {
+                for call in calls {
+                    let function = &call["function"];
+                    tool.push_str(function["name"].as_str().unwrap_or_default());
+                    arguments.push_str(function["arguments"].as_str().unwrap_or_default());
+                }
+            }
+            if let Some(internal) = choice["internal_content"].as_array() {
+                assert!(choice["delta"]["tool_calls"].is_array());
+                let token_ids: Vec<u32> =
+                    serde_json::from_value(internal[0]["token_ids"].clone()).unwrap();
+                let logprobs: Vec<f32> =
+                    serde_json::from_value(internal[0]["logprobs"].clone()).unwrap();
+                ids.extend(token_ids);
+                scores.extend(logprobs);
+            }
+            if enabled {
+                assert!(choice["logprobs"].is_null());
+            }
+        }
+        assert_eq!(tool, "lookup");
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments).unwrap(),
+            json!({"text": r#"a"b\c"#})
+        );
+        if enabled {
+            let expected: Vec<u32> = call.concat().chars().map(u32::from).collect();
+            let prefix = if thinks { 39964 } else { 12092 };
+            assert_eq!(&ids[..3], &[163587, prefix, 163589]);
+            assert_eq!(&scores[..3], &[-9999.0; 3]);
+            assert_eq!(&ids[3..], expected);
+            assert!(scores[3..]
+                .iter()
+                .zip(&expected)
+                .all(|(&score, &id)| score == -(id as f32)));
+            assert_eq!(scores.len(), ids.len());
+        } else {
+            assert!(ids.is_empty() && scores.is_empty());
+        }
+    }
+}
+
+#[test]
+fn kimi_internal_content_publishes_each_split_token_once() {
+    use llm_tokenizer::{
+        stop::{SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder},
+        tiktoken::TiktokenTokenizer,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let vocabulary = directory.path().join("tokens.tiktoken");
+    // The only pieces this sequence decodes are Paris (0) and ! (1).
+    std::fs::write(&vocabulary, "UGFyaXM= 0\nIQ== 1\n").unwrap();
+    let tokenizer: Arc<dyn Tokenizer> =
+        Arc::new(TiktokenTokenizer::from_file(&vocabulary).unwrap());
+    let mut decoder = StopSequenceDecoder::new(
+        Arc::clone(&tokenizer),
+        StopSequenceConfig::default().with_stop_sequence("isX"),
+        false,
+    );
+    let mut provenance = Provenance::new(false);
+    let mut pending = Vec::new();
+    let mut metadata = Vec::new();
+    for (id, score, expected_text) in [
+        (0, -0.25, "Par"),
+        (1, -0.5, "is!"),
+        (0, -0.75, "Par"),
+        (1, -1.0, "is!"),
+    ] {
+        provenance.record(
+            tokenizer.as_ref(),
+            false,
+            &ProtoGenerateStreamChunk::Sglang(scheduler::GenerateStreamChunk {
+                token_ids: vec![id],
+                output_logprobs: Some(scheduler::OutputLogProbs {
+                    token_ids: vec![id],
+                    token_logprobs: vec![score],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        );
+        let SequenceDecoderOutput::Text(text) = decoder.process_token(id).unwrap() else {
+            panic!("expected a released fragment");
+        };
+        assert_eq!(text, expected_text);
+        let event = Event::ToolCallArguments {
+            index: 0,
+            json: text.as_str().into(),
+            source: symphony::Text::uncounted(text.as_str()),
+        };
+        let content = provenance.observe(&event, &mut pending.drain(..)).unwrap();
+        metadata.push(serde_json::to_value(content).unwrap());
+    }
+    assert_eq!(
+        metadata,
+        [
+            json!({"token_ids": [163587, 12092, 163589, 0], "logprobs": [-9999.0, -9999.0, -9999.0, -0.25]}),
+            json!({"token_ids": [1], "logprobs": [-0.5]}),
+            json!({"token_ids": [0], "logprobs": [-0.75]}),
+            json!({"token_ids": [1], "logprobs": [-1.0]}),
+        ],
+    );
+}

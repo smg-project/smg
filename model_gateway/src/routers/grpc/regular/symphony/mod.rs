@@ -12,6 +12,17 @@ pub(crate) use symphony::event::reasoning_text_tokens;
 
 use crate::routers::grpc::utils::StreamFailure;
 
+pub(crate) fn kimi_internal_content(
+    assignment: &Assignment,
+    options: Option<&openai_protocol::common::StreamOptions>,
+) -> bool {
+    assignment.format.name() == "kimi_k3"
+        && options
+            .and_then(|options| options.other.get("include_internal_content"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+}
+
 /// Errors resolving a format, deriving a grammar, decoding an output, or
 /// rendering a tool input on the Messages surface.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

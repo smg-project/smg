@@ -265,6 +265,12 @@ pub(crate) fn past_emitted(decoded: &str, prefix: &str) -> DecodeStep {
 pub trait Decoder: Send + Sync {
     fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String>;
 
+    /// Bytes of one sampled token, where the decoder has a byte-level vocabulary.
+    /// An empty slice denotes a skipped special token.
+    fn decoded_token_bytes(&self, _id: TokenIdType, _skip_special_tokens: bool) -> Option<&[u8]> {
+        None
+    }
+
     /// Whether the configured decoder contains ByteFallback byte-run buffering.
     fn uses_byte_fallback(&self) -> bool {
         false

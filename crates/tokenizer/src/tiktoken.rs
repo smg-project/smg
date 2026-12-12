@@ -1720,6 +1720,15 @@ impl TiktokenTokenizer {
 }
 
 impl Decoder for TiktokenTokenizer {
+    fn decoded_token_bytes(&self, id: TokenIdType, skip_special_tokens: bool) -> Option<&[u8]> {
+        let (bytes, special) = self.byte_level.as_ref()?.token_bytes(id)?;
+        Some(if special && skip_special_tokens {
+            &[]
+        } else {
+            bytes
+        })
+    }
+
     /// A vocabulary with the per-id table decodes through it, as its streams
     /// do: whole tokens appended as text, the other bytes converted per run,
     /// specials dropped by the table's per-id marks when asked, in place of
