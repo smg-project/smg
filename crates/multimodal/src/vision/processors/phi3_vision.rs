@@ -28,6 +28,8 @@ use ndarray::{Array3, IxDyn};
 
 use crate::{
     buffer_pool,
+    encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, PixelNorm},
+    pixel_convert::WireWriter,
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
@@ -352,6 +354,223 @@ impl Phi3VisionProcessor {
     }
 }
 
+impl Phi3VisionProcessor {
+    /// `(byte - 255 * mean) / (255 * std)` in `f32`, the fused order, in the
+    /// form a wire carries: the nearest a `PixelNorm` comes to the three
+    /// roundings of `ToTensor` then `Normalize` whose values the wire holds.
+    fn norm(&self) -> PixelNorm {
+        let tile = TILE_SIZE as usize;
+        PixelNorm {
+            scale: 1.0,
+            offset: self.mean.map(|mean| mean as f32 * 255.0),
+            divisor: self.std.map(|std| std as f32 * 255.0),
+            channel_block: tile * tile,
+        }
+    }
+
+    /// How the tiles reach the wire in `dtype`: `float16` through the
+    /// crate's writer of the float path's table, from the HD image's bytes
+    /// (a byte's word costs a lookup where a float's costs a rounding of many
+    /// steps); `bfloat16` and `float32` from the float path's own values,
+    /// through the conversion its write runs (a float's word costs less than
+    /// a lookup there). `None` for `uint8`.
+    fn tile_writer(&self, dtype: EncoderDtype) -> Option<Option<WireWriter>> {
+        match dtype {
+            EncoderDtype::Uint8 => None,
+            EncoderDtype::Float16 => {
+                let table = transforms::to_tensor_then_normalize_table(&self.mean, &self.std);
+                WireWriter::of_table(&table, dtype).map(Some)
+            }
+            EncoderDtype::BFloat16 | EncoderDtype::Float32 => Some(None),
+        }
+    }
+
+    /// [`Self::process_single_image`] written once through `writer` into
+    /// `slot`, the image's `[num_crops + 1, 3, 336, 336]` words: the global
+    /// image's floats, the HD image's tiles in tile order (from its floats,
+    /// or from its bytes through `writer` where one is given), zero words for
+    /// the crops the image does not fill.
+    fn write_single_image(
+        &self,
+        image: &DynamicImage,
+        dtype: EncoderDtype,
+        writer: Option<&WireWriter>,
+        slot: &mut [u8],
+    ) -> ((usize, usize), usize) {
+        let image = match image {
+            DynamicImage::ImageRgb8(_) => Cow::Borrowed(image),
+            other => Cow::Owned(DynamicImage::ImageRgb8(other.to_rgb8())),
+        };
+        let hd_image = self.hd_transform(&image);
+        let (hd_w, hd_h) = hd_image.dimensions();
+        let (h, w) = (hd_h as usize, hd_w as usize);
+        let tile = TILE_SIZE as usize;
+        let crop_bytes = 3 * tile * tile * dtype.element_size();
+
+        // The global image is interpolated from the normalized floats, which
+        // no byte table gives: its 336x336 floats are written as words.
+        let tensor = transforms::to_tensor_then_normalize(&hd_image, &self.mean, &self.std);
+        let (global, _) = self.create_global_image(&tensor).into_raw_vec_and_offset();
+        let (global_slot, rest) = slot.split_at_mut(crop_bytes);
+        write_floats(global_slot, &global, dtype);
+        scratch::give_f32(global);
+
+        // The HD image's tiles, row-major, as far as the crops go.
+        let (rows, columns) = (h / tile, w / tile);
+        let tiles = (rows * columns).min(self.num_crops);
+        let (tile_slot, unfilled) = rest.split_at_mut(tiles * crop_bytes);
+        let (planes, _) = tensor.into_raw_vec_and_offset();
+        if let Some(writer) = writer {
+            let (_, _, rgb) = transforms::rgb_bytes(&hd_image);
+            write_tiles_through_tables(&rgb, w, columns, writer, tile_slot);
+        } else {
+            let run_bytes = tile * dtype.element_size();
+            let mut runs = tile_slot.chunks_exact_mut(run_bytes);
+            for index in 0..tiles {
+                let (grid_y, grid_x) = (index / columns, index % columns);
+                for plane in planes.chunks_exact(h * w) {
+                    for row in plane.chunks_exact(w).skip(grid_y * tile).take(tile) {
+                        if let Some(run) = runs.next() {
+                            write_floats(run, &row[grid_x * tile..(grid_x + 1) * tile], dtype);
+                        }
+                    }
+                }
+            }
+        }
+        scratch::give_f32(planes);
+        buffer_pool::recycle_image(hd_image);
+
+        // Zero words for the crops the image does not fill.
+        unfilled.fill(0);
+        ((h, w), self.calculate_num_tokens(h, w))
+    }
+
+    /// [`VisionPreProcessor::preprocess`] written once in `dtype` through
+    /// `writer`.
+    fn preprocess_into_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+        writer: Option<&WireWriter>,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        TransformError::if_empty(images)?;
+        for image in images {
+            let (width, height) = image.dimensions();
+            self.hd_target_or_refuse(width, height)?;
+        }
+        let tile = TILE_SIZE as usize;
+        let shape = vec![images.len(), self.num_crops + 1, 3, tile, tile];
+        let refused = |reason: String| {
+            TransformError::ReserveRefused(format!("cannot reserve Phi-3 patch output: {reason}"))
+        };
+        let len = shape
+            .iter()
+            .try_fold(dtype.element_size(), |n, &d| n.checked_mul(d))
+            .ok_or_else(|| refused(format!("{shape:?} overflows usize")))?;
+        // A pooled buffer: its bytes are a previous request's until every
+        // image's slot is written, and the slots cover it.
+        let mut wire = buffer_pool::try_take(len).map_err(|error| refused(error.to_string()))?;
+        let mut sizes = Vec::with_capacity(images.len());
+        let mut tokens = Vec::with_capacity(images.len());
+        for (image, slot) in images.iter().zip(wire.chunks_exact_mut(len / images.len())) {
+            let ((h, w), num_tokens) = self.write_single_image(image, dtype, writer, slot);
+            sizes.push((w as u32, h as u32));
+            tokens.push(num_tokens);
+        }
+        let encoder_input = EncoderInput::wire(wire, dtype, shape, self.norm())
+            .map_err(TransformError::ShapeError)?;
+        Ok(with_image_sizes(encoder_input, sizes, tokens))
+    }
+}
+
+/// The tiles of an HD image (`width` pixels of interleaved RGB bytes a row,
+/// `columns` tiles a row) written row-major through `writer`'s tables, each
+/// tile's three channel planes in turn, until `tile_slot` is full.
+fn write_tiles_through_tables(
+    rgb: &[u8],
+    width: usize,
+    columns: usize,
+    writer: &WireWriter,
+    tile_slot: &mut [u8],
+) {
+    let tile = TILE_SIZE as usize;
+    let run_bytes = tile * writer.element_size();
+    let mut runs = tile_slot.chunks_exact_mut(run_bytes);
+    for index in 0.. {
+        let (grid_y, grid_x) = (index / columns.max(1), index % columns.max(1));
+        for channel in 0..3 {
+            for y in 0..tile {
+                let Some(run) = runs.next() else {
+                    return;
+                };
+                let start = ((grid_y * tile + y) * width + grid_x * tile) * 3;
+                writer.write_channel(
+                    run,
+                    rgb[start..start + tile * 3].as_chunks::<3>().0,
+                    channel,
+                );
+            }
+        }
+    }
+}
+
+/// `src` written as `dst` in `dtype` through the conversion the encoder
+/// input's own write applies to floats (`f32_to_bf16_bits`,
+/// `f32_to_f16_bits`, or the little-endian bytes), so a value's word is the
+/// one the two-pass write gives it. `uint8` is never written in one pass.
+fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
+    debug_assert_eq!(dst.len(), src.len() * dtype.element_size());
+    match dtype {
+        EncoderDtype::BFloat16 => {
+            for (word, &value) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+                *word = f32_to_bf16_bits(value).to_le_bytes();
+            }
+        }
+        EncoderDtype::Float16 => {
+            for (word, &value) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+                *word = f32_to_f16_bits(value).to_le_bytes();
+            }
+        }
+        EncoderDtype::Float32 => {
+            for (word, &value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                *word = value.to_le_bytes();
+            }
+        }
+        EncoderDtype::Uint8 => {}
+    }
+}
+
+/// A Phi3-Vision batch's outputs around its encoder input: every image's
+/// HD size (`(width, height)`) and token count, and the `image_sizes`
+/// (`[batch, 2]`, height then width) and `num_img_tokens` the model reads.
+fn with_image_sizes(
+    encoder_input: EncoderInput,
+    sizes: Vec<(u32, u32)>,
+    tokens: Vec<usize>,
+) -> PreprocessedEncoderInputs {
+    let mut model_specific = std::collections::HashMap::new();
+    model_specific.insert(
+        "image_sizes".to_string(),
+        ModelSpecificValue::IntTensor {
+            data: sizes
+                .iter()
+                .flat_map(|&(w, h)| [h as i64, w as i64])
+                .collect(),
+            shape: vec![sizes.len(), 2],
+        },
+    );
+    model_specific.insert(
+        "num_img_tokens".to_string(),
+        ModelSpecificValue::IntVec(tokens.iter().map(|&t| t as i64).collect()),
+    );
+    PreprocessedEncoderInputs {
+        encoder_input,
+        feature_token_counts: tokens,
+        item_sizes: sizes,
+        model_specific,
+    }
+}
+
 impl VisionPreProcessor for Phi3VisionProcessor {
     fn default_mean(&self) -> [f64; 3] {
         self.mean
@@ -397,42 +616,30 @@ impl VisionPreProcessor for Phi3VisionProcessor {
             all_num_tokens.push(num_tokens);
         }
 
-        // Store model-specific image_sizes data.
-        let mut model_specific = std::collections::HashMap::new();
-
-        // image_sizes as [batch, 2] tensor (h, w for each image)
-        let image_sizes_data: Vec<i64> = all_image_sizes
-            .iter()
-            .flat_map(|(w, h)| [*h as i64, *w as i64]) // [h, w] for each image
-            .collect();
-        model_specific.insert(
-            "image_sizes".to_string(),
-            ModelSpecificValue::IntTensor {
-                data: image_sizes_data,
-                shape: vec![batch_size, 2],
-            },
-        );
-
-        // feature_token_counts as list
-        model_specific.insert(
-            "num_img_tokens".to_string(),
-            ModelSpecificValue::IntVec(all_num_tokens.iter().map(|&t| t as i64).collect()),
-        );
-
-        // Convert 5D tensor to appropriate format
         // Phi3-Vision expects [B, num_crops+1, C, H, W]
         let encoder_input = ndarray::ArrayD::<f32>::from_shape_vec(IxDyn(&shape), flat_data)
             .map_err(|e| TransformError::InvalidShape {
                 expected: format!("valid 5D shape, but failed with error: {e}"),
                 actual: shape.clone(),
             })?;
+        Ok(with_image_sizes(
+            encoder_input.into(),
+            all_image_sizes,
+            all_num_tokens,
+        ))
+    }
 
-        Ok(PreprocessedEncoderInputs {
-            encoder_input: encoder_input.into(),
-            feature_token_counts: all_num_tokens,
-            item_sizes: all_image_sizes,
-            model_specific,
-        })
+    /// The batch written once in `dtype`, the tiles straight in tile order:
+    /// every word is the float path's value narrowed, or its four bytes in
+    /// `float32`, and no batch of floats is made. `None` for `uint8` (the
+    /// processor emits floats).
+    fn preprocess_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        let writer = self.tile_writer(dtype)?;
+        Some(self.preprocess_into_wire(images, dtype, writer.as_ref()))
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
@@ -649,6 +856,140 @@ mod tests {
             .preprocess(&images.iter().collect::<Vec<_>>())
             .unwrap();
         assert_eq!(batch.encoder_input.as_f32().as_slice().unwrap(), joined);
+    }
+
+    /// Writes `batch` once through `preprocess_wire` and twice through
+    /// `preprocess` and the write, in every float dtype, and holds the two to
+    /// the same bytes and the same outputs around them.
+    fn assert_the_one_pass_wire_is_the_written_tensor(
+        processor: &Phi3VisionProcessor,
+        batch: &[&DynamicImage],
+        case: &str,
+    ) {
+        let two_pass = processor.preprocess(batch).unwrap();
+        assert!(
+            matches!(two_pass.encoder_input, EncoderInput::F32(_)),
+            "{case}"
+        );
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let one_pass = processor
+                .preprocess_wire(batch, dtype)
+                .expect("a float dtype is written in one pass")
+                .unwrap();
+            assert!(
+                matches!(&one_pass.encoder_input, EncoderInput::Wire { dtype: own, .. } if *own == dtype),
+                "{case} {dtype}: no wire of its dtype"
+            );
+            assert_eq!(
+                one_pass.encoder_input.shape(),
+                two_pass.encoder_input.shape(),
+                "{case} {dtype}"
+            );
+            assert_eq!(
+                one_pass.feature_token_counts, two_pass.feature_token_counts,
+                "{case} {dtype}"
+            );
+            assert_eq!(one_pass.item_sizes, two_pass.item_sizes, "{case} {dtype}");
+            assert_eq!(
+                one_pass.model_specific.len(),
+                two_pass.model_specific.len(),
+                "{case} {dtype}"
+            );
+            for (key, value) in &two_pass.model_specific {
+                assert_eq!(
+                    format!("{:?}", one_pass.model_specific[key]),
+                    format!("{value:?}"),
+                    "{case} {dtype} {key}"
+                );
+            }
+            let expected = two_pass.encoder_input.write_as(dtype);
+            assert!(!expected.is_empty(), "{case} {dtype}");
+            let wire = one_pass.encoder_input.into_bytes_as(dtype).unwrap();
+            assert!(
+                wire == expected,
+                "{case} {dtype}: the one-pass wire differs from the written tensor"
+            );
+        }
+    }
+
+    /// The one-pass wire against the float path written out, byte for byte,
+    /// in `bfloat16`, `float16` and `float32`: odd sizes, a wide and a tall
+    /// (transposed) image, one that fills every crop, one already whole tiles,
+    /// a grey and a translucent image, a batch whose images fill different
+    /// crop counts (the zero crops), fewer crops, and the config's own mean
+    /// and std.
+    #[test]
+    fn the_one_pass_wire_is_the_float_tensor_written_in_every_dtype() {
+        use crate::test_support::lcg_rgb_image;
+
+        let grey = DynamicImage::ImageLuma8(
+            image::GrayImage::from_raw(99, 101, lcg_bytes(99 * 101, 7)).unwrap(),
+        );
+        let translucent = DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(121, 90, lcg_bytes(121 * 90 * 4, 8)).unwrap(),
+        );
+        let odd = lcg_rgb_image(333, 197, 1);
+        let wide = lcg_rgb_image(1001, 77, 2);
+        let tall = lcg_rgb_image(90, 700, 3);
+        let whole = lcg_rgb_image(672, 336, 4);
+        let large = lcg_rgb_image(1920, 1080, 5);
+
+        let default = Phi3VisionProcessor::new();
+        for (case, batch) in [
+            ("333x197", vec![&odd]),
+            ("1001x77", vec![&wide]),
+            ("90x700", vec![&tall]),
+            ("672x336", vec![&whole]),
+            ("1920x1080", vec![&large]),
+            ("grey 99x101", vec![&grey]),
+            ("rgba 121x90", vec![&translucent]),
+            ("a batch of three crop counts", vec![&odd, &tall, &whole]),
+        ] {
+            assert_the_one_pass_wire_is_the_written_tensor(&default, &batch, case);
+        }
+        assert_the_one_pass_wire_is_the_written_tensor(
+            &Phi3VisionProcessor::with_config(4),
+            &[&large, &odd],
+            "4 crops",
+        );
+        assert_the_one_pass_wire_is_the_written_tensor(
+            &Phi3VisionProcessor::with_config(1),
+            &[&tall],
+            "1 crop",
+        );
+        let own_norm = Phi3VisionProcessor::from_preprocessor_config(&PreProcessorConfig {
+            image_mean: Some(vec![0.25, 0.5, 0.75]),
+            image_std: Some(vec![0.125, 0.25, 0.375]),
+            ..Default::default()
+        });
+        assert_the_one_pass_wire_is_the_written_tensor(
+            &own_norm,
+            &[&odd, &large],
+            "own mean and std",
+        );
+    }
+
+    #[test]
+    fn the_one_pass_wire_refuses_what_the_float_path_refuses_and_leaves_uint8_alone() {
+        let processor = Phi3VisionProcessor::new();
+        assert!(matches!(
+            processor.preprocess_wire(&[], EncoderDtype::Float32),
+            Some(Err(TransformError::EmptyBatch))
+        ));
+        let empty = DynamicImage::ImageRgb8(RgbImage::new(0, 5));
+        assert!(processor.preprocess(&[&empty]).is_err());
+        assert!(processor
+            .preprocess_wire(&[&empty], EncoderDtype::BFloat16)
+            .expect("bfloat16 is written in one pass")
+            .is_err());
+        let image = create_test_image(64, 48, Rgb([1, 2, 3]));
+        assert!(processor
+            .preprocess_wire(&[&image], EncoderDtype::Uint8)
+            .is_none());
     }
 
     #[test]
