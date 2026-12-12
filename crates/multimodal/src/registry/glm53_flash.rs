@@ -571,6 +571,14 @@ mod tests {
     /// a mean past `f32`). Where normalization is off, a mean or std of any
     /// length loads, and an image's bytes are those of the same config
     /// without it.
+    ///
+    /// The same for a mean or std nested under `media_proc_cfg`, read where
+    /// the top level has none: where normalization is on, a nested mean
+    /// `[0.1, "bad", 0.3]` and a nested std that is a string are refused,
+    /// and where it is off both load. A usable nested mean and std are used:
+    /// an image's bytes equal those of the same values at the top level and
+    /// differ from the default's. A usable top-level mean beside a malformed
+    /// nested one loads with the top-level values.
     #[test]
     fn a_config_with_no_usable_normalization_is_refused_at_load() {
         let config = json!({"model_type":"glm53_flash", "image_token_id":IMAGE_ID});
@@ -599,8 +607,16 @@ mod tests {
                 json!({ "image_mean": [0.5, 1e39, 0.5] }),
                 "GLM pixel transform overflow",
             ),
+            (
+                json!({ "media_proc_cfg": { "image_mean": [0.1, "bad", 0.3] } }),
+                "media_proc_cfg.image_mean",
+            ),
+            (
+                json!({ "media_proc_cfg": { "image_std": "0.5" } }),
+                "media_proc_cfg.image_std",
+            ),
         ] {
-            let read: PreProcessorConfig = serde_json::from_value(preprocessor.clone()).unwrap();
+            let read = PreProcessorConfig::from_value(preprocessor.clone()).unwrap();
             for modality in [Modality::Image, Modality::Video] {
                 assert!(
                     matches!(
@@ -619,7 +635,7 @@ mod tests {
             Rgb([(x * 4) as u8, (y * 5) as u8, (x + y) as u8])
         }));
         let bytes = |preprocessor: Value, modality| {
-            let read: PreProcessorConfig = serde_json::from_value(preprocessor.clone()).unwrap();
+            let read = PreProcessorConfig::from_value(preprocessor.clone()).unwrap();
             let processor = Glm53FlashSpec
                 .vision_processor(&config, &read, modality)
                 .unwrap_or_else(|error| panic!("{preprocessor} {modality}: {error}"));
@@ -638,12 +654,37 @@ mod tests {
                 json!({ "do_normalize": false, "image_mean": [] }),
                 json!({ "do_normalize": false, "image_std": [0.5] }),
                 json!({ "do_normalize": false, "image_mean": [0.5, 0.5, 0.5, 0.5] }),
+                json!({ "do_normalize": false, "media_proc_cfg": { "image_mean": [0.1, "bad", 0.3] } }),
+                json!({ "do_normalize": false, "media_proc_cfg": { "image_std": "0.5" } }),
             ] {
                 assert!(
                     bytes(preprocessor.clone(), modality) == without,
                     "{preprocessor}"
                 );
             }
+        }
+        let (mean, std) = (json!([0.25, 0.5, 0.75]), json!([0.1, 0.2, 0.3]));
+        let top = bytes(
+            json!({ "image_mean": mean, "image_std": std }),
+            Modality::Image,
+        );
+        let nested = json!({ "media_proc_cfg": { "image_mean": mean, "image_std": std } });
+        assert!(
+            bytes(nested, Modality::Image) == top,
+            "a usable nested mean and std are used"
+        );
+        assert!(bytes(json!({}), Modality::Image) != top);
+        let beside = json!({
+            "image_mean": mean,
+            "image_std": std,
+            "media_proc_cfg": { "image_mean": [0.1, "bad", 0.3] },
+        });
+        for modality in [Modality::Image, Modality::Video] {
+            let read = bytes(beside.clone(), modality);
+            assert!(
+                modality == Modality::Video || read == top,
+                "the top level wins"
+            );
         }
         let usable = json!({ "image_mean": [0.25, 0.5, 0.75], "image_std": [0.1, 0.1, 0.1] });
         let usable: PreProcessorConfig = serde_json::from_value(usable).unwrap();

@@ -158,6 +158,25 @@ impl Params {
         // read as the default. Where it is off nothing reads them, and they
         // are read as before: the first three values, or the default.
         let normalize = config.do_normalize.unwrap_or(true);
+        // A mean or std the top level lacks is read from `media_proc_cfg`,
+        // and one there that cannot be read is dropped as if absent; where
+        // normalization is on, it is refused instead of read as the default.
+        if normalize {
+            let nested = config.extra.get("media_proc_cfg");
+            for (key, typed) in [
+                ("image_mean", &config.image_mean),
+                ("image_std", &config.image_std),
+            ] {
+                let present = nested
+                    .and_then(|nested| nested.get(key))
+                    .is_some_and(|value| !value.is_null());
+                if typed.is_none() && present {
+                    return Err(shape(format!(
+                        "GLM media_proc_cfg.{key} must be a list of three numbers"
+                    )));
+                }
+            }
+        }
         let triple = |values: &Option<Vec<f64>>, key: &str, default| match values {
             None => Ok(default),
             Some(values) if !normalize => Ok(values
