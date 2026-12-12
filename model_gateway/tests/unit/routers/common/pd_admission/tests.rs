@@ -1,10 +1,11 @@
 use std::sync::{
     atomic::{AtomicUsize, Ordering as AtomicOrdering},
-    Mutex,
+    LazyLock, Mutex,
 };
 
 use axum::http::{header::RETRY_AFTER, StatusCode};
 use futures::future::join_all;
+use metrics_exporter_prometheus::PrometheusBuilder;
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
     identity::basic::{ConnectionMode, WorkerType},
@@ -12,10 +13,20 @@ use smg_worker::{
 };
 
 use super::*;
-use crate::routers::{
-    common::retry::is_retryable_response, error::extract_error_code_from_response,
-    grpc::backend_client::BasicWorkerBuilder,
+use crate::{
+    middleware::test_support::json_of,
+    routers::{
+        common::retry::is_retryable_response,
+        error::{extract_error_code_from_response, HEADER_X_SMG_ERROR_CODE},
+        grpc::backend_client::BasicWorkerBuilder,
+    },
 };
+
+/// A registry that lists no decode beside the one under test.
+fn alone() -> &'static WorkerRegistry {
+    static EMPTY: LazyLock<WorkerRegistry> = LazyLock::new(WorkerRegistry::new);
+    &EMPTY
+}
 
 fn decode_worker(url: &str, window: Option<u16>) -> Arc<dyn Worker> {
     let mut labels = std::collections::HashMap::new();
@@ -75,7 +86,7 @@ async fn a_free_room_is_one_no_claim_and_no_waiting_place_has_taken() {
     ));
     let decode = decode_worker("grpc://127.0.0.1:9911", Some(2));
     assert!(has_free_room(decode.as_ref()));
-    let first = admit_decode(&decode, "m", 1)
+    let first = admit_decode(&decode, alone(), "m", 1)
         .await
         .expect("no shed")
         .expect("a claim");
@@ -87,7 +98,7 @@ async fn a_free_room_is_one_no_claim_and_no_waiting_place_has_taken() {
     );
     decode.pd_dequeue(place);
     assert!(has_free_room(decode.as_ref()), "the place gave it back");
-    let second = admit_decode(&decode, "m", 1)
+    let second = admit_decode(&decode, alone(), "m", 1)
         .await
         .expect("no shed")
         .expect("a claim");
@@ -133,7 +144,9 @@ async fn unknown_window_never_waits_or_sheds() {
     for _ in 0..1_000 {
         decode.increment_load();
     }
-    let admission = admit_decode(&decode, "m", 1).await.expect("no shed");
+    let admission = admit_decode(&decode, alone(), "m", 1)
+        .await
+        .expect("no shed");
     assert!(admission.is_none(), "an unreported window claims nothing");
     assert_eq!(decode.pd_admitted(), 0);
 }
@@ -144,7 +157,7 @@ async fn unknown_window_never_waits_or_sheds() {
 async fn a_free_window_admits_without_waiting_and_releases_on_drop() {
     let decode = decode_worker("grpc://127.0.0.1:9902", Some(4));
     let started = Instant::now();
-    let admission = admit_decode(&decode, "m", 1)
+    let admission = admit_decode(&decode, alone(), "m", 1)
         .await
         .expect("no shed")
         .expect("a claim");
@@ -169,7 +182,7 @@ async fn concurrent_requests_never_exceed_a_window_of_one() {
     let live = AtomicUsize::new(0);
     let peak = AtomicUsize::new(0);
     let attempts = (0..8).map(|_| async {
-        let outcome = admit_decode(&decode, "m", 1).await;
+        let outcome = admit_decode(&decode, alone(), "m", 1).await;
         if outcome.as_ref().is_ok_and(Option::is_some) {
             let now = live.fetch_add(1, AtomicOrdering::SeqCst) + 1;
             peak.fetch_max(now, AtomicOrdering::SeqCst);
@@ -202,7 +215,7 @@ async fn a_batched_plan_claims_one_room_per_sub_request() {
     set_pd_admission_wait_secs(1);
     let decode = decode_worker("grpc://127.0.0.1:9904", Some(4));
 
-    let batch = admit_decode(&decode, "m", 4)
+    let batch = admit_decode(&decode, alone(), "m", 4)
         .await
         .expect("no shed")
         .expect("a claim");
@@ -210,43 +223,187 @@ async fn a_batched_plan_claims_one_room_per_sub_request() {
 
     // The window is now full: a single-room request must shed, not slip in.
     assert!(
-        admit_decode(&decode, "m", 1).await.is_err(),
+        admit_decode(&decode, alone(), "m", 1).await.is_err(),
         "a full window admits nothing more"
     );
 
     drop(batch);
-    assert!(admit_decode(&decode, "m", 1).await.is_ok());
+    assert!(admit_decode(&decode, alone(), "m", 1).await.is_ok());
     set_pd_admission_wait_secs(DEFAULT_PD_ADMISSION_WAIT_SECS);
 }
 
-/// A plan wider than the window can never be admitted: it is refused at
-/// once as the request's fault, with no `Retry-After` to invite the same
-/// request again.
 #[tokio::test(start_paused = true)]
 async fn a_plan_wider_than_the_window_is_refused_at_once_without_retry_after() {
+    let code = "pd_request_wider_than_decode_window";
     let decode = decode_worker("grpc://127.0.0.1:9905", Some(4));
     let started = Instant::now();
 
-    let response = admit_decode(&decode, "m", 5).await.expect_err("refused");
+    let response = admit_decode(&decode, alone(), "m", 5)
+        .await
+        .expect_err("refused");
 
     assert_eq!(started.elapsed(), Duration::ZERO);
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        extract_error_code_from_response(&response),
-        "pd_request_wider_than_decode_window"
-    );
+    assert_eq!(extract_error_code_from_response(&response), code);
+    assert_eq!(response.headers()[HEADER_X_SMG_ERROR_CODE], code);
     assert!(response.headers().get(RETRY_AFTER).is_none());
     assert!(!is_retryable_response(&response));
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("a body");
-    let body = String::from_utf8_lossy(&body);
-    assert!(
-        body.contains("5 decode rooms") && body.contains("window of 4"),
-        "the message names the rooms asked and the window: {body}"
-    );
+    let body = json_of(response).await;
+    assert_eq!(body["error"]["code"], code);
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    let message = body["error"]["message"].as_str().expect("error message");
+    for detail in [
+        "model 'm'",
+        "5 concurrent requests",
+        "Split the batch or reduce `n`",
+        "at most 4 prompts or parallel samples per request",
+        "count each prompt `n` times",
+    ] {
+        assert!(
+            message.contains(detail),
+            "missing {detail:?} in {message:?}"
+        );
+    }
     assert_eq!(decode.pd_admitted(), 0, "a refusal claims nothing");
     assert_eq!(decode.pd_waiting_rooms(), 0, "a refusal takes no place");
+}
+
+/// A plan too wide for the selected decode alone is shed for a retry elsewhere.
+#[tokio::test(start_paused = true)]
+async fn a_plan_is_refused_only_when_every_decode_of_the_model_is_narrower() {
+    let selected = decode_worker("grpc://127.0.0.1:9920", Some(4));
+    for (others, rooms, expected) in [
+        (vec![Some(8)], 5, StatusCode::SERVICE_UNAVAILABLE),
+        (vec![Some(8)], 8, StatusCode::SERVICE_UNAVAILABLE),
+        (vec![Some(8)], 9, StatusCode::BAD_REQUEST),
+        (vec![Some(8), None], 9, StatusCode::SERVICE_UNAVAILABLE),
+        (vec![Some(2)], 5, StatusCode::BAD_REQUEST),
+    ] {
+        let registry = WorkerRegistry::new();
+        registry.register(Arc::clone(&selected));
+        for (at, window) in others.iter().enumerate() {
+            registry.register(decode_worker(
+                &format!("grpc://127.0.0.1:{}", 9921 + at),
+                *window,
+            ));
+        }
+        let response = admit_decode(&selected, &registry, "m", rooms)
+            .await
+            .expect_err("no room for the plan");
+        let case = format!("others {others:?}, rooms {rooms}");
+        assert_eq!(response.status(), expected, "{case}");
+        let shed = expected == StatusCode::SERVICE_UNAVAILABLE;
+        assert_eq!(response.headers().contains_key(RETRY_AFTER), shed, "{case}");
+        if !shed {
+            let body = json_of(response).await;
+            let widest = others.iter().flatten().max().copied().unwrap_or(4).max(4);
+            let message = body["error"]["message"].as_str().expect("error message");
+            assert!(
+                message.contains(&format!("at most {widest} ")),
+                "{case}: {message}"
+            );
+        }
+        assert_eq!(selected.pd_admitted(), 0, "{case}");
+        assert_eq!(selected.pd_waiting_rooms(), 0, "{case}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_plan_that_fits_but_times_out_counts_as_a_shed() {
+    for (window, busy, expected) in [
+        (Some(4), 0, Err(StatusCode::BAD_REQUEST)),
+        (Some(4), 4, Err(StatusCode::BAD_REQUEST)),
+        (Some(5), 0, Ok(5)),
+        (Some(5), 1, Err(StatusCode::SERVICE_UNAVAILABLE)),
+        (Some(8), 0, Ok(5)),
+        (Some(8), 3, Ok(5)),
+        (Some(8), 4, Err(StatusCode::SERVICE_UNAVAILABLE)),
+        (Some(0), 0, Ok(0)),
+        (None, 0, Ok(0)),
+    ] {
+        let decode = decode_worker("grpc://127.0.0.1:9915", window);
+        let _held = if busy == 0 {
+            None
+        } else {
+            admit_decode(&decode, alone(), "m", busy)
+                .await
+                .expect("initial claim")
+        };
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let result = {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            admit_decode(&decode, alone(), "m", 5).await
+        };
+        let shed = expected == Err(StatusCode::SERVICE_UNAVAILABLE);
+        let outcome = match &result {
+            Ok(Some(_)) => Ok(decode.pd_admitted() - busy),
+            Ok(None) => Ok(0),
+            Err(response) => {
+                assert_eq!(response.headers().contains_key(RETRY_AFTER), shed);
+                assert!(!is_retryable_response(response));
+                Err(response.status())
+            }
+        };
+        assert_eq!(outcome, expected, "window {window:?}, busy {busy}");
+        let rendered = recorder.handle().render();
+        for (name, sample) in [
+            ("smg_pd_admission_sheds_total", " 1"),
+            (
+                "smg_worker_overload_shed_total",
+                r#"{stage="pd_admission"} 1"#,
+            ),
+        ] {
+            let recorded = rendered.lines().find_map(|line| line.strip_prefix(name));
+            assert_eq!(
+                recorded,
+                shed.then_some(sample),
+                "{name}, window {window:?}, busy {busy}"
+            );
+        }
+        drop(result);
+        assert_eq!(decode.pd_admitted(), busy);
+        assert_eq!(decode.pd_waiting_rooms(), 0);
+    }
+}
+
+#[tokio::test]
+async fn the_http_response_counter_identifies_a_plan_wider_than_the_window() {
+    use std::convert::Infallible;
+
+    use axum::{body::Body, extract::Request};
+    use tower::{service_fn, Layer, ServiceExt};
+
+    use crate::{
+        middleware::HttpMetricsLayer,
+        observability::{
+            inflight_tracker::InFlightRequestTracker, metrics::test_support::assert_metric,
+        },
+    };
+
+    let decode = decode_worker("grpc://127.0.0.1:9916", Some(4));
+    let gate = service_fn(|_| async {
+        let refusal = admit_decode(&decode, alone(), "m", 5)
+            .await
+            .expect_err("too wide");
+        Ok::<_, Infallible>(refusal)
+    });
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _recording = metrics::set_default_local_recorder(&recorder);
+    let response = HttpMetricsLayer::new(InFlightRequestTracker::new())
+        .layer(gate)
+        .oneshot(Request::new(Body::empty()))
+        .await
+        .expect("the gate answers");
+    json_of(response).await;
+    assert_metric(
+        &recorder.handle().render(),
+        "smg_http_responses_total",
+        &[
+            r#"status_code="400""#,
+            r#"error_code="pd_request_wider_than_decode_window""#,
+        ],
+        "1",
+    );
 }
 
 /// A room freeing mid-wait releases the request instead of shedding it.
@@ -356,7 +513,7 @@ fn only_decode_workers_are_announced() {
 async fn a_freed_room_goes_to_the_oldest_waiter_not_to_a_newcomer() {
     let decode = decode_worker("grpc://127.0.0.1:9910", Some(1));
     let order = Mutex::new(Vec::new());
-    let holder = admit_decode(&decode, "m", 1)
+    let holder = admit_decode(&decode, alone(), "m", 1)
         .await
         .expect("no shed")
         .expect("a claim");
@@ -370,7 +527,7 @@ async fn a_freed_room_goes_to_the_oldest_waiter_not_to_a_newcomer() {
         at: Duration,
     ) {
         tokio::time::sleep(at).await;
-        let admission = admit_decode(decode, "m", 1)
+        let admission = admit_decode(decode, alone(), "m", 1)
             .await
             .expect("no shed")
             .expect("a claim");
@@ -410,16 +567,16 @@ async fn a_freed_room_goes_to_the_oldest_waiter_not_to_a_newcomer() {
 #[tokio::test(start_paused = true)]
 async fn a_waiter_that_stops_waiting_gives_its_place_to_the_next() {
     let decode = decode_worker("grpc://127.0.0.1:9911", Some(1));
-    let holder = admit_decode(&decode, "m", 1)
+    let holder = admit_decode(&decode, alone(), "m", 1)
         .await
         .expect("no shed")
         .expect("a claim");
 
     // Both take their places with the window full; then the first is
     // dropped mid-wait.
-    let mut abandoned = Box::pin(admit_decode(&decode, "m", 1));
+    let mut abandoned = Box::pin(admit_decode(&decode, alone(), "m", 1));
     assert!(futures::poll!(abandoned.as_mut()).is_pending());
-    let mut behind = Box::pin(admit_decode(&decode, "m", 1));
+    let mut behind = Box::pin(admit_decode(&decode, alone(), "m", 1));
     assert!(futures::poll!(behind.as_mut()).is_pending());
     drop(abandoned);
 
@@ -444,11 +601,11 @@ async fn a_waiter_that_stops_waiting_gives_its_place_to_the_next() {
 #[tokio::test(start_paused = true)]
 async fn a_released_room_wakes_the_oldest_waiter_at_once() {
     let decode = decode_worker("grpc://127.0.0.1:9913", Some(1));
-    let holder = admit_decode(&decode, "m", 1)
+    let holder = admit_decode(&decode, alone(), "m", 1)
         .await
         .expect("no shed")
         .expect("a claim");
-    let mut waiter = Box::pin(admit_decode(&decode, "m", 1));
+    let mut waiter = Box::pin(admit_decode(&decode, alone(), "m", 1));
     assert!(
         futures::poll!(waiter.as_mut()).is_pending(),
         "the window is full"
@@ -471,19 +628,19 @@ async fn a_released_room_wakes_the_oldest_waiter_at_once() {
 #[tokio::test(start_paused = true)]
 async fn a_wide_request_at_the_front_does_not_hold_back_the_narrow_ones_behind_it() {
     let decode = decode_worker("grpc://127.0.0.1:9914", Some(2));
-    let first_room = admit_decode(&decode, "m", 1)
+    let first_room = admit_decode(&decode, alone(), "m", 1)
         .await
         .expect("no shed")
         .expect("a claim");
-    let second_room = admit_decode(&decode, "m", 1)
+    let second_room = admit_decode(&decode, alone(), "m", 1)
         .await
         .expect("no shed")
         .expect("a claim");
 
     // The wide request is the oldest waiter, a narrow one behind it.
-    let mut wide = Box::pin(admit_decode(&decode, "m", 2));
+    let mut wide = Box::pin(admit_decode(&decode, alone(), "m", 2));
     assert!(futures::poll!(wide.as_mut()).is_pending());
-    let mut narrow = Box::pin(admit_decode(&decode, "m", 1));
+    let mut narrow = Box::pin(admit_decode(&decode, alone(), "m", 1));
     assert!(futures::poll!(narrow.as_mut()).is_pending());
 
     // One room frees: the narrow request takes it, the wide one waits on.
@@ -521,13 +678,13 @@ async fn a_wide_request_at_the_front_does_not_hold_back_the_narrow_ones_behind_i
 async fn the_shed_at_the_deadline_gives_the_place_back() {
     set_pd_admission_wait_secs(1);
     let decode = decode_worker("grpc://127.0.0.1:9912", Some(1));
-    let holder = admit_decode(&decode, "m", 1)
+    let holder = admit_decode(&decode, alone(), "m", 1)
         .await
         .expect("no shed")
         .expect("a claim");
 
     let started = Instant::now();
-    let response = admit_decode(&decode, "m", 1)
+    let response = admit_decode(&decode, alone(), "m", 1)
         .await
         .expect_err("a room that never frees sheds");
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -538,7 +695,7 @@ async fn the_shed_at_the_deadline_gives_the_place_back() {
 
     drop(holder);
     let started = Instant::now();
-    let admission = admit_decode(&decode, "m", 1)
+    let admission = admit_decode(&decode, alone(), "m", 1)
         .await
         .expect("no shed")
         .expect("a claim");
@@ -559,7 +716,7 @@ async fn the_shed_is_the_overload_503_with_retry_after() {
     let decode = decode_worker("grpc://127.0.0.1:9906", Some(2));
     assert!(decode.try_admit_pd(2, 2), "fill the window");
 
-    let response = admit_decode(&decode, "m", 1)
+    let response = admit_decode(&decode, alone(), "m", 1)
         .await
         .expect_err("a full window sheds");
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);

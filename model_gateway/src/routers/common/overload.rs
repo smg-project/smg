@@ -203,24 +203,16 @@ pub fn shed_if_worker_overloaded(
     ))
 }
 
-/// Client-visible code for a disaggregated request that needs more decode
-/// rooms at once than the decode worker's running window holds.
-const PD_REQUEST_WIDER_THAN_DECODE_WINDOW_ERROR_CODE: &str = "pd_request_wider_than_decode_window";
-
-/// Shed a disaggregated dispatch the decode side cannot admit: the `rooms`
-/// bootstrap rooms it needs do not fit in the engine's running `window`, and
-/// none freed inside the admission wait.
-///
-/// Same client-visible answer as the two vetoes above — the request was never
-/// sent, and the wait already outlived any backoff a retry would add — under
-/// its own decision branch, because here the *pair* is full rather than a
-/// threshold being crossed.
+/// A full pair can exhaust the wait without crossing an overload threshold,
+/// and a plan can outgrow the selected window while a wider decode exists.
+/// Neither side was sent the request. An internal retry would extend that wait.
 pub(crate) fn shed_pd_admission(
     worker: &str,
     model_id: &str,
     window: usize,
     rooms: usize,
 ) -> Response {
+    Metrics::record_pd_admission_shed();
     shed(
         BRANCH_PD_ADMISSION_SHED,
         STAGE_PD_ADMISSION,
@@ -232,11 +224,10 @@ pub(crate) fn shed_pd_admission(
     )
 }
 
-/// Refuse a disaggregated dispatch whose `rooms` exceed the decode worker's
-/// running `window`. No wait can admit it, so the answer is a 400 with no
-/// `Retry-After`, and it is not counted as an overload shed.
+const PD_REQUEST_WIDER_THAN_DECODE_WINDOW_ERROR_CODE: &str = "pd_request_wider_than_decode_window";
+
+/// No wait or retry fits a plan wider than the model's widest decode `window`.
 pub(crate) fn refuse_wider_than_decode_window(
-    worker: &str,
     model_id: &str,
     window: usize,
     rooms: usize,
@@ -244,8 +235,10 @@ pub(crate) fn refuse_wider_than_decode_window(
     error::bad_request(
         PD_REQUEST_WIDER_THAN_DECODE_WINDOW_ERROR_CODE,
         format!(
-            "Request for model '{model_id}' needs {rooms} decode rooms at once, more than \
-             decode worker '{worker}' runs in its window of {window}"
+            "Your request for model '{model_id}' expands to {rooms} concurrent requests. \
+             Its decode workers accept at most {window} prompts or parallel samples per \
+             request. Split the batch or reduce `n`. \
+             For parallel sampling, count each prompt `n` times."
         ),
     )
 }

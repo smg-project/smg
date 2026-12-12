@@ -241,6 +241,11 @@ impl WorkerSelectionStage {
         }
     }
 
+    /// The registry this stage selects from.
+    pub(crate) fn worker_registry(&self) -> &WorkerRegistry {
+        &self.worker_registry
+    }
+
     /// Refuse a request that reaches selection more than `timeout` after the
     /// gateway accepted it (`--queue-timeout-secs`); zero leaves the wait
     /// unbounded.

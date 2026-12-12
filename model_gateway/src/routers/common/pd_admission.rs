@@ -60,7 +60,10 @@ use smg_worker::identity::basic::{Worker, WorkerType};
 use tokio::{sync::Notify, time::Instant};
 use tracing::{debug, warn};
 
-use crate::{observability::metrics::Metrics, routers::common::overload};
+use crate::{
+    observability::metrics::Metrics,
+    routers::common::{overload, snapshot::WorkerRegistry},
+};
 
 /// Default seconds a PD dispatch may wait for decode rooms. Well under the
 /// engines' bootstrap deadline (120 s on one engine), so a request that does
@@ -225,14 +228,13 @@ async fn claim_within(
     }
 }
 
-/// Gate one disaggregated dispatch on the decode side's admission window,
-/// claiming the `rooms` bootstrap rooms it is about to post.
-///
-/// `Ok(Some(guard))` holds the claim; `Ok(None)` means the engine reports no
-/// window and admission is not the gateway's to decide; `Err` is the shed or
-/// refusal the caller must return instead of dispatching.
+/// Claim `rooms` on the selected decode's window, waiting up to the admission wait.
+/// A plan wider than every decode window of the model in `registry` is a 400.
+/// One wider than the selected window alone, or one that times out, is a shed.
+/// The guard holds the claim. `Ok(None)` leaves admission to the engine.
 pub(crate) async fn admit_decode(
     decode: &Arc<dyn Worker>,
+    registry: &WorkerRegistry,
     model_id: &str,
     rooms: usize,
 ) -> Result<Option<PdAdmissionGuard>, Response> {
@@ -244,23 +246,22 @@ pub(crate) async fn admit_decode(
     // claims.
     let rooms = rooms.max(1);
 
-    // A batched plan can demand more rooms than the pair will ever run at
-    // once. No wait can free more than the window holds, so refuse it now,
-    // without a Retry-After that would invite the same request again.
     if rooms > window {
+        let widest = widest_decode_window(registry, model_id, window);
         debug!(
             worker = decode.redacted_url(),
             model_id,
             window,
+            widest,
             rooms,
             "PD admission refused: more rooms than the decode window holds"
         );
-        return Err(overload::refuse_wider_than_decode_window(
-            decode.redacted_url(),
-            model_id,
-            window,
-            rooms,
-        ));
+        return Err(match widest {
+            Some(widest) if rooms > widest => {
+                overload::refuse_wider_than_decode_window(model_id, widest, rooms)
+            }
+            _ => overload::shed_pd_admission(decode.redacted_url(), model_id, window, rooms),
+        });
     }
 
     let wait = admission_wait();
@@ -294,7 +295,6 @@ pub(crate) async fn admit_decode(
             }))
         }
         Claim::Refused => {
-            Metrics::record_pd_admission_shed();
             debug!(
                 worker = decode.redacted_url(),
                 model_id,
@@ -312,6 +312,22 @@ pub(crate) async fn admit_decode(
             ))
         }
     }
+}
+
+/// The widest window among `selected` and the model's decode workers;
+/// `None` when one of them reports no window, so no plan is too wide for it.
+fn widest_decode_window(
+    registry: &WorkerRegistry,
+    model_id: &str,
+    selected: usize,
+) -> Option<usize> {
+    registry
+        .get_by_model(model_id)
+        .iter()
+        .filter(|worker| *worker.worker_type() == WorkerType::Decode)
+        .try_fold(selected, |widest, worker| {
+            admission_window(worker.as_ref()).map(|window| widest.max(usize::from(window)))
+        })
 }
 
 /// What one try at a decode's gate came to ([`try_admit_decode`]).
