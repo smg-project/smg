@@ -12,7 +12,10 @@ use tokenizers::{
 };
 use unicode_normalization_alignments::char::{canonical_combining_class, decompose_canonical};
 
-use super::{classes, is_cjk, known, WordPieceEncoder, Work, ENDED_WORDS, HANGUL, MAX_ADDED, WORK};
+use super::{
+    classes, is_cjk, known, unicode_matches, WordPieceEncoder, Work, BUILT_UNICODE, ENDED_WORDS,
+    HANGUL, MAX_ADDED, WORK,
+};
 use crate::{
     encode_path::EncodePath,
     huggingface::HuggingFaceTokenizer,
@@ -1218,6 +1221,66 @@ fn a_declined_tokenizer_encodes_in_the_library_as_before() {
     );
 }
 
+/// The table serves a build under the Unicode versions it was read under,
+/// and no other: another release of the standard library's tables or of
+/// the decomposition declines.
+#[test]
+fn the_table_serves_only_the_unicode_versions_it_was_read_under() {
+    assert_eq!(
+        known::BUILT,
+        known::UNICODE,
+        "print the lists of known.rs again"
+    );
+    assert!(unicode_matches(known::BUILT, known::UNICODE).is_ok());
+    let (major, minor, update) = known::UNICODE.std;
+    let other_std = known::Unicode {
+        std: (major, minor + 1, update),
+        ..known::UNICODE
+    };
+    let (major, minor, update) = known::UNICODE.normalization;
+    let other_normalization = known::Unicode {
+        normalization: (major + 1, minor, update),
+        ..known::UNICODE
+    };
+    for built in [other_std, other_normalization] {
+        let declined = unicode_matches(built, known::UNICODE).expect_err("another version");
+        assert!(declined.to_string().contains("Unicode"), "{declined}");
+    }
+    // This build takes the direct encoder.
+    let (_, ours) = pair(&definition(UNCASED));
+    assert_eq!(ours.encode_path(), EncodePath::Native);
+}
+
+/// A load that sees other Unicode versions than the table's declines, and
+/// encodes in the library: under every flag set, the texts of `TEXTS` with
+/// and without the added tokens, as the library does.
+#[test]
+fn a_load_under_other_unicode_versions_encodes_in_the_library() {
+    let (major, minor, update) = known::UNICODE.std;
+    BUILT_UNICODE.set(Some(known::Unicode {
+        std: (major + 1, minor, update),
+        ..known::UNICODE
+    }));
+    let pairs: Vec<_> = every_flag_set()
+        .map(|flags| (flags, pair(&definition(flags))))
+        .collect();
+    BUILT_UNICODE.set(None);
+    for (flags, (library, ours)) in pairs {
+        assert_eq!(ours.encode_path(), EncodePath::Tokenizers, "{flags:?}");
+        for text in TEXTS {
+            for special in [false, true] {
+                let encoding = ours.encode(text, special).expect("the crate encodes");
+                assert!(matches!(encoding, Encoding::Hf(_)), "{flags:?}");
+                assert_eq!(
+                    encoding.token_ids(),
+                    library_ids(&library, text, special),
+                    "{text:?} under {flags:?}, special tokens {special}"
+                );
+            }
+        }
+    }
+}
+
 /// The code points `accepts` holds, as inclusive ranges.
 fn ranges_where(mut accepts: impl FnMut(char) -> bool) -> Vec<(u32, u32)> {
     let mut ranges: Vec<(u32, u32)> = Vec::new();
@@ -1394,6 +1457,12 @@ fn known_lists() -> String {
         }
         text.push_str("];\n");
     }
+    let built = known::BUILT;
+    text.push_str(&format!(
+        "\n/// The Unicode versions the lists were read under.\n#[rustfmt::skip]\n\
+         pub(super) const UNICODE: Unicode = Unicode {{ std: {:?}, normalization: {:?} }};\n",
+        built.std, built.normalization
+    ));
     text
 }
 

@@ -43,8 +43,39 @@
 //! byte, and `every_code_point_leaves_the_words_of_the_library_under_every_rule_set`
 //! fails with the code point and the rule set where the encoder and the
 //! library part ways.
+//!
+//! The lists hold what one compiler and one release of the decomposition
+//! make of each character, and a crate that depends on this one may build
+//! it with others: the case and whitespace tables of the standard library
+//! follow the compiler, not `rust-toolchain.toml`. So the printer writes
+//! the Unicode versions it read the lists under into `UNICODE` (the
+//! standard library's `std::char::UNICODE_VERSION`, and that of
+//! `unicode-normalization-alignments`, which `tokenizers` resolves to the
+//! same release), and a load whose build reports other versions declines
+//! the direct encoder (`WordPieceEncoder::from_tokenizer`): the library's
+//! pipeline then encodes, with its ids and at its speed, until the lists
+//! are printed again under the new versions. After a toolchain bump the
+//! byte-for-byte test fails until they are. `unicode_categories`, which
+//! `tokenizers` asks for as `0.1` (0.1.1 is its last release), carries no
+//! version a build can read, so a later 0.1 release that moved its classes
+//! would go unseen here.
 
 use super::classes;
+
+/// The Unicode versions of the data the lists were read off: the standard
+/// library's case and whitespace tables, and the decomposition of
+/// `unicode-normalization-alignments`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Unicode {
+    pub(super) std: (u8, u8, u8),
+    pub(super) normalization: (u64, u64, u64),
+}
+
+/// The Unicode versions of this build.
+pub(super) const BUILT: Unicode = Unicode {
+    std: std::char::UNICODE_VERSION,
+    normalization: unicode_normalization_alignments::UNICODE_VERSION,
+};
 
 /// Where the kind of an entry starts; below it, the one character the
 /// entry's character leaves, or 0 for none.
@@ -842,3 +873,7 @@ const MORE_BLOCKS: &[u32] = &[
     0x11C, 0x124, 0x16A, 0x16B, 0x16E, 0x16F, 0x1BC, 0x1D1, 0x1D2, 0x1DA, 0x1DF, 0x1E0,
     0x1E8, 0x1E9, 0xE01,
 ];
+
+/// The Unicode versions the lists were read under.
+#[rustfmt::skip]
+pub(super) const UNICODE: Unicode = Unicode { std: (18, 0, 0), normalization: (9, 0, 0) };

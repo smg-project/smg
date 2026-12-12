@@ -96,6 +96,39 @@ thread_local! {
     static ENDED_WORDS: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The Unicode versions a test makes the loads of this thread see in
+    /// place of the build's.
+    static BUILT_UNICODE: Cell<Option<known::Unicode>> = const { Cell::new(None) };
+}
+
+/// The Unicode versions of this build (in test builds, those a test set).
+fn built_unicode() -> known::Unicode {
+    #[cfg(test)]
+    if let Some(unicode) = BUILT_UNICODE.get() {
+        return unicode;
+    }
+    known::BUILT
+}
+
+/// Whether the table of `known`, read off the library under the Unicode
+/// versions `table`, holds for a build under `built`. Another release of
+/// the standard library's case and whitespace tables, or of the
+/// decomposition, may make another character of some character than the
+/// table says, while the library follows the build: such a load declines,
+/// and the library's pipeline encodes, at its own speed, until the lists
+/// of `known` are printed again.
+fn unicode_matches(built: known::Unicode, table: known::Unicode) -> Result<(), Declined> {
+    if built == table {
+        Ok(())
+    } else {
+        Err(Declined::from(format!(
+            "the WordPiece table was read under Unicode {table:?}, this build has {built:?}"
+        )))
+    }
+}
+
 /// Counts one piece of the work of `Work` in test builds; nothing in others.
 macro_rules! count {
     ($field:ident) => {
@@ -267,6 +300,8 @@ impl WordPieceEncoder {
         let ModelWrapper::WordPiece(model) = tokenizer.get_model().wrapper() else {
             return Err(Declined::from("the model is not WordPiece"));
         };
+        // Once a load; the versions are constants, so a build folds it away.
+        unicode_matches(built_unicode(), known::UNICODE)?;
         if tokenizer.get_truncation().is_some() {
             return Err(Declined::from("truncation is configured"));
         }
