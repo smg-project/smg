@@ -471,28 +471,28 @@ impl RouterConfig {
         })
     }
 
-    /// Validates an operator's spec against `stages` with the gateway's own headers
-    /// denied to the view. The gateway and controller reject `audit/` profiles first
-    /// by name ([`PolicySpec::writes_no_audit_profile`]). Controller pushes bypass this method.
+    /// Validates the document over `stages`, with the gateway's own
+    /// headers denied to the view: the form an engine is built from.
     ///
-    /// The validator names stages missing from the stock or host table. With
-    /// [`Self::stage_table`], it checks callers and canary tenants before the spec's
-    /// own checks. A mismatch names the field path, value and reason.
-    ///
-    /// A standalone gateway logs report age warnings for its default poll interval.
+    /// The gateway and controller first reject `audit/` profiles by name
+    /// ([`PolicySpec::writes_no_audit_profile`]). Controller pushes bypass this method.
+    /// The validator names missing stock or host stages. With [`Self::stage_table`], a caller or
+    /// canary tenant mismatch names the field path, value and reason before the spec's own checks.
     pub fn hosted_policy(
         &self,
         document: &PolicySpec,
         stages: &StageRegistry,
     ) -> Result<AppliedSpec, SpecError> {
         document.writes_no_audit_profile()?;
-        let spec = AppliedSpec::validate_in(document, stages, &self.denied_view_headers())?;
-        if self.grand_central_address.is_none() {
-            for warning in document.load_limit_age_warnings(self.load_monitor_interval()) {
-                tracing::warn!("Grand Central: {warning}");
-            }
+        AppliedSpec::validate_in(document, stages, &self.denied_view_headers())
+    }
+
+    /// A controller polls its workers on its own schedule.
+    pub(crate) fn report_age_warnings(&self, document: &PolicySpec) -> Vec<String> {
+        if self.grand_central_address.is_some() {
+            return Vec::new();
         }
-        Ok(spec)
+        document.load_limit_age_warnings(self.load_monitor_interval())
     }
 
     /// Refuses a sessions rule whose issued id would come back under

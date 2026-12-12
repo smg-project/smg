@@ -37,11 +37,17 @@ fn gateway(age_ms: u64) -> RouterConfig {
     }
 }
 
-fn warnings(config: &RouterConfig) -> Vec<String> {
+fn warnings(config: &RouterConfig, refusal: Option<&str>) -> Vec<String> {
     let logs = LinesAtWarnOrAbove::default();
     let _subscriber = test_subscriber(logs.clone());
-    let (spec, _) = AppContextBuilder::spec_checked(config, None).expect("the gateway accepts it");
-    assert!(spec.is_some(), "the gateway loads the supplied spec");
+    let checked = AppContextBuilder::spec_checked(config, None);
+    if let Some(field) = refusal {
+        let reason = checked.expect_err("the gateway refuses the supplied settings");
+        assert!(reason.contains(field), "{reason}");
+    } else {
+        let (spec, _) = checked.expect("the gateway accepts it");
+        assert!(spec.is_some(), "the gateway loads the supplied spec");
+    }
     logs.lines()
         .into_iter()
         .filter(|(_, line)| line.contains("view.max_report_age_ms"))
@@ -53,8 +59,21 @@ fn warnings(config: &RouterConfig) -> Vec<String> {
 }
 
 #[test]
+fn hosted_policy_accepts_a_short_report_age_without_warning() {
+    let config = gateway(5_000);
+    let document = config.policy_spec.as_ref().expect("a supplied spec");
+    let logs = LinesAtWarnOrAbove::default();
+    let _subscriber = test_subscriber(logs.clone());
+    config
+        .hosted_policy(document, &config.stage_table(None))
+        .expect("the document is valid");
+    let lines = logs.lines();
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+#[test]
 fn startup_warns_once_per_affected_limit_with_both_values() {
-    let lines = warnings(&gateway(5_000));
+    let lines = warnings(&gateway(5_000), None);
     assert_eq!(lines.len(), 2, "{lines:?}");
     for (index, line) in [1, 2].into_iter().zip(lines) {
         let path = format!("admissions.batch.load_limits[{index}]");
@@ -79,9 +98,9 @@ fn startup_uses_seconds_unless_milliseconds_override_them() {
         load_monitor_interval_secs: 12,
         ..gateway(12_000)
     };
-    assert!(warnings(&millis(251)).is_empty());
+    assert!(warnings(&millis(251), None).is_empty());
     for (config, poll_ms) in [(millis(250), 250), (seconds, 12_000)] {
-        let lines = warnings(&config);
+        let lines = warnings(&config, None);
         let interval = format!("poll interval of {poll_ms} ms");
         assert_eq!(lines.len(), 2, "{interval}: {lines:?}");
         assert!(
@@ -92,12 +111,23 @@ fn startup_uses_seconds_unless_milliseconds_override_them() {
 }
 
 #[test]
-fn only_a_gateway_that_polls_load_warns_at_the_default_interval() {
+fn only_a_standalone_gateway_that_accepts_the_spec_warns_about_report_age() {
     let follower = RouterConfig {
         grand_central_address: Some("127.0.0.1:30100".to_owned()),
         ..gateway(10_000)
     };
-    assert!(warnings(&follower).is_empty());
-    assert_eq!(warnings(&gateway(10_000)).len(), 2);
-    assert!(warnings(&gateway(10_001)).is_empty());
+    let refused = RouterConfig {
+        worker_overload_waiting_requests: None,
+        worker_overload_token_usage: None,
+        ..gateway(10_000)
+    };
+    for (config, refusal, count) in [
+        (gateway(10_000), None, 2),
+        (gateway(10_001), None, 0),
+        (follower, None, 0),
+        (refused, Some("worker_overload_waiting_requests"), 0),
+    ] {
+        let lines = warnings(&config, refusal);
+        assert_eq!(lines.len(), count, "{lines:?}");
+    }
 }
