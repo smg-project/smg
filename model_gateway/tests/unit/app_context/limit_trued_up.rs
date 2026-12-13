@@ -476,7 +476,7 @@ async fn second_chat(limiting: Limiting, counts: Counts, chat: &ChatCompletionRe
 /// answer, as in [`generations_at`].
 async fn second_chat_at(limiting: Limiting, url: &str, chat: &ChatCompletionRequest) -> Answered {
     tell(&limiting.store, &limiting.holder, url, Role::Single, MODEL);
-    let (app, router) = gateway_reading_the_limit(&limiting, url).await;
+    let (app, router) = Box::pin(gateway_reading_the_limit(&limiting, url)).await;
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let _recording = metrics::set_default_local_recorder(&recorder);
     let series = recorder.handle();

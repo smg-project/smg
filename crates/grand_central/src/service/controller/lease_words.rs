@@ -183,6 +183,8 @@ impl Drop for Unbooks<'_> {
         if pools != 0 || settles.is_none() {
             if let Some(admitted) = world.spec().engine().admitted() {
                 admitted.unbook(key, pools);
+                // A part that came off a worker may give it room again.
+                world.front().wake_owed_orders();
             }
         }
         if let Some(settles) = settles {
@@ -222,9 +224,9 @@ impl Drop for OutWord<'_> {
     }
 }
 
-/// The counted side and its tokens, or `None` for a send counted nowhere.
-/// A decode counts its own tokens. The first pool needs the worker's share of the prompt.
-fn sent_on_file(found: &Sides, said: Said, dispatch: Dispatch) -> (Side, Option<u32>) {
+/// The counted side and its tokens with what its worker holds of them, or `None` for a send
+/// counted nowhere. A decode counts its own tokens.
+fn sent_on_file(found: &Sides, said: Said, dispatch: Dispatch) -> (Side, Option<(u32, u32)>) {
     let index = dispatch.target_index;
     let Some(decode) = found.decode else {
         let single = lease_events::SINGLE_SEND;
@@ -235,7 +237,7 @@ fn sent_on_file(found: &Sides, said: Said, dispatch: Dispatch) -> (Side, Option<
     if side == Side::Decode {
         let counted =
             (decode.state.is_issued() && !decode.untold) || decode.target_at(index).is_some();
-        return (side, counted.then_some(decode.tokens));
+        return (side, counted.then_some((decode.tokens, 0)));
     }
     let mut held = None;
     found.with_held_pair(said, |lent, _| {
@@ -308,6 +310,8 @@ impl Drop for PairEnds<'_> {
         if found.record.picked.booked() {
             if let Some(admitted) = engine.admitted() {
                 admitted.unbook(key, ended_by(said, decode));
+                // A part that came off a worker may give it room again.
+                world.front().wake_owed_orders();
             }
         }
         if let Some(settles) = Settles::of_pair(engine, said, decode) {

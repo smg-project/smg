@@ -2395,13 +2395,14 @@ fn under_kv_pressure_a_hash_request_goes_by_load_and_is_still_written() {
 /// Between two holders of a conversation's deepest head a turn goes to the
 /// one with the least expected wait, whatever overlap decay the settings
 /// name: beside a hash index the settings write no decay, so a decay of
-/// 0.01 and of 1.0 decide as none does. The quick holder waits on 10,000
-/// tokens at 100,000 a second, a tenth of a second. The slow one waits on
-/// 2,000 at 1,000 a second, two seconds: the shorter backlog, which a
-/// decay written into the stage would rank first. The classic policy's
-/// hash decision reads no decay: it picks among the live holders of the
-/// deepest boundary by expected wait (`select_worker_hash` and
-/// `select_final_from_affinity`, model_gateway/src/policies/cache_aware.rs).
+/// 0.01 and of 1.0 decide as none does. Regular workers drain at
+/// `default_throughput` (2,000 tokens a second): the quick holder waits on
+/// 10,000 tokens at 10% KV (about 5.5 s), while the slow one waits on 2,000
+/// at 99% KV, whose KV-pressure barrier (about 15 s) outweighs the shorter
+/// backlog (which a decay written into the stage would rank first). The
+/// classic policy's hash decision reads no decay: it picks among the live
+/// holders of the deepest boundary by expected wait (`select_worker_hash`
+/// and `select_final_from_affinity`, model_gateway/src/policies/cache_aware.rs).
 #[test]
 fn two_holders_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_decay() {
     use crate::document::routing_settings::{PolicySettings, RoutingSettings};
@@ -2432,15 +2433,15 @@ fn two_holders_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_dec
         let (quick, slow) = (holders[0], holders[1]);
         let reports = || {
             let reports = (0..4_u32).map(|at| {
-                let (queued, rate) = if at == quick {
-                    (10_000, 100_000.0)
+                let (queued, kv) = if at == quick {
+                    (10_000, 0.1)
                 } else if at == slow {
-                    (2_000, 1_000.0)
+                    (2_000, 0.99)
                 } else {
-                    (50_000, 1_000.0)
+                    (50_000, 0.5)
                 };
                 let url = format!("http://worker-{at}:8000");
-                (url, one_rank_load(queued, 0.1, rate))
+                (url, one_rank_load(queued, kv, 2_000.0))
             });
             LoadSnapshot::from_loads_for_test(reports.collect())
         };
