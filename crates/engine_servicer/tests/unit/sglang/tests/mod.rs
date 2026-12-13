@@ -4815,9 +4815,50 @@ fn a_publisher_another_host_reaches_is_refused_under_tls() {
         panic!("a servicer under TLS starts beside a publisher on every interface");
     };
     assert!(
-        reason.starts_with("kv_events_endpoint must be ipc://<path> or a loopback tcp://"),
+        reason.starts_with(
+            "kv_events_endpoint must be ipc://<path>, or a loopback tcp:// address with"
+        ),
         "{reason}"
     );
+}
+
+/// Under TLS a `tcp://` address of one host is refused as the publisher's,
+/// unless the launcher wrote that SGLang binds it
+/// (`kv_events_publisher_binds`: `"bind": true` on a release that reads
+/// the flag). Without that word SGLang's publisher connects to the address
+/// and binds nothing, so the servicer would relay no event.
+#[test]
+fn a_publisher_address_sglang_is_not_told_to_bind_is_refused_under_tls() {
+    let start = |binds: Option<bool>| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut model = model_info();
+        model.kv_events_endpoint = "tcp://127.0.0.1:5557".to_string();
+        if let Some(binds) = binds {
+            let mut args: serde_json::Value =
+                serde_json::from_str(&model.server_args_json).unwrap();
+            args["kv_events_publisher_binds"] = binds.into();
+            model.server_args_json = args.to_string();
+        }
+        let mut config = config(dir.path(), "tcp://127.0.0.1:29999", model);
+        config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
+        match SglangServicerServer::start(config) {
+            Err(ServicerError::InvalidConfig(reason)) => reason,
+            Err(other) => other.to_string(),
+            Ok(_) => panic!("a servicer with no TLS files starts"),
+        }
+    };
+
+    for binds in [None, Some(false)] {
+        let reason = start(binds);
+        assert!(
+            reason.contains("SGLang's publisher connects to a tcp:// address of one host"),
+            "{binds:?}: {reason}"
+        );
+    }
+    // Told to bind, the address passes: the start fails later, at the TLS
+    // files this test has none of.
+    let reason = start(Some(true));
+    assert!(!reason.contains("kv_events_endpoint"), "{reason}");
 }
 
 /// A language-side worker sends each request's media references on to the

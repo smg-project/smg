@@ -31,6 +31,7 @@ use crate::{
     kv_events::{record_with_queue, KvEventRelay, RankLoads},
     metrics::{Identity, ServicerMetrics},
     servicer::{self, Shared, WireState},
+    servicer_config::{OneAddress, Publisher},
     ServicerConfig, ServicerError,
 };
 
@@ -198,10 +199,11 @@ pub struct TrtllmServicerServer {
 impl TrtllmServicerServer {
     /// Validate, bind, and serve on a dedicated runtime thread.
     pub fn start(config: TrtllmServicerConfig) -> Result<Self, ServicerError> {
-        config.servicer.validate_with_publisher(
-            &config.model.kv_events_endpoint,
-            &config.model.kv_events_replay_endpoint,
-        )?;
+        config.servicer.validate_with_publisher(&Publisher {
+            endpoint: &config.model.kv_events_endpoint,
+            replay_endpoint: &config.model.kv_events_replay_endpoint,
+            one_address: OneAddress::Binds,
+        })?;
         if config.model.model_path.trim().is_empty() {
             return Err(ServicerError::InvalidConfig(
                 "model_path must not be empty".to_string(),

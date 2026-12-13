@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::ServicerConfig;
+use super::{OneAddress, Publisher, ServicerConfig};
 use crate::{
     ServicerError, DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC, DEFAULT_ENGINE_SILENCE_TIMEOUT,
     DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT,
@@ -212,7 +212,7 @@ fn a_servicer_under_tls_keeps_the_kv_event_publisher_on_its_host() {
         ("tcp://[::1]:5557", "ipc:///tmp/kv-replay.sock"),
     ] {
         config
-            .validate_with_publisher(endpoint, replay_endpoint)
+            .validate_with_publisher(&bound(endpoint, replay_endpoint))
             .unwrap_or_else(|error| {
                 panic!("{endpoint} with {replay_endpoint} is refused: {error}")
             });
@@ -230,7 +230,7 @@ fn a_servicer_under_tls_keeps_the_kv_event_publisher_on_its_host() {
         ),
         ("", "tcp://node:5558", "kv_events_replay_endpoint"),
     ] {
-        match config.validate_with_publisher(endpoint, replay_endpoint) {
+        match config.validate_with_publisher(&bound(endpoint, replay_endpoint)) {
             Err(ServicerError::InvalidConfig(message)) => assert_eq!(
                 message,
                 format!(
@@ -247,7 +247,7 @@ fn a_servicer_under_tls_keeps_the_kv_event_publisher_on_its_host() {
     let mut no_engines = config.clone();
     no_engines.engine_count = 0;
     assert!(matches!(
-        no_engines.validate_with_publisher("", ""),
+        no_engines.validate_with_publisher(&bound("", "")),
         Err(ServicerError::InvalidConfig(message)) if message == "engine_count must be positive"
     ));
 
@@ -255,8 +255,116 @@ fn a_servicer_under_tls_keeps_the_kv_event_publisher_on_its_host() {
     // other hosts.
     config.tls = None;
     config
-        .validate_with_publisher("tcp://*:5557", "tcp://*:5558")
+        .validate_with_publisher(&bound("tcp://*:5557", "tcp://*:5558"))
         .unwrap();
+}
+
+/// A publisher whose engine binds whatever its `endpoint` names.
+fn bound<'a>(endpoint: &'a str, replay_endpoint: &'a str) -> Publisher<'a> {
+    Publisher {
+        endpoint,
+        replay_endpoint,
+        one_address: OneAddress::Binds,
+    }
+}
+
+/// An engine's publisher connects to a `tcp://` address of one host, and
+/// binds nothing there. The servicer's relay connects too, so no event
+/// would flow, and nothing would say so. Under TLS such an `endpoint` is
+/// refused, and the refusal names what works: for vLLM and TokenSpeed an
+/// `ipc://` path, for SGLang that or a loopback address it is told to bind.
+/// The replay address is bound whatever it names. Without TLS nothing
+/// changes.
+#[test]
+fn a_servicer_under_tls_refuses_a_publisher_address_the_engine_only_connects_to() {
+    const PLAIN_TEXT: &str = "the publisher sends the token ids of cached prompts in plain text";
+    const SGLANG: &str = "ipc://<path>, or a loopback tcp:// address with \"bind\": true,";
+    let vllm = OneAddress::Connects("vLLM");
+    let told = OneAddress::BindsWhenTold { told: true };
+    let not_told = OneAddress::BindsWhenTold { told: false };
+    let mut config =
+        ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", "ipc:///tmp/handshake");
+    config.tls = Some(crate::ServicerTls::with_no_files(std::path::Path::new(
+        "/tls",
+    )));
+    let check = |config: &ServicerConfig, endpoint, replay_endpoint, one_address| {
+        config.validate_with_publisher(&Publisher {
+            endpoint,
+            replay_endpoint,
+            one_address,
+        })
+    };
+
+    for (endpoint, replay_endpoint, one_address) in [
+        ("", "", vllm),
+        ("ipc:///tmp/kv-events.sock", "", vllm),
+        ("ipc:///tmp/kv-events.sock", "tcp://127.0.0.1:5558", vllm),
+        // Every engine's rule binds an address with `::` in it.
+        ("tcp://[::1]:5557", "", vllm),
+        ("tcp://[::1]:5557", "", not_told),
+        ("ipc:///tmp/kv-events.sock", "", not_told),
+        ("tcp://127.0.0.1:5557", "tcp://127.0.0.1:5558", told),
+        ("tcp://localhost:5557", "", told),
+    ] {
+        check(&config, endpoint, replay_endpoint, one_address).unwrap_or_else(|error| {
+            panic!("{endpoint} with {replay_endpoint} of {one_address:?} is refused: {error}")
+        });
+    }
+
+    for (endpoint, one_address, said) in [
+        (
+            "tcp://127.0.0.1:5557",
+            vllm,
+            "kv_events_endpoint must be ipc://<path> when the servicer serves under TLS: \
+             vLLM's publisher connects to a tcp:// address of one host, and binds nothing \
+             there, so no KV event would reach the servicer"
+                .to_string(),
+        ),
+        (
+            "tcp://localhost:5557",
+            OneAddress::Connects("TokenSpeed"),
+            "kv_events_endpoint must be ipc://<path> when the servicer serves under TLS: \
+             TokenSpeed's publisher connects to a tcp:// address of one host, and binds \
+             nothing there, so no KV event would reach the servicer"
+                .to_string(),
+        ),
+        (
+            "tcp://127.0.0.1:5557",
+            not_told,
+            format!(
+                "kv_events_endpoint must be {SGLANG} when the servicer serves under TLS: \
+                 SGLang's publisher connects to a tcp:// address of one host, unless told \
+                 to bind (0.5.23 and later), and binds nothing there, so no KV event would \
+                 reach the servicer"
+            ),
+        ),
+        // An address another host reaches is refused by that, and the
+        // refusal names what works for the engine.
+        (
+            "tcp://*:5557",
+            vllm,
+            format!(
+                "kv_events_endpoint must be ipc://<path> when the servicer serves under TLS: \
+                 {PLAIN_TEXT}"
+            ),
+        ),
+        (
+            "tcp://10.0.0.5:5557",
+            told,
+            format!(
+                "kv_events_endpoint must be {SGLANG} when the servicer serves under TLS: \
+                 {PLAIN_TEXT}"
+            ),
+        ),
+    ] {
+        match check(&config, endpoint, "", one_address) {
+            Err(ServicerError::InvalidConfig(message)) => assert_eq!(message, said),
+            other => panic!("{endpoint} of {one_address:?}: {other:?}"),
+        }
+    }
+
+    config.tls = None;
+    check(&config, "tcp://127.0.0.1:5557", "", vllm).unwrap();
 }
 
 /// Under TLS the engine's wire stays on the servicer's host: it carries the

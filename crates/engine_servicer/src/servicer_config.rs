@@ -195,36 +195,114 @@ impl ServicerConfig {
         Ok(())
     }
 
-    /// [`Self::validate`], with the engine's KV-event publisher: `endpoint`
-    /// and `replay_endpoint` as the launcher configured them, an empty one
-    /// being none. Every servicer runs this before it binds.
+    /// [`Self::validate`], with the engine's KV-event publisher as the
+    /// launcher configured it. Every servicer runs this before it binds.
     ///
     /// Under TLS the publisher stays on this host, as the engine's wire
     /// does. Its events carry the token ids of cached prompts in plain
     /// text, to any subscriber: an address another host reaches would hand
-    /// them to a peer the listener's rules never saw.
+    /// them to a peer the listener's rules never saw. And it is an address
+    /// the engine binds ([`OneAddress`]): the servicer would relay nothing
+    /// from any other, and no error would say so.
     pub(crate) fn validate_with_publisher(
         &self,
-        endpoint: &str,
-        replay_endpoint: &str,
+        publisher: &Publisher<'_>,
     ) -> Result<(), ServicerError> {
         self.validate()?;
         if self.tls.is_none() {
             return Ok(());
         }
-        for (field, address) in [
-            ("kv_events_endpoint", endpoint),
-            ("kv_events_replay_endpoint", replay_endpoint),
+        publisher.under_tls().map_err(ServicerError::InvalidConfig)
+    }
+}
+
+/// An engine's KV-event publisher, as its launcher configured it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Publisher<'a> {
+    /// Where the publisher sends its events: empty when events are off.
+    pub(crate) endpoint: &'a str,
+    /// Where it answers a request for past events: empty when it answers
+    /// none. Every engine binds this one, whatever it names.
+    pub(crate) replay_endpoint: &'a str,
+    /// What the engine does with a `tcp://` `endpoint` of one address.
+    pub(crate) one_address: OneAddress,
+}
+
+/// What an engine's publisher does with a `tcp://` `endpoint` that names one
+/// address, such as `tcp://127.0.0.1:5557`.
+///
+/// The publishers bind an `ipc://` path and an address of every interface
+/// (`tcp://*:5557`). To an address of one host they connect: the rule is
+/// for a subscriber that binds there. The servicer's relay binds nothing.
+/// It connects too, so nothing listens, and no event flows. Without TLS the
+/// address of every interface is there to use. Under TLS it is refused, and
+/// a loopback address is the one `tcp://` address left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OneAddress {
+    /// The engine binds it, or its rule is not known here.
+    Binds,
+    /// The engine connects to it, always: vLLM and TokenSpeed. The name is
+    /// the engine's, as a refusal says it.
+    Connects(&'static str),
+    /// SGLang. It connects, unless its `--kv-events-config` says
+    /// `"bind": true` on a release that reads the flag (0.5.23 and later).
+    /// `told` is whether this launch says so, on such a release.
+    BindsWhenTold { told: bool },
+}
+
+impl Publisher<'_> {
+    /// The check of a servicer under TLS. The refusal starts with the name
+    /// of its field.
+    fn under_tls(&self) -> Result<(), String> {
+        const ON_THIS_HOST: &str = "ipc://<path> or a loopback tcp:// address";
+        const UNDER_TLS: &str = "when the servicer serves under TLS";
+        // What the refusals of `endpoint` name: the addresses that work.
+        let bound = match self.one_address {
+            OneAddress::Binds => ON_THIS_HOST,
+            OneAddress::Connects(_) => "ipc://<path>",
+            OneAddress::BindsWhenTold { .. } => {
+                "ipc://<path>, or a loopback tcp:// address with \"bind\": true,"
+            }
+        };
+        for (field, address, allowed) in [
+            ("kv_events_endpoint", self.endpoint, bound),
+            (
+                "kv_events_replay_endpoint",
+                self.replay_endpoint,
+                ON_THIS_HOST,
+            ),
         ] {
             if !address.is_empty() && !stays_on_this_host(address) {
-                return Err(ServicerError::InvalidConfig(format!(
-                    "{field} must be ipc://<path> or a loopback tcp:// address when the \
-                     servicer serves under TLS: the publisher sends the token ids of cached \
-                     prompts in plain text"
-                )));
+                return Err(format!(
+                    "{field} must be {allowed} {UNDER_TLS}: the publisher sends the token ids \
+                     of cached prompts in plain text"
+                ));
             }
         }
-        Ok(())
+        if !self.endpoint.starts_with("tcp://") {
+            return Ok(());
+        }
+        // Every engine's rule binds an address with `::` in it, which
+        // `tcp://[::1]:5557` has.
+        let connects = match self.one_address {
+            _ if self.endpoint.contains("::") => None,
+            OneAddress::Binds | OneAddress::BindsWhenTold { told: true } => None,
+            OneAddress::Connects(engine) => Some(format!(
+                "{engine}'s publisher connects to a tcp:// address of one host"
+            )),
+            OneAddress::BindsWhenTold { told: false } => Some(
+                "SGLang's publisher connects to a tcp:// address of one host, unless told to \
+                 bind (0.5.23 and later)"
+                    .to_string(),
+            ),
+        };
+        match connects {
+            Some(connects) => Err(format!(
+                "kv_events_endpoint must be {bound} {UNDER_TLS}: {connects}, and binds \
+                 nothing there, so no KV event would reach the servicer"
+            )),
+            None => Ok(()),
+        }
     }
 }
 

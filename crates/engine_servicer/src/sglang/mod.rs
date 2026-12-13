@@ -64,6 +64,7 @@ use crate::{
     metrics::{Identity, ServicerMetrics},
     proto_json,
     servicer::{self, Shared, WireState},
+    servicer_config::{OneAddress, Publisher},
     ServicerConfig, ServicerError,
 };
 
@@ -134,6 +135,19 @@ pub struct SglangModelInfo {
     pub kv_events_replay_endpoint: String,
     /// The publisher's topic prefix (empty by default).
     pub kv_events_topic: String,
+}
+
+/// Whether this launch told SGLang's publisher to bind its endpoint
+/// whatever it names: `"bind": true` in `--kv-events-config`, on a release
+/// that reads the flag. The launcher knows both, and writes
+/// `kv_events_publisher_binds` into its `server_args` when both hold. An
+/// earlier release drops the flag and connects, and a launcher that wrote
+/// nothing leaves the publisher's own rule.
+fn publisher_told_to_bind(model: &SglangModelInfo) -> bool {
+    let args: serde_json::Value = serde_json::from_str(&model.server_args_json).unwrap_or_default();
+    args.get("kv_events_publisher_binds")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
 }
 
 /// What the scheduler enforces of a structured request, read off the
@@ -422,10 +436,13 @@ impl SglangServicerServer {
         managed_config: Option<ManagedConfig>,
     ) -> Result<Self, ServicerError> {
         let invalid = |message: &str| ServicerError::InvalidConfig(message.to_string());
-        config.servicer.validate_with_publisher(
-            &config.model.kv_events_endpoint,
-            &config.model.kv_events_replay_endpoint,
-        )?;
+        config.servicer.validate_with_publisher(&Publisher {
+            endpoint: &config.model.kv_events_endpoint,
+            replay_endpoint: &config.model.kv_events_replay_endpoint,
+            one_address: OneAddress::BindsWhenTold {
+                told: publisher_told_to_bind(&config.model),
+            },
+        })?;
         if config.encode_dispatcher.is_some() && config.media_processor.is_some() {
             return Err(invalid(
                 "native media processing cannot be combined with encode disaggregation",

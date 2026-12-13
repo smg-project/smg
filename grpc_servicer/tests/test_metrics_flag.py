@@ -407,8 +407,8 @@ def test_serve_with_a_binding_from_before_the_tls_keyword(monkeypatch, tmp_path,
     ("refusal", "said"),
     [
         (
-            "invalid servicer config: kv_events_endpoint must be ipc://<path> or a loopback "
-            "tcp:// address when the servicer serves under TLS",
+            "invalid servicer config: kv_events_endpoint must be ipc://<path> when the "
+            "servicer serves under TLS",
             "--kv-events-config endpoint: invalid servicer config: kv_events_endpoint must be",
         ),
         (

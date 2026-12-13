@@ -1896,8 +1896,13 @@ Under TLS:
   subscriber. So the launcher does not turn the default publisher on (it
   binds every interface) and logs one warning: a cache-aware router gets no
   events from this engine. An explicit `--kv-events-config` is kept, and its
-  endpoint must be an `ipc://` path or a loopback `tcp://` address: any other
-  is refused.
+  `endpoint` must be an `ipc://` path: any address another host reaches is
+  refused. So is a loopback `tcp://` address such as `tcp://127.0.0.1:5557`.
+  The engines' publishers connect to an address of one host and bind
+  nothing there, and the servicer's relay connects too, so no event would
+  flow. SGLang 0.5.23 and later bind such an address with `"bind": true`
+  in `--kv-events-config`, and it is taken then. A `replay_endpoint` is
+  bound whatever it names: an `ipc://` path or a loopback `tcp://` address.
 - The planned warm-up does not run: it dials the servicer's own listener with
   no certificate. The launcher logs one warning, and the first use of a prompt
   length during serving compiles then.

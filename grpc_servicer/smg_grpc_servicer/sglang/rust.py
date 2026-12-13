@@ -812,6 +812,12 @@ def server_facts(server_args: Any, model_config: Any | None = None) -> dict[str,
     kv_events_endpoint, kv_events_replay_endpoint, kv_events_topic = kv_events_publisher(
         server_args
     )
+    # Under TLS the Rust servicer refuses a publisher endpoint SGLang would
+    # only connect to: it reads here whether SGLang binds the endpoint
+    # whatever it names. No key is written otherwise.
+    args_dict.pop(KV_EVENTS_PUBLISHER_BINDS_KEY, None)
+    if kv_events_publisher_binds(server_args):
+        args_dict[KV_EVENTS_PUBLISHER_BINDS_KEY] = True
     return {
         # allow_nan=False: a non-finite float would otherwise become `NaN` text,
         # which the Rust side rejects as a whole object.
@@ -835,19 +841,50 @@ def kv_events_publisher(server_args: Any) -> tuple[str, str, str]:
     replay endpoint when SGLang runs no replay socket. The Rust servicer relays
     this publisher on ``SubscribeKvEvents`` and asks the replay socket for gaps
     and for the batches published before its subscription joined."""
-    raw = EngineConfigView(server_args).server_args.kv_events_config
-    if not raw:
-        return "", "", ""
-    try:
-        config = json.loads(raw) if isinstance(raw, str) else dict(raw)
-    except (TypeError, ValueError):
-        return "", "", ""
-    if not isinstance(config, dict) or config.get("publisher", "null") != "zmq":
+    config = _zmq_kv_events_config(server_args)
+    if config is None:
         return "", "", ""
     return (
         str(config.get("endpoint") or "tcp://*:5557"),
         str(config.get("replay_endpoint") or ""),
         str(config.get("topic") or ""),
+    )
+
+
+def _zmq_kv_events_config(server_args: Any) -> dict[str, Any] | None:
+    """SGLang's ``--kv-events-config`` as a mapping, when it names the ZMQ
+    publisher; None when events are off, the publisher is another, or the
+    value does not parse."""
+    raw = EngineConfigView(server_args).server_args.kv_events_config
+    if not raw:
+        return None
+    try:
+        config = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(config, dict) or config.get("publisher", "null") != "zmq":
+        return None
+    return config
+
+
+# The ``server_args`` entry that says SGLang's publisher binds its endpoint
+# whatever it names (:func:`kv_events_publisher_binds`).
+KV_EVENTS_PUBLISHER_BINDS_KEY = "kv_events_publisher_binds"
+
+
+def kv_events_publisher_binds(server_args: Any) -> bool:
+    """Whether SGLang's ZMQ publisher binds its ``endpoint`` whatever the
+    endpoint names: ``--kv-events-config`` says ``"bind": true``, and the
+    installed SGLang reads the flag (:func:`kv_events_supports_bind`; 0.5.23
+    and later). An earlier release drops the flag, and connects to an
+    endpoint of one host, such as ``tcp://127.0.0.1:5557``. The servicer's
+    relay connects too, so no event flows. The Rust servicer refuses such an
+    endpoint under TLS, where it is the one ``tcp://`` address left."""
+    config = _zmq_kv_events_config(server_args)
+    return (
+        config is not None
+        and parse_kv_bind(config.get("bind")) is True
+        and kv_events_supports_bind()
     )
 
 

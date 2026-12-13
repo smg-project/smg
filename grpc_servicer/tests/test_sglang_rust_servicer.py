@@ -407,6 +407,38 @@ def test_server_facts_carry_the_kv_events_publisher(monkeypatch):
     assert rust.kv_events_publisher(_server_args(kv_events_config="not json")) == ("", "", "")
 
 
+@pytest.mark.parametrize(
+    ("kv_events_config", "release_reads_bind", "binds"),
+    [
+        ('{"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100", "bind": true}', True, True),
+        ({"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100", "bind": "yes"}, True, True),
+        # A release before 0.5.23 drops the flag, and connects.
+        ('{"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100", "bind": true}', False, False),
+        ('{"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100", "bind": false}', True, False),
+        ('{"publisher": "zmq", "endpoint": "tcp://127.0.0.1:6100"}', True, False),
+        ('{"publisher": "null", "bind": true}', True, False),
+        ("not json", True, False),
+        (None, True, False),
+    ],
+)
+def test_server_facts_say_when_the_publisher_binds_whatever_its_endpoint_names(
+    monkeypatch, kv_events_config, release_reads_bind, binds
+):
+    """Under TLS the Rust servicer refuses a publisher endpoint SGLang would
+    only connect to. It reads ``kv_events_publisher_binds`` in the server
+    args for that: written when ``--kv-events-config`` says ``"bind": true``
+    and the installed SGLang reads the flag, and left out otherwise."""
+    monkeypatch.setattr(rust, "pairing_protocol_from_env", lambda: "")
+    monkeypatch.setattr(rust, "kv_events_supports_bind", lambda: release_reads_bind)
+    args = _server_args(kv_events_config=kv_events_config)
+    assert rust.kv_events_publisher_binds(args) is binds
+    reported = json.loads(rust.server_facts(args)["server_args_json"])
+    if binds:
+        assert reported["kv_events_publisher_binds"] is True
+    else:
+        assert "kv_events_publisher_binds" not in reported
+
+
 def test_epd_roles_this_process_cannot_serve_are_refused_up_front(monkeypatch):
     """An encoder-only launch is refused before the server binds (SGLang's
     entrypoint runs that role on its own encoder server, never on a

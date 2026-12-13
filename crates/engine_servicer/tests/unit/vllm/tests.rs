@@ -633,7 +633,26 @@ fn a_publisher_another_host_reaches_is_refused_under_tls() {
         panic!("a servicer under TLS starts beside a publisher on every interface");
     };
     assert!(
-        reason.starts_with("kv_events_endpoint must be ipc://<path> or a loopback tcp://"),
+        reason.starts_with("kv_events_endpoint must be ipc://<path> when the servicer"),
+        "{reason}"
+    );
+}
+
+/// Under TLS a `tcp://` address of one host is refused as the publisher's:
+/// vLLM's publisher connects to it and binds nothing, so the servicer
+/// would relay no event (`OneAddress`).
+#[test]
+fn a_publisher_address_the_engine_only_connects_to_is_refused_under_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = model_info();
+    model.kv_events_endpoint = "tcp://127.0.0.1:5557".to_string();
+    let mut config = config(dir.path(), "tcp://127.0.0.1:29999", model);
+    config.servicer.tls = Some(crate::ServicerTls::with_no_files(dir.path()));
+    let Err(ServicerError::InvalidConfig(reason)) = VllmServicerServer::start(config) else {
+        panic!("a servicer under TLS starts beside a publisher that binds nothing");
+    };
+    assert!(
+        reason.contains("vLLM's publisher connects to a tcp:// address of one host"),
         "{reason}"
     );
 }
