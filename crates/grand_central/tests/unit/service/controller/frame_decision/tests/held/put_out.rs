@@ -11,25 +11,30 @@ use crate::{engine::in_process::Turned, service::proto::completed::Class};
 /// A store and the holder of its worker objects.
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
-/// [`full_at_two`] under a load limit that reopens at a quarter of its
-/// ceiling: it stands crossed while one of the two requests is out.
+/// [`full_at_two`] under a load limit that reopens at a quarter of a
+/// worker's limit: a worker that one send filled has room again where a
+/// restate reads no send of it.
 fn crossed_at_two(right: bool) -> AppliedSpec {
-    full_at_two(right, serde_json::json!(0.25))
+    full_at_two(right, serde_json::json!(25))
 }
 
 /// The `round_robin` preset as generation 1 with an admission that holds
-/// every band under zero, under one load limit of one send a worker with
-/// the reopen mark `reopen`. With `right`, a queue of its scheduler gives
+/// every band under zero. Its load limit of one send a worker reopens at
+/// `reopen` percent of its ceiling. With `right`, a scheduler queue gives
 /// the bands from -10 to -1 the right to put a placed request of a lower
 /// band out. Over two workers two requests fill the load limit.
 fn full_at_two(right: bool, reopen: serde_json::Value) -> AppliedSpec {
     let document = PolicySpec::preset("round_robin").expect("a preset of this build");
     let load_limit = serde_json::json!({
-        "used": { "sent.requests": 1 },
-        "capacity_per_worker": 1,
-        "reopen": reopen,
+        "limit": 1,
+        "metrics": [{ "name": "sent.requests" }],
+        "reopen_at_percent": reopen,
     });
-    granting(document, serde_json::json!([load_limit]), right)
+    granting(
+        document,
+        serde_json::json!({ "single": [load_limit] }),
+        right,
+    )
 }
 
 /// `document` as generation 1, whose first binding names an admission that
@@ -38,8 +43,8 @@ fn full_at_two(right: bool, reopen: serde_json::Value) -> AppliedSpec {
 /// request of a lower band out, and its second holds the bands under
 /// them. With none, its one queue holds every band under zero. Eight
 /// requests wait at the most, a second each. It is validated for a host
-/// that states bands and holds requests. The one text of these cases'
-/// admission: a pair's cases lay their document by it too.
+/// that holds requests. The one text of these cases' admission: a pair's
+/// cases lay their document by it too.
 pub(super) fn granting(
     mut document: PolicySpec,
     load_limits: serde_json::Value,
@@ -54,7 +59,7 @@ pub(super) fn granting(
                 "timeout_ms": 1000,
                 "can_preempt": true,
             },
-            { "priority": -11, "size": 8, "timeout_ms": 1000 },
+            { "priority": -11, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
         ])
     } else {
         serde_json::json!([{ "priority": -1, "size": 8, "timeout_ms": 1000 }])
@@ -71,9 +76,7 @@ pub(super) fn granting(
     let admission = serde_json::from_value(written).expect("a well-formed admission");
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     applied.expect("the document validates for a host that holds requests")
 }
@@ -100,6 +103,24 @@ fn leased_naming(bed: &Bed, id: u8, number: u32) -> Lease {
     let (store, objects) = bed;
     let mut frame = frame_of(id, None);
     frame.named_worker = Some(number);
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let now = Instant::now();
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let filed = store.deciding(|world| {
+        let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
+        let (decision, booked) = decided.expect("the engine decides");
+        issue(store, world, &taken, 1, &decision, booked)
+    });
+    filed.expect("the store files the lease").expect("a pick")
+}
+
+/// The lease of request `id` of the band `band`, filed as a deciding thread files it.
+fn leased_in(bed: &Bed, id: u8, band: i32) -> Lease {
+    let (store, objects) = bed;
+    let mut frame = frame_of(id, None);
+    frame.facts.as_mut().expect("the frame's facts").priority = band;
     let request = Checked::new(frame).expect("a frame the record holds");
     let now = Instant::now();
     let taken = taken_at(&request, GATEWAY, (now, now), None);
@@ -234,11 +255,6 @@ fn the_room_of_a_lease_put_out_goes_to_the_arrivals_ticket_over_a_crossed_load_l
     assert!(session.take_named().is_empty(), "one arrival names one");
 }
 
-/// A lease that was named and ends behind its first byte was put out by
-/// nobody: its gateway sent a byte first. The try is counted as lost,
-/// nothing is counted as put out and no room is owed. The load limit
-/// stands crossed behind that end, so the ticket waits on as any held
-/// request does.
 #[test]
 fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
     let bed = bed_of(crossed_at_two(true));
@@ -246,43 +262,45 @@ fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
     let hand = open(store, GATEWAY);
     let session = session_of(store, GATEWAY);
     let sent = two_sent(&bed, &hand);
-    let _ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
+    let ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
     assert_eq!(session.take_named(), [sent[1].id.0]);
+    let turns = session_of(store, OTHER);
 
     let ended = a_completed(sent[1].id.0, sent[1].booked);
     completed(store, &hand, &ended).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 1], "the try was lost to a first byte");
+    assert!(turns.take().is_empty(), "the end owes no turn");
     pass(store);
     assert_eq!(counted_out(store), None, "its first byte went");
-    assert!(
-        turned(store, OTHER).is_empty(),
-        "the load limit stands crossed"
-    );
+    assert_eq!(turns.take(), [ticket], "one worker has room again");
 }
 
-/// A lease that no arrival named ends as any lease does: it leaves the
-/// list, and nothing is counted of it. Of the two leases that were sent,
-/// the one heard last ends so. A request that is filed and not sent then
-/// takes its room, and an arrival names the one lease that stands listed:
-/// the first.
 #[test]
 fn a_lease_that_nobody_named_leaves_the_list_at_its_end() {
     // The load limit reopens under its ceiling, as by default.
-    let bed = bed_of(full_at_two(true, serde_json::json!(0.9)));
+    let bed = bed_of(full_at_two(true, serde_json::json!(90)));
     let store = &bed.0;
     let hand = open(store, GATEWAY);
     let session = session_of(store, GATEWAY);
-    let sent = two_sent(&bed, &hand);
-    completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
+    // Round robin comes back to its first pick's worker at its third
+    // pick. That first lease is sent last and ends, so the request that
+    // is filed behind its end lands on the worker that has room again.
+    let ends = leased(&bed, 1);
+    let stays = leased(&bed, 2);
+    send(&bed, &hand, &stays);
+    send(&bed, &hand, &ends);
+    let ended = ended_with_no_byte(&ends);
+    completed(store, &hand, &ended).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 0], "nobody named it");
     assert_eq!(counted_out(store), None);
 
     pass(store);
-    let _unsent = leased(&bed, 4);
+    let unsent = leased(&bed, 4);
+    assert_eq!(unsent.booked, ends.booked, "the worker that reopened");
     let _ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
     assert_eq!(
         session.take_named(),
-        [sent[0].id.0],
+        [stays.id.0],
         "the lease that ended stands on no list"
     );
 }
@@ -302,6 +320,46 @@ fn an_arrival_names_no_lease_whose_send_was_not_heard() {
 
     let _ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
     assert_eq!(session.take_named(), [first.id.0], "the one that was sent");
+}
+
+/// A dispatch whose index names no target of its pick is counted nowhere, and its booking ends:
+/// its lease holds nothing of the sums, and an arrival that needs room puts it out for none.
+/// The request of the band -100 is dispatched so, under each side a frame may name, and two of
+/// the band -50 fill the load limit. The arrival names the newest of those, whose end frees one
+/// send.
+#[test]
+fn an_arrival_names_no_lease_whose_dispatch_named_no_target_under_any_side() {
+    let sides = [
+        proto::Side::Single,
+        proto::Side::Prefill,
+        proto::Side::Decode,
+        proto::Side::Encode,
+    ];
+    for side in sides {
+        let bed = bed_of(crossed_at_two(true));
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+        let untaken = leased(&bed, 1);
+        let frame = proto::Dispatched {
+            target_index: 5,
+            side: side.into(),
+            ..a_dispatched(untaken.id.0)
+        };
+        lifecycle::dispatched(store, &hand, &frame, Instant::now()).expect("the frame reads");
+        let fillers = [2, 3].map(|id| {
+            let lease = leased_in(&bed, id, -50);
+            send(&bed, &hand, &lease);
+            lease
+        });
+
+        let _ticket = ticket_of(&answered(&bed, arrival(4, None), OTHER, false));
+        assert_eq!(
+            session.take_named(),
+            [fillers[1].id.0],
+            "{side:?}: the send heard last that the counts hold"
+        );
+    }
 }
 
 /// A frame that names its worker is decided on a road of its own. Under a
@@ -368,10 +426,6 @@ fn a_gateway_whose_session_took_no_list_is_told_no_lease() {
     assert!(session_of(store, GATEWAY).take_named().is_empty());
 }
 
-/// Under a document whose admission states no right nobody is named. A
-/// lease that ends cancelled with no byte sent is any request's end there:
-/// nothing is counted, no room is owed, and the ticket waits on behind the
-/// crossed load limit.
 #[test]
 fn under_a_document_that_states_no_right_nobody_is_named() {
     let bed = bed_of(crossed_at_two(false));
@@ -379,14 +433,14 @@ fn under_a_document_that_states_no_right_nobody_is_named() {
     let hand = open(store, GATEWAY);
     let session = session_of(store, GATEWAY);
     let sent = two_sent(&bed, &hand);
-    let _ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
+    let ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
     assert!(session.take_named().is_empty(), "no entry states the right");
+    let turns = session_of(store, OTHER);
 
     completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 0]);
+    assert_eq!(counted_out(store), None);
+    assert!(turns.take().is_empty(), "no turn at an unnamed lease's end");
     pass(store);
-    assert!(
-        turned(store, OTHER).is_empty(),
-        "the load limit stands crossed"
-    );
+    assert_eq!(turns.take(), [ticket], "one worker has room again");
 }

@@ -114,7 +114,12 @@ The load monitor polls each worker (every 10 seconds by the gateway's default, a
 A worker whose pushed records are fresh is not polled.
 A new snapshot is published after each poll, and for pushed records at most once in 20 ms.
 A snapshot is never changed after it is published.
-Where a worker's load call fails, the next snapshot holds no entry of it, and its last report is kept beside the entries, for `LoadSnapshot::report_or_kept` alone: where it states a running or waiting request, and no further than the first poll that finds its sample 30 seconds old (decision 12).
+
+After a failed load call, the next snapshot omits the worker's entry.
+The monitor keeps the last report separately if it shows running or waiting requests.
+It drops that report no later than the first poll that finds the sample 30 seconds old (decision 12).
+`LoadSnapshot::report_or_kept` reads the live or retained report by URL.
+Controller metrics use `LoadSnapshot::report_or_kept_for` to check that the registered worker produced it.
 
 **Who opens the stream.**
 A worker pushes on a stream that its host opens to it.

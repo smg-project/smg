@@ -43,15 +43,41 @@ fn the_same_pool_is_shed_as_saturated_under_the_bindings_word() {
     }
 }
 
-/// A hard filter listed behind the overload filter does not hide an
-/// all-vetoed pool: the one worker with a free slot is over its
-/// thresholds and the free worker has no slot, so the later filter empties
-/// the pass, and the request still goes to the usable worker. The answer
-/// is the same with the two filters listed the other way round. Where no
-/// worker has a slot, lifting the veto gains nothing and the shed names
-/// the filter that says why, also when the veto itself emptied the first
-/// pass. A binding that sheds answers at the stage that emptied its
-/// pass, as before.
+#[test]
+fn strict_capacity_names_overload_in_either_filter_order() {
+    for filters in [
+        ["healthy", "has-capacity", "not-overloaded"],
+        ["healthy", "not-overloaded", "has-capacity"],
+    ] {
+        let engine = engine_filtering(&filters, true);
+        let mut pool = [over(0, 4), over(1, 1)];
+        assert_eq!(
+            shed_of(&decide(&engine, &facts(1), &pool)),
+            (ShedReason::NoEndpoints, "has-capacity"),
+            "{filters:?}"
+        );
+        for row in &mut pool {
+            row.has_capacity = true;
+        }
+        assert_eq!(
+            shed_of(&decide(&engine, &facts(1), &pool)),
+            (ShedReason::Saturated, "not-overloaded"),
+            "{filters:?}"
+        );
+        pool[1].health.stalled = true;
+        assert_eq!(
+            shed_of(&decide(&engine, &facts(1), &pool)),
+            (ShedReason::Saturated, "not-overloaded"),
+            "{filters:?}"
+        );
+        pool[1].health.overloaded = false;
+        let live = decide(&engine, &facts(1), &pool);
+        assert_eq!(order(&live), [1], "{filters:?}");
+        assert_eq!(live.trace().lifted, LiftedVeto::Liveness);
+    }
+}
+
+/// The overload lift leaves the slot check in force in either filter order.
 #[test]
 fn a_hard_filter_behind_the_veto_does_not_hide_an_all_vetoed_pool() {
     let mut pool = [over(0, 4), over(1, 0)];
@@ -62,23 +88,22 @@ fn a_hard_filter_behind_the_veto_does_not_hide_an_all_vetoed_pool() {
     for filters in [behind, ahead] {
         let decision = decide(&engine_filtering(&filters, false), &facts(1), &pool);
         assert_eq!(order(&decision), vec![0], "{filters:?}");
-    }
-    assert_eq!(
-        shed_of(&decide(&engine_filtering(&behind, true), &facts(1), &pool)),
-        (ShedReason::NoEndpoints, "has-capacity")
-    );
-    assert_eq!(
-        shed_of(&decide(&engine_filtering(&ahead, true), &facts(1), &pool)),
-        (ShedReason::Saturated, "not-overloaded")
-    );
-    pool[0].has_capacity = false;
-    for filters in [behind, ahead] {
-        let decision = decide(&engine_filtering(&filters, false), &facts(1), &pool);
+        let decision = decide(&engine_filtering(&filters, true), &facts(1), &pool);
         assert_eq!(
             shed_of(&decision),
-            (ShedReason::NoEndpoints, "has-capacity"),
-            "{filters:?}"
+            (ShedReason::Saturated, "not-overloaded")
         );
+    }
+    pool[0].has_capacity = false;
+    for filters in [behind, ahead] {
+        for strict in [true, false] {
+            let decision = decide(&engine_filtering(&filters, strict), &facts(1), &pool);
+            assert_eq!(
+                shed_of(&decision),
+                (ShedReason::NoEndpoints, "has-capacity"),
+                "{filters:?}"
+            );
+        }
     }
     // Every worker over its thresholds and none with a slot: the veto
     // empties the first pass, the later filter empties the second, and

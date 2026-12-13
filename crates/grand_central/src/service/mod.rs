@@ -28,3 +28,15 @@ pub mod worker_follower;
 /// the older path stays readable for one release.
 #[cfg(feature = "follower")]
 pub use self::worker_follower as link_keeper;
+
+#[cfg(any(feature = "controller", feature = "follower"))]
+fn with_sources(error: &dyn std::error::Error) -> String {
+    let mut line = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        line.push_str(": ");
+        line.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    line
+}

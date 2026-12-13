@@ -1,0 +1,35 @@
+shows: An enforced budget of tokens charges a short prompt's long answer at its end, and refuses the next long prompt with 429 policy_rate_limit_exceeded, the amount tokens and a Retry-After.
+
+workers:
+  # Each answer states a prompt of 1 token and 600 output tokens.
+  - name: a
+    args: [--output-tokens, "600"]
+
+script:
+  - send: { as: short-prompt }
+  - send: { as: long-prompt, prompt_tokens: 600 }
+
+expect:
+  - answers:
+      of: short-prompt
+      status: 200
+  # rate-limit-tenants.md: a request is charged its prompt, "an estimate
+  # on HTTP", 1.3 tokens a word, and its good end "adds the answer's
+  # tokens and uses the prompt's true count". The first leaves 399 of
+  # 1000, so the second's 780 lack 381: 23 seconds of refill, less the
+  # time gone. Charged its prompt alone, the first would leave room.
+  - answers:
+      of: long-prompt
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 20, max: 23 }
+  - received: { a: 1 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: tokens, result: passed }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: tokens, result: refused, amount: tokens }
+      is: 1

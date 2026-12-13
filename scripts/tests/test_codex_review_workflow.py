@@ -1,6 +1,7 @@
 """The Codex review workflow admits writers only, keeps the keys out of reach, and posts what it ran."""
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -188,3 +189,16 @@ def test_codex_announces_itself_before_reviewing_and_reports_the_outcome(workflo
             s for s in jobs[name]["steps"] if "codex_review_post.py" in str(s.get("run", ""))
         )
         assert posting["env"]["GITHUB_TOKEN"] == "${{ steps." + mint["id"] + ".outputs.token }}"
+
+
+def test_every_job_runs_the_runner_images_python3_and_downloads_none(workflow):
+    # setup-python downloads its archive on every job here, and GitHub answers 429 under load.
+    for name, job in workflow["jobs"].items():
+        for s in job["steps"]:
+            assert not str(s.get("uses", "")).startswith("actions/setup-python@"), name
+            assert not re.search(r"(^|\s)python\s", str(s.get("run", ""))), (name, s.get("name"))
+
+
+def test_a_codex_job_that_died_before_its_context_step_still_reports_the_failure(workflow):
+    # The mode output is empty then; the announce script resolves the mode itself.
+    assert "needs.codex.outputs.mode == ''" in workflow["jobs"]["finish-status"]["if"]

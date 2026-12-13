@@ -32,13 +32,17 @@ use crate::{
 };
 
 mod apply;
+mod ends;
+mod lag;
 mod stream;
+mod sync_ends;
+mod takes;
 
 impl Lag {
     /// The age at `now` of the last frame at the head; `None` where the lag
     /// holds none.
     pub(in crate::service::controller) fn age(&self, now: Instant) -> Option<Duration> {
-        self.read(now).map(|(age, _)| age)
+        self.kept(now).map(|(age, _)| age)
     }
 
     /// Whether this replica is synced at `now`: its last frame at the head
@@ -54,6 +58,24 @@ impl Lag {
 }
 
 impl LagWriter {
+    pub(in crate::service::controller) fn follow_take(&self, take: &Take, term: u64) {
+        self.lag.turning(|takes| {
+            takes.stream = Some((take.clone(), term));
+            self.lag.clear_frame()
+        });
+    }
+
+    /// A case's lag whose frames count for every reader: the take the lease
+    /// records is the one its frames come from.
+    pub(in crate::service::controller) fn of_one_take(&self) {
+        let take = Take {
+            holder: "leader@case".to_owned(),
+            stamp: 1,
+        };
+        self.lag.takes.lock().lease = Some((take.clone(), 1));
+        self.follow_take(&take, 1);
+    }
+
     /// The lag this writer writes. The cases of a standby read the count of
     /// its asks and its turns through the standby's own writer, and their
     /// set-up reads there the word its build said.
@@ -126,6 +148,9 @@ fn batch_of(entries: &[Entry], head: u64) -> proto::ReplicationBatch {
         resync_required: false,
         snapshot: None,
         head_seq: head,
+        acquired_at_micros: 0,
+        acquired_by: String::new(),
+        acquired_term: 0,
     }
 }
 

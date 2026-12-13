@@ -87,8 +87,9 @@ struct Cut {
     /// The hash ring over the lists' workers ([`Members::ring`]): laid at
     /// its first ask, once. Behind a pointer: the cell is two words of
     /// the generation's value, which stays in memory past the
-    /// generation's fall wherever a weak hold names it.
-    ring: OnceLock<Box<MembersRing>>,
+    /// generation's fall wherever a weak hold names it. A shared pointer:
+    /// the host keeps the ring past the generation, for the next lay.
+    ring: OnceLock<Arc<MembersRing>>,
 }
 
 /// A role's place among a generation's lists and cells.
@@ -143,13 +144,22 @@ impl Members {
     /// and `state` is asked as [`Self::lent`] asks it where no list was
     /// cut yet. A generation whose requests state no place lays none. A
     /// walk names a worker by the id the lists state of it.
+    ///
+    /// The ask that lays it asks `before` for a ring the host kept of an
+    /// earlier generation: the workers both hold keep their points, and
+    /// the lay hashes the ones that joined alone ([`MembersRing::over`]).
+    /// No other ask calls `before`.
     pub(super) fn ring(
         &self,
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
-    ) -> &MembersRing {
+        before: impl FnOnce() -> Option<Arc<MembersRing>>,
+    ) -> &Arc<MembersRing> {
         let cut = || self.cut(&state(&self.members));
         let cut = self.by_role.get_or_init(cut);
-        let laid = || Box::new(MembersRing::over(cut.lists.iter().map(PublishedList::lent)));
+        let laid = || {
+            let lists = cut.lists.iter().map(PublishedList::lent);
+            Arc::new(MembersRing::over(lists, before().as_deref()))
+        };
         cut.ring.get_or_init(laid)
     }
 
