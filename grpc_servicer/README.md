@@ -1524,9 +1524,9 @@ python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000 --s
 SMG_SGLANG_SERVICER_IMPL=python python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000
 ```
 
-`python -m sglang.launch_server --help` lists the flag; `sglang serve --help`
-prints SGLang's help before it loads plugins, so the flag is missing from that
-listing but accepted. The Router cannot tell the two implementations apart: text
+`python -m smg_grpc_servicer.sglang --help` (and `python -m sglang.launch_server --help`)
+list the flag; `sglang serve --help` prints SGLang's help before it loads plugins, so the
+flag is missing from that listing but accepted. The Router cannot tell the two implementations apart: text
 generation with sampled and prompt logprobs, reasoning-token counts, LoRA ids
 and custom logit processors forwarded as the Python servicer forwards them,
 `Embed`, `FlushCache` and profiling (the scheduler's own control requests,
@@ -1651,7 +1651,9 @@ and labels are the ones every engine's Rust servicer exposes (see the vLLM
 section above); the scheduler matches string stops itself, so this servicer
 has no `smg_servicer_string_stops_total` series. A port equal to `--port` is
 refused before the scheduler starts, and the flag is refused under the Python
-servicer, which exposes no endpoint of its own.
+servicer, which exposes no endpoint of its own. `python -m smg_grpc_servicer.sglang`
+also refuses `--enable-metrics` under the Python servicer, which has no HTTP sidecar
+on this entrypoint.
 
 Under `--enable-metrics` the scheduler ranks record SGLang's scheduler series
 (running and queued requests, KV cache usage, generation throughput, queue

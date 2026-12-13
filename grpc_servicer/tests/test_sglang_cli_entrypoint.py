@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import types
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -120,6 +121,7 @@ def test_sglang_cli_main_cleans_up_process_tree_on_system_exit(monkeypatch):
 
 def test_sglang_cli_main_delegates_to_managed_epd_when_enabled(monkeypatch):
     monkeypatch.setenv("SMG_SGLANG_EPD", "1")
+    monkeypatch.delenv("SGLANG_PLUGINS", raising=False)
     calls, sentinel_args, kill_mock = _install_stubs(monkeypatch)
 
     from smg_grpc_servicer.sglang.__main__ import main
@@ -131,12 +133,88 @@ def test_sglang_cli_main_delegates_to_managed_epd_when_enabled(monkeypatch):
     kill_mock.assert_called_once_with(os.getpid(), include_parent=False)
 
 
+def test_sglang_cli_main_allows_managed_epd_when_plugin_in_allowlist(monkeypatch):
+    monkeypatch.setenv("SMG_SGLANG_EPD", "1")
+    monkeypatch.setenv("SGLANG_PLUGINS", "smg-zmq, smg-managed-epd")
+    calls, sentinel_args, kill_mock = _install_stubs(monkeypatch)
+
+    from smg_grpc_servicer.sglang.__main__ import main
+
+    main(["--model-path", "test-model", "--disaggregation-mode", "prefill"])
+
+    assert ("epd_run_server", sentinel_args) in calls
+    assert not any(call[0] == "serve_grpc" for call in calls)
+    kill_mock.assert_called_once_with(os.getpid(), include_parent=False)
+
+
+def test_sglang_cli_main_rejects_managed_epd_when_plugin_excluded(monkeypatch):
+    monkeypatch.setenv("SMG_SGLANG_EPD", "1")
+    monkeypatch.setenv("SGLANG_PLUGINS", "smg-zmq")
+    calls, _, kill_mock = _install_stubs(monkeypatch)
+
+    from smg_grpc_servicer.sglang.__main__ import main
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--model-path", "test-model", "--disaggregation-mode", "prefill"])
+
+    assert exc_info.value.code == 2
+    assert not any(call[0] == "epd_run_server" for call in calls)
+    assert not any(call[0] == "serve_grpc" for call in calls)
+    kill_mock.assert_called_once_with(os.getpid(), include_parent=False)
+
+
+def test_sglang_cli_main_exits_2_on_managed_epd_servicer_config_error(monkeypatch):
+    from smg_grpc_servicer.rust_lifecycle import ServicerConfigError
+
+    monkeypatch.setenv("SMG_SGLANG_EPD", "1")
+    monkeypatch.delenv("SGLANG_PLUGINS", raising=False)
+
+    def bad_epd_run_server(_args):
+        raise ServicerConfigError("invalid SMG_SGLANG_SERVICER_IMPL")
+
+    _, _, kill_mock = _install_stubs(monkeypatch, epd_run_server=bad_epd_run_server)
+
+    from smg_grpc_servicer.sglang.__main__ import main
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--model-path", "test-model", "--disaggregation-mode", "prefill"])
+
+    assert exc_info.value.code == 2
+    kill_mock.assert_called_once_with(os.getpid(), include_parent=False)
+
+
+def test_sglang_cli_main_defaults_tokenizer_path_to_model_path(monkeypatch):
+    monkeypatch.delenv("SMG_SGLANG_EPD", raising=False)
+    args = types.SimpleNamespace(
+        model_path="Qwen/Qwen3-0.6B", tokenizer_path=None, enable_metrics=False
+    )
+    _install_stubs(monkeypatch, server_args=args)
+
+    from smg_grpc_servicer.sglang.__main__ import main
+
+    main(["--model-path", "Qwen/Qwen3-0.6B"])
+
+    assert args.tokenizer_path == "Qwen/Qwen3-0.6B"
+
+
+def test_sglang_cli_main_preserves_explicit_tokenizer_path(monkeypatch):
+    monkeypatch.delenv("SMG_SGLANG_EPD", raising=False)
+    args = types.SimpleNamespace(
+        model_path="Qwen/Qwen3-0.6B", tokenizer_path="custom/tokenizer", enable_metrics=False
+    )
+    _install_stubs(monkeypatch, server_args=args)
+
+    from smg_grpc_servicer.sglang.__main__ import main
+
+    main(["--model-path", "Qwen/Qwen3-0.6B", "--tokenizer-path", "custom/tokenizer"])
+
+    assert args.tokenizer_path == "custom/tokenizer"
+
+
 def test_sglang_cli_main_rejects_python_servicer_with_enable_metrics(monkeypatch):
     monkeypatch.delenv("SMG_SGLANG_EPD", raising=False)
     args = types.SimpleNamespace(enable_metrics=True)
-    calls, _, kill_mock = _install_stubs(
-        monkeypatch, server_args=args, servicer_impl="python"
-    )
+    calls, _, kill_mock = _install_stubs(monkeypatch, server_args=args, servicer_impl="python")
 
     from smg_grpc_servicer.sglang.__main__ import main
 
@@ -150,11 +228,17 @@ def test_sglang_cli_main_rejects_python_servicer_with_enable_metrics(monkeypatch
 
 def test_sglang_cli_help_lists_smg_plugin_flags_when_sglang_installed():
     pytest.importorskip("sglang")
+    env = dict(os.environ)
+    root = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (root, env.get("SMG_GRPC_PROTO_PATH", ""), env.get("PYTHONPATH", "")) if p
+    )
     result = subprocess.run(
         [sys.executable, "-m", "smg_grpc_servicer.sglang", "--help"],
         capture_output=True,
         text=True,
         check=False,
+        env=env,
     )
     assert result.returncode == 0, result.stderr
     for flag in ("--servicer-impl", "--metrics-port", "--metrics-host"):
