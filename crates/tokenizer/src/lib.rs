@@ -35,8 +35,6 @@ mod tekken;
 pub mod tiktoken;
 
 #[cfg(test)]
-mod stream_oracle;
-#[cfg(test)]
 mod tests;
 
 // Re-export types used outside this module

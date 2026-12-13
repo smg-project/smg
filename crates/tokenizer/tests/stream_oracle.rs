@@ -20,14 +20,18 @@
 //! text (a) accepts. Both references are computed from the `tokenizers`
 //! decode alone, never from this crate.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "a test over generated inputs, which stops on a broken one"
+)]
+
 use std::sync::Arc;
 
-use tokenizers::{Decoder as _, DecoderWrapper};
-
-use crate::{
+use llm_tokenizer::{
     stream::DecodeStream, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
     TokenizerTrait,
 };
+use tokenizers::{Decoder as _, DecoderWrapper};
 
 /// Pending bytes from which a run is lost (the streams' own threshold).
 const LOST_RUN: usize = 4;
@@ -677,9 +681,13 @@ fn steps_unguarded(
         }
         Path::Sequence => {
             let mut sequence = if seed == 0 {
-                crate::Sequence::new_with_options(tokenizer.clone(), skip)
+                llm_tokenizer::Sequence::new_with_options(tokenizer.clone(), skip)
             } else {
-                crate::Sequence::with_tokens_and_options(tokenizer.clone(), prompt.to_vec(), skip)
+                llm_tokenizer::Sequence::with_tokens_and_options(
+                    tokenizer.clone(),
+                    prompt.to_vec(),
+                    skip,
+                )
             };
             let mut steps: Vec<String> = generated
                 .iter()
@@ -953,18 +961,18 @@ fn stated_limit(
         return true;
     }
     // A lost run streams a replacement character for a trailing byte the
-    // end would cut (as on main): the text is the streamed reading with the
+    // end would cut (the end's cut does not apply to a lost run): the text is the streamed reading with the
     // cut bytes kept.
     if lost_run_streams_cut_bytes(native, ids, seed, skip, &fault.steps.concat()) {
         return true;
     }
     // A stage ahead other than the marker: the steps, and a seed, read the
-    // byte table by content as on main; only a stream's end reads the bytes
+    // byte table by content; only a stream's end reads the bytes
     // through the decoder.
     if class.starts_with("Replace ahead") {
         return true;
     }
-    // A seed whose decode ends in U+FFFD takes main's seed handling.
+    // A seed whose decode ends in U+FFFD keeps its run as decode context and its text as the prefix.
     if seed > 0
         && native
             .decode(&ids[..seed], skip)
@@ -972,27 +980,8 @@ fn stated_limit(
     {
         return true;
     }
-    // A seed whose trailing byte run follows (or ends in) an id with no
-    // token takes main's seed handling.
-    if seed > 0 {
-        let seed_ids = &ids[..seed];
-        let is_byte = |id: u32| {
-            native
-                .id_to_token(id)
-                .as_deref()
-                .and_then(byte_of)
-                .is_some()
-        };
-        let start = seed_ids
-            .iter()
-            .rposition(|&id| !is_byte(id))
-            .map_or(0, |index| index + 1);
-        if start > 0 && native.id_to_token(seed_ids[start - 1]).is_none() {
-            return true;
-        }
-    }
     // A lost run that takes in a character the seed's end cut short
-    // streams its bytes too, as on main.
+    // streams its bytes too.
     if seed > 0 {
         let text = fault.steps.concat();
         let seed_tokens: Vec<String> = ids[..seed]
@@ -1015,7 +1004,7 @@ fn stated_limit(
             return true;
         }
     }
-    // A seed on a chain that is not modeled takes main's seed handling.
+    // A seed on a chain that is not modeled keeps its run as decode context and its text as the prefix.
     if seed > 0 && !class.starts_with("bare") && class != "ahead modeled, behind modeled" {
         return true;
     }
@@ -1141,8 +1130,9 @@ fn failure_table(files: usize, sequences: usize) -> Vec<String> {
     for _ in 0..files {
         let case = generate(&mut rng);
         let native = case.native();
-        let tokenizer: Arc<dyn TokenizerTrait> =
-            Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+        let tokenizer: Arc<dyn TokenizerTrait> = Arc::new(
+            llm_tokenizer::HuggingFaceTokenizer::from_tokenizer(native.clone()),
+        );
         let modeled = matches!(
             case.chain_class().as_str(),
             "bare ByteFallback" | "ahead modeled, behind modeled"

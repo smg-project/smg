@@ -4206,8 +4206,8 @@ fn seeded_text(
     text
 }
 
-/// The chain llama-2 and gemma use, `[Replace(▁ -> " "), ByteFallback,
-/// Fuse, Strip(" ", 1, 0)]`: in `x <0x20> <0x97> x` the space streams once
+/// The chain llama-2 and gemma use (the marker `Replace`, `ByteFallback`,
+/// `Fuse` and a trailing `Strip`): in `x <0x20> <0x97> x` the space streams once
 /// it completes, the window then holds `<0x20>` alone, whose text the
 /// trailing `Strip` empties, and `<0x97>` makes the run invalid. The space
 /// already sent stays and the invalid byte is one `\u{FFFD}`: the
@@ -4259,15 +4259,15 @@ fn a_decode_stream_ending_on_an_id_with_no_token_keeps_its_last_byte() {
 
 /// Decoders with a `Strip("x", 0, 1)`, which the `tokenizers` crate panics
 /// on for an empty token, and a `Fuse` that turns an empty list into one
-/// empty token. Behind `[[Fuse, ByteFallback], Strip("x", 0, 1),
-/// ByteFallback]`, a sequence seeded with `<0x80>` and given `<0x80>`
-/// renders a window of no ids, which runs no stage (decoding it would panic
-/// in that `Strip`). Behind `[Fuse, Strip("x", 0, 1),
-/// ByteFallback]`, `ok <0Xa9>` streams as the decode gives it through the
+/// empty token. Behind a nested sequence of `Fuse` and `ByteFallback`, then
+/// that `Strip` and `ByteFallback`, a sequence seeded with `<0x80>` and
+/// given `<0x80>` renders a window of no ids, which runs no stage (decoding
+/// it would panic in that `Strip`). Behind `Fuse`, that `Strip` and
+/// `ByteFallback`, `ok <0Xa9>` streams as the decode gives it through the
 /// stop-sequence decoder and an unseeded `Sequence`, and so does a stream
-/// with skipped special tokens and ids with no token behind
-/// `[Replace(▁ -> " "), Replace(q -> Q), ByteFallback, Fuse, Strip("x", 0,
-/// 1), Strip(" ", 1, 0)]`.
+/// of skipped special tokens and ids with no token behind a chain of two
+/// `Replace` stages, `ByteFallback`, `Fuse`, that `Strip` and a trailing
+/// `Strip(" ", 1, 0)`.
 #[test]
 fn no_decoder_stage_runs_on_a_list_the_decode_does_not_build() {
     let vocab = serde_json::json!({"[UNK]": 0, "ok": 1, "<0Xa9>": 2, "<s>": 3});
@@ -4427,8 +4427,8 @@ fn a_seed_s_completed_run_is_not_rewritten_by_a_later_byte() {
 }
 
 /// Seeded sequences whose seed's decode ends in U+FFFD (a trailing byte run
-/// the decode renders as replacement characters) keep main's handling: the
-/// seed's run stays decode context, and what follows streams from the
+/// the decode renders as replacement characters) keep that run as decode
+/// context and its text as the prefix, and what follows streams from the
 /// whole decode. On `[Replace(▁ -> " "), ByteFallback]` a seed of `😀` and
 /// `<0xEF> <0xBF>`, then `<0xBD>`, generates `😀\u{FFFD}`; on the piece
 /// chain a seed of `€` and `<0xE2> <0x82>`, then `<0xAC>`, generates `€€`;
@@ -4474,12 +4474,13 @@ fn a_seed_whose_decode_ends_in_a_replacement_character_keeps_its_run() {
     }
 }
 
-/// `[Strip(" ", 1, 0), ByteFallback, Replace(x -> <0xC3>), Strip("x", 0,
-/// 1)]` under `Lowercase`, with `<0X9F>` added normalized (spelled `<0x9f>`,
-/// a byte the decoder reads that the table by content does not): a seed of
-/// eight bytes whose decode is eight U+FFFD, then `<0x98>`, generates one
-/// `\u{FFFD}`, kept and skipped. The seed keeps main's handling rather than
-/// a tail read through the decoder.
+/// A chain of a leading `Strip(" ", 1, 0)`, `ByteFallback`, a `Replace` and a
+/// `Strip("x", 0, 1)` under `Lowercase`, with `<0X9F>` added normalized
+/// (spelled `<0x9f>`, a byte the decoder reads that the table by content
+/// does not): a seed of eight bytes whose decode is eight U+FFFD, then
+/// `<0x98>`, generates one `\u{FFFD}`, kept and skipped. The seed's run
+/// stays decode context, its text the prefix: no tail read through the
+/// decoder is kept, as the run ahead of it is not valid.
 #[test]
 fn a_seed_read_through_the_decoder_keeps_main_s_handling_when_it_ends_in_fffd() {
     let b = |value: u8| u32::from(value) + 2;
@@ -4564,5 +4565,77 @@ fn a_seed_and_its_end_read_a_cut_short_character_the_same_way() {
                 "{seed:?} skip={skip}"
             );
         }
+    }
+}
+
+/// A decoder whose first stage is a nested sequence (`ByteFallback`, then
+/// the marker `Replace`), then `ByteFallback` and a `Replace`: no byte can
+/// be read through the stages ahead of the top-level `ByteFallback`, which
+/// decode tokens. A sequence seeded with `<0xE2>` and given a skipped
+/// special `<0xAC>` generates nothing: the seed's decode is the whole
+/// decode, and a reading through those stages would send `\u{FFFD}`.
+#[test]
+fn bytes_are_not_read_through_a_stage_ahead_that_decodes_tokens() {
+    let native = word_level_file(
+        serde_json::json!({"[UNK]": 0, "<0xAC>": 14, "<0xE2>": 15}),
+        serde_json::json!([{
+            "id": 14, "content": "<0xAC>", "special": true, "single_word": false,
+            "lstrip": false, "rstrip": false, "normalized": true
+        }]),
+        serde_json::json!({"type": "Sequence", "decoders": [
+            {"type": "Sequence", "decoders": [
+                {"type": "ByteFallback"},
+                {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "}
+            ]},
+            {"type": "ByteFallback"},
+            {"type": "Replace", "pattern": {"String": "x"}, "content": "<0xC3>"}
+        ]}),
+    );
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+    assert_eq!(
+        native.decode(&[15, 14], true).unwrap(),
+        native.decode(&[15], true).unwrap()
+    );
+    assert_eq!(seeded_text(&tokenizer, &[15], &[14], true), "");
+}
+
+/// `[Replace(q -> Q), ByteFallback]` under `Lowercase`, with `<0XE6>` added
+/// normalized (spelled `<0xe6>`: a byte the decoder reads, which the table
+/// by content does not hold). A `DecodeStream` with the prompt `<0xE2>`,
+/// then an id with no token, `<0x82>`, `<0xAC>` and `<0XE6>`: its end holds
+/// the generated ids alone, which start with the id with no token, across
+/// which the decode joins them to the prompt's byte. The end reads them by
+/// the table, as the steps did (no cut, `\u{FFFD}` three times), not
+/// through the decoder, kept and skipped.
+#[test]
+fn a_stream_end_that_starts_with_an_id_with_no_token_reads_by_the_table() {
+    let definition = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [{
+            "id": 4, "content": "<0XE6>", "special": false, "single_word": false,
+            "lstrip": false, "rstrip": false, "normalized": true
+        }],
+        "normalizer": {"type": "Lowercase"},
+        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {
+            "[UNK]": 0, "<0xE2>": 1, "<0x82>": 2, "<0xAC>": 3, "<0XE6>": 4
+        }},
+        "decoder": {"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "q"}, "content": "Q"},
+            {"type": "ByteFallback"}
+        ]}
+    });
+    let native =
+        tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
+    for skip in [false, true] {
+        let mut stream = crate::stream::DecodeStream::new(tokenizer.clone(), &[1], skip);
+        let mut text: String = [9, 2, 3, 4]
+            .iter()
+            .map(|&id| stream.step(id).unwrap().unwrap_or_default())
+            .collect();
+        text.push_str(&stream.flush().unwrap().unwrap_or_default());
+        assert_eq!(text, "\u{FFFD}\u{FFFD}\u{FFFD}", "skip={skip}");
     }
 }
