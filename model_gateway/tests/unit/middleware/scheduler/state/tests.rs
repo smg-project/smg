@@ -1,10 +1,7 @@
 use std::{collections::HashMap, time::Instant};
 
 use smg_auth::RequestId;
-use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec},
-    tracking::Stated,
-};
+use smg_grand_central::document::PolicySpec;
 use tempfile::NamedTempFile;
 use tokio::time::{sleep, Duration};
 
@@ -12,9 +9,8 @@ use super::*;
 use crate::{
     app_context::AppContextBuilder,
     observability::logging::test_support::{every_line, EveryLine},
-    policies::PolicyRegistry,
-    routers::{common::place_request::callers::asking, grpc::backend_client::BasicWorkerBuilder},
-    tenant::{RouteRequestMeta, TenantKey},
+    routers::grpc::backend_client::BasicWorkerBuilder,
+    tenant::TenantKey,
 };
 
 #[tokio::test]
@@ -138,19 +134,6 @@ fn assert_one_warning(logs: &EveryLine, file: &NamedTempFile) {
     });
 }
 
-fn assert_caps(config: &RouterConfig, spec: &AppliedSpec, caps: &[(&str, Class)]) {
-    let registry = PolicyRegistry::of_config(config);
-    let callers = registry.callers();
-    callers.read_spec(spec);
-    let headers = asking("system");
-    for &(key, class) in caps {
-        let meta = RouteRequestMeta::new(TenantKey::new(key));
-        let stated = callers.states(Stated::nothing(), Some(&headers), Some(&meta));
-        let expected = Stated::nothing().of_caller(0, class.band());
-        assert_eq!(stated, expected, "{key}");
-    }
-}
-
 #[test]
 fn startup_rejects_unreachable_tenant_policies() {
     let (mut config, file) = scheduler_config(MIXED_POLICIES);
@@ -159,12 +142,10 @@ fn startup_rejects_unreachable_tenant_policies() {
     assert_invalid_keys(&refused.to_string(), &file);
 
     config.priority_scheduler_enabled = false;
-    config.policy_spec = Some(band_spec());
-    let refusal = AppContextBuilder::spec_checked(&config, None)
-        .map(drop)
-        .expect_err("the spec needs the scheduler's classes");
-    assert!(refusal.contains("bindings[0].match.priority"), "{refusal}");
-    assert_invalid_keys(&refusal, &file);
+    let refused = config
+        .policy_document_or_unread()
+        .expect_err("invalid keys");
+    assert_invalid_keys(&refused.to_string(), &file);
 
     std::fs::write(
         file.path(),
@@ -173,26 +154,54 @@ fn startup_rejects_unreachable_tenant_policies() {
     .expect("write valid settings");
     let logs = every_line();
     config.tenant_resolution.trust_tenant_header = true;
-    let (checked, _) = AppContextBuilder::spec_checked(&config, None).expect("trusted header");
-    let (_, spec) = checked.expect("the spec can read the classes");
-    assert_caps(&config, &spec, &[("header:acme", Class::Interactive)]);
+    let (checked, _, _) = AppContextBuilder::spec_checked(&config, None).expect("trusted header");
+    let (document, _) = checked.expect("the spec built from flags");
+    assert_eq!(document.tenants["header:acme"].max_priority, Some(100));
     assert!(!logs.contain("tenant_policies"));
 }
 
 #[test]
-fn grand_central_keeps_valid_tenant_policies_for_later_specs() {
+fn a_supplied_priority_match_needs_no_scheduler_settings() {
+    let (mut config, file) = scheduler_config(MIXED_POLICIES);
+    config.policy_spec = Some(band_spec());
+    let logs = every_line();
+    let (checked, _, _) = AppContextBuilder::spec_checked(&config, None).expect("the spec passes");
+    let (document, _) = checked.expect("the supplied spec");
+    assert!(document.tenants.is_empty());
+    assert!(!logs.contain("tenant_policies"));
+
+    config.priority_scheduler_enabled = true;
+    let refused = config
+        .validate()
+        .expect_err("the scheduler needs valid keys");
+    assert_invalid_keys(&refused.to_string(), &file);
+}
+
+#[test]
+fn a_supplied_spec_still_rejects_unreachable_tenant_keys() {
+    let (mut config, _file) = scheduler_config(MIXED_POLICIES);
+    for key in ["acme", "auth:", "header:acme", "ip:0:0:0:0:0:0:0:1"] {
+        let mut spec = band_spec();
+        spec.tenants.entry(key.to_owned()).or_default().max_priority = Some(100);
+        config.policy_spec = Some(spec);
+        let refused = AppContextBuilder::spec_checked(&config, None)
+            .map(drop)
+            .expect_err("the named tenant cannot hold this key");
+        assert!(refused.contains(&format!("tenants = {key}")), "{refused}");
+    }
+}
+
+#[test]
+fn a_spec_built_from_flags_keeps_valid_tenant_policies_and_the_default() {
     let (config, file) = scheduler_config(MIXED_POLICIES);
     let logs = every_line();
     config.validate().expect("the scheduler is off");
-    let (checked, _) =
-        AppContextBuilder::spec_checked(&config, None).expect("no priority match at startup");
-    assert!(checked.is_some());
-    let spec = config
-        .hosted_policy(&band_spec(), &config.stage_table(None))
-        .expect("a valid spec");
-    assert_caps(&config, &spec, EXPECTED_CAPS);
+    let (checked, _, _) = AppContextBuilder::spec_checked(&config, None).expect("the start");
+    let (document, _) = checked.expect("the spec built from flags");
+    assert_eq!(document.tenants.len(), 2);
+    assert_eq!(document.tenants["auth:acme"].max_priority, Some(100));
+    assert_eq!(document.tenants["*"].max_priority, Some(-100));
     assert_one_warning(&logs, &file);
-    assert!(!logs.contain("the gateway states band 0 before the spec applies tenant caps"));
 }
 
 #[tokio::test]
@@ -223,12 +232,9 @@ fn class_errors_take_precedence_over_skipped_tenant_policies() {
         );
         let (config, _file) = scheduler_config(&yaml);
         let logs = every_line();
-        let _registry = PolicyRegistry::of_config(&config);
+        let caps = config.scheduler_caps();
+        assert_eq!(caps.is_some(), timeout > 0);
         assert_eq!(logs.contain("queue_timeout_secs must be > 0"), timeout == 0);
-        assert_eq!(
-            logs.contain("the gateway states band 0 before the spec applies tenant caps"),
-            timeout == 0
-        );
         assert_eq!(logs.contain("tenant_policies"), timeout > 0);
     }
 }

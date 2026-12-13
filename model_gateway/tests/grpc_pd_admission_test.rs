@@ -1,30 +1,26 @@
-//! End-to-end check of the PD admission gate against a mock prefill/decode
-//! pair, on the running window the decode worker reports.
-//!
-//! The gate claims a room in the decode engine's running window before a
-//! dispatch goes out, and abstains for a worker that reports none. The decode
-//! worker here carries the `max_num_seqs` label a vLLM servicer's
-//! `GetServerInfo` flattens into (as TokenSpeed's and SGLang's already did),
-//! set to a window of one, and the admission wait is zero: a request arriving
-//! while another still holds the room is shed with the overload 503, where
-//! the same pair without the label admits both.
+//! PD admission against mock gRPC workers. Discovery reports the decode
+//! window through `max_num_seqs`. A missing label leaves admission to the engine.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use common::{
     grpc_harness::{
-        build_grpc_router, grpc_router_config, grpc_worker, serve_canned_worker, Canned,
+        build_grpc_router, grpc_router_config, grpc_worker, health_checks_off, serve_canned_worker,
+        serve_mock_worker_with, Canned,
     },
     test_app::read_body,
 };
+use http::{header::RETRY_AFTER, StatusCode};
+use mock_worker::config::{Config, SchedulerWire};
 use openai_protocol::{completion::CompletionRequest, model_card::ModelCard};
+use serde::Serialize;
 use smg::{
     middleware::TenantRequestMeta,
-    routers::{common::pd_admission, RouterTrait},
+    routers::{common::pd_admission, grpc::backend_client::BasicWorkerBuilder, RouterTrait},
     tenant::TenantKey,
 };
 use smg_test_harness as common;
-use smg_worker::identity::basic::{RuntimeType, WorkerType};
+use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
 
 const MODEL: &str = "pd-admission-test-model";
 /// How long the canned mock holds each request before answering, so that a
@@ -33,79 +29,81 @@ const HOLD: Duration = Duration::from_secs(2);
 /// Head start the first request gets before the second is sent.
 const HEAD_START: Duration = Duration::from_millis(200);
 
-/// The canned mock worker: it holds each request for `HOLD`.
-async fn start_mock_grpc_worker() -> u16 {
-    serve_canned_worker(Canned {
-        model: MODEL,
-        gen_delay: HOLD,
-        output_tokens: 3,
-    })
-    .await
-}
-
-/// A PD gRPC router over one mock prefill and one mock decode worker, the
-/// decode carrying `decode_labels` as discovery would have set them, with a
-/// zero admission wait so a full window sheds at once.
-async fn build_pd_router(
-    prefill_port: u16,
-    decode_port: u16,
-    decode_labels: HashMap<String, String>,
-) -> Box<dyn RouterTrait> {
-    // The test context skips the start-up path that latches the config's
-    // wait, so latch it here: a full window answers at once.
+async fn pd_router(workers: Vec<Arc<dyn Worker>>) -> Box<dyn RouterTrait> {
+    // The test context skips the startup path that sets the admission wait.
     pd_admission::set_pd_admission_wait_secs(0);
     let config = grpc_router_config()
         .prefill_decode_mode(vec![], vec![])
-        .random_policy()
+        .round_robin_policy()
         .pd_admission_wait_secs(0)
         .build_unchecked();
+    build_grpc_router(config, MODEL, workers).await
+}
+
+async fn tokenspeed_router(
+    decode_windows: &[Option<u16>],
+    gen_delay: Duration,
+    other_workers: impl IntoIterator<Item = Arc<dyn Worker>>,
+) -> (Box<dyn RouterTrait>, Vec<Arc<dyn Worker>>) {
+    let start_worker = || {
+        serve_canned_worker(Canned {
+            model: MODEL,
+            gen_delay,
+            output_tokens: 3,
+        })
+    };
     let prefill = grpc_worker(
-        prefill_port,
+        start_worker().await,
         WorkerType::Prefill,
         RuntimeType::TokenSpeed,
         ModelCard::new(MODEL),
     );
-    let decode = grpc_worker(
-        decode_port,
-        WorkerType::Decode,
-        RuntimeType::TokenSpeed,
-        ModelCard::new(MODEL),
-    )
-    .labels(decode_labels);
-    build_grpc_router(
-        config,
-        MODEL,
-        vec![Arc::new(prefill.build()), Arc::new(decode.build())],
-    )
-    .await
+    let mut decodes: Vec<Arc<dyn Worker>> = Vec::new();
+    for &window in decode_windows {
+        let mut decode = grpc_worker(
+            start_worker().await,
+            WorkerType::Decode,
+            RuntimeType::TokenSpeed,
+            ModelCard::new(MODEL),
+        );
+        if let Some(window) = window {
+            decode = decode.label("max_num_seqs", window.to_string());
+        }
+        decodes.push(Arc::new(decode.build()));
+    }
+    let mut workers: Vec<Arc<dyn Worker>> = vec![Arc::new(prefill.build())];
+    workers.extend(decodes.iter().cloned());
+    workers.extend(other_workers);
+    (pd_router(workers).await, decodes)
 }
 
 #[expect(
-    clippy::unwrap_used,
-    reason = "test helper - panicking on failure is intentional"
+    clippy::expect_used,
+    reason = "the completion fixture must be a valid request"
 )]
-fn completion_request() -> CompletionRequest {
+fn completion_request(prompt: impl Serialize, n: u32) -> CompletionRequest {
     serde_json::from_value(serde_json::json!({
         "model": MODEL,
-        "prompt": "Hello world",
+        "prompt": prompt,
+        "n": n,
         "max_tokens": 8,
     }))
-    .unwrap()
+    .expect("valid completion request")
 }
 
 fn tenant() -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new("pd-admission-test-tenant"))
 }
 
-/// Two requests that overlap on the pair: the status of each, in the order
-/// they were sent.
-async fn two_overlapping_requests(router: &dyn RouterTrait) -> [(http::StatusCode, String); 2] {
+/// Results in send order, even if the second request finishes first.
+async fn two_overlapping_requests(router: &dyn RouterTrait) -> [(StatusCode, String); 2] {
     let tenant = tenant();
-    let first = router.route_completion(None, &tenant, completion_request(), MODEL);
+    let request = || completion_request("Hello world", 1);
+    let first = router.route_completion(None, &tenant, request(), MODEL);
     let second = async {
         tokio::time::sleep(HEAD_START).await;
         router
-            .route_completion(None, &tenant, completion_request(), MODEL)
+            .route_completion(None, &tenant, request(), MODEL)
             .await
     };
     let (first, second) = tokio::join!(first, second);
@@ -117,23 +115,15 @@ async fn two_overlapping_requests(router: &dyn RouterTrait) -> [(http::StatusCod
     [out.swap_remove(0), out.swap_remove(0)]
 }
 
-/// A decode worker reporting a window of one admits one request at a time:
-/// the second, arriving while the first holds the room, is shed with the
-/// overload 503 rather than posted to the engines, and the room is free
-/// again once the first completes.
+/// The first request releases the only room when it completes.
 #[tokio::test]
 async fn a_reported_window_of_one_sheds_the_overlapping_request() {
-    let (prefill, decode) = (
-        start_mock_grpc_worker().await,
-        start_mock_grpc_worker().await,
-    );
-    let labels = HashMap::from([("max_num_seqs".to_string(), "1".to_string())]);
-    let router = build_pd_router(prefill, decode, labels).await;
+    let (router, _) = tokenspeed_router(&[Some(1)], HOLD, []).await;
 
     let outcomes = two_overlapping_requests(router.as_ref()).await;
     let shed: Vec<_> = outcomes
         .iter()
-        .filter(|(status, _)| *status == http::StatusCode::SERVICE_UNAVAILABLE)
+        .filter(|(status, _)| *status == StatusCode::SERVICE_UNAVAILABLE)
         .collect();
     assert_eq!(shed.len(), 1, "exactly one request is shed: {outcomes:?}");
     assert!(
@@ -142,32 +132,343 @@ async fn a_reported_window_of_one_sheds_the_overlapping_request() {
         shed[0].1
     );
     assert!(
-        outcomes
-            .iter()
-            .any(|(status, _)| *status == http::StatusCode::OK),
+        outcomes.iter().any(|(status, _)| *status == StatusCode::OK),
         "the request that holds the room completes: {outcomes:?}"
     );
 
+    let request = completion_request("Hello world", 1);
     let response = router
-        .route_completion(None, &tenant(), completion_request(), MODEL)
+        .route_completion(None, &tenant(), request, MODEL)
         .await;
     let status = response.status();
     let body = read_body(response).await;
-    assert_eq!(status, http::StatusCode::OK, "the room is released: {body}");
+    assert_eq!(status, StatusCode::OK, "the room is released: {body}");
 }
 
-/// A decode worker that reports no window is not gated: both overlapping
-/// requests go to the engines, as dispatch always did.
+/// Without a reported window the engine owns admission.
 #[tokio::test]
 async fn an_unreported_window_admits_overlapping_requests() {
-    let (prefill, decode) = (
-        start_mock_grpc_worker().await,
-        start_mock_grpc_worker().await,
-    );
-    let router = build_pd_router(prefill, decode, HashMap::new()).await;
+    let (router, _) = tokenspeed_router(&[None], HOLD, []).await;
 
     let outcomes = two_overlapping_requests(router.as_ref()).await;
     for (status, body) in &outcomes {
-        assert_eq!(*status, http::StatusCode::OK, "{body}");
+        assert_eq!(*status, StatusCode::OK, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_batch_that_fits_both_windows_keeps_both_decodes_in_rotation() {
+    let (router, decodes) = tokenspeed_router(&[Some(4), Some(8)], Duration::ZERO, []).await;
+    for (prompts, n) in [(1, 1), (4, 1), (2, 2)] {
+        let mut routed = Vec::new();
+        for _ in 0..2 {
+            let request = completion_request(vec!["Hello"; prompts], n);
+            let response = router
+                .route_completion(None, &tenant(), request, MODEL)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            routed.push(response.headers()["x-smg-routed-worker-id"].clone());
+            read_body(response).await;
+        }
+        for decode in &decodes {
+            assert!(
+                routed.iter().any(|id| id == decode.redacted_url()),
+                "{prompts} prompts, n={n}: {routed:?}"
+            );
+        }
+    }
+}
+
+async fn assert_admission(
+    router: &dyn RouterTrait,
+    request: CompletionRequest,
+    expected: StatusCode,
+    rooms: usize,
+    reported_window: u16,
+    case: &str,
+) {
+    let response = router
+        .route_completion(None, &tenant(), request, MODEL)
+        .await;
+    let status = response.status();
+    let retry = response.headers().get(RETRY_AFTER).cloned();
+    let body = read_body(response).await;
+    assert_eq!(status, expected, "{case}, expected {rooms} rooms: {body}");
+    if expected == StatusCode::SERVICE_UNAVAILABLE {
+        assert!(
+            retry
+                .as_ref()
+                .and_then(|hint| hint.to_str().ok())
+                .and_then(|secs| secs.parse::<u64>().ok())
+                .is_some_and(|secs| secs > 0),
+            "{case}, Retry-After {retry:?}: {body}"
+        );
+        assert!(
+            body.contains("worker_overload_protection_shed")
+                && body.contains(&format!("admit {rooms} request(s)"))
+                && body.contains(&format!("running window of {reported_window}")),
+            "{case}: {body}"
+        );
+    } else {
+        assert!(retry.is_none(), "{case}, Retry-After {retry:?}: {body}");
+    }
+    if expected == StatusCode::BAD_REQUEST {
+        assert!(
+            body.contains("pd_request_wider_than_decode_window")
+                && body.contains(&format!("needs {rooms} concurrent requests"))
+                && body.contains(&format!("at most {reported_window} concurrent requests")),
+            "{case}: {body}"
+        );
+    }
+}
+
+async fn grpc_pair(runtime: RuntimeType, window: Option<u16>) -> [Arc<dyn Worker>; 2] {
+    let wire = match runtime {
+        RuntimeType::Sglang => SchedulerWire::Sglang,
+        RuntimeType::Vllm => SchedulerWire::Vllm,
+        _ => SchedulerWire::TokenSpeed,
+    };
+    let engine = || {
+        serve_mock_worker_with(move |port| Config {
+            grpc_base_port: port,
+            grpc_count: 1,
+            grpc_wire: wire,
+            model_id: MODEL.to_string(),
+            tokenizer_path: MODEL.to_string(),
+            ..Config::default()
+        })
+    };
+    let worker = |port, role| grpc_worker(port, role, runtime, ModelCard::new(MODEL));
+    let prefill = worker(engine().await, WorkerType::Prefill);
+    let mut decode = worker(engine().await, WorkerType::Decode);
+    if let Some(window) = window {
+        decode = decode.label("max_num_seqs", window.to_string());
+    }
+    [Arc::new(prefill.build()), Arc::new(decode.build())]
+}
+
+fn worker_on(mode: ConnectionMode, url: &str, role: WorkerType) -> Arc<dyn Worker> {
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(role)
+            .connection_mode(mode)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(health_checks_off())
+            .label("max_running_requests", "8")
+            .build(),
+    )
+}
+
+/// The second member of a fleet whose selected pair has a decode window of four.
+#[derive(Debug, Clone, Copy)]
+enum Other {
+    Nothing,
+    Grpc(RuntimeType, Option<u16>),
+    HttpPair,
+    HttpDecodeAlone,
+    /// A regular worker on this transport.
+    Regular(ConnectionMode),
+}
+
+/// A plan wider than the selected decode's window is a 400 when no decode the
+/// request can pair with could ever hold it on its runtime, else a 503 with a
+/// retry hint. The other member is never ready, so the selected pair is picked.
+#[tokio::test]
+async fn a_plan_no_pairable_decode_can_hold_is_a_400_and_any_other_a_503() {
+    use openai_protocol::worker::WorkerStatus::NotReady;
+    use ConnectionMode::Http;
+    use Other::{Grpc, HttpDecodeAlone, HttpPair, Nothing, Regular};
+    use RuntimeType::{Sglang, TokenSpeed, Vllm};
+    use StatusCode as S;
+
+    // (selected runtime, other member, LoRA, prompts, n, status, rooms, window named)
+    for (selected, other, lora, prompts, n, expected, rooms, window) in [
+        // gRPC only, one pair: TokenSpeed posts a room per sample, vLLM one per prompt.
+        (TokenSpeed, Nothing, false, 4, 1, S::OK, 4, 4),
+        (TokenSpeed, Nothing, false, 5, 1, S::BAD_REQUEST, 5, 4),
+        (TokenSpeed, Nothing, false, 2, 3, S::BAD_REQUEST, 6, 4),
+        (Vllm, Nothing, false, 1, 5, S::OK, 1, 4),
+        (Vllm, Nothing, false, 5, 1, S::BAD_REQUEST, 5, 4),
+        // A wider decode of the same runtime.
+        (
+            TokenSpeed,
+            Grpc(TokenSpeed, Some(8)),
+            false,
+            5,
+            1,
+            S::SERVICE_UNAVAILABLE,
+            5,
+            4,
+        ),
+        (
+            TokenSpeed,
+            Grpc(TokenSpeed, Some(8)),
+            false,
+            3,
+            3,
+            S::BAD_REQUEST,
+            9,
+            8,
+        ),
+        (
+            TokenSpeed,
+            Grpc(TokenSpeed, None),
+            false,
+            9,
+            1,
+            S::SERVICE_UNAVAILABLE,
+            9,
+            4,
+        ),
+        // A pair of another runtime, sized by that runtime's count.
+        (
+            TokenSpeed,
+            Grpc(Vllm, Some(4)),
+            false,
+            1,
+            5,
+            S::SERVICE_UNAVAILABLE,
+            5,
+            4,
+        ),
+        (
+            TokenSpeed,
+            Grpc(Vllm, Some(4)),
+            false,
+            5,
+            1,
+            S::BAD_REQUEST,
+            5,
+            4,
+        ),
+        (
+            Vllm,
+            Grpc(TokenSpeed, Some(8)),
+            false,
+            5,
+            1,
+            S::SERVICE_UNAVAILABLE,
+            5,
+            4,
+        ),
+        // The 400 names the widest decode's window and what the plan needs there.
+        (
+            Vllm,
+            Grpc(TokenSpeed, Some(8)),
+            false,
+            5,
+            2,
+            S::BAD_REQUEST,
+            10,
+            8,
+        ),
+        (
+            TokenSpeed,
+            Grpc(Sglang, Some(8)),
+            false,
+            2,
+            4,
+            S::SERVICE_UNAVAILABLE,
+            8,
+            4,
+        ),
+        (
+            TokenSpeed,
+            Grpc(Sglang, Some(8)),
+            false,
+            9,
+            1,
+            S::BAD_REQUEST,
+            9,
+            8,
+        ),
+        // A LoRA request pins SGLang, so the vLLM pair cannot hold it.
+        (
+            Sglang,
+            Grpc(Vllm, Some(8)),
+            false,
+            1,
+            5,
+            S::SERVICE_UNAVAILABLE,
+            5,
+            4,
+        ),
+        (
+            Sglang,
+            Grpc(Vllm, Some(8)),
+            true,
+            1,
+            5,
+            S::BAD_REQUEST,
+            5,
+            4,
+        ),
+        // gRPC and HTTP, or a regular worker on either: those routers claim no
+        // rooms, so they hold any plan.
+        (
+            TokenSpeed,
+            HttpPair,
+            false,
+            9,
+            1,
+            S::SERVICE_UNAVAILABLE,
+            9,
+            4,
+        ),
+        (
+            TokenSpeed,
+            Regular(ConnectionMode::Grpc),
+            false,
+            9,
+            1,
+            S::SERVICE_UNAVAILABLE,
+            9,
+            4,
+        ),
+        (
+            TokenSpeed,
+            Regular(Http),
+            false,
+            9,
+            1,
+            S::SERVICE_UNAVAILABLE,
+            9,
+            4,
+        ),
+        (
+            TokenSpeed,
+            HttpDecodeAlone,
+            false,
+            5,
+            1,
+            S::BAD_REQUEST,
+            5,
+            4,
+        ),
+    ] {
+        let mut workers = grpc_pair(selected, Some(4)).await.to_vec();
+        let others = match other {
+            Nothing => vec![],
+            Grpc(runtime, window) => grpc_pair(runtime, window).await.to_vec(),
+            HttpPair => vec![
+                worker_on(Http, "http://prefill:8080", WorkerType::Prefill),
+                worker_on(Http, "http://decode:8080", WorkerType::Decode),
+            ],
+            HttpDecodeAlone => vec![worker_on(Http, "http://decode:8080", WorkerType::Decode)],
+            Regular(Http) => vec![worker_on(Http, "http://regular:8080", WorkerType::Regular)],
+            Regular(mode) => vec![worker_on(mode, "grpc://regular:50051", WorkerType::Regular)],
+        };
+        for worker in &others {
+            worker.set_status(NotReady);
+        }
+        workers.extend(others);
+        let router = pd_router(workers).await;
+        let mut request = completion_request(vec!["Hello"; prompts], n);
+        if lora {
+            request.lora_path = Some("adapter".into());
+        }
+        let case = format!("{selected} 4, {other:?}, LoRA {lora}, {prompts} prompts, n={n}");
+        assert_admission(router.as_ref(), request, expected, rooms, window, &case).await;
     }
 }

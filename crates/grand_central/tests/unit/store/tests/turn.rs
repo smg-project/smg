@@ -1162,3 +1162,81 @@ fn a_leases_events_are_told_under_its_files_decider() {
     plain.hand(&Hand::new(GatewayId(1)), named, GONE);
     assert_eq!(told_by(), [None]);
 }
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_wait_for_handed_frames_ends_at_those_frames_whatever_is_handed_after() {
+    use std::sync::mpsc::channel;
+
+    let now = Instant::now();
+    let (store, _, ids) = handed_bed(2, now);
+    let hand = Hand::new(GatewayId(1));
+    let (working, started) = channel();
+    let (apply, applying) = channel::<()>();
+    let (applied, done) = channel();
+    let (leave, leaving) = channel::<()>();
+    let mut marks = Vec::new();
+    // The answers are asserted once the thread at work has left, so a failed one cannot hang.
+    let (before, after) = std::thread::scope(|scope| {
+        let store = &store;
+        scope.spawn(move || {
+            let at_work = store.at_work();
+            let _ = working.send(());
+            if applying.recv().is_ok() {
+                at_work.apply();
+                let _ = applied.send(());
+            }
+            let _ = leaving.recv();
+        });
+        let _ = started.recv();
+        store.hand(&hand, ids[0], GONE);
+        let before = store.applied_through(&mut marks);
+        let _ = apply.send(());
+        let _ = done.recv();
+        store.hand(&Hand::new(GatewayId(2)), ids[1], GONE);
+        let after = store.applied_through(&mut marks);
+        drop(leave);
+        (before, after)
+    });
+    assert!(!before, "the frame waits for the thread at work");
+    assert!(after, "a later frame does not extend the wait");
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_wait_reads_no_mark_while_a_frame_is_between_its_count_and_its_pop() {
+    use std::sync::mpsc::channel;
+
+    let now = Instant::now();
+    let (store, _, ids) = handed_bed(1, now);
+    let at = store.file_of(ids[0]);
+    let (working, started) = channel();
+    let (apply, applying) = channel::<()>();
+    let (applied, done) = channel();
+    let mut marks = Vec::new();
+    let answers = std::thread::scope(|scope| {
+        let store = &store;
+        scope.spawn(move || {
+            let at_work = store.at_work();
+            let _ = working.send(());
+            if applying.recv().is_ok() {
+                at_work.apply();
+                let _ = applied.send(());
+            }
+        });
+        let _ = started.recv();
+        store.hand(&Hand::new(GatewayId(1)), ids[0], GONE);
+        store.between_count_and_pop(at, true);
+        let between = store.applied_through(&mut marks);
+        store.between_count_and_pop(at, false);
+        let waiting = store.applied_through(&mut marks);
+        let _ = apply.send(());
+        let _ = done.recv();
+        (between, waiting, store.applied_through(&mut marks))
+    });
+    assert_eq!(
+        answers,
+        (false, false, true),
+        "the mark is the one frame handed"
+    );
+}

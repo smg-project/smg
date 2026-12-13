@@ -104,8 +104,8 @@ fn list_meets(engine: Loaded<'static, '_>, list: Option<LentList<'_>>, demands: 
 /// Where every worker of the list meets the whole demand ([`list_meets`])
 /// and the request is plain but for it ([`plain_of`]), a copy of the
 /// request with the demand cleared takes the road the document asks of a
-/// plain request ([`placed_under`]), as a request whose band is cut is
-/// asked by a copy ([`placed_cut`]): it is placed where the plain request
+/// plain request ([`placed_under`]), with the band that its call made of
+/// it ([`placed_cut`]): it is placed where the plain request
 /// is, and no decision is made for it. One whose demand a worker fails
 /// goes the way of a list that fails the runtime ([`unmet`]). One that is
 /// not plain for another reason too is handed to its decision, as it was.
@@ -127,6 +127,7 @@ fn met<'a, 'l>(
 ) -> Result<Placement<'a>, Unplaced> {
     let undemanding = || PlaceRequest {
         demands: Demands::default(),
+        made: request.made.clone(),
         ..*request
     };
     if !list_meets(engine, list, request.demands) {
@@ -304,6 +305,7 @@ fn held_to_demand<'a, 'l>(
     }
     let undemanding = PlaceRequest {
         demands: Demands::default(),
+        made: request.made.clone(),
         ..*request
     };
     let records = members.records.get();

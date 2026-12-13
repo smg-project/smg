@@ -82,11 +82,53 @@ fn told(room: &Room) -> Vec<(f64, f64, u32)> {
     load_limits
 }
 
-/// A load limit sums a signal metric times its multiplier beside the fields of
-/// a report. With a signal as its limit, it holds for each worker what
-/// that worker states, less the headroom. A report restates its own
-/// worker's part in both. A load limit that its workers' values cross clears at
-/// its reopen mark by the values that land, as any load limit does.
+#[test]
+fn a_missed_poll_keeps_the_sample_until_it_expires() {
+    let rule = load_limit(&[(QUEUED, 1.0)], 4.0, None);
+    let room = room(vec![rule], 2);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 0), (1, 4)], start);
+    room.staffed(&loads, start);
+    let end = start + MAX_AGE;
+    let tick = Duration::from_micros(1);
+    room.admitted.reported(&loads, &room.clock, end - 2 * tick);
+    for now in [end - tick, end] {
+        room.admitted.refresh(&room.clock, now);
+        assert_eq!(room.first(), (4.0, 8.0, 2));
+        assert!(!room.overloaded(0) && room.overloaded(1));
+    }
+    room.admitted.refresh(&room.clock, end + tick);
+    assert_eq!(room.first(), (0.0, 0.0, 0));
+    assert!(room.overloaded(0) && room.overloaded(1));
+    let fresh = end + 2 * tick;
+    let loads = room.loads(&[(0, 0), (1, 3)], fresh);
+    room.admitted.reported(&loads, &room.clock, fresh);
+    assert!(!room.overloaded(0));
+    assert!(room.overloaded(1), "still over the reopen mark of two");
+}
+
+#[test]
+fn a_controller_takes_over_named_signals_even_if_a_local_poll_finishes_late() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let signal = reading(&[], Some(1.0), 4.0, None);
+    let room = naming(vec![sends, signal], 1);
+    let at = Instant::now();
+    let full = [(0, vec![stated("held", 4.0)])];
+    room.staffed(&stating(&room, &full, at), at);
+    assert!(room.overloaded(0));
+
+    room.admitted.hear_no_report();
+    room.admitted.refresh(&room.clock, at);
+    assert!(!room.overloaded(0));
+    let later = at + Duration::from_millis(1);
+    let late = stating(&room, &full, later);
+    room.admitted.reported(&late, &room.clock, later);
+    assert!(!room.overloaded(0));
+    room.send(&tally, 0, 1, later);
+    assert!(room.overloaded(0));
+}
+
 #[test]
 fn a_load_limit_sums_a_signals_term_and_scales_its_bound_by_a_signals_capacity() {
     // The sum alone, the limit alone with 25 percent headroom, and
@@ -106,21 +148,18 @@ fn a_load_limit_sums_a_signals_term_and_scales_its_bound_by_a_signals_capacity()
         [(42.0, 200.0, 2), (2.0, 9.0, 2), (42.0, 9.0, 2)],
         "a queue depth and half of the value each, of each one's room less a quarter"
     );
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        Some(Judged::WouldHold),
-        "the third line is crossed"
-    );
+    assert!(room.overloaded(0) && room.overloaded(1));
+    assert!(room.load_limits.open());
     // One worker's report restates its own part: its value and its room.
     let later = start + Duration::from_secs(1);
-    let next = stating(&room, &[(0, values(10.0, 16.0))], later);
+    let next = stating(&room, &[(0, values(10.0, 16.0)), first[1].clone()], later);
     room.admitted.reported(&next, &room.clock, later);
     assert_eq!(
         told(&room),
         [(32.0, 200.0, 2), (2.0, 15.0, 2), (32.0, 15.0, 2)]
     );
-    // The values fall to the third load limit's reopen mark, half of its
-    // ceiling.
+    // The first worker's values stand under its reopen mark of the third
+    // load limit, half of its limit.
     let last = later + Duration::from_secs(1);
     let fallen = [(0, values(4.0, 16.0)), (1, values(6.0, 4.0))];
     room.admitted
@@ -129,11 +168,7 @@ fn a_load_limit_sums_a_signals_term_and_scales_its_bound_by_a_signals_capacity()
         told(&room),
         [(7.0, 200.0, 2), (2.0, 15.0, 2), (7.0, 15.0, 2)]
     );
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        Some(Judged::Passed),
-        "the values that landed clear it"
-    );
+    assert!(!room.overloaded(0) && room.overloaded(1));
 }
 
 /// A worker that states less than nothing takes nothing from what the others hold.
@@ -147,7 +182,7 @@ fn a_signals_value_under_zero_reads_as_zero_in_a_load_limits_sum() {
     room.staffed(&stating(&room, &first, start), start);
     assert_eq!(told(&room), [(17.0, 200.0, 2)], "15, nothing, two waiting");
     let later = start + Duration::from_secs(1);
-    let next = stating(&room, &[(1, values(50.0))], later);
+    let next = stating(&room, &[first[0].clone(), (1, values(50.0))], later);
     room.admitted.reported(&next, &room.clock, later);
     assert_eq!(told(&room), [(42.0, 200.0, 2)]);
 }
@@ -183,24 +218,24 @@ fn a_load_limit_that_names_a_signal_counts_a_worker_under_a_fresh_value_alone() 
     );
     // The first worker's next report leaves the name out.
     let later = start + Duration::from_secs(1);
-    let silent = stating(&room, &[(0, vec![])], later);
+    let mut next = first;
+    next[0].1.clear();
+    let silent = stating(&room, &next, later);
     room.admitted.reported(&silent, &room.clock, later);
     assert_eq!(told(&room), [(3.0, 30.0, 3), (0.0, 0.0, 0)]);
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        Some(Judged::WouldHold),
-        "a line that counts nobody has no room"
-    );
+    assert!(room.overloaded(0));
     // It states the value again. A value at its signal's age is read, and
     // the first pass past that age ends it.
     let again = later + Duration::from_secs(1);
-    let spoken = stating(&room, &[(0, vec![stated("held", 20.0)])], again);
+    next[0].1.push(stated("held", 20.0));
+    let spoken = stating(&room, &next, again);
     room.admitted.reported(&spoken, &room.clock, again);
     assert_eq!(told(&room), [(3.0, 30.0, 3), (21.0, 100.0, 1)]);
     room.admitted.swept(&room.clock, again + HELD_AGE);
     assert_eq!(told(&room), [(3.0, 30.0, 3), (21.0, 100.0, 1)]);
     let past = again + HELD_AGE + Duration::from_micros(1);
-    room.admitted.swept(&room.clock, past);
+    room.admitted.refresh(&room.clock, past);
+    assert!(room.overloaded(0));
     assert_eq!(
         told(&room),
         [(3.0, 30.0, 3), (0.0, 0.0, 0)],
@@ -226,10 +261,7 @@ fn counts_no_worker_whose_capacity_reads(none: f64) {
         [(1.0, 4.0, 1)],
         "{none}: the worker that states a positive limit"
     );
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        Some(Judged::Passed)
-    );
+    assert!(!room.overloaded(0) && room.overloaded(1));
     let later = start + Duration::from_secs(1);
     let next = stating(&room, &[(0, vec![stated("room", none)])], later);
     room.admitted.reported(&next, &room.clock, later);
@@ -238,10 +270,7 @@ fn counts_no_worker_whose_capacity_reads(none: f64) {
         [(0.0, 0.0, 0)],
         "{none}: nobody states a positive limit"
     );
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        Some(Judged::WouldHold)
-    );
+    assert!(room.overloaded(0) && room.overloaded(1));
 }
 
 #[test]
@@ -337,10 +366,8 @@ fn a_signal_limit_under_the_least_reads_as_the_least() {
     assert_eq!(told(&room), [(1.0, 1e-12, 1)]);
 }
 
-/// Two signal limits far apart restated to 3u and u: the ceiling is 4u, and a rule charging u
-/// a request holds the fifth.
 #[test]
-fn two_far_apart_limits_restated_small_sum_to_their_own_ceiling() {
+fn two_far_apart_limits_restated_small_hold_each_worker_to_its_own() {
     let u = 2f64.powi(-39);
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let [_, _, room_column] = columns();
@@ -366,11 +393,11 @@ fn two_far_apart_limits_restated_small_sum_to_their_own_ceiling() {
     let next = stating(&room, &[(1, vec![stated("room", u)])], at);
     room.admitted.reported(&next, &room.clock, at);
     assert_eq!(told(&room), [(0.0, 4.0 * u, 2)]);
-    for _ in 0..4 {
+    let judged = || judge(&room.load_limits, &request(-100));
+    for _ in 0..3 {
         room.send(&tally, 0, 1, at);
     }
-    assert_eq!(
-        judge(&room.load_limits, &request(-100)),
-        Some(Judged::WouldHold)
-    );
+    assert_eq!(judged(), Some(Judged::Passed), "the second has room");
+    room.send(&tally, 1, 1, at);
+    assert_eq!(judged(), Some(Judged::WouldHold), "each at its own");
 }

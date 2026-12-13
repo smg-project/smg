@@ -45,9 +45,7 @@ fn holding(queue_size: u16, wait_ms: u32) -> &'static InProcess {
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     Box::leak(Box::new(InProcess::new(
         applied.expect("the document validates"),
@@ -248,14 +246,6 @@ fn a_ticket_nobody_waited_on_is_given_up_where_its_holder_is_dropped() {
     held(ask(engine, &members, None));
 }
 
-/// A hold dropped behind its turn gives the turned ticket up, as a host's
-/// is whose client left between the turn and the next ask. The turn booked
-/// the load limit's one place, so a request that arrives then is held, and
-/// the load limit is crossed. Behind the drop the place is free where the
-/// load limit is read again, at the engine's next upkeep: a turn nobody
-/// gave up keeps its place across that upkeep, five seconds long. A hold
-/// dropped behind the ask that placed its request gives nothing up: the
-/// request keeps the place across an upkeep, and the next arrival is held.
 #[tokio::test]
 async fn a_hold_dropped_behind_its_turn_gives_the_turned_ticket_up() {
     let engine = holding(1, 60_000);

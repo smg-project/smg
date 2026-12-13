@@ -37,6 +37,23 @@ Print each to read its spec.
 A gateway that Grand Central chooses workers for always runs a spec.
 Either you supply the file, or the gateway builds the spec from its routing flags.
 
+A preset writes no `tenants` entries.
+Without `--policy-spec`, the gateway sets `max_priority` under `"*"` to the class number of `--priority-scheduler-default-max-class` when that class differs from `default`.
+With the scheduler on or off, each tenant the gateway can resolve from `--priority-scheduler-config` gets its `max_class` number as `max_priority` under `tenants`.
+A supplied spec sets its own caps independently of the scheduler's settings.
+
+The gateway reads the scheduler's file once at startup for the spec it builds from flags.
+A spec rebuilt for a worker's `policy` label keeps the caps read then.
+An edit of the file takes a restart, as it does for the priority scheduler.
+
+A start under the priority scheduler refuses scheduler settings that it cannot read.
+A gateway building a spec from flags with the scheduler off warns once and leaves out the caps if it cannot read the settings.
+If only some tenant keys are invalid, it warns and keeps the valid keys and the default.
+
+`--print-policy-spec` rejects invalid settings, including unreachable tenant keys, and names the setting at fault.
+It also refuses a spec larger than the 131,072 bytes that `--policy-spec` reads, and says the size.
+A scheduler file of several thousand tenants prints more than that, so such a gateway runs its built spec and cannot move it into a file.
+
 ## The four flags
 
 | Flag | What it does | Default |
@@ -176,10 +193,10 @@ It holds no time, no level and no source file, and a warning is one row: a line 
 
 The check prints such a row for each line that a start logs at the warning level or above while it checks the spec.
 A line at the error level is a `WARNING:` row too.
-A start's warning outside that check is not printed, but for the three below.
+A start's warning outside that check is not printed, but for the five below.
 A warning about the command line itself, such as a flag that the line ignores, still goes to stderr, as at a start.
 
-A start says three warnings more where it takes a spec, and the check prints each as one row once the spec passes.
+A start can give five more warnings when it takes a spec, and the check prints each as one row once the spec passes.
 One is for [a hash ring that no request can key](policy-spec.md#the-requests-key): its row names the spec's generation and each such binding by its place.
 One is for [a spec that reads the estimate](policy-spec.md#the-estimated-uncached-tokens) at a depth of 256 blocks or fewer.
 A spec that a start would refuse prints its `Error:` line alone.
@@ -188,6 +205,10 @@ The third is for a `pd-pair` or `epd` binding that stands behind a `single` bind
 A pair's request that the `single` binding matches is declined, and the pair's binding is not reached.
 No row is written where a binding ahead of the `single` one takes those pairs first.
 The row names both bindings by their places, and says to write the pair's bindings first.
+
+The fourth is for [values of the priority table that stand above every cap](policy-spec.md#tenants): no request can claim them.
+
+The fifth names each queue that allows eviction through [`preemptible`](policy-spec.md#admissions) when no higher queue sets `can_preempt: true`.
 
 ## Edit the file while the gateway runs
 
@@ -230,6 +251,8 @@ An edit keeps what the gateway holds of its work:
 - The record of the prompts sent to each worker stays, unless the edit changes how that record is kept.
 - A profile whose name and text the edit leaves alone keeps its state: [What a new spec keeps](guarantees.md#what-a-new-spec-keeps) has the rules.
 - A request that waits in an admission's queue waits on.
+- An edit applies to requests read after it.
+- A request read just before an edit counts against the `"*"` entry of the new spec where it caps a tenant that the old spec did not read.
 
 An edit empties the kept decisions, as a restart does.
 
@@ -262,6 +285,34 @@ Each gateway reads its own file and decides alone, so the old spec and the new o
 To turn Grand Central off again, restart with `--grand-central off`, or without the flag.
 Take `--policy-spec` out, and put back the routing flags that the spec replaced: the built-in policies choose, as before.
 
+## Run several gateways
+
+Under `share: auto`, the default, each gateway takes one part of a limit, of as many parts as there are gateways.
+A gateway learns that count from one source, and with none it takes the whole.
+
+| Source | When | What it counts | A dead gateway leaves the count |
+|---|---|---|---|
+| Kubernetes (`--router-selector`) | With Kubernetes discovery. The mesh's count is then not read. | Router pods that are Ready and not terminating. | When its pod ends or stops being Ready: seconds for an exited container, 30 seconds for a hung one under the chart's readiness probe. |
+| The mesh (`--enable-mesh`) | Where the mesh runs and no router selector does. | This gateway and the other members `Alive` or `Suspected`, one per address. | At its second failed probe, when it turns `Down`: 2 to 4 seconds for an exited process, 20 to 80 seconds for a hung host. |
+
+A gateway probes one member a second, and a hung host takes 10 seconds a dial and up to three relays.
+Two member names at one address count once: a gateway that restarts on its socket takes a new name.
+A pod watch never writes a ready pod over a gateway's own live entry, and its entry counts once the gateway answers for it.
+The count never falls under 1.
+Under a router selector, `auto` does not count gateways outside it that share the workers: write the share as a number there.
+
+Where an admission follows `share: auto`, `/readiness` answers 503 until the first count, with the reason `no count of gateways yet`.
+A fleet that starts together counts 1 at each gateway until its peers turn Ready, so for those seconds the parts sum to more than the whole.
+
+A gateway that starts while the Kubernetes API is unreachable turns ready once its watch lists the pods.
+One whose Kubernetes client settings cannot be read never turns ready, with or without a mesh.
+A mesh that knows no other gateway answers 1 once the first dial of each join peer (`--mesh-peer-urls`) has ended, and at once with none.
+
+A gateway that stops leaves the mesh before it drains, so its peers take its part while its last requests still run.
+In a network partition, the mesh alone counts only its own side, so the parts sum to more than the whole until it heals.
+The Ready pods are counted alike on both sides, since every gateway reads the one Kubernetes API.
+A gateway cut off from that API keeps its last count, so its part can be stale.
+
 ## What the start refuses
 
 The gateway checks the spec before it serves a request.
@@ -272,8 +323,6 @@ It refuses to start on any of these, and names the field:
 | Bindings that differ on `overload.enabled` or `overload.shed_when_all_vetoed` | One gateway builds its workers with one set of overload thresholds, and its routes read one value of `overload.shed_when_all_vetoed`. |
 | A `match.tenant` that is not of the form `auth:`, `header:`, `ip:` or `anonymous` | No request can have another form. |
 | A `header:` tenant while the trusted tenant header is off (`--trust-tenant-header`) | No request has that form then. |
-| A `match.priority` range that holds none of the [priority bands](glossary.md#writing-a-spec) 200, 100, 0 and -100 | No request states a band in such a range. The check reads the four bands alone, so it also refuses a range that only a tenant's `max_priority` reaches. |
-| A spec that reads a priority band, where the gateway cannot read its priority scheduler's settings | The gateway cannot tell a request's band. |
 | An [admission](glossary.md#holding-requests) in `enforce` together with the gateway's priority scheduler | Only one of the two may hold requests. |
 | A profile whose name begins with `audit/` | A controller keeps that prefix for the profiles of an [audit](guarantees.md#an-audit). |
 
@@ -314,7 +363,7 @@ Some families are new with Grand Central:
 | `smg_policy_sheds_total` | Refusals that Grand Central answered, by reason and name. |
 | `smg_policy_placed_without_controller_total` | Requests a gateway under a controller placed by itself, by why. |
 | `smg_policy_spec_generation`, `smg_policy_spec_apply_total` | The number of the spec the gateway's own engine runs, and the specs it took or refused. |
-| `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by. The gateway states none of its own in this build: it reads its controller's count, and 0 with none. |
+| `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by: the gateways its `--router-selector` or, without one, its mesh counts, or its controller's count. It reads 0 with neither. |
 
 Eight families stop, since the built-in policies alone write them.
 Four are the per-policy branch counters of `cache_aware`, `manual`, `consistent_hashing` and `prefix_hash`.

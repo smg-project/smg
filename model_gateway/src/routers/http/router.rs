@@ -210,12 +210,12 @@ struct TypedAttempt<'a, T> {
 
 impl<T: TenantCharge> TypedAttempt<'_, T> {
     /// What the route states of `request`'s body for Grand Central alone
-    /// ([`stated_of_body`]), off this attempt's headers and caller. Under
+    /// ([`stated_of_body`]), off this attempt's caller. Under
     /// a limit of tokens the body is sized at most once a request,
     /// whichever placement asks first.
     fn stated_of(&self, callers: &Callers, request: &T) -> placement::Stated {
         let sized = self.body_tokens.as_ref();
-        stated_of_body(callers, request, sized, self.headers, self.caller)
+        stated_of_body(callers, request, sized, self.caller)
     }
 }
 
@@ -629,9 +629,8 @@ impl Router {
     /// of whose targets advertises it is given up: the controller hears
     /// one release, and the gateway's own engine decides among the workers
     /// that advertise the label. That engine decides a set-up whose answer
-    /// came behind the wait too. One that waits on a ticket is not decided
-    /// so: it keeps its ticket, or takes one of the gateway's own (the
-    /// placement's `CONTROLLER_WAIT`). A controller's shed is the set-up's
+    /// came behind the wait too. A queued request keeps its controller's
+    /// ticket or takes a local one. A controller's shed is the set-up's
     /// answer: the gateway's own engine is not asked. Its queue holds the
     /// set-up: the route waits on the ticket and asks again.
     ///
@@ -677,7 +676,7 @@ impl Router {
         // inside this call, under a spec that reads a caller or limits
         // tokens.
         let callers = policies.callers();
-        let stated = || callers.states_by(placement::Stated::nothing(), headers, &caller);
+        let stated = || callers.states_by(placement::Stated::nothing(), &caller);
         let selected = match own.decider(policies) {
             placement::Decider::Here(own) => {
                 own.select_single_uncounted(workers, policies, model_id, pool, inputs, stated, None)
@@ -1240,13 +1239,8 @@ impl Router {
     /// attempt's inputs as the lease lends them
     /// ([`Self::with_attempt_inputs`]): the route waits with the lease's
     /// lock let go and nothing of the request held, and the inputs are lent
-    /// again where the answer is placed. The ask and the placing of its
-    /// answer go under `model_id`, the model the placement is asked under
-    /// ([`Self::select_worker_for_attempt`]). Both halves are lent `hold`,
-    /// the route's hold. It keeps the ticket of whoever holds the request:
-    /// the controller's queue, the gateway's own engine where it decides
-    /// for want of the controller's answer, and the ticket a request keeps
-    /// or takes where no answer comes (the placement's `CONTROLLER_WAIT`).
+    /// again where the answer is placed. Both halves use `model_id` and
+    /// borrow `hold`, which keeps the queue ticket even if no reply arrives.
     async fn ask_worker_for_attempt<T: TenantCharge>(
         &self,
         attempt: &TypedAttempt<'_, T>,
@@ -1347,8 +1341,11 @@ impl Router {
                 let shedding = registry.overload_shed_enabled();
                 // A model no plan binds is a verdict on the spec, which was
                 // searched under the model the placement drew from.
-                let unbound = placement::SingleMiss::Unnamed(placement::Unnamed::Unbound);
-                let named = if miss == unbound { drew_from } else { model_id };
+                let named = if miss.is_unbound() {
+                    drew_from
+                } else {
+                    model_id
+                };
                 let failure = placement::miss_failure(miss, candidates, named, shedding);
                 let refusal = match failure {
                     PlacementFailure::NoCandidates => error::model_not_found(model_id),
@@ -2109,7 +2106,7 @@ impl Router {
         }
         let (workers, policies) = (&self.worker_registry, &self.policy_registry);
         let (pool, stated) = (RoutingPool::HttpRegular, placement::Stated::nothing);
-        let stated = placement::stating(policies, inputs.headers, caller, stated);
+        let stated = placement::stating(policies, caller, stated);
         let placed = with_pool_filter(inputs, scope, |inputs| {
             own.select_single_of(
                 workers, policies, model_id, &snapshot, pool, None, inputs, stated, None,
@@ -2168,7 +2165,7 @@ impl Router {
                 let stated = placement::Stated::nothing();
                 // The ask states the caller, as the gateway's own placer does.
                 let callers = self.policy_registry.callers();
-                let stated = callers.states(stated, attempt.headers, attempt.caller);
+                let stated = callers.states(stated, attempt.caller);
                 let inputs = PlacementInputs { hold, ..inputs };
                 with_pool_filter(inputs, attempt.scope, |inputs| {
                     asking.ask_of(model_id, &snapshot, pool, None, &inputs, stated)
@@ -2186,7 +2183,7 @@ impl Router {
             // Stated again with its caller, as the gateway's own placer
             // states a transcription.
             let (stated, answer) = (placement::Stated::nothing, Some(asked));
-            let stated = placement::stating(policies, inputs.headers, attempt.caller, stated);
+            let stated = placement::stating(policies, attempt.caller, stated);
             let inputs = PlacementInputs { hold, ..inputs };
             with_pool_filter(inputs, attempt.scope, |inputs| {
                 asking.placer().select_single_of(
@@ -2887,8 +2884,8 @@ impl Router {
 
 /// What a route that holds `request`'s body states of it for Grand Central
 /// alone, where the placement makes the route's call: the body's output
-/// limit, the facts of its caller the spec in force reads, read off
-/// `headers` and `caller`, and under a limit of tokens the body's own size
+/// limit, its caller's tenant where the spec in force reads it, read off
+/// `caller`, and under a limit of tokens the body's own size
 /// ([`Callers::states_sized`]). Both HTTP routers make this one call.
 ///
 /// The size is the tenant rate limiter's own estimate of the body
@@ -2908,14 +2905,13 @@ pub(super) fn stated_of_body<T: TenantCharge>(
     callers: &Callers,
     request: &T,
     sized: Option<&BodyTokens>,
-    headers: Option<&HeaderMap>,
     caller: Option<&TenantRequestMeta>,
 ) -> placement::Stated {
     let limit = placement::Stated::of_limit(request.max_output_tokens());
     let Some(sized) = sized else {
-        return callers.states(limit, headers, caller);
+        return callers.states(limit, caller);
     };
-    callers.states_sized(limit, headers, caller, || sized.of_body(request))
+    callers.states_sized(limit, caller, || sized.of_body(request))
 }
 
 /// A request's own size in tokens for its placements under a limit of
@@ -3738,7 +3734,7 @@ impl Router {
     fn streamed_caller(&self, req: &Request<Body>) -> Option<placement::Stated> {
         let caller = || req.extensions().get::<TenantRequestMeta>();
         let callers = self.policy_registry.callers();
-        callers.states_unread(placement::Stated::nothing(), Some(req.headers()), caller)
+        callers.states_unread(placement::Stated::nothing(), caller)
     }
 
     /// Streamed pass-through: select a worker from headers alone and
@@ -3855,12 +3851,9 @@ impl Router {
                     }
                 };
                 let Some(turn) = placement::turn(hold, &self.policy_registry) else {
-                    let typed = matches!(
-                        selected,
-                        Err(placement::SingleMiss::Unnamed(placement::Unnamed::Typed(
-                            ..
-                        )))
-                    );
+                    let typed = selected
+                        .as_ref()
+                        .is_err_and(placement::SingleMiss::is_typed);
                     if !waited && !typed {
                         break selected.map_err(|_| None);
                     }

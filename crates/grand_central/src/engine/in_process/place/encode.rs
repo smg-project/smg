@@ -246,6 +246,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     // The placement is finished where the walk wrote it: every hand of a
     // placement is a copy.
     if let Some(placement) = walked {
+        request.note_lifted(decided.decision.trace().lifted);
         placement.routing_key = key;
         // The lookups by the request state the decode side's word on the
         // key too, off the same cell, as a pair's do ([`pair::ask`]).
