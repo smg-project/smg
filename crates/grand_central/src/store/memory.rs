@@ -254,9 +254,7 @@ impl MemoryStore {
         // Taken before the first lock, so dropped after the last: the journal
         // restarts inside the locks, and its listener is notified after them.
         let _released = self.releasing();
-        // Every file's turn first, in the files' order, held until the ids
-        // on file are read: a take's write waits for them, so a take lands
-        // whole before the restore or whole after it.
+        let _restoring = self.restoring_leases();
         let mut turns = self.every_turn();
         let term = cut.at.term;
         let Some(ended) = self.lay_snapshot(cut, false, dropped, door) else {
@@ -3321,12 +3319,11 @@ impl Leases {
         self.next_due.set(next);
     }
 
-    /// Clears the deadline queue, its hint and what the file remembers,
-    /// under the file's turn: an emptied file remembers nothing.
-    fn clear_due(&mut self) {
+    fn collect_for_release(&mut self, keys: &mut Vec<Key>) {
         self.due.clear();
         self.remembered.clear();
         self.next_due.set(None);
+        keys.extend(self.records.keys().copied());
     }
 
     /// Ends, as released abandoned, the first queued lease still waiting past its deadline at
@@ -3951,17 +3948,12 @@ impl MemoryStore {
         true
     }
 
-    /// Takes every lease off its file: a restore's end of the leases this replica filed, under
-    /// `turns`, every file's, held since the restore's start. Under them nothing is notified: the
-    /// ids on file are read and each deadline queue is cleared, as every end is a removed worker's
-    /// release. Then each end is handed to its file with no turn held ([`Self::hand`]), in file
-    /// order; a lease filed after the turns were released is not among those read, and stays.
+    /// The snapshot holds the restore lock until the last release is queued, past the file locks.
     fn empty(&self, mut turns: Vec<turn::Turn<'_>>) {
         let removed = Said::Released(None, ReleaseReason::WorkerRemoved);
         let mut on_file: Vec<Key> = Vec::new();
         for leases in &mut turns {
-            leases.clear_due();
-            on_file.extend(leases.records.keys().copied());
+            leases.collect_for_release(&mut on_file);
         }
         drop(turns);
         for (gateway, lease) in on_file {

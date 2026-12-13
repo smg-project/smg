@@ -466,7 +466,7 @@ async fn second_of_a_round(
 /// answers every chat with `counts` as its usage.
 async fn second_chat(limiting: Limiting, counts: Counts, chat: &ChatCompletionRequest) -> Answered {
     let url = chat_worker(counts).await;
-    second_chat_at(limiting, &url, chat).await
+    Box::pin(second_chat_at(limiting, &url, chat)).await
 }
 
 /// The second answer of a round of `chat`s ([`second_of_a_round`]) through
