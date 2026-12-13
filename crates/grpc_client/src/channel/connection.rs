@@ -285,6 +285,21 @@ impl DialFailure {
         )
     }
 
+    /// The handshake with `peer` passed, and the rules refuse it by the end
+    /// of the dial: they changed in between. The failure reads as the
+    /// handshake's own refusal does.
+    fn refused(peer: &dyn fmt::Display, refusal: Refusal) -> io::Error {
+        let without_peer = refusal.to_string();
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            Self {
+                with_peer: format!("{peer}: {without_peer}"),
+                without_peer,
+                refusal: Some(refusal),
+            },
+        )
+    }
+
     /// No connection to `peer` within `within`.
     fn timed_out(peer: &dyn fmt::Display, within: Duration) -> io::Error {
         io::Error::new(
@@ -511,6 +526,12 @@ async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpS
 /// With `answer_within`, the peer has that long to answer one ping before
 /// the connection is handed out ([`answered`]), and the connect fails
 /// where it does not.
+///
+/// The handshake judged the peer, and the rules may change before the
+/// connection is handed out: the wait for the ping alone may last the
+/// connect timeout. Nothing watches the connection until its task does. So
+/// a peer the rules refuse by then fails the connect with that refusal, as
+/// its handshake would have, whatever the wait ended with.
 pub(super) async fn connect_io<IO>(
     io: IO,
     peer: String,
@@ -524,11 +545,14 @@ where
     let mut pings = driver
         .ping_pong()
         .ok_or("the connection handed out no ping handle")?;
-    if let Some(within) = answer_within {
-        answered(&mut driver, &mut pings, within)
-            .await
-            .map_err(|why| DialFailure::unanswered(&peer, &why))?;
+    let answer = match answer_within {
+        Some(within) => answered(&mut driver, &mut pings, within).await,
+        None => Ok(()),
+    };
+    if let Some(refusal) = live.as_ref().and_then(Live::refusal) {
+        return Err(DialFailure::refused(&peer, refusal).into());
     }
+    answer.map_err(|why| DialFailure::unanswered(&peer, &why))?;
     let end = Arc::new(End {
         peer: live.as_ref().map(|live| Arc::new(live.peer().clone())),
         standing: live.as_ref().map(Live::standing),

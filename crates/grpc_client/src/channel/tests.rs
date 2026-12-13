@@ -11,7 +11,10 @@ use std::{
 };
 
 use http_body::Frame;
-use smg_peer_tls::testing::{handshake, Pair, ROUTER};
+use smg_peer_tls::{
+    testing::{handshake, lines, Pair, ROUTER},
+    Refusal,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::{TcpListener, TcpStream},
@@ -21,8 +24,8 @@ use tonic::codegen::{http, Body as _, Bytes, Service};
 
 use super::{
     connection::{
-        drive, open, spent_clock_waker, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW,
-        KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, STREAM_WINDOW,
+        connect_io, drive, open, spent_clock_waker, Connection, DialFailure, End, CLOCK_POLLS,
+        CONNECTION_WINDOW, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, STREAM_WINDOW,
     },
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
     normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, Shared, DEFAULT_CONNECT_TIMEOUT,
@@ -1125,6 +1128,69 @@ where
         is_transport_failure(&tonic::Status::from_error(Box::new(failure))),
         "the call in flight fails with a transport failure"
     );
+}
+
+/// A dial under this side's new certificate waits for the engine's answer
+/// to a ping. The files are read meanwhile, and deny the engine. Nothing
+/// watches the connection before its task does: the answer comes, and the
+/// dial would pass and hand a call a connection to an engine this side
+/// refuses. The dial fails with the refusal, as the handshake of a denied
+/// engine does. A dial with no wait fails the same way for a peer refused
+/// since its handshake.
+#[tokio::test]
+async fn a_peer_refused_before_its_dial_is_over_fails_the_dial() {
+    for waits in [true, false] {
+        let pair = Pair::new();
+        let (dialed, accepted) = handshake(
+            &pair.connector(&["spiffe://example/engine/{model}"]),
+            &pair.acceptor(&[ROUTER]),
+        )
+        .await;
+        let (client_io, live) = dialed.expect("a dial that passes");
+        let (server_io, _server_live) = accepted.expect("an accept that passes");
+        let deny = || {
+            pair.dialer_files
+                .put("deny.txt", &lines(&[&pair.listener.serial]));
+            pair.dialer_trust.reload();
+        };
+        let pings = Arc::new(AtomicUsize::new(0));
+        let peer = "engine.test:443".to_owned();
+
+        let dialled = if waits {
+            let within = Some(Duration::from_secs(5));
+            #[expect(clippy::disallowed_methods, reason = "test-only dial, joined below")]
+            let dial = tokio::spawn(connect_io(client_io, peer, Some(live), within));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!dial.is_finished(), "the dial waits for the peer's answer");
+            deny();
+            // The peer answers from here on.
+            #[expect(clippy::disallowed_methods, reason = "test-only frame-level peer")]
+            tokio::spawn(serve_frames(server_io, true, Arc::clone(&pings)));
+            let dialled = dial.await.expect("the dial's task");
+            assert_eq!(
+                pings.load(Ordering::SeqCst),
+                1,
+                "the peer answered the ping"
+            );
+            dialled
+        } else {
+            deny();
+            #[expect(clippy::disallowed_methods, reason = "test-only frame-level peer")]
+            tokio::spawn(serve_frames(server_io, true, Arc::clone(&pings)));
+            connect_io(client_io, peer, Some(live), None).await
+        };
+
+        let failure = dialled.expect_err("the dial of a peer this side refuses passed");
+        assert_eq!(
+            DialFailure::of(failure.as_ref()).and_then(DialFailure::refusal),
+            Some(Refusal::Denied),
+            "waits: {waits}: {failure}"
+        );
+        assert_eq!(
+            failure.to_string(),
+            "engine.test:443: the peer is refused: denied"
+        );
+    }
 }
 
 /// A peer that answers its pings keeps its connection: the pings go out
