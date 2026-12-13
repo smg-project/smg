@@ -30,7 +30,9 @@ fn router_config_and_pod() -> (MeshDiscoveryConfig, Pod) {
 
 #[test]
 fn test_apply_router_event_apply_then_delete() {
-    let (config, pod) = router_config_and_pod();
+    let (mut config, mut pod) = router_config_and_pod();
+    config.namespace = Some("blue".into());
+    pod.metadata.namespace.clone_from(&config.namespace);
     let cluster_state: ClusterState = Arc::default();
     let mut routers = RouterPods::default();
 
@@ -453,6 +455,48 @@ fn a_list_read_again_drops_the_router_pods_that_went() {
     assert_eq!(heard(Event::Init), None);
     assert_eq!(heard(Event::InitApply(r2)), None);
     assert_eq!(heard(Event::InitDone), NonZeroU32::new(1));
+}
+
+#[test]
+fn a_terminating_pod_cannot_withdraw_a_namesake_in_another_namespace() {
+    let (config, mut blue) = router_config_and_pod();
+    blue.metadata.namespace = Some("blue".into());
+    let mut green = blue.clone();
+    green.metadata.namespace = Some("green".into());
+    green.metadata.uid = Some("uid-green".into());
+    green.metadata.deletion_timestamp = Some(Time(Default::default()));
+    green.status = None;
+
+    let state = ClusterState::default();
+    let own = NodeState {
+        name: "this-gateway".into(),
+        address: "10.1.0.8:7000".into(),
+        status: NodeStatus::Alive as i32,
+        ..NodeState::default()
+    };
+    state.write().insert(own.name.clone(), own);
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    let mut apply = |event| routers.apply_router_event(&event, &config, &table, 7000);
+    apply(Event::Init);
+    apply(Event::InitApply(blue));
+    let probes = state.read()["this-gateway"].metadata.clone();
+    for event in [
+        Event::InitApply(green.clone()),
+        Event::InitDone,
+        Event::Delete(green),
+    ] {
+        apply(event);
+        let held = state.read();
+        let target = held.values().find(|node| node.address == "10.1.0.1:7100");
+        assert_eq!(target.map(status_of), Some(NodeStatus::Alive));
+        assert_eq!(held["this-gateway"].metadata, probes);
+    }
+    assert!(probes.contains_key("probe-pod:blue/r1"));
+
+    apply(Event::Init);
+    apply(Event::InitDone);
+    assert_eq!(status_of(&state.read()["blue/r1"]), NodeStatus::Down);
 }
 
 #[test]

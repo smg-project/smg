@@ -1,6 +1,6 @@
 //! Kubernetes watcher for SMG router Pods.
 //!
-//! Membership follows pod names, the gateway count follows Ready pod UIDs.
+//! Cluster-wide watches qualify pod names by namespace. The gateway count follows Ready pod UIDs.
 //! Only a completed list can tell the mesh which pods disappeared between watches.
 
 use std::{
@@ -200,6 +200,11 @@ impl RouterPods {
         let Some(name) = pod.metadata.name.as_deref() else {
             return;
         };
+        let qualified = match (&config.namespace, &pod.metadata.namespace) {
+            (None, Some(namespace)) => Some(format!("{namespace}/{name}")),
+            _ => None,
+        };
+        let name = qualified.as_deref().unwrap_or(name);
         let Some(uid) = pod.metadata.uid.as_ref() else {
             warn!("Router pod {name} has no UID, skipping");
             return;

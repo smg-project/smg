@@ -889,8 +889,8 @@ pub(crate) enum Write<'a> {
     NotReady(&'a str),
     /// A watch's pod `name`, deleted or terminating.
     Deleted(&'a str),
-    /// A watch's pod `name`, replaced by a new pod of that name: its report
-    /// ends and its member stands.
+    /// A new pod of the same name ends the old report and resets the alias
+    /// before the next Ready write. A confirmed member keeps its entry.
     Replaced(&'a str),
 }
 
@@ -953,7 +953,12 @@ fn ruled(
         }
     }
     let entry = match write {
-        Write::Replaced(_) => return None,
+        Write::Replaced(_) => {
+            let mut alias = held?.clone();
+            alias.metadata.get_mut(DISCOVERED)?.clear();
+            alias.version = alias.version.saturating_add(1);
+            alias
+        }
         Write::Leave => {
             let own = own?;
             return Some(NodeState {

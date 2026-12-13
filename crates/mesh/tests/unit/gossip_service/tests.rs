@@ -1258,6 +1258,36 @@ mod membership_rule {
         assert!(wrong.is_empty(), "{wrong:?}");
     }
 
+    #[test]
+    fn only_a_fresh_reply_can_retire_a_replacement_at_the_same_socket() {
+        use NodeStatus::Alive;
+
+        for replaced_first in [true, false] {
+            let state = table(&[&entry("m", OWN, Alive, None)]);
+            let members = MemberTable::new(Arc::clone(&state), "m");
+            let (_, pod) = members.pod_ready("r1", POD.into()).expect("first pod");
+            let pending = Probe::start(&pod, &state.read(), "m");
+
+            if replaced_first {
+                members.pod_replaced("r1");
+            }
+            let old = answer("old", POD, Alive);
+            let late = GossipController::record_in_table(&state, "m", &pending, &old);
+            if !replaced_first {
+                members.pod_replaced("r1");
+            }
+            members.pod_ready("r1", POD.into());
+
+            let replacement = state.read()["r1"].clone();
+            assert_eq!(replacement.status(), Alive);
+            assert_eq!(late.is_none(), replaced_first);
+            let fresh = Probe::start(&replacement, &state.read(), "m");
+            let new = answer("new", POD, Alive);
+            GossipController::record_in_table(&state, "m", &fresh, &new).expect("new pod answered");
+            assert_eq!(state.read()["r1"].metadata[DISCOVERED].as_slice(), b"new");
+        }
+    }
+
     /// A relist can move the pod while the old socket still answers.
     #[test]
     fn a_late_reply_leaves_an_entry_that_moved_while_the_probe_ran() {
