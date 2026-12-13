@@ -548,15 +548,19 @@ fn note_probe_address(
                 SocketReports::checked(own, key);
             }
         }
-        // A pod event ends its pod's report alone.
+        // A ready pod at this node's own address ends its pod's report alone.
         Write::Ready { .. } => {
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
         }
         // A peer's report outlives the pod, but no reply sent before the pod
-        // went away may restore the member.
+        // went away may restore the member. Only the pod's own going away
+        // counts: a report held for it, or a new pod. A relist that finds the
+        // pod still not ready, or gone, leaves later probes standing.
         Write::NotReady(_) | Write::Deleted(_) | Write::Replaced(_) => {
-            own.metadata.remove(&format!("{POD_PROBE}{name}"));
-            SocketReports::restart(own, format!("{PEER_PROBE}{name}"));
+            let reported = own.metadata.remove(&format!("{POD_PROBE}{name}"));
+            if reported.is_some() || matches!(write, Write::Replaced(_)) {
+                SocketReports::restart(own, format!("{PEER_PROBE}{name}"));
+            }
         }
         Write::Leave | Write::Peer(_) | Write::Retire { .. } | Write::Answer { .. } => {}
     }
