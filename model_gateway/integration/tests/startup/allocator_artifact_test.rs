@@ -7,7 +7,34 @@
     not(target_env = "musl")
 ))]
 
-use std::process::Command;
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+/// Resolves the canonical entry-point source file declared for `[[bin]]`
+/// `bin_name` in `manifest_dir/Cargo.toml`.
+fn bin_entry_point(manifest_dir: &Path, bin_name: &str) -> Result<PathBuf, String> {
+    let manifest = manifest_dir.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest)
+        .map_err(|e| format!("read {}: {e}", manifest.display()))?;
+    let doc: toml::Value =
+        toml::from_str(&text).map_err(|e| format!("parse {}: {e}", manifest.display()))?;
+    let rel = doc
+        .get("bin")
+        .and_then(toml::Value::as_array)
+        .and_then(|bins| {
+            bins.iter()
+                .find(|b| b.get("name").and_then(toml::Value::as_str) == Some(bin_name))
+        })
+        .and_then(|b| b.get("path"))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| format!("[[bin]] {bin_name} with path in {}", manifest.display()))?;
+    manifest_dir
+        .join(rel)
+        .canonicalize()
+        .map_err(|e| format!("canonicalize {rel} from {}: {e}", manifest.display()))
+}
 
 /// Runs the executable with jemalloc's JSON statistics printed at exit under
 /// the given `_RJEM_MALLOC_CONF` and returns the statistics text (stderr).
@@ -48,6 +75,13 @@ fn option_number(opt: &str, name: &str) -> Option<u64> {
 
 #[test]
 fn smg_binary_uses_global_jemalloc() {
+    let integ_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let gateway_dir = integ_dir.parent().expect("model_gateway directory");
+    assert_eq!(
+        bin_entry_point(integ_dir, "smg-test-gateway").expect("smg-test-gateway entry point"),
+        bin_entry_point(gateway_dir, "smg").expect("smg entry point"),
+        "smg-test-gateway and the shipped smg binary must share the same entry point"
+    );
     let stats = jemalloc_stats("stats_print:true,stats_print_opts:J")
         .expect("jemalloc statistics from the SMG executable");
     assert!(

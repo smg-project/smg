@@ -177,8 +177,16 @@ run_commands() {
         if [ "$mode" = build ]; then
             # Doc tests compile when they run; cargo refuses --doc with --no-run.
             case " $cargo_args " in *" --doc "*) continue ;; esac
-            # shellcheck disable=SC2086
-            (set -x; cargo test $cargo_args --no-run)
+            if [ "$shard" = gateway-unit ]; then
+                # Build `smg` rlib in parallel with the unit-test binary so the
+                # `--doc` step during `run` reuses it instead of compiling the
+                # rlib serially inside the test timeout.
+                # shellcheck disable=SC2086
+                (set -x; cargo test $cargo_args --bin smg --no-run)
+            else
+                # shellcheck disable=SC2086
+                (set -x; cargo test $cargo_args --no-run)
+            fi
         # A shard names several binaries per invocation and may run several
         # invocations: without --no-fail-fast cargo stops at the first binary that
         # fails, and under the script's errexit a failed invocation would end this

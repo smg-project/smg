@@ -258,7 +258,7 @@ jobs:
         with:
           path: |
             crates/tokenizer/.tokenizer_cache/bellwether
-            model_gateway/integration/.tokenizer_cache/bellwether
+            model_gateway/.tokenizer_cache/bellwether
           key: bellwether-tokenizers-shared-${{ hashFiles('.bellwether/fixtures-plain/*/manifest.toml', 'model_gateway/integration/tests/bellwether_*.rs', 'crates/tokenizer/tests/bellwether_*.rs') }}
           restore-keys: |
             bellwether-tokenizers-
@@ -274,7 +274,7 @@ jobs:
         with:
           path: |
             crates/tokenizer/.tokenizer_cache/bellwether
-            model_gateway/integration/.tokenizer_cache/bellwether
+            model_gateway/.tokenizer_cache/bellwether
           key: bellwether-tokenizers-shared-${{ hashFiles('.bellwether/fixtures-plain/*/manifest.toml', 'model_gateway/integration/tests/bellwether_*.rs', 'crates/tokenizer/tests/bellwether_*.rs') }}
           restore-keys: |
             bellwether-tokenizers-
@@ -296,14 +296,21 @@ jobs:
       - name: One tokenizer cache directory for both harnesses
         run: |
           set -euo pipefail
-          shared=model_gateway/integration/.tokenizer_cache/bellwether
-          mirror=crates/tokenizer/.tokenizer_cache/bellwether
-          mkdir -p "$shared" "$(dirname "$mirror")"
-          if [ -d "$mirror" ] && ! [ -L "$mirror" ]; then
-            rm -r "$mirror"
-          fi
-          [ -L "$mirror" ] || ln -s "../../../$shared" "$mirror"
-          ls -ld "$mirror"
+          shared=model_gateway/.tokenizer_cache/bellwether
+          mkdir -p "$shared"
+          for pair in \
+            "crates/tokenizer/.tokenizer_cache/bellwether:../../../$shared" \
+            "model_gateway/integration/.tokenizer_cache/bellwether:../../.tokenizer_cache/bellwether"
+          do
+            mirror=${pair%%:*}
+            target=${pair#*:}
+            mkdir -p "$(dirname "$mirror")"
+            if [ -d "$mirror" ] && ! [ -L "$mirror" ]; then
+              rm -r "$mirror"
+            fi
+            [ -L "$mirror" ] || ln -s "$target" "$mirror"
+            ls -ld "$mirror"
+          done
 
       # One build for the test targets, so they build with the same features
       # (the tokenizer files are downloaded over the TLS backend the gateway
@@ -415,7 +422,7 @@ jobs:
         with:
           path: |
             crates/tokenizer/.tokenizer_cache/bellwether
-            model_gateway/integration/.tokenizer_cache/bellwether
+            model_gateway/.tokenizer_cache/bellwether
           key: ${{ steps.tokenizers.outputs.cache-primary-key }}
 
       # The per-case reports, one file per harness: what the log summarizes

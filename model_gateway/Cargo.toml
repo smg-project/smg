@@ -14,10 +14,6 @@ authors = [
 keywords = ["llm", "inference", "gateway", "load-balancer", "openai"]
 readme = "../README.md"
 categories = ["web-programming", "network-programming"]
-# Integration tests live in `integration/` (package `smg-gateway-tests`) so
-# this crate's unit-test binary has no dependency on `smg` and compiles in
-# parallel with the `smg` rlib.
-autotests = false
 
 [features]
 default = ["grpc-client", "jemalloc-stats", "providers"]

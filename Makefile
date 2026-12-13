@@ -45,7 +45,7 @@ help: ## Show this help message
 
 build: ## Build the project in release mode
 	@echo "Building Shepherd Model Gateway..."
-	@cargo build --release
+	@cargo build --release --workspace --exclude smg-gateway-tests
 
 test: ## Run all tests
 	@echo "Running tests..."
