@@ -5,10 +5,13 @@
 
 use std::path::{Path, PathBuf};
 
-use rustls::crypto::ring;
-use tonic::transport::{Certificate, Identity, ServerTlsConfig};
+use rustls::{
+    crypto::ring,
+    pki_types::{pem::PemObject, CertificateDer},
+};
+use tonic::transport::{Certificate, ClientTlsConfig, Identity, ServerTlsConfig};
 
-use super::config::Tls;
+use super::{config::Tls, principal::certificate_names};
 
 /// Installs the process crypto provider (ring) where none is installed yet:
 /// whichever caller comes first installs it, and the others find it.
@@ -18,7 +21,8 @@ pub(crate) fn install_crypto_provider() {
 
 /// A listener's TLS material, read.
 pub(crate) struct Material {
-    identity: Identity,
+    cert: Vec<u8>,
+    key: Vec<u8>,
     client_ca: Option<Certificate>,
 }
 
@@ -47,7 +51,8 @@ impl Material {
             None => None,
         };
         Ok(Self {
-            identity: Identity::from_pem(cert, key),
+            cert,
+            key,
             client_ca,
         })
     }
@@ -57,10 +62,24 @@ impl Material {
         self.client_ca.is_some()
     }
 
+    fn identity(&self) -> Identity {
+        Identity::from_pem(&self.cert, &self.key)
+    }
+
+    pub(super) fn client_config(&self, controller_id: &str) -> Option<ClientTlsConfig> {
+        let ca = self.client_ca.as_ref()?;
+        let leaf = CertificateDer::from_pem_slice(&self.cert).ok()?;
+        certificate_names(&leaf, controller_id).then(|| {
+            ClientTlsConfig::new()
+                .ca_certificate(ca.clone())
+                .identity(self.identity())
+        })
+    }
+
     /// The transport's server configuration: the identity, and with a
     /// client authority a required client certificate.
     pub(crate) fn server_config(&self) -> ServerTlsConfig {
-        let config = ServerTlsConfig::new().identity(self.identity.clone());
+        let config = ServerTlsConfig::new().identity(self.identity());
         match &self.client_ca {
             Some(ca) => config.client_ca_root(ca.clone()),
             None => config,

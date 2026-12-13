@@ -220,7 +220,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 - The stages of a profile whose name and text did not change stand too, with what they hold.
 
-- That holds where `signals` and every view field except `headers` and `routing_key` agree.
+- That holds where `signals` and every view field except `headers`, `priority` and `routing_key` agree.
 
 - A profile that names a plugin is built anew where the plugin's entry under `plugins` changed.
 
@@ -644,10 +644,10 @@ At each grant of credit the link ends one such wait for each credit it then hold
 A ticket past that room waits for the next grant.
 A ticket that a controller issued does not wait for room: its wait ends at the turn its controller tells, or one second on.
 
-A request that passes books its part on the admission's load limits until its send is counted.
+The pick of a request that passes puts its part on the picked worker until its send is counted.
 The words of its lease end the booking: `Placement::sent`, a release and the placement's drop.
-A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
-Such a request is in no load limit from that decision to its send.
+A retry keeps no booking, and neither does a decision that a placing call makes again behind a pick it gave up.
+Such a request stands on no worker's load from that decision to its send.
 
 The placing calls alone take a ticket back.
 A request that a host decides by its own lists passes the same hold, and that call hands no ticket back.
@@ -663,7 +663,8 @@ See [the Rust view types](../src/engine/view.rs) and [the wire records](../contr
 
 | Signal | Where it comes from |
 |---|---|
-| Model, phase, tenant, namespace seed, priority, streaming, output limit, prompt size, media counts, retry attempt and seed | The caller's `RequestFacts`. |
+| Model, phase, tenant, namespace seed, streaming, output limit, prompt size, media counts, retry attempt and seed | The caller's `RequestFacts`. |
+| Priority | The engine applies the [tenant's cap](policy-spec.md#tenants) under a spec that states or reads priority and otherwise keeps the host's number. |
 | Request hashes and headers | The caller: hashes of token blocks or of text windows, and headers as positions in `view.headers`. |
 | Ready, draining, stall, breaker and reachability | Membership and health probes, plus the asking gateway's vetoes and wire constraints. |
 | Running, queued and waiting uncached work, KV usage and active KV usage, drain rate, resident tokens, admission window, sample age and source | Host load reports. |

@@ -55,9 +55,8 @@ pub(super) enum PairBeside {
     /// A binding names a shadow, and no admission is on: each side's
     /// shadow is asked and what it said is counted.
     Shadows,
-    /// An admission is on, and none keeps a booking (`mode: count-only` at the whole `share`): a
-    /// pair's first decision is judged ahead of it ([`admitted::pair`](super::admitted::pair)),
-    /// then the pair is decided as any is. The sides' shadows are asked where a binding names one.
+    /// An admission is on, none keeps a booking: [`admitted::pair`](super::admitted::pair) judges
+    /// a pair's first decision ahead of it; each side's shadow is asked where a binding names one.
     Judges,
     /// An admission keeps a booking
     /// ([`Hold::keeps`](crate::engine::framework::admission::Hold::keeps) says under which modes).
@@ -131,9 +130,13 @@ pub(in crate::engine) struct InForce {
     /// The bands the admissions that keep a booking hold, as one inclusive range, empty where none
     /// does. Read behind [`Self::pair_beside`], and by [`Self::holds_band`].
     held_bands: (i32, i32),
-    /// Whether the document states a tenant's highest band (`tenants`): each request's band is then
-    /// cut to its tenant's, once, where it enters a call ([`Loaded::cut_copy`], [`Loaded::made`]).
+    /// Whether the document states a priority or reads one (`Engine::cuts_bands`): each request's
+    /// band is then made and cut to its tenant's cap, once, where it enters a call
+    /// ([`Loaded::make_band`], [`Loaded::made`]).
     pub(super) cuts_bands: bool,
+    /// The lowest cap of the document's priority table (`TenantBands::least_cap`): a made band at
+    /// or under it needs no lookup ([`Loaded::cut_made`]). `i32::MAX` where no table is held.
+    pub(super) least_cap: i32,
     /// Whether an admission that is on states a limit of tokens.
     pub(super) settles: bool,
     /// Whether an admission may put a placed request out.
@@ -141,10 +144,8 @@ pub(in crate::engine) struct InForce {
     /// [`Self::settles`] and not [`Self::lists`]: one that does both is told on the listing's road
     /// ([`InProcess::told_listed`](super::InProcess)), which tells the limits' part itself.
     pub(super) settles_alone: bool,
-    /// Whether a leased placement tells its end: the document takes a lease's end
-    /// ([`Self::takes`]), or states a limit of tokens ([`Self::settles`]), whose true-up takes it.
-    /// The word is the document's: under such a limit every leased placement tells its end, and the
-    /// limits take that of a request they charged.
+    /// Whether every leased placement tells its end: lease ends are taken ([`Self::takes`]), or the
+    /// document states a limit of tokens, whose true-up takes the end of a request it charged.
     tells_ends: bool,
     /// The generation behind whose leases a pair's decode call issues its side in line; behind a
     /// lease of another number it issues the side on a road apart ([`Self::behind`] says why).
@@ -155,9 +156,8 @@ pub(in crate::engine) struct InForce {
     /// A number no document of the engine bears, where one is known: below the first document's,
     /// or strictly between two in a row, as each document's number is above the one before.
     unborne: Option<u64>,
-    /// Whether a binding names a second profile, a shadow or a canary ([`SHADOWS`], [`CANARIES`]),
-    /// or matches by a fact of the request beside a profile that reads who holds a prompt
-    /// ([`Engine::list_word_at`](crate::engine::Engine::list_word_at) says what a list then keeps).
+    /// Whether a binding names a shadow or canary, or matches by a fact of the request beside a
+    /// profile reading who holds a prompt ([`list_word_at`](crate::engine::Engine::list_word_at)).
     pub(super) any_second: bool,
     /// Whether a binding names an admission that is on, one that states a load or a rate limit.
     /// Read behind a single request's test of [`Self::asks_ahead`], which such a document sets.
@@ -165,22 +165,18 @@ pub(in crate::engine) struct InForce {
     /// Whether an admission that is on states a limit: a request is then charged ahead of its
     /// judge and of its hold ([`super::admitted::charge`]). Read behind [`Self::admits`].
     pub(super) charges: bool,
-    /// Whether a limit of an admission that is on states the budget of an input kind.
+    /// Whether a limit of an admission that is on states the budget of a part of the input.
     pub(super) limits_estimate: bool,
     /// Whether a load limit of an admission that is on reads the tokens left to prefill. A pair's
     /// judge tests it once, in line ([`super::hold::pair_inside`]).
     pub(super) sizes: bool,
-    /// Whether an `epd` binding sizes its requests ([`super::encode`]). An encode request of a
-    /// document that tells two bindings of a model apart by a fact of the request runs no row of
-    /// the sized road: no side of the plan reads who holds a prompt there, whatever a `single`
-    /// reads.
+    /// Whether an `epd` binding sizes its requests ([`super::encode`]). An encode request runs
+    /// no sized row under a document telling a model's bindings apart by a fact of the request.
     pub(super) sizes_encode: bool,
     /// Whether a load limit of an admission that is on reads the encoders' pool.
     pub(super) load_limits_encoders: bool,
-    /// Whether the call's first ask may be answered the rows a rank left in front, however few. Not
-    /// under a shadow: its profile decides on the same borrow of the thread's buffers. A request
-    /// its binding's canary decides is answered up to four, but where the canary is asked by the
-    /// request ([`decide_by_request`](crate::engine::records::decide_by_request)).
+    /// Whether the call's first ask may be answered the rows a rank left in front, however few; a
+    /// request its binding's canary decides is answered up to four (`records::decide_by_request`).
     pub(super) fronts_first_asks: bool,
     /// Whether the document keeps a sample of its decisions (`explain.sample` is not zero). Tested
     /// by a whole decision ([`super::sample::whole`]) and by [`Self::reads_best_rows`].
@@ -195,12 +191,10 @@ pub(in crate::engine) struct InForce {
     /// binding's place and then by name ([`Self::named`]). Empty where no binding says so.
     named: Box<[Named]>,
     /// The number a thread keeps its sample count and its run of lease ids under: the document's
-    /// own, or for a named profile's document that of the document it is held beside, so a thread
-    /// that takes plain and named requests in turn starts neither over.
+    /// own (a named profile's: its holder's), so plain and named requests in turn restart neither.
     pub(super) thread_keeps_under: u64,
-    /// What a placement that owes its send under no lease takes of the document counting the send:
-    /// [`Self::applied`] plus one where an admission states a load limit, else zero. Zero, as past
-    /// 4,294,967,294 documents of one process, owes no end.
+    /// What a placement owing its send under no lease takes of the document counting it: zero (no
+    /// end), or under an admission's load limit one above [`Self::applied`] while a `u32` holds it.
     pub(super) ends_unleased: u32,
 }
 
@@ -241,12 +235,15 @@ pub(super) enum SingleFirst {
     /// A decision, handed the request as its maker; a plain request of a place one pick decides is
     /// answered that place inside it, ahead of its making.
     Decision,
-    /// The request's place by one pick, ahead of the request's maker: one pick decides every single
-    /// place ([`Engine::singles_alone`](crate::engine::Engine::singles_alone), a charged one
-    /// included) or each by a fact of the request ([`FirstAsk::picked_by_request`]), and is a plain
-    /// request's whole answer ([`InForce::leases_or_samples`]), so nothing of it is built. One
-    /// whose pick keeps nobody is asked a decision behind that pick, as is one whose charged place
-    /// is under a limit of tokens ([`FirstAsk::picks_charged`]).
+    /// The request's place by one pick, ahead of the request's maker
+    /// ([`Engine::singles_alone`](crate::engine::Engine::singles_alone)).
+    /// # Invariants
+    /// - One pick decides every single place, a charged one included, or each by a fact of the
+    ///   request ([`FirstAsk::picked_by_request`]).
+    /// - The pick is a plain request's whole answer ([`InForce::leases_or_samples`]), so nothing of
+    ///   it is built.
+    /// - A request whose pick keeps nobody is asked a decision behind that pick, as is one whose
+    ///   charged place is under a limit of tokens ([`FirstAsk::picks_charged`]).
     Place,
     /// The worker the request names, its number read ahead of a decision: the spec names a target
     /// source ([`AppliedSpec::names_target`]).
@@ -406,6 +403,41 @@ impl InForce {
         );
     }
 
+    /// Warns once, at the document's start, of each value of `view.priority.values` that no
+    /// request can claim: its number stands above every cap the document holds
+    /// (`TenantBands::unclaimed`), so a request carrying it is cut to its tenant's cap. A
+    /// document with no table says nothing.
+    fn warn_of_unclaimed_priorities(spec: &AppliedSpec) {
+        let unclaimed: Vec<String> = spec
+            .engine()
+            .unclaimed_priorities()
+            .map(|(value, at)| format!("{value} ({at})"))
+            .collect();
+        if unclaimed.is_empty() {
+            return;
+        }
+        warn!(
+            generation = spec.generation(),
+            values = %unclaimed.join(", "),
+            "no request can claim these values of `view.priority`, which stand above every tenant's cap, so a request that carries one is cut to its tenant's cap: write a `max_priority` under `tenants`, for the tenants that may claim them or for `\"*\"`"
+        );
+    }
+
+    /// Warns, naming each path, where a queue lets its requests be evicted (`preemptible`) and no
+    /// queue over it writes `can_preempt: true` ([`AppliedSpec::unreached_preemptible`]). The
+    /// spec loads, but nothing evicts a request of such a queue, and nothing else says so.
+    fn warn_of_unreached_preemptible(spec: &AppliedSpec) {
+        let paths = spec.unreached_preemptible();
+        if paths.is_empty() {
+            return;
+        }
+        warn!(
+            generation = spec.generation(),
+            queues = %paths.join(", "),
+            "a queue writes `preemptible`, and no queue over it writes `can_preempt: true`: nothing evicts a request of the queue, so the word has no effect"
+        );
+    }
+
     /// Says one line, and no warning, where an admission that is on has a `share` of `auto`,
     /// written or left out, and the host states no count of hosts
     /// ([`StageRegistry::stating_hosts`](crate::stages::StageRegistry::stating_hosts)). Several
@@ -418,6 +450,27 @@ impl InForce {
                 "an admission's `share` is `auto` and this host states no count of hosts: it is one host alone, and takes the whole of each load limit and each rate limit"
             );
         }
+    }
+
+    /// Warns of each binding of `pd-pair` or `epd` that stands behind a `single` binding which can
+    /// take the prefill of a pair of a model the two share
+    /// ([`Engine::pairs_behind_singles`](crate::engine::Engine::pairs_behind_singles)): that pair
+    /// is declined, and its binding is not asked. Bindings are named by their place, counted from
+    /// zero. Nothing is refused: the order still answers the models the two do not share.
+    fn warn_of_pairs_behind_singles(spec: &AppliedSpec) {
+        let behind = spec.engine().pairs_behind_singles();
+        if behind.is_empty() {
+            return;
+        }
+        let places: Vec<String> = behind
+            .iter()
+            .map(|(pair, single)| format!("{pair} behind {single}"))
+            .collect();
+        warn!(
+            generation = spec.generation(),
+            bindings = %places.join(", "),
+            "a binding of pd-pair or epd stands behind a binding of the single plan that shares a model with it: a pair's request that the single binding matches is declined, so write the pair's bindings first"
+        );
     }
 
     /// What the engine holds of `spec`, under the next number of the
@@ -460,6 +513,7 @@ impl InForce {
         let engine = spec.engine();
         let held_bands = engine.admitted().and_then(|admitted| admitted.held_bands());
         let cuts_bands = engine.cuts_bands();
+        let least_cap = engine.least_cap();
         let on = engine.admitted();
         let settles = on.is_some_and(|on| on.trues_up());
         let lists = on.is_some_and(|on| on.puts_out());
@@ -469,6 +523,7 @@ impl InForce {
         let sizes_encode = sizes && engine.sizes_epd();
         let load_limits_encoders = on.is_some_and(|on| on.reads_encoders());
         let holds_labels = engine.holds_labels();
+        // Not under a shadow: its profile decides on the same borrow of the thread's buffers.
         let fronts_first_asks = engine.fronts_by_rank()
             && !any_shadow
             && !samples
@@ -513,6 +568,7 @@ impl InForce {
             // No band lies in a range whose ends are crossed.
             held_bands: held_bands.unwrap_or((1, 0)),
             cuts_bands,
+            least_cap,
             settles,
             lists,
             settles_alone: settles && !lists,
@@ -998,9 +1054,11 @@ impl<'d> Loaded<'_, 'd> {
 impl InProcess {
     /// Says what an engine says of `spec` where it takes a document: a warning for an estimate of
     /// uncached tokens its view reads at 256 block hashes or fewer, one for a hash ring no request
-    /// of its binding can key, then a line, and no warning, where an admission's `share` is `auto`
-    /// and the host states no count of hosts. Each is said once for the document; the documents
-    /// held for its named profiles say nothing.
+    /// of its binding can key, one for a pair's binding behind a `single` one, one for the values
+    /// of its priority table no request can claim, and one where a queue permits eviction with
+    /// `preemptible` but no higher queue sets `can_preempt: true`.
+    /// It then logs an admission's `share` of `auto` at info level if no host count is stated.
+    /// Each is said once for the document. Documents held for its named profiles say nothing.
     ///
     /// An engine says them itself where it starts and where it puts a document in force, so a host
     /// that runs an engine does not call this. It is for a host that checks a document and starts
@@ -1009,31 +1067,24 @@ impl InProcess {
     pub fn warn_of_start(spec: &AppliedSpec) {
         InForce::warn_of_estimate_depth(spec);
         InForce::warn_of_keyless_rings(spec);
+        InForce::warn_of_pairs_behind_singles(spec);
+        InForce::warn_of_unclaimed_priorities(spec);
+        InForce::warn_of_unreached_preemptible(spec);
         InForce::say_of_one_host_alone(spec);
     }
 
-    /// Puts `spec` in force on the running engine: the next decision is made under it. A decision
-    /// under way ends under the document it began under, and so does a call that places a request,
-    /// whose decisions are all one document's ([`Self::place`]).
-    ///
-    /// Across the call stand the engine's clock; its session table, which takes the new document's
-    /// two times; its record of sent prompts, which a document that keys a model's record another
-    /// way (another index kind, or other boundaries under a hash index) can start anew; the stages
-    /// of each profile whose build did not change (`AppliedSpec::keep_from`); and each count of
-    /// sends the standing engine holds under the same settings. Any other count is built new and
-    /// takes a copy ([`Engine::succeed`]), but a load limit's count can go on with another standing
-    /// count (`Engine::keep_from`). Every other stage starts empty, a registered one too, and hears
-    /// no word of a lease issued under the standing document; a plugin hears on through its stage
-    /// built anew ([`say`]). The shadow counts start at zero.
-    ///
-    /// The engine's task ([`Self::run`]): a call that lands while it tells a newer snapshot reads
-    /// the one before until the task has kept the newer one, and its load limits read the newest at
-    /// the task's next step (the monitor's next publication, or the next upkeep). A list first
-    /// asked while the task tells a snapshot, at that upkeep too, enters its load limits with the
-    /// reports of the snapshot before, until the task's next telling: that upkeep where the list
-    /// was asked ahead of it, else the monitor's next publication. A list keeps the value the
-    /// engine made of it under each document until the list falls ([`LentList`]).
-    ///
+    /// Puts `spec` in force for the next decision; one under way, and a call placing a request
+    /// ([`Self::place`]), ends under the document it began under. Across the call stand the
+    /// engine's clock; its session table, under the new document's two times; its record of sent
+    /// prompts, which a document keying a model's record another way (another index kind, or other
+    /// boundaries under a hash index) can start anew; each profile's stages whose build did not
+    /// change (`AppliedSpec::keep_from`); and each count of sends under the same settings. Any
+    /// other count is built new and takes a copy ([`Engine::succeed`]); a load limit's count can go
+    /// on with another standing count (`Engine::keep_from`). Every other stage, a registered one
+    /// too, starts empty and hears no word of a lease issued under the standing document; a plugin
+    /// hears on through its stage built anew ([`say`]). A list keeps its value under each document
+    /// until it falls ([`LentList`]). While the task ([`Self::run`]) tells a snapshot, a call reads
+    /// the one before; a list first asked then reads that in its load limits till another is told.
     /// # Invariants
     /// - On return, on this thread, the stages built new have heard every worker standing in the
     ///   registry the program handed ([`Self::set_registry`]): the first decision finds them told.
@@ -1132,10 +1183,20 @@ impl InProcess {
         // Lock order: `telling`, then the file, then the load limits' `kept` or the `feed`.
         let push = self.tickets.pushing();
         push.tells(&*next);
+        // The digest a hello states is held from ahead of the store to behind it: a hello between
+        // would state the standing document's digest with the new one in force.
+        #[cfg(feature = "follower")]
+        let mut digest = self.digest.0.lock();
+        #[cfg(feature = "follower")]
+        {
+            *digest = next.spec.digest();
+        }
         self.document.store(next);
         // A case's step runs here, behind the store.
         #[cfg(test)]
         tests::run_behind_the_store();
+        #[cfg(feature = "follower")]
+        drop(digest);
         // The document first, its number second: an entry that reads the new number finds the new
         // document. Until then a thread that kept the standing one decides under it once more;
         // the other way round, an entry between would keep the standing one under the new number.
@@ -1200,6 +1261,7 @@ impl InProcess {
         Loaded {
             object: self,
             document,
+            reserved: None,
         }
     }
 }

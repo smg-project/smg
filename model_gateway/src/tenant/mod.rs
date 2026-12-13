@@ -197,33 +197,23 @@ pub fn canonical_tenant_key(identity: TenantIdentity) -> TenantKey {
     identity.into_key()
 }
 
-/// Whether `key` is a form [`TenantIdentity::into_key`] can actually
-/// produce for a *serving-path* request — i.e. one of `auth:<non-empty>`,
-/// `header:<non-empty>`, `ip:<valid address>`, or exactly `anonymous`.
-///
-/// Deliberately excludes [`TenantIdentity::Explicit`]'s raw, unprefixed
-/// form: that variant is only ever constructed by
-/// [`resolve_admin_target_tenant_key`] for admin routes, never by
-/// [`middleware::tenant_resolution`](crate::middleware::tenant_resolution)'s
-/// serving-path resolver. Any consumer that only ever looks keys up
-/// against serving-path-resolved tenants (e.g. rate-limit policy) can use
-/// this to catch a key that can never match a real request instead of
-/// silently never applying.
+/// Whether `key` has a serving request's form (`auth:<id>`, `header:<value>`,
+/// `ip:<address>` or `anonymous`). Only admin routes take explicit keys.
+/// Callers must check header trust separately.
 #[must_use]
 pub fn is_canonical_serving_tenant_key(key: &str) -> bool {
     if key == "anonymous" {
         return true;
     }
+    let valid_id = |id: &str| !id.is_empty() && id.len() <= MAX_TENANT_ID_LEN && id.trim() == id;
     if let Some(id) = key.strip_prefix("auth:") {
-        return !id.is_empty();
+        return valid_id(id);
     }
     if let Some(id) = key.strip_prefix("header:") {
         // Must match what a real header can decode to: trimmed, and
         // within HeaderValue::to_str()'s alphabet (HTAB or 0x20..=0x7E --
         // verified empirically; non-ASCII always fails to_str()).
-        return !id.is_empty()
-            && id.trim() == id
-            && id.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b));
+        return valid_id(id) && id.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b));
     }
     if let Some(addr) = key.strip_prefix("ip:") {
         // Must round-trip: parse() accepts non-canonical forms (e.g.

@@ -510,6 +510,11 @@ async fn a_decode_call_that_takes_no_decode_leaves_the_first_decisions() {
             assert_eq!((sent.side, sent.target_index), (side, 0), "{at}");
         }
         assert!(silent(&mut peer), "{at}");
+        // The controller's decode is sent: no request is placed without it.
+        let mut page = String::new();
+        host.engine.render_series(&mut page);
+        let family = "smg_policy_placed_without_controller_total";
+        assert!(!page.contains(family), "{at}");
     }
 }
 

@@ -36,11 +36,12 @@
 //! worker.
 //!
 //!
-//! The rows run under a document neither of whose pickers takes turns:
-//! the rule is then asked behind the call's first decision, which is
-//! what they hold. Under a picker that takes turns it is asked of both
-//! lists ahead of that decision ([`Ahead`]). One case holds every row's
-//! answer there against this document's
+//! The rows run under a document none of whose profiles holds a pair
+//! (`in_no_order`): the rule is then asked behind the call's first
+//! decision, which is what they hold. Under a profile that holds a pair
+//! it is asked of both lists ahead of that decision ([`Ahead`]): the
+//! rows' second document holds one by its pickers' turns. One case holds
+//! every row's answer there against this document's
 //! ([`every_row_is_answered_alike_where_the_rule_is_asked_ahead`]), and
 //! one the calls of the rule that the hold adds
 //! ([`the_hold_asks_each_list_ahead_and_a_held_calls_shed_asks_no_more`]).
@@ -726,9 +727,10 @@ pub(in super::super) fn holds(list: &[Stated]) -> Vec<u32> {
 }
 
 /// The stock pair document of `power_of_two` on both sides: neither
-/// picker takes turns, so a rule is asked behind the call's first
-/// decision. Under a binding that sheds a list wholly over its thresholds
-/// where `sheds`, and steers to it else.
+/// picker takes turns, and each draws two rows, so no scorer holds a pair
+/// either. A rule is asked behind the call's first decision. Under a
+/// binding that sheds a list wholly over its thresholds where `sheds`,
+/// and steers to it else.
 fn in_no_order(sheds: bool) -> &'static InProcess {
     stock("power_of_two", sheds)
 }

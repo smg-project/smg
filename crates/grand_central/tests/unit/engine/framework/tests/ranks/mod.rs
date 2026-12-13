@@ -958,6 +958,7 @@ fn the_rows_in_front_are_ordered_where_the_whole_pass_draws_among_them() {
         (0..32u32)
             .map(|at| {
                 let mut row = candidate(at, 0);
+                row.role = Role::Prefill;
                 row.load = Some(view::LoadRow {
                     running: 1,
                     queued: if at == 31 { queued } else { 0 },
@@ -1020,6 +1021,7 @@ fn at_a_temperature_of_zero_the_tempered_picker_is_handed_the_rows_in_front() {
     let pool: Vec<Candidate> = (0..32u32)
         .map(|at| {
             let mut row = candidate(at, 0);
+            row.role = Role::Prefill;
             row.load = Some(view::LoadRow {
                 running: 1,
                 queued: if at == 31 { 200 } else { 0 },
@@ -1070,6 +1072,7 @@ fn a_row_in_front_without_a_rate_drains_at_the_kept_rows_mean_rate() {
         (0..32u32)
             .map(|at| {
                 let mut row = candidate(at, 0);
+                row.role = Role::Prefill;
                 row.health.healthy = at < 28;
                 let rate = [1_000, 2_350, 33_000][usize::from(at >= 8) + usize::from(at >= 28)];
                 if at != bare || reports {

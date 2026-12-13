@@ -279,8 +279,8 @@ pub fn whole(path: &Path) -> Result<PathBuf> {
 }
 
 /// A new run folder under the system's temporary folder, made for this run
-/// alone, open to its owner alone, and kept after the run. Its name holds
-/// the time and the process, and it is made where nothing stands yet.
+/// alone and open to its owner alone. Its name holds the time and the
+/// process, and it is made where nothing stands yet.
 pub fn new_run_folder() -> Result<PathBuf> {
     use std::{
         env, process,
@@ -312,6 +312,20 @@ fn new_folder(under: &Path, names: impl IntoIterator<Item = String>) -> Result<P
         }
     }
     bail!("no new run folder could be made under {}", under.display())
+}
+
+/// Ends the run folder `out` after a run with these outcomes, and gives the
+/// line that tells where it stands, if one is due. A folder the harness made
+/// for this run (`made`) is removed once every cell passed. Neither a folder
+/// the user named nor one where a cell failed is removed.
+pub fn close_run_folder(out: &Path, made: bool, outcomes: &[Outcome]) -> Result<Option<String>> {
+    if !outcomes.iter().all(Outcome::passed) {
+        return Ok(Some(format!("the run folder is kept: {}", out.display())));
+    }
+    if made {
+        fs::remove_dir_all(out).with_context(|| format!("removing {}", out.display()))?;
+    }
+    Ok(None)
 }
 
 /// Whether `names` name the cell: where they name none, every cell is named.

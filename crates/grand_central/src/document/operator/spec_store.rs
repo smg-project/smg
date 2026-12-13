@@ -62,20 +62,20 @@
 //! this store's from then on: no read lists it, and the next write tries
 //! its removal first. A process that starts while the name stands cannot
 //! tell it from a generation that ran: it reads it as one on file, and
-//! runs it where it is the newest.
+//! runs it where it is the newest that runs.
 //!
-//! A start reads the directory: the highest number is the generation to
-//! run, and a file a write left under its temporary name is removed, or
-//! left in place where this user may not remove it. One that is gone by
-//! then is taken as removed, and a directory under such a name refuses the
-//! start. Any other name is left alone, the lock file's among them. Two
-//! files under one number, a directory another process holds, one renamed
-//! under the start's wait, one with no lock file where none can be made, or
-//! a path that leads to no directory, refuse the start by name. The
-//! [`RETAINED`] highest numbers are kept; an apply removes the files under
-//! them. A generation on file is read by the read call and by a rollback;
-//! the read call reads its file through the directory itself ([`read_at`]),
-//! under no lock of the door.
+//! A start reads the directory: the highest number whose document runs is
+//! the generation to run, and a file a write left under its temporary name
+//! is removed, or left in place where this user may not remove it. One that
+//! is gone by then is taken as removed, and a directory under such a name
+//! refuses the start. Any other name is left alone, the lock file's among
+//! them. Two files under one number, a directory another process holds, one
+//! renamed under the start's wait, one with no lock file where none can be
+//! made, or a path that leads to no directory, refuse the start by name.
+//! The [`RETAINED`] highest numbers are kept; an apply removes the files
+//! under them. A generation on file is read by the read call and by a
+//! rollback; the read call reads its file through the directory itself
+//! ([`read_at`]), under no lock of the door.
 //!
 //! [`DocumentManager`]: super::DocumentManager
 
@@ -101,8 +101,12 @@ use super::{Format, SpecRejected, MAX_DOCUMENT_BYTES};
 /// What a read says of a path that leads to no regular file.
 pub(crate) const NOT_A_FILE: &str = "the path leads to no regular file";
 
-/// How many generations a store keeps: the standing one and the seven
-/// before it.
+/// What a read says of a link under a generation's name: a generation is a
+/// file of the store's own directory, never one a link leads to.
+pub(crate) const LINK_NOT_FOLLOWED: &str = "a link under a generation's name is not followed";
+
+/// How many generations a store keeps: the highest numbers on file, the
+/// standing one and the seven before it unless a start refused newer ones.
 pub(crate) const RETAINED: usize = 8;
 
 /// The first letters of a name a write is in flight under: no start reads
@@ -161,7 +165,8 @@ pub enum StoreRefused {
     /// Two files, one in each form, are named by one number.
     #[error("generation {0} stands under two names")]
     TwoNames(u64),
-    /// The newest generation on file does not run.
+    /// No generation on file runs: the newest one names why. At a start
+    /// that runs an older one, each newer one is told so too.
     #[error("generation {generation}: {source}")]
     Rejected {
         /// The generation, by its file's name.
@@ -249,16 +254,31 @@ fn open_at(
     Ok(file)
 }
 
-/// The bytes on file for `persisted` in the directory `root`, read through
-/// the directory itself, one past the size bound at most: a longer file is
-/// refused by its size, not read whole. What is no regular file is refused
+/// The file of `persisted` in the directory `root`, opened to read: the
+/// one open of a generation's file, for its bytes and for its time. A link
+/// under the name is not followed, and what is no regular file is refused
 /// by its kind, unread ([`open_at`]): a pipe under a generation's name
 /// holds no start and no read call.
-pub(crate) fn read_at(root: &fs::File, persisted: Persisted) -> io::Result<Vec<u8>> {
+fn open_generation(root: &fs::File, persisted: Persisted) -> io::Result<fs::File> {
     use rustix::fs::{Mode, OFlags};
 
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW;
+    open_at(root, &file_name(persisted), flags, Mode::empty()).map_err(|error| {
+        match error.raw_os_error() {
+            Some(code) if code == rustix::io::Errno::LOOP.raw_os_error() => {
+                io::Error::other(LINK_NOT_FOLLOWED)
+            }
+            _ => error,
+        }
+    })
+}
+
+/// The bytes on file for `persisted` in the directory `root`, read through
+/// the directory itself ([`open_generation`]), one past the size bound at
+/// most: a longer file is refused by its size, not read whole.
+pub(crate) fn read_at(root: &fs::File, persisted: Persisted) -> io::Result<Vec<u8>> {
     let mut document = Vec::new();
-    open_at(root, &file_name(persisted), OFlags::RDONLY, Mode::empty())?
+    open_generation(root, persisted)?
         .take(MAX_DOCUMENT_BYTES + 1)
         .read_to_end(&mut document)?;
     Ok(document)
@@ -596,18 +616,12 @@ impl SpecStore {
     }
 
     /// When the file of `persisted` was written: when its generation was
-    /// applied. The file is asked through the directory this store holds.
+    /// applied. The file is asked through the directory this store holds
+    /// ([`open_generation`]).
     pub(crate) fn written(&self, persisted: Persisted) -> io::Result<SystemTime> {
-        use rustix::fs::{Mode, OFlags};
-
-        open_at(
-            &self.root,
-            &file_name(persisted),
-            OFlags::RDONLY,
-            Mode::empty(),
-        )?
-        .metadata()?
-        .modified()
+        open_generation(&self.root, persisted)?
+            .metadata()?
+            .modified()
     }
 
     /// Removes the file of `persisted` from the directory this store

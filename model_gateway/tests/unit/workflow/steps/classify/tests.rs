@@ -85,6 +85,26 @@ async fn a_redirect_answer_of_the_models_route_names_no_owner() {
     );
 }
 
+#[test]
+fn a_keyed_grpc_worker_skips_the_plain_http_classification_probes() {
+    use openai_protocol::worker::{ConnectionMode, WorkerSpec};
+    use smg_worker::workflow::WorkerKind;
+
+    use super::stated_kind;
+
+    for (url, mode) in [
+        ("grpc://engine:9000", ConnectionMode::Http),
+        ("grpcs://engine:9000", ConnectionMode::Http),
+        ("engine:9000", ConnectionMode::Http),
+        ("http://engine:9000", ConnectionMode::Grpc),
+    ] {
+        let mut spec = WorkerSpec::new(url);
+        spec.connection_mode = mode;
+        spec.api_key = Some("worker-key".to_owned());
+        assert_eq!(stated_kind(&spec), Some(WorkerKind::Local), "{url}");
+    }
+}
+
 #[tokio::test]
 async fn inference_pool_worker_classifies_as_local_without_probing_backend() {
     use std::sync::{

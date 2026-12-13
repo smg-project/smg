@@ -62,8 +62,6 @@ pub(super) struct ByHandRun {
     wake: Sender<()>,
     /// Whether the watch stands: the case's word.
     stands: Arc<AtomicBool>,
-    /// Whether the next keep of the watch is told a notice: the case's
-    /// word.
     told_at_keep: Arc<AtomicBool>,
     at_keep: AtKeep,
     stop: watch::Sender<bool>,
@@ -181,9 +179,8 @@ async fn a_watch_at_rest_takes_no_look_until_the_slow_look() {
     run.end().await;
 }
 
-/// A notice wakes a look once its burst has settled, and the look a poll
-/// behind it reads the file: an edit is in force a settle and a poll
-/// behind its notice.
+/// The look a poll behind a settled notice reads the file: an edit is in force
+/// a settle and a poll behind its notice.
 #[tokio::test(start_paused = true)]
 async fn a_notice_wakes_a_look_and_the_look_a_poll_behind_it_reads_the_file() {
     let bed = bed(LEAST_LOAD.as_bytes());
@@ -427,9 +424,8 @@ async fn a_configmaps_link_swap_wakes_the_watch() {
     watched.end().await;
 }
 
-/// A swap of any link of the directory that the file is read through wakes
-/// the watch, whatever the link's name: the file is a link into a version's
-/// directory through `data`, and the update renames a new link over `data`.
+/// A swap of any link of the directory that the file is read through wakes the
+/// watch, whatever its name: here the update renames a new link over `data`.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_swap_of_a_link_that_the_file_is_read_through_wakes_the_watch() {
@@ -452,10 +448,9 @@ async fn a_swap_of_a_link_that_the_file_is_read_through_wakes_the_watch() {
     watched.end().await;
 }
 
-/// A link in the file's path that is swapped names another directory, and
-/// nothing tells the watch that stands: it is on the directory of before.
-/// The next keep of the watch, which the slow look brings, starts it on the
-/// directory that the path names now, and an edit there is told.
+/// A swapped link in the file's path names another directory, and nothing tells
+/// the watch that stands. The next keep, which the slow look brings, starts it
+/// on the directory the path names now, and an edit there is told.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_swapped_link_in_the_files_path_has_its_new_directory_watched() {
@@ -485,10 +480,9 @@ async fn a_swapped_link_in_the_files_path_has_its_new_directory_watched() {
     assert!(told.is_ok(), "the edit in the new directory is told");
 }
 
-/// A link that names its target from the root is followed as one that
-/// names it from the directory: the file is a link to `active.yaml` by
-/// that file's whole path, and an edit of `active.yaml` in place names
-/// that file alone.
+/// A link that names its target from the root is followed as one that names it
+/// from the directory: the file is a link to `active.yaml` by its whole path,
+/// and an edit of `active.yaml` in place names that file alone.
 #[cfg(unix)]
 #[tokio::test]
 async fn an_edit_through_an_absolute_link_into_the_directory_wakes_the_watch() {
@@ -507,10 +501,9 @@ async fn an_edit_through_an_absolute_link_into_the_directory_wakes_the_watch() {
     watched.end().await;
 }
 
-/// A link may name the file's directory by another of its names: the file
-/// is a link to `active.yaml` through `alias`, a link to the directory. The
-/// walk follows it as the system does, and an edit of `active.yaml` in
-/// place wakes the watch.
+/// A link may name the file's directory by another of its names (`alias`, a
+/// link to the directory): the walk follows it as the system does, and an edit
+/// of `active.yaml` in place wakes the watch.
 #[cfg(unix)]
 #[tokio::test]
 async fn an_edit_through_a_link_by_another_name_of_the_directory_wakes_the_watch() {

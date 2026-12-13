@@ -68,7 +68,7 @@ pub(super) type Kind = (
 /// them. A worker that states nothing fails each but the window's: it
 /// takes a request of any size, so the worker that fails that demand
 /// states a window narrower than the request's input.
-pub(super) fn kinds() -> [Kind; 5] {
+pub(super) fn kinds() -> [Kind; 6] {
     let none = Demands::default();
     let nothing: fn(&mut FixedFacts) = |_| {};
     [
@@ -89,6 +89,19 @@ pub(super) fn kinds() -> [Kind; 5] {
             },
             |facts| facts.demands.references = true,
             nothing,
+        ),
+        (
+            "cache-partition",
+            Demands {
+                cache_salt: true,
+                extra_key: true,
+                ..none
+            },
+            |facts| {
+                facts.demands.support.cache_salt = true;
+                facts.demands.support.extra_key = true;
+            },
+            |facts| facts.demands.support.cache_salt = true,
         ),
         (
             "window",
