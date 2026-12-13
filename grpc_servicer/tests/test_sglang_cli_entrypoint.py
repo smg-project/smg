@@ -57,3 +57,47 @@ def test_sglang_cli_main_loads_plugins_parses_args_and_runs_serve_grpc(monkeypat
     assert calls[2] == ("serve_grpc", sentinel_args)
     assert calls[3][0] == "kill_process_tree"
     assert calls[3][2] is False
+
+
+def test_sglang_cli_main_cleans_up_process_tree_on_system_exit(monkeypatch):
+    cleaned_up: list[tuple[int, bool]] = []
+
+    sglang_pkg = types.ModuleType("sglang")
+    srt_pkg = types.ModuleType("sglang.srt")
+    plugins_mod = types.ModuleType("sglang.srt.plugins")
+    server_args_mod = types.ModuleType("sglang.srt.server_args")
+    utils_mod = types.ModuleType("sglang.srt.utils")
+    servicer_server_mod = types.ModuleType("smg_grpc_servicer.sglang.server")
+
+    plugins_mod.load_plugins = lambda: None
+    server_args_mod.prepare_server_args = lambda argv: object()
+    utils_mod.kill_process_tree = lambda pid, include_parent=False: cleaned_up.append(
+        (pid, include_parent)
+    )
+
+    async def fake_serve_grpc(_server_args):
+        raise SystemExit(2)
+
+    servicer_server_mod.serve_grpc = fake_serve_grpc
+
+    for name, mod in (
+        ("sglang", sglang_pkg),
+        ("sglang.srt", srt_pkg),
+        ("sglang.srt.plugins", plugins_mod),
+        ("sglang.srt.server_args", server_args_mod),
+        ("sglang.srt.utils", utils_mod),
+        ("smg_grpc_servicer.sglang.server", servicer_server_mod),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    from smg_grpc_servicer.sglang.__main__ import main
+
+    try:
+        main(["--model-path", "test-model"])
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("expected SystemExit(2)")
+
+    assert len(cleaned_up) == 1
+    assert cleaned_up[0][1] is False

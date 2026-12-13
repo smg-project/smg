@@ -15,6 +15,7 @@ passing ``--grpc-mode``.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sys
 
@@ -22,6 +23,11 @@ import sys
 def main(argv: list[str] | None = None) -> None:
     if argv is None:
         argv = sys.argv[1:]
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(name)s] %(levelname)s %(message)s",
+    )
 
     from sglang.srt.plugins import load_plugins
     from sglang.srt.server_args import prepare_server_args
