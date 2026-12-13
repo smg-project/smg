@@ -358,6 +358,23 @@ impl WorkerRuntime {
         })
     }
 
+    /// A read whose load fallback failed still learns the engine's rank width.
+    pub(crate) fn record_window_shape(
+        &self,
+        revision: u64,
+        ranks: RankCount,
+        labels: WindowLabels,
+    ) {
+        let mut reader = self.engine_window.lock();
+        let Some(read) = reader.as_mut() else {
+            return;
+        };
+        if self.revision() == revision && read.revision == revision {
+            read.ranks.include(ranks);
+            read.labels = Some(labels);
+        }
+    }
+
     pub(crate) fn retry_engine_window(&self, revision: u64) -> bool {
         let mut reader = self.engine_window.lock();
         let Some(read) = reader.as_mut() else {
@@ -404,9 +421,9 @@ impl WorkerRuntime {
         read.labels = Some(labels);
         read.retry = None;
         let window = answer.unwrap_or(RunningWindow::Unreported);
-        // A probe can supply the units of an earlier load. Its own count
-        // supersedes that load, but never one received during the probe.
-        if !newer_load && window != RunningWindow::Unreported {
+        // A probe can supply the units of an earlier load. Only its final
+        // count supersedes that load, and never one received during the probe.
+        if !newer_load && matches!(window, RunningWindow::Reported(_)) {
             read.latest_load = None;
         }
         if let Some((count, covered)) = read.latest_load {
@@ -439,10 +456,18 @@ impl WorkerRuntime {
         );
     }
 
-    pub(crate) fn awaiting_load_window(&self) -> Option<u64> {
+    #[cfg(test)]
+    pub(crate) fn window_settled(&self) -> bool {
         let reader = self.engine_window.lock();
-        let read = reader.as_ref()?;
-        (!read.complete(self.running_window())).then_some(read.revision)
+        reader
+            .as_ref()
+            .is_some_and(|read| read.complete(self.running_window()))
+    }
+
+    /// Loads follow the engine even after its window settles: a restart at
+    /// the same address can state another one.
+    pub(crate) fn load_window_revision(&self) -> Option<u64> {
+        Some(self.engine_window.lock().as_ref()?.revision)
     }
 
     pub(crate) fn observe_load_window(
@@ -456,14 +481,19 @@ impl WorkerRuntime {
             return false;
         };
         let current = self.running_window();
-        if self.revision() != revision || read.revision != revision || read.complete(current) {
+        if self.revision() != revision || read.revision != revision {
             return false;
         }
+        let settled = read.complete(current);
         read.ranks.include(ranks);
         let ranks = read.ranks.confirmed();
         let Some((count, complete)) = sample(ranks) else {
             return false;
         };
+        // Only a complete report replaces a settled window.
+        if settled && !complete {
+            return false;
+        }
         let window = count.window(read.labels, complete);
         read.observed = true;
         self.set_window(window);

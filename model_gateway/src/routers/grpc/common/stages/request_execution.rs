@@ -317,8 +317,8 @@ pub(crate) fn execute_plan<'a>(
         // both rooms. Waiting ahead of the encode take below also keeps the
         // encode jobs' SHM unclaimed for the duration: under the burst this gate
         // targets, holding it would queue a second scarce resource behind the
-        // decode window and throw the finished encode work away on a shed. The
-        // gate abstains when the engine reports no window.
+        // decode window and throw the finished encode work away on a shed. With
+        // no window reported the gate counts the rooms but never waits.
         let admission = match ctx
             .workers
             .as_ref()

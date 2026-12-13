@@ -102,6 +102,18 @@ fn admission_window(worker: &dyn Worker) -> Option<u16> {
     }
 }
 
+/// The rooms a dispatch may hold: the window, or no bound where none is
+/// stated. Rooms count either way, so a window that arrives later sees the
+/// dispatches already out. `None` when admission is off.
+fn admission_limit(worker: &dyn Worker) -> Option<usize> {
+    (!PD_ADMISSION_DISABLED.load(Ordering::Relaxed)).then(|| {
+        worker
+            .running_window()
+            .slots()
+            .map_or(usize::MAX, usize::from)
+    })
+}
+
 /// Latch the admission wait. Called once at startup from the router config.
 pub fn set_pd_admission_wait_secs(secs: u64) {
     PD_ADMISSION_WAIT_SECS.store(secs, Ordering::Relaxed);
@@ -225,16 +237,14 @@ async fn claim_within(
 /// Gate one disaggregated dispatch on the decode side's admission window,
 /// claiming the `rooms` bootstrap rooms it is about to post.
 ///
-/// `Ok(Some(guard))` holds the claim; `Ok(None)` means the engine reports no
-/// window and admission is not the gateway's to decide; `Err` is the shed the
-/// caller must return instead of dispatching.
+/// `Ok(Some(guard))` holds the claim; `Ok(None)` means admission is off;
+/// `Err` is the shed the caller must return instead of dispatching.
 pub(crate) async fn admit_decode(
     decode: &Arc<dyn Worker>,
     model_id: &str,
     rooms: usize,
 ) -> Result<Option<PdAdmissionGuard>, Response> {
-    // `None` (unreported, or a nonsense zero) leaves admission to the engine.
-    let Some(window) = admission_window(decode.as_ref()).map(usize::from) else {
+    let Some(window) = admission_limit(decode.as_ref()) else {
         return Ok(None);
     };
     // A plan always posts at least one room, whatever its sub-request count
@@ -265,7 +275,7 @@ pub(crate) async fn admit_decode(
     let wake = place.wake();
     let mut current = Some(window);
     let claim = claim_within(wait, wake.as_deref(), || {
-        current = admission_window(decode.as_ref()).map(usize::from);
+        current = admission_limit(decode.as_ref());
         current.is_none_or(|limit| {
             rooms > limit || (place.may_claim() && decode.try_admit_pd(rooms, limit))
         })
@@ -317,9 +327,8 @@ pub(crate) async fn admit_decode(
 
 /// What one try at a decode's gate came to ([`try_admit_decode`]).
 pub(crate) enum Tried {
-    /// The engine reports no window: the gate abstains, as [`admit_decode`]
-    /// does, and the dispatch holds no claim there.
-    NoWindow,
+    /// Admission is off: the dispatch holds no claim there.
+    Off,
     /// The rooms are claimed.
     Claimed(PdAdmissionGuard),
     /// The window is full, or an older place is in line for the rooms.
@@ -334,8 +343,8 @@ pub(crate) enum Tried {
 /// the place back whatever it came to. So a move passes no request that
 /// waits at `decode`, and a try that fails holds nothing.
 pub(crate) fn try_admit_decode(decode: &Arc<dyn Worker>, rooms: usize) -> Tried {
-    let Some(window) = admission_window(decode.as_ref()).map(usize::from) else {
-        return Tried::NoWindow;
+    let Some(window) = admission_limit(decode.as_ref()) else {
+        return Tried::Off;
     };
     let rooms = rooms.max(1);
     let place = Place::take(decode.as_ref(), rooms);
@@ -353,7 +362,7 @@ pub(crate) fn try_admit_decode(decode: &Arc<dyn Worker>, rooms: usize) -> Tried 
 
 /// Whether `decode`'s gate would seat one more room now: its running window
 /// has a room that none of the places already waiting at the gate is in line
-/// for. A worker that reports no window always would, as the gate abstains
+/// for. A worker that reports no window always would, as the gate has no bound
 /// there. Selection needs no queue lock to check each partner.
 ///
 /// A wider place ahead (a batched plan) counts every room it needs, though

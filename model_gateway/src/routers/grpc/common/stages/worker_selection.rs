@@ -1621,7 +1621,7 @@ impl WorkerSelectionStage {
                 return false;
             };
             let claim = match pd_admission::try_admit_decode(decode, 1) {
-                Tried::NoWindow => None,
+                Tried::Off => None,
                 Tried::Claimed(claim) => Some(claim),
                 Tried::Full => return false,
             };

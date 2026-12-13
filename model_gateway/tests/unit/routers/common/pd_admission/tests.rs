@@ -37,7 +37,7 @@ fn decode_worker(url: &str, window: Option<u16>) -> Arc<dyn Worker> {
 async fn an_old_decode_handle_sees_the_first_window_and_its_later_changes() {
     let old = decode_worker("grpc://127.0.0.1:9931", None);
     assert!(has_free_room(old.as_ref()));
-    assert!(matches!(try_admit_decode(&old, 1), Tried::NoWindow));
+    assert!(matches!(try_admit_decode(&old, 1), Tried::Claimed(_)));
     let one = decode_worker(old.url(), Some(1));
     assert!(one.inherit_shared_state_from(old.as_ref()));
     let held = admit_decode(&one, "m", 1)
@@ -57,13 +57,27 @@ async fn an_old_decode_handle_sees_the_first_window_and_its_later_changes() {
     assert!(futures::poll!(&mut queued).is_pending());
     let open = decode_worker(old.url(), None);
     assert!(open.inherit_shared_state_from(two.as_ref()));
-    assert!(queued.await.expect("no limit").is_none());
-    assert_eq!(open.pd_admitted(), 2);
+    let counted = queued.await.expect("no limit").expect("counted");
+    assert_eq!(open.pd_admitted(), 3);
     assert_eq!(open.pd_waiting_rooms(), 0);
-    assert!(matches!(try_admit_decode(&one, 1), Tried::NoWindow));
-    assert!(admit_decode(&two, "m", 3).await.expect("open").is_none());
-    drop((held, granted));
+    assert!(matches!(try_admit_decode(&one, 1), Tried::Claimed(_)));
+    assert!(admit_decode(&two, "m", 3).await.expect("open").is_some());
+    drop((held, granted, counted));
     assert_eq!(open.pd_admitted(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dispatch_out_before_the_first_window_counts_against_it() {
+    let open = decode_worker("grpc://127.0.0.1:9932", None);
+    let early = admit_decode(&open, "m", 1)
+        .await
+        .expect("no limit")
+        .expect("counted");
+    let one = decode_worker(open.url(), Some(1));
+    assert!(one.inherit_shared_state_from(open.as_ref()));
+    assert!(matches!(try_admit_decode(&one, 1), Tried::Full));
+    drop(early);
+    assert!(matches!(try_admit_decode(&one, 1), Tried::Claimed(_)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -210,7 +224,7 @@ async fn the_running_window_follows_registration_and_loads_on_every_wire() {
                 (ConnectionMode::Zmq, "tcp://a:9000"),
             ] {
                 for (first, ranks, later, expected) in [
-                    (Some(8), 1, 3, Some(8)),
+                    (Some(8), 1, 3, Some(3)),
                     (None, 1, 4, Some(4)),
                     (Some(8), 2, 4, Some(4)),
                     (None, 1, 0, None),
@@ -241,7 +255,7 @@ async fn the_running_window_follows_registration_and_loads_on_every_wire() {
                     let old: Arc<dyn Worker> = Arc::new(decode().build());
                     let id = registry.register(Arc::clone(&old)).expect("worker");
                     assert!(
-                        matches!(try_admit_decode(&old, 1), Tried::NoWindow),
+                        matches!(try_admit_decode(&old, 1), Tried::Claimed(_)),
                         "{case}"
                     );
                     let worker: Arc<dyn Worker> =
@@ -334,8 +348,6 @@ async fn the_running_window_follows_registration_and_loads_on_every_wire() {
                     assert_eq!(admission_window(worker.as_ref()), expected, "{case}");
                     assert_eq!(admission_window(old.as_ref()), expected, "{case}");
                     if let Some(limit) = expected {
-                        push(0, 77);
-                        assert_eq!(worker.running_window(), window, "{case}");
                         let Tried::Claimed(_held) = try_admit_decode(&worker, usize::from(limit))
                         else {
                             panic!("{case} did not admit the window");
@@ -347,7 +359,7 @@ async fn the_running_window_follows_registration_and_loads_on_every_wire() {
                     } else {
                         assert!(has_free_room(worker.as_ref()), "{case}");
                         assert!(
-                            matches!(try_admit_decode(&old, 1), Tried::NoWindow),
+                            matches!(try_admit_decode(&old, 1), Tried::Claimed(_)),
                             "{case}"
                         );
                     }
@@ -532,7 +544,7 @@ async fn register_and_dispatch(initial: u16, ranks: u16) {
         if initial == 0 {
             assert_eq!(capacity.source(), CapacitySource::Mixed);
             assert!(has_free_room(decode.as_ref()));
-            assert!(matches!(try_admit_decode(&decode, 1), Tried::NoWindow));
+            assert!(matches!(try_admit_decode(&decode, 1), Tried::Claimed(_)));
         } else {
             assert_eq!(capacity.current(), initial);
         }
@@ -626,7 +638,7 @@ async fn register_and_dispatch(initial: u16, ranks: u16) {
 /// One try with no wait claims a free room and holds nothing where the
 /// window is full. It yields to an older place that is in line for the
 /// room, so a dispatch that would move here passes no waiting request.
-/// Where no window is reported the gate abstains.
+/// Where no window is reported the gate counts the rooms without a bound.
 #[test]
 fn one_try_claims_now_or_holds_nothing() {
     let decode = decode_worker("grpc://one-try:9000", Some(1));
@@ -652,7 +664,7 @@ fn one_try_claims_now_or_holds_nothing() {
     );
 
     let open = decode_worker("grpc://no-window:9000", None);
-    assert!(matches!(try_admit_decode(&open, 1), Tried::NoWindow));
+    assert!(matches!(try_admit_decode(&open, 1), Tried::Claimed(_)));
 }
 
 /// The selection's read of the gate: a worker without a window always
@@ -715,8 +727,8 @@ fn a_waiting_batch_counts_every_room_it_needs() {
     assert!(has_free_room(decode.as_ref()));
 }
 
-/// An engine that reports no window keeps the pre-gate behavior: dispatch,
-/// however deep the gateway's in-flight count already is.
+/// An engine that reports no window never holds a dispatch, however deep the
+/// gateway's in-flight count already is; its rooms are still counted.
 #[tokio::test]
 async fn unknown_window_never_waits_or_sheds() {
     let decode = decode_worker("grpc://127.0.0.1:9901", None);
@@ -724,7 +736,9 @@ async fn unknown_window_never_waits_or_sheds() {
         decode.increment_load();
     }
     let admission = admit_decode(&decode, "m", 1).await.expect("no shed");
-    assert!(admission.is_none(), "an unreported window claims nothing");
+    assert!(admission.is_some(), "an unreported window counts the room");
+    assert_eq!(decode.pd_admitted(), 1);
+    drop(admission);
     assert_eq!(decode.pd_admitted(), 0);
 }
 

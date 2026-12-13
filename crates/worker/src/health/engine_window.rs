@@ -34,23 +34,38 @@ pub(super) async fn after_probe(worker: &dyn Worker, revision: u64, passed: bool
     let Some(previous) = runtime.begin_window_read(revision) else {
         return;
     };
-    match read(worker, previous).await {
-        Ok(info) => {
-            if runtime.record_engine_window(revision, info.answer, info.ranks, info.labels) {
+    let error = match read(worker, previous).await {
+        Ok(ServerWindow {
+            failed: None,
+            answer,
+            ranks,
+            labels,
+        }) => {
+            if runtime.record_engine_window(revision, answer, ranks, labels) {
                 warn!(
                     worker = worker.redacted_url(),
                     "Worker has no running window. Decode requests have room"
                 );
             }
+            return;
         }
-        Err(error) if runtime.retry_engine_window(revision) => {
-            warn!(
-                worker_url = %worker.redacted_url(),
-                %error,
-                "Could not read the running window, will retry on the next passing probe"
-            );
+        Ok(ServerWindow {
+            failed: Some(error),
+            ranks,
+            labels,
+            ..
+        }) => {
+            runtime.record_window_shape(revision, ranks, labels);
+            error
         }
-        Err(_) => {}
+        Err(error) => error,
+    };
+    if runtime.retry_engine_window(revision) {
+        warn!(
+            worker_url = %worker.redacted_url(),
+            %error,
+            "Could not read the running window, will retry after a passing probe"
+        );
     }
 }
 
@@ -108,7 +123,7 @@ pub(crate) fn on_load_report<G: Generation>(
     report: &WorkerLoadResponse,
     source: Report,
 ) {
-    let Some(revision) = runtime.awaiting_load_window() else {
+    let Some(revision) = runtime.load_window_revision() else {
         return;
     };
     if !report.ranks_are_dp_ranks() {
@@ -138,6 +153,8 @@ struct ServerWindow {
     answer: Option<RunningWindow>,
     ranks: RankCount,
     labels: WindowLabels,
+    /// The load fallback failed: the read is retried, keeping only the width.
+    failed: Option<String>,
 }
 
 async fn read(worker: &dyn Worker, previous: WindowLabels) -> Result<ServerWindow, String> {
@@ -174,7 +191,7 @@ async fn read(worker: &dyn Worker, previous: WindowLabels) -> Result<ServerWindo
         Ok(result) => result.map_err(|status| status.code()),
         Err(_) => Err(Code::DeadlineExceeded),
     };
-    info.with_loads(worker, loads)
+    Ok(info.with_loads(worker, loads))
 }
 
 fn server_window(
@@ -216,22 +233,19 @@ fn server_window(
         answer: supported.then_some(window),
         ranks: RankCount::new(ranks, 0),
         labels,
+        failed: None,
     })
 }
 
 impl ServerWindow {
-    fn with_loads(
-        mut self,
-        worker: &dyn Worker,
-        loads: Result<WorkerLoadResponse, Code>,
-    ) -> Result<Self, String> {
-        // A failed fallback cannot erase the rank width from server info.
+    fn with_loads(mut self, worker: &dyn Worker, loads: Result<WorkerLoadResponse, Code>) -> Self {
         let mut report = match loads {
             Ok(report) if report.ranks_are_dp_ranks() => report,
-            Err(code) if code != Code::Unimplemented && self.answer.is_none() => {
-                return Err(format!("GetLoads failed with {code}"));
+            Err(code) if code != Code::Unimplemented => {
+                self.failed = Some(format!("GetLoads failed with {code}"));
+                return self;
             }
-            _ => return Ok(self),
+            _ => return self,
         };
         value_bounds::bound_ranks(&mut report.loads, worker.dp_rank(), true);
         self.ranks.include(Report::Poll.ranks(&report));
@@ -241,7 +255,7 @@ impl ServerWindow {
                 count.window(Some(self.labels), complete)
             }),
         );
-        Ok(self)
+        self
     }
 }
 

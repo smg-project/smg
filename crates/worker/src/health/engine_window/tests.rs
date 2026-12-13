@@ -213,7 +213,7 @@ async fn an_engine_without_server_info_still_needs_all_its_registered_ranks() {
         });
         on_load_report(&registry, &worker, &state, &report, Report::Push);
         assert_eq!(worker.max_running_requests(), Some(expected));
-        assert_eq!(state.awaiting_load_window().is_some(), dp_rank == 0);
+        assert_eq!(!state.window_settled(), dp_rank == 0);
     }
 }
 
@@ -256,7 +256,7 @@ async fn pushed_ranks_cannot_declare_the_size_of_the_engine() {
             ..Default::default()
         });
         on_load_report(&registry, &engine, &state, &poll, Report::Poll);
-        assert_eq!(state.awaiting_load_window().is_some(), dp_rank == 0);
+        assert_eq!(!state.window_settled(), dp_rank == 0);
     }
     assert_eq!(engine.running_window(), RunningWindow::from(Some(3)));
 }
@@ -296,7 +296,7 @@ async fn a_single_push_cannot_settle_a_window_after_a_poll_named_two_ranks() {
         report.loads.push(rank(1, 4));
         on_load_report(&registry, &engine, &state, &report, Report::Push);
         assert_eq!(engine.max_running_requests(), Some(4));
-        assert_eq!(state.awaiting_load_window().is_some(), dp_rank_count == 1);
+        assert_eq!(!state.window_settled(), dp_rank_count == 1);
         on_load_report(&registry, &engine, &state, &report, Report::Poll);
         assert_eq!(engine.running_window(), RunningWindow::from(Some(4)));
         assert!(matches!(
@@ -311,7 +311,7 @@ async fn a_single_push_cannot_settle_a_window_after_a_poll_named_two_ranks() {
 }
 
 #[test]
-fn a_failed_load_read_keeps_the_width_from_server_info() {
+fn a_failed_load_read_is_retried_and_keeps_the_width_from_server_info() {
     let registry = WorkerRegistry::new();
     let worker: Arc<dyn Worker> = Arc::new(worker(ScriptedAnswers::reporting(Ok(&[]))));
     registry.register(Arc::clone(&worker)).expect("worker");
@@ -322,9 +322,10 @@ fn a_failed_load_read_keeps_the_width_from_server_info() {
     let labels = labels_of(&[("attn_dp_size", "2")]);
     let reply = server_window(worker.as_ref(), previous, Some(labels))
         .expect("server info")
-        .with_loads(worker.as_ref(), Err(Code::Unavailable))
-        .expect("the engine reported its width");
-    state.record_engine_window(revision, reply.answer, reply.ranks, reply.labels);
+        .with_loads(worker.as_ref(), Err(Code::Unavailable));
+    assert!(reply.failed.is_some(), "a failed fallback is a failed read");
+    state.record_window_shape(revision, reply.ranks, reply.labels);
+    assert!(state.retry_engine_window(revision));
     let mut report = WorkerLoadResponse::default();
     for (dp_rank, max_running_requests, expected) in [(0, 8, 16), (1, 4, 8)] {
         report.dp_rank_count += 1;
@@ -335,8 +336,30 @@ fn a_failed_load_read_keeps_the_width_from_server_info() {
         });
         on_load_report(&registry, &worker, &state, &report, Report::Poll);
         assert_eq!(worker.max_running_requests(), Some(expected));
-        assert_eq!(state.awaiting_load_window().is_some(), dp_rank == 0);
+        assert_eq!(!state.window_settled(), dp_rank == 0);
     }
+}
+
+#[tokio::test]
+async fn a_settled_window_follows_a_complete_report_after_the_engine_restarts() {
+    let report = |max_running_requests| WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            max_running_requests,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let registry = WorkerRegistry::new();
+    let worker: Arc<dyn Worker> = Arc::new(worker(ScriptedAnswers::answering_loads(report(32))));
+    registry.register(Arc::clone(&worker)).expect("worker");
+    let state = worker.runtime_state().expect("runtime");
+    state.request_engine_window();
+    after_probe(worker.as_ref(), worker.revision(), true).await;
+    assert_eq!(worker.running_window(), RunningWindow::from(Some(32)));
+    assert!(state.window_settled());
+    on_load_report(&registry, &worker, &state, &report(4), Report::Poll);
+    assert_eq!(worker.running_window(), RunningWindow::from(Some(4)));
 }
 
 #[tokio::test]
@@ -403,12 +426,9 @@ async fn a_poll_before_server_info_uses_the_width_that_arrives_later() {
         assert!(state.awaiting_window());
 
         after_probe(engine.as_ref(), engine.revision(), true).await;
-        let expected = match total {
-            None => RunningWindow::from(Some(8)),
-            Some(_) => RunningWindow::Provisional(NonZeroU32::new(12).expect("positive")),
-        };
-        assert_eq!(engine.running_window(), expected);
-        assert_eq!(state.awaiting_window(), total.is_some());
+        // A provisional handshake total never replaces the complete poll.
+        assert_eq!(engine.running_window(), RunningWindow::from(Some(8)));
+        assert!(!state.awaiting_window());
     }
 }
 
@@ -1047,6 +1067,38 @@ async fn attention_ranks_report_either_the_handshake_window_or_their_own_shares(
 }
 
 #[tokio::test]
+async fn a_provisional_probe_keeps_a_ranks_own_pushed_limit() {
+    let registry = WorkerRegistry::new();
+    let engine =
+        ScriptedAnswers::reporting(Ok(&[("max_running_requests", "8"), ("attn_dp_size", "2")]));
+    let worker: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("grpc://a:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .engine_connection(engine)
+            .dp_config(1, 2)
+            .build(),
+    );
+    registry.register(Arc::clone(&worker)).expect("worker");
+    let state = worker.runtime_state().expect("runtime");
+    state.request_engine_window();
+    after_probe(worker.as_ref(), worker.revision(), true).await;
+    assert_eq!(worker.max_running_requests(), Some(4));
+    let push = WorkerLoadResponse {
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 1,
+            max_running_requests: 6,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    on_load_report(&registry, &worker, &state, &push, Report::Push);
+    assert_eq!(worker.max_running_requests(), Some(6));
+    after_probe(worker.as_ref(), worker.revision(), true).await;
+    assert_eq!(worker.max_running_requests(), Some(6));
+}
+
+#[tokio::test]
 async fn a_partial_server_response_keeps_the_units_of_the_previous_window() {
     use tokio::sync::OnceCell;
 
@@ -1194,7 +1246,7 @@ async fn the_first_load_read_keeps_the_same_ranks_as_the_monitor() {
     state.request_engine_window();
     after_probe(&worker, worker.revision(), true).await;
     assert_eq!(worker.running_window(), RunningWindow::from(Some(9)));
-    assert!(state.awaiting_load_window().is_none());
+    assert!(state.window_settled());
 }
 
 #[tokio::test]
