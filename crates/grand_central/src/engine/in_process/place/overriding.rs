@@ -159,7 +159,7 @@ impl InProcess {
         // asked first is its own word, and the road reads it there. A
         // request whose binding was found by its estimated uncached tokens
         // is placed by the count that lookup took.
-        let own = self.under(decides);
+        let own = self.under(decides).for_request(request);
         let placed = match held {
             None => placed_under(own, request),
             Some(held) => placed_by_count(own, request, held),

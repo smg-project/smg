@@ -3,6 +3,7 @@
 //! request and for each side of a pair.
 
 use super::*;
+use crate::engine::in_process::task::tests::publish_reports;
 
 /// The document of the two cases of a pick kept from its profile: the
 /// stock `round_robin` whose binding's sessions rule keeps the picks it
@@ -467,6 +468,14 @@ fn one_a_side() -> (Sides, [PublishedList; 2]) {
     (sides, published)
 }
 
+fn with_decode_report(engine: &InProcess) -> (Sides, [PublishedList; 2]) {
+    let (sides, published) = one_a_side();
+    let decode = sides[1][0].url().to_owned();
+    let report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    publish_reports(engine, &[(decode, report)].into());
+    (sides, published)
+}
+
 /// One pair of the key `talk-1` over `published`, placed and not sent.
 /// The key's first pair is its profiles', and each later one follows the
 /// pin on both sides: the rule places it alone.
@@ -625,7 +634,7 @@ fn a_kept_decode_released_in_the_place_of_its_send_ends_nothing() {
 #[test]
 fn a_kept_decode_decided_ahead_of_its_pools_first_load_limit_of_sends_reads_as_nothing() {
     let engine = hosted(&keeping_pairs(1, false));
-    let (sides, published) = one_a_side();
+    let (sides, published) = with_decode_report(engine);
     let classes = PartnerClasses::number(1, [&[0_u32][..]]);
     let first = talked_pair(engine, &published, &classes);
     let mut early = talk_paired(engine, &published, &classes);
@@ -656,7 +665,7 @@ fn a_kept_decode_decided_ahead_of_its_pools_first_load_limit_of_sends_reads_as_n
 #[test]
 fn a_kept_decode_born_ended_stays_ended_across_the_next_push() {
     let engine = hosted(&keeping_pairs(1, false));
-    let (_sides, published) = one_a_side();
+    let (_sides, published) = with_decode_report(engine);
     let classes = PartnerClasses::number(1, [&[0_u32][..]]);
     let first = talked_pair(engine, &published, &classes);
     let mut early = talk_paired(engine, &published, &classes);
@@ -694,7 +703,7 @@ fn a_kept_decode_born_ended_stays_ended_across_the_next_push() {
 #[test]
 fn a_kept_decode_sent_ahead_of_its_pools_first_load_limit_of_sends_takes_nothing_at_its_end() {
     let engine = hosted(&keeping_pairs(1, false));
-    let (_sides, published) = one_a_side();
+    let (_sides, published) = with_decode_report(engine);
     let classes = PartnerClasses::number(1, [&[0_u32][..]]);
     let first = talked_pair(engine, &published, &classes);
     let mut early = talked_pair(engine, &published, &classes);

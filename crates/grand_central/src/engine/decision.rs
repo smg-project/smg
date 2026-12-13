@@ -1493,6 +1493,8 @@ pub(crate) const REFERENCES: &str = "references";
 /// ([`UnmetDemand::Pipeline`](crate::engine::demands::UnmetDemand::Pipeline)).
 pub(crate) const PIPELINE: &str = "pipeline";
 
+pub(crate) const CACHE_PARTITION: &str = "cache-partition";
+
 /// The stage a pool is shed under when each of its rows states a context
 /// window that holds less than the request needs
 /// ([`UnmetDemand::Window`](crate::engine::demands::UnmetDemand::Window)).
@@ -1522,6 +1524,7 @@ impl crate::engine::UnmetDemand {
             Self::Vision => VISION,
             Self::References => REFERENCES,
             Self::Pipeline => PIPELINE,
+            Self::CachePartition => CACHE_PARTITION,
             Self::Window => CONTEXT_WINDOW,
             Self::Decoding => DECODING,
             Self::Realtime => REALTIME,
@@ -1643,7 +1646,7 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// [`refuses_under`] of a name before it ships a stage. Under
 /// [`CONTROLLER`] the client's door also reads a stage of the
 /// controller's own document.
-pub(crate) const KEPT: [&str; 36] = [
+pub(crate) const KEPT: [&str; 37] = [
     WIRES,
     SUBSET_HINT,
     PLACES,
@@ -1657,6 +1660,7 @@ pub(crate) const KEPT: [&str; 36] = [
     VISION,
     REFERENCES,
     PIPELINE,
+    CACHE_PARTITION,
     CONTEXT_WINDOW,
     DECODING,
     REALTIME,

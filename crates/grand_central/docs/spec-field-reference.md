@@ -150,6 +150,7 @@ Every scorer has a `weight` setting: a number above 0, `1` by default.
 | `prefix-affinity` | `spill.rel` | number | 1 or above | `1.5` | The first spill bound: this multiple of the workers' mean of requests in flight. |
 | `prefix-affinity` | `spill.prefix_margin_tokens` | integer | 0 or above | `0` | Raises a holder's margin to one request for every N tokens of its match, N being this setting; 0 does not count the match. |
 | `prefix-affinity` | `spill.uncached_credit` | boolean | | `false` | Whether a request sent to a holder adds only the part of its prompt outside the match to the sent tokens. |
+| `prefix-affinity` | `proportional` | boolean | | `false` | Scores non-leading holders by `0.5 + 0.5 * matched / best`, or `0.5 + 0.5 * stands / lead` under `decay`. Refused when `temperature > 0`. |
 | `kv-pressure` | `spread` | number | Above 0; 1 or above is off | `1` | The KV-use spread above which load wins over affinity. |
 | `kv-pressure` | `ceiling` | number | Above 0; 1 or above is off | `1` | The KV use of the hottest worker at which load wins over affinity. |
 | `warmup-slice` | `secs` | integer | 0 or above; 0 is off | `60` | How long after it joins a worker counts as young, in seconds, unless its index grows by `blocks` blocks first. |
@@ -202,27 +203,28 @@ Without the block, write `sticky_header`: the validator says it must be `named w
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `load_limits` | map from role to list of load limits | At least one per listed role, at most 4 in all. A nonempty map requires a `scheduler` | Unset | The limits that the scheduler holds requests for. Each key is a role (`single`, `prefill`, `decode` or `encode`) of the plan of every binding that names the admission. |
-| `scheduler` | map | See below; only with a load limit | Unset; required with a load limit | The queues that hold requests while a load limit is full. |
-| `share` | number or `auto` | Above 0, at most 1; `auto` is one part of as many as the host counts, and the whole in a host that states no count | `auto` | The part of a load limit's room and a rate limit's budget one host may use. |
+| `load_limits` | map from role to list of load limits | At least one per listed role, at most six in all | Unset | Each role (`single`, `prefill`, `decode` or `encode`) must belong to every plan that uses the admission. |
+| `scheduler` | map | Required exactly when a load limit counts sends | Unset | Queues for limits with a `sent.` metric. |
+| `share` | number or `auto` | Above 0, at most 1; `auto` is one part of as many as the host counts, and the whole in a host that states no count | `auto` | The part of each worker's ceiling and a rate limit's budget one host may use. |
 | `rate_limits` | list of rate limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 
 An admission that a binding names is on.
 One that no binding names is checked for its shape and does nothing.
-A load limit and a scheduler come together: a spec that writes one without the other is refused.
+Limits that read only reports or signals steer placement without holding requests.
 
 ### `admissions.<name>.load_limits.<role>[]`
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `limit` | number, `signal.<name>` or `load.max_running` | A number from 1e-12 to 1e12 | Required | The most for one worker, in the units of `metrics`. A signal's value above 0 reads from 1e-12 to 1e12. `load.max_running` reads each worker's own running window. |
-| `metrics` | list of metrics | At least one | Required | What is measured against the limit. A `sent.` metric leaves out each send whose request ended, where its host tells that end and no `sent_ttl_ms` is set. |
+| `metrics` | list of metrics | At least one | Required | A worker's load, measured against the limit. A `sent.` metric leaves out each send whose request ended, where its host tells that end and no `sent_ttl_ms` is set. |
 | `metrics[].name` | string | A `load.` or `sent.` name, or `signal.<name>`. No `request.` or `candidate.` name. No name twice in one load limit | Required | The worker value this metric reads. |
 | `metrics[].multiplier` | number | Above 0, at most 1e15 | `1` | What one unit of the value counts. |
-| `headroom_percent` | number | A whole number, 0 to 99 | `0` | The percent of the limit kept free. |
-| `reopen_at_percent` | number | A whole number, 1 to 100 | `90` | The percent of the ceiling at which a crossed load limit clears. |
+| `headroom_percent` | number | A whole number, 0 to 99 | `0` | The percent of the limit kept free: what is left is the worker's ceiling. |
+| `reopen_at_percent` | number | A whole number, 1 to 100 | `90` | The percent of its ceiling at which an overloaded worker has capacity again. |
 
 `load.max_running` counts requests, so its metrics should count requests too: `load.running`, `load.queued` or `sent.requests`.
+A worker that states no running window always has capacity under such a limit.
 One worker's metrics sum to at most 1e27: more is over every ceiling a role can state, so no judgment changes.
 The reader knows no unit of a metric, and takes a token metric under it unchecked.
 
@@ -247,9 +249,9 @@ Every other load limit refuses it.
 | `priority` | integer | A signed 32-bit integer that no other queue of the scheduler states | Unset: the top queue, holding every priority above the others (one queue at most) | The queue holds its priority and every lower number above the next queue's priority. The lowest queue holds every number below its own. |
 | `size` | integer | 1 to 65535; at most the scheduler's `size` where one is written | Required | The most tickets of the queue's bands at one time, beside the scheduler's cap over every queue. |
 | `timeout_ms` | integer | 1 to 3599999 | Required | The longest that a request of the queue's bands waits. |
-| `reserved_share` | number | 0 to under 1; a scheduler's shares sum under 1; above 0 only where another queue's band lies under the queue | `0` | The share of every load limit's ceiling that the bands under the queue leave free, but for a starved ticket. |
-| `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age at which the first waiting request of the queue's bands is tried ahead of every higher band, against each load limit's whole ceiling. |
-| `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`; each but `fifo` needs `starvation_threshold_ms` | `fifo` | Which waiting request of a band goes next: the first, the earliest that fits, the tightest fit, the smallest that fits, or the next tenant's earliest that fits. |
+| `reserved_share` | number | 0 to under 1; a scheduler's shares sum under 1; above 0 only where another queue's band lies under the queue | `0` | The share of each worker's ceiling that the bands under the queue leave free, but for a starved ticket. |
+| `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age at which the first waiting request of the queue's bands is tried ahead of every higher band, by each worker's whole ceiling. |
+| `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`; each but `fifo` needs `starvation_threshold_ms` | `fifo` | Selects the first request, the earliest fit on one worker, the tightest fit on one worker, the smallest request, or the next tenant's earliest request. |
 | `can_preempt` | boolean | `true` only where a queue under the queue writes `preemptible: before_first_byte` or `always` | `false` | Whether a request of the queue's bands that would wait evicts one placed request of a lower queue, as far as that queue's `preemptible` reaches. |
 | `preemptible` | string | `never`, `before_first_byte` or `always`; without effect where no queue over the queue writes `can_preempt: true` | `never` | How far an eviction reaches into the queue's requests. One whose client received nothing waits again, first among those of its queue. Under `always` any other ends with an error. |
 

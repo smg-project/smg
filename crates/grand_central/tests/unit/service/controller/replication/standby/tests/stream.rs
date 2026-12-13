@@ -441,6 +441,7 @@ async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowle
             term_seen: 7,
             max_backlog: 0,
             last_applied_term: 1,
+            settings_digest: standby.shared.replica_digest(place.seq),
         };
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
         // The leader's beat draws no acknowledgement; a batch of
@@ -639,7 +640,9 @@ async fn a_standby_that_applied_nothing_says_so_and_joins_at_its_leaders_first_w
             term_seen: 1,
             max_backlog: 0,
             last_applied_term: 0,
+            settings_digest: standby.shared.replica_digest(0),
         };
+        assert_eq!(hello.settings_digest.len(), 32);
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
         // The leader's log from its first write, a term's start at the
         // position after the place the leader's run drew.
@@ -1015,6 +1018,7 @@ async fn an_event_that_does_not_land_asks_a_restore_and_two_in_a_row_wait_a_stre
             term_seen: 7,
             max_backlog: 0,
             last_applied_term: term,
+            settings_digest: standby.shared.replica_digest(seq),
         }))
     };
 
@@ -1181,6 +1185,7 @@ async fn an_ask_states_the_floor_its_place_no_longer_names() {
             term_seen: 9,
             max_backlog: 0,
             last_applied_term: 0,
+            settings_digest: standby.shared.replica_digest(place.seq),
         };
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
         opened.refuses(Status::failed_precondition("deposed")).await;
@@ -1206,6 +1211,7 @@ async fn a_stream_that_ends_after_a_restore_resumes_from_the_restored_place() {
             term_seen: 1,
             max_backlog: 0,
             last_applied_term: place.term,
+            settings_digest: standby.shared.replica_digest(place.seq),
         }))
     };
     // An event did not land: the hello asks, and the snapshot answers.

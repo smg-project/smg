@@ -706,3 +706,26 @@ fn a_request_with_a_column_or_named_rows_declines_before_a_stage_is_asked() {
     assert!(decision.pick().is_some(), "a pick, not {decision:?}");
     assert_ne!(asked.load(Ordering::Relaxed), 0);
 }
+
+/// Encoders that `has-capacity` refuses only for their role limits are a
+/// saturated fleet under a binding that sheds; with no free slot the shed
+/// stays the gap of no open encoder.
+#[test]
+fn encoders_over_their_limits_under_has_capacity_are_saturated() {
+    let mut spec = document();
+    let encode = spec.profiles.get_mut("encode").expect("the encode profile");
+    encode.filter = vec!["healthy".into(), "has-capacity".into()];
+    let mut shedding = spec.validate().expect("the form validates");
+    shedding.shed_when_all_vetoed(0);
+    let mut bed = Bed::new();
+    bed.encoders[0] = overloaded(bed.encoders[0]);
+    bed.encoders[0].has_capacity = true;
+    let saturated = (ShedReason::Saturated, "not-overloaded");
+    assert_eq!(
+        shed_of(&bed.decide_in(&shedding, &mut Scratch::new())),
+        saturated
+    );
+    bed.encoders[0].has_capacity = false;
+    let decision = bed.decide_in(&shedding, &mut Scratch::new());
+    assert_eq!(shed_of(&decision).0, ShedReason::NoEndpoints);
+}
