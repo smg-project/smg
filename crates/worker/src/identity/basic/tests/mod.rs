@@ -853,6 +853,68 @@ fn test_endpoint_url_uses_http_request_base_url_override() {
     );
 }
 
+/// A worker URL with a query takes each route after its path and before
+/// the query, where the worker's server reads it as part of the path. A
+/// route with a query of its own keeps it, the worker URL's after it.
+#[test]
+fn an_endpoint_url_joins_the_route_before_the_worker_urls_query() {
+    let worker = BasicWorkerBuilder::new("http://worker:8000/prefix?token=v")
+        .worker_type(WorkerType::Regular)
+        .build();
+    assert_eq!(
+        worker.endpoint_url("/health"),
+        "http://worker:8000/prefix/health?token=v"
+    );
+    assert_eq!(
+        worker.endpoint_url("/v1/chat/completions?stream=1"),
+        "http://worker:8000/prefix/v1/chat/completions?stream=1&token=v"
+    );
+
+    let slashed = BasicWorkerBuilder::new("http://worker:8000/prefix/?token=v#part")
+        .worker_type(WorkerType::Regular)
+        .build();
+    assert_eq!(
+        slashed.endpoint_url("/generate"),
+        "http://worker:8000/prefix/generate?token=v#part"
+    );
+
+    let no_path = BasicWorkerBuilder::new("http://worker:8000?token=v")
+        .worker_type(WorkerType::Regular)
+        .build();
+    assert_eq!(
+        no_path.endpoint_url("/health"),
+        "http://worker:8000/health?token=v"
+    );
+}
+
+/// The routine health check of a worker whose URL has a query asks the
+/// health route under the URL's path, the query kept after it.
+#[tokio::test]
+async fn an_http_health_check_asks_the_route_before_the_worker_urls_query() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = axum::Router::new().fallback(|uri: http::Uri| async move {
+        if uri.path() == "/prefix/health" && uri.query() == Some("token=v") {
+            http::StatusCode::OK
+        } else {
+            http::StatusCode::NOT_FOUND
+        }
+    });
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only mock backend server; handle is aborted at test end"
+    )]
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let worker = BasicWorkerBuilder::new(format!("http://{addr}/prefix?token=v")).build();
+    let checked = worker.check_health_async().await;
+    server.abort();
+
+    checked.expect("the health route under /prefix answers");
+}
+
 #[test]
 fn test_dp_aware_worker_delegated_methods() {
     let dp_worker = BasicWorkerBuilder::new("http://worker1:8080")
@@ -1834,7 +1896,7 @@ async fn a_failed_http_health_check_is_logged_without_the_clients_url() {
 
     assert!(!logs_contain("s3cret"));
     assert!(logs_contain(&format!(
-        "HTTP health check failed for {}:",
+        "HTTP health check failed for {}/health:",
         refused.http_url()
     )));
 }

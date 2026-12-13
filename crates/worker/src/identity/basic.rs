@@ -17,6 +17,7 @@ use tokio::{
     time,
 };
 
+use super::metadata::join_route;
 pub use super::metadata::WorkerMetadata;
 pub(crate) use crate::runtime::COLD_PREFILL_TOKENS_PER_SEC;
 // The wire type, re-exported beside the worker that carries it
@@ -778,13 +779,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     }
 
     /// Compose an endpoint URL for a specific route using [`Self::http_base_url`]:
-    /// one allocation sized to the base and the route.
+    /// one allocation sized to the base and the route, the route placed
+    /// before a query or fragment the base carries ([`join_route`]).
     fn endpoint_url(&self, route: &str) -> String {
-        let base = self.http_base_url();
-        let mut url = String::with_capacity(base.len() + route.len());
-        url.push_str(base);
-        url.push_str(route);
-        url
+        join_route(self.http_base_url(), route)
     }
 
     /// Whether the router speaks HTTP/2 prior knowledge to this worker.
@@ -1674,7 +1672,7 @@ impl BasicWorker {
     async fn http_health_check(&self) -> WorkerResult<bool> {
         let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
-        let health_url = format!("{}{}", self.http_base_url(), self.metadata.health_endpoint);
+        let health_url = self.endpoint_url(&self.metadata.health_endpoint);
 
         // A host that built no client for the worker cannot ask it: the
         // probe fails with why, as the check does for a worker with no
