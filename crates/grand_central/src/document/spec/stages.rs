@@ -187,7 +187,8 @@ pub struct PrefixAffinityParams {
     pub spill: Option<SpillParams>,
     /// Score runner-up prefix holders proportionally between `0.5` and `1.0`
     /// (`0.5 + 0.5 * matched / best`) instead of collapsing all non-deepest
-    /// holders to `0.5` (default `false`).
+    /// holders to `0.5` (default `false`). Cannot be enabled with
+    /// `temperature` above zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proportional: Option<bool>,
 }

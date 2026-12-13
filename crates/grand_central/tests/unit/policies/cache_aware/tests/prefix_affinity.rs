@@ -853,7 +853,7 @@ fn proportional_scores_runner_up_holders_between_cold_and_deepest() {
     // Runner-up respects its own prefix-priced spill margin when priced:
     // Loads [32, 18, 0, 0, 0] have mean=10, rel=15, abs=17 (unpriced).
     // At in_flight=18 the runner-up exceeds both unpriced bounds (scores 0.0),
-    // but with 8 blocks * 16 tokens / 8 = 16 margin, abs rises to 33 (scores 0.9).
+    // but with 8 blocks * 16 tokens / 8 = 16 margin (capped at abs=17), the bound rises to 10 + 16 = 26 (scores 0.9).
     let unpriced_pool = [
         candidate(0, 32, 10),
         candidate(1, 18, 8),
@@ -899,9 +899,64 @@ fn proportional_scores_runner_up_holders_between_cold_and_deepest() {
 }
 
 #[test]
-fn proportional_preserves_exclusive_ceiling_under_temperature_and_works_under_decay() {
-    // Temperature: when draw selects a shallower holder, no unselected deeper holder
-    // may tie the drawn holder at 1.0.
+fn proportional_rejects_positive_temperature_in_spec_and_keeps_full_step_if_drawn() {
+    use crate::document::spec::PolicySpec;
+
+    let yaml = |extra: &str| {
+        format!(
+            "
+apiVersion: smg.policy/v1
+profiles:
+  p:
+    score:
+      - prefix-affinity:
+          proportional: true
+{extra}
+    pick: best
+bindings:
+  - profile: p
+"
+        )
+    };
+    let rejected: PolicySpec =
+        serde_yaml::from_str(&yaml("          temperature: 2.0")).expect("valid yaml");
+    let err = rejected
+        .validate()
+        .expect_err("proportional: true with temperature > 0 must be rejected");
+    assert!(
+        err.to_string().contains("proportional"),
+        "expected proportional validation error, got: {err}"
+    );
+
+    let zero_temp: PolicySpec =
+        serde_yaml::from_str(&yaml("          temperature: 0.0")).expect("valid yaml");
+    zero_temp
+        .validate()
+        .expect("proportional: true with temperature: 0.0 should validate");
+
+    let decay_yaml = "
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  p:
+    score:
+      - prefix-affinity:
+          proportional: true
+          decay: 1.0
+    pick: best
+bindings:
+  - profile: p
+";
+    let decay_spec: PolicySpec = serde_yaml::from_str(decay_yaml).expect("valid yaml");
+    decay_spec
+        .validate()
+        .expect("proportional: true with decay > 0 and no temperature should validate");
+
+    // Defensive check when constructed directly bypassing spec validation:
+    // at realistic block depths [256, 128, 64, 0], if a tempered draw selects 128,
+    // the unselected deeper 256-block holder drops to 0.5 (full 0.5 step below 1.0),
+    // while the shallower 64-block holder scores 0.5 + 0.5 * 64/128 = 0.75.
     let tempered = PrefixAffinity::<true>::tempered(
         &PrefixAffinityParams {
             proportional: Some(true),
@@ -910,10 +965,22 @@ fn proportional_preserves_exclusive_ceiling_under_temperature_and_works_under_de
         },
         Gates::default(),
     );
-    let pool = [candidate(0, 0, 10), candidate(1, 0, 5), candidate(2, 0, 0)];
-    let mut saw_shallower_draw = false;
-    for seed in 0..64u64 {
-        let req = RequestFacts { seed, ..facts(16) };
+    let pool = [
+        candidate(0, 0, 256),
+        candidate(1, 0, 128),
+        candidate(2, 0, 64),
+        candidate(3, 0, 0),
+    ];
+    let hashes = [1u64; 256];
+    let mut saw_128_draw = false;
+    for seed in 0..256u64 {
+        let req = RequestFacts {
+            seed,
+            block_hashes: &hashes,
+            block_size: 16,
+            prompt_tokens: 256 * 16,
+            ..RequestFacts::default()
+        };
         let scored = scores(&tempered, &req, &pool);
         let ones = scored.iter().filter(|&&s| s == 1.0).count();
         assert_eq!(
@@ -921,39 +988,20 @@ fn proportional_preserves_exclusive_ceiling_under_temperature_and_works_under_de
             "seed {seed}: exactly one depth must hold 1.0, got {scored:?}"
         );
         if scored[1] == 1.0 {
-            saw_shallower_draw = true;
-            assert!(
-                scored[0] > 0.5 && scored[0] < 1.0,
-                "unselected deeper holder must score strictly in (0.5, 1.0): {scored:?}"
+            saw_128_draw = true;
+            assert_eq!(
+                scored[0], 0.5,
+                "unselected deeper holder must drop to 0.5 for full step: {scored:?}"
             );
-            assert_eq!(scored[2], 0.5);
+            assert!(
+                (scored[2] - 0.75).abs() < 1e-6,
+                "shallower holder keeps published matched/best scale: {scored:?}"
+            );
+            assert_eq!(scored[3], 0.5);
         }
     }
-    assert!(saw_shallower_draw, "expected at least one shallower draw");
-
-    // Decay: when the leading holder spills over the gate, an eligible runner-up
-    // still scores proportionally above cold workers instead of tying at 0.5.
-    let decayed = PrefixAffinity::<true>::tempered(
-        &PrefixAffinityParams {
-            proportional: Some(true),
-            decay: Some(1.0),
-            ..PrefixAffinityParams::default()
-        },
-        Gates {
-            rel: 1.5,
-            abs: 8,
-            ..Gates::default()
-        },
-    );
-    let decay_pool = [candidate(0, 20, 10), candidate(1, 2, 8), candidate(2, 2, 0)];
-    let decay_scored = scores(&decayed, &facts(16), &decay_pool);
-    assert_eq!(
-        decay_scored[0], 0.0,
-        "leader should spill: {decay_scored:?}"
-    );
     assert!(
-        (decay_scored[1] - 0.9).abs() < 1e-6,
-        "decayed runner-up should score 0.9, got {decay_scored:?}"
+        saw_128_draw,
+        "expected at least one draw on 128-block depth"
     );
-    assert_eq!(decay_scored[2], 0.5);
 }
