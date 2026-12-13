@@ -138,8 +138,8 @@ async fn a_linked_single_request_that_states_a_later_decode_is_held_as_a_single(
     reports(&mut peer, heard).await;
 }
 
-/// An encode request states its later decode like a pair. A `decode-later` decline keeps that name
-/// and holds no lease, so the host asks again without the flag; any other stage reads `controller`.
+/// A `decode-later` decline of an encode request keeps that name and holds no lease: the host asks
+/// again without the flag. A stage of the controller's own document reads `controller`.
 #[tokio::test(start_paused = true)]
 async fn a_linked_encode_request_declined_for_its_later_decode_keeps_the_name() {
     for (told, kept) in [("decode-later", "decode-later"), ("a-stage", "controller")] {

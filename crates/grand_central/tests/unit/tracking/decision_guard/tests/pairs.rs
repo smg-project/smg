@@ -688,8 +688,8 @@ fn a_decode_asked_later_is_dated_by_its_own_dispatch() {
     assert_eq!(decode, Some((8_000_060, sent_at)));
 }
 
-/// The state a handle lends is read before the report moves it: an end carries the target index
-/// taken, a decode's dispatch whether it stood chosen. A single lends no session, no chosen side.
+/// What a handle lends is read before the report moves it: an engine with no file of its leases
+/// gets the index taken, even at an end whose report has none, and whether a decode stood chosen.
 #[test]
 fn a_handle_lends_the_index_taken_and_whether_the_decode_stood_chosen() {
     let host = PairHost::of(1, 2);
