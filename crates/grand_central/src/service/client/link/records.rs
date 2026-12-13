@@ -80,7 +80,7 @@ impl Pins {
     pub(super) fn listed(&self, now: Instant) -> Vec<Pin> {
         let older = self.old.iter();
         let older = older.filter(|(key, _)| !self.young.contains_key(*key));
-        let said = |(key, pinned): (&u64, &Pinned)| Pin {
+        let pin = |(key, pinned): (&u64, &Pinned)| Pin {
             key: *key,
             worker_id: pinned.worker,
             dp_rank: pinned.rank,
@@ -90,7 +90,7 @@ impl Pins {
             // Stated where the hello is made, off the link's keys.
             worker_key: 0,
         };
-        self.young.iter().chain(older).map(said).collect()
+        self.young.iter().chain(older).map(pin).collect()
     }
 }
 
@@ -114,8 +114,8 @@ impl Keys {
     pub(super) fn of(&self, worker: u64) -> u64 {
         let [young, old] = &self.left;
         let listed = self.listed.get(&worker);
-        let held = listed.or_else(|| young.get(&worker).or_else(|| old.get(&worker)));
-        held.copied().unwrap_or(0)
+        let key = listed.or_else(|| young.get(&worker).or_else(|| old.get(&worker)));
+        key.copied().unwrap_or(0)
     }
 
     /// `worker` left the list, with the key its row stated.
@@ -253,13 +253,13 @@ impl Decode {
     }
 
     /// A decode call's answer takes the side's place, where the side
-    /// stands chosen ([`Held::stands_chosen`]). A side that a call issued
+    /// stands chosen ([`Held::still_chosen`]). A side that a call issued
     /// or a dispatch booked stays, and `called` is let go. The side that
     /// takes the place keeps the mark of the wait that the pair's host
     /// took ([`Held::replaced_by`]): the pair is one request.
     #[inline]
     pub(super) fn called(&mut self, called: Held) {
-        if self.side.stands_chosen() {
+        if self.side.still_chosen() {
             self.side.replaced_by(called);
         }
     }
@@ -286,7 +286,7 @@ impl Decode {
     #[inline]
     #[must_use]
     pub(super) fn stays_behind_its_prefill(&mut self) -> bool {
-        if self.side.stands_chosen() {
+        if self.side.still_chosen() {
             return false;
         }
         self.side.dated_anew();
@@ -429,7 +429,7 @@ impl Held {
             dp_rank,
             dispatched: self.sent.is_some(),
             age_ms: u32::try_from(now.duration_since(self.made).as_millis()).unwrap_or(u32::MAX),
-            chosen: self.stands_chosen(),
+            chosen: self.still_chosen(),
             worker_key: 0,
         }
     }
@@ -467,7 +467,7 @@ impl Held {
 
     /// Whether the side still stands chosen: a pair's decode that its
     /// first decision named, that no call issued and no dispatch booked.
-    fn stands_chosen(&self) -> bool {
+    fn still_chosen(&self) -> bool {
         self.chosen && self.sent.is_none()
     }
 
@@ -557,7 +557,7 @@ impl Unanswered {
     }
 
     /// Lets the id go: an ask under it left with the word.
-    pub(super) fn said(&mut self, id: &[u8]) {
+    pub(super) fn forget(&mut self, id: &[u8]) {
         if self.ids.remove(id) {
             self.oldest_first.retain(|kept| kept.as_slice() != id);
         }
@@ -565,7 +565,7 @@ impl Unanswered {
 
     /// Whether a session's end left an ask under `id` with no answer
     /// read: the next ask under it leaves with the word.
-    pub(super) fn holds(&self, id: &Id) -> bool {
+    pub(super) fn contains(&self, id: &Id) -> bool {
         self.ids.contains(id)
     }
 }
