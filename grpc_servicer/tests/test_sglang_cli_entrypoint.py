@@ -147,19 +147,51 @@ def test_sglang_cli_main_allows_managed_epd_when_plugin_in_allowlist(monkeypatch
     kill_mock.assert_called_once_with(os.getpid(), include_parent=False)
 
 
-def test_sglang_cli_main_rejects_managed_epd_when_plugin_excluded(monkeypatch):
+def test_sglang_cli_main_rejects_managed_epd_when_plugin_excluded(monkeypatch, caplog):
     monkeypatch.setenv("SMG_SGLANG_EPD", "1")
-    monkeypatch.setenv("SGLANG_PLUGINS", "smg-zmq")
+    monkeypatch.setenv("SGLANG_PLUGINS", "smg-servicer")
     calls, _, kill_mock = _install_stubs(monkeypatch)
 
     from smg_grpc_servicer.sglang.__main__ import main
 
-    with pytest.raises(SystemExit) as exc_info:
+    with caplog.at_level("ERROR"), pytest.raises(SystemExit) as exc_info:
         main(["--model-path", "test-model", "--disaggregation-mode", "prefill"])
 
     assert exc_info.value.code == 2
+    assert "smg-managed-epd" in caplog.text
+    assert "smg-zmq" in caplog.text
     assert not any(call[0] == "epd_run_server" for call in calls)
     assert not any(call[0] == "serve_grpc" for call in calls)
+    kill_mock.assert_called_once_with(os.getpid(), include_parent=False)
+
+
+def test_sglang_cli_main_rejects_managed_pd_when_zmq_plugin_excluded(monkeypatch, caplog):
+    monkeypatch.setenv("SMG_SGLANG_EPD", "1")
+    monkeypatch.setenv("SGLANG_PLUGINS", "smg-servicer,smg-managed-epd")
+    calls, _, kill_mock = _install_stubs(monkeypatch)
+
+    from smg_grpc_servicer.sglang.__main__ import main
+
+    with caplog.at_level("ERROR"), pytest.raises(SystemExit) as exc_info:
+        main(["--model-path", "test-model", "--disaggregation-mode", "prefill"])
+
+    assert exc_info.value.code == 2
+    assert "smg-zmq" in caplog.text
+    assert not any(call[0] == "epd_run_server" for call in calls)
+    kill_mock.assert_called_once_with(os.getpid(), include_parent=False)
+
+
+def test_sglang_cli_main_allows_managed_encoder_without_zmq_plugin(monkeypatch):
+    monkeypatch.setenv("SMG_SGLANG_EPD", "1")
+    monkeypatch.setenv("SGLANG_PLUGINS", "smg-managed-epd")
+    args = types.SimpleNamespace(enable_metrics=False, encoder_only=True)
+    calls, _, kill_mock = _install_stubs(monkeypatch, server_args=args)
+
+    from smg_grpc_servicer.sglang.__main__ import main
+
+    main(["--model-path", "test-model", "--encoder-only"])
+
+    assert ("epd_run_server", args) in calls
     kill_mock.assert_called_once_with(os.getpid(), include_parent=False)
 
 

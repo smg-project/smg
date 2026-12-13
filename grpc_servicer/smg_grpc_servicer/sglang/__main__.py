@@ -23,21 +23,29 @@ import sys
 
 logger = logging.getLogger("smg_grpc_servicer.sglang")
 _MANAGED_EPD_PLUGIN = "smg-managed-epd"
+_ZMQ_PLUGIN = "smg-zmq"
 
 
-def _check_managed_epd_plugin_allowed(enable_env: str) -> None:
+def _check_managed_epd_plugin_allowed(enable_env: str, server_args) -> None:
     if os.environ.get(enable_env, "0") != "1":
         return
     allowed_raw = os.environ.get("SGLANG_PLUGINS", "")
     if not allowed_raw:
         return
     allowed = {entry.strip() for entry in allowed_raw.split(",") if entry.strip()}
-    if _MANAGED_EPD_PLUGIN not in allowed:
+    required = (
+        (_MANAGED_EPD_PLUGIN,)
+        if getattr(server_args, "encoder_only", False)
+        else (_MANAGED_EPD_PLUGIN, _ZMQ_PLUGIN)
+    )
+    missing = [plugin for plugin in required if plugin not in allowed]
+    if missing:
         from smg_grpc_servicer.rust_lifecycle import ServicerConfigError
 
+        missing_list = ", ".join(missing)
         raise ServicerConfigError(
-            f"{enable_env}=1 requires the {_MANAGED_EPD_PLUGIN!r} plugin, "
-            f"but SGLANG_PLUGINS={allowed_raw!r} excludes it; add {_MANAGED_EPD_PLUGIN} "
+            f"{enable_env}=1 requires plugin(s) [{missing_list}], "
+            f"but SGLANG_PLUGINS={allowed_raw!r} excludes them; add {missing_list} "
             "to SGLANG_PLUGINS or unset SGLANG_PLUGINS"
         )
 
@@ -86,7 +94,7 @@ def main(argv: list[str] | None = None) -> None:
         server_args.tokenizer_path = server_args.model_path
     configure_logger(server_args)
     try:
-        _check_managed_epd_plugin_allowed(epd_plugin.ENABLE_ENV)
+        _check_managed_epd_plugin_allowed(epd_plugin.ENABLE_ENV, server_args)
         epd_plugin.native_launch(_run_serve_grpc, server_args)
     except ServicerConfigError as error:
         raise configuration_exit(error, logger) from None
