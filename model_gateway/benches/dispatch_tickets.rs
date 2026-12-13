@@ -10,7 +10,7 @@
 //! runs from the earliest start to the latest end: it holds every round and
 //! no spawn.
 //!
-//! Run: `cargo bench -p smg --bench dispatch_tickets`
+//! Run: `cargo bench -p smg --features test-util --bench dispatch_tickets`
 
 use std::{
     hint::black_box,

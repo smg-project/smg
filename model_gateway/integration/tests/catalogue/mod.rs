@@ -11,12 +11,13 @@ mod marker_tokens_test;
 mod metrics_aggregator_test;
 mod metrics_catalogue_test;
 
-/// The workspace root, one level above the gateway crate.
+/// The workspace root, two levels above the integration test crate.
 #[expect(clippy::expect_used, reason = "test helper")]
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("the gateway crate lives one level under the workspace root")
+        .and_then(Path::parent)
+        .expect("the integration test crate lives two levels under the workspace root")
         .to_path_buf()
 }
 
