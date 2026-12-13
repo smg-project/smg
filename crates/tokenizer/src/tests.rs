@@ -3036,8 +3036,10 @@ fn a_normalized_special_token_beside_a_special_byte_streams_as_the_library_reads
 }
 
 /// Random id sequences of a file that marks byte tokens special (`<0xE6>`,
-/// on a model id, and `<0x81>`): text, the bytes of `é` and `日`, stray and
-/// special bytes, a U+FFFD token, `[EOS]` and an id with no token. Kept and
+/// on a model id, and `<0x81>`) and has a normalized special `<0xBD>` that
+/// decodes as the byte token `<0xbd>`: text, the bytes of `é`, `日` and
+/// U+FFFD, stray and special bytes, a U+FFFD token, `[EOS]` and an id with
+/// no token. Kept and
 /// skipped, the whole decode gives the `tokenizers` decode. The stop-sequence
 /// decoder and `DecodeStream` give, step by step, what they give on the same
 /// file with no byte token special: for the same ids when special tokens are
@@ -3049,7 +3051,8 @@ fn a_normalized_special_token_beside_a_special_byte_streams_as_the_library_reads
 /// back when a later byte makes it invalid, on any byte fallback file.
 fn sweep_special_byte_sequences(sequences: usize) {
     use crate::byte_fallback::PieceTable;
-    let native = byte_fallback_full_native(vec![], &[("\u{FFFD}", 259)], &[0xE6, 0x81]);
+    let mut native = byte_fallback_full_native(vec![], &[("\u{FFFD}", 259)], &[0xE6, 0x81]);
+    with_normalized_special_byte(&mut native);
     assert!(PieceTable::build(&native).is_some(), "the piece table");
     let tokenizer: Arc<dyn crate::TokenizerTrait> =
         Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
@@ -3066,6 +3069,9 @@ fn sweep_special_byte_sequences(sequences: usize) {
         0x81 + 2,
         0x80 + 2,
         0xFF + 2,
+        0xEF + 2,
+        0xBF + 2,
+        0xBD + 2,
         259,
         258,
         4_000,
@@ -3106,11 +3112,24 @@ fn sweep_special_byte_sequences(sequences: usize) {
                 .zip(streams)
                 .zip(references)
             {
-                let same = if skip {
-                    stream.1 == reference.1
+                // A skipped id gives an empty step where it stands.
+                let reference = if skip {
+                    let mut steps = reference.0.into_iter();
+                    let expanded: Vec<String> = ids
+                        .iter()
+                        .map(|id| {
+                            if skipped.contains(id) {
+                                String::new()
+                            } else {
+                                steps.next().unwrap()
+                            }
+                        })
+                        .collect();
+                    (expanded, reference.1)
                 } else {
-                    stream == reference
+                    reference
                 };
+                let same = stream == reference;
                 if !same {
                     differing.push(format!(
                         "skip={skip} ids={ids:?} {path}: {stream:?}, without special bytes {reference:?}"
@@ -3134,4 +3153,64 @@ fn special_byte_sequences_decode_as_the_library_reads_them() {
 #[ignore = "a long sweep: run with --ignored"]
 fn special_byte_sequences_decode_as_the_library_reads_them_long() {
     sweep_special_byte_sequences(400_000);
+}
+
+/// A lowercasing normalizer, and `<0xBD>` added as a normalized special
+/// token on the model's id: its decode spelling, `<0xbd>`, is no special
+/// token's, so every decode reads it as the byte `BD`.
+fn with_normalized_special_byte(native: &mut tokenizers::Tokenizer) {
+    native
+        .with_normalizer(Some(tokenizers::normalizers::Lowercase))
+        .unwrap();
+    native
+        .add_special_tokens([tokenizers::AddedToken::from("<0xBD>", true).normalized(true)])
+        .unwrap();
+    let id = native.token_to_id("<0xBD>").unwrap();
+    assert_eq!(id, 0xBD + 2);
+    assert_eq!(native.id_to_token(id).as_deref(), Some("<0xbd>"));
+}
+
+/// `x <0xEF> <0xBF> <0xBD>`, a literal U+FFFD in bytes, where `<0xBD>` is a
+/// normalized special token whose decode spelling is the byte token
+/// `<0xbd>`: the decode reads its byte, with special tokens kept and
+/// skipped. The whole decode gives the `tokenizers` decode; each step and
+/// the end of the stop-sequence decoder and of `DecodeStream` give what they
+/// give on the same file with no byte token special. Held through the piece
+/// table and through a chain the table declines.
+#[test]
+fn a_normalized_special_byte_token_is_a_byte_at_the_stream_end() {
+    use crate::byte_fallback::PieceTable;
+    let ids = [1u32, 0xEF + 2, 0xBF + 2, 0xBD + 2];
+    // `Fuse` twice: a chain the piece table declines.
+    for (chain, extra, has_table) in [
+        ("piece table", vec![], true),
+        ("no table", vec![serde_json::json!({"type": "Fuse"})], false),
+    ] {
+        let mut native = byte_fallback_full_native(extra.clone(), &[], &[]);
+        with_normalized_special_byte(&mut native);
+        assert_eq!(PieceTable::build(&native).is_some(), has_table, "{chain}");
+        let tokenizer: Arc<dyn crate::TokenizerTrait> =
+            Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+        let plain: Arc<dyn crate::TokenizerTrait> = Arc::new(
+            crate::HuggingFaceTokenizer::from_tokenizer(byte_fallback_full_native(extra, &[], &[])),
+        );
+        for skip in [false, true] {
+            let whole = native.decode(&ids, skip).unwrap();
+            assert_eq!(whole, "x\u{FFFD}", "{chain} skip={skip}");
+            assert_eq!(
+                tokenizer.decode(&ids, skip).unwrap(),
+                whole,
+                "{chain} skip={skip}"
+            );
+            let references = steps_of_both_streams(&plain, &ids, skip);
+            for ((path, stream), reference) in ["stop decoder", "DecodeStream"]
+                .into_iter()
+                .zip(steps_of_both_streams(&tokenizer, &ids, skip))
+                .zip(references)
+            {
+                assert_eq!(stream, reference, "{chain} skip={skip} {path}");
+                assert_eq!(stream.1, whole, "{chain} skip={skip} {path}: in all");
+            }
+        }
+    }
 }

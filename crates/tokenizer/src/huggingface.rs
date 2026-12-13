@@ -1809,9 +1809,11 @@ impl HuggingFaceTokenizer {
             .map_or(0, |index| index + 1);
         let run = &held[run_start..];
         // The bytes the decode reads: a skipped special token is none, a
-        // special byte token among them too.
+        // special byte token among them too. Special as the render calls it,
+        // by the token's decode spelling: a normalized special `<0xBD>` that
+        // decodes as `<0xbd>` is a byte the render reads.
         let byte = |id| {
-            if skip_special_tokens && self.special_added_token(id) {
+            if skip_special_tokens && self.skipped_at_end(id) {
                 None
             } else {
                 self.byte_fallback_value(id)
@@ -1856,6 +1858,22 @@ impl HuggingFaceTokenizer {
     fn byte_fallback_piece(&self, token_id: TokenIdType, skip_special_tokens: bool) -> bool {
         self.byte_fallback_value(token_id).is_some()
             || (skip_special_tokens && self.special_added_token(token_id))
+    }
+
+    /// Whether the render of a window skips `id` under
+    /// `skip_special_tokens`: the piece table's answer where it reads the
+    /// vocabulary, else the `tokenizers` decode's (the special set, asked of
+    /// the token's decode spelling). Asked once a stream, at its end.
+    fn skipped_at_end(&self, id: TokenIdType) -> bool {
+        if let Some(table) = &self.pieces {
+            return table.skips(id, true);
+        }
+        self.core.pipeline().id_to_token(id).is_some_and(|token| {
+            self.core
+                .tokenizer
+                .get_added_vocabulary()
+                .is_special_token(&token)
+        })
     }
 
     /// Whether `id` is an added token the file marks special.
