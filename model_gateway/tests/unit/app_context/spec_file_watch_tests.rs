@@ -146,6 +146,14 @@ fn spec_counted(app: &AppContext) -> (u64, u64, u64) {
     )
 }
 
+/// Waits until the gateway's own engine counts its `applied`th spec put in
+/// force: the start's own, then each edit that took force. The engine counts
+/// an edit last, behind the spec's store and its number, so the spec in
+/// force and its page, read behind this, both read the edit.
+async fn until_applied(app: &AppContext, what: &str, applied: u64) {
+    until(what, || spec_counted(app).1 == applied).await;
+}
+
 /// Registers at the gateway a ready worker at `url` that serves [`MODEL`].
 fn register(app: &AppContext, url: &str) {
     let builder = BasicWorkerBuilder::new(url)
@@ -185,13 +193,13 @@ async fn an_edit_of_the_spec_file_takes_force_with_no_restart() {
     assert_eq!(spec_counted(&app), (1, 1, 0));
 
     file.replace(AT_RANDOM);
-    until("the edit takes force", || in_force(&app).0 == 2).await;
+    until_applied(&app, "the edit takes force", 2).await;
     assert_eq!(in_force(&app), (2, digest_of(AT_RANDOM)));
     assert_eq!(spec_counted(&app), (2, 2, 0));
 
     // The file's own line numbers nothing: the engine's next number does.
     file.replace(&format!("generation: 1\n{ROTATES}"));
-    until("the next edit takes force", || in_force(&app).0 == 3).await;
+    until_applied(&app, "the next edit takes force", 3).await;
     assert_eq!(in_force(&app), (3, digest_of(ROTATES)));
     assert_eq!(spec_counted(&app), (3, 3, 0));
 }
@@ -222,7 +230,7 @@ async fn a_bad_edit_is_counted_rejected_and_the_spec_in_force_decides_on() {
     assert!(Box::pin(start).await.is_err(), "no start takes it");
 
     file.replace(AT_RANDOM);
-    until("the mended file takes force", || in_force(&app).0 == 2).await;
+    until_applied(&app, "the mended file takes force", 2).await;
     assert_eq!(spec_counted(&app), (2, 2, 2));
 }
 
@@ -262,7 +270,7 @@ async fn an_edit_that_turns_a_word_read_at_the_start_is_refused() {
     assert_eq!(in_force(&app), standing);
 
     file.replace(&spec_saying("round-robin", "strict", true));
-    until("the edit that turns neither", || in_force(&app).0 == 2).await;
+    until_applied(&app, "the edit that turns neither", 2).await;
     assert_eq!(spec_counted(&app), (2, 2, 2));
 }
 
@@ -289,7 +297,7 @@ async fn an_edit_that_asks_a_requests_id_under_a_spec_that_asks_none_is_refused(
     assert_eq!(in_force(&app), standing);
 
     file.replace(AT_RANDOM);
-    until("the edit that does neither", || in_force(&app).0 == 2).await;
+    until_applied(&app, "the edit that does neither", 2).await;
     assert_eq!(spec_counted(&app), (2, 2, 2));
 
     // A gateway that started under a sample laid the layer: an edit that
@@ -297,7 +305,7 @@ async fn an_edit_that_asks_a_requests_id_under_a_spec_that_asks_none_is_refused(
     let file = spec_file("routing.yaml", KEEPS_A_SAMPLE);
     let app = started_with(&file.path).await;
     file.replace(ISSUES_A_SESSION_ID);
-    until("the edit under a sample", || in_force(&app).0 == 2).await;
+    until_applied(&app, "the edit under a sample", 2).await;
     assert_eq!(in_force(&app), (2, digest_of(ISSUES_A_SESSION_ID)));
     assert_eq!(spec_counted(&app), (2, 2, 0));
 
@@ -305,7 +313,7 @@ async fn an_edit_that_asks_a_requests_id_under_a_spec_that_asks_none_is_refused(
     // again, though this gateway's layer stands: the refusal reads the
     // spec in force.
     file.replace(AT_RANDOM);
-    until("the edit that ends the asking", || in_force(&app).0 == 3).await;
+    until_applied(&app, "the edit that ends the asking", 3).await;
     file.replace(KEEPS_A_SAMPLE);
     until("the edit that asks again", || spec_counted(&app).2 == 1).await;
     assert_eq!(in_force(&app), (3, digest_of(AT_RANDOM)));
@@ -336,13 +344,13 @@ async fn a_held_request_waits_on_across_an_edit_and_goes_where_an_edit_ends_the_
     let mut edited = holding.clone();
     edited["profiles"]["p"]["pick"] = "random".into();
     file.replace(&edited.to_string());
-    until("the edit takes force", || in_force(&app).0 == 2).await;
+    until_applied(&app, "the edit takes force", 2).await;
     let still = tokio::time::timeout(Duration::from_millis(300), &mut wait).await;
     assert!(still.is_err(), "the request waits on");
 
     edited["admissions"]["batch"]["scheduler"]["mode"] = "count-only".into();
     file.replace(&edited.to_string());
-    until("the edit that ends the hold", || in_force(&app).0 == 3).await;
+    until_applied(&app, "the edit that ends the hold", 3).await;
     let hold = in_time(wait).await.expect("the turn comes");
     assert!(ask(&app, Some(&hold)).is_some(), "the request is placed");
     drop(ahead);
@@ -380,7 +388,7 @@ async fn a_held_request_goes_where_an_edit_switches_its_admission_off() {
         .remove("admission")
         .expect("the binding names the admission");
     file.replace(&edited.to_string());
-    until("the edit that ends the hold", || in_force(&app).0 == 2).await;
+    until_applied(&app, "the edit that ends the hold", 2).await;
     let hold = in_time(wait).await.expect("the turn comes");
     assert!(ask(&app, Some(&hold)).is_some(), "the request is placed");
     drop(ahead);
@@ -407,7 +415,7 @@ async fn a_file_a_mounted_volume_swaps_is_read_at_the_swap() {
 
     symlink("v2", at("next")).expect("the next link");
     std::fs::rename(at("next"), at("data")).expect("the swap");
-    until("the swapped file takes force", || in_force(&app).0 == 2).await;
+    until_applied(&app, "the swapped file takes force", 2).await;
     assert_eq!(in_force(&app), (2, digest_of(AT_RANDOM)));
 }
 
@@ -507,7 +515,7 @@ async fn beside_a_spec_file_no_label_makes_a_spec_and_an_edit_meets_the_hosts_ju
     assert_eq!(in_force(&stock).1, digest_of(ELSEWHERE));
 
     file.replace(AT_RANDOM);
-    until("the edit the host takes", || in_force(&app).0 == 2).await;
+    until_applied(&app, "the edit the host takes", 2).await;
     assert_eq!(spec_counted(&app), (2, 2, 1));
 }
 

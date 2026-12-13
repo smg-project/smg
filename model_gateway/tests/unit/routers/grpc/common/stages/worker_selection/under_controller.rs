@@ -2877,8 +2877,8 @@ async fn single_turn(
 
 /// Asks turns of the single stage ([`single_turn`]) until its controller
 /// refuses one, [`WITHIN`] at most, each request `sized` or stating no
-/// size. Answers that refusal, how many requests were placed ahead of it,
-/// and how many of those the controller's answer placed.
+/// size. Answers that refusal, how many requests were asked ahead of it,
+/// placed or refused here, and how many the controller's answer placed.
 ///
 /// A request whose answer came behind the wait is decided by the gateway's
 /// own engine, against that engine's own budget, which is no fault. Its
@@ -2887,6 +2887,11 @@ async fn single_turn(
 /// the case waits a moment and asks on, since a turn that asks nobody never
 /// waits. So the refusal this answers moved no count of the gateway's own
 /// engine: it is the controller's. A wait that runs out says its counts.
+///
+/// The controller counts such a late ask too, and may have passed it while
+/// this engine refused it. So the controller's budget is spent by the asks
+/// ahead of its refusal, placed or passed over, and not by the placed ones
+/// alone.
 async fn asked_until_refused(
     stage: &WorkerSelectionStage,
     app: &AppContext,
@@ -2920,7 +2925,7 @@ async fn asked_until_refused(
              {by_controller} by the controller, {passed_over} refused here"
         )
     });
-    (refusal, placed, by_controller)
+    (refusal, placed + passed_over, by_controller)
 }
 
 /// A limit its controller counts refuses a gRPC single request. The
@@ -2939,11 +2944,11 @@ async fn a_grpc_single_request_over_a_limit_its_controller_counts_is_answered_42
     let served = served_under(limited_to("requests_per_minute", BUDGET)).await;
     let (app, stage) = single_under(&served, "grpc://127.0.0.1:8441").await;
 
-    let (refusal, placed, by_controller) = asked_until_refused(&stage, &app, false).await;
+    let (refusal, asked, by_controller) = asked_until_refused(&stage, &app, false).await;
     limits_refusal(refusal);
     assert!(
-        placed >= BUDGET,
-        "the controller passed its budget: {placed}"
+        asked >= BUDGET,
+        "the controller passed its budget: {asked} asked"
     );
     assert!(by_controller <= BUDGET, "and no ask more: {by_controller}");
     assert!(stands(&app), "the session stood throughout");
