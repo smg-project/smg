@@ -212,6 +212,9 @@ fn a_dark_fleet_scores_by_in_flight_and_a_missing_report_by_the_peer_baseline() 
 fn a_row_without_a_report_drains_at_its_peers_mean_rate() {
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
     let mut pool = [candidate(0, 0), candidate(1, 4), candidate(2, 0)];
+    for row in &mut pool {
+        row.role = Role::Prefill;
+    }
     pool[0].load = Some(LoadRow {
         live_rate: 8_000,
         ..report(0, 0)
@@ -235,6 +238,9 @@ fn a_row_without_a_report_drains_at_its_peers_mean_rate() {
 fn a_first_row_without_a_rate_drains_at_the_mean_of_the_rows_behind_it() {
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
     let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+    for row in &mut pool {
+        row.role = Role::Prefill;
+    }
     pool[0].load = Some(LoadRow {
         live_rate: 0,
         ..report(4, 0)
@@ -268,6 +274,9 @@ fn a_row_without_a_report_drains_at_the_mean_a_row_without_a_rate_waits_for() {
         candidate(2, 0),
         candidate(3, 0),
     ];
+    for row in &mut pool {
+        row.role = Role::Prefill;
+    }
     pool[0].load = Some(LoadRow {
         live_rate: 0,
         ..report(0, 0)
@@ -402,6 +411,7 @@ fn least_load_answers_for_the_rows_asked_unless_one_holds_no_report() {
     let reports = [(1, 2_000), (3, 0), (2, 18_000), (1, 100), (1, 100)];
     let mut pool: Vec<Candidate> = (0..5).map(|at| candidate(at, 0)).collect();
     for (row, (running, live_rate)) in pool.iter_mut().zip(reports) {
+        row.role = Role::Prefill;
         row.load = Some(LoadRow {
             live_rate,
             ..report(running, 0)
@@ -1064,6 +1074,7 @@ fn a_row_that_waits_ties_a_rated_row_at_the_mean_summed_in_the_rows_order() {
     ];
     let mut pool: Vec<Candidate> = (0..7).map(|at| candidate(at, 0)).collect();
     for (row, (live_rate, owed)) in pool.iter_mut().zip(reports) {
+        row.role = Role::Prefill;
         row.load = Some(LoadRow {
             live_rate,
             ..report(0, owed)
@@ -1147,7 +1158,13 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
     for fleet in 0..100 {
         let ll = LeastLoad::new(0.15, 1024, 2000.0);
         let rows = 1 + draw(90) as u32;
-        let mut pool: Vec<Candidate> = (0..rows).map(|at| candidate(at, draw(6) as u32)).collect();
+        let mut pool: Vec<Candidate> = (0..rows)
+            .map(|at| {
+                let mut row = candidate(at, draw(6) as u32);
+                row.role = Role::Prefill;
+                row
+            })
+            .collect();
         for row in &mut pool {
             let kind = draw(8);
             if kind == 0 {
@@ -1300,12 +1317,13 @@ fn decode_rows_drain_at_default_throughput_and_ignore_live_rate() {
     assert_eq!(word, ScoreFront::Unsaid);
     assert_eq!(front, pair_scores);
 
-    // Mixed-role overflow check: > LISTED non-decode waiting rows ahead of a
+    // Mixed-role overflow check: > LISTED prefill waiting rows ahead of a
     // decode row with live_rate == 0 must not cost the decode row twice.
     let overflow_ll = LeastLoad::new(0.15, 1024, 2000.0);
     let mut overflow: Vec<Candidate> = (0..(LISTED + 3))
         .map(|at| {
             let mut row = candidate(at as u32, 0);
+            row.role = Role::Prefill;
             row.load = Some(LoadRow {
                 running: 1,
                 live_rate: 0,
@@ -1329,7 +1347,7 @@ fn decode_rows_drain_at_default_throughput_and_ignore_live_rate() {
     let all_kept = kept(overflow.len() as u32);
     let mut mixed_scores = vec![0.0f32; overflow.len()];
     overflow_ll.score(&facts, &overflow, &all_kept, &mut mixed_scores);
-    // Non-decode rows drain at 20,000 tok/s (0.0512s), while the decode row
+    // Prefill rows drain at 20,000 tok/s (0.0512s), while the decode row
     // drains once at default_throughput 2,000 tok/s (0.512s, highest cost -> 0.0).
     assert_eq!(
         mixed_scores[decode_idx], 0.0,
@@ -1337,4 +1355,47 @@ fn decode_rows_drain_at_default_throughput_and_ignore_live_rate() {
     );
     assert_eq!(mixed_scores[0], 1.0);
     assert_eq!(mixed_scores[1], 1.0);
+}
+
+/// Aggregated (`Role::Single`) candidates also drain at `default_throughput`
+/// rather than batch-scaling `live_rate`, so a busier worker with higher
+/// aggregate `gen_throughput` does not attract traffic away from a lighter
+/// peer (including during long-context bursts or prefill stalls).
+#[test]
+fn single_rows_drain_at_default_throughput_and_ignore_live_rate() {
+    let ll = LeastLoad::new(0.0, 1024, 2000.0);
+    let mut busy = candidate(0, 10);
+    busy.role = Role::Single;
+    busy.load = Some(LoadRow {
+        running: 10,
+        queued: 2,
+        live_rate: 2_000,
+        ..LoadRow::default()
+    });
+    busy.load_sampled_at_micros = 1_000;
+
+    let mut light = candidate(1, 1);
+    light.role = Role::Single;
+    light.load = Some(LoadRow {
+        running: 1,
+        queued: 0,
+        live_rate: 100,
+        ..LoadRow::default()
+    });
+    light.load_sampled_at_micros = 1_000;
+
+    let pool = [busy, light];
+    assert_eq!(
+        ll.mean_rate(&pool, &kept(2), |c| c.load.as_ref()),
+        ll.default_throughput,
+        "single live_rate must not enter mean_rate"
+    );
+
+    let facts = RequestFacts::default();
+    let mut scores = [0.0f32; 2];
+    ll.score(&facts, &pool, &kept(2), &mut scores);
+    assert!(
+        scores[1] > scores[0],
+        "light single worker must beat busy single worker despite lower gen_throughput: {scores:?}"
+    );
 }

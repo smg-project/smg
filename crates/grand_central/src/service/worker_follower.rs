@@ -163,6 +163,7 @@ pub struct WorkerFollowerSettings {
     /// The name stated to the controller, which holds one session per name, the newest: two
     /// gateways with one name end each other's session in turn; the retry warning says so, by name.
     pub gateway_id: String,
+    engine: Option<&'static InProcess>,
 }
 
 /// [`WorkerFollowerSettings`] under its keeper's name. The older name stays
@@ -249,7 +250,15 @@ impl WorkerFollowerSettings {
             address,
             tls,
             gateway_id,
+            engine: None,
         }
+    }
+
+    /// Include the engine's settings from the first dial, even before `read_pushes` starts.
+    #[must_use]
+    pub fn with_engine(mut self, engine: &'static InProcess) -> Self {
+        self.engine = Some(engine);
+        self
     }
 
     /// The endpoint of `address`: under the settings' TLS, or a plain one
@@ -393,6 +402,10 @@ impl LinkKeeper {
         after_event: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let link = Link::idle();
+        link.state_breaker_settings(objects.breaker_settings());
+        if let Some(engine) = settings.engine {
+            link.read_spec_from(engine.digest_in_force());
+        }
         let (progress, first_snapshot) = watch::channel(false);
         let kept = link.clone();
         let (task, stop) = spawned(run(settings, kept, store, objects, after_event, progress));
@@ -429,6 +442,7 @@ impl LinkKeeper {
             warn!("The link's keeper reads its pushes already: a second reader is not started");
             return;
         }
+        self.link.read_spec_from(engine.digest_in_force());
         let reader = PushReader::start(self.link.clone(), engine, catalog, denied_headers, put);
         self.reader = Some(reader);
     }

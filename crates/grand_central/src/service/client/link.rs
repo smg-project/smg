@@ -8,6 +8,7 @@ use std::{
 };
 
 use rustc_hash::FxHashMap;
+use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::Instant,
@@ -26,7 +27,7 @@ use super::{
 use crate::{
     engine::{
         framework::admission::put_out::Mark,
-        in_process::Waiter,
+        in_process::{DigestInForce, Waiter},
         view::{Phase, WorkerId},
     },
     service::{
@@ -153,6 +154,18 @@ impl Link {
         Self {
             shared: Shared::new(),
         }
+    }
+
+    /// Names the circuit-breaker settings this host's workers run under, for the settings digest
+    /// each later hello states. A hello states no digest until both these settings and the
+    /// engine are known ([`apply_pushes`](super::apply_pushes) names the engine).
+    pub fn state_breaker_settings(&self, settings: CircuitBreakerConfig) {
+        self.shared.state().breaker = Some(settings);
+    }
+
+    /// Reads the spec its engine runs, from the engine's digest handle, at each later hello.
+    pub(crate) fn read_spec_from(&self, running: Arc<DigestInForce>) {
+        self.shared.state().running = Some(running);
     }
 
     /// Opens the next session at `endpoint`, sending first the reports that waited, in order;
@@ -568,6 +581,10 @@ struct State {
     line: VecDeque<(Instant, gateway_frame::Frame)>,
     dropped: usize,
     generation: u64,
+    // Whether the last push answered was refused: the host runs its own spec then.
+    refused: bool,
+    running: Option<Arc<DigestInForce>>,
+    breaker: Option<CircuitBreakerConfig>,
     vetoes: FxHashMap<(WorkerId, gateway_veto::Kind), Instant>,
     unanswered: Unanswered,
     // Each lease an asker took, by id: a single's or a pair's prefill side.

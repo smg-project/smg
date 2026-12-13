@@ -295,7 +295,7 @@ impl Recorded for Row {
 
 /// Rows copied from the recorded sheet, one or more of each form.
 pub const INLINE: &str = r#"{
-  "recorded_from": "1b141d03b5ca9097f54f0ebc4b95d72e810a62c3",
+  "recorded_from": "7b281d51c3970c29bbd040dd318e3aa50d4c540d",
   "policy": "power_of_two",
   "rows": [
     {

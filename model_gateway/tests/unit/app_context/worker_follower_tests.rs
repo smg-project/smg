@@ -5903,7 +5903,7 @@ async fn generate_read_as(
 /// Asks `/generate` requests of `caller` ([`generate_read_as`]) until the
 /// gateway's controller refuses one, [`WITHIN`] at most. Answers that
 /// refusal with the message it says, and how many requests were answered
-/// ahead of it.
+/// ahead of it and how many were asked ahead of it, refused here or not.
 ///
 /// The gateway's own engine counts what it decides alone, a request whose
 /// answer came behind the wait, against a budget of its own. That is no
@@ -5912,11 +5912,16 @@ async fn generate_read_as(
 /// moment and asks on, since a request that asks nobody never waits. So the
 /// refusal this answers moved no count of the gateway's own engine: it is
 /// the controller's. A wait that runs out says its counts.
+///
+/// The controller counts such a late ask too, and may have passed it while
+/// this engine refused it. So the controller's budget is spent by the asks
+/// ahead of its refusal, answered or passed over, and not by the answered
+/// ones alone.
 async fn generated_until_refused(
     router: &Router,
     app: &AppContext,
     caller: Option<&RouteRequestMeta>,
-) -> ((Refusal, Option<String>), u64) {
+) -> ((Refusal, Option<String>), Asked) {
     let (mut answered, mut passed_over): (u64, u32) = (0, 0);
     let asked = async {
         loop {
@@ -5940,7 +5945,16 @@ async fn generated_until_refused(
              {passed_over} refused here"
         )
     });
-    (refusal, answered)
+    let asked = answered + u64::from(passed_over);
+    (refusal, Asked { answered, asked })
+}
+
+/// The requests ahead of a controller's refusal ([`generated_until_refused`]).
+struct Asked {
+    /// Those answered, by the controller or by the gateway's own engine.
+    answered: u64,
+    /// Every one asked: the answered ones and those this engine refused.
+    asked: u64,
 }
 
 /// The 429 of a limit's refusal, read for its code and its hint: the
@@ -6123,7 +6137,8 @@ async fn a_request_over_a_limit_its_controller_counts_is_answered_429_with_the_h
         let _recording = metrics::set_default_local_recorder(&recorder);
         let series = recorder.handle();
 
-        let ((refusal, _), answered) = generated_until_refused(&router, &app, None).await;
+        let ((refusal, _), Asked { answered, .. }) =
+            generated_until_refused(&router, &app, None).await;
         limits_refusal(refusal);
 
         // A controller grant can arrive too late to prevent a local refusal.
@@ -6215,12 +6230,13 @@ async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alon
         // every ask of that tenant by then: it passed the tenant's budget
         // and no ask more. The worker was sent the requests that were
         // answered and no other.
-        let ((refusal, _), answered) = generated_until_refused(&router, &app, Some(&acme)).await;
+        let ((refusal, _), Asked { answered, asked }) =
+            generated_until_refused(&router, &app, Some(&acme)).await;
         limits_refusal(refusal);
         let budget = u64::from(BUDGET);
         assert!(
-            answered >= budget,
-            "the controller passed the tenant's budget: {answered}"
+            asked >= budget,
+            "the controller passed the tenant's budget: {asked} asked, {answered} answered"
         );
         assert_eq!(
             limit_counted(admin, "passed").await,

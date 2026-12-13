@@ -543,16 +543,6 @@ fn a_stage_that_unwinds_a_lease_word_leaves_no_part_booked() {
     );
 }
 
-/// A controller reads no `share`: it keeps one room for every gateway,
-/// and says so of itself over whatever catalog it is handed. Each hold is
-/// built at the whole share under that word. So under a spec that states
-/// a quarter both requests fit under the load limit of two, and the third
-/// takes a ticket. That ticket's turn comes where one request's part ends,
-/// as the whole room has it. A host that reads the share passes one request
-/// under the same spec. It keeps to its share but for one part, and one
-/// part beside the request judged is over a quarter of two: the second
-/// waits. (At a half that host would place both, its half and one part
-/// more, as the controller does.)
 #[test]
 fn a_controller_reads_no_share_and_hands_out_the_whole_room() {
     let served = Controller::served_catalog(StageRegistry::builtin());
@@ -560,29 +550,33 @@ fn a_controller_reads_no_share_and_hands_out_the_whole_room() {
     let quartered = |catalog: StageRegistry| {
         let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
         document.generation = 1;
-        let load_limit = serde_json::json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+        let load_limit = serde_json::json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
         bed_of(holding_at(0.25, document, load_limit, catalog))
     };
     let alone = quartered(StageRegistry::builtin());
-    let fits = asked(&alone, (1, GATEWAY), None, false);
-    assert!(fits.pick().is_some(), "nothing stands beside it: {fits:?}");
-    let held = asked(&alone, (2, GATEWAY), None, false);
-    assert!(
-        matches!(held, Decision::Queue(_)),
-        "one part beside it is over the quarter: {held:?}"
-    );
+    for id in 1..=2 {
+        let fits = asked(&alone, (id, GATEWAY), None, false);
+        assert!(fits.pick().is_some(), "one pick per worker: {fits:?}");
+    }
+    let _ticket = ticket_of(&asked(&alone, (3, GATEWAY), None, false));
 
-    let bed = quartered(StageRegistry::builtin().reading_no_share());
+    let bed = quartered(served);
     let store = &bed.0;
     let hand = open(store, GATEWAY);
-    let first = filed(&bed, 1, 1).expect("the store files the lease");
-    let first = first.expect("a pick");
-    let second = filed(&bed, 2, 1).expect("the store files the lease");
-    assert!(second.is_some(), "both fit under the whole room");
-    let ticket = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
+    let lease = |id| {
+        filed(&bed, id, 1)
+            .expect("the store files the lease")
+            .expect("four picks fit on each worker")
+    };
+    let first = lease(1);
+    for id in 2..=8 {
+        lease(id);
+    }
+    let ticket = ticket_of(&asked(&bed, (9, GATEWAY), None, false));
+    let turns = put_out::session_of(store, GATEWAY);
+    assert!(turns.take().is_empty(), "both workers hold four picks");
     lifecycle::released(store, &hand, &a_released(first.id.0)).expect("the frame reads");
-    // Time is no event of a load limit: the controller's tick wakes the order.
-    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
-    let turned = asked(&bed, (3, GATEWAY), Some(ticket), false);
+    assert_eq!(turns.take(), [ticket], "one worker has room again");
+    let turned = asked(&bed, (9, GATEWAY), Some(ticket), false);
     assert!(turned.pick().is_some(), "by the whole room: {turned:?}");
 }

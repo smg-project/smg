@@ -47,6 +47,7 @@ use super::{
     decision_slots::{DecideStats, ANSWER_TIME_BOUNDS},
     policy::generations::Generations,
     readiness::{Sample, State},
+    settings::Mismatches,
 };
 use crate::{
     document::operator::SerialTurn,
@@ -72,6 +73,7 @@ pub(crate) const REPLICATION_SYNCED: &str = "smg_grand_central_replication_synce
 /// nothing from it; `0` on one that follows and on one alone over its own
 /// lease. Set once, at the serve's start.
 pub(crate) const REPLICATION_OFF: &str = "smg_grand_central_replication_off";
+const SETTINGS_MISMATCHES: &str = "smg_grand_central_settings_mismatches";
 /// The age in seconds of the last frame that left this replica at its
 /// leader's head. `0` while it leads and before any such frame, where
 /// [`REPLICATION_SYNCED`] is `0` too.
@@ -240,6 +242,8 @@ pub(crate) struct Metrics {
     /// Whether this replica copies nothing from a leader, set at the
     /// serve's start.
     off: Gauge,
+    mismatches: Mismatches,
+    mismatch_gauge: Gauge,
     /// The restores this replica asked of its leader, from that sample too.
     restores: Counter,
     loads: LoadCounters,
@@ -496,11 +500,16 @@ pub(crate) struct Scraped<'a> {
 }
 
 impl Metrics {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::observing(Mismatches::default())
+    }
+
     /// A recorder with the series registered and the start time set.
     ///
     /// No histogram lives on the recorder, so it needs no upkeep task:
     /// [`DECIDE_SECONDS`] is written beside its render.
-    pub(crate) fn new() -> Self {
+    pub(super) fn observing(mismatches: Mismatches) -> Self {
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
@@ -524,6 +533,11 @@ impl Metrics {
             KeyName::from_const_str(REPLICATION_OFF),
             None,
             "1 on a replica under a shared lease that follows no leader and copies nothing from it, 0 otherwise".into(),
+        );
+        recorder.describe_gauge(
+            KeyName::from_const_str(SETTINGS_MISMATCHES),
+            None,
+            "Open gateway and replication streams whose hello reported different settings".into(),
         );
         recorder.describe_gauge(
             KeyName::from_const_str(REPLICATION_LAG_SECONDS),
@@ -633,6 +647,8 @@ impl Metrics {
         let start = recorder.register_gauge(&Key::from_name(START_TIME_SECONDS), &metadata);
         let synced = recorder.register_gauge(&Key::from_name(REPLICATION_SYNCED), &metadata);
         let off = recorder.register_gauge(&Key::from_name(REPLICATION_OFF), &metadata);
+        let mismatch_gauge =
+            recorder.register_gauge(&Key::from_name(SETTINGS_MISMATCHES), &metadata);
         let lag = recorder.register_gauge(&Key::from_name(REPLICATION_LAG_SECONDS), &metadata);
         let restores =
             recorder.register_counter(&Key::from_name(REPLICATION_RESTORES_ASKED_TOTAL), &metadata);
@@ -699,6 +715,8 @@ impl Metrics {
             synced,
             lag,
             off,
+            mismatches,
+            mismatch_gauge,
             restores,
             loads,
             probes: Default::default(),
@@ -776,6 +794,10 @@ impl Metrics {
         self.off.set(if off { 1.0 } else { 0.0 });
     }
 
+    pub(super) fn settings_mismatches(&self) -> u64 {
+        self.mismatches.count()
+    }
+
     /// Wait before taking a blocking thread. The render keeps its turn after a disconnect.
     pub(super) async fn start_scrape(
         self: &Arc<Self>,
@@ -805,6 +827,7 @@ impl Metrics {
         let mut one = self.scrape.lock();
         let sample = sample().into();
         self.set_state(sample.state);
+        self.mismatch_gauge.set(self.settings_mismatches() as f64);
         self.synced.set(if sample.synced { 1.0 } else { 0.0 });
         self.lag
             .set(sample.lag.map_or(0.0, |lag| lag.as_secs_f64()));
