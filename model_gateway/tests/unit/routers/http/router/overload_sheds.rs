@@ -30,7 +30,10 @@ use crate::{
     routers::{
         common::{
             overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
-            placement::hold::{engine_under, holding_spec},
+            placement::{
+                hold::{engine_under, holding_spec},
+                NO_AVAILABLE_WORKERS_CODE,
+            },
         },
         grpc::backend_client::BasicWorkerBuilder,
     },
@@ -174,12 +177,7 @@ async fn a_streamed_chat_shed_by_the_overload_filter_is_decided_once() {
     let shedding = document.shed_word().expect("one overload setting");
     let (router, taken) = overloaded_fleet(shedding, &document).await;
     let router = Arc::new(router);
-    let state = StreamBodyState::new(router.clone(), create_test_app_context());
-    let buffered = Arc::clone(&router);
-    let chat = post(move |request| async move { buffered_chat(&buffered, request).await });
-    let app = axum::Router::new()
-        .route("/v1/chat/completions", chat)
-        .route_layer(state.layer());
+    let app = layered(&router);
 
     let (read, mut polled) = oneshot::channel();
     let request = streamed_chat().map(|body| {
@@ -217,7 +215,18 @@ async fn a_streamed_chat_shed_by_the_overload_filter_is_decided_once() {
     assert_eq!(at_workers(&taken), 0);
 }
 
-/// A shed is the engine's decision even where the gateway's own shed flag is off.
+/// `router`'s chat route behind the layer that streams a body or hands it back.
+fn layered(router: &Arc<Router>) -> axum::Router {
+    let state = StreamBodyState::new(router.clone(), create_test_app_context());
+    let buffered = Arc::clone(router);
+    let chat = post(move |request| async move { buffered_chat(&buffered, request).await });
+    axum::Router::new()
+        .route("/v1/chat/completions", chat)
+        .route_layer(state.layer())
+}
+
+/// The spec's shed with the gateway's own shed flag off goes back with the body
+/// and is answered there, decided once, as the buffered chat is answered.
 #[tokio::test]
 async fn a_streamed_chat_the_spec_sheds_is_answered_without_a_second_decision() {
     let document = RouterConfig::builder()
@@ -227,17 +236,56 @@ async fn a_streamed_chat_the_spec_sheds_is_answered_without_a_second_decision() 
         .policy_document()
         .expect("the round-robin spec with overload shedding");
     let (router, taken) = overloaded_fleet(false, &document).await;
-    let route = "/v1/chat/completions";
+    let router = Arc::new(router);
+    let mut request = streamed_chat();
+    let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    request.extensions_mut().insert(caller);
     let send = cache_trace::scope(true, async {
-        let answer = router
-            .route_streaming_request(streamed_chat(), route, false)
-            .await;
+        let answer = layered(&router)
+            .oneshot(request)
+            .await
+            .expect("the chat route");
         (answer, cache_trace::captured_selections())
     });
-    let (answer, decisions) = send.await;
-    let answer = answer.expect("answered on the streamed path");
-    assert_eq!(decisions.len(), 1, "one decision");
-    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let ((answer, decisions), rows) = with_rows("smg_", send).await;
+    let sheds = engine_rows(&router, "smg_policy_sheds_total{");
+    assert_eq!(
+        (decisions.len(), sheds),
+        (1, 1),
+        "one decision and one shed"
+    );
+    let unavailable = (StatusCode::SERVICE_UNAVAILABLE, NO_AVAILABLE_WORKERS_CODE);
+    assert_eq!(told(&answer), unavailable);
+    assert_eq!(answer.headers()[RETRY_AFTER], "1");
+    assert!(rows_of(&rows, "smg_worker_overload_shed_total{").is_empty());
+    assert_eq!(at_workers(&taken), 0);
+    let buffered = buffered_chat(&router, streamed_chat()).await;
+    assert_eq!(told(&buffered), unavailable);
+}
+
+/// A shed of `m`'s binding is not the answer to a chat that names a model
+/// nobody serves: that chat is answered 404, as on the buffered route.
+#[tokio::test]
+async fn a_streamed_chat_of_another_model_is_not_answered_by_the_shed_of_the_served_one() {
+    let document = RouterConfig::builder()
+        .round_robin_policy()
+        .worker_overload_shed(true)
+        .build_unchecked()
+        .policy_document()
+        .expect("the round-robin spec with overload shedding");
+    let (router, taken) = overloaded_fleet(false, &document).await;
+    let router = Arc::new(router);
+    let mut chat = asking("hello", false);
+    chat.model = "unserved".to_owned();
+    let mut request = streamed(&chat);
+    let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    request.extensions_mut().insert(caller);
+    let answer = layered(&router)
+        .oneshot(request)
+        .await
+        .expect("the chat route");
+    assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+    assert_eq!(extract_error_code_from_response(&answer), "model_not_found");
     assert_eq!(at_workers(&taken), 0);
 }
 

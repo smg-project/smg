@@ -1339,7 +1339,9 @@ impl Router {
     }
 
     /// The streamed route's answer to a miss: `None` hands the request back to the buffered route.
-    /// A shed and a typed refusal are the engine's decision, so they are always answered here.
+    /// A shed and a typed refusal are the engine's decision, so they are never decided again.
+    /// A shed that is not an all-overloaded pool goes back with the request, answered only
+    /// where the body names the model it was placed under.
     fn streamed_refusal(
         &self,
         model: &str,
@@ -1369,9 +1371,12 @@ impl Router {
             return Some(StreamedRefusal::AllOverloaded);
         }
         let site = "Router::route_streaming_request";
-        Some(StreamedRefusal::Ready(
-            self.placement_refusal(site, model, scope, failure),
-        ))
+        let refusal = self.placement_refusal(site, model, scope, failure);
+        // A binding's shed stands only for the model it was placed under.
+        if !waited && matches!(miss, SingleMiss::Shed(_)) {
+            return Some(StreamedRefusal::OfModel(refusal));
+        }
+        Some(StreamedRefusal::Ready(refusal))
     }
 
     /// The response for a classified failure, logged under `function`.
@@ -3180,12 +3185,14 @@ enum StreamedRefusal {
     Ready(Response),
     // Building the 503 counts a shed. The body may still name another model.
     AllOverloaded,
+    // Answered only after the body is read and names the same model.
+    OfModel(Response),
 }
 
 impl StreamedRefusal {
     fn answer(self, model: &str) -> Response {
         match self {
-            Self::Ready(response) => response,
+            Self::Ready(response) | Self::OfModel(response) => response,
             Self::AllOverloaded => overload::selection_shed(model),
         }
     }
@@ -3898,8 +3905,14 @@ impl Router {
         };
         // A second model makes even a refusal ambiguous. A new worker may need
         // a body edit. We do not recheck aliases added after the body path was chosen.
-        if self.worker_registry.model_count() > 1 {
-            Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_MODEL_AMBIGUOUS);
+        let of_model = matches!(selected, Err(Some(StreamedRefusal::OfModel(_))));
+        if of_model || self.worker_registry.model_count() > 1 {
+            let reason = if of_model {
+                REASON_MODEL_SELECTION
+            } else {
+                REASON_MODEL_AMBIGUOUS
+            };
+            Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
             if let Err(Some(refusal)) = selected {
                 HandedBackRefusal::carry(&mut req, served, refusal);
             }
@@ -11403,9 +11416,9 @@ mod tests {
     /// carries its label. A typed request that names no model is asked
     /// under that model: the labelled binding takes it and sheds it, as it
     /// sheds a request that names the model. A body streamed through unread
-    /// is shed under the label too, on the streamed path, with the typed
-    /// request's answer. So no road reaches a worker past the label, also
-    /// where a binding of every model stands behind.
+    /// is shed under the label too: its shed goes back with it, to be answered
+    /// where the body names that model. So no road reaches a worker past the
+    /// label, also where a binding of every model stands behind.
     #[tokio::test]
     async fn a_request_of_no_model_is_shed_where_no_worker_carries_its_models_label() {
         let (workers, counts) = two_counting_workers(Some("model-a")).await;
@@ -11430,13 +11443,8 @@ mod tests {
         let body = streamed_request(&[b"{\"text\":\"hello\"}"]);
         let streamed = router
             .route_streaming_request(body, "/generate", false)
-            .await
-            .expect("a shed is answered on the streamed path");
-        assert_eq!(streamed.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            extract_error_code_from_response(&streamed),
-            placement::NO_AVAILABLE_WORKERS_CODE
-        );
+            .await;
+        assert!(streamed.is_err(), "the shed goes back with the body");
         assert_eq!(answered_by(&counts), [0, 0]);
     }
 
