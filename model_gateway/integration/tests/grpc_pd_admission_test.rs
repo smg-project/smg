@@ -559,3 +559,43 @@ async fn a_follower_sheds_a_plan_wider_than_a_told_window() {
         assert_admission(router.as_ref(), request, expected, 5, window, &case).await;
     }
 }
+
+/// On a follower, a decode whose live window grew past its label of four may
+/// hold a plan of five, so the plan routed to an unchanged decode labelled
+/// four sheds with a retry hint. With both decodes unchanged, it is the 400.
+#[tokio::test]
+async fn a_follower_sheds_when_another_decode_grew_past_its_label() {
+    use openai_protocol::worker::WorkerStatus::NotReady;
+
+    for (grown, expected) in [
+        (false, StatusCode::BAD_REQUEST),
+        (true, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let mut workers = grpc_pair(RuntimeType::TokenSpeed, Some(4)).await.to_vec();
+        let others = grpc_pair(RuntimeType::TokenSpeed, Some(4)).await;
+        if grown {
+            others[1]
+                .runtime_state()
+                .expect("runtime")
+                .report_window_for_test(NonZeroU32::new(8).expect("positive"));
+            assert_eq!(others[1].max_running_requests(), Some(8));
+        }
+        // The other pair is never ready, so the unchanged pair is picked.
+        for worker in &others {
+            worker.set_status(NotReady);
+        }
+        workers.extend(others);
+        pd_admission::set_pd_admission_wait_secs(0);
+        let config = grpc_router_config()
+            .prefill_decode_mode(vec![], vec![])
+            .round_robin_policy()
+            .pd_admission_wait_secs(0)
+            .build_unchecked();
+        let context = grpc_test_context(config, MODEL).await;
+        context.worker_registry.set_windows_told(true);
+        let router = grpc_router(&context, workers).await;
+        let request = completion_request(vec!["Hello"; 5], 1);
+        let case = format!("other decode grown {grown}");
+        assert_admission(router.as_ref(), request, expected, 5, 4, &case).await;
+    }
+}
