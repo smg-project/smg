@@ -30,7 +30,7 @@ use smg_worker::{
 };
 use tokio::sync::Notify;
 
-use super::{demote_refused, put_back, Dialled, WorkerPeerRules};
+use super::{demote_refused, put_back, Changes, Dialled, WorkerPeerRules};
 use crate::{
     config::{PeerRules, RouterConfig, WorkerTlsCaSource, WorkerTlsSourcePaths},
     routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
@@ -107,6 +107,9 @@ struct Script {
     refusal: Mutex<Option<&'static str>>,
     passes: AtomicBool,
     dials: AtomicUsize,
+    /// Whether a dial waits for [`Engine::let_go`] before it answers.
+    held: AtomicBool,
+    let_go: Notify,
 }
 
 impl Engine {
@@ -140,6 +143,17 @@ impl Engine {
     fn dials(&self) -> usize {
         self.0.dials.load(Ordering::Acquire)
     }
+
+    /// From here on a dial waits for [`Self::let_go`] before it answers.
+    fn hold(&self) {
+        self.0.held.store(true, Ordering::Release);
+    }
+
+    /// Lets the dial that waits answer, and holds no dial after it.
+    fn let_go(&self) {
+        self.0.held.store(false, Ordering::Release);
+        self.0.let_go.notify_one();
+    }
 }
 
 #[async_trait]
@@ -165,7 +179,13 @@ impl EngineConnection for Engine {
     /// its method list for the gateway holds no health check.
     async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
         self.0.dials.fetch_add(1, Ordering::AcqRel);
-        if !self.0.passes.load(Ordering::Acquire) {
+        // A handshake is judged by the rules in use when it runs: a held
+        // dial answers by the rules of its start.
+        let passes = self.0.passes.load(Ordering::Acquire);
+        if self.0.held.load(Ordering::Acquire) {
+            self.0.let_go.notified().await;
+        }
+        if !passes {
             return Err(tonic::Status::unavailable(
                 "the engine's certificate is refused",
             ));
@@ -265,7 +285,7 @@ async fn is_put_back(worker: &Arc<dyn Worker>, within: Duration) -> bool {
 async fn a_handshake_that_passes_puts_the_worker_back_whatever_its_engine_answers() {
     let engine = Engine::refused();
     let (registry, _id, worker) = registry_over(&engine);
-    let changed = Arc::new(Notify::new());
+    let changed = Changes::new(());
     demote_refused(&registry, &changed);
     assert_eq!(worker.status(), WorkerStatus::NotReady);
 
@@ -275,7 +295,7 @@ async fn a_handshake_that_passes_puts_the_worker_back_whatever_its_engine_answer
     // The rules change, which wakes the wait: its one dial passes.
     let dials = engine.dials();
     engine.admit();
-    changed.notify_waiters();
+    changed.send_replace(());
     assert!(
         is_put_back(&worker, every(&worker) / 2).await,
         "the worker stayed out after a handshake that passed"
@@ -291,7 +311,7 @@ async fn a_handshake_that_passes_puts_the_worker_back_whatever_its_engine_answer
 async fn a_worker_whose_revision_is_raised_in_place_is_still_put_back() {
     let engine = Engine::refused();
     let (registry, _id, worker) = registry_over(&engine);
-    let changed = Arc::new(Notify::new());
+    let changed = Changes::new(());
     demote_refused(&registry, &changed);
     assert!(!is_put_back(&worker, 2 * every(&worker)).await);
     assert!(engine.dials() >= 1, "the wait runs");
@@ -310,7 +330,7 @@ async fn a_worker_whose_revision_is_raised_in_place_is_still_put_back() {
 async fn a_worker_laid_in_the_place_of_the_one_that_waits_is_left_alone() {
     let engine = Engine::refused();
     let (registry, id, worker) = registry_over(&engine);
-    let changed = Arc::new(Notify::new());
+    let changed = Changes::new(());
     demote_refused(&registry, &changed);
     assert!(!is_put_back(&worker, 2 * every(&worker)).await);
 
@@ -318,9 +338,37 @@ async fn a_worker_laid_in_the_place_of_the_one_that_waits_is_left_alone() {
     assert!(registry.replace(&id, Arc::clone(&other)));
     registry.transition_status(&id, WorkerStatus::NotReady);
     engine.admit();
-    changed.notify_waiters();
+    changed.send_replace(());
     assert!(!is_put_back(&other, 5 * every(&other)).await);
     assert_eq!(worker.status(), WorkerStatus::NotReady);
+}
+
+/// The rules change while the wait dials. That dial began under the rules
+/// of before and leaves the worker out. The wait was told of the change
+/// all the same: it dials again at once, and does not sleep an interval
+/// first.
+#[tokio::test(start_paused = true)]
+async fn a_change_of_the_rules_during_a_dial_is_heard_when_the_dial_is_over() {
+    let engine = Engine::refused();
+    let (registry, _id, worker) = registry_over(&engine);
+    let changed = Changes::new(());
+    demote_refused(&registry, &changed);
+    assert_eq!(worker.status(), WorkerStatus::NotReady);
+
+    // The wait's first dial comes at its interval, and is held there.
+    engine.hold();
+    tokio::time::sleep(every(&worker) + Duration::from_millis(10)).await;
+    assert_eq!(engine.dials(), 1);
+
+    // The files are corrected while that dial runs.
+    engine.admit();
+    changed.send_replace(());
+    engine.let_go();
+    assert!(
+        is_put_back(&worker, every(&worker) / 2).await,
+        "the wait slept an interval over a change that came while it dialled"
+    );
+    assert_eq!(engine.dials(), 2);
 }
 
 /// A read of the files refuses the worker again while it is dialled: the

@@ -39,10 +39,17 @@ use smg_worker::{
     },
     registry::WorkerId,
 };
-use tokio::{runtime::Handle, sync::Notify, time::sleep};
+use tokio::{runtime::Handle, sync::watch, time::sleep};
 use tracing::{info, warn};
 
 use crate::{config::RouterConfig, routers::common::snapshot::WorkerRegistry};
+
+/// The changes of the rules, as the waits of [`readmit`] hear them. Each
+/// wait holds a receiver, which keeps what it saw last: a change that
+/// lands while the wait dials is heard when the dial is over. A wake-up
+/// sent to whoever waits at that moment would be lost on a wait that
+/// dials, and the worker would stay out for one more interval.
+type Changes = watch::Sender<()>;
 
 /// The gateway's rules for `grpcs://` workers, for as long as it serves:
 /// the files as they were last read, and the watch that reads them again.
@@ -127,10 +134,10 @@ pub fn follow(trust: &PeerTrust, registry: &Arc<WorkerRegistry>) {
     let registry = Arc::downgrade(registry);
     // A change of the rules is when a refused worker may pass again: it
     // wakes the waits of [`readmit`].
-    let changed = Arc::new(Notify::new());
+    let changed = Changes::new(());
     trust.on_change(move || {
         if let Some(registry) = registry.upgrade() {
-            changed.notify_waiters();
+            changed.send_replace(());
             demote_refused(&registry, &changed);
         }
     });
@@ -146,7 +153,7 @@ pub fn follow(trust: &PeerTrust, registry: &Arc<WorkerRegistry>) {
 /// certificate to judge. It is refused at its next dial, and leaves the
 /// choice as a worker that is down does: by its probes, or by its circuit
 /// breaker.
-fn demote_refused(registry: &Arc<WorkerRegistry>, changed: &Arc<Notify>) {
+fn demote_refused(registry: &Arc<WorkerRegistry>, changed: &Changes) {
     for (id, worker) in registry.get_all_with_ids() {
         if worker.status() != WorkerStatus::Ready {
             continue;
@@ -186,7 +193,7 @@ fn demote_refused(registry: &Arc<WorkerRegistry>, changed: &Arc<Notify>) {
             Arc::downgrade(registry),
             id,
             Arc::downgrade(&worker),
-            Arc::clone(changed),
+            changed.subscribe(),
             every,
         ));
     }
@@ -201,16 +208,22 @@ fn demote_refused(registry: &Arc<WorkerRegistry>, changed: &Arc<Notify>) {
 /// laid in its place, or anyone else moved it to another status. The
 /// worker is known by itself and not by its revision, which the mesh
 /// raises in place for a worker that goes on as it is.
+///
+/// `changed` holds the changes of the rules this wait has not seen yet,
+/// those that landed while it dialled included ([`Changes`]).
 async fn readmit(
     registry: Weak<WorkerRegistry>,
     id: WorkerId,
     demoted: Weak<dyn Worker>,
-    changed: Arc<Notify>,
+    mut changed: watch::Receiver<()>,
     every: Duration,
 ) {
     loop {
         tokio::select! {
-            () = changed.notified() => {}
+            // With the rules gone no change comes: the interval alone.
+            heard = changed.changed() => if heard.is_err() {
+                sleep(every).await;
+            },
             () = sleep(every) => {}
         }
         let (Some(registry), Some(worker)) = (registry.upgrade(), demoted.upgrade()) else {
