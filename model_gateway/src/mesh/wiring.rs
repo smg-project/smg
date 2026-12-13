@@ -7,8 +7,14 @@
 //! mesh server's gossip starts so every remote op merges through its
 //! registered engine.
 
-use std::{fmt, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt,
+    sync::Arc,
+};
 
+use dashmap::DashMap;
+use parking_lot::Mutex;
 use smg_mesh::{
     gossip::NodeStatus, ClusterState, MergeStrategy, MeshKV, StreamConfig, StreamRouting,
 };
@@ -23,7 +29,8 @@ use super::adapters::{
 };
 use crate::{
     policies::{
-        as_cache_aware, CacheAwarePolicy, PolicyRegistry, TreeHandle, TreeKind, TreeSeedState,
+        as_cache_aware, normalize_model_key, CacheAwarePolicy, CacheNamespace, PolicyRegistry,
+        RepairPath, TreeHandle, TreeKind, TreeSeedState,
     },
     routers::common::snapshot::WorkerRegistry,
 };
@@ -176,17 +183,110 @@ impl PeerList for ClusterStatePeerList {
     }
 }
 
+/// Per-model cap on cached `(token_path_hash -> effective prompt_len)` entries
+/// learned from repair pages and namespaced exact-hit propagation. Bounded and
+/// scoped to `policy_set_generation` so installing a finer-grained policy
+/// immediately invalidates stale entries without crediting any prompt overlap.
+const MAX_CACHED_TOKEN_PROMPT_LENS_PER_MODEL: usize = 4096;
+
+struct TokenPromptLenCache {
+    generation: u64,
+    prompt_lens: HashMap<u64, usize>,
+    order: VecDeque<u64>,
+}
+
+impl TokenPromptLenCache {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            prompt_lens: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn reset_if_stale(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.prompt_lens.clear();
+            self.order.clear();
+        }
+    }
+
+    fn get(&mut self, generation: u64, node_hash: u64) -> Option<usize> {
+        self.reset_if_stale(generation);
+        self.prompt_lens.get(&node_hash).copied()
+    }
+
+    fn insert(&mut self, generation: u64, node_hash: u64, prompt_len: usize) {
+        self.reset_if_stale(generation);
+        if let Some(existing) = self.prompt_lens.get_mut(&node_hash) {
+            *existing = prompt_len;
+            return;
+        }
+        while self.prompt_lens.len() >= MAX_CACHED_TOKEN_PROMPT_LENS_PER_MODEL {
+            if let Some(oldest) = self.order.pop_front() {
+                self.prompt_lens.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.prompt_lens.insert(node_hash, prompt_len);
+        self.order.push_back(node_hash);
+    }
+}
+
 /// [`TreeHandle`] that dispatches per-`model_id` to whichever
 /// [`CacheAwarePolicy`] the registry has for that model. Non-cache-aware
 /// policies (or absent models) return the "unknown hash / no local tree"
 /// defaults so the adapter can request repair or skip the update.
 pub(crate) struct PolicyRegistryTreeHandle {
     registry: Arc<PolicyRegistry>,
+    /// Bounded, policy-generation-scoped cache of effective prompt lengths for
+    /// token hashes confirmed unrepresentable by all (or coarser) local
+    /// policies. Empty until a heterogeneous short/namespaced key is observed.
+    token_prompt_lens: DashMap<String, Mutex<TokenPromptLenCache>>,
 }
 
 impl PolicyRegistryTreeHandle {
     pub(crate) fn new(registry: Arc<PolicyRegistry>) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            token_prompt_lens: DashMap::new(),
+        }
+    }
+
+    fn cached_token_prompt_len(
+        &self,
+        model_id: &str,
+        generation: u64,
+        node_hash: u64,
+    ) -> Option<usize> {
+        let model_key = normalize_model_key(model_id);
+        let entry = self.token_prompt_lens.get(model_key)?;
+        let mut guard = entry.lock();
+        guard.get(generation, node_hash)
+    }
+
+    fn record_token_prompt_len(
+        &self,
+        model_id: &str,
+        generation: u64,
+        node_hash: u64,
+        prompt_len: usize,
+    ) {
+        if node_hash == 0 {
+            return;
+        }
+        let model_key = normalize_model_key(model_id);
+        if let Some(entry) = self.token_prompt_lens.get(model_key) {
+            entry.lock().insert(generation, node_hash, prompt_len);
+            return;
+        }
+        let entry = self
+            .token_prompt_lens
+            .entry(model_key.to_string())
+            .or_insert_with(|| Mutex::new(TokenPromptLenCache::new(generation)));
+        entry.lock().insert(generation, node_hash, prompt_len);
     }
 
     /// Visit all distinct tree-mode [`CacheAwarePolicy`] instances reachable for
@@ -259,10 +359,18 @@ impl TreeHandle for PolicyRegistryTreeHandle {
                 }
             }
             if let Some((exact, path_len)) = exact_policy {
+                if missed.is_empty() {
+                    return true;
+                }
+                let policy_gen =
+                    (tree_kind == TreeKind::Token).then(|| policy_set_generation(policies));
+                let effective_len = policy_gen
+                    .and_then(|pg| self.cached_token_prompt_len(model_id, pg, node_hash))
+                    .unwrap_or(path_len);
                 let capable_missed: Vec<&CacheAwarePolicy> = missed
                     .into_iter()
                     .filter(|policy| {
-                        tree_kind != TreeKind::Token || policy.block_size() <= path_len
+                        tree_kind != TreeKind::Token || policy.block_size() <= effective_len
                     })
                     .collect();
                 if !capable_missed.is_empty() {
@@ -270,6 +378,12 @@ impl TreeHandle for PolicyRegistryTreeHandle {
                     else {
                         return false;
                     };
+                    if let (RepairPath::Token(tokens), Some(pg)) = (&path, policy_gen) {
+                        let prompt_len = CacheNamespace::prompt_token_len(tokens);
+                        if prompt_len < tokens.len() {
+                            self.record_token_prompt_len(model_id, pg, node_hash, prompt_len);
+                        }
+                    }
                     for policy in capable_missed {
                         policy.apply_remote_insert_for_path(model_id, &path, node_hash, worker_url);
                     }
@@ -277,6 +391,19 @@ impl TreeHandle for PolicyRegistryTreeHandle {
                 return true;
             }
             let Some(remote_len) = alias_remote_len else {
+                if tree_kind == TreeKind::Token && !policies.is_empty() {
+                    let policy_gen = policy_set_generation(policies);
+                    if let Some(prompt_len) =
+                        self.cached_token_prompt_len(model_id, policy_gen, node_hash)
+                    {
+                        if policies
+                            .iter()
+                            .all(|policy| policy.block_size() > prompt_len)
+                        {
+                            return true;
+                        }
+                    }
+                }
                 return false;
             };
             let capable_policy_missed = tree_kind == TreeKind::Token
@@ -450,14 +577,45 @@ impl TreeHandle for PolicyRegistryTreeHandle {
             for policy in policies {
                 total = total.saturating_add(policy.apply_repair_page(page));
             }
+            if page.tree_kind == TreeKind::Token {
+                if let Some(min_block_size) = policies.iter().map(|p| p.block_size()).min() {
+                    let generation = policy_set_generation(policies);
+                    for entry in &page.entries {
+                        if let RepairEntry::Token { tokens, .. } = entry {
+                            if !tokens.is_empty()
+                                && CacheNamespace::realign_keyed_tokens(tokens, min_block_size)
+                                    .is_none()
+                            {
+                                let hash = kv_index::hash_token_path(tokens);
+                                let prompt_len = CacheNamespace::prompt_token_len(tokens);
+                                self.record_token_prompt_len(
+                                    &page.model_id,
+                                    generation,
+                                    hash,
+                                    prompt_len,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             total
         })
     }
 
-    fn refresh_repair_entry(&self, model_id: &str, tree_kind: TreeKind, entry: &RepairEntry) {
+    fn promote_remote_alias(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        tokens: &[u32],
+        remote_hash: u64,
+    ) {
+        if tree_kind != TreeKind::Token || remote_hash == 0 {
+            return;
+        }
         self.with_tree_policies(model_id, false, |policies| {
             for policy in policies {
-                policy.refresh_repair_entry(model_id, tree_kind, entry);
+                policy.promote_remote_alias(model_id, tree_kind, tokens, remote_hash);
             }
         });
     }

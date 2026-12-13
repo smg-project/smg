@@ -1351,7 +1351,7 @@ async fn heterogeneous_namespaced_tokens_realign_marker_padding() {
     use kv_index::hash_token_path;
     use openai_protocol::common::CachePartition;
 
-    use crate::policies::{CacheNamespace, LoadBalancingPolicy};
+    use crate::policies::{CacheAwareConfig, CacheNamespace, LoadBalancingPolicy};
 
     let (handle, prefill_16, decode_32) = pd_handle(16, 32);
     let partition = CachePartition {
@@ -1468,4 +1468,79 @@ async fn heterogeneous_namespaced_tokens_realign_marker_padding() {
         ),
         "marker-only namespaced delta must resolve cleanly without looping"
     );
+
+    // 32-token-only receiver receiving a short 16-block namespaced prompt
+    // (16 marker + 16 prompt = 32 keyed tokens, 16 prompt tokens): after one
+    // repair confirms the key is unrepresentable under current policies,
+    // subsequent deltas return `true` without repair looping and credit zero
+    // prompt overlap. Installing a finer 16-block policy invalidates the
+    // generation-scoped cache so the next delta repairs the new policy.
+    let short_prompt_16: Vec<u32> = (700..716).collect();
+    let short_keyed_16 = ns.prefixed_tokens(&short_prompt_16, 16);
+    let short_hash_16 = hash_token_path(&short_keyed_16);
+    let coarse_only_reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let coarse_only_32 = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 32,
+        eviction_interval_secs: 0,
+        ..Default::default()
+    }));
+    coarse_only_reg.set_prefill_policy(coarse_only_32.clone());
+    let coarse_only_handle = PolicyRegistryTreeHandle::new(coarse_only_reg.clone());
+
+    assert!(!coarse_only_handle.apply_known_remote_insert(
+        "glm-5",
+        TreeKind::Token,
+        short_hash_16,
+        "http://w0:8000",
+    ));
+    assert_eq!(
+        coarse_only_handle.apply_repair_page(&repair_page(
+            "glm-5",
+            TreeKind::Token,
+            vec![tok_entry(short_keyed_16.clone(), &[("http://w0:8000", 1)])],
+        )),
+        1
+    );
+    assert!(
+        coarse_only_32
+            .lookup_repair_entry("glm-5", TreeKind::Token, short_hash_16)
+            .is_none(),
+        "32-token policy must not insert or credit overlap for 16-token namespaced prompt"
+    );
+    assert!(
+        coarse_only_handle.apply_known_remote_insert(
+            "glm-5",
+            TreeKind::Token,
+            short_hash_16,
+            "http://w1:8000",
+        ),
+        "confirmed unrepresentable namespaced key must not trigger repeated full-tree repair"
+    );
+
+    let new_decode_16 = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 16,
+        eviction_interval_secs: 0,
+        ..Default::default()
+    }));
+    coarse_only_reg.set_decode_policy(new_decode_16.clone());
+    assert!(
+        !coarse_only_handle.apply_known_remote_insert(
+            "glm-5",
+            TreeKind::Token,
+            short_hash_16,
+            "http://w2:8000",
+        ),
+        "installing a 16-block policy must invalidate the generation-scoped unrepresentable cache"
+    );
+    assert_eq!(
+        coarse_only_handle.apply_repair_page(&repair_page(
+            "glm-5",
+            TreeKind::Token,
+            vec![tok_entry(short_keyed_16, &[("http://w2:8000", 1)])],
+        )),
+        2
+    );
+    assert!(new_decode_16
+        .lookup_repair_entry("glm-5", TreeKind::Token, short_hash_16)
+        .is_some());
 }

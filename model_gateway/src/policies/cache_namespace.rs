@@ -169,6 +169,31 @@ impl CacheNamespace {
         keyed
     }
 
+    /// Parse a token-tree key into `(prompt_start, prompt)` when valid, or
+    /// `None` if `tokens` is empty or starts with a malformed namespace marker.
+    fn split_keyed_tokens(tokens: &[u32]) -> Option<(usize, &[u32])> {
+        let &first = tokens.first()?;
+        if first & MARKER_TOKEN_BIT == 0 {
+            return Some((0, tokens));
+        }
+        if tokens.len() < TOKEN_MARKER_LEN || tokens[1] & MARKER_TOKEN_BIT == 0 {
+            return None;
+        }
+        let prompt_start = TOKEN_MARKER_LEN
+            + tokens[TOKEN_MARKER_LEN..]
+                .iter()
+                .take_while(|&&id| id == MARKER_PAD_TOKEN)
+                .count();
+        Some((prompt_start, &tokens[prompt_start..]))
+    }
+
+    /// Effective prompt token length of a token-tree key (excluding any
+    /// namespace marker prefix and its padding). Returns `0` for empty,
+    /// marker-only, or malformed keys.
+    pub fn prompt_token_len(tokens: &[u32]) -> usize {
+        Self::split_keyed_tokens(tokens).map_or(0, |(_, prompt)| prompt.len())
+    }
+
     /// Re-align a token-tree key received from another policy or mesh peer to
     /// `target_page_size`. Unpartitioned keys are truncated to a whole multiple
     /// of `target_page_size` without allocating; namespaced keys have their
@@ -182,23 +207,14 @@ impl CacheNamespace {
         target_page_size: usize,
     ) -> Option<RealignedTokens<'_>> {
         let page_size = target_page_size.max(1);
-        let &first = tokens.first()?;
-        if first & MARKER_TOKEN_BIT == 0 {
-            let aligned = (tokens.len() / page_size) * page_size;
+        let (prompt_start, prompt) = Self::split_keyed_tokens(tokens)?;
+        if prompt_start == 0 {
+            let aligned = (prompt.len() / page_size) * page_size;
             return (aligned > 0).then(|| RealignedTokens {
                 tokens: Cow::Borrowed(&tokens[..aligned]),
-                prompt_len: tokens.len(),
+                prompt_len: prompt.len(),
             });
         }
-        if tokens.len() < TOKEN_MARKER_LEN || tokens[1] & MARKER_TOKEN_BIT == 0 {
-            return None;
-        }
-        let prompt_start = TOKEN_MARKER_LEN
-            + tokens[TOKEN_MARKER_LEN..]
-                .iter()
-                .take_while(|&&id| id == MARKER_PAD_TOKEN)
-                .count();
-        let prompt = &tokens[prompt_start..];
         let aligned_prompt = (prompt.len() / page_size) * page_size;
         if !prompt.is_empty() && aligned_prompt == 0 {
             return None;

@@ -910,6 +910,13 @@ impl CacheAwarePolicy {
     /// and token tree. A removed worker's tenant count never grows again, so
     /// size-based eviction alone would retain its subtree forever.
     pub fn remove_worker_by_url(&self, url: &str) {
+        if let Some(adapter) = self.mesh_tree_sync.read().as_ref().map(Arc::clone) {
+            adapter.invalidate_buffered_worker(None, url);
+        }
+        self.remove_worker_by_url_local(url);
+    }
+
+    pub(crate) fn remove_worker_by_url_local(&self, url: &str) {
         self.load_scorer.remove_worker(url);
         let tenant: TenantId = Arc::from(url);
         self.trees.remove_tenant(&tenant);
@@ -1162,10 +1169,19 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
     /// `(path, tenant)` pair.
     fn apply_repair_page(&self, page: &TreeRepairPage) -> usize;
 
-    /// Promote a single triggering repair entry into each local policy's hot
-    /// alias slot after all pages of a repair session have been applied (even
-    /// when pages arrived out of order). Default no-op for mock handles.
-    fn refresh_repair_entry(&self, _model_id: &str, _tree_kind: TreeKind, _entry: &RepairEntry) {}
+    /// Promote a remote token hash alias on any live aligned node matching
+    /// `tokens` at each local policy's `block_size`, without creating nodes or
+    /// reinserting tenants. Used during repair page ingestion so triggering and
+    /// coalesced hashes stay hot across bulk replay without resurrecting
+    /// workers purged mid-repair. Default no-op for mock handles.
+    fn promote_remote_alias(
+        &self,
+        _model_id: &str,
+        _tree_kind: TreeKind,
+        _tokens: &[u32],
+        _remote_hash: u64,
+    ) {
+    }
 }
 
 impl TreeHandle for CacheAwarePolicy {
@@ -1349,36 +1365,27 @@ impl TreeHandle for CacheAwarePolicy {
         applied
     }
 
-    fn refresh_repair_entry(&self, model_id: &str, tree_kind: TreeKind, entry: &RepairEntry) {
-        if !self.uses_prefix_tree() {
+    fn promote_remote_alias(
+        &self,
+        model_id: &str,
+        tree_kind: TreeKind,
+        tokens: &[u32],
+        remote_hash: u64,
+    ) {
+        if !self.uses_prefix_tree() || tree_kind != TreeKind::Token || remote_hash == 0 {
+            return;
+        }
+        let Some(realigned) = CacheNamespace::realign_keyed_tokens(tokens, self.block_size())
+        else {
+            return;
+        };
+        let local_keyed = realigned.tokens.as_ref();
+        if local_keyed == tokens {
             return;
         }
         let model_id = normalize_model_key(model_id);
-        match (tree_kind, entry) {
-            (TreeKind::String, RepairEntry::String { path, tenants }) => {
-                let tree = self.trees.string_tree_or_new(model_id);
-                let path_hash = kv_index::hash_node_path(path);
-                for (tenant, _epoch) in tenants {
-                    tree.insert_text_with_hash_unless_named(path, tenant, path_hash);
-                }
-            }
-            (TreeKind::Token, RepairEntry::Token { tokens, tenants }) => {
-                let Some(realigned) =
-                    CacheNamespace::realign_keyed_tokens(tokens, self.block_size())
-                else {
-                    return;
-                };
-                let tree = self.trees.token_tree_or_new(model_id);
-                insert_realigned_tokens(
-                    &tree,
-                    tokens,
-                    &realigned,
-                    None,
-                    tenants.iter().map(|(tenant, _)| tenant.as_ref()),
-                    true,
-                );
-            }
-            _ => {}
+        if let Some(tree) = self.trees.token_tree(model_id) {
+            tree.promote_remote_hash_alias(local_keyed, remote_hash, realigned.prompt_len);
         }
     }
 }

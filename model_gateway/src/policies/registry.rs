@@ -2004,10 +2004,13 @@ impl PolicyRegistry {
     /// Remove a worker from cache-aware policy if applicable
     /// This should be called when a worker is being removed
     pub fn remove_worker_from_cache_aware(&self, model_id: &str, worker_url: &str) {
+        if let Some(adapter) = self.mesh_tree_sync.read().as_ref().map(Arc::clone) {
+            adapter.invalidate_buffered_worker(Some(model_id), worker_url);
+        }
         // Get the policy for this model
         if let Some(policy) = self.get_policy(model_id) {
             if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
-                cache_aware.remove_worker_by_url(worker_url);
+                cache_aware.remove_worker_by_url_local(worker_url);
                 debug!(
                     "Removed worker {} from cache-aware policy for model {}",
                     Endpoint::redacted_url(worker_url),
@@ -2020,6 +2023,9 @@ impl PolicyRegistry {
     /// Remove a worker from PD cache-aware policies if applicable
     /// This should be called when a prefill or decode worker is being removed
     pub fn remove_worker_from_pd_cache_aware(&self, worker_url: &str) {
+        if let Some(adapter) = self.mesh_tree_sync.read().as_ref().map(Arc::clone) {
+            adapter.invalidate_buffered_worker(None, worker_url);
+        }
         for (worker_type, policy) in [
             ("prefill", self.prefill_policy.get()),
             ("decode", self.decode_policy.get()),
@@ -2027,7 +2033,7 @@ impl PolicyRegistry {
         ] {
             if let Some(policy) = policy {
                 if let Some(cache_aware) = as_cache_aware(policy.as_ref()) {
-                    cache_aware.remove_worker_by_url(worker_url);
+                    cache_aware.remove_worker_by_url_local(worker_url);
                     debug!(
                         "Removed worker {} from {} cache-aware policy",
                         Endpoint::redacted_url(worker_url),
@@ -2045,6 +2051,9 @@ impl PolicyRegistry {
         model_id: &str,
         worker_urls: &HashSet<String>,
     ) {
+        if let Some(adapter) = self.mesh_tree_sync.read().as_ref().map(Arc::clone) {
+            adapter.invalidate_buffered_workers(model_id, worker_urls);
+        }
         // A model can route through its explicit, default, or PD/EPD policy.
         // `policies_for_model` deduplicates shared policy instances so each
         // tree is cleaned at most once.

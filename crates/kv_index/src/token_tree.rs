@@ -76,10 +76,12 @@ pub enum HashInsertOutcome {
         /// Token length of the matched canonical path.
         path_len: usize,
     },
-    /// Matched an unaligned remote alias for a path of `remote_len` tokens
-    /// truncated to a coarser local `page_size`.
+    /// Matched a remote alias recorded whenever the local aligned key differs
+    /// from the sender's key (for example, truncated to a coarser `page_size`
+    /// or rebuilt with different namespace marker padding).
     Alias {
-        /// Original remote token length that produced the alias hash.
+        /// Effective prompt token length of the sender's key (excluding any
+        /// namespace marker and padding), used for sibling capability checks.
         remote_len: usize,
     },
 }
@@ -719,6 +721,94 @@ impl TokenTree {
             aliases.remove(pos);
             aliases.push_back(alias_hash);
         }
+    }
+
+    /// Promote `alias_hash` to the hot end of the existing live node matching
+    /// aligned `tokens`, without creating nodes or attaching any tenants.
+    /// Returns `true` when the exact aligned node is still live and owns at
+    /// least one tenant, `false` if the node is absent or already purged.
+    pub fn promote_remote_hash_alias(
+        &self,
+        tokens: &[TokenId],
+        alias_hash: u64,
+        remote_len: usize,
+    ) -> bool {
+        const MAX_RETRIES: usize = 8;
+        let page_size = self.page_size;
+        if alias_hash == 0
+            || tokens.is_empty()
+            || align_to_page(tokens.len(), page_size) != tokens.len()
+        {
+            return false;
+        }
+        let clear_epoch = self.clear_epoch.load(Ordering::Acquire);
+
+        for attempt in 0..=MAX_RETRIES {
+            let mut remaining = tokens;
+            let mut parent = Arc::clone(&self.root);
+            let mut current = Arc::clone(&self.root);
+
+            while remaining.len() >= page_size {
+                let page_key = page_key_of(remaining, page_size);
+                let Some(child) = current
+                    .children
+                    .get(&page_key)
+                    .map(|e| Arc::clone(e.value()))
+                else {
+                    return false;
+                };
+
+                let child_tokens = child.tokens.read();
+                if !std::ptr::eq(child.parent.read().as_ptr(), Arc::as_ptr(&current)) {
+                    drop(child_tokens);
+                    if self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
+                        return false;
+                    }
+                    std::hint::spin_loop();
+                    continue;
+                }
+                let child_len = child_tokens.len();
+                let match_len = common_page_prefix(remaining, &child_tokens, page_size);
+                drop(child_tokens);
+
+                if match_len == child_len {
+                    remaining = &remaining[match_len..];
+                    parent = current;
+                    current = child;
+                } else {
+                    return false;
+                }
+            }
+
+            let has_tenants = !current.tenant_last_access_time.is_empty();
+            let parent_unchanged =
+                std::ptr::eq(current.parent.read().as_ptr(), Arc::as_ptr(&parent));
+            let full_path = self.path_of(&current);
+            if self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
+                return false;
+            }
+            if !has_tenants {
+                if (!parent_unchanged || full_path.is_none()) && attempt < MAX_RETRIES {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                return false;
+            }
+            if full_path.as_deref() != Some(tokens) || !parent_unchanged {
+                if attempt < MAX_RETRIES {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                return false;
+            }
+
+            if current.path_hash.load(Ordering::Relaxed) == alias_hash {
+                return true;
+            }
+            self.record_remote_hash_alias(alias_hash, &current, remote_len, true);
+            return true;
+        }
+        false
     }
 
     fn retain_live_remote_hashes(&self) {

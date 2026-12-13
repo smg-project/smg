@@ -57,11 +57,11 @@ fn delta(hash: u64, worker: &str) -> TreeDelta {
 #[derive(Debug, Default)]
 struct MockTreeHandle {
     known: DashMap<(String, TreeKind, u64), ()>,
-    applied: parking_lot::Mutex<Vec<(String, TreeKind, u64, String)>>,
+    applied: Mutex<Vec<(String, TreeKind, u64, String)>>,
     streams: DashMap<(String, TreeKind), Vec<RepairEntry>>,
     /// Pages received via `apply_repair_page` (d-2c). Tests
     /// use this to assert what the receiver actually applied.
-    applied_pages: parking_lot::Mutex<Vec<TreeRepairPage>>,
+    applied_pages: Mutex<Vec<TreeRepairPage>>,
     seed_states: DashMap<(String, TreeKind), TreeSeedState>,
 }
 
@@ -151,13 +151,13 @@ fn empty_handle() -> Arc<MockTreeHandle> {
 /// Test-only [`PeerList`] returning a fixed list of peers.
 #[derive(Debug, Default)]
 struct MockPeerList {
-    peers: parking_lot::Mutex<Vec<String>>,
+    peers: Mutex<Vec<String>>,
 }
 
 impl MockPeerList {
     fn with(peers: &[&str]) -> Arc<Self> {
         Arc::new(Self {
-            peers: parking_lot::Mutex::new(peers.iter().map(|s| (*s).into()).collect()),
+            peers: Mutex::new(peers.iter().map(|s| (*s).into()).collect()),
         })
     }
 }
@@ -315,8 +315,7 @@ async fn start_registers_drain_with_mesh_round_collector() {
     adapter.on_local_insert("model-2", delta(20, "http://w2"));
 
     let round = mesh.collect_round_batch();
-    let keys: std::collections::HashSet<String> =
-        round.drain_entries.iter().map(|(k, _)| k.clone()).collect();
+    let keys: HashSet<String> = round.drain_entries.iter().map(|(k, _)| k.clone()).collect();
     assert!(keys.contains("td:model-1"));
     assert!(keys.contains("td:model-2"));
 }
@@ -1726,7 +1725,7 @@ struct WalkGate {
     started: AtomicUsize,
     waiting: AtomicUsize,
     ended: AtomicUsize,
-    let_go: parking_lot::Mutex<usize>,
+    let_go: Mutex<usize>,
     wake: parking_lot::Condvar,
 }
 
@@ -1958,8 +1957,6 @@ async fn a_replaced_repair_walk_stops_ahead_of_and_inside_its_skip() {
 
 #[tokio::test]
 async fn bound_repair_cursor_reopens_same_policy_and_resets_across_peers_or_replacement() {
-    use parking_lot::Mutex;
-
     #[derive(Debug)]
     struct PolicySwitchingTree {
         prefill_id: u64,
@@ -2449,10 +2446,45 @@ async fn unknown_hash_repair_selects_matching_policy_and_preserves_triggering_al
         "node-b".into(),
     );
 
+    // Prepopulate all 256 alias slots on the 32-token node with entries 0..256,
+    // then choose two absent trigger hashes (`trigger_0 = [260]`, `trigger_1 = [261]`)
+    // and assert they initially miss before verifying out-of-order promotion
+    // and retention across bulk replay.
+    assert_eq!(
+        coarse_handle.apply_repair_page(&TreeRepairPage {
+            session_id: Uuid::now_v7(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: suffix_entries[..256].to_vec(),
+            next_cursor: None,
+            is_last: true,
+        }),
+        256
+    );
+    let trigger_0 = suffix_hashes[260];
+    let trigger_1 = suffix_hashes[261];
+    assert!(
+        !coarse_handle.apply_known_remote_insert(
+            "glm-5",
+            TreeKind::Token,
+            trigger_0,
+            "http://w0:8000",
+        ),
+        "trigger_0 must initially miss when all 256 alias slots are occupied"
+    );
+    assert!(
+        !coarse_handle.apply_known_remote_insert(
+            "glm-5",
+            TreeKind::Token,
+            trigger_1,
+            "http://w0:8000",
+        ),
+        "trigger_1 must initially miss when all 256 alias slots are occupied"
+    );
+
     // Deliver page 1 (terminal, carrying trigger_0) BEFORE delayed page 0
     // (carrying 279 other suffixes).
-    let trigger_0 = suffix_hashes[0];
-    let trigger_1 = suffix_hashes[1];
     let sid_a = Uuid::now_v7();
     coarse_adapter.outstanding_repairs.insert(
         ("glm-5".into(), TreeKind::Token),
@@ -2464,19 +2496,21 @@ async fn unknown_hash_repair_selects_matching_policy_and_preserves_triggering_al
             model_id: "glm-5".into(),
             tree_kind: TreeKind::Token,
             page_index: 1,
-            entries: vec![suffix_entries[0].clone()],
+            entries: vec![suffix_entries[260].clone()],
             next_cursor: None,
             is_last: true,
         })
         .unwrap(),
     );
+    let mut page_0_entries = suffix_entries[..260].to_vec();
+    page_0_entries.extend_from_slice(&suffix_entries[261..]);
     let page_0_bytes = Bytes::from(
         bincode::serialize(&TreeRepairPage {
             session_id: sid_a,
             model_id: "glm-5".into(),
             tree_kind: TreeKind::Token,
             page_index: 0,
-            entries: suffix_entries[1..].to_vec(),
+            entries: page_0_entries,
             next_cursor: None,
             is_last: false,
         })
@@ -2491,7 +2525,7 @@ async fn unknown_hash_repair_selects_matching_policy_and_preserves_triggering_al
             trigger_0,
             "http://w1:8000"
         ),
-        "trigger_0 must survive out-of-order delivery of >256 competing suffixes"
+        "trigger_0 must be promoted and survive out-of-order delivery of >256 competing suffixes"
     );
 
     // Now repair a second hot suffix (`trigger_1`) via another full replay:
@@ -2507,7 +2541,7 @@ async fn unknown_hash_repair_selects_matching_policy_and_preserves_triggering_al
             model_id: "glm-5".into(),
             tree_kind: TreeKind::Token,
             page_index: 0,
-            entries: suffix_entries,
+            entries: suffix_entries.clone(),
             next_cursor: None,
             is_last: true,
         })
@@ -2532,6 +2566,68 @@ async fn unknown_hash_repair_selects_matching_policy_and_preserves_triggering_al
         ),
         "trigger_0 must remain resident across bulk replay for trigger_1"
     );
+
+    // Part 2b: Batching 5 tail hashes (`256..261`) on a cold 32-token requester
+    // must promote all 5 as their entries arrive in a single walk, resolving
+    // every buffered delta with zero follow-up repair requests.
+    let cold_reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    cold_reg.set_prefill_policy(Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 32,
+        ..CacheAwareConfig::default()
+    })));
+    let cold_handle: Arc<dyn TreeHandle> = Arc::new(PolicyRegistryTreeHandle::new(cold_reg));
+    let cold_mesh = MeshKV::new("node-b".into());
+    let cold_adapter = TreeSyncAdapter::new(
+        td_namespace(&cold_mesh),
+        req_namespace(&cold_mesh),
+        page_namespace(&cold_mesh),
+        cold_handle.clone(),
+        MockPeerList::with(&["node-a"]),
+        "node-b".into(),
+    );
+    let tail_five_deltas: Vec<TreeDelta> = (256..261)
+        .map(|i| TreeDelta {
+            tree_kind: TreeKind::Token,
+            node_hash: suffix_hashes[i],
+            worker_url: format!("http://w-tail-{i}:8000"),
+            epoch: 1,
+        })
+        .collect();
+    cold_adapter.handle_incoming_batch(
+        "glm-5",
+        &[Bytes::from(bincode::serialize(&tail_five_deltas).unwrap())],
+    );
+    let cold_reqs = drain_repair_publishes(&cold_mesh);
+    assert_eq!(cold_reqs.len(), 1);
+    let cold_req: TreeRepairRequest = bincode::deserialize(&cold_reqs[0].2).unwrap();
+    let cold_page = Bytes::from(
+        bincode::serialize(&TreeRepairPage {
+            session_id: cold_req.session_id,
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: suffix_entries[..261].to_vec(),
+            next_cursor: None,
+            is_last: true,
+        })
+        .unwrap(),
+    );
+    cold_adapter.handle_incoming_repair_page(&[cold_page]);
+    assert!(
+        drain_repair_publishes(&cold_mesh).is_empty(),
+        "all 5 tail coalesced hashes must promote on arrival with zero follow-up repairs"
+    );
+    for (i, &hash) in suffix_hashes[256..261].iter().enumerate() {
+        assert!(
+            cold_handle.apply_known_remote_insert(
+                "glm-5",
+                TreeKind::Token,
+                hash,
+                &format!("http://w-after-{i}:8000"),
+            ),
+            "tail hash #{i} must resolve immediately after single repair walk"
+        );
+    }
 
     // Part 3: Coalesced prefill-only miss arriving during an in-flight decode
     // repair must be replayed on completion and trigger a follow-up repair for
@@ -2667,5 +2763,164 @@ async fn unknown_hash_repair_selects_matching_policy_and_preserves_triggering_al
         repairs_triggered,
         usize::from(MAX_COALESCED_REPLAY_HOPS) + 1,
         "burst of 10 unresolvable deltas must cap at 1 initial + MAX_COALESCED_REPLAY_HOPS follow-up repairs"
+    );
+
+    // Part 5: Initiating worker is preserved even when the responder serves a
+    // sibling policy's stream that only contains another worker on the same
+    // hash (e.g. prefill has P, decode delta arrives for D).
+    let init_reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let init_prefill = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 16,
+        ..CacheAwareConfig::default()
+    }));
+    let init_decode = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 16,
+        ..CacheAwareConfig::default()
+    }));
+    init_reg.set_prefill_policy(init_prefill.clone());
+    init_reg.set_decode_policy(init_decode.clone());
+    let init_handle = Arc::new(PolicyRegistryTreeHandle::new(init_reg.clone()));
+    let init_mesh = MeshKV::new("node-b".into());
+    let init_adapter = TreeSyncAdapter::new(
+        td_namespace(&init_mesh),
+        req_namespace(&init_mesh),
+        page_namespace(&init_mesh),
+        init_handle.clone(),
+        MockPeerList::with(&["node-a"]),
+        "node-b".into(),
+    );
+    init_reg.set_mesh_tree_sync(Some(init_adapter.clone()));
+
+    let shared_path: Vec<u32> = (900..932).collect();
+    let shared_hash = hash_token_path(&shared_path);
+    init_adapter.handle_incoming_batch(
+        "glm-5",
+        &[Bytes::from(
+            bincode::serialize(&vec![TreeDelta {
+                tree_kind: TreeKind::Token,
+                node_hash: shared_hash,
+                worker_url: "http://d-trigger:8000".into(),
+                epoch: 1,
+            }])
+            .unwrap(),
+        )],
+    );
+    let init_reqs = drain_repair_publishes(&init_mesh);
+    assert_eq!(init_reqs.len(), 1);
+    let init_req: TreeRepairRequest = bincode::deserialize(&init_reqs[0].2).unwrap();
+    // Responder serves only prefill's stream (`http://p-only:8000`), omitting `d-trigger`.
+    init_adapter.handle_incoming_repair_page(&[Bytes::from(
+        bincode::serialize(&TreeRepairPage {
+            session_id: init_req.session_id,
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: vec![RepairEntry::Token {
+                tokens: shared_path.clone(),
+                tenants: vec![(Arc::from("http://p-only:8000"), 1)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        })
+        .unwrap(),
+    )]);
+    let repaired_entry = init_decode
+        .lookup_repair_entry("glm-5", TreeKind::Token, shared_hash)
+        .expect("repaired shared path");
+    let RepairEntry::Token { tenants, .. } = repaired_entry else {
+        panic!("expected token entry");
+    };
+    let mut urls: Vec<&str> = tenants.iter().map(|(u, _)| u.as_ref()).collect();
+    urls.sort_unstable();
+    assert_eq!(
+        urls,
+        vec!["http://d-trigger:8000", "http://p-only:8000"],
+        "initiating worker D must be replayed onto the resolved path when responder stream only held P"
+    );
+
+    // Part 6: Removing a worker mid-repair must not be undone when the repair
+    // completes (neither by alias promotion nor by buffered delta replay).
+    let purge_path: Vec<u32> = (1200..1248).collect();
+    let purge_hash = hash_token_path(&purge_path);
+    let other_path: Vec<u32> = (1300..1332).collect();
+    let purged_worker = "http://w-purged:8000";
+    let purge_reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let purge_policy = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+        block_size: 32,
+        ..CacheAwareConfig::default()
+    }));
+    purge_reg.set_prefill_policy(purge_policy.clone());
+    let purge_handle = Arc::new(PolicyRegistryTreeHandle::new(purge_reg.clone()));
+    let purge_mesh = MeshKV::new("node-b".into());
+    let purge_adapter = TreeSyncAdapter::new(
+        td_namespace(&purge_mesh),
+        req_namespace(&purge_mesh),
+        page_namespace(&purge_mesh),
+        purge_handle,
+        MockPeerList::with(&["node-a"]),
+        "node-b".into(),
+    );
+    purge_reg.set_mesh_tree_sync(Some(purge_adapter.clone()));
+
+    purge_adapter.handle_incoming_batch(
+        "glm-5",
+        &[Bytes::from(
+            bincode::serialize(&vec![TreeDelta {
+                tree_kind: TreeKind::Token,
+                node_hash: purge_hash,
+                worker_url: purged_worker.into(),
+                epoch: 1,
+            }])
+            .unwrap(),
+        )],
+    );
+    let purge_reqs = drain_repair_publishes(&purge_mesh);
+    assert_eq!(purge_reqs.len(), 1);
+    let purge_req: TreeRepairRequest = bincode::deserialize(&purge_reqs[0].2).unwrap();
+
+    // Page 0 delivers `purge_path` with `purged_worker`.
+    purge_adapter.handle_incoming_repair_page(&[Bytes::from(
+        bincode::serialize(&TreeRepairPage {
+            session_id: purge_req.session_id,
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: vec![RepairEntry::Token {
+                tokens: purge_path.clone(),
+                tenants: vec![(Arc::from(purged_worker), 1)],
+            }],
+            next_cursor: None,
+            is_last: false,
+        })
+        .unwrap(),
+    )]);
+
+    // Worker is purged mid-repair before page 1 completes the session.
+    let removed = HashSet::from([purged_worker.to_string()]);
+    purge_reg.remove_workers_from_cache_aware("glm-5", &removed);
+
+    // Page 1 (unrelated entry) completes the repair session.
+    purge_adapter.handle_incoming_repair_page(&[Bytes::from(
+        bincode::serialize(&TreeRepairPage {
+            session_id: purge_req.session_id,
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 1,
+            entries: vec![RepairEntry::Token {
+                tokens: other_path,
+                tenants: vec![(Arc::from("http://w-live:8000"), 1)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        })
+        .unwrap(),
+    )]);
+
+    let aligned_purge_hash = hash_token_path(&purge_path[..32]);
+    assert!(
+        purge_policy
+            .lookup_repair_entry("glm-5", TreeKind::Token, aligned_purge_hash)
+            .is_none(),
+        "completing a repair session after worker removal must not resurrect the purged worker"
     );
 }
