@@ -1362,7 +1362,7 @@ async fn a_panic_while_preparing_decoder_windows_reaches_the_choice_boundary() {
         decoded: AtomicUsize::new(0),
         panic_outside: Some(thread::current().id()),
     });
-    let (request, spec) = scoring_request(0);
+    let (_, spec) = scoring_request(0);
     let mut ids = vec![0; 64];
     ids.push(1);
     let read = choice_with_alternative(&spec, tokenizer, ids, "length", 0);
