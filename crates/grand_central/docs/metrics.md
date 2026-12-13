@@ -161,7 +161,8 @@ At connection time the controller compares the peer's spec, Grand Central build,
 For replicas it also compares load polling, overload thresholds and worker discovery settings.
 For Consul the digest includes the resolved service URL, datacenter and check interval, and no credentials.
 
-The controller skips peers that send no digest, including older peers, clients without a running engine, and hosts that never name their breaker settings (`Link::state_breaker_settings`; a keeper names them from its `Objects`).
+The controller skips peers that send no digest, including older peers and clients without a running engine.
+A host that never names its breaker settings (`Link::state_breaker_settings`) sends none either; a keeper names them from its `Objects`.
 Each mismatch logs one warning naming the peer and counts until the stream ends.
 While the gauge is positive, `/readiness` includes the same count as `settings_mismatches`.
 The stream stays open and the readiness status stays the same.
