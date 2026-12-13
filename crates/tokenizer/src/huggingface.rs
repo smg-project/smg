@@ -155,6 +155,10 @@ pub struct HuggingFaceTokenizer {
     /// Whether no stage behind the decoder's ByteFallback reads U+FFFD (see
     /// [`replacement_kept`]): only there does the lost-run shortcut run.
     byte_text_kept: bool,
+    /// Whether the stages behind the decoder's ByteFallback are none, `Fuse`,
+    /// or `Fuse` then `Strip(" ", 1, 0)` (see [`byte_fallback_text_kept`]):
+    /// only there does a stream's end read a run otherwise than the table.
+    byte_run_behind_kept: bool,
     /// Whether the decoder ends in `Strip(" ", 1, 0)` (see
     /// [`strips_leading_space`]).
     strips_leading_space: bool,
@@ -321,13 +325,20 @@ fn byte_fallback_values<M: Model>(
             .and_then(|id| usize::try_from(id).ok())
             .map_or(0, |id| id + 1);
         let bound = limit.max(probed);
+        let mut probe_ids: Vec<TokenIdType> = entries.iter().map(|&(id, _)| id).collect();
+        probe_ids.sort_unstable();
         let added = tokenizer.get_added_vocabulary();
         for &id in added.get_added_tokens_decoder().keys() {
             let byte = added
                 .simple_id_to_token(id)
                 .and_then(|spelling| byte_token(&spelling));
             if usize::try_from(id).is_ok_and(|index| index < bound) {
-                entries.push((id, byte));
+                // Only an entry the table holds: a byte, or the clearing of
+                // a probe entry the spelling overrides. An added token that
+                // is no byte and no probe id needs none.
+                if byte.is_some() || probe_ids.binary_search(&id).is_ok() {
+                    entries.push((id, byte));
+                }
             } else if let Some(byte) = byte {
                 // A spelled byte past both bounds: read at a stream's end and
                 // by a seed only (see `ByteTable::get_at_end`).
@@ -1827,8 +1838,8 @@ impl HuggingFaceTokenizer {
         let byte_spellings_read = tokenizer
             .get_decoder()
             .is_some_and(spelling_reaches_byte_fallback);
-        let byte_runs_modeled =
-            byte_spellings_read && tokenizer.get_decoder().is_some_and(byte_fallback_text_kept);
+        let byte_run_behind_kept = tokenizer.get_decoder().is_some_and(byte_fallback_text_kept);
+        let byte_runs_modeled = byte_spellings_read && byte_run_behind_kept;
         let byte_text_kept =
             has_byte_fallback && tokenizer.get_decoder().is_none_or(replacement_kept);
         let strips_leading_space = tokenizer.get_decoder().is_some_and(strips_leading_space);
@@ -1961,6 +1972,7 @@ impl HuggingFaceTokenizer {
             byte_spellings_read,
             byte_runs_modeled,
             byte_text_kept,
+            byte_run_behind_kept,
             strips_leading_space,
             fails_on_empty_token,
             byte_token_marked_special,
@@ -2564,8 +2576,8 @@ impl HuggingFaceTokenizer {
         let byte_spellings_read = tokenizer
             .get_decoder()
             .is_some_and(spelling_reaches_byte_fallback);
-        let byte_runs_modeled =
-            byte_spellings_read && tokenizer.get_decoder().is_some_and(byte_fallback_text_kept);
+        let byte_run_behind_kept = tokenizer.get_decoder().is_some_and(byte_fallback_text_kept);
+        let byte_runs_modeled = byte_spellings_read && byte_run_behind_kept;
         let byte_text_kept =
             has_byte_fallback && tokenizer.get_decoder().is_none_or(replacement_kept);
         let strips_leading_space = tokenizer.get_decoder().is_some_and(strips_leading_space);
@@ -2612,6 +2624,7 @@ impl HuggingFaceTokenizer {
             byte_spellings_read,
             byte_runs_modeled,
             byte_text_kept,
+            byte_run_behind_kept,
             strips_leading_space,
             fails_on_empty_token,
             byte_token_marked_special,
@@ -3352,6 +3365,7 @@ impl ScratchHold {
 }
 
 impl Drop for ScratchHold {
+    #[inline(always)]
     fn drop(&mut self) {
         let WindowScratch { text, run } = &mut self.0;
         if text.capacity() + run.capacity() <= WINDOW_SCRATCH_KEPT {
@@ -3476,14 +3490,75 @@ fn remainder_after_rewrite(decoded: &str, emitted: &str, run_start: usize) -> (S
 }
 
 impl HuggingFaceTokenizer {
+    /// The end of a stream (`Decoder::finish_decode`); `seeded` for one that
+    /// began from seed ids (see [`Self::cut_tail_of_chain`]).
+    fn finish_stream(
+        &self,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        seeded: bool,
+        skip_special_tokens: bool,
+    ) -> Result<DecodeStep> {
+        if !self.has_byte_fallback && ids.len() <= *prefix_index {
+            // Nothing held past the emitted text: a window without byte runs
+            // holds only while its decode ends in an incomplete character.
+            ids.clear();
+            prefix.clear();
+            *prefix_index = 0;
+            return Ok(DecodeStep::default());
+        }
+        if prefix.is_empty() && ids.len() == *prefix_index {
+            // A seeded sequence that generated nothing: the seed is prompt text.
+            ids.clear();
+            *prefix_index = 0;
+            return Ok(DecodeStep::default());
+        }
+        if self.has_byte_fallback {
+            // The byte tokens of a character the end cut short come off the
+            // window: the end releases the text before them and nothing for
+            // the character, as every stream end drops an incomplete
+            // trailing character (see `IncrementalDecoder::finish_into`);
+            // the window's decode would render the whole byte run around
+            // them as replacement characters, rewriting text already sent.
+            let held = (*prefix_index).min(ids.len());
+            let cut =
+                self.cut_tail_of_chain(&ids[held..], &ids[..held], seeded, skip_special_tokens);
+            ids.truncate(ids.len() - cut);
+        }
+        let decoded = self.finish_window_decode(ids, skip_special_tokens)?;
+        let (pending, prefix_mismatch) = match decoded.strip_prefix(prefix.as_str()) {
+            Some(pending) => (pending.to_string(), false),
+            None => {
+                let run_start =
+                    self.streamed_run_start(ids, *prefix_index, skip_special_tokens, prefix)?;
+                let (pending, byte_run) = remainder_after_rewrite(&decoded, prefix, run_start);
+                debug!(
+                    emitted = prefix.len(),
+                    decoded = decoded.len(),
+                    byte_run,
+                    "end-of-input decode no longer starts with the emitted text; streaming the remainder"
+                );
+                note_prefix_mismatch(byte_run);
+                (pending, true)
+            }
+        };
+        ids.clear();
+        prefix.clear();
+        *prefix_index = 0;
+        Ok(DecodeStep {
+            text: (!pending.is_empty()).then_some(pending),
+            prefix_mismatch,
+        })
+    }
+
     /// The window of a seeded sequence at its first generated token (every
     /// id is seed, nothing pending, nothing emitted): `ids` is the seed, and
     /// its text becomes the emitted `prefix`, never sent. The same state
     /// also arises mid-stream, where a trailing `Strip` emptied the window's
     /// text. On a chain whose byte table reads each id's spelling and whose
     /// stages behind `ByteFallback` keep its text, see
-    /// [`Self::modeled_seed_window`]; on any other chain, a character the
-    /// end reads as cut short stays context past the prefix, else an
+    /// [`Self::modeled_seed_window`]; on any other chain, by the table: an
     /// unfinished trailing run stays decode context and the text before it
     /// is the prefix, and a completed trailing run is cut off the window, so
     /// later invalid bytes cannot rewrite it.
@@ -3496,14 +3571,12 @@ impl HuggingFaceTokenizer {
         prefix_index: &mut usize,
         skip_special_tokens: bool,
     ) -> Result<()> {
-        // Where the table reads each id's spelling and the window ends in no
-        // byte piece, every branch below makes the whole window the prefix:
-        // take it at once. A trailing `Strip` empties the text of such
+        // Where the window ends in no byte piece, every branch below makes
+        // the whole window the prefix: take it at once. A trailing `Strip` empties the text of such
         // windows mid-stream, so this is the step's common case.
-        if self.byte_spellings_read
-            && ids
-                .last()
-                .is_some_and(|&last| !self.byte_piece_at_end(last, skip_special_tokens))
+        if ids
+            .last()
+            .is_some_and(|&last| !self.byte_piece_at_end(last, skip_special_tokens))
         {
             *prefix = self.window_decode(ids, skip_special_tokens)?;
             *prefix_index = ids.len();
@@ -3531,35 +3604,6 @@ impl HuggingFaceTokenizer {
             return self.modeled_seed_window(ids, prefix, prefix_index, skip_special_tokens);
         }
         let prefill = self.window_decode(ids, skip_special_tokens)?;
-        if !self.byte_spellings_read && self.byte_text_kept {
-            // A character the end reads as cut short through the decoder
-            // (see `cut_tail_of_chain`) stays context past the prefix, where
-            // the part of its run ahead of it is valid: behind an invalid
-            // part, the handling below keeps the whole run as context.
-            let open = self
-                .cut_tail_by_decoder(ids, &[], true, skip_special_tokens)
-                .unwrap_or(0);
-            let ahead_valid = open > 0
-                && self
-                    .bytes_by_decoder(&ids[..ids.len() - open], skip_special_tokens)
-                    .is_some_and(|view| {
-                        let start = view
-                            .iter()
-                            .rposition(|entry| matches!(entry, Some(None)))
-                            .map_or(0, |index| index + 1);
-                        let bytes: Vec<u8> =
-                            view[start..].iter().flatten().flatten().copied().collect();
-                        std::str::from_utf8(&bytes).is_ok()
-                    });
-            // A seed that is that character alone takes the reading below:
-            // its window would start at the character, which a stream's end
-            // reads as a window with nothing before it.
-            if ahead_valid && open < ids.len() {
-                *prefix_index = ids.len() - open;
-                *prefix = self.window_decode(&ids[..*prefix_index], skip_special_tokens)?;
-                return Ok(());
-            }
-        }
         let stable_seed_end = ids
             .iter()
             .rposition(|&id| !self.byte_fallback_piece(id, skip_special_tokens))
@@ -3606,6 +3650,23 @@ impl HuggingFaceTokenizer {
             .filter_map(|index| Some((index, self.byte_value_at_end(ids[index])?)))
             .unzip();
         let complete = cut_start(&bytes);
+        // A byte only the end reads (see `ByteTable::get_at_end`) is read
+        // here only where its run completes and leaves the window: nothing
+        // of it stays for a later step or the end to read again.
+        let end_only = at
+            .iter()
+            .any(|&index| self.byte_fallback_value(ids[index]).is_none());
+        if end_only {
+            let leaves = complete == bytes.len()
+                && std::str::from_utf8(&bytes).is_ok()
+                && self.run_may_leave(ids, start, skip_special_tokens)?;
+            if leaves {
+                ids.truncate(start);
+            }
+            *prefix_index = ids.len();
+            *prefix = self.window_decode(ids, skip_special_tokens)?;
+            return Ok(());
+        }
         // The character the seed's end cut short (as `cut_tail` finds it).
         let mut end = at.get(complete).map_or(ids.len(), |&index| index);
         if complete > 0 {
@@ -3699,96 +3760,51 @@ impl HuggingFaceTokenizer {
 
     /// The ids at the end of `held` (the window's ids past the emitted
     /// text, `emitted` the ids ahead of them) that are a character the
-    /// stream's end cut short. By the byte table where it reads each id's
-    /// spelling; elsewhere through the decoder ([`Self::bytes_by_decoder`])
-    /// where it can tell the bytes and the run does not run back past
-    /// `held`, else by the table (the probe by content). A run that reaches the start
-    /// of a window with nothing before it may continue a run of ids the
-    /// window never saw (the prompt of a `DecodeStream`).
+    /// stream's end cut short. By the table, as the steps read it, for a
+    /// stream that began from seed ids (`seeded`: its seed was read by the
+    /// table, and the end reads alike) and on a chain with a stage behind
+    /// `ByteFallback` other than `Fuse` and a trailing `Strip`. Otherwise by
+    /// the table with the far bytes only the end reads where ids stand
+    /// before `held` in the window (a `DecodeStream`'s end does not hold its
+    /// prompt), or, where a stage other than the marker stands ahead,
+    /// through the decoder ([`Self::cut_tail_by_decoder`]) where it can tell
+    /// the bytes.
     fn cut_tail_of_chain(
         &self,
         held: &[TokenIdType],
         emitted: &[TokenIdType],
+        seeded: bool,
         skip_special_tokens: bool,
     ) -> usize {
-        // A far byte read at the end only (see `ByteTable::get_at_end`) is
-        // read where ids stand before `held` in the window: a window that
-        // starts at `held` (a `DecodeStream`'s end, whose prompt it does not
-        // hold) may continue a run the end cannot see.
-        let end_entries = !emitted.is_empty();
-        if self.byte_spellings_read {
-            return self.cut_tail(held, end_entries, skip_special_tokens);
+        if seeded || !self.byte_run_behind_kept {
+            return self.cut_tail(held, false, skip_special_tokens);
         }
-        self.cut_tail_by_decoder(held, emitted, false, skip_special_tokens)
-            .unwrap_or_else(|| self.cut_tail(held, end_entries, skip_special_tokens))
+        if self.byte_spellings_read {
+            return self.cut_tail(held, !emitted.is_empty(), skip_special_tokens);
+        }
+        self.cut_tail_by_decoder(held, emitted, skip_special_tokens)
+            .unwrap_or_else(|| self.cut_tail(held, false, skip_special_tokens))
     }
 
     /// The decoder's half of [`Self::cut_tail_of_chain`] (`emitted` the
-    /// window's ids ahead of `held`; `stream_start` where `held` is the
-    /// stream's first ids, a seed's): `None` where it cannot tell the
-    /// bytes, where an id with no token follows a byte in `held` or starts a
-    /// window with nothing before it (the decode joins the bytes on its two
-    /// sides, the table's reading splits them), or where the run reaches
-    /// the start of `held` with a byte before it or with nothing before it
-    /// in the window (a `DecodeStream`'s end holds no ids of its prompt).
-    /// At a stream's end, ids with no token after a run that is all of
-    /// `held` are dropped as the decode drops them, so that a cut-short
-    /// character a seed's set-up read this way is read this way at the end
-    /// too, even where the generated ids after it have no token.
+    /// window's ids ahead of `held`): `None` where it cannot tell the bytes,
+    /// where an id with no token follows a byte in `held` or starts it with
+    /// nothing before it in the window (the decode joins the bytes on its
+    /// two sides, the table's reading splits them), or where the run
+    /// reaches the start of `held` with a byte before it or with nothing
+    /// before it in the window (a `DecodeStream`'s end holds no ids of its
+    /// prompt).
     fn cut_tail_by_decoder(
         &self,
         held: &[TokenIdType],
         emitted: &[TokenIdType],
-        stream_start: bool,
         skip_special_tokens: bool,
     ) -> Option<usize> {
         let view = self.bytes_by_decoder(held, skip_special_tokens)?;
-        let gap_in = |ids: &[TokenIdType], index: usize| self.has_no_token(ids[index]);
-        let gap = |index: usize| gap_in(held, index);
+        let gap = |index: usize| self.has_no_token(held[index]);
         let before = emitted.last().copied();
-        // Ids with no token after the run, at a stream's end: the decode
-        // drops them, and so does this reading, so that a cut-short
-        // character a seed's set-up read through the decoder is read so at
-        // the end too.
-        let trailing = if stream_start {
-            0
-        } else {
-            (0..held.len())
-                .rev()
-                .take_while(|&index| gap(index))
-                .count()
-        };
-        // Only where the held ids are one run of bytes (skipped special
-        // tokens among them) and those ids, the shape a seed's kept
-        // character and the ids after it leave, and where the emitted ids,
-        // less those the decode drops, end in no byte (else the decode
-        // joins the run to bytes already sent).
-        let emitted_ends_in_byte = self
-            .bytes_by_decoder(emitted, skip_special_tokens)
-            .is_some_and(|view| {
-                view.iter()
-                    .enumerate()
-                    .rev()
-                    .find(|&(index, entry)| entry.is_some() && !gap_in(emitted, index))
-                    .is_some_and(|(_, entry)| matches!(entry, Some(Some(_))))
-            });
-        let trailing = if trailing > 0
-            && trailing < held.len()
-            && !emitted_ends_in_byte
-            && view[..view.len() - trailing]
-                .iter()
-                .all(|entry| !matches!(entry, Some(None)))
-        {
-            trailing
-        } else {
-            0
-        };
-        let (held, view) = (
-            &held[..held.len() - trailing],
-            &view[..view.len() - trailing],
-        );
         let follows_byte = |index: usize| match index {
-            0 => before.is_none() && !stream_start,
+            0 => before.is_none(),
             _ => matches!(view[index - 1], Some(Some(_))),
         };
         if (0..held.len()).any(|index| gap(index) && follows_byte(index)) {
@@ -3801,7 +3817,7 @@ impl HuggingFaceTokenizer {
         // A run that reaches the start of `held` may continue in the id
         // before it (a byte through the decoder) or in ids the window never
         // saw (nothing before it).
-        if start == 0 && !stream_start {
+        if start == 0 {
             let continues = before.is_none_or(|id| {
                 self.bytes_by_decoder(&[id], skip_special_tokens)
                     .is_none_or(|view| matches!(view[0], Some(Some(_))))
@@ -3818,7 +3834,7 @@ impl HuggingFaceTokenizer {
         if cut_bytes == 0 {
             return Some(0);
         }
-        Some(held.len() - run[run.len() - cut_bytes].0 + trailing)
+        Some(held.len() - run[run.len() - cut_bytes].0)
     }
 
     /// Where the text streamed from the open ByteFallback run begins in
@@ -4364,55 +4380,17 @@ impl Decoder for HuggingFaceTokenizer {
         prefix_index: &mut usize,
         skip_special_tokens: bool,
     ) -> Result<DecodeStep> {
-        if !self.has_byte_fallback && ids.len() <= *prefix_index {
-            // Nothing held past the emitted text: a window without byte runs
-            // holds only while its decode ends in an incomplete character.
-            ids.clear();
-            prefix.clear();
-            *prefix_index = 0;
-            return Ok(DecodeStep::default());
-        }
-        if prefix.is_empty() && ids.len() == *prefix_index {
-            // A seeded sequence that generated nothing: the seed is prompt text.
-            ids.clear();
-            *prefix_index = 0;
-            return Ok(DecodeStep::default());
-        }
-        if self.has_byte_fallback {
-            // The byte tokens of a character the end cut short come off the
-            // window: the end releases the text before them and nothing for
-            // the character, as every stream end drops an incomplete
-            // trailing character (see `IncrementalDecoder::finish_into`);
-            // the window's decode would render the whole byte run around
-            // them as replacement characters, rewriting text already sent.
-            let held = (*prefix_index).min(ids.len());
-            let cut = self.cut_tail_of_chain(&ids[held..], &ids[..held], skip_special_tokens);
-            ids.truncate(ids.len() - cut);
-        }
-        let decoded = self.finish_window_decode(ids, skip_special_tokens)?;
-        let (pending, prefix_mismatch) = match decoded.strip_prefix(prefix.as_str()) {
-            Some(pending) => (pending.to_string(), false),
-            None => {
-                let run_start =
-                    self.streamed_run_start(ids, *prefix_index, skip_special_tokens, prefix)?;
-                let (pending, byte_run) = remainder_after_rewrite(&decoded, prefix, run_start);
-                debug!(
-                    emitted = prefix.len(),
-                    decoded = decoded.len(),
-                    byte_run,
-                    "end-of-input decode no longer starts with the emitted text; streaming the remainder"
-                );
-                note_prefix_mismatch(byte_run);
-                (pending, true)
-            }
-        };
-        ids.clear();
-        prefix.clear();
-        *prefix_index = 0;
-        Ok(DecodeStep {
-            text: (!pending.is_empty()).then_some(pending),
-            prefix_mismatch,
-        })
+        self.finish_stream(ids, prefix, prefix_index, false, skip_special_tokens)
+    }
+
+    fn finish_seeded_decode(
+        &self,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        skip_special_tokens: bool,
+    ) -> Result<DecodeStep> {
+        self.finish_stream(ids, prefix, prefix_index, true, skip_special_tokens)
     }
 }
 

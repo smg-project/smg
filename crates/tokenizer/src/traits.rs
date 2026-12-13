@@ -298,6 +298,21 @@ pub trait Decoder: Send + Sync {
         Ok(step)
     }
 
+    /// [`finish_decode`](Self::finish_decode) for a stream that began from
+    /// seed ids (a [`Sequence`](crate::Sequence) made with seed tokens). A
+    /// decoder that reads a seed's byte run one way when the stream starts
+    /// reads the stream's end the same way; the default is
+    /// [`finish_decode`](Self::finish_decode).
+    fn finish_seeded_decode(
+        &self,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        skip_special_tokens: bool,
+    ) -> Result<DecodeStep> {
+        self.finish_decode(ids, prefix, prefix_index, skip_special_tokens)
+    }
+
     /// Incremental decode step — called once per generated token.
     ///
     /// Maintains mutable state (`ids`, `prefix`, `prefix_index`) across calls to

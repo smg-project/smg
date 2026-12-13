@@ -41,6 +41,9 @@ pub struct Sequence {
     /// `token_ids`, `prefix_index` and `cached_prefix` stay unused.
     incremental: Option<Box<dyn IncrementalDecoder>>,
     eager_stop_matching: bool,
+    /// Whether the sequence began from seed tokens: its end is then read the
+    /// way the seed was (see `Decoder::finish_seeded_decode` in `traits`).
+    seeded: bool,
     /// Steps and finishes whose decode no longer started with the emitted text
     /// and streamed a best-effort remainder instead (see [`DecodeStep`]).
     prefix_mismatches: u32,
@@ -81,6 +84,7 @@ impl Sequence {
         Self {
             incremental: tokenizer.incremental_decoder(skip_special_tokens),
             eager_stop_matching: false,
+            seeded: false,
             prefix_mismatches: 0,
             tokenizer,
             token_ids: Vec::new(),
@@ -123,6 +127,7 @@ impl Sequence {
         Self {
             incremental,
             eager_stop_matching: false,
+            seeded: len > 0,
             prefix_mismatches: 0,
             tokenizer,
             token_ids,
@@ -152,6 +157,7 @@ impl Sequence {
         self.prefix_index = 0;
         self.cached_prefix.clear();
         self.prefix_mismatches = 0;
+        self.seeded = false;
         if let Some(decoder) = self.incremental.as_mut() {
             decoder.reset();
         }
@@ -263,12 +269,18 @@ impl Sequence {
             }
             return Ok(text);
         }
-        let step = self.tokenizer.finish_decode(
+        let (ids, prefix, index) = (
             &mut self.token_ids,
             &mut self.cached_prefix,
             &mut self.prefix_index,
-            self.skip_special_tokens,
-        )?;
+        );
+        let step = if self.seeded {
+            self.tokenizer
+                .finish_seeded_decode(ids, prefix, index, self.skip_special_tokens)?
+        } else {
+            self.tokenizer
+                .finish_decode(ids, prefix, index, self.skip_special_tokens)?
+        };
         if step.prefix_mismatch {
             self.prefix_mismatches += 1;
         }

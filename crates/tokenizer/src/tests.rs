@@ -4639,3 +4639,122 @@ fn a_stream_end_that_starts_with_an_id_with_no_token_reads_by_the_table() {
         assert_eq!(text, "\u{FFFD}\u{FFFD}\u{FFFD}", "skip={skip}");
     }
 }
+
+/// The whole decode of `ids` less the decode of the first `seed` of them,
+/// where it starts with it.
+fn decode_past_seed(
+    native: &tokenizers::Tokenizer,
+    ids: &[u32],
+    seed: usize,
+    skip: bool,
+) -> String {
+    let whole = native.decode(ids, skip).unwrap();
+    let seed_text = native.decode(&ids[..seed], skip).unwrap();
+    whole.strip_prefix(seed_text.as_str()).unwrap().to_string()
+}
+
+/// `[Replace(q -> Q), ByteFallback]`: a sequence seeded with `<0xF0>` and an
+/// id with no token, then given `a`, `<0xC3>` and an id with no token. The
+/// seed's text (`\u{FFFD}`) is the prefix, read by the table; the end reads
+/// the same way, and sends the whole decode less the seed's (`a\u{FFFD}`),
+/// kept and skipped. Reading the end through the decoder would cut `C3`
+/// and send `a`, which neither reading of the stream gives.
+#[test]
+fn a_seeded_stream_ends_the_way_its_seed_was_read() {
+    let native = word_level_file(
+        serde_json::json!({"[UNK]": 0, "x": 1, "<0xF0>": 2, "<0xC3>": 3, "a": 4}),
+        serde_json::json!([]),
+        serde_json::json!({"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "q"}, "content": "Q"},
+            {"type": "ByteFallback"}
+        ]}),
+    );
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+    let ids = [2, 9, 4, 3, 9];
+    for skip in [false, true] {
+        let expected = decode_past_seed(&native, &ids, 2, skip);
+        assert_eq!(expected, "a\u{FFFD}");
+        assert_eq!(
+            seeded_text(&tokenizer, &ids[..2], &ids[2..], skip),
+            expected,
+            "skip={skip}"
+        );
+    }
+}
+
+/// `[Replace(q -> Q), ByteFallback, ByteLevel]`: a stage behind
+/// `ByteFallback` turns a run's text into other characters, so the end
+/// reads the run by the table as the steps do. `<0xF0> x <0xC3> <0xA9>
+/// <0xE2>` and an id with no token stream the whole decode through the
+/// stop-sequence decoder and an unseeded `Sequence`, kept and skipped.
+#[test]
+fn a_stage_behind_that_reads_the_run_keeps_the_end_on_the_table() {
+    let native = word_level_file(
+        serde_json::json!({"[UNK]": 0, "x": 1, "<0xE2>": 2, "<0xC3>": 3, "<0xA9>": 4, "<0xF0>": 5}),
+        serde_json::json!([]),
+        serde_json::json!({"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "q"}, "content": "Q"},
+            {"type": "ByteFallback"},
+            {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true}
+        ]}),
+    );
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+    let ids = [5, 1, 3, 4, 2, 9];
+    for skip in [false, true] {
+        let whole = native.decode(&ids, skip).unwrap();
+        let [stop, _] = steps_of_both_streams(&tokenizer, &ids, skip).map(|(_, all)| all);
+        assert_eq!(stop, whole, "skip={skip}");
+        assert_eq!(
+            seeded_text(&tokenizer, &[], &ids, skip),
+            whole,
+            "skip={skip}"
+        );
+    }
+}
+
+/// Under `Lowercase` and a chain of three `Replace` stages ahead of
+/// `ByteFallback`, a seed that ends in `<0xe6>` and an added `<0X97>` on a
+/// far id (spelled `<0x97>`, a byte only the table's far side list holds):
+/// a sequence seeded with those two, then given `<0xE2> <0x82> <0Xac> q
+/// <0xe6> <0X97>`, sends what the table reads at the end, the seed's run
+/// as decode context: `\u{FFFD}\u{FFFD}<0Xac>q\u{FFFD}\u{FFFD}`, kept and
+/// skipped. The far byte is not read at a seeded stream's end.
+#[test]
+fn a_seeded_stream_does_not_read_a_far_byte_at_its_end() {
+    let definition = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [
+            {"id": 11, "content": "<0xE2>", "special": true, "single_word": false,
+             "lstrip": false, "rstrip": false, "normalized": true},
+            {"id": 65671, "content": "<0X97>", "special": false, "single_word": false,
+             "lstrip": false, "rstrip": false, "normalized": true},
+            {"id": 200000, "content": "<0x82>", "special": false, "single_word": false,
+             "lstrip": false, "rstrip": false, "normalized": false}
+        ],
+        "normalizer": {"type": "Lowercase"},
+        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {
+            "[UNK]": 0, "<0xe6>": 4, "<0xE2>": 11, "<0Xac>": 16, "q": 25,
+            "<0X97>": 65671, "<0x82>": 200000
+        }},
+        "decoder": {"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "<0xC3>"}, "content": "ok"},
+            {"type": "Replace", "pattern": {"String": "\u{FFFD}"}, "content": "ok\u{FFFD}"},
+            {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+            {"type": "ByteFallback"}
+        ]}
+    });
+    let native =
+        tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
+    let ids = [4, 65671, 11, 200000, 16, 25, 4, 65671];
+    for skip in [false, true] {
+        assert_eq!(
+            seeded_text(&tokenizer, &ids[..2], &ids[2..], skip),
+            "\u{FFFD}\u{FFFD}<0Xac>q\u{FFFD}\u{FFFD}",
+            "skip={skip}"
+        );
+    }
+}
