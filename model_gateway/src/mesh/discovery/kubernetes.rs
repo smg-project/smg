@@ -1,6 +1,7 @@
 //! Kubernetes watcher for SMG router Pods.
 //!
 //! Cluster-wide watches qualify pod names by namespace. The gateway count follows Ready pod UIDs.
+//! Namesakes need distinct mesh names, e.g. `--mesh-server-name <namespace>/<pod>`.
 //! Only a completed list can tell the mesh which pods disappeared between watches.
 
 use std::{
@@ -116,8 +117,7 @@ fn ready_address(
 struct WatchedPod {
     uid: String,
     listed: bool,
-    /// Seen with a deletion timestamp, and already reported deleted once.
-    terminating: bool,
+    reported_terminating: bool,
 }
 
 #[derive(Default)]
@@ -209,54 +209,37 @@ impl RouterPods {
             warn!("Router pod {name} has no UID, skipping");
             return;
         };
-        let replaced = self.by_name.get(name).is_some_and(|old| old.uid != *uid);
-        // A pod is reported deleted twice at most: when it starts to
-        // terminate, and when a delete or a complete list confirms it gone.
-        // Each report voids the probes sent before it, so a repeated sight
-        // of the same terminating pod is not reported again.
         if matches!(event, Event::Delete(_)) {
-            if !replaced {
+            if self.by_name.get(name).is_none_or(|old| old.uid == *uid) {
                 self.by_name.remove(name);
                 log_pod_change(name, members.pod_deleted(name));
             }
             return;
         }
-        // A terminating pod under a new UID is tracked in place of the old
-        // one, so its first sight voids the old pod's probes and its removal
-        // is still seen.
-        if pod.metadata.deletion_timestamp.is_some() {
-            let ending = self
-                .by_name
-                .entry(name.to_owned())
-                .or_insert_with(|| WatchedPod {
-                    uid: uid.clone(),
-                    listed: true,
-                    terminating: false,
-                });
-            if replaced {
-                ending.uid.clone_from(uid);
-                ending.terminating = false;
-            }
-            ending.listed = true;
-            if !std::mem::replace(&mut ending.terminating, true) {
-                log_pod_change(name, members.pod_deleted(name));
-            }
-            return;
-        }
-        if replaced {
-            members.pod_replaced(name);
-        }
-        self.by_name.insert(
-            name.to_owned(),
-            WatchedPod {
+        let watched = self
+            .by_name
+            .entry(name.to_owned())
+            .or_insert_with(|| WatchedPod {
                 uid: uid.clone(),
                 listed: true,
-                terminating: false,
-            },
-        );
-        let written = match ready_address(pod, name, config, default_mesh_port) {
-            Some(address) => members.pod_ready(name, address.to_string()),
-            None => members.pod_not_ready(name),
+                reported_terminating: false,
+            });
+        watched.listed = true;
+        let terminating = pod.metadata.deletion_timestamp.is_some();
+        if watched.uid != *uid {
+            watched.uid.clone_from(uid);
+            members.pod_replaced(name);
+        } else if terminating && watched.reported_terminating {
+            // A repeated sight of the same terminating UID must leave later probes valid.
+            return;
+        }
+        watched.reported_terminating = terminating;
+        let written = if terminating {
+            members.pod_terminating(name)
+        } else if let Some(address) = ready_address(pod, name, config, default_mesh_port) {
+            members.pod_ready(name, address.to_string())
+        } else {
+            members.pod_not_ready(name)
         };
         log_pod_change(name, written);
     }
