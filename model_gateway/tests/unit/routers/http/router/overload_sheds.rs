@@ -217,6 +217,30 @@ async fn a_streamed_chat_shed_by_the_overload_filter_is_decided_once() {
     assert_eq!(at_workers(&taken), 0);
 }
 
+/// A shed is the engine's decision even where the gateway's own shed flag is off.
+#[tokio::test]
+async fn a_streamed_chat_the_spec_sheds_is_answered_without_a_second_decision() {
+    let document = RouterConfig::builder()
+        .round_robin_policy()
+        .worker_overload_shed(true)
+        .build_unchecked()
+        .policy_document()
+        .expect("the round-robin spec with overload shedding");
+    let (router, taken) = overloaded_fleet(false, &document).await;
+    let route = "/v1/chat/completions";
+    let send = cache_trace::scope(true, async {
+        let answer = router
+            .route_streaming_request(streamed_chat(), route, false)
+            .await;
+        (answer, cache_trace::captured_selections())
+    });
+    let (answer, decisions) = send.await;
+    let answer = answer.expect("answered on the streamed path");
+    assert_eq!(decisions.len(), 1, "one decision");
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(at_workers(&taken), 0);
+}
+
 /// A streamed chat is shed as a buffered one, unsent and its body unread.
 #[tokio::test]
 async fn a_streamed_chat_is_shed_as_a_buffered_one_where_every_worker_is_overloaded() {

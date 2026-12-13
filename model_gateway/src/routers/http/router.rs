@@ -1296,6 +1296,7 @@ impl Router {
         refusal
     }
 
+    /// The pool a refusal for `model_id` is judged by, narrowed to `scope`.
     fn selection_candidates(
         &self,
         model_id: &str,
@@ -1309,6 +1310,15 @@ impl Router {
         scoped.map_or(drawn, placement::Candidates::Pinned)
     }
 
+    /// The worker a typed request's placement answered, or the refusal this
+    /// router answers when the pool has none to give. `function` names the
+    /// route in the refusal's line. `model_id` is the route's id: the
+    /// refusal's line keeps it, and so do its words but for one refusal.
+    /// `drew_from` is the model the placement was asked under: the same
+    /// id, but for a request that names no model under an engine
+    /// (`Self::select_worker_for_attempt`). Its pool judges the
+    /// refusal's kind, and the 501 of a model no plan binds names it: the
+    /// spec was searched under that model.
     fn selected_or_refusal(
         &self,
         function: &'static str,
@@ -1328,6 +1338,8 @@ impl Router {
         })
     }
 
+    /// The streamed route's answer to a miss: `None` hands the request back to the buffered route.
+    /// A shed and a typed refusal are the engine's decision, so they are always answered here.
     fn streamed_refusal(
         &self,
         model: &str,
@@ -1337,12 +1349,14 @@ impl Router {
     ) -> Option<StreamedRefusal> {
         use placement::{SingleMiss, Unnamed};
 
-        let must_answer = waited || matches!(miss, SingleMiss::Unnamed(Unnamed::Typed(..)));
-        let shedding = self.worker_registry.overload_shed_enabled();
-        let check_overload = shedding && matches!(miss, SingleMiss::Shed(_));
-        if !must_answer && !check_overload {
+        let decided = matches!(
+            miss,
+            SingleMiss::Shed(_) | SingleMiss::Unnamed(Unnamed::Typed(..))
+        );
+        if !waited && !decided {
             return None;
         }
+        let shedding = self.worker_registry.overload_shed_enabled();
         let pool = self.selection_candidates(model, scope);
         let candidates = pool.as_slice();
         // Classify without counting a shed until the model is confirmed.
@@ -1354,12 +1368,13 @@ impl Router {
         if unavailable && shedding && overload::all_overloaded(candidates) {
             return Some(StreamedRefusal::AllOverloaded);
         }
-        must_answer.then(|| {
-            let site = "Router::route_streaming_request";
-            StreamedRefusal::Ready(self.placement_refusal(site, model, scope, failure))
-        })
+        let site = "Router::route_streaming_request";
+        Some(StreamedRefusal::Ready(
+            self.placement_refusal(site, model, scope, failure),
+        ))
     }
 
+    /// The response for a classified failure, logged under `function`.
     fn placement_refusal(
         &self,
         function: &'static str,
@@ -11389,9 +11404,9 @@ mod tests {
     /// carries its label. A typed request that names no model is asked
     /// under that model: the labelled binding takes it and sheds it, as it
     /// sheds a request that names the model. A body streamed through unread
-    /// is shed under the label too, and its miss is the buffered path's,
-    /// which asks as that typed request does. So no road reaches a worker
-    /// past the label, also where a binding of every model stands behind.
+    /// is shed under the label too, on the streamed path, with the typed
+    /// request's answer. So no road reaches a worker past the label, also
+    /// where a binding of every model stands behind.
     #[tokio::test]
     async fn a_request_of_no_model_is_shed_where_no_worker_carries_its_models_label() {
         let (workers, counts) = two_counting_workers(Some("model-a")).await;
@@ -11416,8 +11431,13 @@ mod tests {
         let body = streamed_request(&[b"{\"text\":\"hello\"}"]);
         let streamed = router
             .route_streaming_request(body, "/generate", false)
-            .await;
-        assert!(streamed.is_err(), "a streamed miss is the buffered path's");
+            .await
+            .expect("a shed is answered on the streamed path");
+        assert_eq!(streamed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            extract_error_code_from_response(&streamed),
+            placement::NO_AVAILABLE_WORKERS_CODE
+        );
         assert_eq!(answered_by(&counts), [0, 0]);
     }
 
