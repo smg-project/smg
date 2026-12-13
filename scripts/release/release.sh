@@ -580,7 +580,7 @@ cmd_notes() {
   local version=${1:-} since=${2:-}
   [ -n "$version" ] || die "usage: release.sh notes <version> [<since>], or notes --check <file>"
   version_ok "$version" || die "not a version: '$version' (X.Y.Z or X.Y.Z-rc.N)"
-  local release tagname ref subject count picked full original unknown line row path seen=' ' scratch slug compare chart rust contributors
+  local release tagname ref subject count picked full original unknown line row found path seen=' ' scratch slug compare chart rust contributors
   local lines=() subjects=() refresh=()
   [ "${NOTES_REFRESH:-0}" = 0 ] || refresh=(--refresh)
   release=$(release_of "$version"); tagname="v$version"
@@ -610,7 +610,10 @@ cmd_notes() {
   count=0
   while read -r full subject; do
     case "$picked" in *" $full "*) continue ;; esac
-    lines=(); while IFS= read -r row || [ -n "$row" ]; do lines+=("$row"); done < <({ for path in $(git show --format= --name-only --diff-filter=A "$full" -- "$PICKS_DIR/"); do printf '%s %s\n' "${path##*/}" "$(git show "$full:$path" | head -n 1)"; done; git log -1 --format=%b "$full" | grep -o 'cherry picked from commit [0-9a-f]*' | sed 's/.* //'; } 2>/dev/null || true)
+    # Captured, then read from a here-string: bash 3.2 (macOS) keeps the pipe of a process substitution made in a
+    # function open until the function returns, one per commit here, and runs out of descriptors on a release range.
+    found=$({ for path in $(git show --format= --name-only --diff-filter=A "$full" -- "$PICKS_DIR/"); do printf '%s %s\n' "${path##*/}" "$(git show "$full:$path" | head -n 1)"; done; git log -1 --format=%b "$full" | grep -o 'cherry picked from commit [0-9a-f]*' | sed 's/.* //'; } 2>/dev/null || true)
+    lines=(); [ -z "$found" ] || while IFS= read -r row; do lines+=("$row"); done <<< "$found"
     subjects=(); unknown=0
     for line in ${lines[@]+"${lines[@]}"}; do
       original=${line%% *}
