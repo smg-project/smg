@@ -100,6 +100,8 @@ fn settings(
             enabled: overridden,
             ..Default::default()
         },
+        // No worker reports a load here: no load limit stands.
+        worker_overload_protection: false,
         ..Default::default()
     };
     if let Some([prefill, decode]) = sides {
@@ -616,6 +618,7 @@ fn beside_a_supplied_spec_the_key_is_counted_as_the_specs_rule_reads_it() {
     let document = overridden.policy_document();
     let document = document.expect("the settings' own document");
     overridden.policy_spec = Some(document.clone());
+    overridden.worker_overload_protection = true;
     let own = gained(&gateway(&overridden, false), false);
     assert_eq!(own, counted(2, 1), "the gateway's own policy");
     let engine = gained(&gateway(&overridden, true), false);

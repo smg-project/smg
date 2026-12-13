@@ -10495,7 +10495,10 @@ mod tests {
             PolicyConfig::RoundRobin,
             RoutingKeyOverrideConfig::default(),
         );
-        let document = config.policy_document().expect("the settings' document");
+        let document = config
+            .unreported()
+            .policy_document()
+            .expect("the settings' document");
         let spec = AppliedSpec::validate(&document).expect("a valid document");
         engine_on(&policies, spec);
         policies
@@ -11565,6 +11568,7 @@ mod tests {
         let policies =
             PolicyRegistry::for_engine(config.policy.clone(), config.routing_key_override.clone());
         let document = config
+            .unreported()
             .policy_document()
             .expect("the encode mode's document under the override");
         let spec = AppliedSpec::validate(&document).expect("a valid document");
@@ -13728,7 +13732,10 @@ mod tests {
             connection_mode: ConnectionMode::Grpc,
             ..RouterConfig::default()
         };
-        let mut document = config.policy_document().expect("the settings' document");
+        let mut document = config
+            .unreported()
+            .policy_document()
+            .expect("the settings' document");
         document.plans.pd_pair.decode = DecodePick::AfterPrefill;
         let policies = PolicyRegistry::for_engine(
             PolicyConfig::RoundRobin,

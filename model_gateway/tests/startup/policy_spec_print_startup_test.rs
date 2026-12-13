@@ -48,12 +48,20 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
     .expect("the binary runs");
     assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
     assert_eq!(text(&answer.stderr), "");
-    let document: PolicySpec =
+    let mut document: PolicySpec =
         serde_yaml::from_slice(&answer.stdout).expect("stdout is a document and nothing else");
-    assert_eq!(
-        document,
-        PolicySpec::preset("cache_aware").expect("a preset")
-    );
+    // The preset, beside the load limits the default overload thresholds write.
+    let preset = PolicySpec::preset("cache_aware").expect("a preset");
+    let limits: Vec<&str> = document.admissions.keys().map(String::as_str).collect();
+    assert_eq!(limits, ["worker_load_single"]);
+    assert_eq!(document.view.max_report_age_ms, Some(30_000));
+    document.admissions.clear();
+    document.view = preset.view.clone();
+    for binding in &mut document.bindings {
+        assert_eq!(binding.admission.as_deref(), Some("worker_load_single"));
+        binding.admission = None;
+    }
+    assert_eq!(document, preset);
 
     // A pair mode under the sticky override has its document too: the
     // override's rule stands on the pair's binding and on the binding of

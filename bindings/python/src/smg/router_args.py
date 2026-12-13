@@ -61,6 +61,8 @@ DOCUMENT_REPLACES = (
     "balance_token_usage_threshold",
     "overload_token_usage_threshold",
     "worker_overload_protection",
+    "worker_overload_waiting_requests",
+    "worker_overload_token_usage",
     "worker_overload_shed",
     "overlap_decay",
     "selection_temperature",
@@ -1121,12 +1123,11 @@ class RouterArgs:
             help=(
                 "Run a policy document with Grand Central."
                 " The document replaces the routing options. A policy name, a policy's"
-                " own setting, the overload switch and shed flag, the warm-up and"
+                " own setting, the overload settings, the warm-up and"
                 f" pairing settings, --{prefix}routing-key-override,"
                 f" --{prefix}grouped-dp-sticky and --{prefix}dp-minimum-tokens-scheduler"
-                " are each refused beside it by name where not at the default. The two"
-                " overload thresholds stand beside it: the gateway builds its workers"
-                " with them, unless the document switches its overload block off."
+                " are each refused beside it by name where not at the default. The"
+                " document states its own load limits."
             ),
         )
         if not use_router_prefix:

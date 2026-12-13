@@ -305,7 +305,7 @@ fn settings(overload: OverloadThresholds, timing: StartTiming) -> RegistrationSe
         retries_enabled: false,
         circuit_breaker: Default::default(),
         circuit_breaker_enabled: false,
-        overload_defaults: overload,
+        overload_defaults: Some(overload),
         health,
         health_endpoint: "/health".to_owned(),
         zmq_startup_timeout_secs: DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,

@@ -202,7 +202,7 @@ use std::{
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
+use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, worker::RuntimeType};
 
 use super::{
     limits::{self, Limit, SLACK},
@@ -439,6 +439,12 @@ fn running_window(
     let reported = fresh.map(|(row, _)| row.max_running);
     let reported = reported.filter(|&window| window != 0);
     reported.or_else(|| worker.max_running_requests().map(u32::from))
+}
+
+/// Whether `worker`'s runtime serves no load report: an endpoint of
+/// another party's API (the `external` runtime).
+fn serves_no_report(worker: &dyn Worker) -> bool {
+    worker.metadata().spec.runtime_type == RuntimeType::External
 }
 
 /// One load limit as its document writes it.
@@ -1481,6 +1487,7 @@ impl Held {
         let worker = &self.worker;
         let (ranks, report) = ((first, self.ranks), self.report);
         let cells = self.cells.row(0).unwrap_or_default();
+        let silent = report.is_none() && serves_no_report(&**worker);
         for member in &mut self.of {
             let (since, pool) = (&*member.since, member.pool);
             let load_limits = &*member.load_limits;
@@ -1508,7 +1515,13 @@ impl Held {
                 );
                 let Some((used, cap, sends)) = *part else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
-                    if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
+                    // A worker of a runtime that serves no load report is not
+                    // judged by a limit of reports alone until it reports.
+                    let unheard = silent && rule.loads && !rule.reads_sends();
+                    if !unheard
+                        && (!load_limits.counts_nothing(rule)
+                            || load_limits.needs_reports_to_hold())
+                    {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
                     }
                     continue;

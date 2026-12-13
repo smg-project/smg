@@ -284,8 +284,14 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 .priority(updated_priority)
                 .cost(updated_cost)
                 // The effective overload thresholds re-resolve against the
-                // same gateway defaults registration used.
-                .overload_defaults(app_context.router_config.worker_overload_thresholds())
+                // same gateway defaults registration used. Under Grand
+                // Central the worker's own block was dropped at registration.
+                .overload_defaults(
+                    app_context
+                        .router_config
+                        .worker_overload_thresholds()
+                        .unwrap_or_default(),
+                )
                 .status(next_status);
             if refresh {
                 // A connector or role the operator configured none of follows

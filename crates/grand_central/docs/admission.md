@@ -661,6 +661,8 @@ A failed poll leaves the last sample and its original time intact.
 A report remains fresh through `view.max_report_age_ms`, and a signal through its own `max_age_ms`.
 A limit on sends alone needs neither.
 So a worker with no report yet, such as one just registered, is overloaded under a `load.` limit; with no scheduler, no request waits for that report.
+So is a worker whose report went stale.
+A worker of the `external` runtime serves no load report: until it reports, a limit that reads reports alone does not judge it.
 
 **A lower mark gives a worker its capacity again.**
 A worker is *overloaded* from the moment its load reaches its ceiling.

@@ -191,7 +191,9 @@ pub fn fallback_if_all_vetoed(
 /// Deliberately sheds rather than re-selecting — the flag moves at the poll
 /// interval, so the window is rare — and reports only what it knows: this
 /// worker went over, not the fleet. Without shedding the dispatch stands: the
-/// worker was the right choice when it was made.
+/// worker was the right choice when it was made. Under Grand Central the
+/// gateway builds its workers with no threshold, so the flag stays clear:
+/// the decision, made under the role's load limits, is the check.
 pub fn shed_if_worker_overloaded(
     worker: &dyn Worker,
     model_id: &str,

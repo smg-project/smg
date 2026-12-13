@@ -351,7 +351,7 @@ pub(crate) mod testing {
             retries_enabled: true,
             circuit_breaker: Default::default(),
             circuit_breaker_enabled: true,
-            overload_defaults: Default::default(),
+            overload_defaults: Some(Default::default()),
             health: Default::default(),
             health_endpoint: "/health".to_string(),
             zmq_startup_timeout_secs: DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,

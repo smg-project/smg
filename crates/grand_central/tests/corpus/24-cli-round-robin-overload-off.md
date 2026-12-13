@@ -2,6 +2,8 @@
 
 Dialect: CLI argv.
 
+With the protection off the spec states no load limit, so no worker is judged overloaded.
+
 ## Input
 
 ```
@@ -21,5 +23,4 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: round_robin
-    overload: { enabled: false }
 ```

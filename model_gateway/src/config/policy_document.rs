@@ -98,15 +98,6 @@ impl Callers for GatewayCallers {
     }
 }
 
-/// The overload veto's two words a gateway reads once for its process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct OverloadWords {
-    /// Whether the gateway's default thresholds veto at all.
-    pub(crate) protection: bool,
-    /// Whether a request is shed where every worker it could use is vetoed.
-    pub(crate) shed: bool,
-}
-
 impl RouterConfig {
     /// The policy document this configuration says, or the first of its
     /// settings that no document says.
@@ -365,12 +356,11 @@ impl RouterConfig {
     ///
     /// A document whose bindings differ on the word says no one word. It
     /// is answered in the words a start refuses it with
-    /// ([`Self::supplied_overload_words`]): the path of the first binding
+    /// ([`Self::supplied_shed_word`]): the path of the first binding
     /// that differs from the first, with both values.
     ///
     /// A gateway under a controller reads here the word of each document
-    /// that controller pushes, where the document takes force. A start
-    /// reads its supplied document's word beside the switch, in one pass.
+    /// that controller pushes, where the document takes force.
     pub(crate) fn shed_word_of(document: &PolicySpec) -> Result<bool, String> {
         document.shed_word().map_err(|differs| {
             overload_word_differs(
@@ -382,62 +372,26 @@ impl RouterConfig {
         })
     }
 
-    /// The overload veto's two words in force: whether this gateway's
-    /// default thresholds veto at all, and whether a request is shed where
-    /// every worker it could use is vetoed. Where Grand Central
-    /// runs a supplied document they are the words of that document's
-    /// `overload` blocks ([`Self::supplied_overload_words`]): the worker
-    /// objects are built with one default and the routes read one shed
-    /// word, and the document's words are the ones they are built and read
-    /// under. Everywhere else they are the configuration's own two
-    /// settings. They are those two as well for a document whose two words
-    /// this gateway refuses, which no start runs.
-    pub(crate) fn overload_words_in_force(&self) -> OverloadWords {
-        let own = OverloadWords {
-            protection: self.worker_overload_protection,
-            shed: self.worker_overload_shed,
-        };
-        self.supplied_overload_words().ok().flatten().unwrap_or(own)
+    /// Whether a request is shed where every worker it could use is
+    /// overloaded. Where Grand Central runs a supplied document it is that
+    /// document's word ([`Self::supplied_shed_word`]): the routes read one
+    /// shed word for the process. Everywhere else it is the configuration's
+    /// own setting, and so for a document whose word this gateway refuses,
+    /// which no start runs.
+    pub(crate) fn shed_word_in_force(&self) -> bool {
+        let own = self.worker_overload_shed;
+        self.supplied_shed_word().ok().flatten().unwrap_or(own)
     }
 
-    /// The two words of the `overload` blocks of the supplied document
-    /// Grand Central runs, and `None` where it runs none. A worker
-    /// object has one default set of thresholds and the routes read one
-    /// shed word for the process, so the bindings say each word once. A
-    /// binding with no block says the block's defaults, and so does a
-    /// document with no binding.
-    ///
-    /// Two documents are refused, each in words a start ends on. One whose
-    /// bindings differ on a word, by the path of the first binding that
-    /// differs from the first, with both values. And one whose block is on
-    /// while both of this gateway's thresholds are none: the switch would
-    /// switch nothing on. The Grand Central crate's comparison lets the two
-    /// thresholds stand beside a document whatever they are, so the rule
-    /// is this host's.
-    ///
-    /// The Grand Central crate walks the bindings once for both words
-    /// ([`PolicySpec::overload_words`]), and names a binding that differs
-    /// on both by its switch. A pushed document's shed word alone is asked
-    /// of the document (`Self::shed_word_of`).
-    pub(crate) fn supplied_overload_words(&self) -> Result<Option<OverloadWords>, String> {
-        let document = match &self.policy_spec {
-            Some(document) if self.grand_central => document,
-            _ => return Ok(None),
-        };
-        let (protection, shed) = document.overload_words().map_err(|differs| {
-            let one = match differs.field {
-                OverloadWord::Enabled => ONE_DEFAULT_SET,
-                _ => ONE_SHED_WORD,
-            };
-            overload_word_differs(differs.at, differs.field.name(), differs.word, one)
-        })?;
-        if protection
-            && self.worker_overload_waiting_requests.is_none()
-            && self.worker_overload_token_usage.is_none()
-        {
-            return Err("worker_overload_waiting_requests and worker_overload_token_usage are both none beside a policy document whose overload block is on: the block has no default threshold to switch on, and a worker's own thresholds veto either way; state a threshold, or switch the block off in the document".to_owned());
+    /// The shed word of the supplied document Grand Central runs
+    /// ([`Self::shed_word_of`]), and `None` where it runs none. A document
+    /// whose bindings differ on the word is refused, in words a start ends
+    /// on.
+    pub(crate) fn supplied_shed_word(&self) -> Result<Option<bool>, String> {
+        match &self.policy_spec {
+            Some(document) if self.grand_central => Self::shed_word_of(document).map(Some),
+            _ => Ok(None),
         }
-        Ok(Some(OverloadWords { protection, shed }))
     }
 
     /// `own`, the table a build of the host's own handed in, or the stock
@@ -604,12 +558,27 @@ impl RouterConfig {
         AppliedSpec::validate_in(document, stages, &self.denied_view_headers())
     }
 
-    /// A controller polls its workers on its own schedule.
+    /// What a start warns of the document's overload reading: each binding
+    /// that switches its `overload` block off, a switch no gateway reads,
+    /// and the load limits whose report age this gateway's polls outrun. A
+    /// controller polls its workers on its own schedule.
     pub(crate) fn report_age_warnings(&self, document: &PolicySpec) -> Vec<String> {
-        if self.grand_central_address.is_some() {
-            return Vec::new();
+        let unread = document
+            .bindings
+            .iter()
+            .enumerate()
+            .filter_map(|(at, binding)| {
+                let off = binding
+                    .overload
+                    .as_ref()
+                    .is_some_and(|block| !block.enabled);
+                off.then(|| format!("bindings[{at}].overload.enabled {UNREAD_SWITCH}"))
+            });
+        let mut warnings: Vec<String> = unread.collect();
+        if self.grand_central_address.is_none() {
+            warnings.extend(document.load_limit_age_warnings(self.load_monitor_interval()));
         }
-        document.load_limit_age_warnings(self.load_monitor_interval())
+        warnings
     }
 
     /// Refuses a sessions rule whose issued id would come back under
@@ -837,14 +806,15 @@ impl RouterConfig {
             worker_overload_protection: self.worker_overload_protection,
             worker_overload_waiting_requests: self.worker_overload_waiting_requests,
             worker_overload_token_usage: self.worker_overload_token_usage,
+            load_monitor_interval_ms: u64::try_from(self.load_monitor_interval().as_millis())
+                .unwrap_or(u64::MAX),
             worker_overload_shed: self.worker_overload_shed,
         }
     }
 }
 
-/// Why the bindings of a gateway's document say the switch once.
-const ONE_DEFAULT_SET: &str =
-    "a gateway builds its workers with one default set of overload thresholds";
+/// What a start says of a binding that switches its `overload` block off.
+const UNREAD_SWITCH: &str = "is read by no gateway: the spec's load limits judge overload";
 
 /// Why the bindings of a gateway's document say the shed word once.
 const ONE_SHED_WORD: &str = "a gateway's routes read one shed word for the process";
@@ -1000,7 +970,7 @@ mod tests {
     fn config(policy: PolicyConfig) -> RouterConfig {
         RouterConfig {
             policy,
-            ..RouterConfig::default()
+            ..RouterConfig::default().unreported()
         }
     }
 
@@ -1327,105 +1297,55 @@ mod tests {
         }
     }
 
-    /// Where Grand Central runs a supplied document, the overload
-    /// veto's two words are the ones its bindings say: the switch and the
-    /// shed word, a binding with no block saying the block's defaults. With
-    /// the option off, and with no document supplied, they are the
-    /// configuration's own two settings.
+    /// Where Grand Central runs a supplied document, the shed word is the
+    /// one its bindings say, a binding with no block saying the block's
+    /// default. With the option off, and with no document supplied, it is
+    /// the configuration's own setting. The block's switch is not read.
     #[test]
-    fn a_supplied_documents_overload_words_are_the_ones_in_force() {
-        let words = |protection, shed| OverloadWords { protection, shed };
+    fn a_supplied_documents_shed_word_is_the_one_in_force() {
         let own = RouterConfig {
-            worker_overload_protection: false,
             worker_overload_shed: true,
             ..RouterConfig::default()
         };
-        assert_eq!(
-            RouterConfig::default().overload_words_in_force(),
-            words(true, false)
-        );
-        assert_eq!(own.overload_words_in_force(), words(false, true));
-        assert_eq!(own.supplied_overload_words(), Ok(None));
+        assert!(!RouterConfig::default().shed_word_in_force());
+        assert!(own.shed_word_in_force());
+        assert_eq!(own.supplied_shed_word(), Ok(None));
 
         for (blocks, said) in [
-            (vec![None], words(true, false)),
-            (vec![Some(block(false, false))], words(false, false)),
-            (vec![Some(block(true, true))], words(true, true)),
+            (vec![None], false),
+            (vec![Some(block(false, false))], false),
+            (vec![Some(block(true, true))], true),
             (
-                vec![Some(block(false, true)), Some(block(false, true))],
-                words(false, true),
+                vec![Some(block(false, true)), Some(block(true, true))],
+                true,
             ),
-            // A binding with no block says the block's defaults.
             (
-                vec![None, Some(block(true, false)), None],
-                words(true, false),
+                vec![Some(block(false, false)), Some(block(true, false))],
+                false,
             ),
         ] {
             let config = supplied(bound(&blocks));
-            assert_eq!(
-                config.supplied_overload_words(),
-                Ok(Some(said)),
-                "{blocks:?}"
-            );
-            assert_eq!(config.overload_words_in_force(), said, "{blocks:?}");
+            assert_eq!(config.supplied_shed_word(), Ok(Some(said)), "{blocks:?}");
+            assert_eq!(config.shed_word_in_force(), said, "{blocks:?}");
             // With the option off the document is not read.
             let off = RouterConfig {
                 grand_central: false,
                 ..config
             };
-            assert_eq!(off.overload_words_in_force(), words(true, false));
-            assert_eq!(off.supplied_overload_words(), Ok(None));
+            assert!(!off.shed_word_in_force());
+            assert_eq!(off.supplied_shed_word(), Ok(None));
         }
-        // A document with no binding says the block's defaults.
-        let mut bare = preset("round_robin");
-        bare.bindings.clear();
-        assert_eq!(
-            supplied(bare).supplied_overload_words(),
-            Ok(Some(words(true, false)))
-        );
-    }
-
-    /// A worker object has one default set of thresholds and the routes
-    /// read one shed word. Bindings that differ on either word are refused
-    /// by the path of the first binding that differs from the first, with
-    /// both values. For such a document, which no start runs, the words
-    /// read are the configuration's own.
-    #[test]
-    fn bindings_that_differ_on_an_overload_word_are_refused_by_name() {
-        let refused = |blocks: &[Option<OverloadSpec>]| {
-            supplied(bound(blocks))
-                .supplied_overload_words()
-                .expect_err("the bindings differ")
-        };
-        assert_eq!(
-            refused(&[None, Some(block(true, true)), Some(block(false, true))]),
-            "bindings[1].overload.shed_when_all_vetoed = true is not the false bindings[0] says, by its block or the block's default: a gateway's routes read one shed word for the process, so the bindings of its document say one word"
-        );
-        assert_eq!(
-            refused(&[Some(block(false, false)), Some(block(false, false)), None]),
-            "bindings[2].overload.enabled = true is not the false bindings[0] says, by its block or the block's default: a gateway builds its workers with one default set of overload thresholds, so the bindings of its document say one word"
-        );
-        // The shed word differs either way round: set first, dropped later.
-        assert_eq!(
-            refused(&[Some(block(true, true)), None]),
-            "bindings[1].overload.shed_when_all_vetoed = false is not the true bindings[0] says, by its block or the block's default: a gateway's routes read one shed word for the process, so the bindings of its document say one word"
-        );
-        // A binding that differs on both words is named by its switch.
-        assert_eq!(
-            refused(&[None, Some(block(false, true))]),
-            "bindings[1].overload.enabled = false is not the true bindings[0] says, by its block or the block's default: a gateway builds its workers with one default set of overload thresholds, so the bindings of its document say one word"
-        );
+        // Bindings that differ on the word are refused by the path of the
+        // first that differs, and the configuration's own word is read.
         let differs = RouterConfig {
             worker_overload_shed: true,
-            ..supplied(bound(&[Some(block(false, false)), None]))
+            ..supplied(bound(&[None, Some(block(true, true))]))
         };
         assert_eq!(
-            differs.overload_words_in_force(),
-            OverloadWords {
-                protection: true,
-                shed: true
-            }
+            differs.supplied_shed_word(),
+            Err("bindings[1].overload.shed_when_all_vetoed = true is not the false bindings[0] says, by its block or the block's default: a gateway's routes read one shed word for the process, so the bindings of its document say one word".to_owned())
         );
+        assert!(differs.shed_word_in_force());
     }
 
     /// The walk this gateway made of a pushed document's shed word before
@@ -1496,66 +1416,33 @@ mod tests {
         );
     }
 
-    /// Both thresholds at none leave a gateway no default threshold to veto
-    /// by, and a worker's own thresholds veto either way. They stand
-    /// beside a supplied document as every threshold does, so the comparison
-    /// takes the document, whatever it is. This gateway then refuses one
-    /// whose block is on, by the two settings' names and with the two ways
-    /// out, and takes one whose bindings switch the block off. One threshold
-    /// at none leaves the other to veto by.
+    /// The overload thresholds are load limits of the document. Beside a
+    /// supplied document one off its default is refused by its name, as the
+    /// document states its own limits. At their defaults they
+    /// say the document of a gateway that sets none, so the supplied one
+    /// is in force.
     #[test]
-    fn both_thresholds_at_none_are_refused_beside_a_document_whose_block_is_on() {
-        let none = |document: PolicySpec| RouterConfig {
-            worker_overload_waiting_requests: None,
-            worker_overload_token_usage: None,
-            ..supplied(document)
-        };
-        // A document of another policy than the default's: the comparison
-        // names no difference, and the refusal names the two settings.
-        let on = none(preset("round_robin"));
-        assert_eq!(on.policy_document_in_force(), Ok(preset("round_robin")));
+    fn an_overload_threshold_off_its_default_beside_a_document_is_refused() {
+        let given = preset("round_robin");
         assert_eq!(
-            on.supplied_overload_words(),
-            Err("worker_overload_waiting_requests and worker_overload_token_usage are both none beside a policy document whose overload block is on: the block has no default threshold to switch on, and a worker's own thresholds veto either way; state a threshold, or switch the block off in the document".to_owned())
+            supplied(given.clone()).policy_document_in_force(),
+            Ok(given.clone())
         );
-
-        let off = bound(&[Some(block(false, false)), Some(block(false, false))]);
-        let agreed = none(off.clone());
-        assert_eq!(agreed.policy_document_in_force(), Ok(off));
-        assert_eq!(
-            agreed.supplied_overload_words(),
-            Ok(Some(OverloadWords {
-                protection: false,
-                shed: false
-            }))
-        );
-
-        let one = RouterConfig {
-            worker_overload_token_usage: None,
-            ..supplied(preset("round_robin"))
-        };
-        assert_eq!(one.policy_document_in_force(), Ok(preset("round_robin")));
-        assert_eq!(
-            one.supplied_overload_words(),
-            Ok(Some(OverloadWords {
-                protection: true,
-                shed: false
-            }))
-        );
-
-        // The count alone at none leaves the usage to veto by.
-        let other = RouterConfig {
-            worker_overload_waiting_requests: None,
-            ..supplied(preset("round_robin"))
-        };
-        assert_eq!(other.policy_document_in_force(), Ok(preset("round_robin")));
-        assert_eq!(
-            other.supplied_overload_words(),
-            Ok(Some(OverloadWords {
-                protection: true,
-                shed: false
-            }))
-        );
+        for (waiting, usage) in [(Some(32), Some(0.8)), (Some(8), None), (None, None)] {
+            let beside = RouterConfig {
+                worker_overload_waiting_requests: waiting,
+                worker_overload_token_usage: usage,
+                ..supplied(given.clone())
+            };
+            let refused = beside.policy_document_in_force();
+            assert!(
+                matches!(
+                    &refused,
+                    Err(RoutingSettingsError::UnsupportedSetting { .. })
+                ),
+                "{waiting:?} and {usage:?}: {refused:?}"
+            );
+        }
     }
 
     #[test]
@@ -1646,6 +1533,7 @@ mod tests {
                 worker_overload_waiting_requests: Some(13),
                 worker_overload_token_usage: Some(0.625),
                 worker_overload_shed: true,
+                load_monitor_interval_ms: 10_000,
             }
         );
 

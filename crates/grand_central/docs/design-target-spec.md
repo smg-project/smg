@@ -463,7 +463,8 @@ A worker that registers a threshold of 4 is overloaded at 4, flag or no flag.
 A profile whose `has-capacity` writes a limit of 3 on `load.queued` makes that 3, and none of the other three numbers is read.
 
 For each worker the two limits built in read its registration first, then the gateway's two flags, then 8 queued requests and a KV usage of 800 thousandths.
-The two flags are `--worker-overload-waiting-requests` and `--worker-overload-token-usage`, and a gateway refuses neither beside a spec.
+The two flags are `--worker-overload-waiting-requests` and `--worker-overload-token-usage`, and a gateway refuses either beside a spec **[built]**.
+Without a spec the gateway writes them as load limits of each role, and builds its workers with no threshold **[built]**.
 A limit on a load that a spec writes takes their place for its requests.
 
 | The filter in the profile | The binding's admission, for the profile's role | The limits that the filter reads |

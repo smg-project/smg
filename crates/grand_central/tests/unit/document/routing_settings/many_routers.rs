@@ -107,8 +107,7 @@ fn a_setting_of_the_binding_lands_on_both_bindings_of_many_routers() {
     keyed.routing_key_override.headers = vec!["x-user".to_string()];
     let single = keyed.policy_document().expect("the regular document");
     let regular = single.bindings.first().expect("the regular binding");
-    // The block states its shed word and no number: a threshold off its
-    // default lands on no binding.
+    // The block states its shed word and no number.
     let sheds = OverloadSpec {
         shed_when_all_vetoed: true,
         ..OverloadSpec::default()
@@ -121,7 +120,7 @@ fn a_setting_of_the_binding_lands_on_both_bindings_of_many_routers() {
         .expect("the document of many routers");
     assert_eq!(both.bindings.len(), 2);
     for binding in &both.bindings {
-        // One switch and one shed word stand for the pools of each family.
+        // One shed word stands for the pools of each family.
         assert_eq!(binding.overload, regular.overload);
     }
     assert_eq!(both.view.routing_key, single.view.routing_key);

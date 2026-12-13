@@ -1389,3 +1389,7 @@ async fn a_request_a_sessions_rule_kept_from_the_profile_leaves_its_line_at_its_
 /// A placed request that an arrival puts out, under its handler's watch.
 #[path = "hold/put_out.rs"]
 mod put_out;
+
+/// The load limits a spec of the routing flags writes.
+#[path = "hold/flag_limits.rs"]
+mod flag_limits;

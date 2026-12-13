@@ -29,7 +29,10 @@ use crate::{
     model_card::ModelCard,
     model_type::ModelType,
     registry::WorkerOrigin,
-    worker::{ConstrainedDecoding, GrammarStart, HealthCheckConfig, WorkerSpec, WorkerType},
+    worker::{
+        ConstrainedDecoding, GrammarStart, HealthCheckConfig, OverloadUpdate, WorkerSpec,
+        WorkerType,
+    },
     UNKNOWN_MODEL_ID,
 };
 
@@ -211,6 +214,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         spec.kv_connector = None;
         spec.kv_role = None;
         spec.kv_engine_id = None;
+        if settings.overload_defaults.is_none() {
+            spec.overload = OverloadUpdate::default();
+        }
 
         // The engines of a ZMQ group dial one socket set, whichever worker
         // binds it: the group's rank workers share one connection.
@@ -235,7 +241,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                     // The request bound of the HTTP worker client, for the
                     // ZMQ link: a stream the engine leaves silent ends at it.
                     .zmq_request_timeout(zmq_request_timeout(&spec, settings.request_timeout_secs))
-                    .overload_defaults(settings.overload_defaults)
+                    .overload_defaults(settings.overload_defaults.unwrap_or_default())
                     .labels(labels_for_rank(&labels, dp, &config.labels))
                     // Keep a copy of the report in this rank's space. A later
                     // refresh leaves every label in the spec as the operator set it.

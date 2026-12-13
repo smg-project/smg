@@ -421,6 +421,7 @@ fn a_metric_of_the_report_leaves_a_worker_with_no_fresh_report_out() {
     room.admitted
         .swept(&room.clock, at + Duration::from_secs(1) + MAX_AGE);
     assert_eq!(room.first(), (0.0, 0.0, 0), "the report grew stale");
+    assert!(room.overloaded(0), "a stale report closes the limit");
 }
 
 #[test]

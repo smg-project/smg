@@ -93,10 +93,10 @@ async fn the_creation_reads_its_bounds_from_the_settings() {
             ..CircuitBreakerConfig::default()
         },
         circuit_breaker_enabled: false,
-        overload_defaults: OverloadThresholds {
+        overload_defaults: Some(OverloadThresholds {
             waiting_requests: Some(7),
             token_usage: Some(0.5),
-        },
+        }),
         health: HealthCheckConfig {
             timeout_secs: 13,
             ..HealthCheckConfig::default()
@@ -132,12 +132,41 @@ async fn the_creation_reads_its_bounds_from_the_settings() {
     assert_eq!(metadata.health_config, settings.health);
     assert_eq!(metadata.zmq_startup_timeout, Duration::from_secs(29));
     assert_eq!(metadata.zmq_request_timeout, Some(Duration::from_secs(37)));
-    assert_eq!(metadata.overload, settings.overload_defaults);
+    assert_eq!(Some(metadata.overload), settings.overload_defaults);
     assert_eq!(worker.resilience().retry, settings.retry);
     assert!(!worker.resilience().retry_enabled);
     assert!(!worker.resilience().circuit_breaker_enabled);
     let worker = worker.as_any().downcast_ref::<BasicWorker>().unwrap();
     assert_eq!(worker.circuit_breaker_config(), settings.circuit_breaker);
+}
+
+/// A host whose routing policy judges overload builds a worker with no
+/// threshold, and drops the worker's own `overload` block.
+#[tokio::test]
+async fn a_host_that_judges_overload_itself_drops_the_workers_own_thresholds() {
+    let settings = RegistrationSettings {
+        overload_defaults: None,
+        ..registration_settings()
+    };
+    let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
+    let mut spec = WorkerSpec::new("/tmp/worker-a.ipc");
+    spec.overload = OverloadUpdate {
+        waiting_requests: Some(4),
+        token_usage: Some(0.5),
+    };
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        local_data(spec, ConnectionMode::Zmq, Arc::clone(&host)),
+    );
+
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+
+    let metadata = ctx.data.actual_workers.as_ref().unwrap()[0].metadata();
+    assert_eq!(metadata.overload, OverloadThresholds::default());
+    assert_eq!(metadata.spec.overload, OverloadUpdate::default());
 }
 
 #[tokio::test]

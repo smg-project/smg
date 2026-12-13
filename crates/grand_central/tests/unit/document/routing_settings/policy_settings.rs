@@ -7,13 +7,11 @@
 use super::*;
 
 /// The settings a configuration leaves out are those of a gateway that
-/// sets none: the `random` preset, with nothing written over it.
+/// sets none: the `random` preset, with nothing written over it but the
+/// overload thresholds' load limits, which the overload cases read.
 #[test]
 fn the_settings_of_a_gateway_that_sets_none_mean_the_random_preset() {
-    assert_eq!(
-        RoutingSettings::default().policy_document(),
-        Ok(preset("random"))
-    );
+    assert_eq!(defaults().policy_document(), Ok(preset("random")));
 }
 
 #[test]

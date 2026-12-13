@@ -1886,6 +1886,26 @@ impl AdmissionLoadLimit {
     /// capacity again where the document writes none.
     const REOPEN_AT_PERCENT: f64 = 90.0;
 
+    /// A limit of `limit` on the one metric `name`, with no headroom and
+    /// the default reopen.
+    pub(crate) fn on_one(name: &str, limit: f64) -> Self {
+        Self {
+            limit: Some(Capacity::Fixed(limit)),
+            metrics: vec![LoadLimitMetric {
+                name: name.to_owned(),
+                multiplier: LoadLimitMetric::one(),
+            }],
+            reopen_at_percent: Self::REOPEN_AT_PERCENT,
+            headroom_percent: 0.0,
+            pool: None,
+            used: None,
+            capacity_per_worker: None,
+            capacity: None,
+            headroom: None,
+            reopen: None,
+        }
+    }
+
     /// The one name of a load limit's metrics that no stage's rule takes:
     /// the prompt tokens of the role's sends that their workers still have
     /// to prefill. A send counts at its tokens less what its decision says
@@ -2275,7 +2295,7 @@ impl AdmissionScheduler {
 /// A binding can name an admission with load limits, rate limits or both.
 /// Only load limits with a `sent.` metric require a scheduler. Each model has
 /// its own order and worker counts. The queues share one cap per admission.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Admission {
@@ -2576,7 +2596,7 @@ impl PlanName {
 
     /// The sides the plan fills, in the plan's order: the keys of a
     /// binding's `profile` map under a plan of several sides.
-    fn sides(self) -> &'static [&'static str] {
+    pub(crate) fn sides(self) -> &'static [&'static str] {
         match self {
             Self::Single => &["single"],
             Self::PdPair => &["prefill", "decode"],

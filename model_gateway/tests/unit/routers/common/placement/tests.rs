@@ -6134,6 +6134,12 @@ fn prefix_policies_of(
 fn hosted_ring_policies(
     settings: &crate::config::RouterConfig,
 ) -> (PolicyRegistry, PolicyRegistry) {
+    // The classic ring reads no load report, and no worker reports one
+    // here: no load limit stands.
+    let settings = &crate::config::RouterConfig {
+        worker_overload_protection: false,
+        ..settings.clone()
+    };
     let engine = PolicyRegistry::for_engine(
         settings.policy.clone(),
         settings.routing_key_override.clone(),
@@ -6939,6 +6945,7 @@ fn overridden_prefix_policies() -> (PolicyRegistry, PolicyRegistry) {
             enabled: true,
             ..Default::default()
         },
+        worker_overload_protection: false,
         ..Default::default()
     };
     let engine = PolicyRegistry::for_engine(

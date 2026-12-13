@@ -148,8 +148,10 @@ pub struct RegistrationSettings {
     pub circuit_breaker: CircuitBreakerConfig,
     /// Whether a worker uses its circuit breaker unless its spec sets otherwise.
     pub circuit_breaker_enabled: bool,
-    /// Overload thresholds for signals the worker leaves unset.
-    pub overload_defaults: OverloadThresholds,
+    /// Overload thresholds for signals the worker leaves unset. `None`
+    /// where the host's routing policy judges overload: the worker then
+    /// carries no threshold, and its own `overload` block is dropped.
+    pub overload_defaults: Option<OverloadThresholds>,
     /// Health probe settings for a worker before its own overrides.
     pub health: HealthCheckConfig,
     /// Path a worker's HTTP health probe requests.

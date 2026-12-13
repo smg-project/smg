@@ -9,6 +9,15 @@ use crate::{
 fn ring_flags() -> RoutingSettings {
     RoutingSettings {
         policy: PolicySettings::ConsistentHashing,
+        ..unlimited()
+    }
+}
+
+/// The settings of a gateway that sets none, with no load limit: the
+/// overload here is each worker's flag.
+fn unlimited() -> RoutingSettings {
+    RoutingSettings {
+        worker_overload_protection: false,
         ..RoutingSettings::default()
     }
 }
@@ -39,7 +48,7 @@ bindings:
         ..ring_flags()
     };
     let active = settings
-        .policy_document_in_force(&RoutingSettings::default())
+        .policy_document_in_force(&unlimited())
         .expect("the settings agree with the saved ring");
     assert_eq!(active, saved);
     assert_eq!(
@@ -105,7 +114,7 @@ fn startup_compares_each_saved_ring_with_the_settings_of_its_own_profile() {
             policy_spec: Some(saved.clone()),
             ..settings.clone()
         };
-        let active = config.policy_document_in_force(&RoutingSettings::default());
+        let active = config.policy_document_in_force(&unlimited());
         if let Some(field) = conflict {
             let Err(RoutingSettingsError::Disagreement { at, .. }) = active else {
                 panic!("{score} must conflict with the preset");

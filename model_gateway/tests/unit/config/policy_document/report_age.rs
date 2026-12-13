@@ -136,3 +136,24 @@ fn only_a_standalone_gateway_that_accepts_the_spec_warns_about_report_age() {
         assert_eq!(lines.len(), count, "{lines:?}");
     }
 }
+
+/// A supplied spec that switches a binding's overload block off starts, and
+/// the start names the switch, which no gateway reads.
+#[test]
+fn startup_names_an_overload_switch_no_gateway_reads() {
+    let mut config = gateway(30_000);
+    let document = config.policy_spec.as_mut().expect("a supplied spec");
+    let mut block = smg_grand_central::document::OverloadSpec::default();
+    block.enabled = false;
+    document.bindings[0].overload = Some(block);
+    let logs = LinesAtWarnOrAbove::default();
+    let _subscriber = test_subscriber(logs.clone());
+    let checked = AppContextBuilder::spec_checked(&config, None);
+    assert!(checked.is_ok(), "the gateway accepts the spec");
+    let named: Vec<_> = logs
+        .lines()
+        .into_iter()
+        .filter(|(_, line)| line.contains("bindings[0].overload.enabled is read by no gateway"))
+        .collect();
+    assert_eq!(named.len(), 1, "{named:?}");
+}

@@ -205,11 +205,8 @@ The filter is soft: where no worker has room, every worker stays, and nothing is
 
 ## The overload check is separate
 
-`not-overloaded` removes a worker at 8 queued requests or 0.8 active KV usage, unless its registration or its host sets other thresholds.
-A worker's registration is the step that adds it to the pool, with its settings.
-The host is the program that runs Grand Central: an SMG gateway, or the standalone service.
-
-No spec can set those thresholds.
-A binding's `overload` block only switches the host's default thresholds on or off, and says whether to refuse when every worker is overloaded.
-A worker's own thresholds stay on either way.
+`not-overloaded` removes a worker that is over a load limit of its role, in the admission its binding names.
+The spec a gateway builds from its flags writes two such limits: 8 queued requests and 800 permille of active KV use.
+A gateway builds its workers with no threshold of their own.
+The standalone service still judges a worker that no load limit covers by its registration's thresholds.
 [Overload](policy-spec.md#overload) has the rules for each host.

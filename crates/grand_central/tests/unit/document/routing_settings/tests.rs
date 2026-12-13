@@ -27,9 +27,14 @@ mod routing_key_override;
 mod short_rings;
 
 /// The settings of a gateway that sets none, as its configuration
-/// defaults them. The document they mean is the `random` preset.
+/// defaults them, with the overload protection off: the document they mean
+/// is the `random` preset, with no load limit. The overload cases state
+/// theirs.
 fn defaults() -> RoutingSettings {
-    RoutingSettings::default()
+    RoutingSettings {
+        worker_overload_protection: false,
+        ..RoutingSettings::default()
+    }
 }
 
 /// The stock catalog's word, as a case hands it to the settings' writer:
