@@ -62,6 +62,7 @@ use super::{
     policy::generations::Generations,
     principal::ReplicaIdentity,
     service::{names_successor, not_leader},
+    settings::Mismatch,
     workers::{watch_workers, worker_wire},
 };
 use crate::{
@@ -325,6 +326,7 @@ impl Replication {
         term: u64,
         standby: &ReplicaIdentity,
         mut inbound: Streaming<proto::ReplicaFrame>,
+        compare: impl FnOnce(&proto::ReplicaHello) -> Option<Mismatch>,
     ) -> Result<Batches, Status> {
         self.serves(term)?;
         let hello = match inbound.message().await?.map(|first| first.frame) {
@@ -347,6 +349,7 @@ impl Replication {
         // wakes the stream.
         let woken = Box::pin(self.wakes.seen().next());
         Ok(Batches {
+            mismatch: compare(&hello),
             feed,
             inbound,
             clock: Box::pin(tokio::time::sleep(BEAT)),
@@ -1367,6 +1370,7 @@ fn fitting(
 /// store a part each, then the log from the cut's place, so no gap stands
 /// between a snapshot and what follows it ([`Feed::look`]).
 pub(crate) struct Batches {
+    mismatch: Option<Mismatch>,
     feed: Feed,
     inbound: Streaming<proto::ReplicaFrame>,
     clock: Pin<Box<Sleep>>,
@@ -1380,9 +1384,14 @@ pub(crate) struct Batches {
 type Item = Result<proto::ReplicationBatch, Status>;
 
 impl Batches {
+    fn finish(&mut self) {
+        self.closed = true;
+        self.mismatch = None;
+    }
+
     /// `status` now, and nothing after it.
     fn close(&mut self, status: Status) -> Poll<Option<Item>> {
-        self.closed = true;
+        self.finish();
         Poll::Ready(Some(Err(status)))
     }
 }
@@ -1418,7 +1427,7 @@ impl Stream for Batches {
                 Poll::Ready(Some(Err(status))) => return this.close(status),
                 // The standby closed its half.
                 Poll::Ready(None) => {
-                    this.closed = true;
+                    this.finish();
                     return Poll::Ready(None);
                 }
                 Poll::Pending => break,

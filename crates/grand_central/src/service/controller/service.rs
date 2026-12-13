@@ -66,6 +66,7 @@ use super::{
     gateways::{Gateways, Presence, Refused, SessionPlace},
     hello_pages::{self, Asserted, KeysRead, Pages, Pinned},
     lifecycle::{self, OwnFailed},
+    metrics::Metrics,
     policy::generations::{
         Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
     },
@@ -79,6 +80,7 @@ use super::{
         Batches, Replication, Wakes,
     },
     session,
+    settings::{Mismatch, Mismatches},
     snapshot::{self, SnapshotQuery},
     wire,
     workers::{
@@ -100,6 +102,7 @@ use crate::{
             self,
             grand_central_server::{GrandCentral, GrandCentralServer},
         },
+        protocol::{settings_digest, spec_once_applied, SpecState},
         replication::{Log, NotLeading},
     },
     stages::registry::StageRegistry,
@@ -201,6 +204,8 @@ impl<S: NamedService> NamedService for ByCall<S> {
 /// What every listener's instance of the service reads. A step that serves
 /// a call adds its state here.
 pub(crate) struct Shared {
+    mismatches: Mismatches,
+    replica_flags: Vec<u8>,
     /// This controller's id.
     pub(crate) controller_id: String,
     /// Who leads: the controller's one fence, the identity it elects under,
@@ -377,6 +382,8 @@ impl Shared {
             lag,
         });
         Ok(Self {
+            mismatches: Mismatches::default(),
+            replica_flags: Vec::new(),
             lead,
             controller_id,
             generations: Arc::clone(&generations),
@@ -421,13 +428,54 @@ impl Shared {
         })
     }
 
-    /// This state where the load monitor polls every `every`: a regime
-    /// stream's frames leave no faster ([`Seats::polled_every`]). The bind
-    /// says it once, ahead of the first listener.
+    /// Regime streams send no faster than the load monitor polls.
     #[must_use]
-    pub(crate) fn polling(mut self, every: Duration) -> Self {
+    pub(super) fn configured(mut self, every: Duration, replica_flags: Vec<u8>) -> Self {
         self.regimes.polled_every(every);
+        self.replica_flags = replica_flags;
         self
+    }
+
+    pub(super) fn metrics(&self) -> Metrics {
+        Metrics::observing(self.mismatches.clone())
+    }
+
+    pub(super) fn compare_gateway(&self, hello: &proto::Hello) -> (u64, Option<Mismatch>) {
+        let (generation, spec) = self.generations.standing();
+        let breaker = self.objects.breaker_settings();
+        // A gateway that accepted no push may still run this controller's spec: one that refused
+        // a push keeps its own, and the controller may have come back to it.
+        let running = settings_digest(SpecState::Running(spec), &breaker, &[]);
+        let digest = if hello.generation == 0 && hello.settings_digest != running {
+            settings_digest(SpecState::Unapplied, &breaker, &[])
+        } else {
+            running
+        };
+        let mismatch = self.mismatches.compare(
+            "gateway",
+            &hello.gateway_id,
+            &hello.settings_digest,
+            &digest,
+        );
+        (generation, mismatch)
+    }
+
+    /// The digest of a standby that has applied its leader's log up to `applied_seq`.
+    pub(super) fn replica_digest(&self, applied_seq: u64) -> Vec<u8> {
+        settings_digest(
+            spec_once_applied(applied_seq, self.generations.applied_or_file_digest()),
+            &self.objects.breaker_settings(),
+            &self.replica_flags,
+        )
+    }
+
+    pub(super) fn compare_replica(&self, hello: &proto::ReplicaHello) -> Option<Mismatch> {
+        self.mismatches.compare(
+            "replica",
+            &hello.replica_id,
+            &hello.settings_digest,
+            &self.replica_digest(hello.last_applied_seq),
+        )
     }
 
     /// Starts the election thread over `elector` for this state: the term
@@ -1921,7 +1969,13 @@ impl GrandCentral for Service {
         let term = self.leading(Instant::now())?;
         self.shared
             .replication
-            .replicate(&self.shared.floors, term, &standby, request.into_inner())
+            .replicate(
+                &self.shared.floors,
+                term,
+                &standby,
+                request.into_inner(),
+                |hello| self.shared.compare_replica(hello),
+            )
             .await
             .map(Response::new)
     }

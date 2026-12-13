@@ -71,9 +71,7 @@ impl Peer {
 
     /// A peer whose welcome chose the protocol version `protocol`.
     pub(crate) fn speaking(window: u32, protocol: u32) -> Self {
-        let link = Link {
-            shared: Shared::new(),
-        };
+        let link = Link::idle();
         let told = Welcome {
             protocol,
             ..welcome(window, Duration::ZERO)
@@ -83,9 +81,7 @@ impl Peer {
 
     /// A peer whose welcome tells a grace period.
     pub(crate) fn patient(window: u32) -> Self {
-        let link = Link {
-            shared: Shared::new(),
-        };
+        let link = Link::idle();
         Self::session(link, Endpoint::from_static(NOWHERE), welcome(window, GRACE))
     }
 
@@ -93,9 +89,7 @@ impl Peer {
     /// welcome nor a frame it sends by [`Self::plain`] states a count at
     /// all.
     pub(crate) fn older(window: u32) -> Self {
-        let link = Link {
-            shared: Shared::new(),
-        };
+        let link = Link::idle();
         let told = welcome(window, GRACE);
         let offered = told.protocol;
         Self::stating(link, Endpoint::from_static(NOWHERE), told, offered, None)
@@ -107,9 +101,7 @@ impl Peer {
     }
 
     fn over(window: u32, endpoint: Endpoint) -> Self {
-        let link = Link {
-            shared: Shared::new(),
-        };
+        let link = Link::idle();
         Self::session(link, endpoint, welcome(window, Duration::ZERO))
     }
 
@@ -1542,6 +1534,20 @@ async fn stated(peer: &mut Peer) -> u64 {
         _ => None,
     }
     .expect("the first frame is a hello")
+}
+
+#[tokio::test]
+async fn a_link_with_only_an_acknowledged_generation_does_not_guess_the_settings() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    peer.link.spec_ack(7, Ok(()));
+    drop(peer.redial(1));
+    let first = within(peer.reports.next()).await.expect("the next hello");
+    let Some(gateway_frame::Frame::Hello(hello)) = first.frame else {
+        panic!("the first frame must be a hello");
+    };
+    assert_eq!(hello.generation, 7);
+    assert!(hello.settings_digest.is_empty());
 }
 
 const BREAKER: gateway_veto::Kind = gateway_veto::Kind::Breaker;
