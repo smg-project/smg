@@ -2879,6 +2879,25 @@ fn test_validate_grpc_with_model_path() {
     assert_eq!(config.worker_key_for("grpc://worker:50051"), None);
 }
 
+/// The gateway's own key guards its routes. A `grpcs://` worker is handed
+/// none, as a `grpc://` one is: the worker channel sends no key under TLS
+/// either, and a keyed gRPC worker is refused.
+#[test]
+fn test_the_gateways_key_goes_to_no_grpcs_worker() {
+    let mut config = RouterConfig::new(
+        RoutingMode::Regular {
+            worker_urls: vec!["grpcs://worker:50051".to_string()],
+        },
+        PolicyConfig::Random,
+    );
+    config.api_key = Some("gateway-key".to_string());
+    assert_eq!(config.worker_key_for("grpcs://worker:50051"), None);
+    assert_eq!(
+        config.worker_key_for("https://worker:50051"),
+        Some("gateway-key".to_string())
+    );
+}
+
 /// A gRPC worker over TLS passes the start-up validation of a
 /// configuration that holds every part of its dial, and of no other.
 #[test]

@@ -123,9 +123,11 @@ impl DecodingLabels {
     }
 }
 
-/// Why a keyed gRPC worker is refused.
+/// Why a keyed gRPC worker is refused. The worker channel sends no key on a
+/// gRPC call: over `grpc://` a key would cross in plain text, and over
+/// `grpcs://` the channel is authenticated and still sends none.
 pub const KEYED_GRPC_NEEDS_TLS: &str =
-    "a gRPC worker with an API key requires authenticated TLS. The worker channel supports only plaintext.";
+    "a gRPC worker with an API key requires authenticated TLS. The worker channel sends no API key, over grpc:// or grpcs://.";
 
 /// A gRPC dial can use an HTTP URI. Check both the address and the worker's transport.
 pub fn check_worker_key(

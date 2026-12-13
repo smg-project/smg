@@ -649,6 +649,23 @@ mod tests {
     /// The builder without a default connector, as this module has it.
     type BasicWorkerBuilder = super::BasicWorkerBuilder;
 
+    /// A key is refused at a `grpcs://` worker as at a `grpc://` one, and
+    /// the reason is the key the channel does not send: it does not tell
+    /// the owner of a worker dialled under TLS that the channel is plain.
+    #[test]
+    fn a_keyed_grpcs_worker_is_refused_for_the_key_the_channel_does_not_send() {
+        use crate::identity::metadata::check_worker_key;
+
+        for url in ["grpc://worker:50051", "grpcs://worker:50051"] {
+            let reason = check_worker_key(url, None, true).expect_err("a keyed gRPC worker");
+            assert!(reason.contains("authenticated TLS"), "{url}: {reason}");
+            assert!(reason.contains("sends no API key"), "{url}: {reason}");
+            assert!(!reason.contains("only plaintext"), "{url}: {reason}");
+        }
+        check_worker_key("grpcs://worker:50051", Some(ConnectionMode::Grpc), false)
+            .expect("a grpcs:// worker without a key");
+    }
+
     #[tokio::test]
     async fn a_keyed_grpc_worker_cannot_reuse_an_unverified_connection() {
         use crate::test_support::{CountingConnector, NoEngine};

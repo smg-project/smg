@@ -336,7 +336,7 @@ The stock image holds neither command, so the provider cannot start there: run i
   With a key, a bare address is probed over gRPC first, without the key, and refused if gRPC answers.
   Use an explicit `https://` URL to protect the key in transit.
 
-- The controller and gateway refuse gRPC workers with an API key because the worker channel lacks authenticated TLS.
+- The controller and gateway refuse gRPC workers with an API key because the worker channel sends no API key, over `grpc://` or `grpcs://`.
   Workers registered through `RegisterWorker` receive no key.
 
 - The key stays in the process.

@@ -71,8 +71,8 @@ struct HttpProbe {
 }
 
 /// The refusal of a keyed address that names no transport and has a query or a fragment.
-/// It names only the schemes a keyed worker can register under: a keyed `grpc://` address is
-/// refused, and so is every `grpcs://` one.
+/// It names only the schemes a keyed worker can register under: a keyed `grpc://` or `grpcs://`
+/// address is refused.
 const KEYED_ADDRESS_NEEDS_TRANSPORT: &str = "an address with an API key and a query \
      or fragment must name its transport (http:// or https://); a gRPC worker registers \
      without an API key.";
