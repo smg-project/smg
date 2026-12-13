@@ -5,9 +5,11 @@ package: the library, a binary, a test program, a bench or an example, as the
 manifest names it or as cargo finds it by itself where the manifest leaves that
 on (see `roots_of`). A file that no target loads is built by nobody, and its
 cases run nowhere. A `mod` line or an `include!` loads its file whatever cfg
-it stands under, so a test file that a cfg switches off is beyond this check's
-reach. A file under `tests/unit` of a package that the unit rule binds is
-that rule's alone.
+it stands under, and a `mod` line each file that a `cfg_attr` names by a path,
+so a test file that a cfg switches off is beyond this check's reach. No macro
+is expanded: a line that only an expansion writes is not read, and a line in a
+macro's input is, unless `macro_rules!` or `stringify!` quotes it. A file under
+`tests/unit` of a package that the unit rule binds is that rule's alone.
 
 The unit rule binds a package that holds a `tests/unit` folder and a `src`
 folder, and no other package. In such a package:
@@ -44,7 +46,8 @@ file: where nothing under `src` waits to move, the file itself is a fault.
 
 Usage: check_unit_test_layout.py [ROOT]. ROOT is the repository's folder, by
 default the one that holds this script's folder. Each fault is one line on
-standard output, and the exit code is 1 where there is one.
+standard output, and the exit code is 1 where there is one, or where a manifest
+does not parse.
 """
 
 import posixpath
@@ -69,11 +72,18 @@ SKIPPED = {"target", "node_modules", "__pycache__"}
 IDENT = r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*"
 MOD = re.compile(r"(?:\bpub(?:\s*\([^()]*\))?\s+)?\bmod\s+(?P<name>" + IDENT + r")\s*(?P<end>[;{])")
 CASE = re.compile(r"#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*test\s*[(\]]")
-MACRO = re.compile(r"\bmacro_rules\s*!\s*" + IDENT + r"\s*[({\[]")
+# A macro whose input the compiler does not read as code where it stands: the
+# rules of a `macro_rules!`, and what `stringify!` turns into a string.
+QUOTING = re.compile(r"\b(?:macro_rules\s*!\s*" + IDENT + r"|stringify\s*!)\s*[({\[]")
 # Each ends where its string literal begins: `string_at` reads the literal.
 PATH_ATTRIBUTE = re.compile(r'#\[\s*path\s*=\s*(?=r#*"|")')
+# A path wherever an attribute holds one: a `cfg_attr` gives it under its cfg.
+ANY_PATH = re.compile(r'\bpath\s*=\s*(?=r#*"|")')
 # No leading `\b`, so a search scans for the word fast; `Source` checks where it starts.
-INCLUDE = re.compile(r'include\s*!\s*\(\s*(?=r#*"|")')
+INCLUDE = re.compile(r'include\s*!\s*[({\[]\s*(?=r#*"|")')
+# The word of a `mod` line or an `include!`, as a text holds it even where a
+# comment parts the line: a text without one is not taken apart.
+LOADING_WORD = re.compile(r"(?:mod|include)(?![A-Za-z0-9_])")
 # Each kind of target a manifest lists in an array: the folder where cargo finds
 # such targets by itself, and the manifest key that turns that off.
 DISCOVERED = {
@@ -231,19 +241,35 @@ def raw(name):
     return name[2:] if name.startswith("r#") else name
 
 
+def quoted(code):
+    """The span of each `QUOTING` macro's input in `code`. A `mod` line, an
+    `include!` or a case inside one is not one."""
+    return [(found.start(), closing(code, found.end() - 1)) for found in QUOTING.finditer(code)]
+
+
 def path_of(attributes):
     """The string of the path attribute among `attributes`, or None."""
     for attribute in attributes:
-        found = PATH_ATTRIBUTE.search(attribute)
+        found = PATH_ATTRIBUTE.search(blanked(attribute))
         if found:
             return string_at(attribute, found.end())
     return None
 
 
+def paths_of(attributes):
+    """Each path the attributes may give their module, whatever cfg a `cfg_attr`
+    holds it under, and whether a path attribute gives one under every cfg."""
+    paths = []
+    for attribute in attributes:
+        for found in ANY_PATH.finditer(blanked(attribute)):
+            paths.append(string_at(attribute, found.end()))
+    return [path for path in paths if path is not None], path_of(attributes) is not None
+
+
 class Source:
     """One Rust file as the check reads it: its `mod` lines, each with the
-    inline modules it stands in, its `include!` lines, and the bodies of its
-    macro rules."""
+    inline modules it stands in, its `include!` lines, and the macro inputs
+    that are not code (see `quoted`)."""
 
     def __init__(self, text):
         self.text = text
@@ -256,15 +282,9 @@ class Source:
         # The path of each `include!` of a literal path.
         self.includes = []
         self.blank = None
-        includes = "include" in text and INCLUDE.search(text)
-        if not MOD.search(text) and not includes:
-            # No `mod` line and no `include!`, in code or in a comment: the
-            # text is not taken apart for one.
+        if not LOADING_WORD.search(text):
             return
-        self.macros = [
-            (found.start(), closing(self.code, found.end() - 1))
-            for found in MACRO.finditer(self.code)
-        ]
+        self.macros = quoted(self.code)
         lines = [found for found in MOD.finditer(self.code) if not self.in_macro(found.start())]
         self.inline = [
             (
@@ -283,7 +303,7 @@ class Source:
             self.mods.append(
                 (at, raw(name), found.group("end") == "{", [raw(inner) for inner in chain])
             )
-        for found in INCLUDE.finditer(self.code) if includes else ():
+        for found in INCLUDE.finditer(self.code):
             path = string_at(self.text, found.end())
             start = found.start()
             whole = start == 0 or not (text[start - 1].isalnum() or text[start - 1] == "_")
@@ -299,13 +319,10 @@ class Source:
 
     def cases(self):
         """Where each case of the file begins: an attribute whose path ends in
-        `test`, outside the rules of a macro."""
+        `test`, outside the macro inputs that are not code."""
         if not CASE.search(self.text):
             return []
-        macros = [
-            (found.start(), closing(self.code, found.end() - 1))
-            for found in MACRO.finditer(self.code)
-        ]
+        macros = quoted(self.code)
         return [
             found.start()
             for found in CASE.finditer(self.code)
@@ -313,21 +330,26 @@ class Source:
         ]
 
     def children(self, at, own, folder):
-        """The folder where a child of the `mod` line at `at` stands: `own`, the
-        folder of the file's first-level children, and each inline module the
-        line stands in adds its name. An inline module's path attribute names
-        that folder itself, from `folder` (the file's own) at the first level."""
-        place = None
+        """Each folder where a child of the `mod` line at `at` may stand: `own`,
+        the folder of the file's first-level children, and each inline module
+        the line stands in adds its name. An inline module's path names that
+        folder itself, from `folder` (the file's own) at the first level; see
+        `paths_of` for the paths it may have."""
+        # Each folder so far: where a path counts from, and where a name is added.
+        places = [(folder, own)]
         for head, start, end, name in self.inline:
             if not start < at < end:
                 continue
-            path = path_of(self.attributes(head)[0])
-            if path is not None:
-                base = folder if place is None else place
-                place = posixpath.normpath(posixpath.join(base, path))
-            else:
-                place = posixpath.join(own if place is None else place, raw(name))
-        return own if place is None else place
+            paths, always = paths_of(self.attributes(head)[0])
+            inner = [
+                posixpath.normpath(posixpath.join(base, path))
+                for base, _ in places
+                for path in paths
+            ]
+            if not always:
+                inner += [posixpath.join(parent, raw(name)) for _, parent in places]
+            places = [(place, place) for place in inner]
+        return [parent for _, parent in places]
 
     def in_macro(self, at):
         return any(start <= at < end for start, end in self.macros)
@@ -371,7 +393,7 @@ def named_by_path(path):
     return path, posixpath.dirname(path)
 
 
-def loaded(package, roots, sources):
+def loaded(package, roots, sources, includes=True):
     """The files a set of roots loads, each by its path from the package's
     folder: the roots, and each file a `mod name;` line of a loaded file names.
 
@@ -385,17 +407,21 @@ def loaded(package, roots, sources):
     stand.
 
     An `include!` of a literal path reads the file from the folder of the file
-    that holds it. A line loads its file whatever cfg it stands under. A file
-    reached in two ways looks for its children in each of their folders."""
+    that holds it; without `includes` the walk passes it by. A line loads its
+    file whatever cfg it stands under, and each file a path under a `cfg_attr`
+    names. A file reached in two ways looks for its children in each of their
+    folders."""
     named = set()
     # Each file with the folder of its children, as it was reached.
     reached = set()
     queue = [named_by_path(root) for root in roots]
+    home = package.as_posix()
     while queue:
         file, children = queue.pop()
-        if (file, children) in reached or not file.endswith(".rs"):
-            continue
-        if not (package / file).is_file():
+        # A path that leaves the package's folder and comes back is a path in it.
+        file = posixpath.relpath(posixpath.join(home, file), home)
+        children = posixpath.relpath(posixpath.join(home, children), home)
+        if (file, children) in reached or not (package / file).is_file():
             continue
         reached.add((file, children))
         named.add(file)
@@ -406,17 +432,31 @@ def loaded(package, roots, sources):
         for at, name, body, chain in source.mods:
             if body:
                 continue
-            place = source.children(at, children, folder)
-            path = path_of(source.attributes(at)[0])
-            if path is not None:
-                queue.append(named_by_path(posixpath.join(place if chain else folder, path)))
-                continue
-            own = posixpath.join(place, name)
-            queue.append((own + ".rs", own))
-            queue.append((posixpath.join(own, "mod.rs"), own))
-        for path in source.includes:
+            paths, always = paths_of(source.attributes(at)[0])
+            for place in source.children(at, children, folder):
+                for path in paths:
+                    queue.append(named_by_path(posixpath.join(place if chain else folder, path)))
+                if not always:
+                    own = posixpath.join(place, name)
+                    queue.append((own + ".rs", own))
+                    queue.append((posixpath.join(own, "mod.rs"), own))
+        for path in source.includes if includes else ():
             queue.append(named_by_path(posixpath.join(folder, path)))
     return named
+
+
+def manifest_of(folder):
+    """The manifest in `folder`, its package's table under `package` whichever
+    name it bears (`[project]` is the older one). A manifest that the check
+    cannot parse stops it, so no package goes unread."""
+    path = folder / "Cargo.toml"
+    try:
+        manifest = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
+        raise SystemExit(f"{path}: the check cannot parse this manifest: {error}") from error
+    if "package" not in manifest and "project" in manifest:
+        manifest["package"] = manifest["project"]
+    return manifest
 
 
 def edition_of(package, settings):
@@ -426,7 +466,7 @@ def edition_of(package, settings):
         return edition
     for folder in [package, *package.parents]:
         if (folder / "Cargo.toml").is_file():
-            workspace = tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8"))
+            workspace = manifest_of(folder)
             if "workspace" in workspace:
                 return workspace["workspace"].get("package", {}).get("edition", "2015")
     return "2015"
@@ -485,10 +525,8 @@ def roots_of(package):
     - The build script stands at `package.build`, or at `build.rs` where the
       key is true, or where it is not set and that file stands.
     """
-    manifest = tomllib.loads((package / "Cargo.toml").read_text(encoding="utf-8"))
-    settings = manifest.get("package", manifest.get("project"))
-    if settings is None:
-        return [], [], []
+    manifest = manifest_of(package)
+    settings = manifest["package"]
     after_2015 = edition_of(package, settings) != "2015"
     home = package.as_posix()
 
@@ -556,8 +594,8 @@ def check_package(package, label, sources, moving=False):
     no fault.
     """
     faults = []
-    product, programs, _ = roots_of(package)
-    compiled = loaded(package, product, sources)
+    product, programs, others = roots_of(package)
+    compiled = loaded(package, product + programs + others, sources)
     shared = None
     pointers = []
     for path in sorted((package / "src").rglob("*.rs")):
@@ -642,7 +680,8 @@ def check_package(package, label, sources, moving=False):
                 f"{label}/{rel}:{source.line(cases[0])}: {count} under src: "
                 f"a case stands in its module's file under {UNIT}"
             )
-    named = loaded(package, pointers, sources)
+    # The rule names a file by a pointer or a `mod` line; an `include!` names none.
+    named = loaded(package, pointers, sources, includes=False)
     for path in sorted((package / UNIT).rglob("*.rs")):
         if not path.is_file():
             continue
@@ -664,7 +703,7 @@ def check_test_files(package, label, sources, bound):
     if not (package / "tests").is_dir():
         return []
     built = loaded(package, [root for roots in roots_of(package) for root in roots], sources)
-    nested = [manifest.parent for manifest in (package / "tests").rglob("Cargo.toml")]
+    nested = packages(package / "tests")
     faults = []
     for path in sorted((package / "tests").rglob("*.rs")):
         rel = path.relative_to(package).as_posix()
@@ -679,12 +718,14 @@ def check_test_files(package, label, sources, bound):
 
 
 def packages(root):
-    """Each folder under `root` that holds a manifest, in the order of the paths."""
+    """Each folder under `root` whose manifest declares a package, in the order
+    of the paths. Any other manifest makes no package: its folder's files are
+    those of the package around it, or no package's."""
     found = []
     pending = [root]
     while pending:
         folder = pending.pop()
-        if (folder / "Cargo.toml").is_file():
+        if (folder / "Cargo.toml").is_file() and "package" in manifest_of(folder):
             found.append(folder)
         for child in folder.iterdir():
             if child.name in SKIPPED or child.name.startswith("."):

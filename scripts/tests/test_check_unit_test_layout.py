@@ -317,6 +317,18 @@ def test_a_source_file_that_no_module_names_compiles_no_pointer(tmp_path):
     assert found[1].startswith("tests/unit/view/tests.rs: no pointer under src"), found
 
 
+@pytest.mark.parametrize("kind", ["test", "bench", "example"])
+def test_a_pointer_compiles_where_any_target_loads_its_source_file(tmp_path, kind):
+    files = {
+        "Cargo.toml": f'[package]\nname = "pkg"\n\n[[{kind}]]\nname = "suite"\n'
+        'path = "src/suite.rs"\n',
+        "src/lib.rs": "",
+        "src/suite.rs": pointer("../tests/unit/suite/tests.rs"),
+        "tests/unit/suite/tests.rs": "",
+    }
+    assert faults(tmp_path, files) == []
+
+
 def test_the_walk_follows_a_child_to_the_place_where_the_compiler_looks(tmp_path):
     files = {
         "src/lib.rs": "mod kept;\nmod pointed;\n",
@@ -372,11 +384,12 @@ def test_a_comment_and_a_string_are_not_read_as_code(tmp_path):
     assert faults(tmp_path, files) == [f"tests/unit/view/ghost.rs: {UNNAMED}"]
 
 
-def test_a_case_in_the_rules_of_a_macro_is_no_case_under_src(tmp_path):
+def test_a_case_that_a_macro_quotes_is_no_case_under_src(tmp_path):
     files = dict(VIEW)
     files["src/lib.rs"] = (
         "mod view;\n#[macro_export]\nmacro_rules! cases {\n    ($name:ident) => {\n"
         "        #[test]\n        fn $name() {}\n    };\n}\n"
+        "pub const TEXT: &str = stringify!(\n    #[test]\n    fn quoted() {}\n);\n"
     )
     assert faults(tmp_path, files) == []
 
@@ -394,6 +407,13 @@ def test_a_pointer_outside_the_unit_folder_needs_a_test_program_that_loads_its_f
     ]
     files["tests/parity.rs"] = "mod common;\n"
     assert faults(tmp_path / "shared", files) == []
+
+
+def test_an_include_names_no_file_under_the_unit_folder(tmp_path):
+    files = dict(VIEW)
+    files["tests/unit/view/tests.rs"] = 'include!("other.rs");\n'
+    files["tests/unit/view/other.rs"] = "#[test]\nfn holds() {}\n"
+    assert faults(tmp_path, files) == [f"tests/unit/view/other.rs: {UNNAMED}"]
 
 
 def test_a_main_file_under_the_unit_folder_is_a_test_program_of_its_own(tmp_path):
@@ -533,6 +553,107 @@ LOADS = [
         [],
         id="a raw or escaped string literal",
     ),
+    pytest.param(
+        {
+            # Each program holds that line alone, so no other line has the file read.
+            "tests/one/main.rs": 'include!(/* shared */ "cases.rs");\n',
+            "tests/one/cases.rs": "",
+            "tests/two/main.rs": 'include /* shared */ ! ("parted.rs");\n',
+            "tests/two/parted.rs": "",
+            "tests/three/main.rs": "mod /* shared */ kept;\n",
+            "tests/three/kept.rs": "",
+            "tests/four/main.rs": '#[path = /* shared */ "shared.rs"]\nmod cases;\n',
+            "tests/four/shared.rs": "",
+            "tests/four/cases.rs": "",
+        },
+        ["tests/four/cases.rs"],
+        id="a comment between the parts of a line",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": 'include! { "braced.rs" }\ninclude!["bracketed.rs"];\n',
+            "tests/suite/braced.rs": "",
+            "tests/suite/bracketed.rs": "",
+        },
+        [],
+        id="an include in a brace or a square bracket",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": 'const A: &str = stringify!(include!("dead.rs"));\n'
+            "const B: &str = core::stringify! { mod gone; };\n"
+            'macro_rules! later {\n    () => {\n        mod made;\n        include!("drawn.rs");\n'
+            "    };\n}\n",
+            "tests/suite/dead.rs": "",
+            "tests/suite/gone.rs": "",
+            "tests/suite/made.rs": "",
+            "tests/suite/drawn.rs": "",
+        },
+        [
+            "tests/suite/dead.rs",
+            "tests/suite/drawn.rs",
+            "tests/suite/gone.rs",
+            "tests/suite/made.rs",
+        ],
+        id="a line that stringify or the rules of a macro quote",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": "macro_rules! each {\n"
+            "    ($($item:item)*) => { $($item)* };\n}\n"
+            'each! {\n    mod kept;\n    include!("also.rs");\n}\n',
+            "tests/suite/kept.rs": "",
+            "tests/suite/also.rs": "",
+        },
+        [],
+        id="a line in the input of any other macro",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": 'include!("shared.inc");\n#[path = "part.in"]\nmod part;\n',
+            "tests/suite/shared.inc": "mod deep;\n",
+            "tests/suite/deep.rs": "",
+            "tests/suite/part.in": "mod below;\n",
+            "tests/suite/below.rs": "",
+        },
+        [],
+        id="a file read by its path whatever its name",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": '#[cfg_attr(unix, path = "unix.rs")]\n'
+            '#[cfg_attr(windows, path = "windows.rs")]\nmod platform;\n'
+            '#[cfg_attr(unix, path = "sys")]\nmod inline {\n    mod deep;\n}\n',
+            "tests/suite/unix.rs": "",
+            "tests/suite/windows.rs": "",
+            "tests/suite/platform.rs": "",
+            "tests/suite/sys/deep.rs": "",
+            "tests/suite/inline/deep.rs": "",
+        },
+        [],
+        id="each path a cfg_attr gives, and the name where none holds",
+    ),
+    pytest.param(
+        {
+            "tests/suite/main.rs": '#[cfg_attr(unix, path = "unix.rs")]\n#[path = "other.rs"]\n'
+            "mod platform;\n",
+            "tests/suite/unix.rs": "",
+            "tests/suite/other.rs": "",
+            "tests/suite/platform.rs": "",
+        },
+        ["tests/suite/platform.rs"],
+        id="a path attribute beside a cfg_attr leaves the module's own name unread",
+    ),
+    pytest.param(
+        {
+            "Cargo.toml": '[package]\nname = "pkg"\n\n[[test]]\nname = "runner"\n'
+            'path = "../runner.rs"\n',
+            "../runner.rs": '#[path = "pkg/tests/shared/cases.rs"]\nmod cases;\n',
+            "tests/shared/cases.rs": "",
+        },
+        [],
+        id="a path that leaves the package and comes back",
+    ),
 ]
 
 # Each string literal as written, and its value as the compiler reads it.
@@ -560,12 +681,41 @@ def test_a_file_is_loaded_where_the_compiler_reads_it_from_a_root(tmp_path, file
     assert faults(tmp_path, files) == [f"{path}: {UNBUILT}" for path in unbuilt]
 
 
-def test_a_package_nested_under_tests_holds_its_own_files(tmp_path):
+# A manifest under `tests`, and whether it makes its folder a package of its own.
+NESTED = [
+    pytest.param('[package]\nname = "inner"\n', True, id="a package"),
+    pytest.param('[project]\nname = "inner"\n', True, id="a package by the older name"),
+    pytest.param("[workspace]\nmembers = []\n", False, id="a workspace alone"),
+]
+
+
+@pytest.mark.parametrize(("manifest", "package"), NESTED)
+def test_only_a_package_nested_under_tests_holds_its_own_files(tmp_path, manifest, package):
+    inner = "tests/fixtures/inner"
     files = {
-        "tests/fixtures/inner/Cargo.toml": '[package]\nname = "inner"\n',
-        "tests/fixtures/inner/src/lib.rs": "",
-        "tests/fixtures/inner/tests/lost.rs": "",
+        f"{inner}/Cargo.toml": manifest,
+        f"{inner}/beside.rs": "",
+        f"{inner}/tests/program.rs": "",
     }
+    # Without a package nothing builds either file, and each is a fault once.
+    unbuilt = [] if package else ["beside.rs", "tests/program.rs"]
+    assert faults(tmp_path, files) == [f"{inner}/{path}: {UNBUILT}" for path in unbuilt]
+
+
+def test_a_manifest_that_does_not_parse_stops_the_check_with_its_path(tmp_path):
+    files = {"tests/fixtures/inner/Cargo.toml": "[package\n"}
+    with pytest.raises(SystemExit, match="inner/Cargo.toml: the check cannot parse"):
+        faults(tmp_path, files)
+
+
+def test_a_manifest_that_declares_no_package_makes_no_package(tmp_path):
+    files = {
+        "Cargo.toml": '[workspace]\nmembers = ["member"]\n',
+        "member/Cargo.toml": '[package]\nname = "member"\n\n[[test]]\nname = "shared"\n'
+        'path = "../tests/shared.rs"\n',
+        "tests/shared.rs": "",
+    }
+    # A workspace's manifest declares no package, so its `tests` folder is no package's.
     assert faults(tmp_path, files) == []
 
 
@@ -936,8 +1086,7 @@ def test_the_check_finds_the_targets_cargo_does_in_every_package_of_the_tree(tmp
             if found is None:
                 copy = standing_alone(package, tmp_path / label)
                 found = {folder: targets_by_cargo(copy)[os.path.realpath(copy)]}
-            # A manifest without a package, such as a workspace's, holds no target.
-            read.update({folder: [], **found})
+            read.update(found)
         ours[label] = targets(package)
         theirs[label] = read[folder]
     assert ours == theirs
