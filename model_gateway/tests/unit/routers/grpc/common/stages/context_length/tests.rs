@@ -199,9 +199,13 @@ fn embedding() -> RequestType {
 /// boundary with the existing post-selection checks.
 #[test]
 fn context_requirements_preserve_budget_and_scoring_boundaries() {
+    let mut demands = Demands::default();
     for budget in [None, Some(0), Some(16)] {
         let request = chat("ordinary-model", budget);
         let requirement = ContextRequirements::new(&input(16), &request);
+        requirement.require_windows(&mut demands);
+        assert_eq!(demands.input_window, 16);
+        assert_eq!(demands.output_window, budget.unwrap_or(0));
         assert!(requirement.enforce(16, MODEL).is_ok());
     }
     let request = chat("ordinary-model", Some(17));
@@ -212,12 +216,17 @@ fn context_requirements_preserve_budget_and_scoring_boundaries() {
         output_tokens: Some(u32::MAX),
     };
     assert_rejected(requirement.enforce(u32::MAX, MODEL));
+    requirement.require_windows(&mut demands);
+    assert_eq!(demands.input_window, u32::MAX);
     let requirement = ContextRequirements {
         input_tokens: 16,
         scoring_position: true,
         output_tokens: None,
     };
     assert_rejected(requirement.enforce(16, MODEL));
+    requirement.require_windows(&mut demands);
+    assert_eq!(demands.input_window, 17);
+    assert_eq!(demands.output_window, 0);
     assert!(requirement.enforce(17, MODEL).is_ok());
 }
 

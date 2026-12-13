@@ -548,7 +548,7 @@ fn a_word_takes_sixteen_bytes() {
 /// refunds and a full bucket.
 #[test]
 fn a_counter_settles_by_the_gateway_limiters_rule() {
-    let budget = Budget::of([None, Some(600), None, None, None], 1.0);
+    let budget = Budget::of([None, Some(600), None, None, None, None], 1.0);
     let tokens = budget.0[1].whole.get();
     let left = |counter: &Counter<PLAIN>| tokens - counter.spent[1];
     let mut counter = Counter::default();

@@ -31,7 +31,7 @@
 use serde::Deserialize;
 use serde_json::json;
 use smg_grand_central::{
-    document::{FilterSpec, Needs, PickSpec, PolicySpec, ScoreSpec},
+    document::{FilterSpec, Needs, PickSpec, PolicySpec, ProfileSpec, ScoreSpec, ScoreStage},
     engine::{
         Candidate, Constraints, Filter, Picker, RequestFacts, Scorer, Targets, TieBand, WorkerId,
         MAX_TARGETS,
@@ -310,10 +310,18 @@ pub(super) fn catalog() -> StageRegistry {
     stages
 }
 
+/// A host scorer or picker means the ring no longer decides the pick alone.
+fn drop_session_exception(profile: &mut ProfileSpec) {
+    if let [ScoreSpec::Params(ScoreStage::ConsistentHash(ring))] = &mut profile.score[..] {
+        ring.session_key_keeps_overloaded_owner = None;
+    }
+}
+
 /// `document` with the scorer `name` added to each of its profiles, at
 /// weight one: it prefers the worker of id 89, as the page's entry does.
 pub(super) fn scorer(mut document: PolicySpec, name: &str) -> PolicySpec {
     for profile in document.profiles.values_mut() {
+        drop_session_exception(profile);
         profile.score.push(ScoreSpec::Added {
             name: name.to_owned(),
             written: json!({ "preferred": 89 }),
@@ -338,6 +346,7 @@ pub(super) fn filter(mut document: PolicySpec, name: &str) -> PolicySpec {
 /// it passes over no row, so it takes what `best` takes.
 pub(super) fn picker(mut document: PolicySpec, name: &str) -> PolicySpec {
     for profile in document.profiles.values_mut() {
+        drop_session_exception(profile);
         profile.pick = PickSpec::Added {
             name: name.to_owned(),
             written: json!({ "rows": 0 }),

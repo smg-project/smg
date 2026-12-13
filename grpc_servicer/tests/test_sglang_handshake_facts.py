@@ -5,6 +5,7 @@ either engine release."""
 
 from __future__ import annotations
 
+import json
 import sys
 import types
 from types import SimpleNamespace
@@ -198,6 +199,234 @@ def test_each_scheduler_reports_its_own_rank_on_either_release():
     unresolved = _scheduler(dp_size=8, enable_dp_attention=True)
     unresolved.ps = SimpleNamespace(dp_rank=5, attn_dp_rank=5)
     assert wire.scheduler_dp_rank(unresolved) == 5
+    # SGLang v0.5.23 with legacy `--dp-size N --enable-dp-attention`: raw
+    # ServerArgs keeps `attn_dp_size=1`, while ParallelContext publishes the
+    # resolved `attn_dp_size=8` and `attn_dp_rank=0..7` with `dp_rank=0`.
+    legacy_v0523 = _scheduler(dp_size=8, attn_dp_size=1, enable_dp_attention=True)
+    legacy_v0523.ps = SimpleNamespace(dp_rank=0, attn_dp_size=8, attn_dp_rank=6)
+    assert wire.scheduler_dp_rank(legacy_v0523) == 6
+
+
+def test_scheduler_dp_rank_uses_resolved_width_when_state_omits_attn_dp_size(monkeypatch):
+    """Two schedulers whose ParallelContext omits attn_dp_size and whose raw
+    width 1 resolves to 2 dial with distinct ranks (and engine identities)."""
+    monkeypatch.setattr(wire, "resolved_server_args", lambda args: getattr(args, "resolved", args))
+    ranks = []
+    for attn_rank in (0, 1):
+        sched = _scheduler(dp_size=1, attn_dp_size=1, enable_dp_attention=False)
+        sched.server_args.resolved = SimpleNamespace(
+            dp_size=1, attn_dp_size=2, enable_dp_attention=False
+        )
+        sched.ps = SimpleNamespace(dp_rank=0, attn_dp_rank=attn_rank)
+        ranks.append(wire.scheduler_dp_rank(sched))
+    assert ranks == [0, 1]
+    assert wire.engine_identity(ranks[0]) != wire.engine_identity(ranks[1])
+
+
+def test_scheduler_kv_events_config_resolves_rank_ports_and_node_ip(monkeypatch):
+    """Both v0.5.21 (before init_kv_events_publisher) and v0.5.23 (bound
+    `_local_pub_endpoint`) resolve wildcard TCP endpoints to the node's
+    reachable IP and rank-offset port for multi-node TCP discovery."""
+    monkeypatch.setenv("SGLANG_HOST_IP", "10.116.218.82")
+
+    # v0.5.21 path: no `kv_events_publisher` attribute yet at handshake time.
+    sched_v21 = _scheduler(
+        dp_size=16,
+        enable_dp_attention=True,
+        kv_events_config=(
+            '{"publisher":"zmq","endpoint":"tcp://*:5557",'
+            '"replay_endpoint":"tcp://*:5657","topic":"kv."}'
+        ),
+    )
+    sched_v21.ps = SimpleNamespace(dp_rank=9, attn_dp_size=16, attn_dp_rank=9)
+    cfg_v21 = wire.scheduler_kv_events_config(sched_v21, "tcp://10.116.218.18:20029")
+    assert cfg_v21 == {
+        "enable_kv_cache_events": True,
+        "publisher": "zmq",
+        "endpoint": "tcp://10.116.218.82:5566",
+        "replay_endpoint": "tcp://10.116.218.82:5666",
+        "buffer_steps": 10_000,
+        "hwm": 100_000,
+        "max_queue_size": 100_000,
+        "topic": "kv.",
+    }
+
+    # v0.5.23 path: publisher already bound with `_local_pub_endpoint`.
+    sched_v23 = _scheduler(
+        dp_size=1,
+        attn_dp_size=16,
+        enable_dp_attention=False,
+        kv_events_config='{"publisher":"zmq","endpoint":"tcp://*:5557"}',
+    )
+    sched_v23.ps = SimpleNamespace(dp_rank=0, attn_dp_size=16, attn_dp_rank=10)
+    sched_v23.kv_events_publisher = SimpleNamespace(
+        enable_kv_cache_events=True,
+        kv_event_publisher=SimpleNamespace(
+            _local_pub_endpoint="tcp://0.0.0.0:5567",
+            _local_replay_endpoint=None,
+        ),
+    )
+    cfg_v23 = wire.scheduler_kv_events_config(sched_v23, "tcp://10.116.218.18:20029")
+    assert cfg_v23 is not None
+    assert cfg_v23["endpoint"] == "tcp://10.116.218.82:5567"
+    assert cfg_v23["replay_endpoint"] is None
+
+    # Six-digit zero-padded KV endpoint normalizes cleanly and applies rank offset.
+    padded_kv = _scheduler(
+        dp_size=2,
+        enable_dp_attention=True,
+        kv_events_config='{"publisher":"zmq","endpoint":"tcp://*:005557"}',
+    )
+    padded_kv.ps = SimpleNamespace(dp_rank=1, attn_dp_size=2, attn_dp_rank=1)
+    cfg_padded = wire.scheduler_kv_events_config(padded_kv, "tcp://10.116.218.18:20029")
+    assert cfg_padded is not None
+    assert cfg_padded["endpoint"] == "tcp://10.116.218.82:5558"
+
+    # Connect-style concrete PUB endpoint without bind=True is omitted.
+    connect_only = _scheduler(
+        dp_size=16,
+        enable_dp_attention=True,
+        kv_events_config='{"publisher":"zmq","endpoint":"tcp://10.0.0.9:5557"}',
+    )
+    connect_only.ps = SimpleNamespace(dp_rank=0, attn_dp_size=16, attn_dp_rank=0)
+    assert wire.scheduler_kv_events_config(connect_only, "tcp://10.116.218.18:20029") is None
+
+    # Explicit bind=False or Pydantic falsy coercion ("false", 0, "f") is omitted on v0.5.23+,
+    # while v0.5.21 ignores `bind` so wildcard publishers still report their endpoint.
+    monkeypatch.setattr(wire, "kv_events_supports_bind", lambda: True)
+    for raw_bind in (False, "false", 0, 0.0, "f"):
+        bind_false = _scheduler(
+            dp_size=16,
+            enable_dp_attention=True,
+            kv_events_config=json.dumps(
+                {"publisher": "zmq", "endpoint": "tcp://*:5557", "bind": raw_bind}
+            ),
+        )
+        bind_false.ps = SimpleNamespace(dp_rank=0, attn_dp_size=16, attn_dp_rank=0)
+        assert wire.scheduler_kv_events_config(bind_false, "tcp://10.116.218.18:20029") is None
+    monkeypatch.setattr(wire, "kv_events_supports_bind", lambda: False)
+    legacy_bind_false = _scheduler(
+        dp_size=16,
+        enable_dp_attention=True,
+        kv_events_config='{"publisher":"zmq","endpoint":"tcp://*:5557","bind":false}',
+    )
+    legacy_bind_false.ps = SimpleNamespace(dp_rank=0, attn_dp_size=16, attn_dp_rank=0)
+    assert (
+        wire.scheduler_kv_events_config(legacy_bind_false, "tcp://10.116.218.18:20029") is not None
+    )
+
+    # Concrete endpoint with bind=True is omitted on v0.5.21 (lacks bind field),
+    # and reported when the installed release supports bind (v0.5.23+).
+    concrete_bind_true = _scheduler(
+        dp_size=16,
+        enable_dp_attention=True,
+        kv_events_config='{"publisher":"zmq","endpoint":"tcp://10.0.0.9:5557","bind":true}',
+    )
+    concrete_bind_true.ps = SimpleNamespace(dp_rank=0, attn_dp_size=16, attn_dp_rank=2)
+    monkeypatch.setattr(wire, "kv_events_supports_bind", lambda: False)
+    assert wire.scheduler_kv_events_config(concrete_bind_true, "tcp://10.116.218.18:20029") is None
+    monkeypatch.setattr(wire, "kv_events_supports_bind", lambda: True)
+    cfg_bind_true = wire.scheduler_kv_events_config(concrete_bind_true, "tcp://10.116.218.18:20029")
+    assert cfg_bind_true is not None
+    assert cfg_bind_true["endpoint"] == "tcp://10.0.0.9:5559"
+
+    # Non-positive SGLang queue settings (e.g. max_queue_size=-1 for unbounded)
+    # normalize to 0 so Rust's u32 handshake schema accepts them; numeric float strings
+    # and invalid queue values do not abort scheduler registration.
+    unbounded_queue = _scheduler(
+        dp_size=1,
+        kv_events_config=(
+            '{"publisher":"zmq","endpoint":"tcp://*:5557","max_queue_size":-1,"hwm":-5,"buffer_steps":-1}'
+        ),
+    )
+    unbounded_queue.ps = SimpleNamespace(dp_rank=0, attn_dp_size=1, attn_dp_rank=0)
+    cfg_unbounded = wire.scheduler_kv_events_config(unbounded_queue, "tcp://10.116.218.18:20029")
+    assert cfg_unbounded is not None
+    assert (
+        cfg_unbounded["max_queue_size"],
+        cfg_unbounded["hwm"],
+        cfg_unbounded["buffer_steps"],
+    ) == (0, 0, 0)
+
+    string_queue = _scheduler(
+        dp_size=1,
+        kv_events_config=(
+            '{"publisher":"zmq","endpoint":"tcp://*:5557","max_queue_size":"100.0","hwm":"invalid"}'
+        ),
+    )
+    string_queue.ps = SimpleNamespace(dp_rank=0, attn_dp_size=1, attn_dp_rank=0)
+    cfg_string_queue = wire.scheduler_kv_events_config(string_queue, "tcp://10.116.218.18:20029")
+    assert cfg_string_queue is not None
+    assert cfg_string_queue["max_queue_size"] == 100
+    assert cfg_string_queue["hwm"] == 100_000
+
+    # Dual-stack leader: IPv4 wildcard publisher requests an AF_INET route so an
+    # IPv6 route to the same leader hostname does not disable the IPv4 relay.
+    monkeypatch.delenv("SGLANG_HOST_IP", raising=False)
+    seen_families: list[int] = []
+
+    def fake_getaddrinfo(host, port, family=0, type=0):
+        seen_families.append(family)
+        if family in (0, wire.socket.AF_INET):
+            return [(wire.socket.AF_INET, wire.socket.SOCK_DGRAM, 0, "", ("10.116.218.18", port))]
+        return [(wire.socket.AF_INET6, wire.socket.SOCK_DGRAM, 0, "", ("fd00::1", port, 0, 0))]
+
+    class FakeProbe:
+        def __init__(self, fam, *_args):
+            self._fam = fam
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def connect(self, _addr):
+            pass
+
+        def getsockname(self):
+            return (
+                ("10.116.218.82", 0) if self._fam == wire.socket.AF_INET else ("fd00::2", 0, 0, 0)
+            )
+
+    monkeypatch.setattr(wire.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(wire.socket, "socket", FakeProbe)
+    dual_stack_sched = _scheduler(
+        dp_size=2,
+        enable_dp_attention=True,
+        kv_events_config='{"publisher":"zmq","endpoint":"tcp://*:5557"}',
+    )
+    dual_stack_sched.ps = SimpleNamespace(dp_rank=0, attn_dp_size=2, attn_dp_rank=1)
+    cfg_dual = wire.scheduler_kv_events_config(dual_stack_sched, "tcp://leader.internal:20029")
+    assert cfg_dual is not None
+    assert cfg_dual["endpoint"] == "tcp://10.116.218.82:5558"
+    assert seen_families[-1] == wire.socket.AF_INET
+
+    # Loopback SGLANG_HOST_IP is ignored for cross-host TCP peer discovery in favor of peer route.
+    monkeypatch.setenv("SGLANG_HOST_IP", "127.0.0.1")
+    assert (
+        wire._resolve_node_host_for_peer("tcp://10.116.218.18:20029", family=wire.socket.AF_INET)
+        == "10.116.218.82"
+    )
+    monkeypatch.delenv("SGLANG_HOST_IP", raising=False)
+
+    # _enable_ipv6_if_needed enables ZMQ_IPV6 for all tcp:// URLs (including DNS
+    # hostnames that may resolve to IPv6-only AAAA records), not ipc://.
+    opts: list[tuple[int, int]] = []
+
+    class FakeSock:
+        def setsockopt(self, opt, val):
+            opts.append((opt, val))
+
+    wire._enable_ipv6_if_needed(FakeSock(), "tcp://leader.internal:20029")
+    wire._enable_ipv6_if_needed(FakeSock(), "tcp://[fd00::1]:20029")
+    wire._enable_ipv6_if_needed(FakeSock(), "ipc:///tmp/sglang.sock")
+    assert opts == [(wire.zmq.IPV6, 1), (wire.zmq.IPV6, 1)]
+
+    # Address-family mismatch leaves wildcard unrewritten so Rust refuses it cleanly.
+    assert wire._resolve_bound_kv_endpoint("tcp://*:5557", "fd00::2") == "tcp://*:5557"
+    assert wire._resolve_bound_kv_endpoint("tcp://0.0.0.0:5557", "fd00::2") == "tcp://0.0.0.0:5557"
+    assert wire._resolve_bound_kv_endpoint("tcp://[::]:5557", "10.0.0.2") == "tcp://[::]:5557"
 
 
 @pytest.mark.parametrize(

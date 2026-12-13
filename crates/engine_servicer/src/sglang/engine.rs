@@ -7,14 +7,20 @@ use std::sync::Arc;
 use openai_protocol::worker::RuntimeType;
 
 use super::State;
-use crate::engine_link::{self, ConnectInputs, PeerWords};
+use crate::{
+    engine_link::{self, ConnectInputs, PeerWords},
+    kv_events::{self, EndpointLocality},
+};
 
 /// This wire's connect ([`engine_link::connect_engine`] with its words): the
 /// connected scheduler takes the structured-outputs support the launcher's
 /// arguments say, the note that it truncates long prompts and the note that
 /// it is a prefill side placing a disaggregated request by its room, when
-/// they say so. The start-up and silence bounds are the link's.
+/// they say so. Over `tcp://`, per-rank KV-event publisher endpoints reported
+/// in the handshake install or disable the deferred KV-event relay. The
+/// start-up and silence bounds are the link's.
 pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
+    let locality = EndpointLocality::from_base_url(&inputs.ipc_base_url);
     engine_link::connect_engine(
         &state.shared.engine,
         state.model.model_path.clone(),
@@ -36,6 +42,14 @@ pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
                     client.note_engine_ranks_are_replicas();
                 }
             }
+            kv_events::install_handshake_relay(
+                &state.shared,
+                client,
+                locality,
+                &state.model.kv_events_endpoint,
+                &state.model.kv_events_replay_endpoint,
+                &state.model.kv_events_topic,
+            );
             Ok(())
         },
     )

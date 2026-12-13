@@ -647,6 +647,11 @@ pub(super) fn measured<'h>(
             );
         }
     }
-    print!("{}{}", admitted::word(run), place::word());
+    print!(
+        "{}{}{}",
+        super::priority::word(),
+        admitted::word(run),
+        place::word()
+    );
     println!("{}", (run.cell.words)());
 }

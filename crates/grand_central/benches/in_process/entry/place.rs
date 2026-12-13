@@ -255,8 +255,8 @@ pub(super) fn keyed(host: &Host, key: &str) -> Option<u32> {
 
 /// [`keyed`] by a host that states the size of each request's body, as a
 /// gateway does under a limit of tokens (`--key-body 1`): the count of the
-/// prompt's token ids. A limit that states an input kind charges it by the
-/// estimate of its cached part, which reads the naming that a key's pin
+/// prompt's token ids. A limit that states a part of the input charges it by
+/// the estimate of its cached part, which reads the naming that a key's pin
 /// spares a request of no stated size. A switch of its own asks it, so no
 /// other run's keyed request holds a test of a body.
 pub(super) fn keyed_sized(host: &Host, key: &str) -> Option<u32> {
@@ -500,4 +500,136 @@ pub(super) fn asked_with_lists(run: &Run, names: bool) -> bool {
     let asked = ruled::names(&run.entry) || named || handed || run.entry == "place";
     ASKED.store(asked, Ordering::Relaxed);
     asked
+}
+
+/// Single requests placed under the document's priority table.
+pub(super) mod priority {
+    use std::sync::OnceLock;
+
+    use smg_grand_central::{
+        document::{PolicySpec, TenantSpec},
+        engine::{fingerprint, Demands, HeaderRead, PlaceRequest, WorkerLists},
+        policies::consistent_hashing::LentRing,
+    };
+
+    use super::super::{Host, Run, MODEL};
+
+    /// The run's word for its priority header and the bytes its requests carry.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Header {
+        word: &'static str,
+        value: Option<&'static [u8]>,
+    }
+
+    impl Header {
+        const NONE: Self = Self {
+            word: "none",
+            value: None,
+        };
+
+        /// The header that `--priority-header` names.
+        pub(crate) fn named(value: &str) -> Self {
+            let (word, value): (&str, &[u8]) = match value {
+                "none" => return Self::NONE,
+                "listed" => ("listed", b"interactive"),
+                "unlisted" => ("unlisted", b"gold"),
+                other => panic!("no priority header {other}"),
+            };
+            Self {
+                word,
+                value: Some(value),
+            }
+        }
+    }
+
+    impl HeaderRead for Header {
+        /// Reads the priority header a request carries.
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            if name == "x-smg-priority" {
+                self.value
+            } else {
+                None
+            }
+        }
+    }
+
+    /// What each caller lends its requests under `--priority-tenants`.
+    pub(crate) struct Table {
+        tenants: Box<[u64]>,
+        header: Header,
+    }
+
+    /// The table that the run's callers share.
+    pub(crate) static TABLE: OnceLock<Table> = OnceLock::new();
+
+    /// Writes the run's tenants into `document` and keeps the named tenants'
+    /// fingerprints in tenant number order.
+    pub(crate) fn named(run: &Run, document: &mut PolicySpec) {
+        let Some(count) = run.priority_tenants else {
+            return;
+        };
+        let mut entry = TenantSpec::default();
+        entry.max_priority = Some(100);
+        document.tenants.insert("*".to_owned(), entry);
+        let mut tenants = Vec::with_capacity(count);
+        for at in 1..=count {
+            let id = format!("bench-tenant-{at}");
+            tenants.push(fingerprint(id.as_bytes()));
+            document.tenants.insert(id, entry);
+        }
+        let table = Table {
+            tenants: tenants.into_boxed_slice(),
+            header: run.priority_header.unwrap_or(Header::NONE),
+        };
+        assert!(TABLE.set(table).is_ok(), "one priority table a run");
+    }
+
+    impl Table {
+        /// One request by the one call under the table: the plain request of
+        /// [`super::one`], with the demand its cell states and the ring its
+        /// host lends, the run's header, and the tenant that `seed` names
+        /// among the table's. A run under `--priority-tenants` asks it in
+        /// [`super::one`]'s place, so no other run's turn holds a test of a
+        /// table.
+        pub(crate) fn one(
+            &self,
+            host: &Host,
+            seed: u64,
+            demands: Demands,
+            ring: Option<&'static dyn LentRing>,
+        ) -> Option<u32> {
+            let tenants = &self.tenants;
+            // Zero states no tenant: a table that names none is asked so.
+            let tenant = match tenants.len() as u64 {
+                0 => 0,
+                count => tenants[(seed % count) as usize],
+            };
+            let request = {
+                let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+                request.prompt.tokens = Some(&super::PROMPT);
+                request.prompt.entry = Some(&super::Whole);
+                request.demands = demands;
+                request.ring = ring;
+                request.headers = &self.header;
+                request.tenant_hash = tenant;
+                request
+            };
+            let mut answer = host.engine.place(&request);
+            let placement = answer.as_mut().ok()?;
+            if placement.owes_events() {
+                super::said(placement);
+            }
+            Some(0)
+        }
+    }
+
+    /// The words a run under a priority table adds to its result line.
+    pub(crate) fn word() -> String {
+        let Some(table) = TABLE.get() else {
+            return String::new();
+        };
+        let count = table.tenants.len();
+        let header = table.header.word;
+        format!(" priority_tenants={count} priority_header={header}")
+    }
 }
