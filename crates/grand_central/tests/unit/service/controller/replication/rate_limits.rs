@@ -843,17 +843,89 @@ fn a_stale_ack_after_a_restore_leaves_the_mark_until_the_restores_own() {
     drop(cut);
     let last = batch(feed.part(parts, leader.at));
     assert!(last.snapshot.expect("one part").last);
-    let before = feed.said.load(Ordering::Relaxed);
     let stale = at.seq - 1;
-    assert!(before < stale, "the stale ack is above the mark");
+    assert!(stale > 1, "the stale ack is above the place sent before");
     feed.ack(stale);
     assert_eq!(
         feed.said.load(Ordering::Relaxed),
-        before,
-        "the restore is owed"
+        1,
+        "the restore is owed: only the place sent before it lands"
     );
     feed.ack(at.seq);
     assert_eq!(feed.said.load(Ordering::Relaxed), at.seq);
+}
+
+/// The feed at `place`, restored to the leader's head: the cut's place.
+fn restored(leader: &Leader, place: Position, vouched: bool) -> (Feed, Position) {
+    let mut feed = leader.feed(place, RING);
+    feed.vouched = vouched;
+    let (parts, cut) = feed
+        .source
+        .restore(leader.term, leader.at, false)
+        .expect("the leader's cut")
+        .expect("room for a restore");
+    let at = cut.at;
+    drop(cut);
+    assert!(
+        batch(feed.part(parts, leader.at))
+            .snapshot
+            .expect("one part")
+            .last
+    );
+    (feed, at)
+}
+
+#[test]
+fn an_ack_of_a_place_sent_before_a_restore_still_meets_a_hand_off() {
+    let leader = Leader::leading();
+    let _id = leader.writes(3);
+    let place = Position { seq: 2, term: 1 };
+    let (mut feed, at) = restored(&leader, place, true);
+    assert!(at.seq > place.seq);
+    // The acknowledgement of 2 was on its way when the snapshot was sent.
+    feed.ack(place.seq);
+    assert_eq!(feed.said.load(Ordering::Relaxed), place.seq);
+}
+
+#[test]
+fn a_place_the_log_never_held_lands_only_with_the_restore() {
+    let leader = Leader::leading();
+    let _id = leader.writes(3);
+    let place = Position { seq: 2, term: 1 };
+    let (mut feed, at) = restored(&leader, place, false);
+    feed.ack(place.seq);
+    assert_eq!(feed.said.load(Ordering::Relaxed), 0);
+    feed.ack(at.seq);
+    assert_eq!(feed.said.load(Ordering::Relaxed), at.seq);
+}
+
+#[test]
+fn a_long_chain_of_pointers_holds_one_debt() {
+    let leader = Leader::leading();
+    let mut feed = leader.feed(Position { seq: 5, term: 1 }, RING);
+    feed.place.seq = 2_000;
+    // Each replacement is itself a pointer to the next copy, and the
+    // standby acknowledges each one in between.
+    for step in 1..=100 {
+        feed.owe(10 * step, 10 * (step + 1));
+        feed.ack(10 * step + 5);
+    }
+    assert_eq!(feed.owed, vec![(10, 1_010)]);
+    assert_eq!(feed.said.load(Ordering::Relaxed), 9);
+    feed.ack(1_010);
+    assert!(feed.owed.is_empty());
+    assert_eq!(feed.said.load(Ordering::Relaxed), 1_010);
+}
+
+#[test]
+fn a_cut_that_saw_the_last_limit_dropped_reads_the_policy_again() {
+    let event = proto::GenerationEvent::default();
+    // The limits were read, then an apply dropped them and the document
+    // was read as none: the policy read again has no limit.
+    assert!(!limited_at_send(true, None, || false));
+    assert!(limited_at_send(true, None, || true));
+    assert!(limited_at_send(true, Some(&event), || false));
+    assert!(!limited_at_send(false, None, || true));
 }
 
 #[test]

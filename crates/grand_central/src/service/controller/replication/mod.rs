@@ -481,15 +481,19 @@ impl Replication {
         // The limits are read before the document: an apply holds the
         // door's lock across the store's entry and the swap, so limits
         // seen here mean the document read below waits for that swap.
-        let limited = copies
-            && rate_limits::limits(self.store.snapshot().spec())
-                .next()
-                .is_some();
+        let limits = || {
+            copies
+                && rate_limits::limits(self.store.snapshot().spec())
+                    .next()
+                    .is_some()
+        };
+        let limited = limits();
         let generation = self
             .documents
             .as_ref()
             .filter(|_| copies)
             .and_then(|door| door.standing_sent());
+        let limited = limited_at_send(limited, generation.as_ref(), limits);
         let samples = published.as_ref().and_then(|held| held.as_ref().cloned());
         let Some(pages) = Pages::new(generation, samples, limited)? else {
             return Ok(None);
@@ -960,6 +964,19 @@ fn no_longer_leads(term: u64) -> Status {
     Status::aborted(format!("this replica no longer leads term {term}"))
 }
 
+/// Whether the policy a cut's document goes with has a limit, from
+/// `limited` read before the document and `limits` read again. A document
+/// read as none after limits were seen means an apply that dropped every
+/// limit landed between the reads: the policy is read again, and it is the
+/// new one, so a stream is not refused for the old one's limits.
+fn limited_at_send(
+    limited: bool,
+    generation: Option<&proto::GenerationEvent>,
+    limits: impl FnOnce() -> bool,
+) -> bool {
+    limited && (generation.is_some() || limits())
+}
+
 /// Why a standby starts again from a snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Why {
@@ -1056,11 +1073,20 @@ struct Feed {
     /// hello's, where the log held it, then its acknowledgements outside a
     /// restore. A place sent and not acknowledged is not here.
     said: Arc<AtomicU64>,
-    /// Spending the standby acknowledged without holding it: for each copy
-    /// sent as a pointer to a later one, the pointer's position and the
-    /// replacement's. Its mark stops before the first pointer whose
-    /// replacement it has not acknowledged, each on its own.
+    /// Places sent and not yet shown to land, as (from, through). A copy
+    /// sent as a pointer owes from its own place to its replacement's, and
+    /// the debt moves on where that replacement is itself a pointer: one
+    /// debt per replacement, from the earliest place that waits for it. A
+    /// join behind the set's last copy owes from 1; a restore owes from
+    /// the place after the last one sent before it. A debt lands with an
+    /// acknowledgement of its own `through` or later, never with an older
+    /// one; the mark stops before the lowest `from` still owed.
     owed: Vec<(u64, u64)>,
+    /// Whether `place` is one this log held when the stream stood there:
+    /// false from a hello whose place the log does not hold, until a
+    /// restore's last part. Acknowledgements up to a place never held vouch
+    /// for nothing the restore did not send.
+    vouched: bool,
 }
 
 impl Feed {
@@ -1126,19 +1152,25 @@ impl Feed {
                 },
             ),
             owed: Vec::new(),
+            vouched: held,
         }
     }
 
     /// Spending sent at `at` that lands at `through` alone.
     /// A debt that waited for the copy at `at` now waits for `through`:
-    /// that copy is itself a pointer.
+    /// that copy is itself a pointer. Debts that wait for one replacement
+    /// are one, from the earliest place among them, so a chain of pointers
+    /// holds one debt however long it runs.
     fn owe(&mut self, at: u64, through: u64) {
-        for debt in &mut self.owed {
-            if debt.1 == at {
-                debt.1 = through;
+        let mut from = at;
+        self.owed.retain(|&(start, end)| {
+            let joins = end == at || end == through;
+            if joins {
+                from = from.min(start);
             }
-        }
-        self.owed.push((at, through));
+            !joins
+        });
+        self.owed.push((from, through));
     }
 
     const fn idle_until(&mut self, at: Instant) -> Step {
@@ -1228,8 +1260,8 @@ impl Feed {
     }
 
     /// The snapshot's next part at `now`. After the last the standby stands
-    /// at the snapshot's place and owes no acknowledgement: the next look
-    /// reads the log from there. A stream whose cut the leader let go
+    /// at the snapshot's place: the next look reads the log from there, and
+    /// the places the restore sent land with its acknowledgement. A stream whose cut the leader let go
     /// ([`Hold`]) ends `DEADLINE_EXCEEDED`: its standby asks again.
     fn part(&mut self, mut parts: Parts, now: Instant) -> Step {
         let Some((mut batch, ends)) = parts.next(now) else {
@@ -1248,12 +1280,15 @@ impl Feed {
             part.generation = documents.standing_sent().map(Box::new);
         }
         if let Some(at) = ends {
+            // The places the restore carries, with the spending of the set
+            // at the cut, land with the standby's acknowledgement of the
+            // restore. A place sent before it still lands with its own,
+            // under the debts it had: a hand-off waiting for it is met.
+            let from = if self.vouched { self.place.seq + 1 } else { 1 };
+            self.owed.push((from, at.seq));
             self.place = at;
             self.acked = at.seq;
-            // The parts carried the spending of the set at the cut: it
-            // lands with the standby's acknowledgement of the restore.
-            self.owed.clear();
-            self.owed.push((1, at.seq));
+            self.vouched = true;
             self.restored = Some(now);
         } else {
             self.restore = Restore::Parts(parts);

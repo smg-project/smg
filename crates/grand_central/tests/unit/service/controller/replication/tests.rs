@@ -212,6 +212,7 @@ impl Leader {
             restored: None,
             said: Arc::default(),
             owed: Vec::new(),
+            vouched: true,
         }
     }
 
