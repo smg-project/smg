@@ -4,7 +4,7 @@
 //! Protocol adapters first normalize media into a [`MediaPlan`], so this module
 //! has one request-independent processing entry point.
 
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{collections::HashMap, mem, sync::Arc, time::Instant};
 
 use anyhow::{Context, Result};
 use futures::{
@@ -20,6 +20,7 @@ use llm_multimodal::{
     VideoClipOptions, VisionPreProcessor,
 };
 use llm_tokenizer::TokenizerTrait;
+use ndarray::ArrayD;
 use openai_protocol::worker::RuntimeType;
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -1301,14 +1302,11 @@ async fn preprocess_image_cached(
     // dtype was resolved (twice the neutral bytes at the half widths, four
     // times at float32, against the same budget), so a hit skips the write
     // pass; the neutral patches otherwise. Shared, the wire is viewed by
-    // the request rather than copied for it, hit or miss. A pooled buffer's
-    // class can be larger than its bytes, so the wire is shrunk to its exact
-    // length first (in place, by the allocator) and the shared entry is
+    // the request rather than copied for it, hit or miss. A pooled buffer
+    // can be larger than the values in it, so `preprocess_image_batch`
+    // shrank the storage to its exact length and the shared entry is
     // charged by its length, as an owned one is. An allocation that fills
     // the budget leaves no room for its entry: it stays owned.
-    if let EncoderInput::Wire { bytes, .. } = &mut preprocessed.encoder_input {
-        bytes.shrink_to_fit();
-    }
     preprocessed
         .encoder_input
         .share_wire(cache.max_bytes().saturating_sub(1));
@@ -1317,6 +1315,23 @@ async fn preprocess_image_cached(
     Ok(cached)
 }
 
+/// Shrinks `array`'s storage to its elements: in place in row-major order, by a copy otherwise.
+fn shrink_to_fit<T: Clone + Default>(array: &mut ArrayD<T>) -> Result<()> {
+    if !array.is_standard_layout() {
+        *array = array.as_standard_layout().into_owned();
+        return Ok(());
+    }
+    let (shape, len) = (array.raw_dim(), array.len());
+    let (mut values, start) = mem::take(array).into_raw_vec_and_offset();
+    let start = start.unwrap_or(0);
+    values.truncate(start + len);
+    values.drain(..start);
+    values.shrink_to_fit();
+    *array = ArrayD::from_shape_vec(shape, values)?;
+    Ok(())
+}
+
+/// The images preprocessed on the blocking pool, into storage of the output's exact length.
 async fn preprocess_image_batch(
     model_id: &str,
     vision_processors: Arc<VisionProcessors>,
@@ -1324,7 +1339,7 @@ async fn preprocess_image_batch(
     image_wire_dtype: Option<EncoderDtype>,
 ) -> Result<PreprocessedEncoderInputs> {
     let images = images.to_vec();
-    on_pool(model_id, move || {
+    on_pool(model_id, move || -> Result<_> {
         // Borrowed from the frames' own cells, as the batch path borrows them.
         let decoded: Vec<&image::DynamicImage> = images
             .iter()
@@ -1335,7 +1350,14 @@ async fn preprocess_image_batch(
             })
             .collect::<Result<_, _>>()?;
         let processor = vision_processors.image()?;
-        preprocess_images(processor.as_ref(), &decoded, image_wire_dtype)
+        let mut preprocessed = preprocess_images(processor.as_ref(), &decoded, image_wire_dtype)?;
+        match &mut preprocessed.encoder_input {
+            EncoderInput::Wire { bytes, .. } => bytes.shrink_to_fit(),
+            EncoderInput::F32(array) => shrink_to_fit(array)?,
+            EncoderInput::U8 { patches, .. } => shrink_to_fit(patches)?,
+            EncoderInput::SharedWire { .. } => {}
+        }
+        Ok(preprocessed)
     })
     .await
     .map_err(|e| anyhow::Error::new(e).context("Preprocessing task panicked"))?
