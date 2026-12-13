@@ -4758,3 +4758,35 @@ fn a_seeded_stream_does_not_read_a_far_byte_at_its_end() {
         );
     }
 }
+
+/// `[Replace(x -> <0xC3>), ByteFallback, CTC, WordPiece]`: stages behind
+/// `ByteFallback` that read a run's text, so the end reads the run by the
+/// table, as the steps do. `##b`, `<0xe6>` twice (on a far id) and a
+/// skipped special `<0x97>` stream the whole decode through `DecodeStream`
+/// and the stop-sequence decoder.
+#[test]
+fn stages_behind_that_read_the_run_keep_every_end_on_the_table() {
+    let native = word_level_file(
+        serde_json::json!({"[UNK]": 0, "##b": 2, "<0x97>": 28, "<0xe6>": 65687}),
+        serde_json::json!([{
+            "id": 28, "content": "<0x97>", "special": true, "single_word": false,
+            "lstrip": false, "rstrip": false, "normalized": false
+        }]),
+        serde_json::json!({"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "x"}, "content": "<0xC3>"},
+            {"type": "ByteFallback"},
+            {"type": "CTC", "pad_token": "<pad>", "word_delimiter_token": "|", "cleanup": true},
+            {"type": "WordPiece", "prefix": "##", "cleanup": true}
+        ]}),
+    );
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
+    let ids = [2, 65687, 65687, 28];
+    let whole = native.decode(&ids, true).unwrap();
+    for (path, (_, all)) in ["stop decoder", "DecodeStream"]
+        .into_iter()
+        .zip(steps_of_both_streams(&tokenizer, &ids, true))
+    {
+        assert_eq!(all, whole, "{path}");
+    }
+}
