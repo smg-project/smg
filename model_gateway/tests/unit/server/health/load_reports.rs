@@ -25,10 +25,10 @@ fn engine_under(document: &PolicySpec) -> (Arc<PolicyRegistry>, &'static InProce
     (policies, engine)
 }
 
-fn limited(mut document: PolicySpec, mode: &str, (role, limit): (&str, Value)) -> PolicySpec {
+fn limited(mut document: PolicySpec, mode: &str, load_limits: Value) -> PolicySpec {
     document.view.max_report_age_ms = Some(15_000);
     let admission = json!({
-        "load_limits": { role: [limit] },
+        "load_limits": load_limits,
         "scheduler": {
             "mode": mode,
             "retry_after_s": { "min": 1, "max": 2 },
@@ -47,7 +47,7 @@ fn running_and_sent() -> Value {
 
 fn single(mode: &str) -> PolicySpec {
     let stock = PolicySpec::preset("round_robin").expect("a preset");
-    limited(stock, mode, ("single", running_and_sent()))
+    limited(stock, mode, json!({ "single": [running_and_sent()] }))
 }
 
 fn limited_model(mut document: PolicySpec, model: &str) -> PolicySpec {
@@ -152,7 +152,7 @@ fn readiness_needs_no_report_without_a_limit_that_can_hold_on_load() {
     rate_only.admissions.insert("rate".to_owned(), admission);
     rate_only.bindings[0].admission = Some("rate".to_owned());
     let sends = json!({ "limit": 2, "metrics": [{ "name": "sent.requests" }] });
-    let send_only = limited(stock.clone(), "enforce", ("single", sends));
+    let send_only = limited(stock.clone(), "enforce", json!({ "single": [sends] }));
     for document in [stock, rate_only, send_only, single("count-only")] {
         let worker = http_worker("http://w:8080", WorkerStatus::Ready);
         assert_eq!(status_before_reports(&document, worker), StatusCode::OK);
@@ -215,7 +215,7 @@ async fn readiness_waits_for_usable_signals_in_both_usage_and_capacity() {
     }
     let metrics = json!([{ "name": "sent.requests" }, { "name": "signal.occupied" }]);
     let limit = json!({ "limit": "signal.slots", "metrics": metrics });
-    let document = limited(document, "enforce", ("single", limit));
+    let document = limited(document, "enforce", json!({ "single": [limit] }));
     let (policies, engine) = engine_under(&document);
     let state = probe(&policies);
     let registry = WorkerRegistry::new();
@@ -416,7 +416,7 @@ async fn a_wildcard_pair_waits_for_the_limited_pool_in_either_gateway_mode() {
     });
     for (pool, required) in [("prefill", prefill), ("decode", decode)] {
         let pair = PolicySpec::pair_presets("round_robin", "round_robin").expect("pair");
-        let limit = (pool, running_and_sent());
+        let limit = json!({ pool: [running_and_sent()] });
         let document = limited_model(limited(pair, "enforce", limit), UNKNOWN_MODEL_ID);
         let (policies, engine) = engine_under(&document);
         let state = probe(&policies);
@@ -496,7 +496,7 @@ async fn even_an_unreachable_queue_can_only_delay_startup_until_late_workers_are
 async fn a_complete_epd_pipeline_reports_the_missing_load() {
     let registry = prepared_pool("mooncake");
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
-    let limit = ("prefill", running_and_sent());
+    let limit = json!({ "prefill": [running_and_sent()] });
     let document = limited(presets.expect("presets"), "enforce", limit);
     let (policies, _) = engine_under(&document);
     let state = probe(&policies);
@@ -506,4 +506,54 @@ async fn a_complete_epd_pipeline_reports_the_missing_load() {
     let body = json_of(response).await;
     assert_eq!(body["models"][0]["reason"], "load_report_not_kept");
     assert_eq!(body["reason"], "load report not yet kept");
+}
+
+#[test]
+fn an_http_encoder_that_placement_never_picks_needs_no_report() {
+    let epd = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let limits = json!({
+        "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 2, "metrics": [{ "name": "load.queued" }] }],
+    });
+    let document = limited(epd.expect("presets"), "enforce", limits);
+    for (url, mode, waits) in [
+        ("http://e:8080", ConnectionMode::Http, false),
+        ("grpc://e:9000", ConnectionMode::Grpc, true),
+    ] {
+        let encoder = worker(
+            url,
+            "llama-3",
+            WorkerType::Encode,
+            mode,
+            WorkerStatus::Ready,
+        );
+        let expected = if waits {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(status_before_reports(&document, encoder), expected, "{url}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_late_bound_restarts_when_workers_stop_being_ready() {
+    let (policies, _) = engine_under(&single("enforce"));
+    let state = probe(&policies);
+    let registry = WorkerRegistry::new();
+    let worker = http_worker("http://flaps:8080", WorkerStatus::Ready);
+    registry.register(Arc::clone(&worker)).expect("register");
+    let status = || {
+        recompute(&state, &registry, &regular_config());
+        state.readiness_response().status()
+    };
+    assert_eq!(status(), StatusCode::SERVICE_UNAVAILABLE);
+    advance(Duration::from_secs(20)).await;
+    worker.set_status(WorkerStatus::NotReady);
+    assert_eq!(status(), StatusCode::SERVICE_UNAVAILABLE);
+    advance(Duration::from_secs(20)).await;
+    worker.set_status(WorkerStatus::Ready);
+    assert_eq!(status(), StatusCode::SERVICE_UNAVAILABLE);
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(status(), StatusCode::OK);
 }

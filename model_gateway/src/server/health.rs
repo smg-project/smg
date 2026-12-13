@@ -78,7 +78,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -95,6 +95,7 @@ use openai_protocol::{
     worker::{MmProcessingMode, WorkerStatus},
     UNKNOWN_MODEL_ID,
 };
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::json;
 use smg_worker::{
@@ -321,7 +322,8 @@ pub struct ReadinessRolesSnapshot {
 /// read the same instance.
 pub struct ProbeState {
     readiness: ArcSwap<ReadinessSnapshot>,
-    waiting_since: OnceLock<Instant>,
+    /// When workers and tokenizers turned ready; cleared when they stop being so.
+    waiting_since: Mutex<Option<Instant>>,
     inflight_tracker: Arc<InFlightRequestTracker>,
     /// The follower of a controller's worker list, where the gateway is
     /// under a controller: readiness waits for its first snapshot. It is
@@ -364,7 +366,7 @@ impl ProbeState {
     ) -> Arc<Self> {
         Arc::new(Self {
             readiness: ArcSwap::from_pointee(ReadinessSnapshot::default()),
-            waiting_since: OnceLock::new(),
+            waiting_since: Mutex::new(None),
             inflight_tracker,
             follower: follower.map(Arc::downgrade),
             policies: policies.map(Arc::downgrade),
@@ -390,14 +392,24 @@ impl ProbeState {
             .iter()
             .copied()
             .filter(|worker| !RoutingPool::External.matches(worker.as_ref()))
+            // Placement lends admission only the encoders it can pick.
+            .filter(|worker| {
+                *worker.worker_type() != WorkerType::Encode
+                    || RoutingPool::GrpcEncode.matches(worker.as_ref())
+            })
             .map(|worker| {
                 let models = indexed
                     .remove(&Arc::as_ptr(worker).addr())
                     .unwrap_or_default();
                 (worker, models)
             });
-        let late = otherwise_ready
-            && self.waiting_since.get_or_init(Instant::now).elapsed() >= FIRST_REPORT_WAIT;
+        let late = {
+            let mut since = self.waiting_since.lock();
+            if !otherwise_ready {
+                *since = None;
+            }
+            otherwise_ready && since.get_or_insert_with(Instant::now).elapsed() >= FIRST_REPORT_WAIT
+        };
         let mut waiting = HashSet::new();
         engine.missing_load_reports(workers, |worker, models| {
             if late {
