@@ -3760,7 +3760,10 @@ mod layout_tests {
     /// byte tells them apart: a call a row under eight pixels (image layouts;
     /// the video layout takes one call there as before), in-place steps from
     /// eight to fifteen, one step a row at eight and two past it, and one
-    /// call from sixteen.
+    /// call from sixteen. Only this test sees the path: side 8 sent to the
+    /// row loop, side 15 to the whole split, or the video layout's short
+    /// band calling `split_rows` writes the same bytes, and every byte test
+    /// passes.
     #[test]
     fn each_patch_side_takes_the_split_of_its_run() {
         use crate::vision::rgb_runs::{split_counts, RgbSplitter, SHORT_RUN, WHOLE_RUN};
@@ -3796,20 +3799,23 @@ mod layout_tests {
                 (short, whole),
                 "patch {patch}: calls of each split"
             );
-            if cfg!(target_arch = "x86_64") && RgbSplitter::detect().is_vector() {
-                let steps = if image == SubPatchSplit::Short {
-                    short * patch * if patch > SHORT_RUN { 2 } else { 1 }
-                } else {
-                    // A row of eight to fifteen pixels split a call a row
-                    // takes the same steps inside `split`; none here.
-                    0
-                };
-                assert_eq!(
-                    after.eight_steps - before.eight_steps,
-                    steps,
-                    "patch {patch}: in-place eight-pixel steps"
-                );
-            }
+            // The vector kernels run where AVX2 is left to the runtime test
+            // (`kernel_or_plain!`); a build with AVX2 on for all of its code
+            // runs the plain form, which takes no eight-pixel step.
+            let kernels = cfg!(all(target_arch = "x86_64", not(target_feature = "avx2")))
+                && RgbSplitter::detect().is_vector();
+            let steps = if kernels && image == SubPatchSplit::Short {
+                short * patch * if patch > SHORT_RUN { 2 } else { 1 }
+            } else {
+                // A row of eight to fifteen pixels split a call a row
+                // takes the same steps inside `split`; none here.
+                0
+            };
+            assert_eq!(
+                after.eight_steps - before.eight_steps,
+                steps,
+                "patch {patch}: in-place eight-pixel steps"
+            );
         }
     }
 }
