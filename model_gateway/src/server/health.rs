@@ -78,7 +78,10 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Weak,
+    },
     time::Duration,
 };
 
@@ -422,6 +425,9 @@ pub struct ProbeState {
     /// being ready, seen by a recompute or inside a batch of events
     /// ([`Self::restart_first_report_bound`]).
     ready_since: Mutex<Option<Instant>>,
+    /// Startup completed for good, written only by a recompute
+    /// ([`Self::startup_latched`]) and never cleared.
+    latched: AtomicBool,
     inflight_tracker: Arc<InFlightRequestTracker>,
     /// The follower of a controller's worker list, where the gateway is
     /// under a controller: readiness waits for its first snapshot. It is
@@ -465,6 +471,7 @@ impl ProbeState {
         Arc::new(Self {
             readiness: ArcSwap::from_pointee(ReadinessSnapshot::default()),
             ready_since: Mutex::new(None),
+            latched: AtomicBool::new(false),
             inflight_tracker,
             follower: follower.map(Arc::downgrade),
             policies: policies.map(Arc::downgrade),
@@ -531,19 +538,20 @@ impl ProbeState {
         otherwise_ready && waiting.is_empty()
     }
 
-    /// Whether startup has completed for good: the last recompute found it
-    /// complete, and the gateway does not wait for a first count of gateways
-    /// or the bound on first reports has run out. While a count is awaited
-    /// `/readiness` answers 503 whatever the snapshot says, so each recompute
-    /// judges the reports of the workers then, and a worker that replaces a
-    /// reported one is waited for when the count arrives.
+    /// Whether startup has completed for good. A recompute records it, once
+    /// it finds startup complete while the gateway does not wait for a first
+    /// count of gateways or the bound on first reports has run out, and
+    /// nothing clears it: a later reload that waits for a count holds
+    /// `/readiness` on the count alone.
+    ///
+    /// While a count is awaited `/readiness` answers 503 whatever the
+    /// snapshot says, so each recompute judges the reports of the workers
+    /// then, and a worker that replaces a reported one is waited for when the
+    /// count arrives. Only a recompute records the bound's end: the events
+    /// queued ahead of it are still replayed, so an outage just before the
+    /// bound ran out restarts it.
     fn startup_latched(&self) -> bool {
-        self.readiness.load().startup_complete
-            && (!self.awaits_hosts()
-                || self
-                    .ready_since
-                    .lock()
-                    .is_some_and(|since| since.elapsed() >= FIRST_REPORT_WAIT))
+        self.latched.load(Ordering::Acquire)
     }
 
     fn awaits_hosts(&self) -> bool {
@@ -745,6 +753,16 @@ impl ProbeState {
                 &mut models,
                 workers_ready && tokenizers_ready,
             );
+        if startup_complete
+            && !started
+            && (!self.awaits_hosts()
+                || self
+                    .ready_since
+                    .lock()
+                    .is_some_and(|since| since.elapsed() >= FIRST_REPORT_WAIT))
+        {
+            self.latched.store(true, Ordering::Release);
+        }
         self.readiness.store(Arc::new(ReadinessSnapshot {
             workers_ready,
             tokenizers_ready,

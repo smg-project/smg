@@ -1230,31 +1230,31 @@ async fn a_wildcard_decoder_counts_for_a_model_only_once_it_joins() {
     handle.abort();
 }
 
-/// While `share: auto` waits for a first count, `/readiness` answers 503 and
-/// startup is judged anew at each recompute: a worker that replaces the one
-/// that reported is waited for once the count arrives, up to the bound that
-/// started with the first.
-#[tokio::test(start_paused = true)]
-#[traced_test]
-async fn a_replacement_before_the_first_count_waits_for_its_own_report() {
-    use smg_grand_central::engine::DecisionEngine;
-
-    use crate::{
-        config::types::{DiscoveryConfig, KubernetesDiscoveryConfig},
-        server::{stages_of_the_count, ServerConfig},
-    };
+/// A gateway that a count of gateways is promised to (`--router-selector`).
+fn counting_config() -> RouterConfig {
+    use crate::config::types::{DiscoveryConfig, KubernetesDiscoveryConfig};
     let kubernetes = KubernetesDiscoveryConfig {
         router_selector: [("role".to_owned(), "router".to_owned())].into(),
         ..Default::default()
     };
-    let config = RouterConfig {
+    RouterConfig {
         discovery: Some(DiscoveryConfig::Kubernetes(kubernetes)),
         ..regular_config()
-    };
+    }
+}
+
+/// One admission under a load limit, at `generation`, its share `share`.
+fn counting_spec(
+    config: &RouterConfig,
+    generation: u64,
+    share: Value,
+) -> smg_grand_central::document::AppliedSpec {
+    use crate::server::{stages_of_the_count, ServerConfig};
     let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = generation;
     document.view.max_report_age_ms = Some(15_000);
     let admission = json!({
-        "share": "auto",
+        "share": share,
         "load_limits": { "single": [running_and_sent()] },
         "scheduler": {
             "mode": "enforce",
@@ -1268,22 +1268,56 @@ async fn a_replacement_before_the_first_count_waits_for_its_own_report() {
         &ServerConfig::minimal(config.clone()),
         None,
     ));
-    let spec = config
+    config
         .hosted_policy(&document, &stages)
-        .expect("a valid policy");
-    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
-    let policies = Arc::new(PolicyRegistry::of_config(&config));
-    policies.set_engine(engine);
-    assert!(engine.awaits_hosts());
+        .expect("a valid policy")
+}
 
-    let state = probe(&policies);
+/// An engine of `spec` whose loads hold a report of `reported` alone, and
+/// the policy registry that holds it.
+fn counting_engine(
+    config: &RouterConfig,
+    spec: smg_grand_central::document::AppliedSpec,
+    registry: &WorkerRegistry,
+    reported: &str,
+) -> (
+    Arc<PolicyRegistry>,
+    &'static InProcess,
+    watch::Sender<Arc<LoadSnapshot>>,
+) {
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    let policies = Arc::new(PolicyRegistry::of_config(config));
+    policies.set_engine(engine);
+    let (feed, channel) = watch::channel(reports(registry, &[reported]));
+    engine.set_loads(channel);
+    (policies, engine, feed)
+}
+
+/// The count of one gateway, kept by the engine's upkeep.
+fn count_one(engine: &InProcess) {
+    use smg_grand_central::engine::DecisionEngine;
+    engine.set_hosts(std::num::NonZeroU32::MIN);
+    engine.sweep(std::time::Instant::now());
+    assert!(!engine.awaits_hosts());
+}
+
+/// While `share: auto` waits for a first count, `/readiness` answers 503 and
+/// startup is judged anew at each recompute: a worker that replaces the one
+/// that reported is waited for once the count arrives, up to the bound that
+/// started with the first.
+#[tokio::test(start_paused = true)]
+#[traced_test]
+async fn a_replacement_before_the_first_count_waits_for_its_own_report() {
+    let config = counting_config();
     let registry = WorkerRegistry::new();
     let first = "http://first:8080";
     let old = registry
         .register(http_worker(first, WorkerStatus::Ready))
         .expect("register");
-    let (_feed, channel) = watch::channel(reports(&registry, &[first]));
-    engine.set_loads(channel);
+    let spec = counting_spec(&config, 1, json!("auto"));
+    let (policies, engine, _feed) = counting_engine(&config, spec, &registry, first);
+    assert!(engine.awaits_hosts());
+    let state = probe(&policies);
     let mut task = pin!(engine.run());
     assert!(futures::poll!(task.as_mut()).is_pending());
     let status = || {
@@ -1303,9 +1337,7 @@ async fn a_replacement_before_the_first_count_waits_for_its_own_report() {
         .register(http_worker("http://second:8080", WorkerStatus::Ready))
         .expect("register");
     status();
-    engine.set_hosts(std::num::NonZeroU32::MIN);
-    engine.sweep(std::time::Instant::now());
-    assert!(!engine.awaits_hosts());
+    count_one(engine);
     let response = status();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
@@ -1326,4 +1358,88 @@ async fn a_replacement_before_the_first_count_waits_for_its_own_report() {
             n => Err(format!("expected one late warning, got {n}")),
         }
     });
+}
+
+/// A gateway that answered ready keeps its startup when a reload turns its
+/// share to `auto`: `/readiness` then waits for the count alone, not for
+/// the report of a worker that joined since.
+#[tokio::test(start_paused = true)]
+async fn a_reload_to_a_share_of_auto_keeps_a_completed_startup() {
+    let config = counting_config();
+    let registry = WorkerRegistry::new();
+    let first = "http://first:8080";
+    let old = registry
+        .register(http_worker(first, WorkerStatus::Ready))
+        .expect("register");
+    let spec = counting_spec(&config, 1, json!(1));
+    let (policies, engine, _feed) = counting_engine(&config, spec, &registry, first);
+    assert!(!engine.awaits_hosts());
+    let state = probe(&policies);
+    let mut task = pin!(engine.run());
+    assert!(futures::poll!(task.as_mut()).is_pending());
+    let status = || {
+        recompute(&state, &registry, &config);
+        state.readiness_response()
+    };
+    assert_eq!(status().status(), StatusCode::OK);
+
+    let auto = counting_spec(&config, 2, json!("auto"));
+    engine.apply(auto).expect("a later generation");
+    assert!(engine.awaits_hosts());
+    registry.remove(&old);
+    registry
+        .register(http_worker("http://second:8080", WorkerStatus::Ready))
+        .expect("register");
+    let response = status();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_of(response).await["reason"], NO_COUNT_OF_GATEWAYS);
+    assert!(state.readiness().startup_complete, "startup stays complete");
+    count_one(engine);
+    assert_eq!(status().status(), StatusCode::OK);
+}
+
+/// The bound on first reports ends only where a recompute records it: an
+/// outage queued just before it ran out is still replayed and restarts it,
+/// so a count that arrives later waits for the replacement's report.
+#[tokio::test(start_paused = true)]
+async fn an_outage_queued_as_the_bound_runs_out_restarts_it() {
+    let config = counting_config();
+    let registry = Arc::new(WorkerRegistry::new());
+    let tokenizers = Arc::new(TokenizerRegistry::new());
+    let first = "http://first:8080";
+    let old = registry
+        .register(http_worker(first, WorkerStatus::Ready))
+        .expect("register");
+    let spec = counting_spec(&config, 1, json!("auto"));
+    let (policies, engine, _feed) = counting_engine(&config, spec, &registry, first);
+    let state = probe(&policies);
+    let mut task = pin!(engine.run());
+    assert!(futures::poll!(task.as_mut()).is_pending());
+    let handle = spawn_readiness_maintainer(
+        Arc::clone(&state),
+        Arc::clone(&registry),
+        Arc::clone(&tokenizers),
+        config.clone(),
+    );
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(state.readiness().startup_complete, "the first reported");
+    advance(Duration::from_secs(28)).await;
+
+    // Queued while the bound has half a second left, seen after it ran out.
+    registry.remove(&old);
+    registry
+        .register(http_worker("http://second:8080", WorkerStatus::Ready))
+        .expect("register");
+    advance(Duration::from_secs(2)).await;
+    count_one(engine);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        json_of(response).await["reason"],
+        "load report not yet kept"
+    );
+    tokio::time::sleep(FIRST_REPORT_WAIT).await;
+    assert_eq!(state.readiness_response().status(), StatusCode::OK);
+    handle.abort();
 }
