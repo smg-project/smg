@@ -5,7 +5,9 @@ use std::{collections::HashMap, time::Duration};
 use serde::{Deserialize, Serialize};
 
 use super::Class;
-use crate::tenant::TenantKey;
+use crate::tenant::{
+    is_canonical_serving_tenant_key, is_header_tenant_key, TenantKey, MAX_TENANT_ID_LEN,
+};
 
 /// Per-class configuration as it appears in the optional YAML file.
 ///
@@ -156,6 +158,14 @@ pub enum SettingsValidationError {
     ZeroStarvationThreshold { class: Class },
     #[error("class {class:?}: reserved_per_slot must be finite and >= 0")]
     InvalidReservedPerSlot { class: Class },
+    #[error(
+        "no request can match these tenant_policies keys {keys:?}. Use auth:<id>, header:<value>, \
+         ip:<address>, or anonymous. IDs and header values must be 1 to {MAX_TENANT_ID_LEN} \
+         bytes without surrounding whitespace. Header values allow printable ASCII and tabs. \
+         Header keys require tenant_resolution.trust_tenant_header (--trust-tenant-header). \
+         IP addresses must be canonical"
+    )]
+    UnreachableTenantKeys { keys: Vec<String> },
 }
 
 /// Runtime scheduler configuration assembled from CLI flags + the
@@ -200,11 +210,30 @@ impl SchedulerSettings {
     /// Merge order: built-in defaults → YAML overrides per class. CLI
     /// flags supply the top-level fields (`enabled`, `default_max_class`,
     /// `tenant_metric_top_n`) since they aren't representable in the YAML.
+    /// Without a router config, this accepts well-formed header keys.
     pub fn from_cli_and_yaml(
         enabled: bool,
         default_max_class: Class,
         tenant_metric_top_n: u32,
         yaml: Option<&PrioritySchedulerYaml>,
+    ) -> Result<Self, SettingsValidationError> {
+        Self::assemble(
+            enabled,
+            default_max_class,
+            tenant_metric_top_n,
+            yaml,
+            true,
+            Err,
+        )
+    }
+
+    pub(super) fn assemble(
+        enabled: bool,
+        default_max_class: Class,
+        tenant_metric_top_n: u32,
+        yaml: Option<&PrioritySchedulerYaml>,
+        trust_tenant_header: bool,
+        on_unreachable_keys: impl FnOnce(SettingsValidationError) -> Result<(), SettingsValidationError>,
     ) -> Result<Self, SettingsValidationError> {
         let mut classes: [ClassConfig; 4] = [
             ClassConfig::default_for(Class::Bulk),
@@ -232,14 +261,26 @@ impl SchedulerSettings {
             }
         }
 
-        let tenant_policies = yaml
-            .map(|y| {
-                y.tenant_policies
-                    .iter()
-                    .map(|(k, v)| (TenantKey::new(k), *v))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut tenant_policies = HashMap::new();
+        let mut unreachable = Vec::new();
+        if let Some(yaml) = yaml {
+            tenant_policies.reserve(yaml.tenant_policies.len());
+            for (key, &policy) in &yaml.tenant_policies {
+                if is_canonical_serving_tenant_key(key)
+                    && (trust_tenant_header || !is_header_tenant_key(key))
+                {
+                    tenant_policies.insert(TenantKey::new(key), policy);
+                } else {
+                    unreachable.push(key.clone());
+                }
+            }
+        }
+        if !unreachable.is_empty() {
+            unreachable.sort_unstable();
+            on_unreachable_keys(SettingsValidationError::UnreachableTenantKeys {
+                keys: unreachable,
+            })?;
+        }
 
         Ok(Self {
             enabled,

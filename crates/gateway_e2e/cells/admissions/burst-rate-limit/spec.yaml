@@ -1,0 +1,28 @@
+# Two admissions, each a budget of 12 requests a minute, enforced. The
+# tenant short's holds 10 seconds of it, 2 requests; every other
+# request's holds the default 60 seconds, all 12.
+apiVersion: smg.policy/v1
+tenants:
+  "header:short": {}
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  short:
+    rate_limits:
+      - by: admission
+        requests_per_minute: 12
+        burst_s: 10
+        mode: enforce
+  minute:
+    rate_limits:
+      - by: admission
+        requests_per_minute: 12
+        mode: enforce
+bindings:
+  - match: { model: "*", tenant: "header:short" }
+    profile: default
+    admission: short
+  - match: { model: "*" }
+    profile: default
+    admission: minute

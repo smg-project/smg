@@ -38,6 +38,10 @@ A *binding* says which requests use which profile.
 This spec has no bindings, so its one profile serves every request that one worker answers alone, whatever its model.
 [Write a policy spec](docs/write-a-spec.md) covers the file's shape, and how to check a spec before it runs.
 
+A [`pd-pair` binding](docs/policy-spec.md#a-pair-beside-a-match-on-the-request) chooses a prefill worker and a decode worker.
+For example, long prompts can favor a worker that holds their prefix while short prompts take turns.
+When a policy matches on request facts, `epd` sides and shadow profiles cannot read prompt holders.
+
 ## How a decision works
 
 A profile runs three steps over the workers that serve the request's model:

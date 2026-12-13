@@ -32,7 +32,7 @@ fn started(text: &str) -> Result<(), SpecError> {
         .expect("the reader takes the file");
     let stages = config.stage_table(None);
     let document = config
-        .policy_document_in_force_over(&stages)
+        .policy_document_in_force_over(&stages, None)
         .expect("the file's document is the one in force");
     config.hosted_policy(&document, &stages).map(|_| ())
 }

@@ -817,6 +817,7 @@ fn write_policy<'a>(
                     weight,
                     prefix_tokens,
                     bounded_load,
+                    ..ConsistentHashParams::default()
                 })
             })?;
             share(
