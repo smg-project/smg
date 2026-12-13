@@ -1870,11 +1870,18 @@ The first four variables go together. A set that lacks one is refused before
 the port is bound: a servicer meant for TLS does not come up plain. With none
 set the listener is plain, as before.
 
-Only the Rust request path reads the variables. A launch that sets one and
-serves by anything else is refused before its engine starts, with one error
-line that names the variable: the Python servicers (`--servicer-impl python`),
-the MLX servicer, TensorRT-LLM's own servicer and SGLang's managed encoder
+Only the Rust request path reads the variables. A launch through this package
+that sets one and serves by anything else is refused before its engine starts,
+with one error line that names the variable: the Python servicers
+(`--servicer-impl python`), the MLX servicer, TensorRT-LLM's own servicer
+started by `python -m smg_grpc_servicer.trtllm`, and SGLang's managed encoder
 would come up in plain text.
+
+One launch is outside this package. `trtllm-serve <model> --grpc
+--grpc-protocol smg` without `SMG_TRTLLM_SERVICER_IMPL=rust` runs the servicer
+in TensorRT-LLM's own tree, which reads none of these variables: it comes up
+in plain text with them set, and nothing here refuses it. Under TLS, start
+TensorRT-LLM with `SMG_TRTLLM_SERVICER_IMPL=rust`.
 
 Under TLS:
 

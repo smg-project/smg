@@ -80,6 +80,7 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
     RustLauncher,
     ServicerConfigError,
     apply_kv_events_default,
+    refuse_servicer_tls,
     resolve_tokenizer_dir,
     servicer_switch,
 )
@@ -1467,9 +1468,15 @@ def require_python_impl(environ: Mapping[str, str] | None = None) -> None:
     """Refuse to start the Python servicer unless it was chosen explicitly. A
     launcher that gets this far with the flag asking for Rust, or with nothing
     chosen (the Rust servicer is the default), ran without the switch; a
-    silent Python servicer would report Rust coverage that never ran."""
+    silent Python servicer would report Rust coverage that never ran.
+
+    A Python servicer that was chosen is refused all the same under the
+    servicer's TLS variables (:func:`refuse_servicer_tls`): its listener is
+    plain. The switch refuses that launch first, with its exit code. This is
+    the answer for a launcher the switch never ran in."""
     impl, origin = servicer_impl_source(environ=environ)
     if impl == "python":
+        refuse_servicer_tls("vLLM's Python servicer", environ=environ)
         return
     asked = (
         f"{SERVICER_IMPL_ENV}={impl}, but"
