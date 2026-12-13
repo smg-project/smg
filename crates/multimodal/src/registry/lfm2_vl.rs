@@ -10,7 +10,7 @@ use crate::{
     types::{EncoderFieldLayouts, FieldLayout, Modality, PromptReplacement, TokenId},
     vision::{
         processors::{
-            lfm2_vl::{ImageLayout, NUM_PATCHES, SPATIAL_SHAPES},
+            lfm2_vl::{ImageLayout, Params, NUM_PATCHES, SPATIAL_SHAPES},
             Lfm2VlProcessor,
         },
         PreProcessorConfig, VisionPreProcessor,
@@ -26,7 +26,7 @@ const THUMBNAIL: &str = "<|img_thumbnail|>";
 /// image's start marker, then for a split image each tile's row and column
 /// marker and its tokens, row-major, and the thumbnail marker with the
 /// thumbnail's tokens; an unsplit image's tokens alone; then the end marker.
-/// The layout is the processor's own ([`Lfm2VlProcessor`]), read again from
+/// The layout is the processor's own (its [`Params`]), read again from
 /// the image's size as the engine does. Images alone.
 pub(super) struct Lfm2VlSpec;
 
@@ -58,7 +58,7 @@ impl Lfm2VlSpec {
     /// One image's expansion: its markers around its tokens.
     fn expansion(
         metadata: &ModelMetadata,
-        processor: &Lfm2VlProcessor,
+        params: &Params,
         layout: &ImageLayout,
         pad: TokenId,
     ) -> RegistryResult<Vec<TokenId>> {
@@ -69,15 +69,15 @@ impl Lfm2VlSpec {
                     for column in 1..=columns {
                         let marker = format!("<|img_row_{row}_col_{column}|>");
                         tokens.push(Self::marker(metadata, &marker)?);
-                        tokens.extend(std::iter::repeat_n(pad, processor.tile_tokens()));
+                        tokens.extend(std::iter::repeat_n(pad, params.tile_tokens()));
                     }
                 }
                 if layout.thumbnail {
                     tokens.push(Self::marker(metadata, THUMBNAIL)?);
-                    tokens.extend(std::iter::repeat_n(pad, processor.last_tile_tokens(layout)));
+                    tokens.extend(std::iter::repeat_n(pad, params.last_tile_tokens(layout)));
                 }
             }
-            _ => tokens.extend(std::iter::repeat_n(pad, processor.last_tile_tokens(layout))),
+            _ => tokens.extend(std::iter::repeat_n(pad, params.last_tile_tokens(layout))),
         }
         tokens.push(Self::marker(metadata, IMAGE_END)?);
         Ok(tokens)
@@ -88,7 +88,9 @@ impl Lfm2VlSpec {
         preprocessed: &PreprocessedEncoderInputs,
         config: &PreProcessorConfig,
     ) -> RegistryResult<Vec<PromptReplacement>> {
-        let processor = Lfm2VlProcessor::from_config(config).map_err(|reason| {
+        // The sizes alone: the normalization is the pixels' and was refused
+        // or kept when the model loaded.
+        let params = Params::from_config(config).map_err(|reason| {
             ModelRegistryError::InvalidPreprocessorConfig {
                 spec: "lfm2_vl",
                 modality: Modality::Image,
@@ -101,8 +103,8 @@ impl Lfm2VlSpec {
             .item_sizes
             .iter()
             .map(|&(width, height)| {
-                let layout = processor.layout(height as usize, width as usize);
-                let tokens = Self::expansion(metadata, &processor, &layout, pad)?;
+                let layout = params.layout(height as usize, width as usize);
+                let tokens = Self::expansion(metadata, &params, &layout, pad)?;
                 Ok(PromptReplacement::sequence(
                     Modality::Image,
                     &placeholder,
@@ -315,6 +317,50 @@ mod tests {
         replacements.remove(0).tokens
     }
 
+    /// Prompt expansion, which runs on every request, reads the config's
+    /// sizes alone. Handed a config whose sizes are the defaults and whose
+    /// std of zero the load refuses (a config no request meets), it expands
+    /// to the tokens of the default config: it does not go through the
+    /// processor's normalization checks. A config whose sizes are refused is
+    /// still refused there. This catches expansion reaching the
+    /// normalization's refusal, not every read of the table.
+    #[test]
+    fn prompt_expansion_reads_the_sizes_alone() {
+        let tokenizer = tokenizer();
+        let config = config();
+        let metadata = ModelMetadata {
+            model_id: "/models/checkpoint",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let image = DynamicImage::ImageRgb8(RgbImage::new(1536, 1024));
+        let preprocessed = Lfm2VlProcessor::from_config(&PreProcessorConfig::default())
+            .unwrap()
+            .preprocess(&[&image])
+            .unwrap();
+        let expand = |sizes: Value| {
+            let sizes: PreProcessorConfig = serde_json::from_value(sizes).unwrap();
+            Lfm2VlSpec::replacements(&metadata, &preprocessed, &sizes)
+        };
+        let unusable_norm = json!({ "image_std": [0.5, 0.0, 0.5] });
+        let read: PreProcessorConfig = serde_json::from_value(unusable_norm.clone()).unwrap();
+        assert!(Lfm2VlProcessor::from_config(&read).is_err());
+        let tokens = |replacements: Vec<PromptReplacement>| {
+            replacements
+                .into_iter()
+                .map(|replacement| replacement.tokens)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            tokens(expand(unusable_norm).unwrap()),
+            tokens(expand(json!({})).unwrap())
+        );
+        assert!(matches!(
+            expand(json!({ "tile_size": 500 })),
+            Err(ModelRegistryError::InvalidPreprocessorConfig { .. })
+        ));
+    }
+
     /// With the thumbnail turned off, a split image expands to its tiles alone.
     #[test]
     fn a_split_image_with_no_thumbnail_expands_to_its_tiles_alone() {
@@ -339,6 +385,48 @@ mod tests {
         expected.extend(std::iter::repeat_n(IMAGE as TokenId, 256));
         expected.push(END as TokenId);
         assert_eq!(tokens, expected);
+    }
+
+    /// A config that gives no usable normalization is refused when the model
+    /// loads, as the registry's own error: a mean or std of other than three
+    /// channels, and a mean and std whose table holds a value that is not
+    /// finite (a std of zero, a std small enough that a value passes `f32`,
+    /// a mean past `f32`).
+    #[test]
+    fn a_config_with_no_usable_normalization_is_refused_at_load() {
+        let config = config();
+        for (preprocessor, refusal) in [
+            (
+                json!({ "image_mean": [0.5, 0.5] }),
+                "image_mean must give three",
+            ),
+            (json!({ "image_std": [0.5] }), "image_std must give three"),
+            (
+                json!({ "image_mean": [0.5, 0.5, 0.5, 0.5] }),
+                "image_mean must give three",
+            ),
+            (json!({ "image_std": [0.5, 0.0, 0.5] }), "not finite"),
+            (json!({ "image_std": [1e-40, 0.5, 0.5] }), "not finite"),
+            (json!({ "image_mean": [0.5, 1e39, 0.5] }), "not finite"),
+        ] {
+            let read: PreProcessorConfig = serde_json::from_value(preprocessor.clone()).unwrap();
+            assert!(
+                matches!(
+                    Lfm2VlSpec.vision_processor(&config, &read, Modality::Image),
+                    Err(ModelRegistryError::InvalidPreprocessorConfig {
+                        spec: "lfm2_vl",
+                        modality: Modality::Image,
+                        reason,
+                    }) if reason.contains(refusal)
+                ),
+                "{preprocessor}"
+            );
+        }
+        let usable = json!({ "image_mean": [0.25, 0.5, 0.75], "image_std": [0.1, 0.1, 0.1] });
+        let usable: PreProcessorConfig = serde_json::from_value(usable).unwrap();
+        assert!(Lfm2VlSpec
+            .vision_processor(&config, &usable, Modality::Image)
+            .is_ok());
     }
 
     /// The family serves images alone, and a worker expands the image token

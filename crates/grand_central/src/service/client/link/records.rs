@@ -41,28 +41,14 @@ pub(super) struct Pinned {
     pub(super) at: Instant,
 }
 
-/// The session pins a link lists: for each session key, where its last
-/// request was sent ([`Pinned`]). The pin follows the dispatch, as
-/// a controller's own table does, and it stays behind the request's end:
-/// a page lists a session that idles.
+/// The session pins a link lists: for each session key, where its last request was sent
+/// ([`Pinned`]). A pin follows the dispatch and stays after the request ends, however long the
+/// session idles; the controller restores none past its rules' idle time.
 ///
-/// The keys stand in two generations. A dispatch writes the younger one.
-/// Once that holds [`PIN_GENERATION`] keys and a key outside it is sent,
-/// it becomes the older one, and the keys of the older one before it
-/// leave: those no request was sent of while a whole generation of other
-/// keys was. So the two hold 65,536 keys at the most, what a hello counts.
-///
-/// A dispatch pays one write of a map. At most one dispatch in 32,768
-/// turns the generations, and that one pays two more things under the
-/// same lock: a map of a generation's size is made, and the older
-/// generation is freed whole. No pass walks the table.
-///
-/// The link applies no idle time of its own. It lists a key however long
-/// the session idled, and the controller restores none past its rules'
-/// idle time.
-///
-/// The pins stand in the link's state, under the lock a report takes
-/// already, and leave with the link.
+/// A dispatch writes the younger of two generations. Once that holds [`PIN_GENERATION`] keys and a
+/// key outside it is sent, it replaces the older one, whose keys leave, so the two hold 65,536
+/// keys at most, what a hello counts. That turn frees the older map whole; no pass walks the
+/// table. The pins live in the link's state, under the lock a report already takes.
 #[derive(Debug, Default)]
 pub(super) struct Pins {
     pub(super) young: FxHashMap<u64, Pinned>,
@@ -108,28 +94,14 @@ impl Pins {
     }
 }
 
-/// The registration key of each worker a page can name, by the worker's
-/// id: the key's fingerprint as the worker's row stated it, kept where the
-/// link's keeper lays the row ([`Link::key_row`], [`Link::key_rows`]). A
-/// hello's pages state it beside the worker of a side and of a pin. A
-/// controller that lists no worker under the id finds the worker by it.
-///
-/// A row of the keeper's list of workers stands in `listed`. One that left
-/// the list keeps its key in two generations, as the pins stand in theirs
-/// ([`Pins`]): a side the link still holds and a session's pin can name a
-/// worker that left. A leave writes the younger generation. Once that
-/// holds [`KEYS_LEFT`] workers it becomes the older one, and the keys of
-/// the older one before it are forgotten. So the link keeps the keys of at
-/// least the [`KEYS_LEFT`] workers that left last, and of twice as many at
-/// the most. A worker the keys do not hold is stated with no key: its side
-/// or its pin is restored by its id alone.
-///
-/// The keys stand under a lock of their own. The keeper writes them behind
-/// a lay of its watch and a hello reads them: no request's road takes that
-/// lock. A link with no keeper holds none.
-///
-/// [`Link::key_rows`]: super::Link::key_rows
-/// [`Link::key_row`]: super::Link::key_row
+/// The registration key fingerprint of each worker a page can name, by worker id, as the link's
+/// keeper laid its row ([`super::Link::key_row`], [`super::Link::key_rows`]). A hello's pages state
+/// it beside the worker of a side and of a pin, so a controller that lists no worker under the id
+/// finds it by the key. A held side or a pin can name a worker that left the list, so its key stays
+/// in two generations as in [`Pins`], each turning at [`KEYS_LEFT`]: the keys of at least the last
+/// [`KEYS_LEFT`] workers that left, at most twice as many. A worker the keys do not hold is stated
+/// with no key; its side or pin is restored by its id alone. The keys have their own lock, taken by
+/// the keeper's writes and a hello's reads, on no request's path. A keeperless link holds none.
 #[derive(Debug, Default)]
 pub(super) struct Keys {
     listed: FxHashMap<u64, u64>,

@@ -66,6 +66,8 @@ mod hold;
 pub(crate) use hold::Asker;
 #[cfg(feature = "controller")]
 pub(crate) use hold::{take_unfiled, take_would_refuse};
+#[cfg(feature = "follower")]
+pub use series::{ByHost, WithoutController};
 #[cfg(feature = "controller")]
 pub(crate) use tickets::Turned;
 #[cfg(feature = "follower")]
@@ -139,14 +141,15 @@ use self::{
     with_shadow::Beside,
 };
 use super::{
+    decision::{LiftedVeto, Target},
     decision_engine::{
         AlonePick, DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, HeldDecision,
         Plain, Request, RequestMaker,
     },
     explain::shadow::Shadowed,
     framework::{
-        release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
-        OwnPicker, Picker, Place, PoolWord, ShadowRows,
+        admission::FirstPass, release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing,
+        ModelTakers, NotAlone, OwnPicker, Picker, Place, PoolWord, ShadowRows,
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
@@ -154,6 +157,8 @@ use super::{
     sticky_sessions::{shards_for_this_host, SessionTable, SessionVerdict},
     view::{session_of_key, Candidate, FixedFacts, ModelFingerprint, Phase, WireModes, WorkerId},
 };
+#[cfg(feature = "follower")]
+use crate::document::spec::Digest;
 // `Lifecycle` is named only by doc links of this module.
 #[cfg(doc)]
 use crate::stages::Lifecycle;
@@ -229,6 +234,18 @@ pub const POLICY_FAULT_KINDS: [&str; 3] = ["decision", "event", "upkeep"];
 /// ([`InProcess::named_profile`]).
 pub(crate) const MAX_NAMED_PROFILE: usize = 256;
 
+/// The digest of the document an engine has in force, kept current by the engine.
+#[cfg(feature = "follower")]
+#[derive(Debug)]
+pub(crate) struct DigestInForce(Mutex<Option<Digest>>);
+
+#[cfg(feature = "follower")]
+impl DigestInForce {
+    pub(crate) fn get(&self) -> Option<Digest> {
+        *self.0.lock()
+    }
+}
+
 /// The engine that decides in its host's own process.
 ///
 /// Built once, at the gateway's start, from the document in force then. It
@@ -283,8 +300,8 @@ pub struct InProcess {
     /// of the registry's follow, or a telling of load reports
     /// ([`Self::upkeep_faults`]). The engine's own, for its life.
     held: HeldFaults,
-    /// The requests whose stated priority band stood over their tenant's
-    /// highest (`tenants`), each counted once, at its first decision
+    /// The requests whose asked priority band stood over their tenant's
+    /// cap (`tenants`), each counted once, at its first decision
     /// (`tenant_cut`). The engine's own, for its life: the count goes on
     /// across the documents put in force.
     band_cuts: AtomicU64,
@@ -300,12 +317,9 @@ pub struct InProcess {
     /// telling's lock, behind the telling of the document in force. The
     /// engine's own, for its life: the word is never taken back.
     asks: AtomicBool,
-    /// How many hosts decide alone under one spec, as the engine's host
-    /// stated it last ([`Self::set_hosts`]): zero until it states one.
-    /// The engine's own, and no document's: each document put in force
-    /// stands at it from its first request on ([`Self::apply`]), and the
-    /// upkeep follows a count that moved. No request reads it.
+    /// The count and the single pass before it survive changes of document.
     hosts: AtomicU32,
+    first: FirstPass,
     /// The last lease id reserved. A pair's lease writes it, and a thread
     /// once for a run of its single requests' ids (`single::lease_id`):
     /// one atomic step, on cache lines of its own. It starts at the bit of
@@ -342,6 +356,12 @@ pub struct InProcess {
     /// put out, by the number of each one's lease ([`put_out::Listings`]):
     /// a listing ends where its request's placement ends.
     listings: put_out::Listings,
+    /// The requests placed in the controller's stead, for the engine's life.
+    #[cfg(feature = "follower")]
+    placed_by_host: series::PlacedByHost,
+    /// The digest of the document in force, for a link that states it in each hello.
+    #[cfg(feature = "follower")]
+    digest: Arc<DigestInForce>,
     /// The sheds the engine answered, by reason and by name
     /// ([`sheds::Sheds`]). The engine's own, for its life: the counts go on
     /// across the documents put in force. One pointer, behind every other
@@ -390,7 +410,7 @@ pub enum WorkerLists<'a> {
 pub trait LendsLists: RequestMaker {
     /// The workers the request may be sent to, where its host holds them:
     /// the lists the decision's targets name by position
-    /// ([`Target::position`](super::decision::Target::position),
+    /// ([`Target::position`](Target::position),
     /// [`Pair::decode_position`](super::decision::Pair::decode_position)).
     /// The engine decides over these and refuses a request that hands
     /// none.
@@ -1231,10 +1251,17 @@ impl InProcess {
         spec.share_sessions(Arc::clone(&sessions));
         let document = InForce::of(spec).behind(None);
         Self::warn_of_start(&document.spec);
+        let tickets = tickets::Tickets::under(&document);
+        let first = tickets.first_pass();
+        if let Some(admitted) = document.spec.engine().admitted() {
+            admitted.share_first(&first);
+        }
+        #[cfg(feature = "follower")]
+        let digest = Arc::new(DigestInForce(Mutex::new(document.spec.digest())));
         Self {
             applied: AtomicU64::new(document.applied),
             words: AtomicU8::new(document.words()),
-            tickets: tickets::Tickets::under(&document),
+            tickets,
             listings: put_out::Listings::default(),
             document: ArcSwap::from_pointee(document),
             telling: Mutex::new(()),
@@ -1245,12 +1272,17 @@ impl InProcess {
             spec_applies: series::SpecApplies::at_start(),
             asks: AtomicBool::new(false),
             hosts: AtomicU32::new(0),
+            first,
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
             loads: task::Loads::default(),
             members: membership::Handed::default(),
             lists: HandedLists::default(),
+            #[cfg(feature = "follower")]
+            placed_by_host: series::PlacedByHost::default(),
+            #[cfg(feature = "follower")]
+            digest,
             sheds: sheds::Sheds::new(),
         }
     }
@@ -1507,7 +1539,10 @@ impl InProcess {
         if held.lease.generation != document.spec.generation() {
             let stood = document.stood_at(held.lease.generation);
             self.told_of(stood, document.spec.engine(), held, said);
-            return self.lease_said(held, said);
+            // What was kept of this lease's charge went with its own
+            // document's engine: nobody reads the listing for it.
+            self.lease_said(held, said, None);
+            return;
         }
         if document.settles_alone {
             return self.told_settling(document, held, said);
@@ -1520,24 +1555,32 @@ impl InProcess {
 
     /// [`Self::told_own`] under a document one of whose admissions may put
     /// a placed request out ([`InForce::lists`]). The word is told as
-    /// there, or with the limits' part under a document that states a
-    /// limit of tokens too ([`Self::told_settling`]). Behind it the engine
-    /// reads the word for the request it may have listed
-    /// ([`Self::lease_said`]): a request's placement ends with its lease's
-    /// last word, and no arrival puts out a request whose placement is
-    /// gone. The room of a request put out goes on there, behind the end
-    /// that the word told.
+    /// there. Behind it the engine reads the word for the request it may
+    /// have listed ([`Self::lease_said`]): a request's placement ends with
+    /// its lease's last word, and no arrival puts out a request whose
+    /// placement is gone. The room of a request put out goes on there,
+    /// behind the end that the word told.
+    ///
+    /// Under a document that states a limit of tokens too, the limits
+    /// take their part of the word last ([`Self::settling`]): the read of
+    /// the listing says whether the word ends the charge untrued, since
+    /// the charge of a request that stands put out ahead of its first
+    /// byte is trued up once. It is lent the charges that the document
+    /// keeps, and reads them for such a request alone. A document that
+    /// states no such limit reads no word of a charge there.
     ///
     /// A function of its own, out of line: a document whose admissions
     /// state no such right runs none of it.
     #[inline(never)]
     fn told_listed(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
-        if document.settles {
-            self.told_settling(document, held, said);
-        } else {
-            self.told_own(document, held, said);
+        self.told_own(document, held, said);
+        if !document.settles {
+            self.lease_said(held, said, None);
+            return;
         }
-        self.lease_said(held, said);
+        let admitted = document.spec.engine().admitted();
+        let untrued = self.lease_said(held, said, admitted.map(|admitted| &**admitted));
+        self.settling(document, held, said, untrued);
     }
 
     /// One word of a lease of `document`'s own, out of line: it is told
@@ -1558,6 +1601,7 @@ impl InProcess {
         };
         if taken {
             self.told_held(document, held, said);
+            self.wake_owed(document);
         }
     }
 
@@ -1610,6 +1654,24 @@ impl InProcess {
     #[inline(never)]
     fn told_settling(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         self.told_own(document, held, said);
+        self.settling(document, held, said, false);
+    }
+
+    /// The limits' part of a word, behind its telling
+    /// ([`Self::told_settling`]). `untrued` says that the word ends the
+    /// charge untrued, as a give-up's does ([`Admitted::given_up`]): the
+    /// word ended the placement of a request that stands put out ahead of
+    /// its first byte, and that request's charge is trued up once
+    /// ([`Self::lease_said`]). Its second run trues it up, by the word
+    /// made again. Trued up at both ends, that request was given the rest
+    /// of its estimate back twice.
+    ///
+    /// In line at its two callers: a document that lists no placed request
+    /// tells the word as it did, with no listing known.
+    ///
+    /// [`Admitted::given_up`]: crate::engine::framework::admission::Admitted::given_up
+    #[inline(always)]
+    fn settling(&self, document: &InForce, held: &HeldDecision<'_>, said: Said, untrued: bool) {
         let Some(admitted) = document.spec.engine().admitted() else {
             return;
         };
@@ -1623,6 +1685,9 @@ impl InProcess {
                         admitted.went(key);
                     }
                 }
+            }
+            Said::Completed(_) | Said::Released(..) if untrued => {
+                admitted.given_up(held, || self.clock.micros(Instant::now()));
             }
             Said::Completed(outcome) if pair && outcome.side == Side::Prefill => {
                 admitted.never_went(held);
@@ -1753,6 +1818,12 @@ impl InProcess {
     #[must_use]
     pub fn spec(&self) -> SpecHandle {
         SpecHandle(self.document.load_full())
+    }
+
+    /// The digest of the document in force, kept current by each [`Self::apply`].
+    #[cfg(feature = "follower")]
+    pub(crate) fn digest_in_force(&self) -> Arc<DigestInForce> {
+        Arc::clone(&self.digest)
     }
 
     /// The pairing of the document in force, its `plans.pd-pair.pairing`
@@ -2475,8 +2546,8 @@ impl<'d> Loaded<'_, 'd> {
     /// states no budget is made with the widest one: a stage reads the
     /// number as the time left ([`budget::shown`]).
     ///
-    /// Under a document that states a tenant's highest band the request's
-    /// band is cut to it here (`tenant_cut`). `cut` says that the request
+    /// Under a document that states a priority or reads one the request's
+    /// band is cut to its tenant's cap here (`tenant_cut`). `cut` says that the request
     /// is cut elsewhere. The engine's own placing call makes it of a cut
     /// copy, whose tenant is looked up no second time. A controller's
     /// entries and an encode request's cut it themselves, behind its
@@ -2559,9 +2630,9 @@ impl InProcess {
     /// beside it. A place that is kept as a sample ([`Self::explained`])
     /// reads the clock for its record.
     ///
-    /// Under a document that states a tenant's highest band (`tenants`)
-    /// the maker's word that its request is plain is not taken: every
-    /// request is made, so its band is cut to its tenant's and the cut is
+    /// Under a document that states a priority or reads one the maker's
+    /// word that its request is plain is not taken: every request is
+    /// made, so its band is cut to its tenant's cap and the cut is
     /// counted. A plain request states neither its tenant nor its band.
     ///
     /// A whole decision that sheds its request is counted by its reason
@@ -3038,7 +3109,7 @@ impl Loaded<'_, '_> {
     pub(crate) fn decide_decode_without_lease(
         self,
         maker: &impl LendsLists,
-        held: &super::decision::Target,
+        held: &Target,
         claimed: (super::view::Session, WorkerId),
         issued_micros: u64,
         now: Instant,
@@ -3072,7 +3143,7 @@ impl Loaded<'_, '_> {
         self,
         #[cfg(not(test))] maker: &impl LendsLists,
         #[cfg(test)] maker: &dyn LendsLists,
-        held: &super::decision::Target,
+        held: &Target,
         claimed: (super::view::Session, WorkerId),
         issued_micros: u64,
         now: Instant,
@@ -3455,7 +3526,7 @@ impl Loaded<'_, '_> {
         profile: AloneProfile,
         facts: &mut super::view::RequestFacts<'_>,
         now: Instant,
-    ) -> Result<super::decision::Target, unplaced::Unplaced> {
+    ) -> Result<(Target, LiftedVeto), unplaced::Unplaced> {
         let spec = &self.document.spec;
         let engine = spec.engine();
         let records = members.records(spec, &self.clock);
@@ -3472,7 +3543,7 @@ impl Loaded<'_, '_> {
             let target =
                 super::records::pick_drawn(engine, records, profile, workers, &live, facts);
             if let Some(target) = target {
-                return Ok(target);
+                return Ok((target, LiftedVeto::None));
             }
         }
         self.first_decided(records, workers, live, facts)
@@ -3504,7 +3575,7 @@ impl Loaded<'_, '_> {
         facts: &mut super::view::RequestFacts<'_>,
         now: Instant,
         takes: &impl Fn(&dyn Worker) -> bool,
-    ) -> Option<super::decision::Target> {
+    ) -> Option<Target> {
         let spec = &self.document.spec;
         let engine = spec.engine();
         let records = members.records(spec, &self.clock);
@@ -3520,14 +3591,9 @@ impl Loaded<'_, '_> {
         super::records::pick_drawn_ruled(engine, records, profile, workers, &live, facts, takes)
     }
 
-    /// The first target of the whole decision of `facts` over `records`,
-    /// the records of `workers`, read as `live` says
-    /// ([`records::decide`](super::records::decide)): what the decision
-    /// over a request's bare facts names first ([`Self::decide_bare_at`]),
-    /// by its whole pass or by its own draw. The decision is told what the
-    /// call's first ask of a request that states no rule tells it: nobody
-    /// reads its best rows where the document keeps none, and its first
-    /// target alone is read ([`single::decide`]).
+    /// The first target and any veto lifted by the full pass. As on a first
+    /// attempt without a route rule, skip the top scores when no stage or
+    /// sample reads them.
     ///
     /// Out of line: a draw that names its worker runs none of it.
     ///
@@ -3542,7 +3608,7 @@ impl Loaded<'_, '_> {
         workers: &[Arc<dyn Worker>],
         live: super::records::Live<'_>,
         facts: &mut super::view::RequestFacts<'_>,
-    ) -> Result<super::decision::Target, unplaced::Unplaced> {
+    ) -> Result<(Target, LiftedVeto), unplaced::Unplaced> {
         let document = self.document;
         let live = live
             .unread(!document.reads_best_rows())
@@ -3550,8 +3616,9 @@ impl Loaded<'_, '_> {
         let cx = super::view::Constraints::default();
         let engine = document.spec.engine();
         let decision = super::records::decide(engine, records, workers, &live, facts, &cx);
-        let first = place::picked(&decision)?.targets.as_slice().first();
-        first.copied().ok_or(unplaced::Unplaced::NoWorkers)
+        let pick = place::picked(&decision)?;
+        let target = pick.targets.first().ok_or(unplaced::Unplaced::NoWorkers)?;
+        Ok((*target, pick.trace.lifted))
     }
 
     /// The decision's pass: the place it answers, or its whole decision
@@ -3642,9 +3709,10 @@ impl Loaded<'_, '_> {
         };
         // The place one pick decides, with the list's value it was picked
         // over and what its request states. Under a document that states
-        // a tenant's highest band a host's own maker is not taken at its
+        // a priority or reads one a host's own maker is not taken at its
         // word that its request is plain: the request is made, and its
-        // band cut. The engine's own call says what its cut copy states.
+        // band cut. The engine's own call states the band that it made,
+        // cut already.
         let cuts = late.is_none() && self.document.cuts_bands;
         let found = match (plain().filter(|_| !cuts), single()) {
             (Some(plain), Some(lent)) if plain.phase == Phase::Single => {
@@ -3809,7 +3877,8 @@ impl Loaded<'_, '_> {
                 place::unnoted(self, made, members);
             }
         }
-        // The engine's own call makes its request of a cut copy.
+        // The engine's own call makes its request in the band that it
+        // made, cut already.
         let mut request = self.made(maker, late.is_some(), true);
         let later = request.constraints.decode_later;
         // A single, and a request of a phase its plan pairs no side of: one
@@ -4112,18 +4181,8 @@ impl DecisionEngine for InProcess {
             Said::Completed(_) => EventKind::Completed,
             Said::Released(..) => EventKind::Released,
         };
-        // A word of a decision made under an earlier document goes to the
-        // stages that stood when its lease was issued, and to no stage
-        // built since but by the part of one that hears on for what
-        // outlived a stage that stood. Its dispatch is counted by every
-        // count of sends in force: a send is a fact of its worker,
-        // whatever document decided it.
-        // A document that states a limit of tokens tells no lease in
-        // line: each word of one goes by the door out of line, where a
-        // lease's end is trued up ([`InForce::tells_own`]). A document
-        // that holds requests tells its leases here, as any other does:
-        // the engine itself hears where a booking ends
-        // ([`Issuing::BOOKS`]).
+        // Older leases still tell the issuing stages. Each dispatch also
+        // reaches the current counts. A token limit settles out of line.
         let document = self.in_force();
         if held.lease.generation != document.tells_own() {
             self.told_older(&document, held, said);
@@ -4131,8 +4190,7 @@ impl DecisionEngine for InProcess {
             Side::Single => document.takes(kind),
             _ => document.hears_leases(),
         } {
-            let sends = document.spec.engine();
-            self.told_of(sends, sends, held, said);
+            self.told_in_line(&document, held, said);
         }
     }
 

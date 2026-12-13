@@ -60,7 +60,7 @@ use tonic::service::Routes;
 use crate::{
     engine_link::EngineLink,
     health_probe,
-    kv_events::{record_with_queue, KvEventRelay, RankLoads},
+    kv_events::{self, record_with_queue, RankLoads},
     metrics::{Identity, ServicerMetrics},
     proto_json,
     servicer::{self, Shared, WireState},
@@ -433,8 +433,13 @@ impl SglangServicerServer {
             }
         }
         // One publisher per data-parallel rank: the launcher's width (the
-        // handshake's figure, which may differ, is not known yet).
-        let kv_relay = KvEventRelay::for_publisher(
+        // handshake's figure, which may differ, is not known yet). Over
+        // `tcp://` (multi-node DP), remote ranks' publisher addresses are not
+        // known until the schedulers report `kv_events_config` at handshake,
+        // so the relay starts in `Pending` and is installed in
+        // `engine::connect_engine`.
+        let kv_relay = kv_events::boot_relay_state(
+            &config.servicer.ipc_base_url,
             &config.model.kv_events_endpoint,
             Some(&config.model.kv_events_replay_endpoint),
             &config.model.kv_events_topic,

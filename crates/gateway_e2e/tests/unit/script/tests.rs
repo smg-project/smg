@@ -1141,7 +1141,7 @@ script:
   - send: { as: queued, open: true, held: true }
   - until: { metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 } }
 expect:
-  - metric: { name: smg_policy_admission_held, is: 1 }
+  - metric: { name: smg_policy_admission_requests_total, is: 9 }
 ",
     )
     .unwrap();

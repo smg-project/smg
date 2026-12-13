@@ -94,9 +94,7 @@ async fn every_hello_lists_the_vetoes_that_stand_with_the_time_each_has_left() {
 /// frame. Where that open then fails, the next hello lists it.
 #[tokio::test(start_paused = true)]
 async fn a_veto_said_ahead_of_a_welcome_follows_the_hello_and_the_next_hello_lists_it() {
-    let link = Link {
-        shared: Shared::new(),
-    };
+    let link = Link::idle();
     link.veto(WorkerId(5), BREAKER, HALF_MINUTE)
         .expect("a veto with no session");
 
@@ -125,9 +123,7 @@ async fn a_veto_said_ahead_of_a_welcome_follows_the_hello_and_the_next_hello_lis
 /// refused so. A lift makes room, and so does an end that passed.
 #[tokio::test(start_paused = true)]
 async fn the_link_holds_no_more_vetoes_than_a_controller_keeps_for_one_gateway() {
-    let link = Link {
-        shared: Shared::new(),
-    };
+    let link = Link::idle();
     let most = u64::try_from(VETOES_MAX).expect("a bound in range");
     for worker in 0..most {
         link.veto(WorkerId(worker), BREAKER, HALF_MINUTE)
@@ -191,9 +187,7 @@ async fn a_veto_that_meets_a_full_queue_ends_the_session_and_the_next_hello_list
 /// dial fails by the full queue's name, and the next hello lists the veto.
 #[tokio::test]
 async fn vetoes_ahead_of_a_welcome_leave_the_room_the_line_starts_with() {
-    let link = Link {
-        shared: Shared::new(),
-    };
+    let link = Link::idle();
     for lease in 0..LINE {
         link.queue_frame(gone(u64::try_from(lease).expect("a lease in range")));
     }
@@ -215,9 +209,7 @@ async fn vetoes_ahead_of_a_welcome_leave_the_room_the_line_starts_with() {
     assert!(link.shared.state().line.is_empty());
     drop(seat);
 
-    let link = Link {
-        shared: Shared::new(),
-    };
+    let link = Link::idle();
     let (seat, _frames) = opening(&link);
     for _ in 0..=FRAME_QUEUE - LINE {
         link.veto(WorkerId(7), BREAKER, HALF_MINUTE)
@@ -296,15 +288,26 @@ async fn a_breakers_window_is_said_once_and_a_later_window_again() {
 /// through a redial.
 #[tokio::test(start_paused = true)]
 async fn a_veto_of_the_breakers_kind_ends_with_its_session_where_the_crate_says_them() {
+    use crate::{document::spec::AppliedSpec, engine::InProcess};
+
+    let settings = |frame: Option<&GatewayFrame>| match frame.and_then(|frame| frame.frame.as_ref())
+    {
+        Some(gateway_frame::Frame::Hello(hello)) => hello.settings_digest.clone(),
+        _ => panic!("the first frame is a Hello"),
+    };
     let mut peer = Peer::new(1);
     peer.read_hello().await;
     let link = peer.link.clone();
+    link.read_spec_from(InProcess::new(AppliedSpec::unbound()).digest_in_force());
+    link.state_breaker_settings(Default::default());
     link.veto(WorkerId(8), BREAKER, HALF_MINUTE)
         .expect("a host's veto");
     link.veto(WorkerId(9), LIVENESS, HALF_MINUTE)
         .expect("a host's veto");
     drop(peer.redial(1));
     let first = within(peer.reports.next()).await;
+    let before = settings(first.as_ref());
+    assert_eq!(before.len(), 32);
     let both = [(8, BREAKER, 30_000_000), (9, LIVENESS, 30_000_000)];
     assert_eq!(listed(first), both, "a link that was not told");
 
@@ -314,6 +317,11 @@ async fn a_veto_of_the_breakers_kind_ends_with_its_session_where_the_crate_says_
     assert!(link.vetoed(WorkerId(7)), "the crate's own saying");
     drop(peer.redial_as(1, Some("gateway-b")));
     let first = within(peer.reports.next()).await;
+    assert_eq!(
+        settings(first.as_ref()),
+        before,
+        "only the veto list changed"
+    );
     assert_eq!(listed(first), [(9, LIVENESS, 30_000_000)]);
     assert!(!link.vetoed(WorkerId(7)), "the crate's own saying");
     assert!(!link.vetoed(WorkerId(8)), "the host's veto of that kind");
