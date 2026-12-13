@@ -1264,31 +1264,29 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     assert!(beside.is_ok(), "{:?}", beside.err());
 
     // A tenant and a band are the request's own on a pair's binding too,
-    // under a host that states them, as on a binding of one profile. A
-    // host that states neither refuses each by the field's own name, on
-    // either plan.
-    for (matcher, path, what) in [
-        (
-            r#""tenant":"acme""#,
-            "bindings[0].match.tenant",
-            "the tenant matcher",
-        ),
-        (
-            r#""priority":{"max":-1}"#,
-            "bindings[0].match.priority",
-            "the priority matcher",
-        ),
-    ] {
+    // as on a binding of one profile. A host that states no tenant refuses
+    // that match by the field's own name, on either plan. Every host takes
+    // a match by a band.
+    let (tenant, band) = (r#""tenant":"acme""#, r#""priority":{"max":-1}"#);
+    // A build without `in-process` refuses a match by priority.
+    let matchers: &[&str] = if cfg!(feature = "in-process") {
+        &[tenant, band]
+    } else {
+        &[tenant]
+    };
+    for &matcher in matchers {
         let paired = format!(r#"{{"match":{{"model":"m",{matcher}}},{PAIR}}}"#);
         let single = format!(r#"{{"match":{{"model":"m",{matcher}}},"profile":"first"}}"#);
         for bindings in [&paired, &single] {
             let validated = document(bindings).validate_in(&stating(), &[]);
             assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
-            assert_eq!(
-                lacks(refusal(bindings, &stock)),
-                (path.to_owned(), what),
-                "{bindings}"
-            );
+            if matcher == band {
+                let validated = document(bindings).validate_in(&stock, &[]);
+                assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
+                continue;
+            }
+            let unstated = ("bindings[0].match.tenant".to_owned(), "the tenant matcher");
+            assert_eq!(lacks(refusal(bindings, &stock)), unstated, "{bindings}");
         }
     }
     // A header is the request's own on a pair's binding too.

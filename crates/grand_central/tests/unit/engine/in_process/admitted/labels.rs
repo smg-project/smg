@@ -23,12 +23,10 @@ fn gold(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// The engine of `document` under a host that states each request's
-/// priority band and holds a binding's labels, as its catalog says.
+/// The engine of `document` under a host that holds a binding's labels,
+/// as its catalog says.
 fn holding(document: &PolicySpec) -> &'static InProcess {
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_labels();
+    let catalog = StageRegistry::builtin().holding_labels();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     let applied = applied.expect("the document validates");
     Box::leak(Box::new(InProcess::new(applied)))

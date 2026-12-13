@@ -143,6 +143,7 @@ fn full() -> WorkerRow {
         id: identity(URL, 3),
         facts,
         status: WorkerStatus::Draining,
+        overloaded: false,
         revision: 11,
         admitted_at: Instant::now(),
         maker: Default::default(),

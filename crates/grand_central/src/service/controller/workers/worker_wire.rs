@@ -85,11 +85,16 @@ pub(crate) const fn status(status: WorkerStatus) -> proto::WorkerStatus {
 
 /// The health bits a status sets, as a candidate row reads them: only a
 /// ready worker is healthy, and a draining one says so.
-pub(crate) const fn health_bits(status: WorkerStatus) -> u32 {
-    match status {
+pub(crate) const fn health_bits(status: WorkerStatus, overloaded: bool) -> u32 {
+    let bits = match status {
         WorkerStatus::Ready => proto::HealthFlag::Healthy as u32,
         WorkerStatus::Draining => proto::HealthFlag::Draining as u32,
         WorkerStatus::Pending | WorkerStatus::NotReady | WorkerStatus::Failed => 0,
+    };
+    if overloaded {
+        bits | proto::HealthFlag::Overloaded as u32
+    } else {
+        bits
     }
 }
 
@@ -139,7 +144,7 @@ fn reachable(from: Reachability) -> proto::Reachability {
 pub(crate) fn row(row: &WorkerRow) -> proto::WorkerRow {
     proto::WorkerRow {
         maker: maker(&row.maker),
-        ..told(row.id, &row.facts, row.status, row.revision)
+        ..told(row.id, &row.facts, row.status, row.overloaded, row.revision)
     }
 }
 
@@ -157,7 +162,13 @@ fn maker(by: &Registrant) -> Option<proto::Maker> {
 
 /// The wire's row of a row's parts: its numbers ([`numbers`]) with its text
 /// laid over them.
-fn told(id: WorkerId, facts: &WorkerFacts, state: WorkerStatus, revision: u64) -> proto::WorkerRow {
+fn told(
+    id: WorkerId,
+    facts: &WorkerFacts,
+    state: WorkerStatus,
+    overloaded: bool,
+    revision: u64,
+) -> proto::WorkerRow {
     let mut row = proto::WorkerRow {
         registration_key: facts.key.clone(),
         url: facts.key.clone(),
@@ -173,7 +184,7 @@ fn told(id: WorkerId, facts: &WorkerFacts, state: WorkerStatus, revision: u64) -
         policy: facts.labels.get("policy").cloned().unwrap_or_default(),
         engine: facts.engine.clone(),
         encode: stated_offer(&facts.encode),
-        ..numbers(id, facts, state, revision)
+        ..numbers(id, facts, state, overloaded, revision)
     };
     // A scrape reads the row's engine kind as its family.
     if let Some(signals) = row.signals.as_mut().filter(|signals| signals.scrape) {
@@ -188,6 +199,7 @@ fn numbers(
     id: WorkerId,
     facts: &WorkerFacts,
     state: WorkerStatus,
+    overloaded: bool,
     revision: u64,
 ) -> proto::WorkerRow {
     proto::WorkerRow {
@@ -200,7 +212,7 @@ fn numbers(
         dp_size: u32::from(facts.dp_size),
         status: status(state) as i32,
         revision,
-        health: health_bits(state),
+        health: health_bits(state, overloaded),
         pairing: facts.bootstrap_port.map(|port| proto::PairingDescriptor {
             bootstrap_port: u32::from(port),
             ..Default::default()
@@ -335,12 +347,17 @@ pub(crate) fn removed(last: &WorkerRow) -> Event {
 }
 
 /// A status change.
-pub(crate) fn status_changed(id: WorkerId, from: WorkerStatus, to: WorkerStatus) -> Event {
+pub(crate) fn status_changed(
+    id: WorkerId,
+    from: WorkerStatus,
+    to: WorkerStatus,
+    overloaded: bool,
+) -> Event {
     Event::Status(proto::StatusChanged {
         worker_id: id.0,
         old: status(from) as i32,
         new: status(to) as i32,
-        health: health_bits(to),
+        health: health_bits(to, overloaded),
     })
 }
 
@@ -395,7 +412,13 @@ fn weight(facts: &WorkerFacts, labels: &BTreeMap<String, String>) -> usize {
             string::encoded_len(tag, text)
         }
     };
-    let mut row = numbers(WorkerId(u64::MAX), facts, WorkerStatus::Ready, u64::MAX);
+    let mut row = numbers(
+        WorkerId(u64::MAX),
+        facts,
+        WorkerStatus::Ready,
+        true,
+        u64::MAX,
+    );
     row.incarnation = u64::MAX;
     row.overload = Some(proto::OverloadThresholds {
         queue_limit: Some(u32::MAX),
@@ -485,7 +508,7 @@ fn maker_weight(maker: &Registrant) -> usize {
 )]
 pub(crate) fn carried(facts: &WorkerFacts) -> Result<(), Refused> {
     const WHY: &str = "the log's row does not carry this fact: not served by this build";
-    let sent = told(WorkerId(0), facts, WorkerStatus::Ready, 1);
+    let sent = told(WorkerId(0), facts, WorkerStatus::Ready, false, 1);
     let back = told_row(&sent, Instant::now())?.facts;
     let lost = [
         ("row.pairing", back.pairing != facts.pairing),
@@ -586,7 +609,14 @@ pub(crate) fn start_again(floor: Position) -> proto::WorkerEvent {
 /// the store never tells. An entry's kind says which it is: a status
 /// entry holds no row, and its event tells none.
 pub(crate) fn member(entry: &Entry) -> Option<proto::WorkerEvent> {
-    let (epoch, told) = match &entry.event {
+    let (epoch, told) = member_at(entry, None)?;
+    Some(event(told, entry.at.seq, epoch, entry.at.term))
+}
+
+// A waiting registration can report later health. Only the write says
+// whether the new worker inherited the old worker's state.
+pub(super) fn member_at(entry: &Entry, now: Option<&WorkerRow>) -> Option<(u64, Event)> {
+    Some(match &entry.event {
         Written::Member {
             epoch,
             change,
@@ -594,16 +624,16 @@ pub(crate) fn member(entry: &Entry) -> Option<proto::WorkerEvent> {
             left,
         } => {
             let told = match (*change, row.as_deref(), left.as_deref()) {
-                (MembershipChange::Registered { .. }, Some(new), _) => registered(new),
+                (MembershipChange::Registered { .. }, Some(new), _) => {
+                    registered(now.unwrap_or(new))
+                }
                 (
                     MembershipChange::Relabelled { .. } | MembershipChange::Resized { .. },
-                    Some(now),
+                    Some(new),
                     _,
-                ) => relabelled(now),
-                // A fresh row is pending: any other status the write left
-                // came over from the old incarnation.
+                ) => relabelled(now.unwrap_or(new)),
                 (MembershipChange::Replaced { .. }, Some(new), Some(old)) => {
-                    replaced(old, new, new.status != WorkerStatus::Pending)
+                    replaced(old, now.unwrap_or(new), new.status != WorkerStatus::Pending)
                 }
                 (MembershipChange::Removed { .. }, _, Some(last)) => removed(last),
                 _ => return None,
@@ -615,11 +645,11 @@ pub(crate) fn member(entry: &Entry) -> Option<proto::WorkerEvent> {
             id,
             from,
             to,
+            overloaded,
             ..
-        } => (*epoch, status_changed(*id, *from, *to)),
+        } => (*epoch, status_changed(*id, *from, *to, *overloaded)),
         Written::Term | Written::Generation { .. } => return None,
-    };
-    Some(event(told, entry.at.seq, epoch, entry.at.term))
+    })
 }
 
 /// A log entry as a standby is sent it. An entry this build

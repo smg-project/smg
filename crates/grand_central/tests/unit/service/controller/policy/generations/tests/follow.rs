@@ -700,6 +700,7 @@ impl Journal for TakesAfterARead {
         _: WorkerId,
         _: WorkerStatus,
         _: WorkerStatus,
+        _: bool,
         _: Arc<[String]>,
     ) -> bool {
         true

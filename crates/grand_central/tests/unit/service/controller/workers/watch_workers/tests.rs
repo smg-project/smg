@@ -524,6 +524,7 @@ fn a_page_is_cut_at_its_bytes_as_well_as_at_its_rows() {
                 ..WorkerFacts::default()
             },
             status: WorkerStatus::Ready,
+            overloaded: false,
             revision: 1,
             admitted_at: Instant::now(),
             maker: Default::default(),
@@ -796,6 +797,80 @@ fn clock() -> Instant {
 /// writes and reads at quarters, so that none of its instants is one of
 /// that task's looks.
 const QUARTER: Duration = Duration::from_millis(250);
+
+#[tokio::test(start_paused = true)]
+async fn veto_changes_replicate_without_restarting_the_list_settle_time() {
+    use crate::store::LeadWord;
+
+    for (relabel, change_status, held) in [
+        (false, false, false),
+        (true, false, true),
+        (false, true, true),
+    ] {
+        let run = fresh(9_000);
+        let mut moved = run.feed.moved();
+        let id = run.register(0, 1, "model-a");
+        stand(&run.objects, &run.store, id, WorkerStatus::Ready);
+        let lost = Position {
+            seq: 1_000,
+            term: 1,
+        };
+        let mut stream = run.watch(Start::After(lost), &[]);
+        parks(&mut stream, Waker::noop());
+        time::timeout(LOOK, moved.changed())
+            .await
+            .expect("the feed saw the registration")
+            .expect("the feed is live");
+        assert!(run.store.decides_nothing(clock()));
+        let mut revision = 1;
+        let mut veto = false;
+        let start = clock();
+        time::advance(QUARTER).await;
+        while clock() < start + SETTLE + 2 * LOOK {
+            time::advance(LOOK / 2).await;
+            if clock() == start + 3 * LOOK + QUARTER {
+                if relabel {
+                    run.objects
+                        .patch(&run.store, id, WorkerPatch::default(), revision)
+                        .expect("a relabel");
+                    revision += 1;
+                }
+                if change_status {
+                    stand(&run.objects, &run.store, id, WorkerStatus::NotReady);
+                }
+            }
+            let at = run.head();
+            let epoch = run.store.epoch();
+            let proof = run.store.list_proof().expect("no pending worker");
+            let report = |value| {
+                run.store
+                    .overload_told(id, revision, Some(value), LeadWord::FREE, || {
+                        Arc::from(["model-a".to_owned()])
+                    })
+            };
+            veto = !veto;
+            if !veto {
+                assert!(report(false));
+            }
+            assert!(report(veto));
+            time::timeout(LOOK, moved.changed())
+                .await
+                .expect("the feed saw the veto change")
+                .expect("the feed is live");
+            assert_eq!(run.head().seq, at.seq + 1);
+            assert_eq!(run.store.epoch(), epoch + 1);
+            assert_eq!(run.store.list_proof(), Some(proof));
+            if clock() < start + SETTLE {
+                assert!(run.store.decides_nothing(clock()));
+            }
+        }
+        assert_eq!(run.store.decides_nothing(clock()), held);
+        assert!(matches!(
+            next(&mut stream).await.event,
+            Some(Event::SnapshotRequired(_))
+        ));
+    }
+}
 
 #[test]
 fn a_watchs_models_are_held_to_a_rows_bounds() {

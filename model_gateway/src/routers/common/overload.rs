@@ -203,22 +203,24 @@ pub fn shed_if_worker_overloaded(
     ))
 }
 
-/// Shed a disaggregated dispatch the decode side cannot admit: the `rooms`
-/// bootstrap rooms it needs do not fit in the engine's running `window`, and
-/// none freed inside the admission wait.
+/// Shed a disaggregated dispatch the selected decode cannot admit: the `rooms`
+/// bootstrap rooms it needs do not fit in the engine's running `window`, now
+/// or within the admission wait, while a decode the request can pair with
+/// could hold them.
 ///
 /// Same client-visible answer as the two vetoes above — the request was never
 /// sent, and the wait already outlived any backoff a retry would add — under
 /// its own decision branch, because here the *pair* is full rather than a
 /// threshold being crossed. The counts are in the message because the two
 /// causes need different operator responses: a transient full window versus a
-/// batched request that is permanently wider than the pair.
+/// batched request wider than this pair.
 pub(crate) fn shed_pd_admission(
     worker: &str,
     model_id: &str,
     window: usize,
     rooms: usize,
 ) -> Response {
+    Metrics::record_pd_admission_shed();
     shed(
         BRANCH_PD_ADMISSION_SHED,
         STAGE_PD_ADMISSION,
@@ -226,6 +228,26 @@ pub(crate) fn shed_pd_admission(
         format!(
             "Decode worker '{worker}' for model '{model_id}' could not admit {rooms} \
              request(s) within its running window of {window}"
+        ),
+    )
+}
+
+const PD_REQUEST_WIDER_THAN_DECODE_WINDOW_ERROR_CODE: &str = "pd_request_wider_than_decode_window";
+
+/// Refuse a plan that no decode the request can pair with could ever hold:
+/// `widest` is the widest of their windows and `rooms` what the plan needs on
+/// that decode.
+pub(crate) fn refuse_wider_than_decode_window(
+    model_id: &str,
+    widest: usize,
+    rooms: usize,
+) -> Response {
+    error::bad_request(
+        PD_REQUEST_WIDER_THAN_DECODE_WINDOW_ERROR_CODE,
+        format!(
+            "This request to model '{model_id}' needs {rooms} concurrent requests \
+             on the widest decode that can serve it, which holds at most {widest} concurrent requests. \
+             Split it into smaller requests."
         ),
     )
 }

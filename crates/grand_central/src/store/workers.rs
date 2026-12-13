@@ -445,8 +445,9 @@ pub struct WorkerRow {
     pub id: WorkerId,
     pub facts: WorkerFacts,
     pub status: WorkerStatus,
-    /// Moves on each facts write, never on a status change; a racing write
-    /// guards on it; the view's lists reuse a member's reading until it moves.
+    /// The controller's veto. False gives no opinion.
+    pub overloaded: bool,
+    /// Each write of facts advances this guard for racing writes and cached list entries.
     pub revision: u64,
     /// When the row was created on the host's clock.
     pub admitted_at: Instant,
@@ -484,6 +485,7 @@ pub enum MembershipChange {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        overloaded: bool,
     },
     /// The facts of a row changed without a new incarnation.
     Relabelled {
@@ -496,6 +498,18 @@ pub enum MembershipChange {
 }
 
 impl MembershipChange {
+    pub(super) fn status_change(self) -> Option<(WorkerId, WorkerStatus, WorkerStatus, bool)> {
+        match self {
+            Self::StatusChanged {
+                id,
+                from,
+                to,
+                overloaded,
+            } => Some((id, from, to, overloaded)),
+            _ => None,
+        }
+    }
+
     /// The engine's membership event for this change; a status change is a
     /// health signal, not a membership event, so it maps to none.
     pub fn as_lifecycle(&self) -> Option<Membership<'static>> {

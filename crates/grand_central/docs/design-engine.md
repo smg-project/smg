@@ -25,7 +25,7 @@ No stage is kept unless both documents were validated over one stage table: the 
 A profile's stages are built from its own block, the document's `view`, its `signals` and the `plugins` entry of each plugin the profile names.
 A change to `signals` rebuilds every profile.
 For the view, `AppliedSpec::keep_from` compares the fields that `ViewSpec::same_for_stages` checks.
-A change to `view.headers`, `view.routing_key` or both keeps the stages if the other fields agree.
+A change to `view.headers`, `view.priority`, `view.routing_key` or any of them keeps the stages if the other fields agree.
 A change to any other view field rebuilds every profile.
 
 A changed `plugins` entry builds anew the profiles that name its plugin, and no other.
@@ -307,7 +307,7 @@ pub struct RequestFacts<'a> {
     pub model: &'a str,            // the resolved model id
     pub phase: Phase,              // Single, Prefill, Decode or Encode
     pub tenant: Identity<'a>,      // the tenant
-    pub priority: i32,             // priority band
+    pub priority: i32,             // the requested band on entry, the cut band in a stage's view
     pub streaming: bool,
     pub max_output_tokens: u32,
     pub prompt_tokens: u32,        // the prompt's token ids, counted; 0 for a request of text alone
@@ -606,7 +606,7 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
 
    - the request is plain and a single one;
 
-   - the document states no tenant's highest band (`tenants`), or the engine's own placing call asks: under such a document a request that its host's maker hands is built, so that its band is cut;
+   - the document neither states nor reads priority, or the engine's own placing call asks with the [cut band](policy-spec.md#tenants).
 
    - the host handed one list;
 
@@ -789,7 +789,9 @@ Only a session key can use `session_key_keeps_overloaded_owner`.
    At one seed the decision names the same workers, issues the same lease and tells each stage the same as the decision over the built request.
    Under a document where a count of sends is all that takes a lease's event, and no sample is kept, the bare decision issues no lease.
    Neither does the decision over a single request that the one call built (section 6).
-   No routing key is derived, no block is hashed, no ring is asked, and the decision reads no header.
+
+   This pass derives no routing key, hashes no block and asks no ring.
+   Its picker and scorer read no header.
    A document that keeps a sample keeps one as on the whole pass.
    The list's value keeps the place's answer beside the profile one pick decides (5.2).
    A host's own maker states its request's seed where it builds the request, so its request is built.

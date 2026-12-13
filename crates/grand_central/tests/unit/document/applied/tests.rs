@@ -386,8 +386,9 @@ fn a_later_spec_keeps_the_stages_of_a_profile_whose_text_did_not_change() {
 /// profiles, however the list changed: it grew, it shrank, or it
 /// changed inside. So does one whose view differs in its routing key
 /// alone: a host reads both for a request, and no stage is built from
-/// either. Each other field of the view, changed alone, builds every
-/// profile anew, beside the same header list and beside another.
+/// either. Each other field of the view but its priority table, changed
+/// alone, builds every profile anew, beside the same header list and
+/// beside another.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
@@ -432,7 +433,7 @@ fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
         next.keep_from(&standing);
         assert_eq!(kept(&next, &standing), ([true; 3], true), "keys {at}");
     }
-    // Each other field of the view, changed alone.
+    // Each other field of the view but its priority table, changed alone.
     type Edit = fn(&mut ViewSpec);
     let fields: [Edit; 7] = [
         |view| view.block_size = Some(32),
@@ -477,6 +478,31 @@ fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
         let mut next = applied(&full(swap));
         next.keep_from(&standing);
         assert_eq!(kept(&next, &standing), ([false; 3], true), "swap {at}");
+    }
+}
+
+/// A later spec whose view differs in its priority table alone keeps its
+/// profiles too, whichever word of the table changed: no stage is built
+/// from the table.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_view_that_differs_in_its_priority_table_alone_keeps_every_profile() {
+    let applied = |spec: &PolicySpec| AppliedSpec::validate(spec).expect("a valid document");
+    let standing = applied(&doc(KEPT));
+    type Edit = fn(&mut crate::document::PrioritySpec);
+    let edits: [Edit; 3] = [
+        |priority| priority.header = "x-importance".to_owned(),
+        |priority| {
+            priority.values.insert("rush".to_owned(), 25);
+        },
+        |priority| priority.default = -1,
+    ];
+    for (at, edit) in edits.into_iter().enumerate() {
+        let mut later = doc(KEPT);
+        edit(&mut later.view.priority);
+        let mut next = applied(&later);
+        next.keep_from(&standing);
+        assert_eq!(kept(&next, &standing), ([true; 3], true), "edit {at}");
     }
 }
 
