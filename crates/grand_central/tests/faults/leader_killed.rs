@@ -9,33 +9,41 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use smg_grand_central::service::elector::ElectionSettings;
+use smg_grand_central::{
+    document::PolicySpec, service::elector::ElectionSettings, stages::StageRegistry,
+};
 
 use crate::{
-    bed::{Arrivals, Controllers, Decisions, Gateway, KillAt, MockWorker, Programs, Retries, PACE},
+    bed::{
+        Arrivals, Controllers, Decisions, Gateway, KillAt, MockWorker, Programs, Replication,
+        Retries, PACE,
+    },
     load::Load,
     replicas::ROOM,
 };
 
-/// A standby times the lease from its own first sight of the dead leader's
-/// last renewal. It checks once per renew period (#11743).
+/// The standby first sees the last renewal up to one renew period after
+/// the kill (#11743). Only a follower out of sync then waits two more (#11570).
 fn leads_between(
     lease: ElectionSettings,
-    copies: bool,
+    replication: Replication,
+    took_unsynced: bool,
     renewal_age: Duration,
-) -> Option<RangeInclusive<Duration>> {
-    let periods = if copies {
-        1
-    } else {
-        1 + UNSYNCED_EXTRA_PERIODS
+) -> Result<RangeInclusive<Duration>, &'static str> {
+    let remaining = lease
+        .duration
+        .checked_sub(renewal_age)
+        .filter(|left| !left.is_zero())
+        .ok_or("the lease expired before the kill")?;
+    let extra = match (replication, took_unsynced) {
+        (Replication::Off, true) => return Err("a replica with replication off waited for sync"),
+        (Replication::Refused, false) => return Err("the refused follower did not wait for sync"),
+        (_, true) => lease.renew_period * UNSYNCED_EXTRA_PERIODS,
+        (_, false) => Duration::ZERO,
     };
-    let remaining = lease.duration.checked_sub(renewal_age)?;
-    let latest = lease.duration + lease.renew_period * periods;
-    (!remaining.is_zero()).then_some(remaining..=latest)
+    Ok(remaining + extra..=lease.duration + lease.renew_period + extra)
 }
 
-/// A standby out of sync at its first sight of the lease may wait two
-/// renew periods more (#11570).
 const UNSYNCED_EXTRA_PERIODS: u32 = 2;
 
 /// A link's redial: a wait cut to 1 s, plus up to 1 s (`LinkKeeper::start`).
@@ -98,8 +106,9 @@ profiles:
 admissions:
   gate:
     load_limits:
-      - used: {{ load.running: 1, sent.requests: 1 }}
-        capacity_per_worker: {LIMIT}
+      single:
+        - limit: {LIMIT}
+          metrics: [{{ name: load.running }}, {{ name: sent.requests }}]
     scheduler:
       mode: enforce
       retry_after_s: {{ min: 1, max: 5 }}
@@ -114,32 +123,51 @@ bindings:
     )
 }
 
+#[test]
+fn the_fault_policy_runs_on_a_host_that_holds_requests() {
+    let spec = serde_yaml::from_str::<PolicySpec>(&spec_text()).expect("the fault policy parses");
+    spec.validate_in(&StageRegistry::builtin().holding_requests(), &[])
+        .expect("the controller can enforce the admission");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the smg and mock-worker programs: cargo build -p smg -p mock-worker"]
 async fn a_synced_standby_takes_over_a_leader_killed_just_after_a_renewal() {
-    killed_under_load(true, KillAt::AfterRenewal).await;
+    killed_under_load(Replication::Copying, KillAt::AfterRenewal).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the smg and mock-worker programs: cargo build -p smg -p mock-worker"]
 async fn a_synced_standby_takes_over_a_leader_killed_just_before_a_renewal() {
-    killed_under_load(true, KillAt::BeforeRenewal).await;
+    killed_under_load(Replication::Copying, KillAt::BeforeRenewal).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the smg and mock-worker programs: cargo build -p smg -p mock-worker"]
-async fn a_standby_that_copies_nothing_takes_over_a_leader_killed_just_after_a_renewal() {
-    killed_under_load(false, KillAt::AfterRenewal).await;
+async fn a_standby_with_replication_off_takes_over_a_leader_killed_just_after_a_renewal() {
+    killed_under_load(Replication::Off, KillAt::AfterRenewal).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the smg and mock-worker programs: cargo build -p smg -p mock-worker"]
-async fn a_standby_that_copies_nothing_takes_over_a_leader_killed_just_before_a_renewal() {
-    killed_under_load(false, KillAt::BeforeRenewal).await;
+async fn a_standby_with_replication_off_takes_over_a_leader_killed_just_before_a_renewal() {
+    killed_under_load(Replication::Off, KillAt::BeforeRenewal).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the smg and mock-worker programs: cargo build -p smg -p mock-worker"]
+async fn an_unsynced_follower_takes_over_a_leader_killed_just_after_a_renewal() {
+    killed_under_load(Replication::Refused, KillAt::AfterRenewal).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the smg and mock-worker programs: cargo build -p smg -p mock-worker"]
+async fn an_unsynced_follower_takes_over_a_leader_killed_just_before_a_renewal() {
+    killed_under_load(Replication::Refused, KillAt::BeforeRenewal).await;
 }
 
 /// A standby that copies nothing leads with no worker: the fleet registers again.
-async fn killed_under_load(copies: bool, at: KillAt) {
+async fn killed_under_load(replication: Replication, at: KillAt) {
     let case = async {
         let programs = Programs::find().expect("the programs");
         // Kept unless the case passes: a failure's logs stay to be read.
@@ -147,7 +175,7 @@ async fn killed_under_load(copies: bool, at: KillAt) {
         dir.disable_cleanup(true);
         writeln!(
             std::io::stdout().lock(),
-            "LEADER_KILLED copies={copies} at={at:?} logs={}",
+            "LEADER_KILLED replication={replication:?} at={at:?} logs={}",
             dir.path().display()
         )
         .expect("stdout");
@@ -155,7 +183,7 @@ async fn killed_under_load(copies: bool, at: KillAt) {
         let spec = dir.path().join("policy.yaml");
         std::fs::write(&spec, spec_text()).expect("the spec file");
 
-        let mut controllers = Controllers::start(&spec, copies)
+        let mut controllers = Controllers::start(&spec, replication)
             .await
             .expect("the controllers start");
         let mut workers = Vec::with_capacity(WORKERS);
@@ -170,6 +198,7 @@ async fn killed_under_load(copies: bool, at: KillAt) {
             .register(&fleet)
             .await
             .expect("the registrations");
+        let copies = replication == Replication::Copying;
         if copies {
             controllers
                 .caught_up(&ids)
@@ -212,19 +241,23 @@ async fn killed_under_load(copies: bool, at: KillAt) {
 
         let before = decisions(&gateways).await;
         let (killed, renewal_age) = controllers.kill_leader(at).await.expect("the kill");
-        let bounds = leads_between(controllers.election(), copies, renewal_age)
-            .expect("the lease was still current at the kill");
-        let latest = *bounds.end();
         let killed_wall = SystemTime::now() - killed.elapsed();
-        let led_after = controllers
-            .promoted(latest + ROOM)
-            .await
-            .expect("the standby leads")
-            - killed;
+        let led_after = controllers.promoted().await.expect("the standby leads") - killed;
         // The old leader is dead: the controller's placements are the new one's.
         let at_promotion = decisions(&gateways).await;
+        let took_unsynced = controllers
+            .took_unsynced()
+            .await
+            .expect("the promotion log");
+        let bounds = leads_between(
+            controllers.election(),
+            replication,
+            took_unsynced,
+            renewal_age,
+        )
+        .expect("a current lease and the expected replication state");
         let answered_within = if copies {
-            latest + REDIALS_WITHIN
+            *bounds.end() + REDIALS_WITHIN
         } else {
             controllers
                 .register(&fleet)
@@ -299,7 +332,8 @@ async fn killed_under_load(copies: bool, at: KillAt) {
         let alone_after: Vec<u64> = after.iter().map(|decided| decided.alone()).collect();
         writeln!(
             std::io::stdout().lock(),
-            "LEADER_KILLED copies={copies} at={at:?} led_ms={} answered_ms={:?} requests={} \
+            "LEADER_KILLED replication={replication:?} took_unsynced={took_unsynced} at={at:?} \
+             led_ms={} answered_ms={:?} requests={} \
              failed={} alone_held={alone_held:?} alone_during={alone_during:?} \
              alone_after={alone_after:?} \
              peak_before={peak_before} peak_during={peak_during} peak_after={peak_after} \
@@ -411,28 +445,39 @@ fn a_standby_leads_no_sooner_than_the_lease_left_at_the_kill() {
         (ms(3_000), ms(0), false),
         (ms(3_500), ms(2_200), false),
     ];
-    for copies in [true, false] {
+    for replication in [Replication::Copying, Replication::Off] {
         for (renewal_age, led, in_bounds) in rows {
-            let allowed = leads_between(lease, copies, renewal_age);
+            let allowed = leads_between(lease, replication, false, renewal_age);
             assert_eq!(
-                allowed.is_some_and(|bounds| bounds.contains(&led)),
+                allowed.is_ok_and(|bounds| bounds.contains(&led)),
                 in_bounds,
-                "renewed {renewal_age:?} before the kill, led {led:?} after, copies={copies}"
+                "renewed {renewal_age:?} before the kill, led {led:?} after, {replication:?}"
             );
         }
     }
 }
 
 #[test]
-fn at_default_lease_settings_a_synced_standby_leads_within_4_s_an_unsynced_one_within_6_s() {
+fn only_a_follower_out_of_sync_waits_two_more_renew_periods() {
     let lease = ElectionSettings::default();
-    for renewal_age in [Duration::ZERO, lease.renew_period] {
-        for (copies, within) in [(true, 4), (false, 6)] {
-            let bounds = leads_between(lease, copies, renewal_age).expect("a current renewal");
+    let seconds = Duration::from_secs;
+    for (replication, took_unsynced, bounds) in [
+        (Replication::Off, false, Some((3, 4))),
+        (Replication::Off, true, None),
+        (Replication::Copying, false, Some((3, 4))),
+        (Replication::Copying, true, Some((5, 6))),
+        (Replication::Refused, false, None),
+        (Replication::Refused, true, Some((5, 6))),
+    ] {
+        for age in [
+            Duration::ZERO,
+            Duration::from_millis(950),
+            lease.renew_period,
+        ] {
             assert_eq!(
-                *bounds.end(),
-                Duration::from_secs(within),
-                "renewed {renewal_age:?} before the kill, copies={copies}"
+                leads_between(lease, replication, took_unsynced, age).ok(),
+                bounds.map(|(early, late)| seconds(early) - age..=seconds(late)),
+                "{replication:?}, took_unsynced={took_unsynced}, age={age:?}"
             );
         }
     }

@@ -16,8 +16,6 @@ use crate::{
     server::http_client,
 };
 
-mod load_reports;
-
 fn worker(
     url: &str,
     model: &str,

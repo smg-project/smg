@@ -1106,6 +1106,14 @@ fn draining_with_room(view: &proto::Snapshot, worker: u64, held: usize, gateway:
         && leases.next().is_none()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Replication {
+    Copying,
+    Off,
+    /// The standby follows, but the leader refuses its replication calls.
+    Refused,
+}
+
 /// Where a kill lands in the leader's renew cycle.
 #[derive(Clone, Copy, Debug)]
 pub enum KillAt {
@@ -1193,16 +1201,18 @@ const NUMBERS: usize = 16;
 const LOAD_POLL_MS: &str = "100";
 
 impl Controllers {
-    /// Starts the leader, then the standby on the leader's replication
-    /// port at an address of its own, and waits until both name the first
-    /// as the leader. A standby that `copies` follows the leader's log; one
-    /// that does not takes callers' names as told without `replication`,
-    /// and follows no leader.
-    pub async fn start(spec: &Path, copies: bool) -> Result<Self, String> {
+    /// Plaintext replication needs both replicas to accept stated identities.
+    pub async fn start(spec: &Path, replication: Replication) -> Result<Self, String> {
         let lease = lease_dir();
         let file = lease.path().join("lease");
         let election = ElectionSettings::default();
-        let leader_flags = flags(spec, "control,replication");
+        let with_replication = "control,replication";
+        let (leader_told, standby_told) = match replication {
+            Replication::Copying => (with_replication, with_replication),
+            Replication::Off => (with_replication, "control"),
+            Replication::Refused => ("control", with_replication),
+        };
+        let leader_flags = flags(spec, leader_told);
         let mut started = Err("no number was tried".to_owned());
         for port in pair::ports(LEADER).take(NUMBERS) {
             started = Replica::start_on(
@@ -1230,17 +1240,12 @@ impl Controllers {
             }
             tokio::time::sleep(PACE).await;
         }
-        let told = if copies {
-            "control,replication"
-        } else {
-            "control"
-        };
         let standby = Replica::start_on(
             "faults-standby",
             (STANDBY, port),
             Lease::File(&file),
             election,
-            &flags(spec, told),
+            &flags(spec, standby_told),
         )?;
         let mut replicas = vec![leader, standby];
         let mut record = Record::default();
@@ -1512,23 +1517,39 @@ impl Controllers {
         ))
     }
 
-    /// Asks the standby who leads until it answers that it does, above the
-    /// dead leader's term, inside `within`: the instant that answer
-    /// returned.
-    pub async fn promoted(&mut self, within: Duration) -> Result<Instant, String> {
+    /// When the standby first answered as leader above the dead leader's term.
+    pub async fn promoted(&mut self) -> Result<Instant, String> {
         let answer = self
             .record
-            .promoted(&mut self.replicas[1..], self.term, within)
+            .promoted(&mut self.replicas[1..], self.term, ROOM)
             .await?;
         self.leads = 1;
         self.term = answer.info.term;
         Ok(answer.returned)
     }
 
+    /// A follower in sync at its first read of the last renewal can lose sync before promotion.
+    pub async fn took_unsynced(&self) -> Result<bool, String> {
+        let replica = &self.replicas[self.leads];
+        let term = self.term;
+        if !replica.logs(|r| r.takes().contains(&term)).await {
+            return Err(format!("no leading line for term {term}"));
+        }
+        took_unsynced(&replica.log(), term)
+            .ok_or_else(|| format!("no took_unsynced on the leading line for term {term}"))
+    }
+
     /// No two replicas answered as the leader at once over the run.
     pub fn check(&self) -> Result<(), String> {
         self.record.check()
     }
+}
+
+fn took_unsynced(log: &str, term: u64) -> Option<bool> {
+    log.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|entry| entry["fields"]["message"] == "leading" && entry["fields"]["term"] == term)
+        .and_then(|entry| entry["fields"]["took_unsynced"].as_bool())
 }
 
 fn flags<'a>(spec: &'a Path, told: &'a str) -> [&'a OsStr; 6] {
@@ -1575,6 +1596,17 @@ fn lease_read(value: u8) -> LeaseRead {
     LeaseRead {
         started: TokioInstant::now(),
         bytes: vec![value],
+    }
+}
+
+#[test]
+fn the_sync_state_comes_from_the_leading_line_for_the_promoted_term() {
+    let log = r#"{"fields":{"message":"leading","term":2,"took_unsynced":false}}
+{"fields":{"message":"following","term":3,"took_unsynced":false}}
+{"fields":{"message":"leading","term":3,"took_unsynced":true}}
+{"fields":{"message":"leading","term":4}}"#;
+    for (term, expected) in [(1, None), (2, Some(false)), (3, Some(true)), (4, None)] {
+        assert_eq!(took_unsynced(log, term), expected, "term {term}");
     }
 }
 

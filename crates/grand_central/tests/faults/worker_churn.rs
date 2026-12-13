@@ -32,7 +32,7 @@ use tokio::{
 use crate::{
     bed::{
         decision_not_kept, gateway_for, Controllers, CountedWorker, Explanations, Gateway, History,
-        LoadClient, Programs, Receipt, Retries,
+        LoadClient, Programs, Receipt, Replication, Retries,
     },
     load::{Load, MODEL},
     net::loopback,
@@ -94,8 +94,9 @@ profiles:
 admissions:
   gate:
     load_limits:
-      - used: {{ load.running: 1, sent.requests: 1 }}
-        capacity_per_worker: {LIMIT}
+      single:
+        - limit: {LIMIT}
+          metrics: [{{ name: load.running }}, {{ name: sent.requests }}]
     scheduler:
       mode: enforce
       retry_after_s: {{ min: 1, max: 5 }}
@@ -140,7 +141,7 @@ async fn churned_under_load(churn: Churn) {
         let spec = dir.path().join("policy.yaml");
         std::fs::write(&spec, spec_text()).expect("the spec file");
 
-        let controllers = Controllers::start(&spec, true)
+        let controllers = Controllers::start(&spec, Replication::Copying)
             .await
             .expect("the controllers start");
         let mut workers = Vec::with_capacity(WORKERS);
