@@ -1128,6 +1128,34 @@ fn a_force_variable_set_to_zero_does_not_force_and_an_empty_one_is_unset() {
     assert!(!truthy(None));
 }
 
+#[test]
+fn the_listener_help_distinguishes_plaintext_replication_from_mutual_tls() {
+    let command = <Cli as clap::CommandFactory>::command();
+    let help = |id: &str| {
+        command
+            .get_arguments()
+            .find(|arg| arg.get_id() == id)
+            .and_then(|arg| arg.get_help())
+            .expect("the flag has help")
+            .to_string()
+    };
+    let listen = help("replication_listen");
+    assert!(
+        listen.contains("--identity-as-told replication"),
+        "{listen}"
+    );
+    assert!(listen.contains("--replication-client-ca"), "{listen}");
+    let identity = help("identity_as_told");
+    assert!(identity.contains("Replicate"), "{identity}");
+    assert!(identity.contains("client certificate"), "{identity}");
+    let ca = help("replication_client_ca");
+    assert!(
+        ca.contains("--tls-cert") && ca.contains("--tls-key"),
+        "{ca}"
+    );
+    assert!(ca.contains("without its controller ID"), "{ca}");
+}
+
 /// The flag's long help says how YAML reads: an operator meets the rule
 /// before a start refuses a number where a field takes text.
 #[test]
@@ -1139,6 +1167,22 @@ fn the_spec_files_help_says_how_yaml_reads() {
     let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(words.contains("quoted where a field takes text"), "{help}");
     assert!(words.contains("a key with no value is null"), "{help}");
+}
+
+/// The store flag's long help states the start's rule: a newer file that
+/// does not run is passed over, as the bind passes it over.
+#[test]
+fn the_spec_stores_help_says_a_start_runs_the_newest_file_that_runs() {
+    let help = <Cli as clap::CommandFactory>::command()
+        .render_long_help()
+        .to_string();
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rule = "The newest generation on file that runs is applied at the start";
+    assert!(words.contains(rule), "{help}");
+    assert!(
+        !words.contains("one that does not run refuses the start"),
+        "{help}"
+    );
 }
 
 #[test]

@@ -33,7 +33,7 @@ use crate::{
 /// three seconds.
 fn holding(queue_size: u16, wait_ms: u32) -> &'static InProcess {
     let written = json!({
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 3, "max": 3 },
@@ -45,9 +45,7 @@ fn holding(queue_size: u16, wait_ms: u32) -> &'static InProcess {
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     Box::leak(Box::new(InProcess::new(
         applied.expect("the document validates"),

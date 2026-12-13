@@ -30,9 +30,8 @@
 //! The controller steps it aside from the pair it names, and judges a
 //! request for an admission at its first attempt alone.
 //!
-//! A request states its caller's priority band to the controller, and the
-//! controller's spec finds the request's binding by it: a single request's
-//! and a pair's.
+//! The engine reads the priority header of a single request or a pair and
+//! states its band to the controller, which finds the binding by it.
 //!
 //! A limit of the controller's spec under `count-only` refuses no request:
 //! the controller counts what the limit would refuse.
@@ -615,7 +614,7 @@ async fn select_held_of(
         stated
     };
     let admitted =
-        stage.admit_encode_prefill_decode_workers(MODEL, inputs, None, items, demand, pictured);
+        stage.admit_encode_prefill_decode_workers(MODEL, || inputs, None, items, demand, pictured);
     let mut admitted = std::pin::pin!(admitted);
     // The stage counts where it selects, behind its wait: each poll runs
     // under the case's own recorder.
@@ -1350,8 +1349,12 @@ fn judging_each_request() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"p":{"filter":["healthy","not-tried"],"pick":"passthrough"}},
         "admissions":{"batch":{
-            "load_limits":[{"pool":"prefill","used":{"sent.requests":1},
-                "capacity_per_worker":64}],
+            "load_limits":{
+                "prefill":[{
+                    "limit":64,
+                    "metrics":[{"name":"sent.requests"}]
+                }]
+            },
             "scheduler":{"retry_after_s":{"min":3,"max":3},
                 "queues":[{"priority":0,"size":8,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"plan":"epd",
@@ -1644,6 +1647,7 @@ fn routing_of(rid: &str) -> RoutingSnapshot {
         decode_needs_vision: false,
         language_model_reads_grids: true,
         cache_partition: CachePartitionDemand::default(),
+        runtime_pin: None,
     }
 }
 
@@ -2228,12 +2232,10 @@ async fn one_turn(stage: &WorkerSelectionStage, app: &AppContext) -> (RequestCon
     (ctx, placed)
 }
 
-/// Says the sends of the request a stage placed in `ctx`, as the dispatch
-/// behind the stage says them: a pair's prefill where it goes out, then the
-/// request's guards, a single request's or the decode's. What it answers
-/// holds those sends.
+/// Holds the prefill and then the single worker's or decode's load as dispatch would.
 fn say_sent(ctx: &mut RequestContext) -> (Option<PrefillLoadGuard>, LoadGuards) {
-    let prefill = ctx.state.pd_prefill_guard.take().map(PrefillAhead::sent);
+    let ahead = ctx.state.pd_prefill_guard.take();
+    let prefill = ahead.map(|ahead| ahead.sent().0);
     let workers = ctx.state.workers.as_ref().expect("the stage placed it");
     (prefill, LoadGuards::new(workers, None))
 }
@@ -2534,8 +2536,12 @@ fn keeping_decode_spec(wait_ms: u32) -> PolicySpec {
             "sessions":{{"sticky":{{"sticky_header":"{SESSION_HEADER}","inflight_cap":65535,
                                     "rule_placed":"untold","sides":["decode"]}}}},
             "admissions":{{"batch":{{
-                "load_limits":[{{"pool":"decode","used":{{"sent.requests":1}},
-                    "capacity_per_worker":1}}],
+                "load_limits":{{
+                    "decode":[{{
+                        "limit":1,
+                        "metrics":[{{"name":"sent.requests"}}]
+                    }}]
+                }},
                 "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":0,"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
@@ -2945,25 +2951,22 @@ async fn a_grpc_single_request_over_a_limit_its_controller_counts_is_answered_42
     served.stopped().await;
 }
 
-/// A limit of tokens its controller counts charges a gRPC request the size
-/// its frame states. A request the tenant limiter charges states its
-/// body's size, the count of its token ids: three for the request of these
-/// cases. The controller's spec takes seven tokens a minute, in `enforce`,
-/// so its answers place two such requests at the most, and an ask behind
-/// them is over the budget. A frame that stated no size would be charged
-/// no token, and its controller would refuse no ask.
+/// Without the tenant limiter's three-token charge, a frame would never exhaust the budget.
 #[tokio::test]
 async fn a_limit_of_tokens_its_controller_counts_charges_the_size_a_grpc_frame_states() {
-    use crate::app_context::worker_follower_tests::{limited_to, limits_refusal};
+    use crate::app_context::worker_follower_tests::{limit_counted, limited_to, limits_refusal};
 
     const SIZE: u32 = 3;
     const FIT: u32 = 2;
-    let served = served_under(limited_to("tokens_per_minute", FIT * SIZE + 1)).await;
+    const BUDGET: u32 = FIT * SIZE;
+    let refill = Duration::from_secs(60) * ((FIT + 1) * SIZE - BUDGET) / BUDGET;
+    assert!(refill > WITHIN, "a third grant takes only {refill:?}");
+    let served = served_under(limited_to("tokens_per_minute", BUDGET)).await;
     let (app, stage) = single_under(&served, "grpc://127.0.0.1:8442").await;
 
-    let (refusal, placed, by_controller) = asked_until_refused(&stage, &app, true).await;
+    let (refusal, _, by_controller) = asked_until_refused(&stage, &app, true).await;
     limits_refusal(refusal);
-    assert!(placed >= FIT, "the controller passed two sizes: {placed}");
+    assert_eq!(limit_counted(served.admin, "passed").await, u64::from(FIT));
     assert!(by_controller <= FIT, "and no ask more: {by_controller}");
     assert!(stands(&app), "the session stood throughout");
 
@@ -3130,6 +3133,7 @@ fn binding_the_bands_over_default(pair: bool) -> PolicySpec {
     };
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "tenants":{{"*":{{"max_priority":200}}}},
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "bindings":[{{"match":{{"model":"*","priority":{{"min":1}}}},{plan}}}]}}"#
     );
@@ -3241,16 +3245,13 @@ async fn turn_as(
 /// A request under a controller is taken by the binding its caller's band
 /// names, in a stage of `mode`. The controller's spec binds the bands over
 /// `default` alone ([`binding_the_bands_over_default`]), and the gateway
-/// takes that spec. Every tenant's highest class is `system` at this
-/// gateway, so a tenant's request under the priority header `interactive`
-/// or `system` is in such a band. The gateway states the band with its ask
-/// and the controller finds the binding by it: the controller's own answer
-/// places such a request.
+/// takes that spec. Its cap of 200 lets the engine ask for the band of
+/// `interactive` or `system` from the priority header, with or without
+/// tenant meta. The controller's own answer places such a request.
 ///
-/// A tenant's request under no priority header or under `bulk` is bound to
-/// nothing. So is a request that states no caller: it is in band zero under
-/// any header. The stage answers each the 501 of a model with no plan
-/// bound, and the request takes no worker.
+/// A request under no priority header or under `bulk` is bound to nothing.
+/// The stage answers it the 501 of a model with no plan bound, and the
+/// request takes no worker.
 ///
 /// An answer that comes behind the stage's wait leaves its request to the
 /// gateway's own engine, which runs the same spec. So the case asks until
@@ -3271,12 +3272,8 @@ async fn a_request_is_taken_by_the_binding_its_band_names(mode: WorkerSelectionM
     } else {
         tell("grpc://127.0.0.1:8481", Role::Single);
     }
-    let settings = RouterConfig {
-        priority_scheduler_default_max_class: "system".to_owned(),
-        ..RouterConfig::default()
-    };
     let told = if pair { 2 } else { 1 };
-    let (app, stage) = stage_under(&served, settings, pushed, told, mode).await;
+    let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, told, mode).await;
     let turn = |caller, class| turn_in_class(&stage, &app, caller, class);
 
     let mut last = None;
@@ -3295,18 +3292,19 @@ async fn a_request_is_taken_by_the_binding_its_band_names(mode: WorkerSelectionM
         theirs.is_ok(),
         "its controller places the band: last {last:?}"
     );
-    for class in ["interactive", "system"] {
-        let placed = turn(true, Some(class)).await;
-        assert!(placed.is_ok(), "under {class}: {placed:?}");
-    }
     let unbound = Err((StatusCode::NOT_IMPLEMENTED, NO_PLAN_BOUND_CODE.to_owned()));
-    for (caller, class) in [
-        (true, None),
-        (true, Some("bulk")),
-        (false, Some("interactive")),
-    ] {
-        let refused = turn(caller, class).await;
-        assert_eq!(refused, unbound, "a caller: {caller}, under {class:?}");
+    for caller in [true, false] {
+        for class in ["interactive", "system"] {
+            let placed = turn(caller, Some(class)).await;
+            assert!(
+                placed.is_ok(),
+                "a caller: {caller}, under {class}: {placed:?}"
+            );
+        }
+        for class in [None, Some("bulk")] {
+            let refused = turn(caller, class).await;
+            assert_eq!(refused, unbound, "a caller: {caller}, under {class:?}");
+        }
     }
     assert!(stands(&app), "the session stood throughout");
 

@@ -5,6 +5,8 @@ mod by_estimate;
 mod by_request;
 pub(super) mod canary;
 mod decode_again;
+#[path = "pair/rule/figures.rs"]
+mod figures;
 mod issued;
 mod named;
 #[path = "pair/lent/no_block.rs"]
@@ -19,6 +21,8 @@ pub(super) mod rows;
 mod rule_cell;
 #[path = "pair/rule/ruled.rs"]
 mod ruled;
+#[path = "pair/rule/ruled_ring.rs"]
+mod ruled_ring;
 pub(super) mod trace_rows;
 #[path = "pair/lent/trees.rs"]
 mod trees;
@@ -731,6 +735,7 @@ fn a_refused_pair_keeps_no_claim_on_either_side() {
         let admits = |worker: &dyn Worker| !prefills.contains(&worker_id(worker));
         let ruled = PlaceRequest {
             admits: Some(&admits),
+            made: Default::default(),
             ..keyed
         };
         let shed = Unplaced::Shed {
@@ -1395,6 +1400,7 @@ fn a_second_decode_call_behind_one_that_took_no_decode_keeps_the_keys_first_pin(
     let nobody = |_: &dyn Worker| false;
     let ruled = PlaceRequest {
         admits: Some(&nobody),
+        made: Default::default(),
         ..keyed
     };
     assert_eq!(placement.decode_again(&ruled), Err(Unplaced::NoWorkers));

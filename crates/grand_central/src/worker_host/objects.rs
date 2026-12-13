@@ -98,6 +98,12 @@ use self::since::Since;
 /// write of one status, [`Since::anew`] after a cut laid whole.
 type Dating = fn(&Since, ObjectStatus, Instant);
 
+/// The models whose last ring the holder keeps ([`Objects::ring`]). A ring
+/// holds 150 points a worker, 16 bytes each: 2.4 megabytes at a thousand
+/// workers. A name past these lays its next ring whole.
+#[cfg(feature = "in-process")]
+const RINGS_KEPT: usize = 8;
+
 /// Says once a process that the host's own client cache built no client,
 /// with the cause the cache returns. Every row asks that cache for the
 /// same client, so a fleet of them is one fact. Each object that dials
@@ -441,6 +447,14 @@ pub struct Objects<G> {
     /// for when it cut the generation's lists ([`Self::unstated`]).
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
+    /// The ring the holder laid last for each of a few models
+    /// ([`Self::ring`]), the latest lay first: a model's next generation
+    /// lays its ring over the one kept here. A ring names its workers by
+    /// address alone, so no worker stays alive by a kept ring. Behind a
+    /// lock that is a leaf of the holder's order: it is held for a read or
+    /// a write of this list alone, and under it nothing is taken.
+    #[cfg(feature = "in-process")]
+    rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
 }
 
 impl<G> fmt::Debug for Objects<G> {
@@ -538,6 +552,8 @@ impl<G: Generation> Objects<G> {
             leaving: AtomicU32::new(0),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
+            #[cfg(feature = "in-process")]
+            rings: Mutex::new(Vec::new()),
         }
     }
 
@@ -802,6 +818,11 @@ impl<G: Generation> Objects<G> {
     /// The registry the objects stand in.
     pub fn registry(&self) -> &Arc<WorkerRegistry<G>> {
         &self.registry
+    }
+
+    #[cfg(feature = "controller")]
+    fn judges_overload(&self, worker: &dyn Worker) -> bool {
+        worker.metadata().overload.is_enabled() && self.dials(worker)
     }
 
     /// Whether this host dials `worker`, as a host's load monitor asks
@@ -1470,13 +1491,13 @@ impl<G: Generation> Objects<G> {
         // ends first, or only its entry leaves where it hands its running
         // state on, and the trees learn what `tell_a_list_left` decides.
         let others = |other: &RowRevision| other.row != row.id;
-        let mut handed = None;
+        let mut handed = false;
         if let Some(other) = self.standing(&id).filter(others) {
             if old == OldLife::Ends {
                 self.end(other.row);
                 id = self.registry.reserve_id_for_url(&row.facts.key);
             } else {
-                handed = self.object_of(other.row);
+                handed = true;
                 let mut held = self.held.write();
                 #[cfg(feature = "controller")]
                 held.tell_a_list_left(other.row, &object, &row.facts);
@@ -1537,7 +1558,27 @@ impl<G: Generation> Objects<G> {
         // hands on: it is a removal's. A next life admitted anew counts its
         // probes anew and reads pending unless such a mark stands.
         let told_draining = object.status() == ObjectStatus::Draining;
-        let clear_drain = handed.is_some() && !told_draining;
+        let clear_drain = handed && !told_draining;
+        // A controller may have a newer verdict on the old handle. Wait out
+        // that write and mark the fresh runtime so the registry transfers
+        // its count without lowering the flag during the swap. A verdict
+        // stands only on the thresholds that made it.
+        #[cfg(feature = "controller")]
+        if let Some(old) = standing.as_ref().filter(|old| {
+            self.judges_overload(object.as_ref()) && same_thresholds(&old.object, &object)
+        }) {
+            let previous = &old.object;
+            let carry = |worker: &Arc<dyn Worker>| {
+                if Arc::ptr_eq(worker, previous) && worker.is_overloaded() {
+                    if let Some(state) = object.runtime_state() {
+                        state.set_overloaded(true);
+                    }
+                }
+                ((), None)
+            };
+            self.registry
+                .apply_if_revision(&id, previous.revision(), carry);
+        }
         let laid_over = Arc::clone(&object);
         if old == OldLife::HandsOnAnew {
             self.registry
@@ -1551,12 +1592,6 @@ impl<G: Generation> Objects<G> {
         // one it was built in, or the one it took from an object it was
         // laid in the place of. A word that names another is dated here.
         self.date_status(&id, object.revision(), Since::follow);
-        if let Some(standing) = &standing {
-            self.release_verdict(&standing.object, &object);
-        }
-        if let Some(handed) = &handed {
-            self.release_verdict(handed, &object);
-        }
         if standing.is_some() || left.is_some() {
             // Behind the registry's write the object counts on the running
             // state it took there: the entry answers its own count.
@@ -1583,27 +1618,11 @@ impl<G: Generation> Objects<G> {
         };
         self.held.write().replace(row.id, Some((id, laid)));
     }
+}
 
-    /// Release the overload verdict `laid` took from `standing` where only `standing`
-    /// states a threshold: no report would clear it. A write through `standing` of the
-    /// value its flag lacks takes the overload writers' lock and is dropped (one of the
-    /// held value returns before it, [`WorkerRegistry::set_worker_overloaded`]), to
-    /// wait out a writer from before the swap; then the release is the flag's last write.
-    fn release_verdict(&self, standing: &Arc<dyn Worker>, laid: &Arc<dyn Worker>) {
-        let judged = |object: &Arc<dyn Worker>| object.metadata().overload.is_enabled();
-        if !judged(standing) || judged(laid) {
-            return;
-        }
-        // The swap went through: the registry holds `laid`, and no longer
-        // `standing`.
-        let held = self.registry.get_by_url(laid.url());
-        if !held.is_some_and(|held| Arc::ptr_eq(&held, laid)) {
-            return;
-        }
-        self.registry
-            .set_worker_overloaded(standing, !standing.is_overloaded());
-        self.registry.set_worker_overloaded(laid, false);
-    }
+/// Whether two objects judge overload by the same thresholds.
+fn same_thresholds(one: &Arc<dyn Worker>, other: &Arc<dyn Worker>) -> bool {
+    one.metadata().overload == other.metadata().overload
 }
 
 /// A removal of row `id`: `told`, the store's write, then `behind` where it
@@ -1687,12 +1706,39 @@ impl Objects<Members> {
     /// Laid once, at the generation's first ask of it, after its lists are
     /// cut ([`Self::lent`]): a generation none of whose requests states a
     /// place lays none.
+    ///
+    /// `model` is the name the asking request states. The holder keeps the
+    /// ring it laid last under the name the registry finds the generation
+    /// by, so an alias and its model keep one ring. It keeps [`RINGS_KEPT`]
+    /// names, and lays a name's next ring over its kept one: the workers
+    /// both generations hold keep their points, and only the ones that
+    /// joined are hashed ([`MembersRing`]). A name's first ring is laid
+    /// whole, and so is the ring of a name the holder keeps no more.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(dead_code, reason = "a controller's deciding thread asks it")
     )]
-    pub(crate) fn ring<'a>(&self, generation: &'a Members) -> &'a MembersRing {
-        generation.ring(|members| self.fixed_facts(members))
+    pub(crate) fn ring<'a>(&self, generation: &'a Members, model: &str) -> &'a MembersRing {
+        // The name of a ring this ask lays. Only a lay reads the registry
+        // for it: an ask that finds the ring laid reads nothing.
+        let mut laid: Option<Box<str>> = None;
+        let before = || {
+            let name = self.registry.resolve_model_alias(model);
+            let name: Box<str> = name.as_deref().unwrap_or(model).into();
+            let rings = self.rings.lock();
+            let kept = rings.iter().find(|(kept, _)| *kept == name);
+            let kept = kept.map(|(_, ring)| Arc::clone(ring));
+            laid = Some(name);
+            kept
+        };
+        let ring = generation.ring(|members| self.fixed_facts(members), before);
+        if let Some(name) = laid {
+            let mut rings = self.rings.lock();
+            rings.retain(|(kept, _)| *kept != name);
+            rings.insert(0, (name, Arc::clone(ring)));
+            rings.truncate(RINGS_KEPT);
+        }
+        ring
     }
 
     /// How many of the holder's rows name an engine family, and how many a

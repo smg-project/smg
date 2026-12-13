@@ -656,6 +656,7 @@ fn row_of(facts: WorkerFacts) -> WorkerRow {
         id: identity(&facts.key, facts.incarnation),
         facts,
         status: WorkerStatus::Pending,
+        overloaded: false,
         revision: 1,
         admitted_at: Instant::now(),
         maker: Registrant::Control,
@@ -684,6 +685,7 @@ fn store_of(n: usize) -> (MemoryStore, Vec<WorkerId>) {
             id,
             from: WorkerStatus::Pending,
             to: WorkerStatus::Ready,
+            overloaded: false,
         };
         store.follow(Position::default(), epoch + 1, ready, None);
         let landed = MemoryStore::epoch(&store);
@@ -1115,6 +1117,54 @@ mod in_process {
         let spec = AppliedSpec::validate_in(&document, &stages, &[]);
         let spec = spec.expect("the stages hold the scorer");
         Box::leak(Box::new(InProcess::new(spec)))
+    }
+
+    /// What an answer allocates from its parts to its send, beside what its
+    /// guard allocates: a count adds nothing to an answer that keeps a box
+    /// already. A request its host placed in its controller's stead that
+    /// keeps nothing else allocates one box for the count, and only such a
+    /// request does.
+    #[cfg(feature = "follower")]
+    #[test]
+    fn an_answer_allocates_a_box_for_a_count_only_where_it_keeps_nothing_else() {
+        use smg_grand_central::{engine::ByHost, tracking::Placed};
+
+        let engine = engine_of(None);
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker("http://w0:8000", MODEL)]);
+        let cell = ListCell::default();
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(LentList::of(&list, &cell)));
+        request.without_controller = Some(ByHost::Late);
+        let placement = engine.place(&request).expect("a worker of the list");
+        let owed = placement.without_controller();
+        assert!(owed.is_some(), "the placement owes its count");
+        let worker = Arc::clone(&placement.worker);
+        // From the answer's parts to its guard and its count, all let go.
+        let sent = |key: Option<&str>, owed| {
+            let made = || Placed::by_engine(Arc::clone(&worker), None, key).counting(owed);
+            let send = || {
+                let answer = made();
+                answer.take_count().count();
+                drop(answer.guard(None));
+            };
+            allocations_during(send).1
+        };
+        let rows = || {
+            [
+                sent(None, None),
+                sent(None, owed),
+                sent(Some("k"), None),
+                sent(Some("k"), owed),
+            ]
+        };
+        // A key's first send allocates two more once; the second pass counts.
+        rows();
+        let rows = rows();
+        assert_eq!(
+            rows[1],
+            rows[0] + 1,
+            "a classic pick owing its count: one box"
+        );
+        assert_eq!(rows[3], rows[2], "a count adds nothing to a box");
     }
 
     /// What a request a host in process holds from its decision to its

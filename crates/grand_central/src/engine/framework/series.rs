@@ -47,13 +47,13 @@ const TICKETS: Family = Family {
     kind: "counter",
     help: "Tickets by their end.",
 };
-/// Placed requests that an arrival put out ahead of their first byte, by
-/// `admission`, by their own `band` and by the band of that arrival,
-/// `by_band`: under a queue that says `can_preempt`.
+/// Placed requests that an arrival put out, ahead of their first byte or
+/// behind it, by `admission`, by their own `band` and by the band of that
+/// arrival, `by_band`: under a queue that says `can_preempt`.
 const PREEMPTED: Family = Family {
     name: "smg_policy_admission_preempted_total",
     kind: "counter",
-    help: "Placed requests put out ahead of their first byte.",
+    help: "Placed requests that an arrival put out.",
 };
 /// The tickets an admission holds now: those that wait, the count its
 /// cap bounds. A ticket whose turn came is not in it, taken up or not.
@@ -70,7 +70,7 @@ const WAIT: Family = Family {
     help: "How long a ticket waited.",
 };
 /// A load limit's use over its ceiling in one model's pool, by `admission`,
-/// `model` and `load_limit`.
+/// `model`, `role` and `load_limit`, its index in the role's list.
 const LOAD_LIMIT_USE: Family = Family {
     name: "smg_policy_admission_load_limit_use_ratio",
     kind: "gauge",
@@ -104,9 +104,9 @@ const LIMIT_TOKENS: Family = Family {
     kind: "counter",
     help: "Tokens of a rate limit's charged requests at their ends, by kind.",
 };
-/// Requests whose stated priority band stood over the highest band of
-/// their tenant (`tenants`), each at its first decision. No label: a
-/// document may name 1,024 tenants.
+/// Requests whose asked priority band stood over their tenant's cap
+/// (`tenants`), each at its first decision. No label: a document may
+/// name 65,536 tenants.
 const TENANT_CUTS: Family = Family {
     name: "smg_policy_tenant_priority_cut_total",
     kind: "counter",
@@ -148,6 +148,13 @@ const SHEDS: Family = Family {
     kind: "counter",
     help: "Sheds answered, by reason and by the stage or check that stopped the decision.",
 };
+/// The requests a host placed in its controller's stead, by [`crate::engine::ByHost`].
+#[cfg(feature = "follower")]
+const PLACED_WITHOUT_CONTROLLER: Family = Family {
+    name: "smg_policy_placed_without_controller_total",
+    kind: "counter",
+    help: "Requests a gateway under a controller placed by itself, by why.",
+};
 
 /// A shed's reason as [`SHEDS`] labels it: lower case, as the page's other
 /// labels read. The contract's own words for a reason stand on the wire and
@@ -186,8 +193,8 @@ impl Engine {
     /// tenant's highest ([`TENANT_CUTS`]) to `out`: its two head lines and
     /// its one row, `count`. The count is its caller's: the engine over
     /// worker lists keeps it for its life, across documents. An engine
-    /// whose document states no such band (`tenants`) leaves `out` as it
-    /// was.
+    /// whose document neither states a priority nor reads one leaves
+    /// `out` as it was.
     pub(crate) fn render_tenant_cuts(&self, count: u64, out: &mut String) {
         let Family { name, kind, help } = TENANT_CUTS;
         if self.cuts_bands() {
@@ -214,6 +221,19 @@ impl Engine {
                 out,
                 "{name}{{reason=\"{reason}\",name=\"{stage}\"}} {count}"
             );
+        }
+    }
+
+    /// Appends [`PLACED_WITHOUT_CONTROLLER`]'s rows above zero to `out`.
+    #[cfg(feature = "follower")]
+    pub(crate) fn render_placed_without_controller(rows: &[(&str, u64)], out: &mut String) {
+        if rows.iter().all(|&(_, count)| count == 0) {
+            return;
+        }
+        let Family { name, kind, help } = PLACED_WITHOUT_CONTROLLER;
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+        for &(reason, count) in rows.iter().filter(|&&(_, count)| count > 0) {
+            let _ = writeln!(out, "{name}{{reason=\"{reason}\"}} {count}");
         }
     }
 
@@ -245,18 +265,22 @@ impl Engine {
             text.tickets(&tickets, held.map_or(0, |(_, waiting)| *waiting));
         });
         let mut load_limits = Vec::new();
-        admitted.uses_told(|load_limit, idle| {
-            let names = (load_limit.admission.to_owned(), load_limit.model.to_owned());
+        admitted.uses_told(|load_limit, idle, reached| {
+            let names = (
+                load_limit.admission.to_owned(),
+                load_limit.model.to_owned(),
+                load_limit.role.to_owned(),
+            );
             // A load limit of the encoders that closes nothing reads 0.
             let ratio = if idle {
                 0.0
             } else {
-                ratio(load_limit.used, load_limit.ceiling)
+                ratio(load_limit.used, load_limit.ceiling, reached)
             };
             load_limits.push((names, load_limit.load_limit, ratio, load_limit.workers));
         });
-        for ((admission, model), load_limit, ratio, workers) in &load_limits {
-            text.load_limit((admission, model, *load_limit), *ratio, *workers);
+        for ((admission, model, role), load_limit, ratio, workers) in &load_limits {
+            text.load_limit((admission, model, role, *load_limit), *ratio, *workers);
         }
         admitted.limit_counts(|admission, limit, counts| {
             text.limit((admission, limit), counts);
@@ -291,13 +315,23 @@ pub(crate) fn render_hosts(hosts: u32, out: &mut String) {
     let _ = writeln!(out, "{name} {hosts}");
 }
 
-/// A load limit's use over its ceiling. A load limit that counts no worker
-/// has no ceiling to stand under: it reads 1, the ratio a crossed load
-/// limit begins at. A load limit of the encoders that closes nothing is not
-/// read here: its caller writes 0 for it ([`Engine::render_series`]).
-fn ratio(used: f64, ceiling: f64) -> f64 {
+/// A load limit's use over its ceiling. A use at its ceiling reads 1 at the
+/// least: `reached` is the latch's own test of the two
+/// ([`admission::reaches`]), made where the use is read
+/// ([`admission::Admitted::uses_told`]). A sum that stands a step under
+/// its ceiling is crossed, and its ratio says so. A load limit that
+/// counts no worker has no ceiling to stand under: it reads 1, the ratio
+/// a crossed load limit begins at. A load limit of the encoders that
+/// closes nothing is not read here: its caller writes 0 for it
+/// ([`Engine::render_series`]).
+fn ratio(used: f64, ceiling: f64, reached: bool) -> f64 {
     if ceiling > 0.0 {
-        used / ceiling
+        let plain = used / ceiling;
+        if reached {
+            plain.max(1.0)
+        } else {
+            plain
+        }
     } else {
         1.0
     }
@@ -405,12 +439,12 @@ impl Text {
     /// its use over its ceiling, and the workers it counts.
     fn load_limit(
         &mut self,
-        (admission, model, load_limit): (&str, &str, usize),
+        (admission, model, role, load_limit): (&str, &str, &str, usize),
         ratio: f64,
         workers: u32,
     ) {
         let labels = format!(
-            "{{admission=\"{}\",model=\"{}\",load_limit=\"{load_limit}\"}}",
+            "{{admission=\"{}\",model=\"{}\",role=\"{role}\",load_limit=\"{load_limit}\"}}",
             escaped(admission),
             escaped(model)
         );

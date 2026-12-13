@@ -12,7 +12,7 @@ An admission can also set rate limits: [Rate limit tenants](rate-limit-tenants.m
 ## What a hold does
 
 1. A spec lists its admissions by name, and a binding points to one.
-2. Each request has a *priority band*, a number for how urgent it is.
+2. Each request has a [priority band](policy-spec.md#tenants), its number after its tenant's cap.
    Bands up to the highest queue priority may wait, or every band if the top queue states none.
 3. A request in any other band is never held: it is *placed*, which means that a worker is chosen for it, as before.
 4. The admission measures how busy the workers are, with one to four *load limits*.
@@ -44,8 +44,11 @@ profiles:
 admissions:
   batch:
     load_limits:
-      - used: { load.queued: 1, sent.requests: 1 }
-        capacity_per_worker: 4
+      single:
+        - limit: 4
+          metrics:
+            - name: load.queued
+            - name: sent.requests
     scheduler:
       mode: enforce
       retry_after_s: { min: 10, max: 30 }
@@ -61,7 +64,7 @@ bindings:
 
 | Field | Here | What it does |
 |---|---|---|
-| `load_limits` | one load limit | The load limits, four at most: [Load limits](#load-limits) explains them. |
+| `load_limits` | one load limit of the `single` role | The load limits by role, four at most: [Load limits](#load-limits) explains them. |
 | `scheduler` | its three words | The hold: its mode, its `Retry-After` and its queues. An admission with a load limit writes one. |
 | `mode` | `enforce` | Holds requests; `count-only`, the default, only checks and counts. |
 | `retry_after_s` | 10 to 30 | The range of seconds that a refusal's `Retry-After` is drawn from; each end is from 1 to 65535. |
@@ -79,7 +82,7 @@ An admission that no binding names is off: it checks and counts nothing.
 This spec writes only the words that it needs: [Load limits](#load-limits) lists a load limit's other words, and [Admissions](policy-spec.md#admissions) shows the block with every word.
 
 A spec from an earlier release may write words that left this block: it is refused at the first of them, one word at a time.
-[The field reference](spec-field-reference.md#the-seven-words-of-the-old-layout) says where each went.
+[The field reference](spec-field-reference.md#the-six-words-of-the-old-layout) says where each went.
 An admission that wrote no `priority` then held the bands below 0 alone, so its queue writes `priority: -1`, as the queue above does.
 
 The load limit adds two values for each worker: its queued requests, `load.queued`, and the requests sent to it since its last load report that have not ended, `sent.requests`.
@@ -94,15 +97,15 @@ Each model's held requests then get their turns in order, at that instant, until
 A queue can change that order: [Which requests it holds](#which-requests-it-holds) says how.
 Room that a `load.` figure still counts for ended work comes back all at once, at the worker's next report.
 
-A client marks a request as batch work with the header `x-smg-priority: bulk`, which puts it in band -100.
+Under this spec a client can lower a batch request to band -100 with `x-smg-priority: bulk`.
 
-With two workers, the load limit's ceiling is 8: a capacity of 4 for each worker.
+With two workers, the load limit's ceiling is 8: a limit of 4 for each worker.
 Say the workers' last load reports show 3 and 4 queued requests, so the load limit's use is 7.
 One `bulk` request is then placed at once: with it the use is 8, which fits, and the load limit is then crossed.
 The next `bulk` request waits, because the load limit is crossed.
 
-A request with no such header is placed as before, whatever the load limit shows.
-By default a load limit clears once its use falls to nine tenths of its ceiling, here 7.2: [Load limits](#load-limits) explains `reopen`.
+An unmarked gateway request stays in band 0 under this spec, so it passes the hold whatever the load limit shows.
+By default a load limit clears once its use falls to 90 percent of its ceiling, here 7.2: [Load limits](#load-limits) explains `reopen_at_percent`.
 The use counts whole requests, so the load limit clears when later reports or the ends of sent requests bring it down to 7, and the waiting request is placed.
 
 An SMG gateway runs this spec: start it with `--grand-central on --policy-spec FILE`, and leave `--priority-scheduler-enabled` off.
@@ -119,7 +122,7 @@ A load limit counts a pool, the workers that serve one model, and no single work
 While the pool has room, the profile alone chooses the worker.
 A picker such as `power-of-two` compares two workers at random, so it can choose a full one while another has room.
 The `has-room` filter bounds one worker, by a rule of the same kind.
-This spec adds one to the worked example's profile, with the load limit's own `used`:
+This spec adds one to the worked example's profile, with the same metrics as the load limit, in the filter's own words `used` and `capacity_per_worker`:
 
 <!-- a host that holds requests -->
 ```yaml
@@ -140,8 +143,11 @@ profiles:
 admissions:
   batch:
     load_limits:
-      - used: { load.queued: 1, sent.requests: 1 }
-        capacity_per_worker: 4
+      single:
+        - limit: 4
+          metrics:
+            - name: load.queued
+            - name: sent.requests
     scheduler:
       mode: enforce
       retry_after_s: { min: 10, max: 30 }
@@ -171,12 +177,14 @@ Under `enforce` it holds.
 |---|---|---|
 | An SMG gateway alone | Yes. | Yes, with the gateway's priority scheduler off. |
 | SMG gateways that ask a controller | Yes. | Yes, with each gateway's priority scheduler off. |
-| A program that links the library | Yes, where it states its requests' bands (`stating_priorities`). | Yes, where it also keeps a held request until its turn (`holding_requests`). |
+| A program that links the library | Yes. | Yes, where it keeps a held request until its turn (`holding_requests`). |
+
+A cap under `"*"` alone needs no tenant declaration from the host.
 
 A queue's `can_preempt` acts under `enforce`, in a program that also waits for the word that puts a placed request out.
 An SMG gateway waits for it, alone and under a controller.
 A program that links the library waits for it where it places through `InProcess::preemptible`.
-It also tells the engine each answer's first byte, and ends a request that is put out.
+It also tells the engine each answer's first byte, and stops a request that is put out at its worker.
 
 The *controller* is the standalone Grand Central service that several gateways ask: [Run the service](service.md) covers it.
 Under a controller, the controller keeps the hold: one order and one cap for all its gateways.
@@ -192,28 +200,15 @@ The priority scheduler is the gateway's own, set by its flags; this page's plain
 
 ## Which requests it holds
 
-A request's priority band is its *class* as a number.
-The gateway reads the class from the request's `x-smg-priority` header, and caps it at the highest class that the caller's *tenant* may use.
-A tenant is one caller, as the gateway knows it.
-
-| Class | Band |
-|---|---|
-| `system` | 200 |
-| `interactive` | 100 |
-| `default` | 0 |
-| `bulk` | -100 |
-
-A request with no such header, or with a value that is not a class, is `default`.
-`--priority-scheduler-default-max-class` sets the highest class for every tenant, and its default is `default`.
-With that default, a header of `interactive` or `system` counts as `default`.
-The file that `--priority-scheduler-config` points to can set another class for one tenant.
-The gateway reads both with its priority scheduler off too.
+A queue takes a request by its priority after the [tenant's cap](policy-spec.md#tenants).
+The policy spec can name its own priority header and values, and a tenant can have a priority of its own.
+With the default table and no written cap, a caller can mark work down to `bulk`, while `interactive` and `system` both reach band 0.
 
 A queue holds its own `priority` and every lower number above the next queue's priority.
 The lowest queue holds every number below its own.
 
-A lone queue with `priority: -1` holds every band below 0, including `bulk`, and never a request with no class.
-A queue that takes priority 0 holds unmarked requests too.
+A lone queue with `priority: -1` holds every band below 0: `bulk`, and an unmarked request whose tenant's `priority` puts it there.
+A queue that takes priority 0 holds unmarked requests at the table's default of 0 too.
 A queue that leaves `priority` out is the top queue: it takes every band above the other queues, and every band where it stands alone.
 One queue at most leaves it out.
 A request whose band no queue takes is never held.
@@ -231,6 +226,7 @@ The queue at 99 holds priorities -99 through 99.
 apiVersion: smg.policy/v1
 view:
   max_report_age_ms: 15000
+tenants: { "*": { max_priority: 100 } }
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -239,8 +235,11 @@ profiles:
 admissions:
   batch:
     load_limits:
-      - used: { load.queued: 1, sent.requests: 1 }
-        capacity_per_worker: 4
+      single:
+        - limit: 4
+          metrics:
+            - name: load.queued
+            - name: sent.requests
     scheduler:
       mode: enforce
       retry_after_s: { min: 10, max: 30 }
@@ -260,11 +259,11 @@ bindings:
     admission: batch
 ```
 
-The middle queue holds band 0, so an unmarked request waits in it too.
-A request is of band 100 only where its tenant may state `interactive`.
-A `system` request, band 200, falls in no queue: where its tenant may state it, this admission never holds it.
+The cap of 100 lets callers reach the `interactive` queue.
+When the workers are busy, an unmarked gateway request waits in the middle queue at 0 and a `system` request in the first at 100.
+With a cap of 200 for its tenant, a `system` request would pass all three queues.
 
-The example leaves out the scheduler's `size`, a load limit's `pool`, `headroom` and `reopen` and each queue's `order` and `can_preempt`: they keep their defaults.
+The example leaves out the scheduler's `size`, the load limit's `headroom_percent` and `reopen_at_percent` and each queue's `order` and `can_preempt`: they keep their defaults.
 It leaves out each queue's `starvation_threshold_ms` and `reserved_share` too, so no queue ages or reserves.
 
 The scheduler's own `size` bounds every queue together.
@@ -304,8 +303,11 @@ profiles:
 admissions:
   batch:
     load_limits:
-      - used: { load.queued: 1, sent.requests: 1 }
-        capacity_per_worker: 4
+      single:
+        - limit: 4
+          metrics:
+            - name: load.queued
+            - name: sent.requests
     scheduler:
       mode: enforce
       retry_after_s: { min: 10, max: 30 }
@@ -324,11 +326,11 @@ bindings:
 ```
 
 A request of a band below 0, such as `bulk`, waits ten minutes at most there, and the hold keeps 100 of them at most.
-An unmarked request is of band 0, the first queue's: it waits that queue's `timeout_ms` at most, a minute.
-With `--priority-scheduler-default-max-class` at its default, a request marked `interactive` or `system` is of band 0 too, so this admission holds it as well.
+Here an unmarked gateway request is in band 0 and waits at most a minute, the first queue's `timeout_ms`.
+This spec writes no `max_priority`, so requests marked `interactive` or `system` also reach band 0 and may wait in the first queue.
 The scheduler's `size`, 500, bounds both queues together.
 
-This example leaves out a load limit's `pool`, `headroom` and `reopen` and each queue's `order` and `can_preempt`: they keep their defaults.
+This example leaves out the load limit's `headroom_percent` and `reopen_at_percent` and each queue's `order` and `can_preempt`: they keep their defaults.
 It leaves out each queue's `starvation_threshold_ms` and `reserved_share` too, so neither queue ages or reserves.
 
 A queue may also state `reserved_share`, a share of every load limit that the queues under it leave free.
@@ -337,11 +339,18 @@ A starved request is the exception: it is tried against the load limit's whole c
 A queue reserves only where another queue's band lies under it: the example's second queue, `priority: -1`, runs to the lowest band, so it may not.
 
 A queue may also say `can_preempt: true`.
-A request of its bands that would wait then puts out one request of a lower band that is already placed and has sent no data frame of its answer.
-That request is refused with a retry hint of one second, and its room goes to the first waiting request.
+A request of its bands that would wait then puts out one placed request of a lower queue, as far as that queue's `preemptible` reaches.
+A queue's `preemptible` is `never` where it writes none, and nobody puts its requests out.
+Under `before_first_byte` a request is put out while it has sent no data frame of its answer, and under `always` at any time.
+
+The engine puts a request back where it is put out before its first data frame.
+Its host's wait ends with a ticket, first among the waiting requests of its queue.
+A program that links the library takes that ticket, and places the request again at its turn.
+An SMG gateway takes no such ticket yet: [What the client sees](#what-the-client-sees) has its answer.
 
 Only a request whose host waits for that word can be put out.
 An SMG gateway waits for it, alone and under a controller, until the first data frame of a request's answer: [What the client sees](#what-the-client-sees) has its answer.
+So it reads a queue's `always` as `before_first_byte`.
 No test of the gateway runs it under a controller yet: [What works where](what-works-where.md) lists where each feature runs.
 
 Some requests are never put out there.
@@ -354,20 +363,28 @@ Under a controller such a request can still be chosen to be put out: the control
 Nobody is put out then, and the request that chose it waits on.
 
 Two rules bind the word, and the validator checks the first.
-Another queue's bands lie under the queue: a scheduler's lowest queue that says `true` is refused.
+A queue under it writes `preemptible: before_first_byte` or `always`: where none does, `true` is refused.
 The scheduler's `mode` is `enforce`: under `count-only` every request is placed, and nobody is put out.
 
 A request puts one request out, and only where it is the next of its queue to go.
-The one put out is the lowest band's request that was placed last, among 32 looked at.
+Among 32 looked at, the one put out is a request that has sent nothing, then the lowest queue's, then the one placed last.
+Inside a queue the priority number plays no part.
 A request that waited its queue's `starvation_threshold_ms`, and so took its turn starved, is never put out.
 
-This admission gives its upper queue every word of a queue, `can_preempt` among them:
+A request that is put back waits first among the waiting requests of its queue.
+It keeps its queue's `timeout_ms` under the spec in force, less what it waited on a ticket before.
+No ticket of its queue passes it, it is filed over either cap, and it is not put out again.
+Under `always` a request put out behind its first byte ends: its host ends the stream with an error.
+Under a controller a queue's `never` holds, its `always` reads as `before_first_byte`, and no request is put back.
+
+This admission gives its upper queue `can_preempt` among its words, and its lower queue `preemptible`:
 
 <!-- a host that holds requests -->
 ```yaml
 apiVersion: smg.policy/v1
 view:
   max_report_age_ms: 15000
+tenants: { "*": { max_priority: 100 } }
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -376,8 +393,11 @@ profiles:
 admissions:
   batch:
     load_limits:
-      - used: { load.queued: 1, sent.requests: 1 }
-        capacity_per_worker: 4
+      single:
+        - limit: 4
+          metrics:
+            - name: load.queued
+            - name: sent.requests
     scheduler:
       mode: enforce
       retry_after_s: { min: 10, max: 30 }
@@ -392,11 +412,14 @@ admissions:
         - priority: -1
           size: 100
           timeout_ms: 600000
+          preemptible: before_first_byte
 bindings:
   - match: { model: "*" }
     profile: default
     admission: batch
 ```
+
+The cap of 100 lets an `interactive` request reach band 100 in the queue that can put a lower band out.
 
 | Field | Here | What it does |
 |---|---|---|
@@ -404,11 +427,12 @@ bindings:
 | a queue's `starvation_threshold_ms` | 10000 | A request that has waited ten seconds is starved: it is tried ahead of every higher band. |
 | a queue's `order` | `first-fit` | Where the first waiting request does not fit, the earliest of the queue's first 32 that fits goes. |
 | a queue's `can_preempt` | `true` | A request of bands 0 to 100 that would wait puts out one placed request of a band below 0. |
+| a queue's `preemptible` | `before_first_byte` | A placed request of a band below 0 can be put out until its first byte. |
 
 The first queue holds bands 0 to 100, and the second every band below 0.
 So a request of the first may put out a placed request of the second.
 
-This example leaves out the scheduler's `size` and a load limit's `pool`, `headroom` and `reopen`: they keep their defaults.
+This example leaves out the scheduler's `size` and the load limit's `headroom_percent` and `reopen_at_percent`: they keep their defaults.
 Its lower queue leaves out `reserved_share`, `starvation_threshold_ms`, `order` and `can_preempt` too: they keep their defaults.
 
 The room that a request leaves when it is put out is not kept for the request that put it out.
@@ -429,27 +453,32 @@ That room can come late, or not at all:
   Its end then frees no room: it was put out for nothing, and the request that put it out waits on.
 - A request whose worker the load limit counts no more frees no room either.
   Such a worker is not ready, or its report went stale, or it left the list.
-- Under `sent.uncached_tokens` an end frees what the request really still held, which can be less than its booked estimate.
+- Under `sent.uncached_tokens` a request put out frees what it held of the sum, and the look reads that much.
+  Before its send it holds its booked estimate, and after it what its send counts, which can be more or less.
 - Where a load limit counts sends under a profile's `sent_ttl_ms`, the end of a request takes no send out of the count.
   So a request that lacks room on such a load limit puts nobody out.
 
 ## Load limits
 
-A *load limit* compares how busy a *pool* is with a capacity that you write.
+A *load limit* compares how busy a *pool* is with a limit that you write.
 A pool is the workers that serve one model, or one side of them under a prefill-decode plan.
-A hold lists one to four load limits, under its admission's `load_limits`.
+A hold lists one to four load limits under its admission's `load_limits`, grouped by role.
+Each role it names lists at least one load limit and belongs to the plan of every binding that names the admission.
+The roles are `single`, `prefill`, `decode` and, under the `epd` plan, `encode`.
 
 | Field | What it sets | Default |
 |---|---|---|
-| `pool` | The side whose workers the load limit reads: `single`, `prefill` or `decode`, or `encode` under the `epd` plan. | `single`, for a binding that picks one worker |
-| `used` | Named values of each worker, each with a coefficient. | Required |
-| `capacity_per_worker` | One worker's capacity: a number above zero, or `signal.<name>`. | Required |
-| `headroom` | The share of the capacity kept free, from 0 to under 1. | `0` |
-| `reopen` | The share of the ceiling at which a crossed load limit clears, above 0 and at most 1. | `0.9` |
+| `limit` | The most for one worker, in `metrics` units: from 1e-12 to 1e12, `signal.<name>` (read from 1e-12 to 1e12), or `load.max_running`, its running window ([The load limits](admission.md#the-load-limits)). | Required |
+| `metrics` | A list of one or more metrics measured against the limit. | Required |
+| `metrics[].name` | The name of a `load.` or `sent.` value, or `signal.<name>`. No `request.` or `candidate.` name, and no name twice in one load limit. | Required |
+| `metrics[].multiplier` | What one unit of the value counts. A number above zero, at most 1e15. | `1` |
+| `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. | `0` |
+| `reopen_at_percent` | The percent of the ceiling at which a crossed load limit clears: a whole number from 1 to 100. | `90` |
 
-A load limit's *use* is `used`, added up over the workers that the load limit counts.
-Its *ceiling* is `(1 - headroom) × capacity_per_worker`, added up the same way.
-A load limit is *crossed* once its use reaches its ceiling, and it clears once its use falls to `reopen` times the ceiling.
+A load limit's *use* is each metric's value times its multiplier, added up over the workers that the load limit counts.
+Its *ceiling* is `(1 - headroom_percent / 100) × limit`, added up the same way.
+A load limit is *crossed* once its use reaches its ceiling, and it clears once its use falls to `reopen_at_percent` percent of the ceiling and under the ceiling itself.
+
 A load limit has room for a request while it is not crossed, and the request does not take its use past its ceiling.
 While a load limit is crossed, a new request of a band that may wait is held, and no held request is placed.
 
@@ -458,7 +487,7 @@ Every other request is sent and counted all the same, so the use can stand over 
 
 A request larger than a load limit's whole ceiling is an exception: [What can go wrong](#what-can-go-wrong) says when a load limit has room for it.
 
-`used` takes three kinds of name, and [Route by load](route-by-load.md#where-the-numbers-come-from) lists them:
+A metric's `name` is one of three kinds listed in [Route by load](route-by-load.md#where-the-numbers-come-from):
 
 - A `load.` name is a figure from each worker's load report, such as `load.queued`.
   It stands until the worker's next report, so it still counts work that ended since.
@@ -470,9 +499,9 @@ A request larger than a load limit's whole ceiling is an exception: [What can go
 One `sent.` name is a load limit's own: [`sent.uncached_tokens`](admission.md#a-requests-size) counts the sent tokens less what the worker holds of them.
 It counts never less than `least-load`'s `mean_prefill_tokens`, 1024 by default, nor more than the whole prompt.
 
-A load limit of the `single` pool takes it, in a gateway's own process or at a controller.
-So does one of the `prefill` or `decode` pool in a gateway's own process, where bindings of the plans `pd-pair` and `epd` alone name its admission.
-On the `decode` pool it counts whole tokens: a decode worker prefills nothing.
+A load limit of the `single` role takes it, in a gateway's own process or at a controller.
+So does a load limit under `prefill` or `decode` in a gateway's own process, where bindings of the plans `pd-pair` and `epd` alone name its admission.
+For the `decode` role it counts whole tokens: a decode worker prefills nothing.
 One test of the gateway runs it under a controller: a generation over gRPC, under `count-only`.
 Four tests of the gateway run it on a pair's `prefill` pool, over gRPC: [What works where](what-works-where.md) lists where each feature runs.
 
@@ -493,12 +522,12 @@ Some rules of a load limit:
 - A load limit counts only the workers of its pool that a decision could pick.
   A worker that is unhealthy, draining, under a [liveness doubt](glossary.md#how-a-decision-works) or behind an open [circuit breaker](glossary.md#when-a-part-fails) is in no sum, and an overloaded worker still counts.
 - A load limit that reads a `load.` name counts a worker only under a fresh report, and one that reads a signal only under a fresh value of that signal.
-- A load limit that reads `sent.` terms alone counts every such worker, with or without a report.
-- Where the admission's bindings list worker labels in `labels`, a load limit counts only the workers of its side that carry them.
+- A load limit that reads `sent.` metrics alone counts every such worker, with or without a report.
+- Where the admission's bindings list worker labels in `labels`, a load limit counts only the workers of its role that carry them.
 - A load limit that counts no worker has no room: this happens under stale reports, and where no worker can be picked.
 - The exception: where no worker is registered for the load limit to count, healthy or not, no request is held.
   Each is answered at once, as any request that no worker can take: 503 `no_available_workers`, or on some routes 404 `model_not_found` where the model has no worker at all.
-- A load limit of the `encode` pool differs: it learns its workers from the requests that carry media, and reads what those workers report.
+- A load limit of the `encode` role differs: it learns its workers from the requests that carry media, and reads what those workers report.
   [The load limits](admission.md#the-load-limits) has its other rules.
 - While an `encode` load limit knows no encode worker, it holds back no request.
   That is so before the first request with media, and again after each change of the model's workers, until the next such request.
@@ -510,7 +539,7 @@ No request of another band is held, but each held request uses one of the `--max
 
 ## A prefill-decode pair
 
-Under the `pd-pair` plan, each load limit says which side it reads, with `pool`.
+Under the `pd-pair` plan, list each load limit under the role it reads, `prefill` or `decode`.
 [Prefill-decode and encode](prefill-decode-and-encode.md) explains the plan.
 
 <!-- a host that holds requests -->
@@ -530,13 +559,16 @@ profiles:
 admissions:
   low_band:
     load_limits:
-      - pool: prefill
-        used: { load.waiting_uncached_tokens: 1, sent.tokens: 1 }
-        capacity_per_worker: 200000
-      - pool: decode
-        used: { load.active_kv_permille: 1 }
-        capacity_per_worker: 750
-        reopen: 0.95
+      prefill:
+        - limit: 200000
+          metrics:
+            - name: load.waiting_uncached_tokens
+            - name: sent.tokens
+      decode:
+        - limit: 750
+          metrics:
+            - name: load.active_kv_permille
+          reopen_at_percent: 95
     scheduler:
       mode: enforce
       retry_after_s: { min: 20, max: 60 }
@@ -560,7 +592,7 @@ Both load limits must have room for a request, or it is held.
 1. Write the admission, name it on a binding, and leave the scheduler's `mode` out: it defaults to `count-only`.
 2. Each request in a band that may wait is then checked, counted as `passed` or `would-hold`, and placed at once.
 3. Watch `would-hold`, and each load limit's use against its ceiling: [What to watch](#what-to-watch) has the series.
-4. Change `capacity_per_worker` or `headroom` until `would-hold` counts the requests that you mean to hold.
+4. Change `limit` or `headroom_percent` until `would-hold` counts the requests that you mean to hold.
 5. Then write `mode: enforce`.
 
 The hold begins where a load limit's use reaches its ceiling.
@@ -650,12 +682,12 @@ The gateway's metrics endpoint shows these series, and a controller shows the sa
 | Series | What it shows |
 |---|---|
 | `smg_policy_admission_requests_total{admission,band,result}` | Requests in a band that may wait, by their first answer. |
-| `smg_policy_admission_load_limit_use_ratio{admission,model,load_limit}` | A load limit's use over its ceiling; at 1 it is crossed. A load limit that counts no worker reads 1; an `encode` load limit that knows none reads 0. |
-| `smg_policy_admission_load_limit_workers{admission,model,load_limit}` | The workers a load limit counts; 0 means that it counts none, as when every report is stale. An `encode` load limit also reads 0 while it knows none. |
+| `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}` | A load limit's use over its ceiling; at 1 it is crossed. A load limit that counts no worker reads 1; an `encode` load limit that knows none reads 0. |
+| `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}` | The workers a load limit counts; 0 means that it counts none, as when every report is stale. An `encode` load limit also reads 0 while it knows none. |
 | `smg_policy_admission_held{admission}` | The tickets that wait now. Under a controller, a gateway's own can read up to twice the scheduler's cap: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 | `smg_policy_admission_wait_seconds{admission}` | How long each held request waited. |
 | `smg_policy_admission_tickets_total{admission,band,end}` | Tickets that ended, by how the wait ended. |
-| `smg_policy_admission_preempted_total{admission,band,by_band}` | Placed requests put out before their first data frame, by their band and by the band that put them out. Written under `can_preempt`. |
+| `smg_policy_admission_preempted_total{admission,band,by_band}` | Placed requests put out, by their band and the band that put them out. No label tells one put back from one that ended. Written under `can_preempt`. |
 
 Under a queue's `reserved_share` the ratio is still the use over the whole ceiling: a band under the reserve is held from its own part of it, under 1.
 
@@ -686,7 +718,8 @@ Subtract instead: the band's count of `smg_policy_admission_requests_total` unde
 The difference is the band's tickets with no end yet: those that wait, and those whose turn came, until the gateway asks again.
 Under a controller, take both from the controller's series: a gateway's own can count a ticket's end with no `held` request.
 
-`load_limit` is the load limit's place in its list, from 0.
+`role` is the role the load limit stands under: `single`, `prefill`, `decode` or `encode`.
+`load_limit` is its index in that role's list, from 0.
 The gateway also writes a log entry where a load limit crosses or clears, and a warning where a load limit's pool counts no worker.
 [Admissions](metrics.md#admissions) has every rule of the series.
 
@@ -706,9 +739,9 @@ The gateway also writes a log entry where a load limit crosses or clears, and a 
 | The hold fills. | A new request that would wait is refused: 429 `policy_hold_full`, counted as `full`. Alert on `full` rising, or on `smg_policy_admission_held` near its cap: the controller's series, where there is one. |
 | A queue reaches its `size`. | Its next request is refused the same way and counted as `band-full` under its band, while the other queues still take tickets. |
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep each queue's `timeout_ms` under that proxy's idle time. |
-| One request is larger than a load limit's whole ceiling. | By an exception, the load limit has room for it while its use is at most `reopen` times the ceiling. Until then it waits. |
+| One request is larger than a load limit's whole ceiling. | By an exception, the load limit has room for it while its use is at most `reopen_at_percent` percent of the ceiling. Until then it waits. |
 | The first held request does not fit, and smaller ones behind it in its queue would. | Under `fifo` they wait. Until the first reaches the queue's threshold, `order: first-fit` tries the queue's first 32 and `order: smallest-first` its 32 smallest. |
-| Work that nobody marked floods the workers. | A highest queue priority below 0 never holds unmarked requests. Raise it to 0, or mark the batch work `bulk` with it at -100 or above. |
+| Work that nobody marked floods the workers. | Unmarked work takes its tenant's `priority`, else the table's `default`. Raise the highest queue priority to that band, or mark the batch work `bulk` with it at -100 or above. |
 | A controller gives no answer. | The gateway holds a request that may wait, to its longest wait at most: it waits for an answer still due, or asks again. [Under a controller](admission.md#under-a-controller) has the exceptions. |
 | The controller's leader changes. | Gateways ask the new leader again for their held requests. It files old tickets by queue priority, then by number, ahead of new tickets in the same queue. |
 | A gateway has not asked the new leader yet. | Until it asks, another request can go ahead of its held one. New arrivals can also fill the hold: a held request that would still wait then gets 429 `policy_hold_full`. |
@@ -717,9 +750,9 @@ The gateway also writes a log entry where a load limit crosses or clears, and a 
 
 ## Not built yet
 
-- A `sent.` value in a load limit of the `encode` pool: no program counts what it sends to an encode worker, and a spec that uses one is refused.
-- `sent.uncached_tokens` in a load limit of the `prefill` or `decode` pool, unless `pd-pair` and `epd` bindings alone name its admission: a spec that uses it there is refused.
-  A controller refuses it on those two pools, whatever names the admission.
+- A `sent.` value in a load limit of the `encode` role: no program counts what it sends to an encode worker, and a spec that uses one is refused.
+- `sent.uncached_tokens` in a load limit of the `prefill` or `decode` role, unless `pd-pair` and `epd` bindings alone name its admission: a spec that uses it there is refused.
+  A controller refuses it on those two roles, whatever names the admission.
 - [Admissions](policy-spec.md#admissions) lists the other specs that this build refuses, such as two admissions with load limits for one model's requests under one plan.
 
 [Admissions](policy-spec.md#admissions) has every field and rule, and [the admission step](admission.md) is the design.

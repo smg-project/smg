@@ -1403,14 +1403,14 @@ impl Table {
             let timed = !hash && table.holds;
             let within = by.map_or_else(|| engine.accounting_for(model, phase), |by| by.accounting);
             table.reader = Reader::of(alone, within, timed);
-            let side_alone = engine.side_reads_sent_alone(model, phase);
-            let within = engine.side_accounting(model, phase);
-            table.side_reader = Reader::of(side_alone, within, timed);
+            if let Some((alone, within)) = engine.side_named_by(model, phase) {
+                table.side_reader = Reader::of(alone, within, timed);
+                table.side_lent = !hash;
+            }
             // The record names a decision under a hash index, and under a
             // tree index for a single reader under an accounting time.
             table.names = boundaries.is_some() || table.reader.timed();
             table.boundaries = boundaries;
-            table.side_lent = !hash && engine.side_reads_sent(model, phase);
             let whole = !LATER && cap == 0 && !hash;
             table.column_lent = whole && engine.reads_sent_for(model, phase);
             let single = cap != 0 && !hash;
@@ -3625,15 +3625,9 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
     None
 }
 
-/// A pair's decision over its two lists' columns, the prefills' first, and what each side's record
-/// keeps of where the prompt went; an encode request's is made here too. No tree is asked for: a
-/// side that may walk one goes through [`decide_in_trees`]. `prefill` is `None` for the decode
-/// asked again. Each list is a closure answering the same list at each call (lists as values cost
-/// more), asked only where its side's phase reads affinity, so no list is kept across the decision;
-/// a side whose phase reads none is shown an empty column ([`Column::rest`]). `decide` writes into
-/// the caller's `room`; `turn` then changes it there by the two columns (a pair states its prefill
-/// and names a held decode again), ahead of each side's notification test and write, so the
-/// decision is not copied out; `scratch` goes to both. After the pick, each side whose fill read
+/// Each closure must return the same list on every call. Here and in `decide_in_trees`,
+/// omitting `prefill` skips the prefill lookup and leaves no record of the prefill send.
+/// `decide` and then `turn` share `room` and `scratch`. After the pick, each side whose fill read
 /// its record and whose profile is notified of the side writes there the first target the caller
 /// sends to ([`record_by_column`], [`sent_to`]): a sessions rule may have placed one side alone,
 /// and that side writes nothing. Where neither side writes, `sends_to` is not called.

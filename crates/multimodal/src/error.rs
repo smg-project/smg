@@ -22,9 +22,9 @@ pub enum TransformError {
     #[error("Shape error: {0}")]
     ShapeError(String),
 
-    /// The storage of a processor's output could not be reserved (the
-    /// allocator refused it, or its size passes what a `Vec` can hold). It
-    /// prints as a `ShapeError` does.
+    /// The storage of a media buffer (a processor's output, decoded audio or a
+    /// resampler's buffer) could not be reserved: the allocator refused it, or
+    /// its size passes what a `Vec` can hold. It prints as a `ShapeError` does.
     #[error("Shape error: {0}")]
     ReserveRefused(String),
 
@@ -167,8 +167,9 @@ pub enum MediaConnectorError {
     #[error("media decode task failed: {0}")]
     Blocking(#[from] tokio::task::JoinError),
     /// This process's own I/O after the bytes arrived: the scratch file a
-    /// decoder reads from, the pipe of the decoder process it runs (see
-    /// [`MediaFault::Internal`]); never the request's or the media host's.
+    /// decoder reads from, the pipe of the decoder process it runs, the
+    /// storage of its decoded samples (see [`MediaFault::Internal`]); never
+    /// the request's or the media host's.
     #[error("I/O error while decoding media: {0}")]
     DecodeIo(#[source] std::io::Error),
     /// A decoder this process cannot run: not installed, not executable, or

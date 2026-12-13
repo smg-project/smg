@@ -164,6 +164,8 @@ impl InProcess {
             None => placed_under(own, request),
             Some(held) => placed_by_count(own, request, held),
         };
+        #[cfg(feature = "follower")]
+        let placed = self.marked(request.without_controller, placed);
         // One match takes the placement out, as the `?` it stands for did.
         // The call's answer is final on its other arm, where a shed is
         // counted by what it states: a request that is placed runs none of
@@ -340,10 +342,10 @@ impl InProcess {
 /// (`Made::held_blocks`): `held` is zero. A request over no list is
 /// [`placed_under`]'s too: no estimate is taken of it.
 ///
-/// Under a document that states a tenant's highest band the call goes on
-/// with the request's copy in its cut band, as [`placed_under`]'s does
-/// (`Loaded::cut_copy`): this road hands a request over its lists to
-/// its decision by itself. The copy keeps `held`.
+/// Under a document that states a priority or reads one the call goes on
+/// with the request's band made, as [`placed_under`]'s does
+/// (`Loaded::make_band`): this road hands a request over its lists to
+/// its decision by itself, with `held` as it stands.
 ///
 /// Out of line and cold: a request that names no profile, and one whose
 /// binding no estimate found, run none of it.
@@ -356,9 +358,7 @@ fn placed_by_count<'a>(
     request: &PlaceRequest<'a>,
     held: u16,
 ) -> Result<Placement<'a>, Unplaced> {
-    if own.cuts_bands() && !request.band_cut {
-        return placed_by_count(own, &own.cut_copy(request, true), held);
-    }
+    let _made = own.band_made(request, true);
     let spec = &own.document.spec;
     let listed = !matches!(request.lists, WorkerLists::None);
     let numbered = || super::target::number(own, request).map(|named| named.is_some());

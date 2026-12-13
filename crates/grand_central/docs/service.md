@@ -38,7 +38,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 
 Then use the service:
 
-- Register workers with `RegisterWorker` on the control listener, through a gRPC client of your own: no command-line client ships.
+- Register workers with `RegisterWorker` on the control listener through a gRPC client of your own.
   The call takes a `RegisterWorkerRequest` of [the contract](../contracts/grand_central.proto): under `spec` the worker's `url`, its `wire` and `role` (a first registration states both), its `models` and its `health_policy`.
 
 - A registration's `spec.health_policy` sets its probes, and one left unset takes the controller's defaults: see [Probes](worker-rows.md#probes).
@@ -97,18 +97,12 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 | Flag | Default | Effect |
 |---|---|---|
 | `--tls-cert`, `--tls-key` | none | The PEM server chain and its key, for the gRPC listeners. Give the two together. |
-| `--gateway-client-ca`, `--control-client-ca`, `--replication-client-ca` | none | A PEM client CA for one scope. |
+| `--gateway-client-ca`, `--control-client-ca`, `--replication-client-ca` | none | A PEM client CA for one scope. A standby also uses the replication CA to verify the leader. |
 
-- A client CA requires server TLS.
-  It conflicts with `--identity-as-told` on that listener.
-
-- A client CA requires a verified certificate at transport level.
-  This build has no certificate-to-principal mapping.
-
-- Calls requiring a principal use a listener configured with `--identity-as-told`.
-
+- A listener with a client CA requires mutual TLS and refuses `--identity-as-told`.
+- Only `Replicate` uses the certificate to identify the caller.
+- Other calls requiring a principal use a listener configured with `--identity-as-told`.
 - A stated subject is a visible ASCII token of at most 253 bytes without commas.
-
 - The service checks the scope before the principal.
 
 ### Leader election
@@ -119,7 +113,7 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 | `--lease-name` | none | A named `Lease`. It needs the `kubernetes` feature. |
 | `--lease-namespace` | the client's namespace | The namespace of the named `Lease`. It needs `--lease-name`. |
 | `--advertise-address` | the gateway listener's address, unless that is a wildcard | A dialable host or host:port. A bare host uses the gateway port. |
-| `--lease-duration-ms` | 3000 | Milliseconds a follower sees a lease stand unrenewed before it takes it. |
+| `--lease-duration-ms` | 3000 | Milliseconds a follower sees a lease stand unrenewed before it takes it. One out of sync with its leader waits two renew periods more. |
 | `--lease-renew-deadline-ms` | 2000 | Milliseconds a leader serves on, counted from the start of its last renewal. Past them it fences itself. |
 | `--lease-renew-period-ms` | 1000 | Milliseconds between two renewals of the leader, and between two looks of a follower. |
 
@@ -138,7 +132,8 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 - The new run restores that gateway's leases and pins on the workers it has registered again, by the keys that the pages behind its `Hello` list (`HelloPage`).
   [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
 
-- A synced standby under a shared lease keeps the rows and their statuses through its leader's restart; `smg_grand_central_replication_synced` reads 1 on it.
+- A standby under a shared lease keeps the worker rows and statuses it has replicated when its leader restarts.
+  Its `smg_grand_central_replication_synced` drops to 0 once its last frame is older than the sync bound, or at once when the lease names another take.
 
 - The two shared lease types, the file and the named `Lease`, are exclusive.
 
@@ -583,11 +578,11 @@ The `client` feature turns on `follower` and `controller` together.
 
 - `--grand-central` takes `on` or `off`, and its default is `off`.
 
-- `--grand-central-address` takes `HOST:PORT`, and has no default.
+- `--grand-central-address` takes one `HOST:PORT` or a comma-separated list for [several replicas](run-as-a-service.md#6-run-more-than-one-controller) and has no default.
 
 - `--grand-central-ca-cert-path` takes a `PATH`, needs `--grand-central-address`, and has no default.
 
-- `--grand-central-address HOST:PORT` puts the SMG gateway under the service.
+- `--grand-central-address` puts the SMG gateway under the service.
   It needs `--grand-central on`.
   The start refuses the address together with `--worker-urls`, `--encode`, `--prefill`, `--decode`, `--service-discovery` or `--discovery-provider`.
 
@@ -634,11 +629,12 @@ The `client` feature turns on `follower` and `controller` together.
 
 - An ask that states a ticket of the service waits for its answer as long as that ticket has left.
 
-- The ask states the caller's tenant under a spec that reads one, and the band under one that reads a band.
-  The tenant crosses as the fingerprint of its tenant id, never as the id's text, and a controller compares `match.tenant` by it ([the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band)).
+- The gateway sends the [priority](policy-spec.md#tenants) its request asks for, before the cap.
+  The controller cuts that number by its own spec and counts the cut at the request's first decision.
+  Where the spec reads a tenant, only its fingerprint crosses for [`match.tenant`](policy-spec.md#the-tenant-and-the-priority-band).
 
-- A spec reads a tenant by `match.tenant`, a canary's `tenants`, its `tenants` table, or a rate limit `by: tenant`, the default, of an admission that is on.
-  It reads a band by `match.priority`, that table, or a load limit of an admission that is on.
+- A spec reads a tenant by `match.tenant`, a canary's `tenants`, a named `tenants` entry's `priority` or `max_priority`, or an active admission's rate limit `by: tenant`, the default.
+  The binding's priority match and the admission's queues read the same cut band.
 
 - A spec reads a tenant under a queue that says `order: tenant-fair` too, where its admission is on.
 
@@ -940,7 +936,6 @@ The `client` feature turns on `follower` and `controller` together.
 **What stays with the host.**
 The host handles dispatch, fallbacks, retries and lease ownership.
 It handles reconnection too, unless it starts a [`LinkKeeper`](#a-keeper-of-the-link).
-There is no bundled operator CLI.
 
 [Reference client](../src/service/client.rs) · [Worker watcher](../src/service/watcher.rs)
 
@@ -956,7 +951,7 @@ There is no bundled operator CLI.
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
 | Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_SESSIONS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_PLUGINS`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. A synced standby answers `SLICE_WORKERS`, `SLICE_SPEC`, `SLICE_PLUGINS` and `SLICE_KV_INDEX`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
-| Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | Validate, read or change specs, as [Updating a spec](guarantees.md#updating-a-spec) describes. |
+| Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | [Read, preview, apply or roll back a spec](run-as-a-service.md#5-change-the-spec) with `smg spec` under the [update rules](guarantees.md#updating-a-spec). |
 | Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby, or for the one a caller names. |
 | Control | `WatchRegime` | The leader's overload word and counts for each model and zone, at an interval. |
 | Replication | `Replicate` | A standby follows the leader's term. It replays retained events or restores a snapshot. |
@@ -1072,14 +1067,17 @@ The call takes no principal.
   Its gateways decide over the lists they kept.
   The `WatchWorkers` list below says when.
 
-- A request's tenant and priority band are the ones its frame states (`RequestFacts.tenant`, `.priority`), and a binding can [match by them](policy-spec.md#the-tenant-and-the-priority-band).
+- A binding can [match by tenant and priority](policy-spec.md#the-tenant-and-the-priority-band).
+  It reads the frame's `RequestFacts.tenant` and the number from `RequestFacts.priority` after the cap.
   The service checks no caller: a frame's tenant is what its client's own check resolved.
 
-- A client that states no tenant is of no tenant, and one that states no band is in band 0.
-  A binding by a tenant takes none of its requests, and each goes to the next binding that takes it.
+- A frame with no tenant matches no binding by tenant.
+  It goes to the next binding that takes it.
+  The controller applies its cap even when the number in the frame is 0.
 
 - The controller pushes such a spec too.
-  A host whose catalog does not say `stating_tenants` or `stating_priorities` refuses the push by the field's path (`apply_pushes`), and its own engine keeps the spec it ran before.
+  A host without `stating_tenants` refuses a push with `match.tenant` by the field's path and keeps its current spec.
+  Every catalog takes `match.priority`.
 
 - No frame states a request's estimated uncached tokens.
   The controller takes the estimate itself, where it decides a single request's frame.
@@ -1272,12 +1270,10 @@ The controller also records it on the served worker's circuit breaker, under a l
 - A watch held so ends with `SnapshotRequired` when its standby takes the lead: a leader holds no position past its own head.
   A standby that takes the lead over no row holds the watch on, as the leader of an unproven list.
 
-- A watch on a standby stays open while that standby is synced with its leader.
-  A restore that lands while it still reads synced ends the watch with `SnapshotRequired`.
-  A standby that asks to be restored is no longer synced: its watch ends `UNAVAILABLE` ahead of the restore.
+- A watch that finds its standby out of sync ends with `UNAVAILABLE` and the known leader.
+  The watcher can resume from its position at any synced replica.
 
-- A standby that is no longer synced ends its open watches as it answers a new one: `UNAVAILABLE`, with the leader it knows.
-  The watcher opens the watch again from its position, at any synced replica, and misses no event.
+- If the standby has already restored and caught up, a watch whose position the log lost gets `SnapshotRequired`.
 
 - A change of leader ends a watch on a standby, and that standby's own take can end it too.
   A watch that finds its replica leading first stands under the new term, and ends with `ABORTED` as a leader's does.
@@ -1484,11 +1480,14 @@ The spec slice includes retained generations with a store.
 
 - A standby skips the wait only for the release of the leader it followed, seen within one renew deadline of its last look at that leader's lease.
 
-- Where the named standby is gone, a standby that read its name takes one renew period later, as before.
+- If the successor is gone, another standby that read the name checks again one renew period later.
+  An unsynced one waits two renew periods from its first sight of the release.
   `Leader` says who took.
 
 - Where no standby reads the name, the take comes one look later.
   On a named `Lease` at the default settings it comes two looks later: nobody leads for up to about 3 s, where it was up to about 1 s.
+
+- A standby out of sync with its leader takes two renew periods later still.
 
 - No standby reads the name only where the named one is gone behind the call's wait and no other standby's stream stood at the leave.
   The name rides a stream's end, whatever the lease's store.
@@ -1537,15 +1536,27 @@ The spec slice includes retained generations with a store.
   Reports return with the monitor's first poll: polls are its interval apart, 10 seconds by default.
 
 **`Replicate`.**
-Automatic following uses the advertised leader host and the same fixed replication port on each replica.
-A replica that follows refuses port 0 on its replication listener.
-It runs in cleartext with `--identity-as-told replication`.
+A standby dials the leader's advertised host at the same fixed, nonzero replication port on every replica.
+For cleartext, use `--identity-as-told replication` on a trusted network.
 
-A replica under a shared lease that cannot follow logs a warning and reads `smg_grand_central_replication_off` as 1.
-It starts a takeover with no worker list and no spec generations from its old leader.
+TLS replication requires `--tls-cert`, `--tls-key` and `--replication-client-ca` on every replica.
+Both replicas present their server certificates and verify each other's chains against the replication CA.
+The standby checks the leader's advertised host, and the leader ignores `x-smg-principal`.
+The standby's leaf certificate must list `ReplicaHello.replica_id` exactly, including case, as a DNS or IPv4 subject alternative name.
+Without its own ID, a replica can [accept standbys during an upgrade](run-as-a-service.md#6-run-more-than-one-controller) but makes no outbound replication calls.
 
-A standby leaves its stream at once when its lease names another leader or another term.
-While the lease names nobody under that term, the stream stands until the leader ends it, or sends nothing for 3 s.
+Under a shared lease, a replica without a replication credential warns and reports `smg_grand_central_replication_off` as 1.
+It takes over without the leader's workers or spec generations.
+If a dial fails, the gauge stays at 0 and the standby logs the cause.
+
+A standby leaves its stream at once when its lease names another leader or another term, unless the lease records the take the stream's first frame stated.
+A release under the same term leaves the stream open so the leader can name its successor.
+The standby leaves after 3 s without a frame.
+
+A request to restore, a rejected event, an unread value or a lease that names another take ends sync immediately.
+A stream that only breaks keeps the last frame until the sync bound lapses, and the next stream resumes from the standby's place.
+After a request to restore, the standby regains sync once it has restored the whole snapshot and applied the log through the leader's head.
+[Replication](guarantees.md#replication) gives the failover bounds.
 
 ### A pushed policy spec
 
@@ -2143,9 +2154,9 @@ Its lease stays on file.
 - Behind each event of the watch it tells the link the key of a worker that entered the list or left it.
   The link's next `Hello` states that key beside the worker of a lease and of a pin, for [a controller that lists the worker under another id](guarantees.md#when-a-gateway-meets-a-new-leader).
 
-- After a session's end, or a dial that fails, it waits and dials the link again in place.
-  The wait is 250 ms at first and doubles each time, up to five seconds.
-  For 30 seconds it is cut at one second, and then it doubles on from there.
+- After a session ends or a dial fails, the keeper retries the same link at the next address.
+  The wait starts at 250 ms and doubles up to five seconds.
+  For 30 seconds the wait is capped at one second, then doubles from there.
 
 - Those 30 seconds start with the keeper, and again at the end of a session that stood five seconds.
   A session that ended sooner behind its welcome starts none.
@@ -2154,8 +2165,8 @@ Its lease stays on file.
   One controller's gateways lose their sessions at one instant, and dial at instants of their own from that wait on.
   No wait is longer than the doubling makes it.
 
-- A replica that does not lead names the leader, and the keeper dials that leader at once.
-  It follows two such words in a row, then waits.
+- When a replica names the leader, the keeper tries that leader at once without advancing through the list.
+  After two redirects in a row, it waits before trying the next listed address.
 
 - The wait starts again at 250 ms once the watch tells an event at a place.
   A quiet fleet tells none, so a session opened again with no change keeps the last wait.

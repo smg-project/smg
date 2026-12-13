@@ -32,7 +32,7 @@ use super::{
     FIRST_RETRY, REDIRECTS,
 };
 use crate::{
-    document::operator::test_support::{Logged, RANDOM},
+    document::operator::test_support::RANDOM,
     engine::view::WorkerId,
     service::{
         client::DecisionUnavailable,
@@ -46,6 +46,7 @@ use crate::{
         protocol::{gateway_id, SESSION_REPLACED},
     },
     store::{MemoryStore, Position, Reachability, WorkerFacts, WorkerStatus},
+    tests::logs::CapturedLogs,
     worker_host::{tests::stand, Members, Objects},
 };
 
@@ -1223,16 +1224,7 @@ async fn a_failed_watch_opens_again_on_the_session_that_stands() {
 /// and dialed again, and the retry's line names the address it dials.
 #[tokio::test]
 async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    // A second subscriber stays registered beside it: with one alone a
-    // line is on or off by the thread that reaches it first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let logs = CapturedLogs::start();
 
     time::timeout(WAIT, async {
         let mut leader = Leading::start(|turn| match turn {
@@ -1310,8 +1302,7 @@ async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
     .await
     .expect("the watch opens again within five seconds");
 
-    let kept = lines.0.lock();
-    let text = String::from_utf8_lossy(&kept);
+    let text = logs.text();
     assert!(text.contains("Lost the controller's worker watch position"));
     let retries: Vec<_> = text
         .lines()
@@ -1333,19 +1324,10 @@ async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
 /// such line.
 #[tokio::test]
 async fn two_keepers_under_one_name_say_so_in_their_retry_warning() {
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    // A second subscriber stays registered beside it, as above.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let logs = CapturedLogs::start();
     // The warnings so far that name another gateway.
     let said = || {
-        let kept = lines.0.lock();
-        let text = String::from_utf8_lossy(&kept);
+        let text = logs.text();
         let named = text
             .lines()
             .filter(|line| line.contains("another gateway states this gateway's name"));

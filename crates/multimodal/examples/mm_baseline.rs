@@ -81,6 +81,7 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     process::ExitCode,
+    slice,
     sync::{mpsc, Arc, Barrier},
     thread,
     time::Instant,
@@ -89,12 +90,15 @@ use std::{
 use bytes::Bytes;
 use image::{DynamicImage, ImageReader};
 use llm_multimodal::{
-    audio::{decode_audio_mono_f32, Qwen3AudioProcessor},
+    audio::{decode_audio_mono_f32, AudioPreProcessor},
     buffer_pool::{recycle, recycled_bytes},
     encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PreprocessedEncoderInputs},
     jpeg_turbo, parallelism,
     registry::{ModelMetadata, ModelRegistry, Tokenizer},
-    types::{ImageDetail, ImageFrame, ImageSize, ImageSource, Modality, TransparencyPolicy},
+    types::{
+        AudioClip, AudioSource, ImageDetail, ImageFrame, ImageSize, ImageSource, Modality,
+        TransparencyPolicy,
+    },
     vision::{PreProcessorConfig, VideoClipOptions, VisionPreProcessor},
     webp_native, MediaConnector, MediaConnectorConfig, MediaSource, Parallelism, TransformError,
     VideoClip, VideoFetchConfig,
@@ -311,7 +315,7 @@ enum Work {
         bytes: Vec<u8>,
     },
     Audio {
-        processor: Arc<Qwen3AudioProcessor>,
+        processor: Arc<dyn AudioPreProcessor>,
         bytes: Bytes,
     },
 }
@@ -446,6 +450,19 @@ fn decode_images(
     Ok((frames, ms(started)))
 }
 
+/// The decoded clip of `bytes`, as the media connector hands one to a processor.
+fn decode_audio(runtime: &Runtime, bytes: &Bytes) -> Result<Arc<AudioClip>, String> {
+    let decoded = runtime
+        .block_on(decode_audio_mono_f32(bytes.clone()))
+        .map_err(|e| e.to_string())?;
+    Ok(Arc::new(AudioClip::new(
+        bytes.clone(),
+        decoded,
+        AudioSource::InlineBytes,
+        String::new(),
+    )))
+}
+
 /// The gateway's `preprocess_images`: the one-pass write in the wire's dtype when the
 /// processor has one, the two-pass path otherwise.
 fn preprocess(
@@ -570,14 +587,12 @@ fn iterate(
         }
         Work::Audio { processor, bytes } => {
             let started = Instant::now();
-            let decoded = runtime
-                .block_on(decode_audio_mono_f32(bytes.clone()))
-                .map_err(|e| e.to_string())?;
+            let clip = decode_audio(runtime, bytes)?;
             sample.decode_ms = ms(started);
-            sample.decoded_bytes = decoded.samples.len() * size_of::<f32>();
+            sample.decoded_bytes = clip.decoded().samples.len() * size_of::<f32>();
             let started = Instant::now();
             let inputs = processor
-                .preprocess_decoded_clips(&[&decoded])
+                .preprocess(slice::from_ref(&clip))
                 .map_err(|e| e.to_string())?;
             sample.preprocess_ms = ms(started);
             (inputs, Instant::now())
@@ -675,11 +690,9 @@ fn facts(
             facts
         }
         Work::Audio { processor, bytes } => {
-            let decoded = runtime
-                .block_on(decode_audio_mono_f32(bytes.clone()))
-                .map_err(|e| e.to_string())?;
+            let clip = decode_audio(runtime, bytes)?;
             let inputs = processor
-                .preprocess_decoded_clips(&[&decoded])
+                .preprocess(slice::from_ref(&clip))
                 .map_err(|e| e.to_string())?;
             let f32_bytes = inputs.encoder_input.write_as(EncoderDtype::Float32);
             let facts = Facts {
@@ -757,18 +770,19 @@ fn prepare(class: &Class, connector: &Arc<MediaConnector>) -> Result<Work, Fault
             }
         }
         "audio" => {
-            // the crate arm runs the Qwen3 audio frontend: the families whose audio
-            // processor it is are named here, so another family's clip cannot run
-            // through it under that family's name
+            // the families whose audio settings the flat preprocessor config holds are
+            // named here: another family's can sit in processor_config.json, which the
+            // gateway reads and `ModelConfigs` does not
             if !matches!(spec.name(), "qwen3_asr" | "qwen3_omni") {
                 return Err(format!("no audio arm for the {} family", spec.name()).into());
             }
+            let processor = spec
+                .audio_processor(&configs.config, &configs.image)
+                .map_err(|e| e.to_string())?
+                .ok_or("the family's spec builds no audio processor")?;
             let path = class.files.first().ok_or("an audio class names one file")?;
             Work::Audio {
-                processor: Arc::new(Qwen3AudioProcessor::from_configs(
-                    &configs.config,
-                    &configs.image,
-                )),
+                processor: Arc::from(processor),
                 bytes: Bytes::from(read(path)?),
             }
         }

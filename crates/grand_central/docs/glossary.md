@@ -76,7 +76,7 @@ Every word here is one the crate's own pages use.
 |---|---|---|
 | in process | Grand Central running inside the gateway's own program. The pages also say a gateway's own process, and a host's own process for any program that embeds the engine. | A gateway that runs alone, which has no controller. A gateway that decides by itself, which it does under a controller too, for the requests left to it. |
 | `--print-policy-spec` | The gateway flag that prints the spec that the routing flags amount to, then exits. | |
-| `--check-policy-spec` | The gateway flag that checks the file of `--policy-spec` as a start would, says the result in one line, then exits. | `--print-policy-spec`, which reads no file. |
+| `--check-policy-spec` | The gateway flag that checks the file of `--policy-spec` as startup would, lists each profile's stages on success, then exits. | `--print-policy-spec`, which reads no spec file. |
 
 ## As a service
 
@@ -111,8 +111,8 @@ Every word here is one the crate's own pages use.
 | view | The spec's block that limits what a decision may read of a request and of a worker: the headers, labels, zones and runtime families a stage may read, among others. | |
 | match | A binding's block of fields. Each matches a request by a fact such as its model, prompt size, header, tenant or priority. | In the cache stages, the part of a prompt's prefix that a worker holds. |
 | tenant | The caller a request belongs to, under the gateway's own key for that caller. | |
-| priority band | A request's class as a number: 200, 100, 0 or -100, and 0 when it names none; a tenant's `max_priority` can cut it lower. The `x-smg-priority` header names it. | |
-| priority scheduler | The gateway's own queue by priority class, turned on with `--priority-scheduler-enabled`; its settings also cap each tenant's class. | |
+| priority band | The number that bindings, queues, counts and plugins read after the [tenant's cap](policy-spec.md#tenants). | |
+| priority scheduler | The gateway's own queue by priority class, turned on with `--priority-scheduler-enabled`. The [spec built from the gateway's flags](run-in-the-gateway.md#what-your-flags-already-mean) carries its caps. | |
 | label | A `key` or `key=value` that a worker registers with; a binding can limit its requests to the workers that carry its labels. | A metric's label: a name on its series, such as `policy`. |
 | override | A binding's `override: allowed`, which lets a request name its profile in the header `x-smg-policy-profile`. | The gateway's `--routing-key-override` flag, which turns on sticky sessions. |
 
@@ -185,7 +185,7 @@ Every word here is one the crate's own pages use.
 | load limit | One check of an admission's `load_limits`: it compares the summed load of one pool of workers with its ceiling. | |
 | pool | The workers of one side of a plan, for one model. | |
 | crossed | A load limit's state from the moment its use reaches its ceiling; no ticket gets a turn under a crossed load limit. | |
-| `reopen` | The share of a load limit's ceiling at which a crossed load limit clears; 0.9 by default. | |
+| `reopen_at_percent` | The percent of a load limit's ceiling at which a crossed load limit clears; 90 by default. | |
 | ticket | A held request's place in the queue. | |
 | turn | The moment a held request may go on to its profile. | A step of a `round-robin` rotation, and a suffix that `strip_lineage` takes off a key. |
 | `count-only` | The mode of a scheduler or of a rate limit that judges and counts, and holds or refuses nothing; no log line comes at a request. | |
@@ -201,8 +201,9 @@ Every word here is one the crate's own pages use.
 |---|---|---|
 | rate limit | A budget of requests or tokens a minute, for each tenant or for the admission as a whole. | A load limit's ceiling: the use at which the load limit is crossed. |
 | budget | The amount a rate limit allows; it refills evenly, the whole amount in a minute. | At the service, a request's budget: the time the service is given to decide it. |
-| kind of token | One of the three parts of a request's tokens that a rate limit can budget by itself: uncached input, cached input or output. | An index's `kind`: `tree` or `hash`. |
-| `by: admission` | A limit's setting for one budget that every request of the admission draws on; `by: tenant`, the default, keeps a budget for each tenant. | |
+| kind of token | A kind a rate limit can budget by itself: uncached input, cached input, input or output. Input is the whole prompt, both parts. | An index's `kind`: `tree` or `hash`. |
+| part of the input | Uncached or cached input: a kind that a rate limit charges by an estimate of the cached part. | Input: the whole prompt, charged with no estimate. |
+| `shared: true` | Every request of the admission draws on one budget. The default, `shared: false`, gives each tenant its own budget. | `share`, the part of a budget one host may use. |
 | true up | To correct a request's charge when the request succeeds: the prompt's true count, plus the answer's tokens. The page on rate limit tenants says that the charge is corrected. | |
 | fingerprint | An eight-byte stand-in for a text, such as a tenant's key: Grand Central gets the fingerprint and no text of the key. | |
 

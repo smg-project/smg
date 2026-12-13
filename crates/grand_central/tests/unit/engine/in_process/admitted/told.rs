@@ -29,10 +29,10 @@ use crate::{
     },
 };
 
-/// One load limit over the plan's one pool that counts this host's sends
+/// One load limit of the `single` role that counts this host's sends
 /// alone, eight a worker: a worker with no report is counted too.
 fn sends() -> Value {
-    json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 8 }])
+    json!({ "single": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }] })
 }
 
 /// The stock `least_load` whose first binding names the admission
@@ -55,7 +55,7 @@ type Hosted = (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList);
 /// The engine of `document`, whose admission is on under `mode`, as its
 /// host holds it: the load limit reads 0 of 16.
 fn hosting(document: &PolicySpec, mode: AdmissionMode) -> Hosted {
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin();
     let catalog = match mode {
         AdmissionMode::Enforce => catalog.holding_requests(),
         AdmissionMode::CountOnly => catalog,

@@ -504,7 +504,10 @@ class ShardTableTests(unittest.TestCase):
             (("--snapshot",), ("own-source",), "dangling link"),
         )
         for args, taken, kind in cases:
-            with self.subTest(args=args, taken=taken, kind=kind), tempfile.TemporaryDirectory() as tmp:
+            with (
+                self.subTest(args=args, taken=taken, kind=kind),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
                 parent = Path(tmp).resolve()
                 written = [parent / "own"] + ([parent / "own-source"] if args else [])
                 for name in taken:

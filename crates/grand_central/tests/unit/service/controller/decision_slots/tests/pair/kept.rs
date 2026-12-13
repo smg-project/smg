@@ -1,5 +1,4 @@
-//! The case of a held pair's decode call whose answer does not leave,
-//! where the pair's sessions rule keeps its decode from the profile.
+//! Taking back a held pair's decode call when its answer does not leave.
 
 use super::*;
 use crate::{
@@ -21,14 +20,17 @@ fn booked_on(bed: &Bed) -> (Vec<f64>, usize) {
     })
 }
 
-/// No count of sends takes a kept decode at its decode call's issue, so
-/// the side's part books on behind the call. Where the call's answer does
-/// not leave, its decider takes the issue back by itself and tells no
-/// word through the file. The part ends at that take-back, as behind the
-/// side's release: the lease may leave the file at that write, and no
-/// later word would end it. The side stands chosen again.
 #[tokio::test]
 async fn a_kept_decodes_issue_its_decider_takes_back_ends_its_part() {
+    taken_back(RulePlaced::Untold).await;
+}
+
+#[tokio::test]
+async fn a_decode_its_decider_takes_back_leaves_the_count_of_sends() {
+    taken_back(RulePlaced::Told).await;
+}
+
+async fn taken_back(placed: RulePlaced) {
     let document = r#"{
       "apiVersion": "smg.policy/v1",
       "generation": 1,
@@ -46,11 +48,11 @@ async fn a_kept_decodes_issue_its_decider_takes_back_ends_its_part() {
         serde_json::from_str(document).expect("a document of this build");
     let rule = document.rule_mut(0);
     let rule = rule.expect("the pair's rule");
-    (rule.assignment, rule.rule_placed) = (Assignment::Delegate, RulePlaced::Untold);
-    let load_limits = serde_json::json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-    ]);
+    (rule.assignment, rule.rule_placed) = (Assignment::Delegate, placed);
+    let load_limits = serde_json::json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let spec = holding_with(document, load_limits, StageRegistry::builtin());
     let mut bed = bed(Some(spec), true, (1, 8), []);
     let at = bed.script.taken;
@@ -77,15 +79,15 @@ async fn a_kept_decodes_issue_its_decider_takes_back_ends_its_part() {
     sent(&bed, first, proto::Side::Decode);
     settled(|| booked_on(&bed) == (vec![1.0, 1.0], 0)).await;
 
-    // Its next pair sends its decode later: the side stands chosen, kept
-    // from the profile, and its part books on behind the prefill's send.
+    // The next pair's chosen decode stays booked behind the prefill's send.
     let id = lease_of(&bed.ask(pair(1_002, true)).await).id;
     sent(&bed, id, proto::Side::Prefill);
     settled(|| booked_on(&bed) == (vec![2.0, 2.0], 1)).await;
     let filed = bed.store.sides(GATEWAY, LeaseId(id));
     let filed = filed.and_then(|sides| sides.decode);
     let filed = filed.expect("the decode side on file");
-    assert!(filed.untold && filed.state.is_chosen(), "{filed:?}");
+    assert_eq!(filed.untold, placed == RulePlaced::Untold);
+    assert!(filed.state.is_chosen(), "{filed:?}");
 
     // The decode call states the pair's key and follows its pin. The
     // fence closes between its decision and its answer: the issue it
@@ -100,9 +102,12 @@ async fn a_kept_decodes_issue_its_decider_takes_back_ends_its_part() {
     let answer = bed.ask(call).await;
     assert_eq!(busy(&answer), Reason::NotLeader);
     assert_eq!(decode_on_file(&bed, id).0, LeaseState::Chosen);
+    if placed == RulePlaced::Told {
+        bed.store.with_snapshot(|world| world.applied().sweep(at));
+    }
     assert_eq!(
         booked_on(&bed),
         (vec![2.0, 1.0], 0),
-        "the take-back ends the part the issue left booked"
+        "only the first decode remains under {placed:?}"
     );
 }

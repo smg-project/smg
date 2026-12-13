@@ -37,6 +37,7 @@ pub(crate) fn profile() -> ProfileSpec {
                     factor: Some(1.25),
                     abs_margin: Some(10),
                 }),
+                ..ConsistentHashParams::default()
             })
             .into(),
             "least-requests".into(),
