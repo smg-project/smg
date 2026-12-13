@@ -296,7 +296,7 @@ impl FailingMetrics {
             return "Every gated metric fails the run.".to_string();
         }
         format!(
-            "Only the gates of {} fail the run; the verdicts of the others are reported.",
+            "Of the gates, only those of {} fail the run; the verdicts of the others are reported.",
             self.0.join(", ")
         )
     }
@@ -529,9 +529,9 @@ fn fewer_runs(results: &Results, rows: &[Row]) -> String {
     )
 }
 
-/// The rows that fail the run, a line each: the id (its cell, pool size and metric), the
-/// base's middle, the head's, the change and the gate.
-fn failures(rows: &[Row], failing: &FailingMetrics) -> String {
+/// What fails the run: a line for each row, with the id (its cell, pool size and metric),
+/// the base's middle, the head's, the change and the gate; and a missed speed bar.
+fn failures(rows: &[Row], failing: &FailingMetrics, bar_missed: bool) -> String {
     let lines: Vec<String> = rows
         .iter()
         .filter(|row| failing.fails_the_run(row))
@@ -552,6 +552,13 @@ fn failures(rows: &[Row], failing: &FailingMetrics) -> String {
     if !lines.is_empty() {
         page.push(String::new());
         page.extend(lines);
+    }
+    if bar_missed {
+        page.push(String::new());
+        page.push(
+            "A speed bar is missed, which fails the run too: the speed bar's table names it."
+                .to_string(),
+        );
     }
     page.join("\n") + "\n"
 }
@@ -609,7 +616,7 @@ pub fn pages(
             failing.sentence()
         ),
         bars,
-        failures: failures(&rows, failing),
+        failures: failures(&rows, failing, bars_code == 1),
         code: gate_code.max(bars_code),
     })
 }

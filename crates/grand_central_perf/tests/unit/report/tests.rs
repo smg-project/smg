@@ -200,26 +200,33 @@ fn a_gate_file_gives_a_runs_repeats_and_chooses_no_cells() {
 
 #[test]
 fn a_runs_code_is_the_worse_of_the_gates_and_the_bars() {
+    let calls: (&str, &[f64]) = (
+        "admitted/64/allocation_calls_per_decision",
+        &[1.0, 1.0, 1.0],
+    );
     let slow = results(
-        &[("admitted/64/ns_added_per_decision", &[400.0, 410.0, 420.0])],
-        &[(
-            "admitted/64/ns_added_per_decision",
-            &[1400.0, 1410.0, 1420.0],
-        )],
+        &[
+            calls,
+            ("admitted/64/ns_added_per_decision", &[400.0, 410.0, 420.0]),
+        ],
+        &[
+            calls,
+            (
+                "admitted/64/ns_added_per_decision",
+                &[1400.0, 1410.0, 1420.0],
+            ),
+        ],
     );
     let turned = ["admitted".to_string()];
-    let pages = pages(
-        &slow,
-        &["admitted"],
-        &turned,
-        None,
-        None,
-        &FailingMetrics::default(),
-    )
-    .unwrap();
+    let failing = FailingMetrics::new(vec!["allocation_calls_per_decision".to_string()]);
+    let pages = pages(&slow, &["admitted"], &turned, None, None, &failing).unwrap();
     assert_eq!(pages.code, 1);
     assert!(pages.gate.contains("### Benchmark gate: PASS"));
     assert!(pages.bars.contains("### Speed bar: FAIL"));
+    // A missed bar fails the run whatever `--fail-on` names, and the failures page says so.
+    let failures = &pages.failures;
+    let missed = "A speed bar is missed, which fails the run too: the speed bar's table names it.";
+    assert!(failures.contains(missed), "{failures}");
     assert!(pages
         .numbers
         .contains("| admitted | 410.0 -> 1,410.0 (+243.9 %) |"));
@@ -234,6 +241,7 @@ fn a_runs_code_is_the_worse_of_the_gates_and_the_bars() {
     let pages = super::pages(&level, &[], &[], None, None, &FailingMetrics::default()).unwrap();
     assert_eq!(pages.code, 0);
     assert!(!pages.numbers.contains("different line"));
+    assert!(!pages.failures.contains("speed bar"), "{}", pages.failures);
 }
 
 /// The summary shows the gated metrics of each cell at each size: the rows over a gate
@@ -468,7 +476,7 @@ fn a_run_fails_on_the_gates_of_the_metrics_it_names_alone() {
     // The gate's page still reports the other gates' verdicts, and says they fail nothing.
     let gate = &level_calls.gate;
     assert!(gate.contains("### Benchmark gate: FAIL"), "{gate}");
-    let said = "Only the gates of allocation_calls_per_decision fail the run; the verdicts of the others are reported.";
+    let said = "Of the gates, only those of allocation_calls_per_decision fail the run; the verdicts of the others are reported.";
     assert!(gate.contains(said) && level_calls.failures.contains(said));
 
     // A run that names none fails on every gated metric, and never on a time.

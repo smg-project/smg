@@ -1,4 +1,4 @@
-name: Benchmark - Grand Central perf (advisory)
+name: Benchmark - Grand Central perf
 
 # What one Grand Central decision costs, base against head: every cell of
 # crates/grand_central_perf/cells.toml at every pool size, run by the
@@ -25,11 +25,11 @@ name: Benchmark - Grand Central perf (advisory)
 # updated in place when the token may write one, and as an artifact. The
 # thresholds are crates/grand_central_perf/gates.toml's.
 #
-# WHAT FAILS: allocation calls per decision over their 1 % gate on any cell at any
-# pool size, or gone from the head (`--fail-on allocation_calls_per_decision`). The
-# job's last lines and the comment name each such id with its base, its head and
-# the gate. One build's calls differed by at most 0.20 % over every repeat of the
-# 166 runs of 2026-12-11 to 2026-12-13.
+# WHAT FAILS: allocation calls per decision over their 1 % gate on any cell at the
+# head's table's pool sizes, or of a cell gone from the head (`--fail-on
+# allocation_calls_per_decision`). The job's last lines and the comment name each
+# such id with its base, its head and the gate. One build's calls differed by at
+# most 0.20 % over every repeat of the 166 runs of 2026-12-11 to 2026-12-13.
 #
 # WHAT DOES NOT FAIL: instructions, the anonymous resident set and the time. They
 # are reported, and the summary marks the instructions and the memory over their
@@ -39,8 +39,9 @@ name: Benchmark - Grand Central perf (advisory)
 # cells, and by up to 22 % on `eviction`, `ticket`, `scheduler-pass`,
 # `rate-limit-refused` and the `turn-` cells.
 #
-# A run that did not measure (a build, a mirror, a timeout) fails the job too, and
-# its last lines say that it is no verdict.
+# A run that did not measure fails, and its last lines say that it is no verdict.
+# A mirror or a timeout fails the measuring job. A failed build fails its own job
+# and skips the measuring job, which GitHub then counts as passed.
 
 on:
   pull_request:
