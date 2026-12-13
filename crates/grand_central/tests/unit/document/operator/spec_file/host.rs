@@ -243,10 +243,9 @@ fn a_bad_edit_is_refused_once_and_the_document_in_force_stays() {
     assert_eq!(counted(host.engine), (1, 2, 3));
 }
 
-/// A fault inside the host's check is a refused state like another, as it
-/// is at a controller's door: one count while the state stands, the
-/// document in force stays, and the watch looks on. The edit that mends the
-/// file is put in force.
+/// A fault inside the host's check is a refused state like another, as it is at
+/// a controller's door (`a_bad_edit_is_refused_once_and_the_document_in_force_stays`),
+/// and the watch looks on.
 #[test]
 fn a_fault_inside_the_hosts_check_is_a_refused_state_and_the_watch_looks_on() {
     let host = host(LEAST_LOAD);
@@ -267,9 +266,8 @@ fn a_fault_inside_the_hosts_check_is_a_refused_state_and_the_watch_looks_on() {
     assert_eq!((host.checks(), counted(host.engine)), (2, (1, 2, 1)));
 }
 
-/// A file that cannot be read is a refused state too, told once, and the
-/// file that comes back is read: the document the engine runs is no
-/// change.
+/// A file that cannot be read is a refused state too, told once; the file that
+/// comes back is read, and the document the engine runs is no change.
 #[test]
 fn a_file_that_went_away_is_refused_once_and_read_when_it_returns() {
     let host = host(LEAST_LOAD);
@@ -300,9 +298,8 @@ fn a_change_of_the_line_alone_is_checked_and_is_no_change() {
     assert_eq!((host.checks(), counted(host.engine)), (1, (0, 1, 0)));
 }
 
-/// A number the host's `put` answers as stale is a refused state, and the
-/// door counts nothing for it: the engine's own apply counts a number it
-/// refuses.
+/// A number the host's `put` answers as stale is a refused state. The door
+/// counts nothing for it: the engine's own apply counts a number it refuses.
 #[test]
 fn a_stale_number_from_the_hosts_put_is_refused_and_counted_by_the_engine_alone() {
     let host = host(LEAST_LOAD);
@@ -321,10 +318,9 @@ fn a_stale_number_from_the_hosts_put_is_refused_and_counted_by_the_engine_alone(
     assert_eq!(counted(host.engine), (0, 1, 0), "the door counts none");
 }
 
-/// A file swapped as a mounted volume swaps it: the path is a link into a
-/// version's directory, and an update turns one link to the next version.
-/// The swap is a new identity at once, and the document behind it is put
-/// in force.
+/// A file swapped as a mounted volume swaps it (the path is a link into a
+/// version's directory, and an update turns one link to the next version) is a
+/// new identity at once, and the document behind it is put in force.
 #[cfg(unix)]
 #[test]
 fn a_file_swapped_as_a_mounted_volume_swaps_it_is_put_in_force() {
@@ -351,13 +347,11 @@ fn a_file_swapped_as_a_mounted_volume_swaps_it_is_put_in_force() {
     assert_eq!(runs(mounted.engine), (1, digest_of(RANDOM)));
 }
 
-/// The watch a host starts ([`SpecFileWatch::start`]) looks on its own
-/// task: an edit is in force behind the two looks that settle it, and no
-/// look is taken once the watch is dropped.
-///
-/// The clock is held, and the file system's notice of the edit comes by
-/// the real one. So the case waits out the slow look, which takes the edit
-/// where the notice has not: either way the edit is in force by then.
+/// The watch a host starts ([`SpecFileWatch::start`]) looks on its own task: an
+/// edit is in force behind the two looks that settle it, and no look is taken
+/// once the watch is dropped. The clock is held and the file system's notice of
+/// the edit comes by the real one, so the case waits out the slow look, which
+/// takes the edit where the notice has not.
 #[tokio::test(start_paused = true)]
 async fn a_started_watch_takes_an_edit_and_ends_where_it_is_dropped() {
     let host = host(LEAST_LOAD);
