@@ -666,7 +666,7 @@ A request put back after preemption has no block for its second wait.
 
 The status defaults to 429 even when the block adds headers.
 The status sets the JSON error type and leaves the code, message and retry hint unchanged.
-On bound admissions the gateway rejects blocks that set `x-smg-error-code`, `x-request-id`, `request-id`, `x-smg-preempted`, `x-smg-parser`, `x-smg-routed-worker-id`, `traceparent`, `tracestate` or `access-control-*`.
+On bound admissions the gateway rejects blocks that set any `x-smg-*` header, `x-request-id`, `request-id`, `traceparent`, `tracestate` or `access-control-*`.
 A controller rejects a spec that sets a block on a bound admission.
 
 The gateway declares support with [`StageRegistry::answering_refusal_blocks`](extending.md#what-a-host-says-on-its-catalog).

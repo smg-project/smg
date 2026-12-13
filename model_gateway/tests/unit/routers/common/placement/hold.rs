@@ -1104,6 +1104,35 @@ async fn a_refusal_block_follows_the_same_ticket_across_turns() {
     assert_eq!(reply.headers()["x-busy"], "queue");
 }
 
+/// A request held again under another ticket takes that ticket's block,
+/// here none: its refusal carries no header of the first ticket's block.
+#[tokio::test(start_paused = true)]
+async fn a_new_ticket_replaces_the_refusal_block_of_the_last() {
+    let (registry, policies) = single_under(&with_scheduler_refusal(60_000, false));
+    let engine = policies.engine().expect("an engine");
+    // A ticket of another request, given up at its turn.
+    let (first, wait) = held_behind(&registry, &policies);
+    drop(first);
+    let earlier = wait.await.expect("the turn comes");
+    let other = earlier.stated().expect("the ticket is stated");
+    drop(earlier);
+    let (first, wait) = held_behind(&registry, &policies);
+    drop(first);
+    let hold = wait.await.expect("the turn comes");
+    let ticket = hold.stated().expect("the ticket is stated");
+    assert_ne!(ticket.id, other.id, "each request has its own ticket");
+    RequestHold::keep(Some(&hold), engine, other, None);
+    let bounded = one_wait_place();
+    let _taken = bounded.wait_place().expect("one place").expect("bounded");
+    let again = turn(hold, &bounded).expect("the request waits again");
+    let reply = again.await.err().expect("the gateway is full");
+    assert_eq!(
+        read(&reply),
+        (StatusCode::TOO_MANY_REQUESTS, HOLD_FULL_CODE, Some("1"))
+    );
+    assert!(reply.headers().get("x-busy").is_none());
+}
+
 /// What a route awaits for one more request that the engine holds.
 fn held_once(registry: &WorkerRegistry, policies: &PolicyRegistry) -> Turning {
     let hold = RequestHold::default();

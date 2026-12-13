@@ -387,6 +387,8 @@ fn a_refusal_block_cannot_set_headers_owned_by_the_gateway() {
         "x-smg-preempted",
         "x-smg-parser",
         "x-smg-routed-worker-id",
+        "x-smg-cache-trace",
+        "x-smg-priority",
         "traceparent",
         "tracestate",
         "access-control-allow-origin",

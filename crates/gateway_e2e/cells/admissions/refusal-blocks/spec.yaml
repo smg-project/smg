@@ -14,8 +14,9 @@ admissions:
           status: 403
           headers: { x-busy: budget }
     load_limits:
-      - used: { load.running: 1, sent.requests: 1 }
-        capacity_per_worker: 1
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
     scheduler:
       mode: enforce
       retry_after_s: { min: 60, max: 60 }

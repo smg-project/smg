@@ -588,22 +588,21 @@ impl RouterConfig {
     }
 
     fn check_refusal_headers(document: &PolicySpec) -> Result<(), SpecError> {
-        use smg_external_router::header_utils::{
-            is_smg_owned_error_code_header, HEADER_ROUTED_WORKER_ID,
-        };
         use smg_grand_central::document::RefusalSpec;
 
-        use crate::middleware::{request_id::REQUEST_ID, scheduler::HEADER_X_SMG_PREEMPTED};
+        use crate::middleware::request_id::REQUEST_ID;
 
+        // Every `x-smg-` name is the gateway's own: the error code, the
+        // preemption mark, the routed worker, the parser and the cache
+        // trace, and any it adds later. A refused request reached no
+        // worker, so a block may not claim one of them.
         fn reserved(block: &RefusalSpec) -> Option<&str> {
             block.headers.keys().map(String::as_str).find(|&name| {
-                matches!(
-                    name,
-                    "x-request-id" | "x-smg-parser" | "traceparent" | "tracestate"
-                ) || name == REQUEST_ID.as_str()
-                    || name == HEADER_ROUTED_WORKER_ID.as_str()
-                    || name.eq_ignore_ascii_case(HEADER_X_SMG_PREEMPTED)
-                    || is_smg_owned_error_code_header(name)
+                matches!(name, "x-request-id" | "traceparent" | "tracestate")
+                    || name == REQUEST_ID.as_str()
+                    || name
+                        .get(..6)
+                        .is_some_and(|head| head.eq_ignore_ascii_case("x-smg-"))
                     || name.starts_with("access-control-")
             })
         }
@@ -978,6 +977,10 @@ mod audit_names;
 #[cfg(test)]
 #[path = "../../tests/unit/config/policy_document/report_age.rs"]
 mod report_age;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/policy_document/e2e_cells.rs"]
+mod e2e_cells;
 
 #[cfg(test)]
 mod tests {
