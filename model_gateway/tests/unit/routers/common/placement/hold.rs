@@ -34,14 +34,11 @@
 //! request's is.
 //!
 //! Three cases are of a band's queue order, under a load limit that reads
-//! a worker's tokens. A large request waits, and a small one of its band
-//! behind it. No load limit sizes a request: a worker under its limit
-//! takes the next one whatever its size. So under `fifo` and under
-//! `first-fit` the large request goes where the worker has room again,
-//! and the small one waits behind it, under the queue's threshold and
-//! past it. A limit that names a request's own measure brings the choice
-//! by size back. The orders that choose among the tickets that fit have
-//! their cases in a file of their own ([`queue_orders`]).
+//! a worker's tokens. Room opens for a small request alone, behind a large
+//! one of its band. Under `fifo` it waits, and under `first-fit` it is
+//! placed while the large one waits. Past the queue's threshold no request
+//! passes the large one. The orders that choose among the tickets that fit
+//! have their cases in a file of their own ([`queue_orders`]).
 //!
 //! Twelve helpers serve the cases of other modules too. [`holding_spec`]
 //! and [`holding_spec_by`] write a spec that holds, [`banded_spec`] gives

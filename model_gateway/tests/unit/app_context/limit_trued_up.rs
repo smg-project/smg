@@ -474,7 +474,7 @@ async fn second_chat(limiting: Limiting, counts: Counts, chat: &ChatCompletionRe
 /// is the chat worker at `url`.
 async fn second_chat_at(limiting: Limiting, url: &str, chat: &ChatCompletionRequest) -> Answered {
     tell(&limiting.store, &limiting.holder, url, Role::Single, MODEL);
-    let (app, router) = gateway_reading_the_limit(&limiting, url).await;
+    let (app, router) = Box::pin(gateway_reading_the_limit(&limiting, url)).await;
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let _recording = metrics::set_default_local_recorder(&recorder);
     let series = recorder.handle();
@@ -482,7 +482,13 @@ async fn second_chat_at(limiting: Limiting, url: &str, chat: &ChatCompletionRequ
         app: &app,
         series: &series,
     };
-    second_of_a_round(&Sent::Chat(&router, chat), &deciders, limiting.control).await
+    // Boxed, so the callers' futures stay under clippy's size ceiling.
+    Box::pin(second_of_a_round(
+        &Sent::Chat(&router, chat),
+        &deciders,
+        limiting.control,
+    ))
+    .await
 }
 
 /// The second answer of a round of `generation`s ([`second_of_a_round`])
