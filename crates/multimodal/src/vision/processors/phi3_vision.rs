@@ -28,6 +28,8 @@ use ndarray::{Array3, IxDyn};
 
 use crate::{
     buffer_pool,
+    encoder_inputs::{write_floats, EncoderDtype, EncoderInput, PixelNorm},
+    pixel_convert::WireWriter,
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{ModelSpecificValue, PreprocessedEncoderInputs, VisionPreProcessor},
@@ -59,6 +61,10 @@ pub struct Phi3VisionProcessor {
     mean: [f64; 3],
     /// Normalization std.
     std: [f64; 3],
+    /// Every byte through `ToTensor` then `Normalize(mean, std)`, per
+    /// channel: the values of both paths, built once when the processor is
+    /// made.
+    table: [[f32; 256]; 3],
 }
 
 impl Default for Phi3VisionProcessor {
@@ -70,38 +76,100 @@ impl Default for Phi3VisionProcessor {
 impl Phi3VisionProcessor {
     /// Create a new Phi3-Vision processor with default settings.
     pub(crate) fn new() -> Self {
-        Self {
-            num_crops: DEFAULT_NUM_CROPS,
-            mean: CLIP_MEAN,
-            std: CLIP_STD,
-        }
+        Self::with_norm(DEFAULT_NUM_CROPS, CLIP_MEAN, CLIP_STD)
     }
 
     /// Create a processor with custom settings.
     #[cfg(test)]
     fn with_config(num_crops: usize) -> Self {
-        Self {
-            num_crops,
-            mean: CLIP_MEAN,
-            std: CLIP_STD,
-        }
+        Self::with_norm(num_crops, CLIP_MEAN, CLIP_STD)
     }
 
     /// Create a processor from preprocessor config.
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
-        Self {
-            num_crops: config.num_crops.unwrap_or(DEFAULT_NUM_CROPS),
-            mean: config
+        Self::with_norm(
+            config.num_crops.unwrap_or(DEFAULT_NUM_CROPS),
+            config
                 .image_mean
                 .as_ref()
                 .map(|v| [v[0], v[1], v[2]])
                 .unwrap_or(CLIP_MEAN),
-            std: config
+            config
                 .image_std
                 .as_ref()
                 .map(|v| [v[0], v[1], v[2]])
                 .unwrap_or(CLIP_STD),
+        )
+    }
+
+    /// [`Self::from_preprocessor_config`] for a config nobody has checked,
+    /// as the registry's: refuses an `image_mean` or `image_std` of fewer
+    /// than three channels before either is read, then what
+    /// [`Self::validate`] refuses.
+    pub(crate) fn from_unchecked_config(
+        config: &PreProcessorConfig,
+    ) -> Result<Self, TransformError> {
+        for (name, values) in [
+            ("image_mean", &config.image_mean),
+            ("image_std", &config.image_std),
+        ] {
+            if let Some(values) = values.as_ref().filter(|values| values.len() < 3) {
+                return Err(TransformError::ShapeError(format!(
+                    "Phi-3 {name} must have three channels, got {}",
+                    values.len()
+                )));
+            }
         }
+        let processor = Self::from_preprocessor_config(config);
+        processor.validate()?;
+        Ok(processor)
+    }
+
+    /// A processor of `num_crops` crops normalized by `mean` and `std`,
+    /// its table built from them.
+    fn with_norm(num_crops: usize, mean: [f64; 3], std: [f64; 3]) -> Self {
+        Self {
+            num_crops,
+            mean,
+            std,
+            table: transforms::to_tensor_then_normalize_table(&mean, &std),
+        }
+    }
+
+    /// Refuse a crop count of zero, which leaves every image without a
+    /// tile; one whose sizes do not fit: an HD width (`num_crops * 336`)
+    /// past `u32`, or one image's `float32` crops past `usize`; and a mean
+    /// and std whose table holds a value that is not finite (a std of zero
+    /// or too near it, a mean past `f32`).
+    pub(crate) fn validate(&self) -> Result<(), TransformError> {
+        if self.num_crops == 0 {
+            return Err(TransformError::ShapeError(
+                "Phi-3 num_crops must be at least 1".to_string(),
+            ));
+        }
+        if self.table.iter().flatten().any(|value| !value.is_finite()) {
+            return Err(TransformError::ShapeError(
+                "Phi-3 image_mean and image_std must give finite values".to_string(),
+            ));
+        }
+        let width = u32::try_from(self.num_crops)
+            .ok()
+            .and_then(|crops| crops.checked_mul(TILE_SIZE));
+        if width.is_none() || batch_len(&self.batch_shape(1), size_of::<f32>()).is_err() {
+            return Err(TransformError::ShapeError(format!(
+                "Phi-3 num_crops {} does not fit: its HD width overflows u32 or its crops usize",
+                self.num_crops
+            )));
+        }
+        Ok(())
+    }
+
+    /// The shape of a batch of `images` images: `[images, num_crops + 1, 3,
+    /// 336, 336]`. A crop count that cannot have one added stays `usize::MAX`,
+    /// whose batch [`batch_len`] refuses.
+    fn batch_shape(&self, images: usize) -> [usize; 5] {
+        let tile = TILE_SIZE as usize;
+        [images, self.num_crops.saturating_add(1), 3, tile, tile]
     }
 
     /// The HD transform's target size for an image of `width` x `height`
@@ -155,7 +223,7 @@ impl Phi3VisionProcessor {
                 "a {width}x{height} image has no pixel on its shorter side after the HD transform \
                  (target {target_w}x{target_h}): an image whose longer side is more than {} times \
                  its shorter side is refused, as the reference's resize refuses it",
-                self.num_crops as u32 * TILE_SIZE
+                self.num_crops.saturating_mul(TILE_SIZE as usize)
             )));
         }
         Ok(target)
@@ -292,12 +360,13 @@ impl Phi3VisionProcessor {
     }
 
     /// Process a single image through the full pipeline and append its
-    /// `[num_crops + 1, 3, 336, 336]` values to `values`: the global image,
-    /// the HD image's tiles in row-major order, zeros for the crops the image
-    /// does not fill.
+    /// `[num_crops + 1, 3, 336, 336]` values (`slot_len` of them) to
+    /// `values`: the global image, the HD image's tiles in row-major order,
+    /// zeros for the crops the image does not fill.
     fn process_single_image(
         &self,
         image: &DynamicImage,
+        slot_len: usize,
         values: &mut Vec<f32>,
     ) -> ((usize, usize), usize) {
         // 1. Convert to RGB
@@ -312,7 +381,7 @@ impl Phi3VisionProcessor {
 
         // 3. To tensor [0, 1] and normalize, in torchvision's steps (the
         //    reference composes `ToTensor` and `Normalize`: three roundings)
-        let tensor = transforms::to_tensor_then_normalize(&hd_image, &self.mean, &self.std);
+        let tensor = transforms::to_tensor_by_table(&hd_image, &self.table);
         // The HD image has been read for the last time: its buffer is offered
         // to the pool, which keeps a padding's canvas for the next request
         // (`padding_336` says what the buffer of an unpadded image is).
@@ -320,7 +389,7 @@ impl Phi3VisionProcessor {
 
         // 4. The global image (336x336) comes first
         let tile = TILE_SIZE as usize;
-        let end = values.len() + (self.num_crops + 1) * 3 * tile * tile;
+        let end = values.len() + slot_len;
         let (global, _) = self.create_global_image(&tensor).into_raw_vec_and_offset();
         values.extend_from_slice(&global);
 
@@ -352,6 +421,189 @@ impl Phi3VisionProcessor {
     }
 }
 
+impl Phi3VisionProcessor {
+    /// `(byte - 255 * mean) / (255 * std)` in `f32`, the fused order, in the
+    /// form a wire carries: the nearest a `PixelNorm` comes to the three
+    /// roundings of `ToTensor` then `Normalize` whose values the wire holds.
+    fn norm(&self) -> PixelNorm {
+        let tile = TILE_SIZE as usize;
+        PixelNorm {
+            scale: 1.0,
+            offset: self.mean.map(|mean| mean as f32 * 255.0),
+            divisor: self.std.map(|std| std as f32 * 255.0),
+            channel_block: tile * tile,
+        }
+    }
+
+    /// [`Self::process_single_image`] written once through `writer` into
+    /// `slot`, the image's `[num_crops + 1, 3, 336, 336]` words: the global
+    /// image's floats, the HD image's tiles in tile order (from its floats,
+    /// or from its bytes through `writer` where one is given), zero words for
+    /// the crops the image does not fill.
+    fn write_single_image(
+        &self,
+        image: &DynamicImage,
+        dtype: EncoderDtype,
+        writer: Option<&WireWriter>,
+        slot: &mut [u8],
+    ) -> ((usize, usize), usize) {
+        let image = match image {
+            DynamicImage::ImageRgb8(_) => Cow::Borrowed(image),
+            other => Cow::Owned(DynamicImage::ImageRgb8(other.to_rgb8())),
+        };
+        let hd_image = self.hd_transform(&image);
+        let (hd_w, hd_h) = hd_image.dimensions();
+        let (h, w) = (hd_h as usize, hd_w as usize);
+        let tile = TILE_SIZE as usize;
+        let crop_bytes = 3 * tile * tile * dtype.element_size();
+
+        // The global image is interpolated from the normalized floats, which
+        // no byte table gives: its 336x336 floats are written as words.
+        let tensor = transforms::to_tensor_by_table(&hd_image, &self.table);
+        let (global, _) = self.create_global_image(&tensor).into_raw_vec_and_offset();
+        let (global_slot, rest) = slot.split_at_mut(crop_bytes);
+        write_floats(global_slot, &global, dtype);
+        scratch::give_f32(global);
+
+        // The HD image's tiles, row-major, as far as the crops go.
+        let (rows, columns) = (h / tile, w / tile);
+        let tiles = (rows * columns).min(self.num_crops);
+        let (tile_slot, unfilled) = rest.split_at_mut(tiles * crop_bytes);
+        let (planes, _) = tensor.into_raw_vec_and_offset();
+        if let Some(writer) = writer {
+            let (_, _, rgb) = transforms::rgb_bytes(&hd_image);
+            write_tiles_through_tables(&rgb, w, columns, writer, tile_slot);
+        } else {
+            let run_bytes = tile * dtype.element_size();
+            let mut runs = tile_slot.chunks_exact_mut(run_bytes);
+            for index in 0..tiles {
+                let (grid_y, grid_x) = (index / columns, index % columns);
+                for plane in planes.chunks_exact(h * w) {
+                    for row in plane.chunks_exact(w).skip(grid_y * tile).take(tile) {
+                        if let Some(run) = runs.next() {
+                            write_floats(run, &row[grid_x * tile..(grid_x + 1) * tile], dtype);
+                        }
+                    }
+                }
+            }
+        }
+        scratch::give_f32(planes);
+        buffer_pool::recycle_image(hd_image);
+
+        // Zero words for the crops the image does not fill.
+        unfilled.fill(0);
+        ((h, w), self.calculate_num_tokens(h, w))
+    }
+
+    /// [`VisionPreProcessor::preprocess`] written once in `dtype` through
+    /// `writer`.
+    fn preprocess_into_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+        writer: Option<&WireWriter>,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        TransformError::if_empty(images)?;
+        for image in images {
+            let (width, height) = image.dimensions();
+            self.hd_target_or_refuse(width, height)?;
+        }
+        let shape = self.batch_shape(images.len());
+        let len = batch_len(&shape, dtype.element_size())?;
+        // A pooled buffer: its bytes are a previous request's until every
+        // image's slot is written, and the slots cover it.
+        let mut wire = buffer_pool::try_take(len).map_err(reserve_refused)?;
+        let mut sizes = Vec::with_capacity(images.len());
+        let mut tokens = Vec::with_capacity(images.len());
+        for (image, slot) in images.iter().zip(wire.chunks_exact_mut(len / images.len())) {
+            let ((h, w), num_tokens) = self.write_single_image(image, dtype, writer, slot);
+            sizes.push((w as u32, h as u32));
+            tokens.push(num_tokens);
+        }
+        let encoder_input = EncoderInput::wire(wire, dtype, shape.to_vec(), self.norm())
+            .map_err(TransformError::ShapeError)?;
+        Ok(with_image_sizes(encoder_input, sizes, tokens))
+    }
+}
+
+/// The tiles of an HD image (`width` pixels of interleaved RGB bytes a row,
+/// `columns` tiles a row) written row-major through `writer`'s tables, each
+/// tile's three channel planes in turn, until `tile_slot` is full.
+fn write_tiles_through_tables(
+    rgb: &[u8],
+    width: usize,
+    columns: usize,
+    writer: &WireWriter,
+    tile_slot: &mut [u8],
+) {
+    let tile = TILE_SIZE as usize;
+    let run_bytes = tile * writer.element_size();
+    let mut runs = tile_slot.chunks_exact_mut(run_bytes);
+    for index in 0.. {
+        let (grid_y, grid_x) = (index / columns.max(1), index % columns.max(1));
+        for channel in 0..3 {
+            for y in 0..tile {
+                let Some(run) = runs.next() else {
+                    return;
+                };
+                let start = ((grid_y * tile + y) * width + grid_x * tile) * 3;
+                writer.write_channel(
+                    run,
+                    rgb[start..start + tile * 3].as_chunks::<3>().0,
+                    channel,
+                );
+            }
+        }
+    }
+}
+
+/// The length of a batch buffer of `shape`'s elements, `element_size` units
+/// each: the float tensor in elements (`1`), the wire in bytes. The reserve's
+/// refusal when `usize` cannot count it: a wrapped length would reserve less
+/// than the crops written.
+fn batch_len(shape: &[usize; 5], element_size: usize) -> Result<usize, TransformError> {
+    shape
+        .iter()
+        .try_fold(element_size, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| reserve_refused(format!("{shape:?} overflows usize")))
+}
+
+/// The refusal of a batch buffer that cannot be reserved, for `reason`.
+fn reserve_refused(reason: impl std::fmt::Display) -> TransformError {
+    TransformError::ReserveRefused(format!("cannot reserve Phi-3 patch output: {reason}"))
+}
+
+/// A Phi3-Vision batch's outputs around its encoder input: every image's
+/// HD size (`(width, height)`) and token count, and the `image_sizes`
+/// (`[batch, 2]`, height then width) and `num_img_tokens` the model reads.
+fn with_image_sizes(
+    encoder_input: EncoderInput,
+    sizes: Vec<(u32, u32)>,
+    tokens: Vec<usize>,
+) -> PreprocessedEncoderInputs {
+    let mut model_specific = std::collections::HashMap::new();
+    model_specific.insert(
+        "image_sizes".to_string(),
+        ModelSpecificValue::IntTensor {
+            data: sizes
+                .iter()
+                .flat_map(|&(w, h)| [h as i64, w as i64])
+                .collect(),
+            shape: vec![sizes.len(), 2],
+        },
+    );
+    model_specific.insert(
+        "num_img_tokens".to_string(),
+        ModelSpecificValue::IntVec(tokens.iter().map(|&t| t as i64).collect()),
+    );
+    PreprocessedEncoderInputs {
+        encoder_input,
+        feature_token_counts: tokens,
+        item_sizes: sizes,
+        model_specific,
+    }
+}
+
 impl VisionPreProcessor for Phi3VisionProcessor {
     fn default_mean(&self) -> [f64; 3] {
         self.mean
@@ -375,64 +627,52 @@ impl VisionPreProcessor for Phi3VisionProcessor {
         // The batch [B, num_crops+1, 3, 336, 336], written once per image.
         // Pooled: it is the encoder input's storage, which returns to the
         // pool when the input is written out.
-        let max_crops = self.num_crops + 1;
-        let batch_size = images.len();
-        let tile = TILE_SIZE as usize;
-        let shape = vec![batch_size, max_crops, 3, tile, tile];
-        let refused = |reason: String| format!("cannot reserve Phi-3 patch output: {reason}");
-        let len = shape
-            .iter()
-            .try_fold(1usize, |n, &d| n.checked_mul(d))
-            .ok_or_else(|| {
-                TransformError::ReserveRefused(refused(format!("{shape:?} overflows usize")))
-            })?;
-        let mut flat_data = scratch::try_take_f32_cap(len)
-            .map_err(|error| TransformError::ReserveRefused(refused(error.to_string())))?;
+        let shape = self.batch_shape(images.len());
+        let len = batch_len(&shape, 1)?;
+        let mut flat_data = scratch::try_take_f32_cap(len).map_err(reserve_refused)?;
         let mut all_image_sizes = Vec::with_capacity(images.len());
         let mut all_num_tokens = Vec::with_capacity(images.len());
 
         for image in images {
-            let (image_size, num_tokens) = self.process_single_image(image, &mut flat_data);
+            let (image_size, num_tokens) =
+                self.process_single_image(image, len / images.len(), &mut flat_data);
             all_image_sizes.push((image_size.1 as u32, image_size.0 as u32)); // (width, height)
             all_num_tokens.push(num_tokens);
         }
 
-        // Store model-specific image_sizes data.
-        let mut model_specific = std::collections::HashMap::new();
-
-        // image_sizes as [batch, 2] tensor (h, w for each image)
-        let image_sizes_data: Vec<i64> = all_image_sizes
-            .iter()
-            .flat_map(|(w, h)| [*h as i64, *w as i64]) // [h, w] for each image
-            .collect();
-        model_specific.insert(
-            "image_sizes".to_string(),
-            ModelSpecificValue::IntTensor {
-                data: image_sizes_data,
-                shape: vec![batch_size, 2],
-            },
-        );
-
-        // feature_token_counts as list
-        model_specific.insert(
-            "num_img_tokens".to_string(),
-            ModelSpecificValue::IntVec(all_num_tokens.iter().map(|&t| t as i64).collect()),
-        );
-
-        // Convert 5D tensor to appropriate format
         // Phi3-Vision expects [B, num_crops+1, C, H, W]
         let encoder_input = ndarray::ArrayD::<f32>::from_shape_vec(IxDyn(&shape), flat_data)
             .map_err(|e| TransformError::InvalidShape {
                 expected: format!("valid 5D shape, but failed with error: {e}"),
-                actual: shape.clone(),
+                actual: shape.to_vec(),
             })?;
+        Ok(with_image_sizes(
+            encoder_input.into(),
+            all_image_sizes,
+            all_num_tokens,
+        ))
+    }
 
-        Ok(PreprocessedEncoderInputs {
-            encoder_input: encoder_input.into(),
-            feature_token_counts: all_num_tokens,
-            item_sizes: all_image_sizes,
-            model_specific,
-        })
+    /// The batch written once in `dtype`, the tiles straight in tile order:
+    /// every word is the float path's value narrowed, or its four bytes in
+    /// `float32`, and no batch of floats is made. `None` for `uint8` (the
+    /// processor emits floats).
+    fn preprocess_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        // The tiles of a `float16` wire go from the HD image's bytes through
+        // the writer of the kept table (a byte's word costs a lookup where a
+        // float's costs a rounding of many steps); those of `bfloat16` and
+        // `float32` from the floats, through `write_floats` (a float's word
+        // costs less than a lookup there).
+        let writer = match dtype {
+            EncoderDtype::Uint8 => return None,
+            EncoderDtype::Float16 => WireWriter::of_table(&self.table, dtype),
+            EncoderDtype::BFloat16 | EncoderDtype::Float32 => None,
+        };
+        Some(self.preprocess_into_wire(images, dtype, writer.as_ref()))
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
@@ -651,6 +891,140 @@ mod tests {
         assert_eq!(batch.encoder_input.as_f32().as_slice().unwrap(), joined);
     }
 
+    /// Writes `batch` once through `preprocess_wire` and twice through
+    /// `preprocess` and the write, in every float dtype, and holds the two to
+    /// the same bytes and the same outputs around them.
+    fn assert_the_one_pass_wire_is_the_written_tensor(
+        processor: &Phi3VisionProcessor,
+        batch: &[&DynamicImage],
+        case: &str,
+    ) {
+        let two_pass = processor.preprocess(batch).unwrap();
+        assert!(
+            matches!(two_pass.encoder_input, EncoderInput::F32(_)),
+            "{case}"
+        );
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let one_pass = processor
+                .preprocess_wire(batch, dtype)
+                .expect("a float dtype is written in one pass")
+                .unwrap();
+            assert!(
+                matches!(&one_pass.encoder_input, EncoderInput::Wire { dtype: own, .. } if *own == dtype),
+                "{case} {dtype}: no wire of its dtype"
+            );
+            assert_eq!(
+                one_pass.encoder_input.shape(),
+                two_pass.encoder_input.shape(),
+                "{case} {dtype}"
+            );
+            assert_eq!(
+                one_pass.feature_token_counts, two_pass.feature_token_counts,
+                "{case} {dtype}"
+            );
+            assert_eq!(one_pass.item_sizes, two_pass.item_sizes, "{case} {dtype}");
+            assert_eq!(
+                one_pass.model_specific.len(),
+                two_pass.model_specific.len(),
+                "{case} {dtype}"
+            );
+            for (key, value) in &two_pass.model_specific {
+                assert_eq!(
+                    format!("{:?}", one_pass.model_specific[key]),
+                    format!("{value:?}"),
+                    "{case} {dtype} {key}"
+                );
+            }
+            let expected = two_pass.encoder_input.write_as(dtype);
+            assert!(!expected.is_empty(), "{case} {dtype}");
+            let wire = one_pass.encoder_input.into_bytes_as(dtype).unwrap();
+            assert!(
+                wire == expected,
+                "{case} {dtype}: the one-pass wire differs from the written tensor"
+            );
+        }
+    }
+
+    /// The one-pass wire against the float path written out, byte for byte,
+    /// in `bfloat16`, `float16` and `float32`: odd sizes, a wide and a tall
+    /// (transposed) image, one that fills every crop, one whose sides are
+    /// whole tiles, a gray and a translucent image, a batch whose images fill
+    /// different crop counts (the zero crops), fewer crops, and the config's
+    /// own mean and std.
+    #[test]
+    fn the_one_pass_wire_is_the_float_tensor_written_in_every_dtype() {
+        use crate::test_support::lcg_rgb_image;
+
+        let gray = DynamicImage::ImageLuma8(
+            image::GrayImage::from_raw(99, 101, lcg_bytes(99 * 101, 7)).unwrap(),
+        );
+        let translucent = DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(121, 90, lcg_bytes(121 * 90 * 4, 8)).unwrap(),
+        );
+        let odd = lcg_rgb_image(333, 197, 1);
+        let wide = lcg_rgb_image(1001, 77, 2);
+        let tall = lcg_rgb_image(90, 700, 3);
+        let whole = lcg_rgb_image(672, 336, 4);
+        let large = lcg_rgb_image(1920, 1080, 5);
+
+        let default = Phi3VisionProcessor::new();
+        for (case, batch) in [
+            ("333x197", vec![&odd]),
+            ("1001x77", vec![&wide]),
+            ("90x700", vec![&tall]),
+            ("672x336", vec![&whole]),
+            ("1920x1080", vec![&large]),
+            ("gray 99x101", vec![&gray]),
+            ("rgba 121x90", vec![&translucent]),
+            ("a batch of three crop counts", vec![&odd, &tall, &whole]),
+        ] {
+            assert_the_one_pass_wire_is_the_written_tensor(&default, &batch, case);
+        }
+        assert_the_one_pass_wire_is_the_written_tensor(
+            &Phi3VisionProcessor::with_config(4),
+            &[&large, &odd],
+            "4 crops",
+        );
+        assert_the_one_pass_wire_is_the_written_tensor(
+            &Phi3VisionProcessor::with_config(1),
+            &[&tall],
+            "1 crop",
+        );
+        let own_norm = Phi3VisionProcessor::from_preprocessor_config(&PreProcessorConfig {
+            image_mean: Some(vec![0.25, 0.5, 0.75]),
+            image_std: Some(vec![0.125, 0.25, 0.375]),
+            ..Default::default()
+        });
+        assert_the_one_pass_wire_is_the_written_tensor(
+            &own_norm,
+            &[&odd, &large],
+            "own mean and std",
+        );
+    }
+
+    #[test]
+    fn the_one_pass_wire_refuses_what_the_float_path_refuses_and_leaves_uint8_alone() {
+        let processor = Phi3VisionProcessor::new();
+        assert!(matches!(
+            processor.preprocess_wire(&[], EncoderDtype::Float32),
+            Some(Err(TransformError::EmptyBatch))
+        ));
+        let empty = DynamicImage::ImageRgb8(RgbImage::new(0, 5));
+        assert!(processor.preprocess(&[&empty]).is_err());
+        assert!(processor
+            .preprocess_wire(&[&empty], EncoderDtype::BFloat16)
+            .expect("bfloat16 is written in one pass")
+            .is_err());
+        let image = create_test_image(64, 48, Rgb([1, 2, 3]));
+        assert!(processor
+            .preprocess_wire(&[&image], EncoderDtype::Uint8)
+            .is_none());
+    }
+
     #[test]
     fn test_model_name() {
         let processor = Phi3VisionProcessor::new();
@@ -670,6 +1044,11 @@ mod tests {
         assert_eq!(processor.num_crops, 8);
         assert_eq!(processor.mean, [0.5, 0.5, 0.5]);
         assert_eq!(processor.std, [0.5, 0.5, 0.5]);
+        // The kept table is the config's mean and std, not the default's.
+        assert_eq!(
+            processor.table,
+            transforms::to_tensor_then_normalize_table(&[0.5; 3], &[0.5; 3])
+        );
     }
 
     #[test]
@@ -886,36 +1265,135 @@ mod tests {
         assert!(matches!(result, Err(TransformError::EmptyBatch)));
     }
 
+    /// The float path's batch and the one-pass wire in every float dtype,
+    /// for a processor made without [`Phi3VisionProcessor::validate`].
+    fn both_paths(
+        processor: &Phi3VisionProcessor,
+        image: &DynamicImage,
+    ) -> Vec<(
+        &'static str,
+        Result<PreprocessedEncoderInputs, TransformError>,
+    )> {
+        let mut results = vec![("float path", processor.preprocess(&[image]))];
+        for (name, dtype) in [
+            ("bfloat16", EncoderDtype::BFloat16),
+            ("float16", EncoderDtype::Float16),
+            ("float32", EncoderDtype::Float32),
+        ] {
+            let wire = processor
+                .preprocess_wire(&[image], dtype)
+                .expect("a float dtype is written in one pass");
+            results.push((name, wire));
+        }
+        results
+    }
+
     /// A batch of 2^40 crops is more bytes than any allocation holds: the
-    /// request reads an error.
+    /// request reads an error, on the float path and on the one-pass wire.
     #[test]
     fn a_batch_that_cannot_be_reserved_is_an_error() {
         let processor = Phi3VisionProcessor::with_config(1 << 40);
         let image = create_test_image(1, 1, Rgb([0, 0, 0]));
 
-        let error = processor.preprocess(&[&image]).expect_err("not reserved");
-
-        assert!(
-            matches!(&error, TransformError::ReserveRefused(message)
-                if message.contains("cannot reserve Phi-3 patch output")),
-            "{error}"
-        );
+        for (path, result) in both_paths(&processor, &image) {
+            let error = result.expect_err("not reserved");
+            assert!(
+                matches!(&error, TransformError::ReserveRefused(message)
+                    if message.contains("cannot reserve Phi-3 patch output")),
+                "{path}: {error}"
+            );
+        }
     }
 
     /// A batch of 2^46 crops is more elements than `usize` counts: the size
-    /// overflows before any room is asked, and the request reads an error.
+    /// overflows before any room is asked, and the request reads an error,
+    /// on the float path and on the one-pass wire. A batch whose floats
+    /// `usize` counts but whose two-byte words it does not is refused as an
+    /// overflow on every wire, the words counted in bytes.
     #[test]
     fn a_batch_whose_size_overflows_is_an_error() {
-        let processor = Phi3VisionProcessor::with_config(1 << 46);
         let image = create_test_image(1, 1, Rgb([0, 0, 0]));
+        let crop = 3 * (TILE_SIZE * TILE_SIZE) as usize;
 
-        let error = processor.preprocess(&[&image]).expect_err("overflows");
+        for (path, result) in both_paths(&Phi3VisionProcessor::with_config(1 << 46), &image) {
+            let error = result.expect_err("overflows");
+            assert!(
+                matches!(&error, TransformError::ReserveRefused(message)
+                    if message.contains("overflows usize")),
+                "{path}: {error}"
+            );
+        }
 
-        assert!(
-            matches!(&error, TransformError::ReserveRefused(message)
-                if message.contains("overflows usize")),
-            "{error}"
-        );
+        let words_overflow = Phi3VisionProcessor::with_config(usize::MAX / (2 * crop));
+        assert!(batch_len(&words_overflow.batch_shape(1), 1).is_ok());
+        for (path, result) in both_paths(&words_overflow, &image).into_iter().skip(1) {
+            let error = result.expect_err("overflows");
+            assert!(
+                matches!(&error, TransformError::ReserveRefused(message)
+                    if message.contains("overflows usize")),
+                "{path}: {error}"
+            );
+        }
+    }
+
+    /// `validate` refuses a crop count of zero, one whose HD width
+    /// (`num_crops * 336`) passes `u32`, and `usize::MAX`; it keeps the
+    /// default and the largest count whose HD width fits.
+    #[test]
+    fn validate_refuses_no_crop_and_a_crop_count_past_the_hd_width() {
+        let largest = (u32::MAX / TILE_SIZE) as usize;
+        assert!(Phi3VisionProcessor::new().validate().is_ok());
+        assert!(Phi3VisionProcessor::with_config(largest).validate().is_ok());
+        for num_crops in [0, largest + 1, usize::MAX] {
+            let error = Phi3VisionProcessor::with_config(num_crops)
+                .validate()
+                .expect_err("refused");
+            assert!(
+                matches!(&error, TransformError::ShapeError(message) if message.contains("num_crops")),
+                "{num_crops}: {error}"
+            );
+        }
+    }
+
+    /// A mean and std whose table holds a value that is not finite are
+    /// refused by `validate`: a std of zero, one that is zero in `f32`, one
+    /// so small the division overflows, a mean past `f32`. The unchecked
+    /// road refuses a mean or a std of fewer than three channels without
+    /// reading it, also beside a crop count of zero, and takes a config that
+    /// sets neither and one whose small std still gives finite values.
+    #[test]
+    fn a_table_that_is_not_finite_and_a_short_mean_or_std_are_refused() {
+        let from = |json: &str| {
+            Phi3VisionProcessor::from_unchecked_config(
+                &PreProcessorConfig::from_json(json).unwrap(),
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        };
+        assert_eq!(from(r#"{"num_crops": 4}"#), Ok(()));
+        assert_eq!(from(r#"{"image_std": [0.5, 0.25, 1e-30]}"#), Ok(()));
+        let finite = "image_mean and image_std must give finite values";
+        for (json, names) in [
+            (r#"{"image_std": [0.5, 0.0, 0.5]}"#, finite),
+            (r#"{"image_std": [0.5, 0.5, 1e-60]}"#, finite),
+            (r#"{"image_std": [0.5, 0.25, 1e-40]}"#, finite),
+            (r#"{"image_mean": [1e39, 0.5, 0.5]}"#, finite),
+            (
+                r#"{"image_mean": [0.5, 0.5]}"#,
+                "image_mean must have three channels, got 2",
+            ),
+            (
+                r#"{"image_std": []}"#,
+                "image_std must have three channels, got 0",
+            ),
+            (
+                r#"{"num_crops": 0, "image_mean": [0.5]}"#,
+                "image_mean must have three channels, got 1",
+            ),
+        ] {
+            let refusal = from(json).expect_err(json);
+            assert!(refusal.contains(names), "{json}: {refusal}");
+        }
     }
 
     /// The padded canvas is a buffer of the pool. Its bytes are a previous

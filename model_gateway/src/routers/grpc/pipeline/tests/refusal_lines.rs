@@ -1,7 +1,7 @@
 //! The lines a stage's answer writes at the levels an operator reads by default. A refusal that
 //! is the request's to fix is never an ERROR line: the stage that names the cause writes one WARN
 //! and marks the answer, so the pipeline's stage line and the access log's response line stay at
-//! DEBUG; a refusal no stage writes a line for is left to the access log's WARN line. A stage
+//! DEBUG. The access log reports other refusals, including a policy's 5xx. A stage
 //! writes that WARN only for a cause typed as the request's own. Every other failure keeps an
 //! ERROR line: the stage's own where it answers 400 (a model configuration found nowhere, a
 //! tokenizer with no chat template), the pipeline's too in the server's class (a model
@@ -17,6 +17,53 @@ use crate::{
 
 fn marked(response: &Response) -> bool {
     response.extensions().get::<ReportedRefusal>().is_some()
+}
+
+#[tokio::test]
+async fn a_refusal_block_with_a_503_leaves_the_report_to_the_access_log() {
+    use placement::hold::{engine_under, holding_spec, limited_spec};
+
+    let registry = Arc::new(WorkerRegistry::new());
+    register_worker(&registry, 1, WorkerType::Regular);
+    let limits = serde_json::json!([{
+        "shared": true, "tokens_per_minute": 1, "mode": "enforce",
+        "refusal": { "status": 503 }
+    }]);
+    let spec = limited_spec(holding_spec(1000, false), limits);
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    policies.set_engine(engine_under(&registry, &spec));
+    let deps = PipelineDeps::new(
+        registry.clone(),
+        policies,
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let pipeline =
+        RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps).expect("pipeline");
+    let components = components(registry).await;
+    let lines = LinesAtWarnOrAbove::default();
+    let _subscriber = test_subscriber(lines.clone());
+
+    let response = pipeline
+        .execute_completion(
+            completion_request(false),
+            None,
+            MODEL.to_string(),
+            components,
+            Some(TenantRequestMeta::new(TenantKey::new("test-tenant"))),
+            Some(Arc::new(RateLimitCell::new())),
+            Some(&fast_retry_config(1)),
+        )
+        .await;
+
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "policy_rate_limit_exceeded"
+    );
+    assert!(!marked(&response));
+    assert!(lines.lines().is_empty(), "{:?}", lines.lines());
 }
 
 /// A refusal no stage writes a line for (an image to a pool whose engines run without a vision

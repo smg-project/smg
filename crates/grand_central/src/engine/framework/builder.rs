@@ -125,7 +125,7 @@ impl Engine {
     /// request's place leaves unasked are said here
     /// ([`Engine::leave_unasked`]). Whether a decision stamps the age of
     /// each row's report is said here as well
-    /// ([`Engine::reads_report_age`]): nothing reads one over the stock
+    /// (`Engine::reads_report_age`): nothing reads one over the stock
     /// stage table, whose number is zero. A stage of a host's own and a
     /// plugin each give their table another number.
     pub(crate) fn built(

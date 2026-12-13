@@ -8,6 +8,7 @@ use std::{
 };
 
 use rustc_hash::FxHashMap;
+use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::Instant,
@@ -26,7 +27,7 @@ use super::{
 use crate::{
     engine::{
         framework::admission::put_out::Mark,
-        in_process::Waiter,
+        in_process::{DigestInForce, Waiter},
         view::{Phase, WorkerId},
     },
     service::{
@@ -35,7 +36,7 @@ use crate::{
             Side, SpecPush, WatchWorkersRequest, Welcome,
         },
         protocol::{
-            frame_ranges::{self, Refusal, HELLO_LEASES, MAX_REQUEST_ID},
+            frame_ranges::{self, Refusal, HELLO_LEASES, MAX_FRAME, MAX_REQUEST_ID},
             gateway_id, PAGED_FROM, PAGE_NAMED,
         },
     },
@@ -70,6 +71,12 @@ const VETO_KINDS: [gateway_veto::Kind; 2] =
     [gateway_veto::Kind::Breaker, gateway_veto::Kind::Liveness];
 
 const PAGE_PINS: usize = 1_024;
+
+/// Bytes one pin at its longest takes of its page: its body, and its entry's tag and length.
+const PIN_MAX: usize = 41;
+
+// A full page of pins leaves the room for a lease entry, which covers the frame around a page.
+const _: () = assert!(PAGE_PINS * PIN_MAX + ENTRY_MAX <= MAX_FRAME);
 
 const PIN_GENERATION: usize = HELLO_LEASES as usize / 2;
 
@@ -147,6 +154,18 @@ impl Link {
         Self {
             shared: Shared::new(),
         }
+    }
+
+    /// Names the circuit-breaker settings this host's workers run under, for the settings digest
+    /// each later hello states. A hello states no digest until both these settings and the
+    /// engine are known ([`apply_pushes`](super::apply_pushes) names the engine).
+    pub fn state_breaker_settings(&self, settings: CircuitBreakerConfig) {
+        self.shared.state().breaker = Some(settings);
+    }
+
+    /// Reads the spec its engine runs, from the engine's digest handle, at each later hello.
+    pub(crate) fn read_spec_from(&self, running: Arc<DigestInForce>) {
+        self.shared.state().running = Some(running);
     }
 
     /// Opens the next session at `endpoint`, sending first the reports that waited, in order;
@@ -300,15 +319,17 @@ impl Link {
         request: DecideRequest,
         budget: Duration,
     ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
-        self.ask_cut(request, 0, budget).await
+        self.ask_cut(request, 0, budget, &mut false).await
     }
 
     /// [`Self::ask`] with `left_out` hashes its maker cut already, counted in [`Self::hashes_cut`].
+    /// Only a successful enqueue sets `queued`, before the first wait.
     pub(crate) async fn ask_cut(
         &self,
         mut request: DecideRequest,
         left_out: usize,
         budget: Duration,
+        queued: &mut bool,
     ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
         let cut = match fit(&mut request).and_then(|cut| in_range(&request).map(|()| cut)) {
             Ok(cut) => cut,
@@ -317,6 +338,7 @@ impl Link {
         };
         let deadline = Instant::now().checked_add(budget);
         let pending = self.shared.begin(request, deadline, cut + left_out)?;
+        *queued = true;
         if budget.is_zero() {
             return Err(DecisionUnavailable::Late);
         }
@@ -335,6 +357,7 @@ impl Link {
         left_out: usize,
         (budget, keep): (Duration, Duration),
         kept: &mut Option<Kept>,
+        queued: &mut bool,
     ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
         let cut = match fit(&mut request).and_then(|cut| in_range(&request).map(|()| cut)) {
             Ok(cut) => cut,
@@ -344,6 +367,7 @@ impl Link {
         let now = Instant::now();
         let (registered, cut) = (now.checked_add(keep), cut + left_out);
         let mut pending = self.shared.begin_kept(request, registered, cut)?;
+        *queued = true;
         let answer = pending.answered_by(now.checked_add(budget)).await;
         match answer {
             Ok(Ok(Answer::Decision(decision, encode))) => Ok((decision, encode)),
@@ -558,6 +582,10 @@ struct State {
     line: VecDeque<(Instant, gateway_frame::Frame)>,
     dropped: usize,
     generation: u64,
+    // Whether the last push answered was refused: the host runs its own spec then.
+    refused: bool,
+    running: Option<Arc<DigestInForce>>,
+    breaker: Option<CircuitBreakerConfig>,
     vetoes: FxHashMap<(WorkerId, gateway_veto::Kind), Instant>,
     unanswered: Unanswered,
     // Each lease an asker took, by id: a single's or a pair's prefill side.
@@ -714,6 +742,10 @@ impl State {
         if let Some(wait) = ended(&frame).and_then(|(lease, _)| self.wait_of(lease)) {
             wait.ended();
         }
+        debug_assert!(
+            self.line.len() < LINE,
+            "the report line holds at most LINE reports"
+        );
         self.line.push_back((Instant::now(), frame));
     }
 

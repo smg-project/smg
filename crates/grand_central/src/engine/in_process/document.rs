@@ -130,9 +130,13 @@ pub(in crate::engine) struct InForce {
     /// The bands the admissions that keep a booking hold, as one inclusive range, empty where none
     /// does. Read behind [`Self::pair_beside`], and by [`Self::holds_band`].
     held_bands: (i32, i32),
-    /// Whether the document states a tenant's highest band (`tenants`): each request's band is then
-    /// cut to its tenant's, once, where it enters a call ([`Loaded::cut_copy`], [`Loaded::made`]).
+    /// Whether the document states a priority or reads one (`Engine::cuts_bands`): each request's
+    /// band is then made and cut to its tenant's cap, once, where it enters a call
+    /// ([`Loaded::make_band`], [`Loaded::made`]).
     pub(super) cuts_bands: bool,
+    /// The lowest cap of the document's priority table (`TenantBands::least_cap`): a made band at
+    /// or under it needs no lookup ([`Loaded::cut_made`]). `i32::MAX` where no table is held.
+    pub(super) least_cap: i32,
     /// Whether an admission that is on states a limit of tokens.
     pub(super) settles: bool,
     /// Whether an admission may put a placed request out.
@@ -161,7 +165,7 @@ pub(in crate::engine) struct InForce {
     /// Whether an admission that is on states a limit: a request is then charged ahead of its
     /// judge and of its hold ([`super::admitted::charge`]). Read behind [`Self::admits`].
     pub(super) charges: bool,
-    /// Whether a limit of an admission that is on states the budget of an input kind.
+    /// Whether a limit of an admission that is on states the budget of a part of the input.
     pub(super) limits_estimate: bool,
     /// Whether a load limit of an admission that is on reads the tokens left to prefill. A pair's
     /// judge tests it once, in line ([`super::hold::pair_inside`]).
@@ -399,6 +403,41 @@ impl InForce {
         );
     }
 
+    /// Warns once, at the document's start, of each value of `view.priority.values` that no
+    /// request can claim: its number stands above every cap the document holds
+    /// (`TenantBands::unclaimed`), so a request carrying it is cut to its tenant's cap. A
+    /// document with no table says nothing.
+    fn warn_of_unclaimed_priorities(spec: &AppliedSpec) {
+        let unclaimed: Vec<String> = spec
+            .engine()
+            .unclaimed_priorities()
+            .map(|(value, at)| format!("{value} ({at})"))
+            .collect();
+        if unclaimed.is_empty() {
+            return;
+        }
+        warn!(
+            generation = spec.generation(),
+            values = %unclaimed.join(", "),
+            "no request can claim these values of `view.priority`, which stand above every tenant's cap, so a request that carries one is cut to its tenant's cap: write a `max_priority` under `tenants`, for the tenants that may claim them or for `\"*\"`"
+        );
+    }
+
+    /// Warns, naming each path, where a queue lets its requests be evicted (`preemptible`) and no
+    /// queue over it writes `can_preempt: true` ([`AppliedSpec::unreached_preemptible`]). The
+    /// spec loads, but nothing evicts a request of such a queue, and nothing else says so.
+    fn warn_of_unreached_preemptible(spec: &AppliedSpec) {
+        let paths = spec.unreached_preemptible();
+        if paths.is_empty() {
+            return;
+        }
+        warn!(
+            generation = spec.generation(),
+            queues = %paths.join(", "),
+            "a queue writes `preemptible`, and no queue over it writes `can_preempt: true`: nothing evicts a request of the queue, so the word has no effect"
+        );
+    }
+
     /// Says one line, and no warning, where an admission that is on has a `share` of `auto`,
     /// written or left out, and the host states no count of hosts
     /// ([`StageRegistry::stating_hosts`](crate::stages::StageRegistry::stating_hosts)). Several
@@ -411,6 +450,27 @@ impl InForce {
                 "an admission's `share` is `auto` and this host states no count of hosts: it is one host alone, and takes the whole of each load limit and each rate limit"
             );
         }
+    }
+
+    /// Warns of each binding of `pd-pair` or `epd` that stands behind a `single` binding which can
+    /// take the prefill of a pair of a model the two share
+    /// ([`Engine::pairs_behind_singles`](crate::engine::Engine::pairs_behind_singles)): that pair
+    /// is declined, and its binding is not asked. Bindings are named by their place, counted from
+    /// zero. Nothing is refused: the order still answers the models the two do not share.
+    fn warn_of_pairs_behind_singles(spec: &AppliedSpec) {
+        let behind = spec.engine().pairs_behind_singles();
+        if behind.is_empty() {
+            return;
+        }
+        let places: Vec<String> = behind
+            .iter()
+            .map(|(pair, single)| format!("{pair} behind {single}"))
+            .collect();
+        warn!(
+            generation = spec.generation(),
+            bindings = %places.join(", "),
+            "a binding of pd-pair or epd stands behind a binding of the single plan that shares a model with it: a pair's request that the single binding matches is declined, so write the pair's bindings first"
+        );
     }
 
     /// What the engine holds of `spec`, under the next number of the
@@ -453,6 +513,7 @@ impl InForce {
         let engine = spec.engine();
         let held_bands = engine.admitted().and_then(|admitted| admitted.held_bands());
         let cuts_bands = engine.cuts_bands();
+        let least_cap = engine.least_cap();
         let on = engine.admitted();
         let settles = on.is_some_and(|on| on.trues_up());
         let lists = on.is_some_and(|on| on.puts_out());
@@ -507,6 +568,7 @@ impl InForce {
             // No band lies in a range whose ends are crossed.
             held_bands: held_bands.unwrap_or((1, 0)),
             cuts_bands,
+            least_cap,
             settles,
             lists,
             settles_alone: settles && !lists,
@@ -992,9 +1054,11 @@ impl<'d> Loaded<'_, 'd> {
 impl InProcess {
     /// Says what an engine says of `spec` where it takes a document: a warning for an estimate of
     /// uncached tokens its view reads at 256 block hashes or fewer, one for a hash ring no request
-    /// of its binding can key, then a line, and no warning, where an admission's `share` is `auto`
-    /// and the host states no count of hosts. Each is said once for the document; the documents
-    /// held for its named profiles say nothing.
+    /// of its binding can key, one for a pair's binding behind a `single` one, one for the values
+    /// of its priority table no request can claim, and one where a queue permits eviction with
+    /// `preemptible` but no higher queue sets `can_preempt: true`.
+    /// It then logs an admission's `share` of `auto` at info level if no host count is stated.
+    /// Each is said once for the document. Documents held for its named profiles say nothing.
     ///
     /// An engine says them itself where it starts and where it puts a document in force, so a host
     /// that runs an engine does not call this. It is for a host that checks a document and starts
@@ -1003,6 +1067,9 @@ impl InProcess {
     pub fn warn_of_start(spec: &AppliedSpec) {
         InForce::warn_of_estimate_depth(spec);
         InForce::warn_of_keyless_rings(spec);
+        InForce::warn_of_pairs_behind_singles(spec);
+        InForce::warn_of_unclaimed_priorities(spec);
+        InForce::warn_of_unreached_preemptible(spec);
         InForce::say_of_one_host_alone(spec);
     }
 
@@ -1116,10 +1183,20 @@ impl InProcess {
         // Lock order: `telling`, then the file, then the load limits' `kept` or the `feed`.
         let push = self.tickets.pushing();
         push.tells(&*next);
+        // The digest a hello states is held from ahead of the store to behind it: a hello between
+        // would state the standing document's digest with the new one in force.
+        #[cfg(feature = "follower")]
+        let mut digest = self.digest.0.lock();
+        #[cfg(feature = "follower")]
+        {
+            *digest = next.spec.digest();
+        }
         self.document.store(next);
         // A case's step runs here, behind the store.
         #[cfg(test)]
         tests::run_behind_the_store();
+        #[cfg(feature = "follower")]
+        drop(digest);
         // The document first, its number second: an entry that reads the new number finds the new
         // document. Until then a thread that kept the standing one decides under it once more;
         // the other way round, an entry between would keep the standing one under the new number.
@@ -1184,6 +1261,7 @@ impl InProcess {
         Loaded {
             object: self,
             document,
+            reserved: None,
         }
     }
 }

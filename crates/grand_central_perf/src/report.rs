@@ -299,7 +299,7 @@ fn standing(verdict: &str) -> (Standing, &'static str) {
     }
 }
 
-/// The summary's column of a metric: [`SUMMED`]'s in its order, then any other metric a
+/// The summary's column of a metric: `SUMMED`'s in its order, then any other metric a
 /// gate judges, under its table's title. A metric of neither has none.
 fn column(metric: &str, gated: bool) -> Option<(usize, String)> {
     if let Some(at) = SUMMED.iter().position(|(key, _)| *key == metric) {
@@ -316,7 +316,7 @@ fn threshold_text(threshold: f64) -> String {
 }
 
 /// The summary of a run's verdicts: a row a cell at a pool size, a column a metric of
-/// [`SUMMED`] or one a gate judges, each entry the base's middle, the head's and the
+/// `SUMMED` or one a gate judges, each entry the base's middle, the head's and the
 /// change. The rows over a gate stand first, then the rows that moved, in `order` each;
 /// the rows within every gate fold under them.
 pub fn summary(order: &[&str], rows: &[Row]) -> String {

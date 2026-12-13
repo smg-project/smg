@@ -1153,6 +1153,7 @@ impl RoutingSettings {
             return Ok(given);
         }
         said.generation = given.generation;
+        said.match_saved_ring_defaults(&given);
         if said == given {
             return Ok(given);
         }

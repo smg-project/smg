@@ -315,6 +315,7 @@ fn a_rows_context_window_reads_back_as_the_row_states_it() {
             window: 8_192,
             decoding: 3,
             realtime: true,
+            ..DemandFacts::default()
         },
         ..at("grpc://stated:9000")
     };

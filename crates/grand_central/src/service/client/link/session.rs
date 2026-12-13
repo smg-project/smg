@@ -58,7 +58,10 @@ use crate::{
             ControllerFrame, DecideAnswer, DecideRequest, Decision, GatewayFrame, GatewayVeto,
             HelloPage, Released, Side, SpecAck, SpecPush, VetoAssertion, Welcome,
         },
-        protocol::frame_ranges::{MAX_FRAME, VETOES_MAX},
+        protocol::{
+            frame_ranges::{MAX_FRAME, VETOES_MAX},
+            settings_digest, SpecState,
+        },
     },
     tracking::lease::LeaseId,
 };
@@ -160,6 +163,9 @@ impl Shared {
                 line: VecDeque::new(),
                 dropped: 0,
                 generation: 0,
+                refused: false,
+                running: None,
+                breaker: None,
                 vetoes: FxHashMap::default(),
                 unanswered: Unanswered::default(),
                 leases: FxHashMap::default(),
@@ -498,7 +504,7 @@ impl Shared {
     /// keys read under their own lock, after it is released.
     pub(super) fn hello(&self, gateway_id: &str, floor: u64, offered: u32) -> Vec<GatewayFrame> {
         let now = Instant::now();
-        let (generation, vetoes, (held, mut pins, states_all)) = {
+        let (generation, settings, vetoes, (held, mut pins, states_all)) = {
             let mut state = self.state.lock();
             state.vetoes.retain(|_, end| *end > now);
             let vetoes = state
@@ -510,10 +516,32 @@ impl Shared {
                     remaining_micros: micros(end.duration_since(now)),
                 })
                 .collect();
-            (state.generation, vetoes, state.listed(offered, now))
+            let settings =
+                state
+                    .running
+                    .as_ref()
+                    .zip(state.breaker.as_ref())
+                    .map(|(running, breaker)| {
+                        // A host that refused a push runs its own spec, at generation 0 too.
+                        let spec = if state.generation == 0 && !state.refused {
+                            SpecState::Unapplied
+                        } else {
+                            SpecState::Running(running.get())
+                        };
+                        settings_digest(spec, breaker, &[])
+                    });
+            (
+                state.generation,
+                settings,
+                vetoes,
+                state.listed(offered, now),
+            )
         };
         let mut first = hello(gateway_id, floor, generation, vetoes);
         if let Some(gateway_frame::Frame::Hello(hello_body)) = &mut first.frame {
+            if let Some(settings) = settings {
+                hello_body.settings_digest = settings;
+            }
             hello_body.lease_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
             hello_body.pin_count = u32::try_from(pins.len()).unwrap_or(u32::MAX);
             hello_body.resume = states_all;
@@ -667,6 +695,7 @@ impl Shared {
         if taken.is_ok() {
             state.generation = generation;
         }
+        state.refused = taken.is_err();
         let frame = gateway_frame::Frame::SpecAck(SpecAck {
             generation,
             accepted: taken.is_ok(),

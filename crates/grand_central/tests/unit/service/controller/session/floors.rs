@@ -1,6 +1,7 @@
 //! A gateway's floor above the term: its refusal, its word to the election, and that word's bounds.
 
 use super::*;
+use crate::tests::logs::CapturedLogs;
 
 #[tokio::test]
 async fn a_floor_above_the_term_is_refused_at_the_hello_and_at_a_frame() {
@@ -96,15 +97,7 @@ async fn a_floor_above_the_term_is_said_to_the_election_once_a_rising_floor() {
 /// and the term.
 #[tokio::test]
 async fn the_floors_word_logs_one_line_a_rising_floor() {
-    // The subscriber of the Welcome's log case, for the same reason.
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let logs = CapturedLogs::start();
 
     let mut bed = bed(PATIENT).await;
     bed.leads(1);
@@ -119,7 +112,7 @@ async fn the_floors_word_logs_one_line_a_rising_floor() {
     }
     assert_eq!(said.terms(), [3]);
 
-    let logged = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
+    let logged = logs.text();
     let line = "a gateway's term floor is above this controller's term";
     assert_eq!(logged.matches(line).count(), 1, "{logged}");
     assert!(
@@ -210,15 +203,7 @@ async fn a_floor_that_makes_a_fresh_leader_take_again_leaves_its_list_unproven()
 /// says so once.
 #[tokio::test]
 async fn a_floor_past_the_budget_of_terms_is_refused_as_before_and_says_nothing() {
-    // The subscriber of the Welcome's log case, for the same reason.
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let logs = CapturedLogs::start();
 
     let bed = bed(PATIENT).await;
     let (door, said) = Said::door();
@@ -242,7 +227,7 @@ async fn a_floor_past_the_budget_of_terms_is_refused_as_before_and_says_nothing(
     }
     assert!(said.terms().is_empty());
 
-    let logged = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
+    let logged = logs.text();
     let line = "this process has too few terms left for a gateway's floor";
     assert_eq!(logged.matches(line).count(), 1, "{logged}");
 }
@@ -252,15 +237,7 @@ async fn a_floor_past_the_budget_of_terms_is_refused_as_before_and_says_nothing(
 /// same words, it says nothing, and the log says so once.
 #[tokio::test]
 async fn a_floor_past_the_reach_is_refused_as_before_and_says_nothing() {
-    // The subscriber of the Welcome's log case, for the same reason.
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let logs = CapturedLogs::start();
 
     let bed = bed(PATIENT).await;
     let (door, said) = Said::door();
@@ -281,7 +258,7 @@ async fn a_floor_past_the_reach_is_refused_as_before_and_says_nothing() {
     }
     assert!(said.terms().is_empty());
 
-    let logged = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
+    let logged = logs.text();
     let line = "a gateway's term floor is past the terms a floor may move the lease to";
     assert_eq!(logged.matches(line).count(), 1, "{logged}");
 }
