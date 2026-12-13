@@ -2,11 +2,11 @@
 //! each this package's binary in its own process, on ephemeral ports over
 //! one lease file, asked who leads by the generated client. One leads and
 //! the others name it by its id and its dialable address; the leader is
-//! killed, and a follower takes the lease under the next term once the
+//! killed, and a follower takes the lease under a higher term once the
 //! record stood still for its duration; that leader is stopped beside the
-//! last follower, which leads under the next term; the replica left is
+//! last follower, which leads under a higher term. The replica left is
 //! stopped alone, releases the lease, and a replica started after it takes
-//! the released lease under the next term. The case holds the run to order
+//! the released lease under a higher term. The case holds the run to order
 //! and terms, never to a clock: across every answer, no call sent after a
 //! replica answered as the leader under a term is answered as the leader
 //! under a lower one, one replica's terms never fall, and the replicas' logs
@@ -139,12 +139,7 @@ fn millis(duration: Duration) -> u128 {
     duration.as_millis()
 }
 
-/// A leader killed and started again under its identity, as a lone
-/// controller over its lease file or a container restarted in its pod. The
-/// new run waits its earlier run's record out for the record's duration, as
-/// every candidate does, and takes the term above: it never leads under the
-/// term its earlier run led under. A term is taken once, so what a reader
-/// holds under a term came from one run of one store.
+/// A restarted holder must wait out its own record and take a higher term, just like any successor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leader_restarted_under_its_identity_leads_under_the_term_above() {
     let dir = replicas::lease_dir();
@@ -171,10 +166,9 @@ async fn a_leader_restarted_under_its_identity_leads_under_the_term_above() {
     replicas.push(start_at("replica-a", &lease, settings));
     let mut restarted = Record::default();
     let again = led(&mut restarted, &mut replicas).await;
-    assert_eq!(
-        again.info.term,
-        first.info.term + 1,
-        "the restart leads under the term above its earlier run's"
+    assert!(
+        again.info.term > first.info.term,
+        "the restart must lead above its earlier term"
     );
     let waited = again.returned.duration_since(killed);
     assert!(
@@ -307,6 +301,7 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
 
     // THE KILL. The lease is not released: a follower takes it once the
     // record stood still for its duration by that follower's own clock.
+    let first_term = term;
     let mut killed = replicas.remove(first);
     killed.kill().expect("SIGKILL");
     let at = Instant::now();
@@ -326,7 +321,7 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
     let mut gone = vec![killed];
     let mut stopped = replicas.remove(leader);
     stopped.terminate().expect("SIGTERM");
-    promoted(&mut record, &mut replicas, term, within).await;
+    let after_stop = promoted(&mut record, &mut replicas, term, within).await;
     let status = stopped.exited().expect("the stopped leader exits");
     assert!(
         status.success(),
@@ -378,27 +373,22 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
     };
 
     // The replica started after the release takes the released lease under
-    // the next term and leads alone. A host that held it past its own
+    // a higher term and leads alone. A host that held it past its own
     // deadline between the answer and the probe reads follower until its
     // next renewal lands, under the same term: the pair is read again.
     let settled = Instant::now() + ROOM;
-    let last = loop {
+    let (last, term) = loop {
         let (last, taken) = agreed(&mut record, &mut replicas).await;
-        assert_eq!(
-            taken,
-            term + 1,
-            "the released lease is taken under the next term"
-        );
+        assert!(taken > term, "term {taken} after release at {term}");
         let probe = readiness(&replicas[last]).await;
         if probe == (200, r#"{"status":"ready","role":"leader"}"#.to_owned()) {
-            break last;
+            break (last, taken);
         }
         assert!(
             Instant::now() < settled,
             "the last replica's probe never said leader: {probe:?}"
         );
     };
-    let term = term + 1;
     assert_eq!(stored(&lease).holder, replicas[last].identity());
     assert_eq!(stored(&lease).term, term);
 
@@ -438,11 +428,38 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
         takes.first().is_some_and(|first| *first >= 1) && takes.last() == Some(&term),
         "the takes lie in the lease's terms and end at the last leader's: {takes:?} of 1 to {term}"
     );
+    let terms = [first_term, successor.info.term, after_stop.info.term, term];
     assert!(
-        term >= 3,
-        "three takes at least: the first, the kill's, the stop's"
+        terms.is_sorted_by(|earlier, later| earlier < later),
+        "{terms:?}"
     );
     writeln!(out, "LEADER_ANSWERS_RECORDED {}", record.len()).expect("stdout");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_from_a_lone_controller_is_welcomed_over_an_old_lease_file() {
+    let settings = ElectionSettings::default();
+    let mut record = Record::default();
+    let mut lone = [Replica::start("lone", Lease::Own, settings, 0).expect("the lone controller")];
+    let (_, floor) = agreed(&mut record, &mut lone).await;
+    assert_eq!(lone[0].hello_under("gateway-a", 0).await, Ok(floor));
+    drop(lone);
+
+    let dir = replicas::lease_dir();
+    let lease = dir.path().join("lease");
+    let mut released = LeaseRecord::default();
+    released.term = 1;
+    assert_eq!(
+        FileLease::new(&lease)
+            .write(None, &released)
+            .expect("a release"),
+        ConditionalWriteOutcome::Done
+    );
+    let mut shared = [start("shared", &lease, settings)];
+    let (_, term) = agreed(&mut record, &mut shared).await;
+    assert_eq!(shared[0].hello_under("gateway-a", floor).await, Ok(term));
+    assert!(term > floor, "shared term {term}, lone term {floor}");
+    record.check().expect("one leader per term");
 }
 
 /// A gateway's term floor above the leader's term (design 10.1), over two
@@ -609,7 +626,10 @@ async fn promotion_times_over_repeated_kills_and_stops() {
             last.term, taken.term
         )
         .expect("stdout");
-        if last.holder == killed.identity() && taken.term == last.term + 1 {
+        if last.holder == killed.identity()
+            && last.term == term
+            && taken.term == successor.info.term
+        {
             from_kill.push(kill_ms);
             from_renewal.push(renewal_ms);
             from_close.push(close_ms);
@@ -664,7 +684,7 @@ async fn promotion_times_over_repeated_kills_and_stops() {
         .expect("stdout");
         from_stop.push(stop_ms);
         to_release.push(release_us);
-        if taken.term == term + 1 {
+        if taken.term == successor.info.term {
             to_take.push(take_ms);
         }
         tokio::time::sleep(spread(round, 500, period)).await;

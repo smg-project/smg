@@ -30,7 +30,7 @@
 //! `ElectionNotifier::saw` for a term a caller says it saw) is taken by the
 //! same thread between two steps: the fence closed, the lease released, no take
 //! for one lease duration. Before another take it clears its old request leases.
-//! A lone controller keeps its leases and waits only for active restores.
+//! A lone controller keeps its leases and waits for active restores and the term's second to end.
 //! A decider asks for a hand-over when its term's lease
 //! ids pass their mark: the next take brings a term whose ids start again. The
 //! hand-over names that term, and the thread drops one whose term this replica
@@ -640,7 +640,7 @@ fn leave(words: &mpsc::Sender<Word>, above: u64) -> Result<(), ElectError> {
 /// The thread counts a term said among the terms this replica saw. Where it
 /// leads under a lower term, or no term is said, it closes the fence,
 /// releases the lease under the highest term it saw and takes nothing for
-/// one lease duration. A lone replica waits only for active restores.
+/// one lease duration. A lone replica skips that hold but still waits for restores and its clock.
 /// A replica that leads at or above the term said keeps on as it is.
 /// So does one that holds no lease: where it saw the lease released under a
 /// lower term, it writes that release again under the highest term it saw.
@@ -817,11 +817,8 @@ fn run_loop(
     let mut late = false;
     loop {
         let ready = cleanup.ready(elector, store);
-        // One instant a step: it stamps the fence, and the next step begins
-        // one renew period after it. The loop adds no time of its own to the
-        // fence's margin: a renewal lands before the fence closes while its
-        // own time, after the period or after a step that took longer than
-        // the period, fits in the deadline.
+        // Date the next renewal from this stamp so time spent on the step
+        // does not eat into the fence's margin unless it exceeds the period.
         let began = Instant::now();
         let ticked = elector.tick_with_readiness(began, ready, |term| taken(store, term));
         // The standing's term is the highest this replica saw or was told,
@@ -972,6 +969,8 @@ fn run_loop(
             began
         } else if !ready && elector.is_alone() {
             began + Duration::from_millis(1)
+        } else if let Some((_, left)) = elector.clock_wait() {
+            began + period.min(left)
         } else {
             began + period
         };
@@ -1090,6 +1089,7 @@ enum Streak {
     Gone,
     /// The lease stands free and this replica waits its turn.
     Waiting,
+    Clock(u64),
     /// A release this replica waits out longer for its sync.
     Unsynced,
 }
@@ -1121,7 +1121,9 @@ fn report(
     let now = match tick {
         TickOutcome::Gone { .. } if elector.waits_out_of_sync() => Streak::Unsynced,
         TickOutcome::Gone { .. } => Streak::Gone,
-        TickOutcome::Waiting { .. } => Streak::Waiting,
+        TickOutcome::Waiting { .. } => elector
+            .clock_wait()
+            .map_or(Streak::Waiting, |(term, _)| Streak::Clock(term)),
         _ => Streak::None,
     };
     let was = std::mem::replace(streak, now);
@@ -1179,13 +1181,19 @@ fn report(
             }
         }
         TickOutcome::Waiting { term } => {
-            // One line a streak, at info: a turn waited out is no anomaly.
             following.clear();
-            if was != Streak::Waiting {
-                info!(
-                    identity = elector.identity(),
-                    term, "the lease stands free and this replica waits its turn"
-                );
+            if now != was {
+                if let Streak::Clock(next_term) = now {
+                    warn!(
+                        identity = elector.identity(),
+                        next_term, "waiting for the clock to pass the next term's second"
+                    );
+                } else {
+                    info!(
+                        identity = elector.identity(),
+                        term, "the lease stands free and this replica waits its turn"
+                    );
+                }
             }
         }
         TickOutcome::Renewed { .. } | TickOutcome::Raced => {
@@ -1297,7 +1305,7 @@ fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
                 info!(
                     identity = elector.identity(),
                     above,
-                    "stepped down; the lease is released and this replica, alone over its lease, takes it again at its next step after any active restore"
+                    "stepped down; the lease is released and this replica, alone over its lease, tries again at its next step"
                 );
             } else {
                 info!(

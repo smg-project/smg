@@ -115,6 +115,33 @@ fn a_run_takes_its_start_term_and_one_above_a_higher_floor() -> Result<(), Elect
     Ok(())
 }
 
+#[tokio::test]
+async fn a_lone_retake_retries_at_the_next_second_even_with_a_minute_between_renewals() {
+    let mut elector = Elector::alone("c@host:1", unhurried()).expect("valid settings");
+    let millis = AtomicU64::new(41_997);
+    elector
+        .starts_at(40, move || {
+            UNIX_EPOCH + TERMS_FROM + Duration::from_millis(millis.fetch_add(1, Ordering::Relaxed))
+        })
+        .expect("a start term");
+    let (standing, mut seen) = watch::channel(ElectionObservation::default());
+    let looping = looping_behind(
+        elector,
+        Arc::new(MemoryStore::new()),
+        standing,
+        vec![Word::StepDown(None)],
+    );
+    let led = seen.wait_for(|step| step.term == 41 && !step.holder.is_empty());
+    let retaken = matches!(
+        tokio::time::timeout(Duration::from_secs(10), led).await,
+        Ok(Ok(_))
+    );
+    let (waits, lines) = looping.stopped_with("waiting for the clock");
+    assert!(retaken, "{lines}");
+    assert_eq!(waits, 1, "{lines}");
+    assert!(lines.contains("next_term=41"), "{lines}");
+}
+
 /// A standby that starts long after the leader's take follows the leader
 /// under its lower term: the start term bounds its own takes alone.
 #[test]
@@ -136,31 +163,67 @@ fn a_standby_that_starts_later_follows_the_holder_under_its_lower_term() -> Resu
 }
 
 #[test]
-fn a_shared_lease_sets_the_successors_term_regardless_of_clock_skew() -> Result<(), ElectError> {
+fn a_shared_take_uses_the_start_or_one_above_the_record_and_floor() -> Result<(), ElectError> {
     let now = Instant::now();
-    let settings = ElectionSettings::default();
-    for seed in [40, 2_000] {
-        let lease = MemoryLease::new();
-        let mut leader = Elector::new(Box::new(lease.clone()), "a@host:1", settings)?;
-        leader.starts_at(1_000, set_wall(1_001_000).1)?;
-        assert_eq!(taken(leader.tick(now)?), Some(1_000));
-        leader.release()?;
-        let mut successor = Elector::new(Box::new(lease), "b@host:2", settings)?;
+    for (stored, seed, floor, expected) in [
+        (0, 1_000, None, 1_000),
+        (1_000, 40, None, 1_001),
+        (1_000, 40, Some(900), 1_001),
+        (1_000, 1_001, None, 1_001),
+        (1_000, 100_000, None, 100_000),
+        ((1 << 24) - 1, 30_000_000, None, 30_000_000),
+        (1_000, 2_000, Some(1_500), 2_000),
+        (1_000, 2_000, Some(2_000), 2_001),
+        (1_000, 2_000, Some(2_500), 2_501),
+        (TERM_CEILING - 2, 40, None, TERM_CEILING - 1),
+    ] {
+        let mut lease = MemoryLease::new();
+        let released = LeaseRecord {
+            term: stored,
+            ..LeaseRecord::default()
+        };
+        assert_eq!(lease.write(None, &released)?, ConditionalWriteOutcome::Done);
+        let mut successor = Elector::new(Box::new(lease), "b@host:2", ElectionSettings::default())?;
         successor.starts_at(seed, set_wall(seed * 1_000).1)?;
-        let _ = successor.tick(now)?;
+        if floor.is_some() {
+            successor.step_down(floor, now)?;
+        }
         assert_eq!(
-            taken(successor.tick(now + Duration::from_secs(3_600))?),
-            Some(1_001),
-            "the successor's clock seed was {seed}"
+            successor.tick(now)?,
+            TickOutcome::Acquired { term: expected },
+            "record {stored}, seed {seed}, floor {floor:?}"
         );
     }
     Ok(())
 }
 
-/// A record past the ceiling is the term error at once, not a wait for a
-/// second that never comes.
 #[test]
-fn a_record_past_the_ceiling_is_refused_before_any_wait_for_the_clock() -> Result<(), ElectError> {
+fn a_lone_elector_rejects_the_ceiling_before_waiting_for_the_clock() -> Result<(), ElectError> {
+    let now = Instant::now();
+    let last = TERM_CEILING - 1;
+    let waiting = TickOutcome::Waiting { term: last - 1 };
+    let acquired = TickOutcome::Acquired { term: last };
+    for (start, second, expected) in [
+        (last - 1, last, Ok(waiting)),
+        (last - 1, TERM_CEILING, Ok(acquired)),
+        (last, TERM_CEILING, Err(TERM_CEILING)),
+    ] {
+        let mut elector = Elector::alone("c@host:1", ElectionSettings::default())?;
+        elector.starts_at(start, set_wall(second * 1_000).1)?;
+        assert_eq!(elector.tick(now)?, TickOutcome::Acquired { term: start });
+        assert!(elector.step_down(None, now)?);
+        let retake = match elector.tick(now) {
+            Ok(outcome) => Ok(outcome),
+            Err(ElectError::Term(term)) => Err(term),
+            Err(error) => return Err(error),
+        };
+        assert_eq!(retake, expected, "after term {start} in second {second}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_shared_record_past_the_ceiling_is_refused_even_with_a_clock_seed() -> Result<(), ElectError> {
     let mut lease = MemoryLease::new();
     let free = LeaseRecord {
         holder: String::new(),
@@ -176,7 +239,7 @@ fn a_record_past_the_ceiling_is_refused_before_any_wait_for_the_clock() -> Resul
     let mut elector = Elector::new(Box::new(lease), "b@host:2", ElectionSettings::default())?;
     elector.starts_at(40, set_wall(41_000).1)?;
     let refused = elector
-        .tick(Instant::now() + Duration::from_secs(3_600))
+        .tick(Instant::now())
         .expect_err("no term is left to take");
     assert!(matches!(refused, ElectError::Term(u64::MAX)), "{refused}");
     Ok(())

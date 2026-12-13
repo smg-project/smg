@@ -345,9 +345,7 @@ fn followed(term: u64) -> Arc<MemoryStore> {
     store
 }
 
-/// What the leave's line says of a replica alone over its lease: its next
-/// step takes the lease again. A stop read first leaves no next step.
-const RETAKES: &str = "alone over its lease, takes it again at its next step";
+const RETAKES: &str = "alone over its lease, tries again at its next step";
 
 /// How many lines of `text` hold `what`.
 fn lines_with(text: &str, what: &str) -> usize {

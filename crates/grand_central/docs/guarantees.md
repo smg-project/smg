@@ -521,19 +521,40 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A row is restored by its id alone where it states no key, or one the controller lists no worker under.
   So is a row whose key's fingerprint two of the controller's workers share.
 
-- A lone controller starts at the wall clock's whole seconds since 2026-01-01.
-  It issues leases under a term only after that term's second passes.
-  This keeps terms distinct across restarts while the clock moves forward.
+- Each controller reads the whole seconds since 2026-01-01 at midnight UTC when it starts.
+  It takes the greater of that number and one above the highest term it has seen or accepted as a floor.
 
-- A controller over a shared lease takes the term after the highest one it knows.
-  The wall clock seeds a shared lease that has no term yet.
+- A lone controller takes a term only after that term's second passes.
+  This keeps terms distinct across restarts while the clock moves forward.
+  An accepted floor ahead of the clock can leave the deployment without a leader for about 18 hours.
+  The warning names the next term.
+
+- A shared lease keeps its term across restarts.
+  Even an old lease file or Kubernetes Lease gets at least the new holder's starting second.
+  A standby can follow a lower term and take over without waiting for its clock.
+
+- Upgrade all controllers and gateways together.
+  A controller with 24 term bits cannot lead at term 16,777,216 or higher.
+  The two builds also split a worker's `incarnation` at different bits.
+
+- To roll back, drain requests and stop all gateways and controllers.
+  Remove the lease file or recreate the Kubernetes Lease empty before starting the older controllers.
+  Restart every gateway to clear its term floor, even with a lone controller.
+
+- Turning off election in Helm deletes the Lease.
+  First scale the Deployment to zero and wait for all replicas to stop.
+  Read the final term from the Lease's `smg.policy/term` annotation.
+  The controller writes the term minus one to `leaseTransitions`, so a jump in term inflates that count.
+
+- For a lease file, stop all replicas and read the file's `term`.
+  In either case, start the lone controller only when its clock reads a higher second.
+  Otherwise it can reuse an id a gateway still holds.
+
+- A controller started anew counts its lease ids from the first of its new term.
 
 - Where a controller decides on several threads, it counts its lease ids on behind the highest one it restored.
 
 - So one listed id can bring that count to the last quarter of a term's ids, where a leader hands its term over once.
-
-- A controller started anew counts its lease ids from the first of its new term.
-  So it hands no gateway an id that the gateway still holds from the run before.
 
 - A replica that does not lead reads no page.
   It answers `NotLeader` where a page is owed.

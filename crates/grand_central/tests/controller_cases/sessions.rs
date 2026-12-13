@@ -133,12 +133,7 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
     served.expect("a clean stop");
 }
 
-/// A gateway's term floor above the leader's term, through the bound
-/// controller with the election's default: one replica alone over its own
-/// lease. The `Hello` is refused as before, and the floor reaches the
-/// election: the replica gives the lease up and, alone, takes it again at
-/// its next step above the floor. The gateway's next `Hello` under the same
-/// floor is welcomed under that term.
+/// The refused `Hello` sets the floor. Once the next term's second passes, a retry gets `Welcome`.
 #[tokio::test]
 async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() {
     const GATEWAY: &str = "gateway-a";

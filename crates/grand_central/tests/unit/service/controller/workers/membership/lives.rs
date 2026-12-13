@@ -231,8 +231,7 @@ fn a_run_draws_its_base_below_the_bound_and_apart_from_another_runs() {
 
 #[test]
 fn two_runs_under_one_term_number_a_urls_lives_apart() {
-    // A controller with no shared lease leads under term one at every
-    // start: each run's door draws where its count starts.
+    // Fix the term so only the base each run draws separates the two counts.
     let run = || {
         let (store, log, _) = journaled(&LeasePlace::Process, 1);
         MemoryStore::set_term(store.as_ref(), 1);

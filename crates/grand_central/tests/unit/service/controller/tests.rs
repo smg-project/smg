@@ -223,9 +223,7 @@ async fn a_serve_whose_election_thread_is_gone_ends_with_an_error() {
     }
 }
 
-/// The serve hands its deciders the planned hand-over: a controller
-/// alone over its lease leaves at its term's mark, takes its next term
-/// at the election's next step and decides under it.
+/// At the lease id mark the deciders request a hand-over and resume under the next term.
 #[tokio::test]
 async fn a_served_controller_decides_under_its_next_term_past_a_terms_mark() {
     let controller = Controller::bind(valid()).await.expect("the listeners bind");

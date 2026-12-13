@@ -480,18 +480,7 @@ fn client_configuration(kubeconfig: &Path, url: &str) {
     .expect("the client configuration");
 }
 
-/// The binary over the same stand-in (design 10.1): two replicas named the
-/// `Lease` by flag, both given one client configuration that names the
-/// stand-in and its namespace, asked who leads by the generated client.
-/// One leads and the other names it; the leader is stopped, releases the
-/// object and the other takes it under the next term. The stand-in's record
-/// of changes ends with that order: the leader, its release, the successor.
-/// A leader the host held back past the duration has lost the object by
-/// the time it reads its stop: the record then ends with the leader and the
-/// successor, and the successor is stopped alone and releases in its turn.
-/// The stand-in stores a release late and the replicas close their
-/// listeners at the signal, so the stopped leader's way out is shorter than
-/// its release: it leaves once the release is stored all the same.
+/// A leader that still holds the Lease waits for its delayed release even after its listeners close.
 #[cfg(feature = "controller")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_binaries_elect_over_the_lease_object_and_hand_over_at_a_stop() {
@@ -536,12 +525,11 @@ async fn two_binaries_elect_over_the_lease_object_and_hand_over_at_a_stop() {
         .expect("the stopped leader exits")
         .success());
     assert_eq!(successor.replica, replicas[0].id);
-    assert_eq!(successor.info.term, term + 1);
 
     // The stop is read from the stand-in's record of changes: the leader,
     // its release and the successor, in that order.
     let second = replicas[0].identity();
-    let taken = format!("{second}@{}", term + 1);
+    let taken = format!("{second}@{}", successor.info.term);
     let changes = shared.lock().changes.clone();
     if changes.ends_with(&[format!("{first}@{term}"), format!("@{term}"), taken.clone()]) {
         // The release is in the record. The leader's log holds its line,
@@ -769,7 +757,7 @@ async fn a_refused_release(record: &mut replicas::Record) {
     let signalled = Instant::now();
     stopped.terminate().expect("SIGTERM");
     let within = settings.duration + settings.renew_period + ROOM;
-    record
+    let successor = record
         .promoted(&mut replicas, term, within)
         .await
         .expect("the other replica takes the lease");
@@ -780,7 +768,7 @@ async fn a_refused_release(record: &mut replicas::Record) {
     // The stop is read from the stand-in's record of changes: the leader,
     // its release and the successor, in that order.
     let second = replicas[0].identity();
-    let taken = format!("{second}@{}", term + 1);
+    let taken = format!("{second}@{}", successor.info.term);
     let changes = shared.lock().changes.clone();
     if changes.ends_with(&[format!("{first}@{term}"), format!("@{term}"), taken.clone()]) {
         floor(0, signalled);

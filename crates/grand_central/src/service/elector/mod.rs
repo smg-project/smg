@@ -47,10 +47,8 @@
 //!   the lapse keeps the waiver until the word ends. Every other release is
 //!   waited out, another take's under the same term number among them:
 //!   `Elector::named_under`, a call of the controller's build, has the
-//!   rule and its limits. A take writes the
-//!   next term (terms only grow, one per change of holder, and a candidate
-//!   counts from the highest term it saw, so a record that vanished under it is
-//!   taken at the term after the one it held). A term is taken once: a run that
+//!   rule and its limits. A take writes a term above the highest the
+//!   candidate saw, even if the record vanished. A term is taken once: a run that
 //!   finds its own identity's record from an earlier run takes above it as any
 //!   candidate would, so a run leads under no term below the highest it saw and
 //!   under no term it saw another run lead.
@@ -145,8 +143,8 @@
 //! term once the record stood still for its duration, the wait of every
 //! candidate (the earlier run's fence, stalled or gone, is closed by then). A
 //! term is taken once, and the restart reads to a gateway as a hand-over to a
-//! new leader. A controller over an empty record seeds its term from the
-//! wall clock. Alone it takes only terms whose seconds have passed. A
+//! new leader. The wall clock sets a lower bound on a controller's own
+//! takes. Alone it takes only terms whose seconds have passed. A
 //! second instance under a duplicated identity sees the record move under its
 //! name and refuses to take it for as long as it moves, so no second fence
 //! opens beside the first.
@@ -238,9 +236,8 @@ impl ElectionSettings {
 pub struct LeaseRecord {
     /// The holder's identity; empty once released.
     pub holder: String,
-    /// The fencing term: one more at every change of holder, the same across
-    /// a holder's renewals. A restart under the same identity counts as a
-    /// change of holder.
+    /// The fencing term rises on a change of holder, including a restart
+    /// under the same identity, and stays fixed across renewals.
     pub term: u64,
     /// Wall time of the take, microseconds since the Unix epoch.
     pub acquired_at_micros: u64,
@@ -414,8 +411,8 @@ pub enum TickOutcome {
     /// inside its take's wait. A candidate inside its own hold answers
     /// [`TickOutcome::Waiting`] there.
     Gone { term: u64 },
-    /// The lease stands free, released or unrenewed past its duration, and
-    /// this candidate waits for its hold or cleanup. `term` is the highest term it saw.
+    /// The lease stands free. A hold, cleanup or the clock delays the take.
+    /// `term` is the highest term this candidate saw.
     Waiting { term: u64 },
     /// The lease looked free, but another candidate wrote first; the next
     /// tick reads what it wrote.
@@ -650,11 +647,12 @@ pub struct Elector {
     waits_out_of_sync: bool,
     /// The clock this run's takes are paced by ([`Elector::starts_at`]).
     pace: Option<Pace>,
+    clock_wait: Option<(u64, Duration)>,
 }
 
-/// A clock seed for a lease with no term yet. A lone elector takes only terms
-/// whose seconds have passed, so a later start reads a higher term as long as
-/// the clock does not go back. A shared lease carries its term across restarts.
+/// A lone elector takes only terms whose seconds have passed, so a later
+/// start reads a higher term while the clock moves forward. A shared lease
+/// carries its term across restarts, so a slow clock never delays a takeover.
 struct Pace {
     start: u64,
     /// The wall clock, for an elector alone; `None` over a shared place.
@@ -662,22 +660,18 @@ struct Pace {
 }
 
 impl Pace {
-    fn passed(&self, term: u64) -> bool {
-        self.wall
-            .as_ref()
-            .is_none_or(|wall| clock_term(wall()).is_some_and(|now| now > term))
+    fn wait_for(&self, term: u64) -> Option<Duration> {
+        let wall = self.wall.as_ref()?;
+        let after = UNIX_EPOCH + TERMS_FROM + Duration::from_secs(term + 1);
+        after
+            .duration_since(wall())
+            .ok()
+            .filter(|left| !left.is_zero())
     }
 }
 
 /// The date terms count their seconds from: 2026-01-01T00:00:00Z.
 pub(crate) const TERMS_FROM: Duration = Duration::from_secs(1_767_225_600);
-
-/// The whole seconds `at` reads since [`TERMS_FROM`]; `None` before it.
-pub(crate) fn clock_term(at: SystemTime) -> Option<u64> {
-    at.duration_since(UNIX_EPOCH + TERMS_FROM)
-        .ok()
-        .map(|since| since.as_secs())
-}
 
 impl fmt::Debug for Elector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -734,6 +728,7 @@ impl Elector {
             took_unsynced: false,
             waits_out_of_sync: false,
             pace: None,
+            clock_wait: None,
         })
     }
 
@@ -1017,9 +1012,9 @@ impl Elector {
         self.observed.as_ref().map(|o| &o.record)
     }
 
-    /// Seeds this run's first take over an empty lease with `term`. A lone
-    /// elector also waits for `wall` to pass the second of each term it takes.
-    /// A seed at or above the ceiling is refused.
+    /// The start term must fit below the ceiling. It sets a minimum for
+    /// this run's takes but stays out of the terms seen, so a standby can
+    /// follow a leader under a lower term.
     #[cfg(feature = "controller")]
     pub(crate) fn starts_at(
         &mut self,
@@ -1033,6 +1028,12 @@ impl Elector {
             wall: self.alone.then_some(wall),
         });
         Ok(())
+    }
+
+    /// The term and time left at a paced take, so the loop can retry before the next renewal.
+    #[cfg(feature = "controller")]
+    pub(crate) fn clock_wait(&self) -> Option<(u64, Duration)> {
+        self.clock_wait
     }
 
     /// The highest term this run saw in a record or was told: its next take
@@ -1070,6 +1071,7 @@ impl Elector {
         ready: bool,
         taken: impl FnOnce(u64) -> bool,
     ) -> Result<TickOutcome, ElectError> {
+        self.clock_wait = None;
         self.step_at(now);
         let current = self.read_lease()?;
         // A first sight is dated when the read returned, never before it: a
@@ -1214,9 +1216,7 @@ impl Elector {
     /// under a term below the highest its run saw, the term said counted,
     /// it writes that release again under that highest, an empty record
     /// and one gone for this run apart: whoever takes next takes above it.
-    /// An elector alone ([`Elector::alone`])
-    /// holds nothing back: its next step takes its own lease again, above
-    /// the term said.
+    /// An elector alone skips the hold. Its clock still paces the next take.
     ///
     /// `true` when the lease is released now. On a holder's error the fence
     /// is closed, and every later [`Elector::tick`] tries the release again
@@ -1232,8 +1232,7 @@ impl Elector {
             Some(_) => return Ok(false),
             None => return self.raise(above, now),
         };
-        // An elector alone holds nothing back: no other candidate can take
-        // its lease, so its next step takes it again, above the term said.
+        // An elector alone has no other candidate to wait for.
         self.hold = (!self.alone).then_some(now + duration);
         self.release()
     }
@@ -1557,15 +1556,12 @@ impl Elector {
         ready: bool,
         taken: impl FnOnce(u64) -> bool,
     ) -> Result<TickOutcome, ElectError> {
-        // A new term is the one after the highest this run saw, whatever the
-        // record in front of it says: a record that vanished and came back
-        // lower (a deleted object recreated, a lost file) never lowers it.
-        let next_term = self.highest_term.saturating_add(1);
+        // A shared record may predate a lone controller. Each new take must
+        // reach the start term and exceed every term seen or accepted as a floor.
         let next_term = self
-            .pace
-            .as_ref()
-            .filter(|_| self.alone || self.highest_term == 0)
-            .map_or(next_term, |pace| next_term.max(pace.start));
+            .highest_term
+            .saturating_add(1)
+            .max(self.pace.as_ref().map_or(0, |pace| pace.start));
         self.waits_out_of_sync = false;
         let mut unsynced = self.unsynced_since(current.as_ref());
         let behind = if unsynced {
@@ -1709,12 +1705,12 @@ impl Elector {
                 term: self.highest_term,
             });
         }
-        // A term past the ceiling is refused before any wait for the clock:
-        // no second ever passes it.
+        // After the last term, waiting for another second cannot make the next term fit.
         if term >= TERM_CEILING {
             return Err(ElectError::Term(term));
         }
-        if !landed && self.pace.as_ref().is_some_and(|pace| !pace.passed(term)) {
+        if let Some(left) = self.pace.as_ref().and_then(|pace| pace.wait_for(term)) {
+            self.clock_wait = Some((term, left));
             return Ok(TickOutcome::Waiting {
                 term: self.highest_term,
             });
