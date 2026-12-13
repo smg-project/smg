@@ -245,6 +245,7 @@ enum Since {
 enum Reads {
     /// A release that keeps the stamp of the take read held.
     ThatTakesRelease,
+    LegacyRelease,
     NoRecord,
     /// A record emptied in place: no holder, term or stamp, as no release leaves it.
     AnEmptiedRecord,
@@ -275,6 +276,7 @@ fn takes_behind(since: Since, reads: Reads) -> (Option<u32>, bool) {
         TickOutcome::Following { .. }
     ));
     assert!(counts(&lag, t0));
+    assert!(a.step_down(Some(2), t0 + p / 2).expect("the release"));
     match since {
         Since::Nothing => {}
         Since::AFailedRead => {
@@ -284,13 +286,21 @@ fn takes_behind(since: Since, reads: Reads) -> (Option<u32>, bool) {
             fails.store(false, Relaxed);
         }
         Since::AnotherTakesRelease => {
-            write(&lease, "", 2, held.stamp + 1);
+            let released = a.observed().expect("the release");
+            let other = LeaseRecord {
+                acquired_at_micros: held.stamp + 1,
+                ..released.clone()
+            };
+            let mut backend = lease.clone();
+            backend.write(Some(released), &other).expect("replace");
             let waits = b.tick(t0 + p).expect("a look");
             assert!(!matches!(waits, TickOutcome::Acquired { .. }), "{waits:?}");
+            backend.write(Some(&other), released).expect("restore");
         }
     }
     match reads {
-        Reads::ThatTakesRelease => write(&lease, "", 2, held.stamp),
+        Reads::ThatTakesRelease => {}
+        Reads::LegacyRelease => write(&lease, "", 1, held.stamp),
         Reads::NoRecord => lease.lose(),
         Reads::AnEmptiedRecord => write(&lease, "", 0, 0),
     }
@@ -312,6 +322,7 @@ fn a_record_with_no_holder_counts_a_frame_while_nothing_doubts_the_take_read_hel
     let (on_time, late) = (false, true);
     let table = [
         (Nothing, ThatTakesRelease, (Some(0), on_time)),
+        (Nothing, LegacyRelease, (Some(2), late)),
         (Nothing, NoRecord, (Some(3), on_time)),
         (Nothing, AnEmptiedRecord, (Some(3), on_time)),
         (AFailedRead, ThatTakesRelease, (Some(2), late)),
@@ -341,37 +352,51 @@ fn write(lease: &MemoryLease, holder: &str, term: u64, stamp: u64) {
         acquired_at_micros: stamp,
         renewed_at_micros: stamp + term,
         duration_ms: if holder.is_empty() { 0 } else { 3_000 },
+        ..LeaseRecord::default()
     };
     backend.write(current.as_ref(), &record).expect("the write");
 }
 
-/// a's take, then after a lost record c's take of the same stamp, then
-/// its release; the standby holds a's frame and reads c's take held or
-/// not. The renew periods from its first sight of the release to its take,
-/// and whether the take waited for its sync.
-fn takes_after_equal_stamps(sees_c: bool) -> (u32, bool) {
+/// The renew periods b waits after a second acquisition with the same stamp as a's.
+fn takes_after_equal_stamps(
+    holder: &str,
+    sees_next: bool,
+    a_floor: u64,
+    above: Option<u64>,
+) -> (u32, bool) {
     let p = Duration::from_secs(1);
-    let stamp = 1_000_000;
     let lease = MemoryLease::new();
     let (writer, lag) = Lag::new(synced_within(Duration::from_secs(10)));
     writer.follow();
     let mut b = standby_reading(&lease, &lag);
-    let t0 = Instant::now() + Duration::from_secs(3_600);
-    write(&lease, "a@host:1", 1, stamp);
+    let t0 = lag.origin + Duration::from_secs(3_600);
+    let settings = ElectionSettings::default();
+    let mut a = Elector::new(Box::new(lease.clone()), "a@host:1", settings).expect("valid");
+    let mut next = Elector::new(Box::new(lease.clone()), holder, settings).expect("valid");
+    a.step_down(Some(a_floor), t0).expect("a's term floor");
+    // Both candidates see the same timestamp ahead of their clocks.
+    write(&lease, "", 1, u64::MAX / 2);
+    next.tick_with_readiness(t0, false, |_| true)
+        .expect("a look");
+    a.tick(t0).expect("a takes the lease");
+    let (term, first) = take_of(&lease);
+    assert_eq!(term, a_floor + 1);
     assert!(matches!(
         b.tick(t0).expect("a look"),
         TickOutcome::Following { .. }
     ));
-    writer.follow_take(&take("a@host:1", stamp), 1);
+    writer.follow_take(&first, term);
     writer.applied(t0 + p / 2);
+    assert!(counts(&lag, t0 + p));
     lease.lose();
-    write(&lease, "c@host:3", 2, stamp);
-    if sees_c {
-        let seen = b.tick(t0 + p).expect("a look");
+    let sight = t0 + 3 * p;
+    next.lead_at(sight);
+    assert_eq!(take_of(&lease), (2, take(holder, first.stamp)));
+    if sees_next {
+        let seen = b.tick(sight).expect("a look");
         assert!(matches!(seen, TickOutcome::Following { term: 2, .. }));
     }
-    write(&lease, "", 2, stamp);
-    let sight = t0 + 2 * p;
+    assert!(next.step_down(above, sight).expect("the release"));
     for k in 0..10 {
         if let TickOutcome::Acquired { .. } = b.tick(sight + p * k).expect("a step") {
             return (k, b.took_unsynced());
@@ -380,19 +405,29 @@ fn takes_after_equal_stamps(sees_c: bool) -> (u32, bool) {
     panic!("no take in ten periods");
 }
 
-/// A take read held between the frame's take and the release ends the
-/// frame's count: c's release of a's stamp counts no frame of a's.
+/// Seeing c hold the lease invalidates a's frame even if both chose the same stamp.
 #[test]
 fn a_take_read_held_since_the_frames_take_ends_its_count_for_a_release() {
-    assert_eq!(takes_after_equal_stamps(true), (2, true));
+    assert_eq!(
+        takes_after_equal_stamps("c@host:3", true, 1, None),
+        (2, true)
+    );
 }
 
-/// The gap a release leaves, naming no holder: c's take of a's stamp, never
-/// read held, lets a's frame count for c's release. A unique id per take
-/// turns this around (#11642).
 #[test]
-fn an_unseen_take_of_an_equal_stamp_lets_another_holders_frame_count_until_11642() {
-    assert_eq!(takes_after_equal_stamps(false), (0, false));
+fn an_unseen_holders_release_cannot_give_an_old_frame_priority() {
+    for (holder, floor, above, periods) in [
+        ("c@host:3", 1, None, 2),
+        ("c@host:3", 1, Some(3), 2),
+        ("c@host:3", 2, None, 5),
+        ("a@host:1", 2, Some(3), 2),
+    ] {
+        assert_eq!(
+            takes_after_equal_stamps(holder, false, floor, above),
+            (periods, true),
+            "{holder}, floor {floor}, raised to {above:?}"
+        );
+    }
 }
 
 /// The term of the lease's record now, and the take it names.
