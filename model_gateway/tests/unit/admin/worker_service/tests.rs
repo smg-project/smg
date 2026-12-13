@@ -1304,6 +1304,7 @@ async fn a_probe_delay_past_the_schedules_bound_is_refused_on_post_put_and_patch
 #[tokio::test]
 async fn a_keyed_grpc_worker_requires_tls_on_post_put_and_patch_whatever_the_body_states() {
     use openai_protocol::worker::ConnectionMode;
+    use smg_worker::identity::metadata::KEYED_GRPC_NEEDS_TLS;
 
     let registry = Arc::new(WorkerRegistry::new());
     let url = "grpc://engine:50051";
@@ -1364,7 +1365,7 @@ async fn a_keyed_grpc_worker_requires_tls_on_post_put_and_patch_whatever_the_bod
             .expect_err("PATCH of a gRPC data-parallel group"),
     ] {
         assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{error}");
-        assert!(error.to_string().contains("authenticated TLS"), "{error}");
+        assert!(error.to_string().contains(KEYED_GRPC_NEEDS_TLS), "{error}");
         assert!(!error.to_string().contains("worker-secret"));
     }
     assert!(matches!(
@@ -1379,6 +1380,28 @@ async fn a_keyed_grpc_worker_requires_tls_on_post_put_and_patch_whatever_the_bod
 /// carries labels, reserved ones included. A PATCH of what no provider
 /// publishes, and a DELETE, are taken (the provider adds a deleted
 /// worker back while it still publishes it).
+/// A gateway that holds a key advises one for a worker added without it,
+/// where the worker's transport takes a key. A gRPC worker takes none: the
+/// advice would send its owner into the refusal of a keyed gRPC worker.
+#[test]
+fn a_grpc_worker_added_without_a_key_is_not_told_to_register_one() {
+    use openai_protocol::worker::ConnectionMode;
+
+    for url in ["grpc://engine:50051", "grpcs://engine:50051"] {
+        assert!(!advised_a_key(true, &worker_spec(url)), "{url}");
+    }
+    let mut dialled_as_grpc = worker_spec("http://scheduler:50051");
+    dialled_as_grpc.connection_mode = ConnectionMode::Grpc;
+    assert!(!advised_a_key(true, &dialled_as_grpc));
+
+    let http = worker_spec("http://engine:8000");
+    assert!(advised_a_key(true, &http));
+    assert!(!advised_a_key(false, &http));
+    let mut keyed = worker_spec("http://engine:8000");
+    keyed.api_key = Some("worker-secret".to_string());
+    assert!(!advised_a_key(true, &keyed));
+}
+
 #[tokio::test]
 async fn put_and_a_label_patch_of_a_discovered_worker_are_refused_naming_its_provider() {
     let registry = Arc::new(WorkerRegistry::new());

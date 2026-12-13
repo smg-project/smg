@@ -9,7 +9,7 @@ use std::{
 use smg_service_discovery::{DiscoveryConfig, FileDiscoveryConfig};
 use smg_worker::{
     health::overload::OverloadThresholds,
-    identity::{basic::ConnectionMode, builder::rank_url},
+    identity::{basic::ConnectionMode, builder::rank_url, metadata::KEYED_GRPC_NEEDS_TLS},
     jobs::{
         queue::{JobOutcomeError, JobQueue, JobQueueConfig},
         WorkerJob, WorkerJobAsker, WorkerRegistrationMode,
@@ -188,7 +188,7 @@ async fn a_replica_with_a_key_refuses_an_existing_plain_grpc_worker() {
     let worker = objects.registry().get_by_url(&url).expect("a worker");
     assert_eq!(worker.api_key().map(String::as_str), Some(WORKER_KEY));
     let error = worker.engine_connection().await.err().expect("refused");
-    assert!(error.to_string().contains("authenticated TLS"), "{error}");
+    assert!(error.to_string().contains(KEYED_GRPC_NEEDS_TLS), "{error}");
     assert!(worker.engine_connector().is_none());
 }
 
@@ -211,7 +211,7 @@ async fn discovery_refuses_a_key_on_plain_grpc_before_queueing_the_job() {
             )
             .await
             .expect_err("no registration");
-        assert!(error.contains("authenticated TLS"), "{error}");
+        assert!(error.contains(KEYED_GRPC_NEEDS_TLS), "{error}");
         assert!(!error.contains(WORKER_KEY));
     }
 }
@@ -241,12 +241,12 @@ async fn a_keyed_grpc_probe_refuses_plaintext_even_when_the_engine_answers() {
     let error = keyed_probe(Arc::clone(&jobs), &url)
         .await
         .expect_err("plaintext");
-    assert!(error.contains("authenticated TLS"), "{error}");
+    assert!(error.contains(KEYED_GRPC_NEEDS_TLS), "{error}");
     assert!(!error.contains(WORKER_KEY));
     let bare = url.trim_start_matches("grpc://");
     let error = keyed_probe(jobs, bare).await.expect_err("plaintext");
     assert!(error.contains("answers gRPC"), "{error}");
-    assert!(error.contains("authenticated TLS"), "{error}");
+    assert!(error.contains(KEYED_GRPC_NEEDS_TLS), "{error}");
     assert!(!error.contains(WORKER_KEY));
 }
 

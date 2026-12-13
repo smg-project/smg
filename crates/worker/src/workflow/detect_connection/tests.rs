@@ -340,7 +340,7 @@ async fn a_bare_grpc_address_registers_without_the_hosts_key_and_refuses_an_api_
         .execute(&mut ctx)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("authenticated TLS"), "{err}");
+    assert!(err.to_string().contains(KEYED_GRPC_NEEDS_TLS), "{err}");
     assert!(!<DetectConnectionModeStep as StepExecutor<
         WorkerRegistrationWorkflowData<ProbingHost>,
     >>::is_retryable(&DetectConnectionModeStep, &err));

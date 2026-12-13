@@ -35,7 +35,10 @@ use smg::{
     routers::{grpc::backend_client::BasicWorkerBuilder, RouterFactory, RouterTrait},
     tenant::TenantKey,
 };
-use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
+use smg_worker::identity::{
+    basic::{ConnectionMode, RuntimeType, WorkerType},
+    metadata::KEYED_GRPC_NEEDS_TLS,
+};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
@@ -203,7 +206,7 @@ async fn a_keyed_grpc_worker_is_refused_before_the_url_is_reserved() {
     let resp = post_worker(&app, spec).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = json_of(resp).await.to_string();
-    assert!(body.contains("authenticated TLS"), "{body}");
+    assert!(body.contains(KEYED_GRPC_NEEDS_TLS), "{body}");
     assert!(!body.contains("ts-secret"));
     assert!(ctx
         .worker_registry

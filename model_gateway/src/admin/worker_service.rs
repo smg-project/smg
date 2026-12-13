@@ -140,6 +140,16 @@ pub(crate) fn control_character_refusal<'a>(
         .map(|(field, _)| format!("{field} must not contain control characters"))
 }
 
+/// Whether a worker added without a key is told to register it with one:
+/// the gateway holds a key, and the worker's transport takes one. A gRPC
+/// worker takes none ([`check_worker_key`] refuses it with one), so the
+/// advice would send its owner into that refusal.
+fn advised_a_key(gateway_has_key: bool, spec: &WorkerSpec) -> bool {
+    gateway_has_key
+        && spec.api_key.is_none()
+        && check_worker_key(&spec.url, Some(spec.connection_mode), true).is_ok()
+}
+
 /// The bounds a registration body must satisfy before any job is queued:
 /// the URL's length, and no control character in it, in a model's id or in
 /// a parser's name; the labels' count, charset and size, the shape of the
@@ -711,7 +721,7 @@ impl WorkerService {
         validate_worker_url_request(&config.url)?;
         Self::require_provider_router(&config)?;
 
-        if self.router_config.api_key.is_some() && config.api_key.is_none() {
+        if advised_a_key(self.router_config.api_key.is_some(), &config) {
             warn!(
                 "Adding worker {} without an API key while the gateway has one configured: \
                 the gateway's key ends at its auth middleware, so requests reach this worker \

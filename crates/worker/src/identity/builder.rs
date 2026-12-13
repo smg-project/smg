@@ -644,23 +644,29 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{connection::client_factory::http_client, identity::basic::Worker};
+    use crate::{
+        connection::client_factory::http_client,
+        identity::{basic::Worker, metadata::KEYED_GRPC_NEEDS_TLS},
+    };
 
     /// The builder without a default connector, as this module has it.
     type BasicWorkerBuilder = super::BasicWorkerBuilder;
 
-    /// A key is refused at a `grpcs://` worker as at a `grpc://` one, and
-    /// the reason is the key the channel does not send: it does not tell
-    /// the owner of a worker dialled under TLS that the channel is plain.
+    /// A key is refused at a `grpcs://` worker as at a `grpc://` one. The
+    /// reason says the rule and what to do. It asks for no TLS: a worker
+    /// dialled under TLS has it, and one dialled in plain text would gain
+    /// nothing by it.
     #[test]
-    fn a_keyed_grpcs_worker_is_refused_for_the_key_the_channel_does_not_send() {
-        use crate::identity::metadata::check_worker_key;
+    fn a_keyed_grpc_worker_is_told_to_register_without_its_key() {
+        use crate::identity::metadata::{check_worker_key, KEYED_GRPC_NEEDS_TLS};
 
         for url in ["grpc://worker:50051", "grpcs://worker:50051"] {
             let reason = check_worker_key(url, None, true).expect_err("a keyed gRPC worker");
-            assert!(reason.contains("authenticated TLS"), "{url}: {reason}");
-            assert!(reason.contains("sends no API key"), "{url}: {reason}");
-            assert!(!reason.contains("only plaintext"), "{url}: {reason}");
+            assert_eq!(reason, KEYED_GRPC_NEEDS_TLS, "{url}");
+            assert!(reason.contains("takes no API key"), "{url}: {reason}");
+            assert!(reason.contains("without one"), "{url}: {reason}");
+            assert!(!reason.contains("requires"), "{url}: {reason}");
+            assert!(!reason.contains("plaintext"), "{url}: {reason}");
         }
         check_worker_key("grpcs://worker:50051", Some(ConnectionMode::Grpc), false)
             .expect("a grpcs:// worker without a key");
@@ -684,7 +690,7 @@ mod tests {
         assert!(keyed.inherit_shared_state_from(&plain));
         assert!(keyed.engine_connection_if_initialized().is_none());
         let error = keyed.engine_connection().await.err().expect("refused");
-        assert!(error.to_string().contains("authenticated TLS"), "{error}");
+        assert!(error.to_string().contains(KEYED_GRPC_NEEDS_TLS), "{error}");
         assert_eq!(connector.connects(), 0);
     }
 

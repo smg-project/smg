@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::{
+    identity::metadata::KEYED_GRPC_NEEDS_TLS,
     test_support::{labels_of, RefusedAddress, ScriptedAnswers, ScriptedConnector},
     workflow::{
         host::testing::{serve_json_routes, worker_client},
@@ -604,8 +605,11 @@ async fn a_keyed_grpc_label_refresh_refuses_plaintext_before_dialing() {
             true,
         )
         .await
-        .expect_err("the gRPC read needs authenticated TLS");
-        assert!(error.contains("authenticated TLS"), "{url} {mode}: {error}");
+        .expect_err("the gRPC read takes no key");
+        assert!(
+            error.contains(KEYED_GRPC_NEEDS_TLS),
+            "{url} {mode}: {error}"
+        );
         assert!(!error.contains("worker-secret"));
         assert_eq!(connector.connects(), 0);
     }

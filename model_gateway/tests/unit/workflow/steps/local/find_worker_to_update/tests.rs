@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use openai_protocol::worker::WorkerUpdateRequest;
 use smg_worker::{
-    identity::basic::{ConnectionMode, Worker},
+    identity::{
+        basic::{ConnectionMode, Worker},
+        metadata::KEYED_GRPC_NEEDS_TLS,
+    },
     jobs::WorkerJobAsker,
 };
 use wfaas::WorkflowInstanceId;
@@ -51,7 +54,7 @@ async fn a_queued_key_is_refused_for_a_worker_that_became_grpc() {
     let error = find_with_key(ConnectionMode::Grpc)
         .await
         .expect_err("refused");
-    assert!(error.to_string().contains("authenticated TLS"), "{error}");
+    assert!(error.to_string().contains(KEYED_GRPC_NEEDS_TLS), "{error}");
     assert!(!error.to_string().contains("worker-key"));
     find_with_key(ConnectionMode::Http)
         .await
