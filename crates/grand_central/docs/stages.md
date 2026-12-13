@@ -326,7 +326,7 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 | `temperature` | 0: no draw | Finite, 0 or above. |
 | `source` | `merged` | `index` reads cache events alone. `predictor` reads sent prefixes alone. |
 | `accounting_ttl_ms` | 0: no time | 0 to 18,446,744,073,709,551,615 milliseconds. The engine reads 1,073,741,823 at most, about 12.4 days. |
-| `proportional` | `false` | `true` scores non-leading holders proportionally in `(0.5, 1.0)` under their own spill margin. Refused when `temperature` is above zero. |
+| `proportional` | `false` | `true` scores non-leading holders proportionally by match ratio, or decayed standing ratio under `decay`, under their own spill margin. Refused when `temperature` is above zero. |
 | `spill.abs` | 64 requests | 0 to 4,294,967,295. |
 | `spill.rel` | 1.5 | Finite, 1 or above. |
 | `spill.prefix_margin_tokens` | 0 | 0 to 4,294,967,295. |
