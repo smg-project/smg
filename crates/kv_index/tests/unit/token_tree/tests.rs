@@ -3483,3 +3483,68 @@ fn entry_by_hash_returns_path_and_tenants_for_live_hash() {
     tree.clear();
     assert!(tree.entry_by_hash(77).is_none());
 }
+
+#[test]
+fn tenants_for_prefix_returns_all_tenants_read_only_without_cap() {
+    let tree = TokenTree::new();
+    let shared = make_tokens(1, 2);
+    assert!(tree.tenants_for_prefix(&[]).is_empty());
+    assert!(tree.tenants_for_prefix(&shared[..1]).is_empty());
+    assert!(tree.tenants_for_prefix(&shared).is_empty());
+
+    // Create an unhashed split node at `shared` (2 pages) with 10 tenants (> 8 cap).
+    let mut ext_a = shared.clone();
+    ext_a.extend(make_tokens(500, 1));
+    let mut ext_b = shared.clone();
+    ext_b.extend(make_tokens(600, 1));
+    for idx in 0..9 {
+        tree.insert_tokens(&ext_a, &format!("t{idx:02}"));
+    }
+    tree.insert_tokens(&ext_b, "t09");
+
+    // Unaligned prefix must return empty.
+    let mut unaligned = shared.clone();
+    unaligned.push(999);
+    assert!(tree.tenants_for_prefix(&unaligned).is_empty());
+
+    let page_key = page_key_of(&shared, tree.page_size);
+    let split_node = Arc::clone(tree.root.children.get(&page_key).unwrap().value());
+    let before_timestamps = snapshot_tenants(&split_node);
+
+    let found = tree.tenants_for_prefix(&shared);
+    let expected_names: Vec<String> = (0..10).map(|idx| format!("t{idx:02}")).collect();
+    let found_names: Vec<&str> = found.iter().map(|(t, _)| t.as_ref()).collect();
+    assert_eq!(found_names, expected_names);
+    assert_eq!(
+        snapshot_tenants(&split_node),
+        before_timestamps,
+        "tenants_for_prefix must not touch or mutate tenant timestamps"
+    );
+
+    // Compressed 3-page edge matches its 2-page aligned prefix, not a 4-page extension.
+    let comp_full = make_tokens(900, 3);
+    tree.insert_tokens(&comp_full, "t_comp");
+    let comp_prefix = &comp_full[..2 * tree.page_size];
+    let comp_found = tree.tenants_for_prefix(comp_prefix);
+    assert_eq!(comp_found.len(), 1);
+    assert_eq!(comp_found[0].0.as_ref(), "t_comp");
+    let mut comp_longer = comp_full.clone();
+    comp_longer.extend(make_tokens(1200, 1));
+    assert!(tree.tenants_for_prefix(&comp_longer).is_empty());
+
+    // Removing a tenant removes it cleanly and lookup never restores it.
+    tree.remove_tenant_all(&intern_tenant("t09"));
+    let after_remove = tree.tenants_for_prefix(&shared);
+    assert_eq!(after_remove.len(), 9);
+    assert!(!after_remove.iter().any(|(t, _)| t.as_ref() == "t09"));
+    assert_eq!(
+        tree.tenant_token_count
+            .get(&intern_tenant("t09"))
+            .map(|v| *v),
+        None,
+        "read-only lookup must not recreate an evicted tenant"
+    );
+
+    tree.clear();
+    assert!(tree.tenants_for_prefix(&shared).is_empty());
+}

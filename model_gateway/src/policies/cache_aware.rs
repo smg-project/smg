@@ -472,8 +472,12 @@ impl CacheAwarePolicy {
         self.config.cache_index != CacheIndexKind::Hash
     }
 
-    /// Look up live tenants holding the exact path named by `entry` when a
-    /// policy missed hash lookup (for example, an unhashed split prefix node).
+    /// Look up live `(tenant, epoch)` pairs holding the exact path named by
+    /// `entry` when a policy missed hash lookup (for example, an unhashed split
+    /// prefix node). Read-only and uncapped: delegates to
+    /// [`kv_index::StringTree::tenants_for_prefix`] and
+    /// [`kv_index::TokenTree::tenants_for_prefix`] without updating access
+    /// timestamps or capping results at routing's tenant limit.
     pub(crate) fn lookup_tenants_for_entry(
         &self,
         model_id: &str,
@@ -484,38 +488,16 @@ impl CacheAwarePolicy {
         }
         let model_id = normalize_model_key(model_id);
         match entry {
-            RepairEntry::String { path, .. } => {
-                if path.is_empty() {
-                    return Vec::new();
-                }
-                let Some(tree) = self.trees.string_tree(model_id) else {
-                    return Vec::new();
-                };
-                let result = tree.match_prefix_with_counts(path);
-                if result.matched_char_count == result.input_char_count
-                    && !result.matched_tenants.is_empty()
-                {
-                    result.matched_tenants.into_iter().map(|t| (t, 0)).collect()
-                } else {
-                    Vec::new()
-                }
-            }
-            RepairEntry::Token { tokens, .. } => {
-                let Some(tree) = self.trees.token_tree(model_id) else {
-                    return Vec::new();
-                };
-                if tokens.is_empty() || tree.aligned_len(tokens.len()) != tokens.len() {
-                    return Vec::new();
-                }
-                let result = tree.match_prefix_with_counts(tokens);
-                if result.matched_token_count == result.input_token_count
-                    && !result.matched_tenants.is_empty()
-                {
-                    result.matched_tenants.into_iter().map(|t| (t, 0)).collect()
-                } else {
-                    Vec::new()
-                }
-            }
+            RepairEntry::String { path, .. } => self
+                .trees
+                .string_tree(model_id)
+                .map(|tree| tree.tenants_for_prefix(path))
+                .unwrap_or_default(),
+            RepairEntry::Token { tokens, .. } => self
+                .trees
+                .token_tree(model_id)
+                .map(|tree| tree.tenants_for_prefix(tokens))
+                .unwrap_or_default(),
         }
     }
 
@@ -920,16 +902,18 @@ pub enum TreeKind {
 /// Local seeding status for a `(model_id, tree_kind)` tree in a [`TreeHandle`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeSeedState {
-    /// No local cache-aware policy serves this model (for example a Random or
-    /// RoundRobin policy); repair requests should be skipped rather than
+    /// No local tree-mode cache-aware policy serves this model (for example a
+    /// Random or RoundRobin policy, or a cache-aware policy with
+    /// `cache_index = hash`); repair requests should be skipped rather than
     /// pulling pages that nothing can apply.
     NoPolicy,
-    /// At least one local cache-aware policy serves this model and has not yet
-    /// completed a cold-start full repair. Carries the current policy-set
-    /// generation token so mid-sync policy replacement can be detected.
+    /// At least one local tree-mode cache-aware policy serves this model and
+    /// has not yet completed a cold-start full repair. Carries the current
+    /// policy-set generation token so mid-sync policy replacement can be
+    /// detected.
     Unseeded(u64),
-    /// Every local cache-aware policy serving this model has completed a
-    /// cold-start full repair.
+    /// Every local tree-mode cache-aware policy serving this model has
+    /// completed a cold-start full repair.
     Seeded(u64),
 }
 
@@ -958,11 +942,11 @@ pub trait TreeHandle: Send + Sync + std::fmt::Debug {
         worker_url: &str,
     ) -> bool;
 
-    /// Inspect whether a local cache-aware policy exists for `(model_id,
-    /// tree_kind)` and whether its tree instance has completed a cold-start
-    /// full repair. Defaults to [`TreeSeedState::Unseeded`] with generation `1`
-    /// so mock handles without policy lifecycle tracking still exercise full
-    /// syncs.
+    /// Inspect whether a local tree-mode cache-aware policy exists for
+    /// `(model_id, tree_kind)` and whether its tree instance has completed a
+    /// cold-start full repair. Defaults to [`TreeSeedState::Unseeded`] with
+    /// generation `1` so mock handles without policy lifecycle tracking still
+    /// exercise full syncs.
     fn tree_seed_state(&self, _model_id: &str, _tree_kind: TreeKind) -> TreeSeedState {
         TreeSeedState::Unseeded(1)
     }

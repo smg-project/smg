@@ -3504,3 +3504,53 @@ fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
         PathLookup::Detached
     );
 }
+
+#[test]
+fn tenants_for_prefix_returns_all_tenants_read_only_without_cap() {
+    let tree = Tree::new();
+    assert!(tree.tenants_for_prefix("").is_empty());
+    assert!(tree.tenants_for_prefix("abc").is_empty());
+
+    // Create an unhashed split node at "abc" with 10 tenants (> MATCHED_TENANTS_CAP = 8).
+    for idx in 0..9 {
+        tree.insert_text("abcX", &format!("t{idx:02}"));
+    }
+    tree.insert_text("abcY", "t09");
+
+    let split_node = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    assert_eq!(split_node.text.read().as_str(), "abc");
+    let before_timestamps: Vec<(TenantId, u64)> = snapshot_tenants(&split_node);
+    let before_last_tenant = split_node.last_tenant.read().clone();
+
+    let found = tree.tenants_for_prefix("abc");
+    let expected_names: Vec<String> = (0..10).map(|idx| format!("t{idx:02}")).collect();
+    let found_names: Vec<&str> = found.iter().map(|(t, _)| t.as_ref()).collect();
+    assert_eq!(found_names, expected_names);
+    assert_eq!(
+        snapshot_tenants(&split_node),
+        before_timestamps,
+        "tenants_for_prefix must not mutate tenant timestamps"
+    );
+    assert_eq!(
+        *split_node.last_tenant.read(),
+        before_last_tenant,
+        "tenants_for_prefix must not mutate last_tenant cache"
+    );
+
+    // Compressed edge covering a shorter prefix also matches read-only, while a
+    // longer non-matching suffix returns empty.
+    tree.insert_text("prefix_only_long", "t_comp");
+    let comp_found = tree.tenants_for_prefix("prefix_only");
+    assert_eq!(comp_found.len(), 1);
+    assert_eq!(comp_found[0].0.as_ref(), "t_comp");
+    assert!(tree.tenants_for_prefix("prefix_only_long_extra").is_empty());
+
+    // Removing a tenant or clearing the tree is reflected immediately.
+    tree.remove_tenant_all(&intern_tenant("t09"));
+    let after_remove = tree.tenants_for_prefix("abc");
+    assert_eq!(after_remove.len(), 9);
+    assert!(!after_remove.iter().any(|(t, _)| t.as_ref() == "t09"));
+
+    tree.clear();
+    assert!(tree.tenants_for_prefix("abc").is_empty());
+}

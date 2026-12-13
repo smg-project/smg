@@ -319,11 +319,22 @@ impl TreeHandle for PolicyRegistryTreeHandle {
     ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
         // Defer multi-policy stream merging until bounded repair-page windows
         // land in the downstream `tree_sync` responder PR; meanwhile, skip
-        // non-tree policies and serve the first populated tree stream.
+        // non-tree policies and empty trees (such as an initialized-but-empty
+        // prefill tree) so the first populated tree stream is served.
         self.with_tree_policies(model_id, true, |policies| {
-            policies
-                .iter()
-                .find_map(|policy| policy.open_repair_stream(model_id, tree_kind))
+            let mut saw_empty = false;
+            for policy in policies {
+                if let Some(mut stream) = policy.open_repair_stream(model_id, tree_kind) {
+                    if let Some(first) = stream.next() {
+                        return Some(Box::new(std::iter::once(first).chain(stream))
+                            as Box<dyn Iterator<Item = RepairEntry> + Send>);
+                    }
+                    saw_empty = true;
+                }
+            }
+            saw_empty.then(|| {
+                Box::new(std::iter::empty()) as Box<dyn Iterator<Item = RepairEntry> + Send>
+            })
         })
     }
 

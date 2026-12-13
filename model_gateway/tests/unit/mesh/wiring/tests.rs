@@ -920,3 +920,229 @@ async fn bridge_excludes_hash_mode_policies_from_mesh_trees() {
         TreeSeedState::Seeded(gen)
     );
 }
+
+#[tokio::test]
+async fn bridge_lookup_repair_entry_merges_over_eight_tenants_on_unhashed_split_nodes() {
+    use kv_index::{hash_node_path, hash_token_path};
+
+    use crate::{
+        mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage},
+        policies::{CacheAwareConfig, CacheAwarePolicy},
+    };
+
+    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let prefill = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+    let decode = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+    policy_registry.set_prefill_policy(prefill.clone());
+    policy_registry.set_decode_policy(decode.clone());
+
+    let shared_str = "abc";
+    let str_hash = hash_node_path(shared_str);
+    assert_eq!(
+        prefill.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::String,
+            page_index: 0,
+            entries: vec![RepairEntry::String {
+                path: shared_str.into(),
+                tenants: vec![(Arc::from("http://p0:8000"), 1)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        }),
+        1
+    );
+    let decode_tenants_x: Vec<(Arc<str>, u64)> = (0..8)
+        .map(|i| (Arc::from(format!("http://d{i}:8000")), (i + 1) as u64))
+        .collect();
+    assert_eq!(
+        decode.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::String,
+            page_index: 0,
+            entries: vec![
+                RepairEntry::String {
+                    path: "abcX".into(),
+                    tenants: decode_tenants_x,
+                },
+                RepairEntry::String {
+                    path: "abcY".into(),
+                    tenants: vec![(Arc::from("http://d8:8000"), 9)],
+                },
+            ],
+            next_cursor: None,
+            is_last: true,
+        }),
+        2
+    );
+    assert!(
+        decode
+            .lookup_repair_entry("glm-5", TreeKind::String, str_hash)
+            .is_none(),
+        "split string node in decode must miss direct hash lookup"
+    );
+
+    let shared_tok: Vec<u32> = (0..32).collect();
+    let tok_hash = hash_token_path(&shared_tok);
+    assert_eq!(
+        prefill.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: vec![RepairEntry::Token {
+                tokens: shared_tok.clone(),
+                tenants: vec![(Arc::from("http://p0:8000"), 1)],
+            }],
+            next_cursor: None,
+            is_last: true,
+        }),
+        1
+    );
+    let ext_a: Vec<u32> = (0..32).chain(100..116).collect();
+    let ext_b: Vec<u32> = (0..32).chain(200..216).collect();
+    let decode_tok_tenants_a: Vec<(Arc<str>, u64)> = (0..8)
+        .map(|i| (Arc::from(format!("http://d{i}:8000")), (i + 1) as u64))
+        .collect();
+    assert_eq!(
+        decode.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: vec![
+                RepairEntry::Token {
+                    tokens: ext_a,
+                    tenants: decode_tok_tenants_a,
+                },
+                RepairEntry::Token {
+                    tokens: ext_b,
+                    tenants: vec![(Arc::from("http://d8:8000"), 9)],
+                },
+            ],
+            next_cursor: None,
+            is_last: true,
+        }),
+        2
+    );
+    assert!(
+        decode
+            .lookup_repair_entry("glm-5", TreeKind::Token, tok_hash)
+            .is_none(),
+        "split token node in decode must miss direct hash lookup"
+    );
+
+    let mut expected: Vec<String> = (0..9).map(|i| format!("http://d{i}:8000")).collect();
+    expected.push("http://p0:8000".to_string());
+    expected.sort();
+
+    let handle = PolicyRegistryTreeHandle::new(policy_registry);
+    match handle
+        .lookup_repair_entry("glm-5", TreeKind::String, str_hash)
+        .expect("merged uncapped string entry")
+    {
+        RepairEntry::String { path, tenants } => {
+            assert_eq!(path, shared_str);
+            let urls: Vec<String> = tenants.iter().map(|(t, _)| t.to_string()).collect();
+            assert_eq!(urls, expected);
+        }
+        other @ RepairEntry::Token { .. } => panic!("expected String entry, got {other:?}"),
+    }
+    match handle
+        .lookup_repair_entry("glm-5", TreeKind::Token, tok_hash)
+        .expect("merged uncapped token entry")
+    {
+        RepairEntry::Token { tokens, tenants } => {
+            assert_eq!(tokens, shared_tok);
+            let urls: Vec<String> = tenants.iter().map(|(t, _)| t.to_string()).collect();
+            assert_eq!(urls, expected);
+        }
+        other @ RepairEntry::String { .. } => panic!("expected Token entry, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn bridge_open_repair_stream_skips_empty_prefill_tree_to_serve_decode() {
+    use crate::{
+        mesh::adapters::tree_sync::{RepairEntry, TreeRepairPage},
+        policies::{CacheAwareConfig, CacheAwarePolicy},
+    };
+
+    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let prefill = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+    let decode = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+    policy_registry.set_prefill_policy(prefill.clone());
+    policy_registry.set_decode_policy(decode.clone());
+
+    // Registering a prefill worker initializes an empty token tree whose
+    // `open_repair_stream` returns `Some` with zero entries.
+    let prefill_worker = BasicWorkerBuilder::new("http://p0:8000")
+        .worker_type(WorkerType::Prefill)
+        .model(openai_protocol::model_card::ModelCard::new("glm-5"))
+        .health_config(no_health_check())
+        .build();
+    prefill.add_worker(&prefill_worker);
+    let prefill_stream = prefill
+        .open_repair_stream("glm-5", TreeKind::Token)
+        .expect("registered prefill worker creates an empty token tree");
+    assert_eq!(prefill_stream.count(), 0);
+
+    // Before decode is populated, the bridge still returns `Some(empty)` for
+    // the initialized model and `None` for an unknown model.
+    let handle = PolicyRegistryTreeHandle::new(policy_registry);
+    assert_eq!(
+        handle
+            .open_repair_stream("glm-5", TreeKind::Token)
+            .expect("empty initialized tree returns empty stream")
+            .count(),
+        0
+    );
+    assert!(handle
+        .open_repair_stream("unknown-model", TreeKind::Token)
+        .is_none());
+
+    // Once decode holds entries, `open_repair_stream` must skip the empty
+    // prefill tree and yield every decode entry including the peeked first one.
+    let tokens_a: Vec<u32> = (0..32).collect();
+    let tokens_b: Vec<u32> = (100..132).collect();
+    assert_eq!(
+        decode.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::nil(),
+            model_id: "glm-5".into(),
+            tree_kind: TreeKind::Token,
+            page_index: 0,
+            entries: vec![
+                RepairEntry::Token {
+                    tokens: tokens_a.clone(),
+                    tenants: vec![(Arc::from("http://d0:8000"), 1)],
+                },
+                RepairEntry::Token {
+                    tokens: tokens_b.clone(),
+                    tenants: vec![(Arc::from("http://d1:8000"), 2)],
+                },
+            ],
+            next_cursor: None,
+            is_last: true,
+        }),
+        2
+    );
+
+    let streamed: Vec<Vec<u32>> = handle
+        .open_repair_stream("glm-5", TreeKind::Token)
+        .expect("bridge skips empty prefill tree and serves decode stream")
+        .filter_map(|entry| match entry {
+            RepairEntry::Token { tokens, .. } => Some(tokens),
+            RepairEntry::String { .. } => None,
+        })
+        .collect();
+    // `TokenTree::iter_entries` yields the root entry (`[]`) first followed by
+    // each non-empty path; verifying all three proves the peeked first entry
+    // was preserved and neither decode path was dropped.
+    assert_eq!(streamed.first(), Some(&Vec::<u32>::new()));
+    let non_empty: Vec<&Vec<u32>> = streamed.iter().filter(|t| !t.is_empty()).collect();
+    assert_eq!(non_empty.len(), 2);
+    assert!(non_empty.contains(&&tokens_a));
+    assert!(non_empty.contains(&&tokens_b));
+}

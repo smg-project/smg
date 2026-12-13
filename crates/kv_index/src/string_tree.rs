@@ -662,6 +662,73 @@ impl Tree {
         Some((path, tenants))
     }
 
+    /// Read-only, uncapped lookup of live `(tenant, epoch)` pairs holding the
+    /// full prefix `text` (either on a node ending at `text` or on a compressed
+    /// edge whose prefix covers `text`), sorted by tenant id.
+    ///
+    /// Unlike [`Self::match_prefix_with_counts`], this never mutates access
+    /// timestamps or `last_tenant` caches and does not truncate at
+    /// `MATCHED_TENANTS_CAP`. Returns an empty `Vec` if `text` is empty, no
+    /// live node covers `text`, or the tree is cleared concurrently.
+    pub fn tenants_for_prefix(&self, text: &str) -> Vec<(TenantId, u64)> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let clear_epoch = self.clear_epoch.load(Ordering::Acquire);
+        let mut remaining = text;
+        let mut prev = Arc::clone(&self.root);
+
+        while let Some(first_char) = remaining.chars().next() {
+            let Some(matched_node) = prev
+                .children
+                .get(&first_char)
+                .map(|e| Arc::clone(e.value()))
+            else {
+                return Vec::new();
+            };
+
+            let matched_text_guard = matched_node.text.read();
+            if !node_parent_is(&matched_node, &prev) {
+                drop(matched_text_guard);
+                if self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
+                    return Vec::new();
+                }
+                std::hint::spin_loop();
+                continue;
+            }
+            let edge_char_count = matched_text_guard.char_count();
+            let (shared_count, shared_bytes) =
+                shared_prefix_len(remaining, matched_text_guard.as_str());
+            drop(matched_text_guard);
+
+            if shared_count == edge_char_count {
+                remaining = &remaining[shared_bytes..];
+                prev = matched_node;
+            } else if shared_bytes == remaining.len() {
+                // `remaining` is a strict prefix of this compressed edge:
+                // every tenant on `matched_node` holds all of `text`.
+                prev = matched_node;
+                break;
+            } else {
+                return Vec::new();
+            }
+        }
+
+        // Snapshot tenants before reachability validation so a tenant attached
+        // to a detached node after path validation is never returned.
+        let tenants = snapshot_tenants(&prev);
+        if tenants.is_empty() {
+            return Vec::new();
+        }
+        let Some(full_path) = self.path_of(&prev) else {
+            return Vec::new();
+        };
+        if !full_path.starts_with(text) || self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
+            return Vec::new();
+        }
+        tenants
+    }
+
     /// How many paths a hash names (the size of the mesh lookup).
     pub fn hashed_paths(&self) -> usize {
         self.hashed.len()

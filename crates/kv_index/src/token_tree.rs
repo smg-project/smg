@@ -633,6 +633,77 @@ impl TokenTree {
         Some((path, tenants))
     }
 
+    /// Read-only, uncapped lookup of live `(tenant, epoch)` pairs holding the
+    /// full page-aligned prefix `tokens` (either on a node ending at `tokens`
+    /// or on a compressed edge whose prefix covers `tokens`), sorted by tenant
+    /// id.
+    ///
+    /// Unlike [`Self::match_prefix_with_counts`], this never calls
+    /// `touch_tenant` (so it cannot restore a concurrently evicted tenant) and
+    /// does not truncate at `MATCHED_TENANTS_CAP`. Returns an empty `Vec` if
+    /// `tokens` is empty, not aligned to `self.page_size`, not covered by any
+    /// live node, or cleared concurrently.
+    pub fn tenants_for_prefix(&self, tokens: &[TokenId]) -> Vec<(TenantId, u64)> {
+        let page_size = self.page_size;
+        if tokens.is_empty() || align_to_page(tokens.len(), page_size) != tokens.len() {
+            return Vec::new();
+        }
+        let clear_epoch = self.clear_epoch.load(Ordering::Acquire);
+        let mut remaining = tokens;
+        let mut current = Arc::clone(&self.root);
+
+        while remaining.len() >= page_size {
+            let page_key = page_key_of(remaining, page_size);
+            let Some(child) = current
+                .children
+                .get(&page_key)
+                .map(|e| Arc::clone(e.value()))
+            else {
+                return Vec::new();
+            };
+
+            let child_tokens = child.tokens.read();
+            if !std::ptr::eq(child.parent.read().as_ptr(), Arc::as_ptr(&current)) {
+                drop(child_tokens);
+                if self.clear_epoch.load(Ordering::Acquire) != clear_epoch {
+                    return Vec::new();
+                }
+                std::hint::spin_loop();
+                continue;
+            }
+            let child_len = child_tokens.len();
+            let match_len = common_page_prefix(remaining, &child_tokens, page_size);
+            drop(child_tokens);
+
+            if match_len == child_len {
+                remaining = &remaining[match_len..];
+                current = child;
+            } else if match_len == remaining.len() {
+                // `remaining` is a page-aligned prefix of this compressed edge:
+                // every tenant on `child` holds all of `tokens`.
+                current = child;
+                break;
+            } else {
+                return Vec::new();
+            }
+        }
+
+        // Snapshot tenants before reachability validation so a tenant attached
+        // to a detached node after path validation is never returned.
+        let tenants = snapshot_tenants(&current);
+        if tenants.is_empty() {
+            return Vec::new();
+        }
+        let Some(full_path) = self.path_of(&current) else {
+            return Vec::new();
+        };
+        if !full_path.starts_with(tokens) || self.clear_epoch.load(Ordering::Acquire) != clear_epoch
+        {
+            return Vec::new();
+        }
+        tenants
+    }
+
     /// How many paths a hash names (the size of the mesh lookup).
     pub fn hashed_paths(&self) -> usize {
         self.hashed.len()
