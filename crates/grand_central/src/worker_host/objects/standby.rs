@@ -116,9 +116,17 @@ impl<G: Generation> Objects<G> {
             }
             // A status journals model ids without a row. If no object is
             // registered, a journaling store needs the row it kept.
-            (MembershipChange::StatusChanged { id, from, to }, None) => {
+            (
+                MembershipChange::StatusChanged {
+                    id,
+                    from,
+                    to,
+                    overloaded,
+                },
+                None,
+            ) => {
                 let models = store.journals().then(|| self.served_by(id)).flatten();
-                let landed = store.status_followed(at, epoch, id, from, to, models);
+                let landed = store.status_followed(at, epoch, id, from, (to, overloaded), models);
                 if landed {
                     self.copy_status(store, id);
                 }

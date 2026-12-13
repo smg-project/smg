@@ -3747,11 +3747,6 @@ mod overload_edge {
             empty
         }
 
-        /// Lower `leaving`'s flag, run `prepare`, then put `entering` in
-        /// `worker_id`'s entry, or take the entry out where it is `None`, all
-        /// under one hold. Answers the worker the entry held. A verdict for
-        /// `leaving` lands before the flag is lowered, or after the write on
-        /// a stale handle.
         pub(super) fn leave_with_flag_lowered(
             &self,
             worker_id: &WorkerId,
@@ -3760,8 +3755,13 @@ mod overload_edge {
             prepare: impl FnOnce(),
         ) -> Option<Arc<dyn Worker>> {
             let mut edge = self.hold_overload_edge();
-            let empty =
-                leaving.and_then(|worker| self.apply_overload_edge(&mut edge, worker, false));
+            let veto = |w: &Arc<dyn Worker>| w.runtime_state().filter(|r| r.is_overloaded());
+            let pair = leaving.and_then(veto).zip(entering.as_ref().and_then(veto));
+            let independent = pair.is_some_and(|(a, b)| !Arc::ptr_eq(&a, &b));
+            let empty = match &entering {
+                Some(w) if independent => Some(self.update_overload_counts(&mut edge, w, true)),
+                _ => leaving.and_then(|w| self.apply_overload_edge(&mut edge, w, false)),
+            };
             prepare();
             let left = self.write_worker_entry(&edge, worker_id, entering);
             drop(edge);
