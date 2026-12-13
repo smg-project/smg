@@ -1247,6 +1247,38 @@ fn a_failed_load_read_that_settles_the_window_still_ends_the_probe() {
 }
 
 #[tokio::test]
+#[tracing_test::traced_test]
+async fn a_failed_load_read_after_a_settling_load_promises_no_retry() {
+    let registry = WorkerRegistry::new();
+    let worker: Arc<dyn Worker> = Arc::new(worker(ScriptedAnswers::reporting_failed_loads(
+        &[("attn_dp_size", "2")],
+        Code::Unavailable,
+    )));
+    registry.register(Arc::clone(&worker)).expect("worker");
+    let state = worker.runtime_state().expect("runtime");
+    state.request_engine_window();
+    let report = WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: [0, 1]
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_running_requests: 8,
+                ..Default::default()
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    on_load_report(&registry, &worker, &state, &report, Report::Poll);
+    state.window_signal_taken();
+    after_probe(worker.as_ref(), worker.revision(), true).await;
+    assert_eq!(worker.max_running_requests(), Some(16));
+    assert!(logs_contain(
+        "the latest load report set the running window"
+    ));
+    assert!(!logs_contain("will retry after a passing probe"));
+}
+
+#[tokio::test]
 async fn a_partial_server_response_keeps_the_units_of_the_previous_window() {
     use tokio::sync::OnceCell;
 

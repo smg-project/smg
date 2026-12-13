@@ -545,7 +545,7 @@ pub struct ScriptedAnswers {
     model: Result<HashMap<String, String>, tonic::Code>,
     server: Result<HashMap<String, String>, tonic::Code>,
     #[cfg(test)]
-    loads: Option<WorkerLoadResponse>,
+    loads: Option<Result<WorkerLoadResponse, tonic::Code>>,
     #[cfg(feature = "workflow")]
     ranks: Option<usize>,
 }
@@ -577,8 +577,18 @@ impl ScriptedAnswers {
     #[cfg(test)]
     pub(crate) fn answering_loads(loads: WorkerLoadResponse) -> Self {
         Self {
-            loads: Some(loads),
+            loads: Some(Ok(loads)),
             ..Self::answering_health(Err(tonic::Code::Unimplemented))
+        }
+    }
+
+    /// A connection whose server reports the labels of `server` and whose
+    /// load read fails with `loads`.
+    #[cfg(test)]
+    pub(crate) fn reporting_failed_loads(server: &[(&str, &str)], loads: tonic::Code) -> Self {
+        Self {
+            loads: Some(Err(loads)),
+            ..Self::reporting(Ok(server))
         }
     }
 
@@ -653,7 +663,9 @@ impl EngineConnection for ScriptedAnswers {
     async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
         #[cfg(test)]
         if let Some(loads) = &self.loads {
-            return Ok(loads.clone());
+            return loads
+                .clone()
+                .map_err(|code| tonic::Status::new(code, "scripted load failure"));
         }
         not_scripted()
     }

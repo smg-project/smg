@@ -61,11 +61,20 @@ pub(super) async fn after_probe(worker: &dyn Worker, revision: u64, passed: bool
         }
         Err(error) => error,
     };
-    if runtime.retry_engine_window(revision) {
+    if !runtime.retry_engine_window(revision) {
+        return;
+    }
+    if runtime.awaiting_window() {
         warn!(
             worker_url = %worker.redacted_url(),
             %error,
             "Could not read the running window, will retry after a passing probe"
+        );
+    } else {
+        warn!(
+            worker_url = %worker.redacted_url(),
+            %error,
+            "Could not read the engine loads, the latest load report set the running window"
         );
     }
 }

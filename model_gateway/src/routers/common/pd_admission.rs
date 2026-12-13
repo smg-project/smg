@@ -104,9 +104,13 @@ pub(crate) fn admission_window(worker: &dyn Worker) -> Option<u16> {
 /// The window a refusal may rest on: only a confirmed one. A count that a
 /// later rank can still correct may grow, so a plan wider than it waits for
 /// the count to settle (a shed with a retry hint), never a 400.
+/// One read gives both the state and the count.
 pub(crate) fn confirmed_admission_window(worker: &dyn Worker) -> Option<u16> {
+    if PD_ADMISSION_DISABLED.load(Ordering::Relaxed) {
+        return None;
+    }
     match worker.running_window() {
-        RunningWindow::Reported(_) => admission_window(worker),
+        window @ RunningWindow::Reported(_) => window.slots(),
         RunningWindow::Provisional(_) | RunningWindow::Unreported => None,
     }
 }
