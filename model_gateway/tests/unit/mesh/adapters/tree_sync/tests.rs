@@ -2052,6 +2052,13 @@ async fn bound_repair_cursor_reopens_same_policy_and_resets_across_peers_or_repl
         .next_cursor
         .clone()
         .expect("page 0 emits policy-bound cursor");
+    // Rolling-upgrade safety: an older responder reading the bound cursor as a
+    // legacy `u64` skip count sees `0` and restarts cleanly from the start.
+    assert_eq!(
+        bincode::deserialize::<u64>(&page0_cursor).unwrap(),
+        0,
+        "bound cursor must decode as 0u64 on older responders"
+    );
 
     // Prefill now receives its first prompt (1 short entry). A retry on the
     // SAME responder (`node-a`) with `page0_cursor` must reopen decode (id 22)
@@ -2079,6 +2086,34 @@ async fn bound_repair_cursor_reopens_same_policy_and_resets_across_peers_or_repl
         retry_entries,
         decode_entries[1..],
         "same-responder retry must reopen decode policy and emit all remaining decode entries"
+    );
+
+    // A restarted responder with the SAME node_name (`node-a`) gets a fresh
+    // `responder_instance_id` and must NOT apply the previous process's cursor.
+    let mesh_restarted = MeshKV::new("node-a".into());
+    let adapter_restarted = adapter_over(&mesh_restarted, tree.clone(), empty_peers());
+    adapter_restarted.respond_to_repair_request(
+        make_request(
+            Uuid::now_v7(),
+            "node-a",
+            "node-b",
+            "model-1",
+            TreeKind::String,
+            Some(page0_cursor.clone()),
+        ),
+        || true,
+    );
+    let restarted_entries: Vec<RepairEntry> = drain_page_publishes(&mesh_restarted)
+        .into_iter()
+        .flat_map(|(_, _, payload)| {
+            let page: TreeRepairPage = bincode::deserialize(&payload).unwrap();
+            page.entries
+        })
+        .collect();
+    assert_eq!(
+        restarted_entries,
+        vec![string_entry("prefill-only", &[("http://p0:8000", 99)])],
+        "restarted responder with same node_name must reset skip to 0"
     );
 
     // If the retry moves to a DIFFERENT responder (`node-c`), the bound cursor
@@ -2116,8 +2151,36 @@ async fn bound_repair_cursor_reopens_same_policy_and_resets_across_peers_or_repl
         "cross-peer retry must reset skip to 0 instead of applying another peer's cursor"
     );
 
+    // Rolling-upgrade safety (legacy requester -> new bound responder): a
+    // legacy 8-byte skip cursor carries no policy/responder identity and must
+    // restart a bound stream from 0 rather than skipping entries.
+    let legacy_cursor = bincode::serialize(&2u64).unwrap();
+    adapter_a.respond_to_repair_request(
+        make_request(
+            Uuid::now_v7(),
+            "node-a",
+            "node-b",
+            "model-1",
+            TreeKind::String,
+            Some(legacy_cursor),
+        ),
+        || true,
+    );
+    let legacy_entries: Vec<RepairEntry> = drain_page_publishes(&mesh_a)
+        .into_iter()
+        .flat_map(|(_, _, payload)| {
+            let page: TreeRepairPage = bincode::deserialize(&payload).unwrap();
+            page.entries
+        })
+        .collect();
+    assert_eq!(
+        legacy_entries,
+        vec![string_entry("prefill-only", &[("http://p0:8000", 99)])],
+        "legacy 8-byte cursor must reset skip to 0 on a bound policy stream"
+    );
+
     // If the pinned policy was replaced on the same responder, restart from 0.
-    let stale_cursor = encode_cursor(2, 999, responder_node_hash("node-a"));
+    let stale_cursor = encode_cursor(2, 999, adapter_a.responder_instance_id);
     adapter_a.respond_to_repair_request(
         make_request(
             Uuid::now_v7(),
@@ -2140,5 +2203,87 @@ async fn bound_repair_cursor_reopens_same_policy_and_resets_across_peers_or_repl
         replaced_entries,
         vec![string_entry("prefill-only", &[("http://p0:8000", 99)])],
         "replaced policy id must reset skip to 0 instead of skipping into another tree"
+    );
+}
+
+#[tokio::test]
+async fn retry_scan_prefers_original_peer_with_cursor_and_clears_cursor_on_failover() {
+    let mesh = MeshKV::new("node-a".into());
+    let adapter = adapter_over(
+        &mesh,
+        empty_handle(),
+        MockPeerList::with(&["node-b", "node-c"]),
+    );
+
+    // Progress exists on live `node-b`: first retry keeps `node-b` + cursor so
+    // bound progress is not discarded across two live responders.
+    let bound_cursor = encode_cursor(4, 22, 12345);
+    let mut progress = RepairProgress::new(
+        Uuid::now_v7(),
+        "node-b".into(),
+        Instant::now() - Duration::from_secs(10),
+    );
+    progress.applied.insert(0, Some(bound_cursor.clone()));
+    adapter
+        .outstanding_repairs
+        .insert(("model-1".to_string(), TreeKind::String), progress);
+
+    adapter.scan_for_retries(Instant::now(), Duration::from_secs(5), 3);
+    let first_retry = drain_repair_publishes(&mesh);
+    assert_eq!(first_retry.len(), 1);
+    let (target1, _, payload1) = &first_retry[0];
+    let req1: TreeRepairRequest = bincode::deserialize(payload1).unwrap();
+    assert_eq!(
+        target1, "node-b",
+        "retry with contiguous cursor must prefer original live responder"
+    );
+    assert_eq!(req1.cursor.as_deref(), Some(bound_cursor.as_slice()));
+
+    // If `node-b` still fails to deliver any page on that retry, the next
+    // timeout has no new applied pages (`cursor == None`) and fails over to
+    // `node-c` starting at 0.
+    adapter.scan_for_retries(
+        Instant::now() + Duration::from_secs(10),
+        Duration::from_secs(5),
+        3,
+    );
+    let second_retry = drain_repair_publishes(&mesh);
+    assert_eq!(second_retry.len(), 1);
+    let (target2, _, payload2) = &second_retry[0];
+    let req2: TreeRepairRequest = bincode::deserialize(payload2).unwrap();
+    assert_eq!(
+        target2, "node-c",
+        "subsequent timeout without progress must fail over to another peer"
+    );
+    assert_eq!(req2.cursor, None);
+
+    // If the original responder leaves `alive_peers` while a cursor exists,
+    // failover to `node-c` explicitly clears the cursor to `None`.
+    let mesh_failover = MeshKV::new("node-a".into());
+    let adapter_failover = adapter_over(
+        &mesh_failover,
+        empty_handle(),
+        MockPeerList::with(&["node-c"]),
+    );
+    let mut dead_peer_progress = RepairProgress::new(
+        Uuid::now_v7(),
+        "node-b".into(),
+        Instant::now() - Duration::from_secs(10),
+    );
+    dead_peer_progress.applied.insert(0, Some(bound_cursor));
+    adapter_failover.outstanding_repairs.insert(
+        ("model-1".to_string(), TreeKind::String),
+        dead_peer_progress,
+    );
+
+    adapter_failover.scan_for_retries(Instant::now(), Duration::from_secs(5), 3);
+    let failover_publishes = drain_repair_publishes(&mesh_failover);
+    assert_eq!(failover_publishes.len(), 1);
+    let (target_fo, _, payload_fo) = &failover_publishes[0];
+    let req_fo: TreeRepairRequest = bincode::deserialize(payload_fo).unwrap();
+    assert_eq!(target_fo, "node-c");
+    assert_eq!(
+        req_fo.cursor, None,
+        "failover to a different peer must clear the old responder's cursor"
     );
 }

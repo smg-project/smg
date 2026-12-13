@@ -338,38 +338,30 @@ impl TreeHandle for PolicyRegistryTreeHandle {
                     .iter()
                     .find(|policy| policy.instance_id() == target_id)
                     .and_then(|policy| policy.open_repair_stream(model_id, tree_kind))
-                    .map(|stream| (target_id, stream));
+                    .and_then(|stream| match probe_repair_stream(stream) {
+                        // Keep resuming the pinned policy only while it still
+                        // holds cached prefixes; if it became empty or
+                        // root-only, return `None` so the responder restarts
+                        // from entry 0 against any populated sibling policy.
+                        ProbedRepairStream::Populated(stream) => Some((target_id, stream)),
+                        ProbedRepairStream::RootOnly(_) | ProbedRepairStream::Empty => None,
+                    });
             }
             let mut first_root_only: Option<(u64, RepairEntry)> = None;
             let mut first_empty: Option<u64> = None;
             for policy in policies {
-                let Some(mut stream) = policy.open_repair_stream(model_id, tree_kind) else {
+                let Some(stream) = policy.open_repair_stream(model_id, tree_kind) else {
                     continue;
                 };
                 let policy_id = policy.instance_id();
-                match stream.next() {
-                    None => {
+                match probe_repair_stream(stream) {
+                    ProbedRepairStream::Empty => {
                         first_empty.get_or_insert(policy_id);
                     }
-                    Some(first) if !is_root_repair_entry(&first) => {
-                        return Some((
-                            policy_id,
-                            Box::new(std::iter::once(first).chain(stream))
-                                as Box<dyn Iterator<Item = RepairEntry> + Send>,
-                        ));
+                    ProbedRepairStream::Populated(stream) => {
+                        return Some((policy_id, stream));
                     }
-                    Some(root_entry) => {
-                        // `EntriesIter` always emits at most one root entry
-                        // (`""` / `[]`) first (e.g. from `add_worker` on string
-                        // trees or after evicting all token paths). Peek one
-                        // further item to see whether real paths exist below it.
-                        if let Some(second) = stream.next() {
-                            return Some((
-                                policy_id,
-                                Box::new([root_entry, second].into_iter().chain(stream))
-                                    as Box<dyn Iterator<Item = RepairEntry> + Send>,
-                            ));
-                        }
+                    ProbedRepairStream::RootOnly(root_entry) => {
                         if first_root_only.is_none() {
                             first_root_only = Some((policy_id, root_entry));
                         }
@@ -444,6 +436,38 @@ fn merge_repair_entry(dst: &mut RepairEntry, src: RepairEntry) {
             },
         ) if *dst_tokens == src_tokens => merge_repair_tenants(dst_tenants, src_tenants),
         _ => {}
+    }
+}
+
+enum ProbedRepairStream {
+    Empty,
+    RootOnly(RepairEntry),
+    Populated(Box<dyn Iterator<Item = RepairEntry> + Send>),
+}
+
+/// Peek at most two entries from `stream` to classify it as empty, root-only
+/// (`""` / `[]`), or populated (contains at least one non-root path), chaining
+/// any peeked entries back in front when populated.
+fn probe_repair_stream(
+    mut stream: Box<dyn Iterator<Item = RepairEntry> + Send>,
+) -> ProbedRepairStream {
+    match stream.next() {
+        None => ProbedRepairStream::Empty,
+        Some(first) if !is_root_repair_entry(&first) => {
+            ProbedRepairStream::Populated(Box::new(std::iter::once(first).chain(stream)))
+        }
+        Some(root_entry) => {
+            // `EntriesIter` always emits at most one root entry (`""` / `[]`)
+            // first (e.g. from `add_worker` on string trees or after evicting
+            // all token paths). Peek one further item to check for real paths.
+            if let Some(second) = stream.next() {
+                ProbedRepairStream::Populated(Box::new(
+                    [root_entry, second].into_iter().chain(stream),
+                ))
+            } else {
+                ProbedRepairStream::RootOnly(root_entry)
+            }
+        }
     }
 }
 

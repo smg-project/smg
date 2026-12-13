@@ -1233,4 +1233,60 @@ async fn bridge_open_repair_stream_skips_empty_prefill_tree_to_serve_decode() {
             .is_none(),
         "unknown or replaced policy id must return None rather than switching trees"
     );
+
+    // If a pinned policy loses all cached prefixes and becomes root-only,
+    // `open_repair_stream_bound(Some(id))` must return `None` so the responder
+    // restarts from entry 0 against a populated sibling policy instead of
+    // skipping past the root and emitting an empty terminal page.
+    let prefill_only_root_id = {
+        let decode_only_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+        let prefill_populated =
+            Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+        let decode_root_only = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig::default()));
+        decode_only_registry.set_prefill_policy(prefill_populated.clone());
+        decode_only_registry.set_decode_policy(decode_root_only.clone());
+
+        let decode_worker = BasicWorkerBuilder::new("http://d0:8000")
+            .worker_type(WorkerType::Decode)
+            .model(openai_protocol::model_card::ModelCard::new("glm-5"))
+            .health_config(no_health_check())
+            .build();
+        decode_root_only.add_worker(&decode_worker);
+        assert_eq!(
+            prefill_populated.apply_repair_page(&TreeRepairPage {
+                session_id: uuid::Uuid::nil(),
+                model_id: "glm-5".into(),
+                tree_kind: TreeKind::String,
+                page_index: 0,
+                entries: vec![RepairEntry::String {
+                    path: "prefill-live-prefix".into(),
+                    tenants: vec![(Arc::from("http://p0:8000"), 1)],
+                }],
+                next_cursor: None,
+                is_last: true,
+            }),
+            1
+        );
+
+        let pinned_handle = PolicyRegistryTreeHandle::new(decode_only_registry);
+        assert!(
+            pinned_handle
+                .open_repair_stream_bound("glm-5", TreeKind::String, Some(decode_root_only.instance_id()))
+                .is_none(),
+            "pinned root-only policy must return None so responder restarts from 0 on populated sibling"
+        );
+        let (fallback_id, fallback_stream) = pinned_handle
+            .open_repair_stream_bound("glm-5", TreeKind::String, None)
+            .expect("restart-from-0 fallback opens populated prefill stream");
+        assert_eq!(fallback_id, prefill_populated.instance_id());
+        let fallback_paths: Vec<String> = fallback_stream
+            .filter_map(|e| match e {
+                RepairEntry::String { path, .. } => Some(path),
+                RepairEntry::Token { .. } => None,
+            })
+            .collect();
+        assert!(fallback_paths.contains(&"prefill-live-prefix".to_string()));
+        fallback_id
+    };
+    assert_ne!(prefill_only_root_id, 0);
 }
