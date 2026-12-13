@@ -1,6 +1,6 @@
 //! The gateway's metrics page, read as samples.
 
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, convert::identity, fmt};
 
 use anyhow::{ensure, Result};
 use serde::{de, Deserialize, Deserializer};
@@ -60,7 +60,7 @@ impl<'de> Deserialize<'de> for LabelText {
 
 /// Reads a series' labels: each name once, each value as text.
 fn label_texts<'de, D: Deserializer<'de>>(from: D) -> Result<BTreeMap<String, String>, D::Error> {
-    let labels: BTreeMap<String, LabelText> = each_key_once(from)?;
+    let labels: BTreeMap<String, LabelText> = each_key_once(from, identity)?;
     Ok(labels
         .into_iter()
         .map(|(name, LabelText(text))| (name, text))
@@ -158,6 +158,9 @@ pub fn sum(samples: &[Sample], name: &str, labels: &BTreeMap<String, String>) ->
 /// One series of the metrics page against the cell's value: what breaks it,
 /// or `None` where it holds.
 pub fn series(want: &Metric, page: &[Sample], fill: &dyn Fn(&str) -> String) -> Option<String> {
+    if let Some(word) = want.unsupported() {
+        return Some(format!("{word} is not supported yet"));
+    }
     let labels: BTreeMap<String, String> = want
         .labels
         .iter()

@@ -7,7 +7,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::{each_text, first_written, not_supported_yet, only_one, Bound};
+use super::{each_text, first_written, kind, not_supported_yet, only_one, Bound};
 use crate::{
     metrics::Metric,
     written::{key_written, Written},
@@ -137,28 +137,29 @@ impl TryFrom<StepFile> for Step {
             end_load,
             together,
         } = file;
-        let kinds = [
-            send.map(|kind| kind.map(Step::Send)),
-            wait.map(|kind| kind.map(Step::Wait)),
-            until.map(|kind| kind.map(Step::Until)),
-            state_load.map(|kind| kind.map(Step::StateLoad)),
-            mark.map(|kind| kind.map(Step::Mark)),
-            join.map(|kind| kind.map(Step::Join)),
-            leave.map(|kind| kind.map(Step::Leave)),
-            restart.map(|kind| kind.map(Step::Restart)),
-            pause.map(|kind| kind.map(Step::Pause)),
-            resume.map(|kind| kind.map(Step::Resume)),
-            kill.map(|kind| kind.map(Step::Kill)),
-            health.map(|kind| kind.map(Step::Health)),
-            reports.map(|kind| kind.map(Step::Reports)),
-            spec.map(|kind| kind.map(Step::Spec)),
-            load.map(|kind| kind.map(Step::Load)),
-            load_rate.map(|kind| kind.map(Step::LoadRate)),
-            end_load.map(|kind| kind.map(Step::EndLoad)),
-            together.map(|kind| kind.map(Step::Together)),
-        ];
         only_one(
-            kinds,
+            [
+                kind(send, Step::Send),
+                kind(wait, Step::Wait),
+                kind(until, Step::Until),
+                kind(state_load, Step::StateLoad),
+            ],
+            [
+                ("mark", kind(mark, Step::Mark)),
+                ("join", kind(join, Step::Join)),
+                ("leave", kind(leave, Step::Leave)),
+                ("restart", kind(restart, Step::Restart)),
+                ("pause", kind(pause, Step::Pause)),
+                ("resume", kind(resume, Step::Resume)),
+                ("kill", kind(kill, Step::Kill)),
+                ("health", kind(health, Step::Health)),
+                ("reports", kind(reports, Step::Reports)),
+                ("spec", kind(spec, Step::Spec)),
+                ("load", kind(load, Step::Load)),
+                ("load_rate", kind(load_rate, Step::LoadRate)),
+                ("end_load", kind(end_load, Step::EndLoad)),
+                ("together", kind(together, Step::Together)),
+            ],
             "a step is one of `send`, `wait`, `until`, `state_load`, `mark`, `join`, `leave`, \
              `restart`, `pause`, `resume`, `kill`, `health`, `reports`, `spec`, `load`, \
              `load_rate`, `end_load` and `together`",
@@ -394,16 +395,17 @@ impl TryFrom<UntilFile> for Until {
     type Error = String;
 
     fn try_from(file: UntilFile) -> Result<Self, String> {
-        let kinds = [
-            file.report_read.map(|kind| kind.map(Condition::ReportRead)),
-            file.overloaded.map(|kind| kind.map(Condition::Overloaded)),
-            file.leader.map(|kind| kind.map(Condition::Leader)),
-            file.answered.map(|kind| kind.map(Condition::Answered)),
-            file.ended.map(|kind| kind.map(Condition::Ended)),
-            file.metric.map(|kind| kind.map(Condition::Metric)),
-        ];
         let condition = only_one(
-            kinds,
+            [
+                kind(file.report_read, Condition::ReportRead),
+                kind(file.metric, Condition::Metric),
+            ],
+            [
+                ("overloaded", kind(file.overloaded, Condition::Overloaded)),
+                ("leader", kind(file.leader, Condition::Leader)),
+                ("answered", kind(file.answered, Condition::Answered)),
+                ("ended", kind(file.ended, Condition::Ended)),
+            ],
             "`until` waits for one of `report_read`, `overloaded`, `leader`, `answered`, `ended` \
              and `metric`",
         )?;

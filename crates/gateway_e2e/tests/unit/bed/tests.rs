@@ -339,6 +339,55 @@ async fn a_cell_changed_past_its_check_starts_no_program() {
     assert!(!dir.exists());
 }
 
+#[tokio::test]
+async fn an_invalid_selected_cell_leaves_all_run_folders_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let first = cell_in(&cells.join("first"), "first spec");
+    let mut changed = cell_in(&cells.join("changed"), "new spec");
+    changed.cell.controller = Some(None);
+    let cells = vec![first, changed];
+    let out = root.path().join("run");
+    let mut previous = Vec::new();
+    for cell in &cells {
+        let dir = out.join(&cell.name);
+        own_run_folder(&dir).unwrap();
+        for file in ["seen.json", SPEC_FILE, "gateway.log", "worker-only.log"] {
+            let path = dir.join(file);
+            let text = format!("old {file} of {}", cell.name);
+            fs::write(&path, &text).unwrap();
+            previous.push((path, text));
+        }
+    }
+    let fresh = root.path().join("fresh");
+    let settings = |out: &Path| suite::Settings {
+        programs: stand_ins(),
+        out: out.to_path_buf(),
+        jobs: 1,
+    };
+    for (folder, names) in [
+        (&out, vec!["changed".to_string()]),
+        (&out, vec![]),
+        (&fresh, vec![]),
+    ] {
+        let refused = suite::run(cells.clone(), &names, settings(folder)).await;
+        for (path, text) in &previous {
+            let saved = fs::read_to_string(path);
+            assert_eq!(saved.as_ref().ok(), Some(text), "{}", path.display());
+        }
+        assert!(!fresh.exists());
+        assert_eq!(
+            format!("{:#}", refused.unwrap_err()),
+            "the cell changed: `controller` is not supported yet"
+        );
+    }
+    let ran = suite::run(cells, &["first".to_string()], settings(&out))
+        .await
+        .unwrap();
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0].name, "first");
+}
+
 /// A cell of one worker in the folder `dir`, with `spec` as its spec's
 /// text, read as the cells folder's only cell.
 fn cell_in(dir: &Path, spec: &str) -> Loaded {

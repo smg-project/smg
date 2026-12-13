@@ -279,8 +279,16 @@ fn a_send_that_did_not_run_and_a_worker_with_no_count_are_findings() {
 fn an_entry_with_a_word_the_harness_cannot_run_is_a_finding() {
     for (entry, word) in [
         ("received: { idle: 18, since: start }", "`received.since`"),
+        ("received: { idle: 18, since: null }", "`received.since`"),
         ("received: { idle: 18, until: end }", "`received.until`"),
+        ("received: { idle: 18, until: ~ }", "`received.until`"),
+        (
+            "received: { idle: 18, each: { max: 18 } }",
+            "`received.each`",
+        ),
+        ("received: { idle: 18, each: null }", "`received.each`"),
         ("received: { idle: 18, fleet: 20 }", "`received.fleet`"),
+        ("received: { idle: 18, fleet: ~ }", "`received.fleet`"),
         (
             "metric: { name: smg_worker_requests_total, is: 20, since: start }",
             "`metric.since`",
@@ -291,6 +299,8 @@ fn an_entry_with_a_word_the_harness_cannot_run_is_a_finding() {
         ),
         ("received: { idle: 18 }\n    why: A reason.", "`why`"),
         ("peak: { idle: 18 }", "`peak`"),
+        ("peak: { each: ~ }", "`peak`"),
+        ("peak: { fleet: null }", "`peak`"),
     ] {
         assert_eq!(
             findings(&format!("  - {entry}")),

@@ -108,12 +108,26 @@ fn first_written<const N: usize>(words: [(bool, &'static str); N]) -> Option<&'s
         .find_map(|(written, word)| written.then_some(word))
 }
 
-/// The one kind a map of kinds holds, or `refusal` where it holds none or
-/// several, a kind written as null among them.
-fn only_one<T, const N: usize>(kinds: [Written<T>; N], refusal: &str) -> Result<T, String> {
-    let mut written = kinds.into_iter().flatten();
+fn kind<T, K>(written: Written<T>, wrap: fn(T) -> K) -> Written<K> {
+    written.map(|value| value.map(wrap))
+}
+
+/// A null kind still counts. Name an unsupported one only when it is the sole choice.
+fn only_one<T, const N: usize, const M: usize>(
+    supported: [Written<T>; N],
+    unsupported: [(&str, Written<T>); M],
+    refusal: &str,
+) -> Result<T, String> {
+    let supported = supported
+        .into_iter()
+        .flatten()
+        .map(|value| value.ok_or_else(|| refusal.to_string()));
+    let unsupported = unsupported.into_iter().filter_map(|(word, written)| {
+        written.map(|value| value.ok_or_else(|| format!("`{word}` is not supported yet")))
+    });
+    let mut written = supported.chain(unsupported);
     match (written.next(), written.next()) {
-        (Some(Some(kind)), None) => Ok(kind),
+        (Some(kind), None) => kind,
         _ => Err(refusal.to_string()),
     }
 }

@@ -50,10 +50,13 @@ No program takes a proxy from the environment, nor a setting by which a gateway 
 Those are the gateway's own key, the tenants' keys, the control plane's keys, and the issuer, audience and key set of its tokens.
 A gateway that took one would shut its worker list to the harness.
 The harness follows no redirect: a cell reads the answer of the program it asked.
-Its run folder holds each program's log, the spec the gateway ran, and `seen.json`: every answer the cell read.
+
+The suite checks every selected cell before creating any cell's run folder or replacing files from an earlier run.
+A cell's run folder holds each program's log, the spec the gateway ran, and `seen.json` with every answer the cell read.
 A run writes `seen.json` once its script has ended and the write succeeds.
 A cell that failed before then leaves the spec's copy and the logs its programs had written.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
+
 The harness runs on Unix only.
 Every folder and file a run makes is open to its owner alone.
 Without `--out`, the run makes a new run folder under the system's temporary folder, open to its owner alone, and removes it once every cell passed.
@@ -126,7 +129,9 @@ A cell file that holds a word the format does not have, or a name that nothing d
 The format has words the harness cannot run yet: the tables below mark each one "Not supported yet".
 A cell that writes one is refused before any program starts, by the word's name.
 One written as `null` is refused too.
-So is a cell that writes a header of `answers` or a label of `metric` twice.
+
+Names in `answers.headers` ignore ASCII case. Names in `metric.labels` are case-sensitive.
+A cell that repeats a name in either map is refused.
 So is a cell file over 128 KiB; a spec over 128 KiB, the gateway's own bound, is refused before the copy in its run folder is replaced.
 
 ### The top of the file

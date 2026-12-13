@@ -74,6 +74,27 @@ fn a_series_sums_the_samples_that_carry_every_label_named() {
     assert_eq!(sum("smg_gone_total", &[]), None);
 }
 
+#[test]
+fn a_matching_sample_cannot_satisfy_an_unsupported_metric() {
+    let page = parse("jobs 1\n");
+    for (word, value) in [
+        ("of", "gateway"),
+        ("since", "start"),
+        ("until", "end"),
+        ("rose", "10"),
+    ] {
+        for value in [value, "null"] {
+            let text = format!("{{ name: jobs, is: 1, {word}: {value} }}");
+            let want = serde_yaml::from_str(&text).unwrap();
+            assert_eq!(
+                series(&want, &page, &str::to_string),
+                Some(format!("`metric.{word}` is not supported yet")),
+                "{text}"
+            );
+        }
+    }
+}
+
 /// A label's value is the text the file holds, whatever a number it would read as.
 #[test]
 fn a_label_value_out_of_quotes_reads_as_the_text_written() {

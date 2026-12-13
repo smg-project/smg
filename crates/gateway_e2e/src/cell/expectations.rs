@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
-use super::{first_written, only_one, AxisValues, Bound, Statuses};
+use super::{first_written, kind, only_one, AxisValues, Bound, Statuses};
 use crate::{
     metrics::Metric,
     written::{each_key_once, key_written, Written},
@@ -79,14 +79,13 @@ impl TryFrom<EntryFile> for Entry {
             under,
             why,
         } = file;
-        let kinds = [
-            answers.map(|kind| kind.map(Expectation::Answers)),
-            received.map(|kind| kind.map(Expectation::Received)),
-            peak.map(|kind| kind.map(Expectation::Peak)),
-            metric.map(|kind| kind.map(Expectation::Metric)),
-        ];
         let expectation = only_one(
-            kinds,
+            [
+                kind(answers, Expectation::Answers),
+                kind(received, Expectation::Received),
+                kind(metric, Expectation::Metric),
+            ],
+            [("peak", kind(peak, Expectation::Peak))],
             "an expectation is one of `answers`, `received`, `peak` and `metric`",
         )?;
         Ok(Self {
@@ -106,8 +105,12 @@ pub struct WorkerCounts {
     /// The mark the counts are read to. Unwritten, the script's end.
     #[serde(default, deserialize_with = "key_written")]
     pub until: Written<String>,
-    /// A count by worker's name, or of `each` worker alone or of the
-    /// `fleet` together.
+    // Keep `each` and `fleet` out of the worker bounds so even a null is refused by name.
+    #[serde(default, deserialize_with = "key_written")]
+    pub each: Written<Bound>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub fleet: Written<Bound>,
+    /// The remaining keys name workers, whose bounds cannot be null.
     #[serde(flatten)]
     pub counts: BTreeMap<String, Bound>,
 }
@@ -118,8 +121,8 @@ impl WorkerCounts {
         first_written([
             (self.since.is_some(), "`received.since`"),
             (self.until.is_some(), "`received.until`"),
-            (self.counts.contains_key("each"), "`received.each`"),
-            (self.counts.contains_key("fleet"), "`received.fleet`"),
+            (self.each.is_some(), "`received.each`"),
+            (self.fleet.is_some(), "`received.fleet`"),
         ])
     }
 }
@@ -140,7 +143,7 @@ pub struct Answers {
     /// The code in the body of every answer.
     pub code: Option<String>,
     /// Headers of every answer, by name.
-    #[serde(default, deserialize_with = "each_key_once")]
+    #[serde(default, deserialize_with = "header_rules")]
     pub headers: BTreeMap<String, HeaderRule>,
     /// How many of the answers each worker served, by the worker's name.
     #[serde(default)]
@@ -169,6 +172,15 @@ pub struct Answers {
     /// How many requests of an open send stand open at the script's end.
     #[serde(default, deserialize_with = "key_written")]
     pub still_open: Written<u64>,
+}
+
+fn header_rules<'de, D: Deserializer<'de>>(
+    from: D,
+) -> Result<BTreeMap<String, HeaderRule>, D::Error> {
+    each_key_once(from, |mut name| {
+        name.make_ascii_lowercase();
+        name
+    })
 }
 
 impl Answers {
