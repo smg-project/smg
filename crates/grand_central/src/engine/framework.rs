@@ -3497,7 +3497,7 @@ fn run_ranked(
     let profile = &engine.profiles[usize::from(index)];
     let candidates = set.candidates;
     if let Some(emptied_by) = filter(profile, facts, cx, buf, set) {
-        return single_emptied(index, facts, pool, candidates, emptied_by, buf);
+        return single_emptied(profile, index, facts, pool, candidates, emptied_by, buf);
     }
     rank_survivors(engine, index, facts, pool, candidates, buf)
 }
@@ -3711,8 +3711,8 @@ fn filter(
 
 /// The single plan's opening for a request a sessions rule pins or places:
 /// the profile's filters over the set's whole pool, the survivors left in
-/// `buf.kept`. `Some` is the plan's answer when a filter leaves nobody
-/// ([`single_emptied`]).
+/// `buf.kept`. `Some` answers a pass left with nobody: the shed, or the
+/// engine's pick among rows the all-vetoed rule kept ([`vetoed::steered`]).
 fn single_survivors(
     profile: &Profile,
     index: u16,
@@ -3723,29 +3723,27 @@ fn single_survivors(
     buf: &mut Buffers,
 ) -> Option<Decision> {
     let emptied_by = filter(profile, facts, cx, buf, set)?;
+    let rows = set.candidates;
+    if !buf.is_empty() {
+        return Some(vetoed::steered(None, index, facts, pool, rows, buf));
+    }
     Some(single_emptied(
-        index,
-        facts,
-        pool,
-        set.candidates,
-        emptied_by,
-        buf,
+        profile, index, facts, pool, rows, emptied_by, buf,
     ))
 }
 
 /// What the single plan decides over a pool its filter half emptied: the
-/// shed that names the stage, or the all-vetoed rule's pick where the rule
-/// left the rows it kept in `buf.kept` ([`vetoed::steered`]). Every path of
-/// the plan ends here when a stage leaves nobody, a plain request
-/// ([`run_single`]) and the two a sessions rule or an assignment places
-/// ([`single_survivors`]), and so does a side of a pair ([`run_side`]):
-/// what a plan asks of an emptied pool has this one home.
+/// shed that names the stage, or the pick under `profile` among the rows
+/// the all-vetoed rule kept in `buf.kept` ([`vetoed::steered`]). A plain
+/// request ([`run_single`]), a side of a pair ([`run_side`]) and a request
+/// of a sessions rule that kept no row ([`single_survivors`]) end here.
 ///
 /// Cold and out of line, its arguments in the order the shed takes them: a
 /// pass that keeps a row sets up nothing for this call.
 #[cold]
 #[inline(never)]
 fn single_emptied(
+    profile: &Profile,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -3754,7 +3752,7 @@ fn single_emptied(
     buf: &mut Buffers,
 ) -> Decision {
     if !buf.is_empty() {
-        return vetoed::steered(index, facts, pool, candidates, buf);
+        return vetoed::steered(Some(profile), index, facts, pool, candidates, buf);
     }
     shed(
         reason_of(emptied_by),
@@ -4536,9 +4534,11 @@ fn run_side<const OF_A_PAIR: bool, const TOP: bool>(
         };
         if let Some(emptied_by) = emptied {
             if OF_A_PAIR {
-                return side_emptied::<TOP>(index, facts, pool, candidates, emptied_by, buf, room);
+                return side_emptied::<TOP>(
+                    profile, index, facts, pool, candidates, emptied_by, buf, room,
+                );
             }
-            *room = single_emptied(index, facts, pool, candidates, emptied_by, buf);
+            *room = single_emptied(profile, index, facts, pool, candidates, emptied_by, buf);
             return;
         }
     }
@@ -4641,8 +4641,7 @@ thread_local! {
 /// pick of a side under the front's word waits in the thread's cell
 /// ([`stages_turnless`]), the decision is that pick's, written here by
 /// value as [`turn_whole`] writes a single request's: `emptied_by` is
-/// then the picker's name. Any other name is the emptied side's. Cold
-/// and out of line, its arguments those of [`single_emptied`].
+/// then the picker's name. Any other name is the emptied side's.
 ///
 /// `TOP` is the word of the side's scoring half ([`score_side`]). With
 /// it this end names the pick's best rows, as that half does. Without
@@ -4654,7 +4653,9 @@ thread_local! {
 /// ([`run_side`]).
 #[cold]
 #[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "single_emptied's, and the room")]
 fn side_emptied<const TOP: bool>(
+    profile: &Profile,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -4664,7 +4665,7 @@ fn side_emptied<const TOP: bool>(
     room: &mut Decision,
 ) {
     let Some(targets) = TURNLESS_PICK.take() else {
-        *room = single_emptied(index, facts, pool, candidates, emptied_by, buf);
+        *room = single_emptied(profile, index, facts, pool, candidates, emptied_by, buf);
         return;
     };
     let scores = if TOP || targets.is_empty() {
@@ -5110,7 +5111,7 @@ fn run_side_lent<'l>(
     let stated = if ahead { state() } else { None };
     let shown = stated.as_ref().unwrap_or(facts);
     if let Some(emptied_by) = filter(profile, shown, cx, buf, set) {
-        return single_emptied(index, shown, pool, candidates, emptied_by, buf);
+        return single_emptied(profile, index, shown, pool, candidates, emptied_by, buf);
     }
     let stated = if ahead { stated } else { state() };
     let facts = stated.as_ref().unwrap_or(facts);
@@ -5174,7 +5175,7 @@ fn run_single(
 ) -> Decision {
     let candidates = set.candidates;
     if let Some(emptied_by) = filter(profile, facts, cx, buf, set) {
-        return single_emptied(index, facts, pool, candidates, emptied_by, buf);
+        return single_emptied(profile, index, facts, pool, candidates, emptied_by, buf);
     }
     score_survivors(profile, index, facts, pool, candidates, buf, None)
 }
@@ -11801,11 +11802,10 @@ impl Engine {
     }
 
     /// Whether the binding of `model`'s pair steers a pool the overload
-    /// veto empties to its least-vetoed worker ([`AllVetoed::Steer`]), and
-    /// does not shed it: `false` where the model's prefill resolves to no
-    /// binding. One lookup of the binding, asked off every decision that
-    /// places: by the call of a pair that names its worker where no decode
-    /// can be sent to.
+    /// veto empties ([`AllVetoed::Steer`]) and does not shed it: `false`
+    /// where the model's prefill resolves to no binding. One lookup of the
+    /// binding, asked off every decision that places: by the call of a pair
+    /// that names its worker where no decode can be sent to.
     #[cfg(feature = "in-process")]
     pub(crate) fn steers_all_vetoed(&self, model: &str) -> bool {
         let entry = self.resolve(model, Phase::Prefill);
@@ -13279,8 +13279,8 @@ impl Engine {
     /// a pool that lends its own word ([`PoolFacts::word`]). A picker the rows
     /// named join ([`Picker::joined_by_named`]) draws for a request that
     /// names rows and for no other. A pass the overload veto leaves nobody is
-    /// put to the binding's all-vetoed rule: the request goes to the
-    /// least-vetoed worker, or is shed where the binding says so. A pool the
+    /// put to the binding's all-vetoed rule: the profile places the request
+    /// among those workers, or it is shed where the binding says so. A pool the
     /// liveness doubt leaves nobody is put to the rule's second tier under
     /// either word: the request goes to a doubted worker, and where the
     /// binding sheds to one under its thresholds alone. A shed stands where

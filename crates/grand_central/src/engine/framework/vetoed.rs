@@ -1,7 +1,7 @@
 //! The all-vetoed rule: what a decision does when every usable worker of a
 //! pool is over its thresholds, so the overload veto leaves it nobody. The
-//! binding says ([`AllVetoed`]): the request goes to the least-vetoed worker,
-//! or it is shed. [`emptied`] holds the rule; the filter half asks it where a
+//! binding says ([`AllVetoed`]): the profile places the request among those
+//! workers, or it is shed. [`emptied`] holds the rule; the filter half asks it where a
 //! hard filter leaves a pass nobody, so a pass that keeps a worker runs none of it.
 //!
 //! The liveness veto is the second soft veto, lifted last: a pool whose every
@@ -25,9 +25,9 @@
 //! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
 use super::{
-    classed, engines::run_owned, filter, leads, places, reason_of, run_single, shed,
-    single_emptied, trace_of, Assignment, Binding, Buffers, Engine, Filter, PairSide, PairTable,
-    Picker, Plan, Profile, Scratch, SessionRule, Set, PARTNERED,
+    classed, engines::run_owned, filter, leads, places, reason_of, run_single, score_survivors,
+    shed, single_emptied, trace_of, Assignment, Binding, Buffers, Engine, Filter, PairSide,
+    PairTable, Picker, Plan, Profile, Scratch, SessionRule, Set, PARTNERED,
 };
 use crate::{
     engine::{
@@ -46,7 +46,7 @@ use crate::{
 /// veto refuses: the document's `overload.shed_when_all_vetoed`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum AllVetoed {
-    /// The request goes to the least-vetoed worker. The default: refusing a
+    /// The profile places the request among those workers. The default: refusing a
     /// fleet over on every worker would turn a load signal into an outage.
     #[default]
     Steer,
@@ -218,7 +218,11 @@ pub(super) fn lifted(
         ..*cx
     };
     let emptied_by = filter(profile, facts, &lifted, buf, set)?;
+    if !buf.is_empty() {
+        return Some(steered(None, index, facts, pool, set.candidates, buf));
+    }
     Some(single_emptied(
+        profile,
         index,
         facts,
         pool,
@@ -567,21 +571,30 @@ fn mask_doubts(candidates: &[Candidate], cx: &Constraints<'_>) -> bool {
     })
 }
 
-/// The rule's pick among the rows its lifted pass kept (`buf.kept`): the
-/// least-vetoed worker, which is the fewest requests in flight, ties drawn
-/// by the decision's seed, the next fewest as alternates. The pick is the
-/// engine's rule and no stage of the profile makes it, so a document cannot
-/// put a scorer where a safety default stands. It pins no session key, and
-/// its trace says the veto the rule lifted for those rows ([`LiftedVeto`], as
-/// [`emptied`] left it in `buf.lifted`): the mark a host counts its steered
-/// picks from, each tier apart.
+/// The rule's pick among the rows its lifted pass kept (`buf.kept`). Past the
+/// overload veto the profile handed chooses, as over any survivors
+/// ([`score_survivors`]). Past the liveness veto, and for a request a
+/// sessions rule pins or places (no profile handed: the rule's picker may
+/// place nobody), the pick is the engine's: the fewest requests in flight, ties drawn by the decision's
+/// seed, the next fewest as alternates. Neither pins a session key. The trace says
+/// the veto the rule lifted for those rows ([`LiftedVeto`], as [`emptied`] left
+/// it in `buf.lifted`): the mark a host counts its steered picks from, each
+/// tier apart.
 pub(super) fn steered(
+    profile: Option<&Profile>,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
     candidates: &[Candidate],
     buf: &mut Buffers,
 ) -> Decision {
+    if let Some(profile) = profile.filter(|_| buf.lifted == LiftedVeto::Overload) {
+        let mut decision = score_survivors(profile, index, facts, pool, candidates, buf, None);
+        if let Decision::Pick(pick) = &mut decision {
+            pick.trace.lifted = LiftedVeto::Overload;
+        }
+        return decision;
+    }
     // Sized and not cleared: the scorer writes every score it is handed.
     buf.size_scores();
     let band = buf.score_by(&LeastRequests, facts, candidates);
@@ -867,7 +880,14 @@ impl<'a> Half<'a> {
     /// ([`steered`]).
     #[inline(always)]
     fn steered(&self, pool: &PoolFacts<'_>, buf: &mut Buffers) -> Decision {
-        steered(self.index, self.facts, pool, self.rows, buf)
+        steered(
+            Some(self.profile),
+            self.index,
+            self.facts,
+            pool,
+            self.rows,
+            buf,
+        )
     }
 
     /// The side's admission limit where it refuses `row` under the side's
@@ -887,10 +907,12 @@ impl<'a> Half<'a> {
 /// The pair's default, where every usable worker of the pool that failed is vetoed:
 /// the steering default of the gateway's own pair selection
 /// (`model_gateway/src/routers/common/placement.rs:1084-1172`, at main `b8c15d40a`,
-/// as every line cited here). Each usable prefill stands with its usable partner of
-/// fewest requests, and the least pair is taken: the prefill's load first, then its
-/// partner's; equal pairs drawn by the prefill side's seed, equal partners by the
-/// decode side's. Asked where the prefill side's own run shed ([`Engine::decide_pair`]),
+/// as every line cited here). Past the overload veto the prefill profile picks among
+/// the usable prefills with a usable partner, those with a slot first, and the decode
+/// profile among that prefill's partners. Past the liveness veto each usable prefill
+/// stands with its usable partner of fewest requests, and the least pair is taken: the
+/// prefill's load first, then its partner's; equal pairs drawn by the prefill side's
+/// seed, equal partners by the decode side's. Asked where the prefill side's own run shed ([`Engine::decide_pair`]),
 /// with the prefill classes that have an open partner in `scratch.classes`. Two steps,
 /// and a side's shadow asks its own alone ([`Engine::shadow_side`]): the prefill
 /// ([`paired_prefill`], which says when `None` leaves the caller's refusal standing),
@@ -905,6 +927,7 @@ impl<'a> Half<'a> {
 ///   tried worker again, as the gateway's does.
 /// - The admission limit, where the prefill profile lists it, has the last word on the prefill
 ///   taken (`:1148-1153`): at it, a shed under its stage, its trace naming no lifted veto.
+///   Past the overload veto that prefill is at its limit only where every one it may take is.
 /// - The trace is the prefill's: it says the veto lifted and counts the prefills its
 ///   pass kept.
 pub(super) fn paired(
@@ -970,8 +993,10 @@ pub(super) fn paired_prefill<const SHADOW: bool>(
         prefill.usable(lifted, steers, &mut scratch.single);
         decode.usable(lifted, steers, &mut scratch.decode);
         // Each usable prefill with the fewest requests among its usable
-        // partners. The prefills of the least pair stay. A pair's rows hold
-        // their own counts: they are read off the rows.
+        // partners. A pair's rows hold their own counts: they are read off
+        // the rows. Past the overload veto every prefill with a usable
+        // partner stays for the profile; past the liveness veto the
+        // prefills of the least pair stay.
         let (prefills, decodes) = (&mut scratch.single, &scratch.decode.kept);
         let loads = |at: u32| {
             let row = prefill.at(at);
@@ -981,11 +1006,19 @@ pub(super) fn paired_prefill<const SHADOW: bool>(
             let fewest = partners.map(|partner| partner.in_flight).min()?;
             Some((row.in_flight, fewest))
         };
-        let Some(least) = prefills.least_kept(loads) else {
-            continue;
-        };
         let usable = prefills.survivors();
-        prefills.retain(|at| loads(at) == Some(least));
+        match prefills.least_kept(loads) {
+            None => continue,
+            Some(_) if lifted == LiftedVeto::Overload => {
+                prefills.retain(|at| loads(at).is_some());
+                // The profile's slot check stands where a prefill passes it.
+                let open = |at: u32| prefill.limit_refusing(prefill.at(at)).is_none();
+                if prefills.any_kept(open) {
+                    prefills.retain(open);
+                }
+            }
+            Some(least) => prefills.retain(|at| loads(at) == Some(least)),
+        }
         let buf = &mut scratch.single;
         let Decision::Pick(mut taken) = prefill.steered(pool, buf) else {
             return None;
@@ -1051,9 +1084,8 @@ pub(super) fn shadow_prefill(
     paired_prefill::<true>(sides, table, words, pool, &mut *back.scratch)
 }
 
-/// The second step of the pair's default ([`paired`]): the decode, which is
-/// the usable partner that holds the fewest requests of the prefill of
-/// class `class`. `buf.kept` holds the side's rows that stand in the pass
+/// The second step of the pair's default ([`paired`]): the decode, picked
+/// among the usable partners of the prefill of class `class`. `buf.kept` holds the side's rows that stand in the pass
 /// that paired ([`Half::usable`]). The pick is the rule's ([`steered`]):
 /// its targets name decodes, and the caller pairs them with the prefill.
 ///

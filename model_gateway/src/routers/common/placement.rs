@@ -432,11 +432,10 @@ pub(crate) enum PlacementFailure {
     /// the fleet's state, judged from no pool. Carries the refusal
     /// ([`decision_failed`]).
     DecisionFailed(Response),
-    /// Grand Central refused the request by a typed word of its own
-    /// ([`EngineRefusal`]): a limit of the policy spec in force, a full
-    /// hold of it or its closed step. The spec's verdict, judged from no
-    /// pool. Carries the answer ([`refusal_answer`]). So is a request that
-    /// names a profile its binding cannot take ([`unknown_profile`]).
+    /// Grand Central refused the request by a typed word of its own ([`EngineRefusal`]): a limit of
+    /// the policy spec in force, a full hold of it or its closed step. The spec's verdict, judged
+    /// from no pool. Carries the answer ([`refusal_answer`]). So is a request that names a profile
+    /// its binding cannot take ([`unknown_profile`]).
     Refused(Response),
     /// Candidates exist and are not shed whole for overload, and Grand
     /// Central shed the request under this name, the one its answer
@@ -626,17 +625,16 @@ fn report_unplaced(model_id: &str, unplaced: &Unplaced, placed_none: &'static st
     }
 }
 
-/// Why a single placement placed nobody, in the two words a route answers
-/// by. A classic pass says nothing ([`Self::UNSAID`]). Under Grand Central
-/// it is the engine's answer ([`Unplaced`]), read once where the engine is
-/// asked ([`Self::of`]). It holds no more of that answer than a route
-/// answers by, so the fronts' answer keeps the size it had with no miss in
-/// it. The engine's own line keeps the whole answer ([`report_unplaced`]).
+/// Why a single placement placed nobody, in the words a route answers by. A classic pass says
+/// nothing ([`Self::UNSAID`]). Under Grand Central it is the engine's answer ([`Unplaced`]), read
+/// once where the engine is asked ([`Self::of`]). It holds no more of that answer than a route
+/// answers by, so the fronts' answer keeps the size it had with no miss in it. The engine's own
+/// line keeps the whole answer ([`report_unplaced`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SingleMiss {
-    /// Grand Central shed the request under this name. The one judge reads
-    /// the pool's state, and where that reads unavailable the name is for
-    /// the refusal line of that answer ([`PlacementFailure::ShedUnder`]).
+    /// Grand Central shed the request under this name. The one judge reads the pool's state, and
+    /// where that reads unavailable the name is for the refusal line of that answer
+    /// ([`PlacementFailure::ShedUnder`]).
     Shed(&'static str),
     /// A miss that names no such word.
     Unnamed(Unnamed),
@@ -645,9 +643,8 @@ pub(crate) enum SingleMiss {
 /// A single placement's miss that names no word of the engine's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unnamed {
-    /// Nothing is said, and the pool's state answers as it always did: a
-    /// classic pass, and an engine that queued the request or had no worker
-    /// to send it to.
+    /// Nothing is said, and the pool's state answers as it always did: a classic
+    /// pass, and an engine that queued the request or had no worker to send it to.
     Unsaid,
     /// The policy spec in force binds no single-request plan for the model
     /// ([`Declined::Unbound`]).
@@ -657,6 +654,8 @@ pub(crate) enum Unnamed {
     Profile,
     /// Grand Central refused the decision ([`Unplaced::Refused`]).
     Refused,
+    /// Grand Central shed the request as saturated ([`ShedReason::Saturated`]).
+    Saturated,
     /// Grand Central refused the request by a typed word of its own
     /// ([`Unplaced::refusal`]), which the miss keeps whole: a limit of the
     /// policy spec in force, a full hold or a closed step, with its retry
@@ -669,10 +668,9 @@ impl SingleMiss {
     /// The miss of a classic pass, which says nothing.
     pub(crate) const UNSAID: Self = Self::Unnamed(Unnamed::Unsaid);
 
-    /// What a route answers by, of the engine's answer for a request it
-    /// placed nowhere. The engine's typed word is read first: the gateway
-    /// reads no name for what that word says. A request an admission holds
-    /// says nothing here: a route that waits reads its hold ahead of the
+    /// What a route answers by, of the engine's answer for a request it placed nowhere. The
+    /// engine's typed word is read first: the gateway reads no name for what that word says. A
+    /// request an admission holds says nothing here: a route that waits reads its hold ahead of the
     /// miss ([`turn`]).
     fn of(unplaced: &Unplaced) -> Self {
         if let Some(refusal) = unplaced.refusal() {
@@ -680,9 +678,12 @@ impl SingleMiss {
         }
         match *unplaced {
             Unplaced::Refused(_) => Self::Unnamed(Unnamed::Refused),
-            Unplaced::Shed { emptied_by, .. } => match unplaced.declined() {
+            Unplaced::Shed {
+                emptied_by, reason, ..
+            } => match unplaced.declined() {
                 Some(Declined::Unbound) => Self::Unnamed(Unnamed::Unbound),
                 Some(Declined::Profile) => Self::Unnamed(Unnamed::Profile),
+                _ if reason == ShedReason::Saturated => Self::Unnamed(Unnamed::Saturated),
                 _ => Self::Shed(emptied_by),
             },
             _ => Self::UNSAID,
@@ -1978,20 +1979,17 @@ pub(crate) fn single_failure(
     )
 }
 
-/// Judge a single placement that placed nobody: what it said of that
-/// ([`SingleMiss`]), then the candidates it drew from. Every single route
-/// answers a miss by this one function, in this order. The pair router's
-/// token count asks it only of a miss that says something. A pool nobody
-/// is in keeps its answer, whatever the engine says: a classic pass answers
-/// a model nobody serves the same. Then Grand Central's own verdict, judged
-/// from no pool: no plan bound ([`no_plan_bound`]), a named profile the
-/// binding cannot take ([`unknown_profile`]), a decision it refused
-/// ([`decision_failed`]), or a refusal of the policy spec by the engine's
-/// typed word ([`refusal_answer`]). Then the pool's state ([`failure_from`]),
-/// and where that is neither empty nor a shed, the word the engine shed
-/// the request under ([`PlacementFailure::ShedUnder`]). A miss that says
-/// nothing answers what [`failure_from`] answers. `shedding` is
-/// `--worker-overload-shed`.
+/// Judge a single placement that placed nobody: what it said of that ([`SingleMiss`]), then the
+/// candidates it drew from. Every single route answers a miss by this one function, in this order.
+/// The pair router's token count asks it only of a miss that says something. A pool nobody is in
+/// keeps its answer, whatever the engine says: a classic pass answers a model nobody serves the
+/// same. Then Grand Central's own verdict, judged from no pool: no plan bound ([`no_plan_bound`]),
+/// a named profile the binding cannot take ([`unknown_profile`]), a decision it refused
+/// ([`decision_failed`]), or a refusal of the policy spec by the engine's typed word
+/// ([`refusal_answer`]). Then the pool's state ([`failure_from`]), and where that is neither empty
+/// nor a shed, the word the engine shed the request under ([`PlacementFailure::ShedUnder`]), or,
+/// shed as saturated, the 503 of a pool all overloaded, whatever the workers' flags. A miss that
+/// says nothing answers what [`failure_from`] answers. `shedding` is `--worker-overload-shed`.
 pub(crate) fn miss_failure(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
@@ -2003,11 +2001,10 @@ pub(crate) fn miss_failure(
     }
     match miss {
         SingleMiss::Unnamed(Unnamed::Unbound) => {
-            let refusal = no_plan_bound(model_id, "single-request");
-            return PlacementFailure::NoPlanBound(refusal);
+            return PlacementFailure::NoPlanBound(no_plan_bound(model_id, "single-request"));
         }
         SingleMiss::Unnamed(Unnamed::Profile) => {
-            return PlacementFailure::Refused(unknown_profile());
+            return PlacementFailure::Refused(unknown_profile())
         }
         SingleMiss::Unnamed(Unnamed::Refused) => {
             return PlacementFailure::DecisionFailed(decision_failed(model_id));
@@ -2019,11 +2016,14 @@ pub(crate) fn miss_failure(
                 return PlacementFailure::Refused(answer);
             }
         }
-        SingleMiss::Unnamed(Unnamed::Unsaid) | SingleMiss::Shed(_) => {}
+        SingleMiss::Unnamed(Unnamed::Unsaid | Unnamed::Saturated) | SingleMiss::Shed(_) => {}
     }
     match (failure_from(candidates, model_id, shedding), miss) {
         (PlacementFailure::Unavailable, SingleMiss::Shed(name)) => {
             PlacementFailure::ShedUnder(name)
+        }
+        (PlacementFailure::Unavailable, SingleMiss::Unnamed(Unnamed::Saturated)) => {
+            PlacementFailure::AllOverloaded(overload::refuse_all_overloaded(model_id))
         }
         (verdict, _) => verdict,
     }

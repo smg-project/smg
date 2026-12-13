@@ -88,12 +88,18 @@ pub fn shed_if_all_overloaded(
     if !shedding || !all_overloaded(candidates) {
         return None;
     }
-    Some(shed(
+    Some(refuse_all_overloaded(model_id))
+}
+
+/// The 503 for a pool whose every worker is overloaded, by the workers'
+/// own flags or by the policy's load limits.
+pub(crate) fn refuse_all_overloaded(model_id: &str) -> Response {
+    shed(
         BRANCH_ALL_OVERLOADED_SHED,
         STAGE_SELECTION,
         "none",
         format!("All workers for model '{model_id}' are overloaded"),
-    ))
+    )
 }
 
 /// Whether every otherwise-routable worker in a non-empty pool is vetoed, by

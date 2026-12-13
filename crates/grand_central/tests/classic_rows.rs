@@ -102,6 +102,8 @@
 //! worker for every request. The bucket module holds a row on which a
 //! worker serves its model again behind a registration it missed to the
 //! outcome its entry gives: the worker is listed at once here.
+//! The rows [`OVERLOAD_APART`] names are decided apart over a pool whose
+//! every usable worker is over its thresholds: the profile picks there.
 //! The overload module replays a row of several ranks a second time with
 //! one worker object for each rank, where the load monitor judges each
 //! object by its own rank's figures, and holds the rows that answer apart
@@ -185,6 +187,42 @@ struct OwedSheet {
 
 /// The owed sheets: none.
 const OWED_SHEETS: &[OwedSheet] = &[];
+
+/// The rows decided apart from the gateway where every usable worker is
+/// over its overload thresholds. The gateway takes the fewest in flight
+/// there under every policy. Here the profile's own scorers and picker
+/// choose among those workers, so a row of another policy picks apart.
+const OVERLOAD_APART: &[&str] = &[
+    "bucket-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
+    "consistent-hashing-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
+    "consistent-hashing-equal-loads-over-on-every-worker-are-drawn",
+    "passthrough-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
+    "random-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
+    "round-robin-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
+    "round-robin-a-tried-worker-is-taken-again-when-it-holds-the-fewest",
+    "round-robin-equal-loads-over-on-every-worker-are-drawn",
+    "named-both-every-decode-over-goes-by-load",
+    "named-both-every-prefill-over-pairs-by-load",
+    "named-decode-every-decode-over-goes-by-load",
+    "pair-every-decode-over-takes-the-least-loaded-partner",
+    "pair-every-prefill-over-pairs-by-load",
+    "pair-one-prefill-over-and-one-stalled",
+    "pair-the-default-reads-no-room",
+    "pair-the-default-weighs-the-partners-load-between-tied-prefills",
+];
+
+/// A row's differences, less those [`OVERLOAD_APART`] holds: a row it
+/// names keeps its refusals alone. A drawn pick may still match the
+/// recorded one, so such a row may replay as recorded too.
+fn apart_by_overload(name: &str, found: Vec<String>) -> Vec<String> {
+    if !OVERLOAD_APART.contains(&name) {
+        return found;
+    }
+    found
+        .into_iter()
+        .filter(|why| why.starts_with("refused here"))
+        .collect()
+}
 
 /// The owed sheet of a policy, when one is owed.
 fn owed_sheet(policy: &str) -> Option<&'static OwedSheet> {
@@ -277,8 +315,11 @@ fn replay_rows<R: Recorded>(text: &str, source: &str) -> (usize, Vec<String>) {
     let defects = sheet
         .rows
         .iter()
-        .filter_map(|row| {
-            verdict(row.outcome(), &row.replay())
+        .flat_map(|row| {
+            let found = verdict(row.outcome(), &row.replay()).into_iter().collect();
+            let found = apart_by_overload(row.name(), found);
+            found
+                .into_iter()
                 .map(|why| format!("{source}: {}: {why}", row.name()))
         })
         .collect();

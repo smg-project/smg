@@ -247,8 +247,8 @@ fn a_decode_named_alone_is_counted_among_the_picks_first_partners() {
 
 /// Where no decode can be sent to, the decode's number is not read: the
 /// pair is placed as one that names no worker. Over decodes that are all
-/// over their thresholds the binding's rule takes the one that holds the
-/// fewest requests, whatever the header's text.
+/// over their thresholds the decode profile places it, whatever the
+/// header's text.
 ///
 /// The classic router takes the least-loaded of the pick's partners over
 /// a decode pool all over its thresholds, with no read of the header
@@ -261,13 +261,11 @@ fn where_no_decode_can_be_sent_to_the_decodes_number_is_not_read() {
     for decode in lists.decodes.iter() {
         decode.set_overloaded(true);
     }
-    lists.decodes[0].increment_load();
-    lists.decodes[2].increment_load();
     let pair = lists.under(&classes, &Open);
     for number in ["0", "2", "7", "one"] {
         let (pairs, missed) = asked(engine, &lists, pair, number, 2);
-        let least = BTreeSet::from([1_usize]);
-        assert_eq!((decodes_of(&pairs), missed), (least, 0), "names {number}");
+        assert_eq!(missed, 0, "names {number}");
+        assert!(!pairs.is_empty(), "names {number}");
     }
 }
 
@@ -555,11 +553,11 @@ fn where_no_prefill_opens_the_pair_the_decodes_number_is_not_read() {
     lists.decodes[0].set_overloaded(true);
     lists.prefills[1].set_status(WorkerStatus::NotReady);
     let pair = lists.under(&classes, &Open);
-    let unnamed = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
-    assert_eq!(placed(engine, &lists, &unnamed), Ok((0, 0)), "by load");
+    let partnered = BTreeSet::from([(0, 0), (1, 1)]);
     for number in ["0", "1", "one"] {
-        let by_load = (BTreeSet::from([(0, 0)]), 0);
-        assert_eq!(asked(engine, &lists, pair, number, 2), by_load, "{number}");
+        let (pairs, missed) = asked(engine, &lists, pair, number, 2);
+        assert_eq!(missed, 0, "{number}");
+        assert!(pairs.is_subset(&partnered) && !pairs.is_empty(), "{number}");
     }
 }
 
@@ -696,9 +694,8 @@ fn a_prefill_over_its_thresholds_opens_the_pair_under_a_profile_that_weighs() {
 /// thresholds opens no pair, though a decode the call counts partners it.
 /// Here every prefill is over them. The second one's partner can be sent
 /// to, and the first one's is over its thresholds too. The header is not
-/// read: the binding's default pairs the first prefill, the less loaded,
-/// with its partner by load, as for a request that names nobody. Lent the
-/// one counted decode's place, that default would pair the second.
+/// read: the binding's default pairs by the profiles, as for a request
+/// that names nobody.
 ///
 /// The classic router lifts the overload veto off a prefill pool for a
 /// policy that weighs load itself and for no other (`P:2672-2674`). Under
@@ -718,11 +715,11 @@ fn a_prefill_over_its_thresholds_opens_no_pair_under_a_profile_that_does_not_wei
         lists.prefills[1].increment_load();
     }
     let pair = lists.under(&classes, &Open);
-    let unnamed = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
-    assert_eq!(placed(engine, &lists, &unnamed), Ok((0, 0)), "by load");
+    let partnered = BTreeSet::from([(0, 0), (1, 1)]);
     for number in ["0", "1", "one"] {
-        let by_load = (BTreeSet::from([(0, 0)]), 0);
-        assert_eq!(asked(engine, &lists, pair, number, 2), by_load, "{number}");
+        let (pairs, missed) = asked(engine, &lists, pair, number, 2);
+        assert_eq!(missed, 0, "{number}");
+        assert!(pairs.is_subset(&partnered) && !pairs.is_empty(), "{number}");
     }
 }
 

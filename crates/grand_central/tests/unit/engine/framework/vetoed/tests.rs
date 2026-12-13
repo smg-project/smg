@@ -5,8 +5,8 @@ use std::sync::{
 
 use crate::{
     document::spec::{
-        AppliedSpec, Assignment, Needs, OverloadSpec, PolicySpec, PrefixAffinityParams, Recovery,
-        RulePlaced,
+        AppliedSpec, Assignment, Needs, OverloadSpec, PickSpec, PolicySpec, PrefixAffinityParams,
+        Recovery, RulePlaced,
     },
     engine::{
         decision::{Decision, LiftedVeto, ShedReason, Survivors, Targets},
@@ -31,6 +31,7 @@ use crate::{
         lifecycle::Lifecycle,
         pickers::Best,
         registry::StageRegistry,
+        scorers::LeastRequests,
     },
     tracking::lease::{Lease, Side},
 };
@@ -75,11 +76,35 @@ fn engine_of(preset: &str, shed: bool) -> Engine {
     spec.validate().expect("the preset builds")
 }
 
-/// The round robin preset with its one profile's hard filters replaced.
+/// The round robin preset scored by the requests in flight and picked by
+/// `best`: a pool over on every worker goes to the fewest of them.
+fn by_load(shed: bool) -> Engine {
+    let mut spec = PolicySpec::preset("round_robin").expect("the preset's form");
+    for profile in spec.profiles.values_mut() {
+        profile.score = vec!["least-requests".into()];
+        profile.pick = PickSpec::Name("best".into());
+    }
+    if shed {
+        spec.bindings
+            .first_mut()
+            .expect("the preset's binding")
+            .overload = Some(OverloadSpec {
+            shed_when_all_vetoed: true,
+            ..OverloadSpec::default()
+        });
+    }
+    spec.validate().expect("the document builds")
+}
+
+/// The round robin preset with its one profile's hard filters replaced,
+/// scored by the requests in flight and picked by `best`, so a pool over
+/// on every worker goes to the fewest of them.
 fn engine_filtering(filters: &[&str], shed: bool) -> Engine {
     let mut spec = PolicySpec::preset("round_robin").expect("the preset's form");
     for profile in spec.profiles.values_mut() {
         profile.filter = filters.iter().map(|&name| name.into()).collect();
+        profile.score = vec!["least-requests".into()];
+        profile.pick = PickSpec::Name("best".into());
     }
     if shed {
         spec.bindings
@@ -300,13 +325,14 @@ fn pair_engine_shadowed(
     let side = |name: &str, filters, holds: Option<Holds>| Profile {
         name: name.into(),
         filters,
-        scorers: holds
-            .map(|holds| WeightedScorer {
-                scorer: Box::new(holds),
-                weight: 1.0,
-            })
-            .into_iter()
-            .collect(),
+        // With no stand-in, the fewest requests in flight.
+        scorers: vec![WeightedScorer {
+            scorer: holds.map_or_else(
+                || Box::new(LeastRequests) as Box<dyn Scorer>,
+                |holds| Box::new(holds),
+            ),
+            weight: 1.0,
+        }],
         picker: Box::new(Best),
     };
     let mut engine = Engine::new(

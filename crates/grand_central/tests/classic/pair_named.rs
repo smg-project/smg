@@ -401,7 +401,7 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
         .iter()
         .flat_map(|row| {
             let name = &row.name;
-            replay(row)
+            crate::apart_by_overload(name, replay(row))
                 .into_iter()
                 .map(move |why| format!("{source}: {name}: {why}"))
         })

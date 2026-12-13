@@ -99,19 +99,18 @@ fn a_pairs_first_decision_answers_for_a_decode_pool_over_alone() {
     }
 }
 
-/// A prefill pool refused on every worker goes to the pair of the least
-/// load: the prefill's requests first, then its partner's. Pairs the
+/// A prefill pool refused on every worker goes to the pair its two
+/// profiles pick: here each scores the requests in flight, so the prefill
+/// that holds the fewest, then its partner that holds the fewest. Pairs the
 /// overload veto alone refuses come first: a doubted prefill that holds
 /// fewer is passed by. A binding that sheds takes no worker over its
 /// thresholds: the doubted prefill takes the request, and a pool over on
-/// every worker is shed as saturated. The gateway's own default pairs so
-/// (`model_gateway/src/routers/common/placement.rs:1093-1147`, asked at
-/// `:1395-1413`).
+/// every worker is shed as saturated.
 #[test]
-fn a_refused_prefill_pool_goes_to_the_pair_of_the_least_load() {
+fn a_refused_prefill_pool_goes_to_the_pair_its_profiles_pick() {
     let prefills = [
         classed(over(0, 2), 1),
-        classed(over(1, 1), 2),
+        classed(over(1, 3), 2),
         classed(over(2, 1), 3),
         classed(doubted(3, 0), 3),
     ];
@@ -134,7 +133,7 @@ fn a_refused_prefill_pool_goes_to_the_pair_of_the_least_load() {
 
 /// A free prefill no decode pairs with is no prefill of the pool the
 /// default judges: beside it, the prefills that have a partner, all over
-/// their thresholds, pair by load. The gateway's index lists the
+/// their thresholds, pair by their profiles. The gateway's index lists the
 /// prefills with a compatible decode, and its default is judged over
 /// them (`model_gateway/src/routers/common/pair_index.rs:99-103`,
 /// `placement.rs:1395-1404` beside it).
@@ -260,13 +259,16 @@ fn the_admission_limit_has_the_last_word_on_a_pairs_default() {
     let busy = [classed(over(0, 0), 1)];
     let prefills = [classed(free(0, 4), 1), room(over(1, 0))];
     assert_eq!(sided(&decide_pair(&engine, &prefills, &busy)), full);
-    // Two prefills over their thresholds: the less loaded is taken, at
-    // its limit and then with a slot.
+    // Two prefills over their thresholds: one at its limit is passed by
+    // for one with a slot, and with both at it the limit refuses.
     let busier = room(over(1, 5));
     let limited = decide_pair(&engine, &[classed(over(0, 4), 1), busier], &decodes);
-    assert_eq!(sided(&limited), full);
+    assert_eq!(pair_of(&limited), (1, 0));
+    let both_full = [classed(over(0, 4), 1), classed(over(1, 5), 1)];
+    let refused = decide_pair(&engine, &both_full, &decodes);
+    assert_eq!(sided(&refused), full);
     // That refusal names no lifted veto: no request was steered.
-    assert_eq!(limited.trace().lifted, LiftedVeto::None);
+    assert_eq!(refused.trace().lifted, LiftedVeto::None);
     let paired = decide_pair(&engine, &[room(over(0, 4)), busier], &decodes);
     assert_eq!(pair_of(&paired), (0, 0));
     // The limit is set aside on the prefill side alone. A decode whose
@@ -650,7 +652,7 @@ fn a_pairs_default_asks_no_soft_filter() {
 /// is made under the prefill profile and carries the request's seed.
 #[test]
 fn a_pairs_default_steers_each_side_by_its_own_facts() {
-    let (engine, alone) = (pair_engine(false), engine_of("round_robin", false));
+    let (engine, alone) = (pair_engine(false), by_load(false));
     let prefills = [classed(over(0, 2), 1), classed(over(1, 2), 1)];
     let decodes = [classed(over(0, 3), 1), classed(over(1, 3), 1)];
     let first = |seed: u64, pool: &[Candidate]| order(&decide(&alone, &facts(seed), pool))[0];
@@ -1038,4 +1040,22 @@ fn a_held_prefills_partners_over_their_limits_are_saturated() {
         shed_of(&asked(&busy)),
         (ShedReason::NoEndpoints, "has-capacity")
     );
+}
+
+/// Past the overload veto the prefill profile's own scores choose the
+/// prefill: its scorer favours prefill 1, which holds the most requests,
+/// where the fewest in flight would take prefill 0.
+#[test]
+fn an_overloaded_pair_uses_both_profiles() {
+    let holds = Holds {
+        holder: 1,
+        reads: false,
+        weighs: false,
+    };
+    let engine = pair_engine_holding(false, [vetoes(), vetoes()], [Some(holds), None]);
+    let prefills = [classed(over(0, 0), 1), classed(over(1, 5), 1)];
+    let decodes = [classed(free(0, 4), 1), classed(free(1, 1), 1)];
+    let decision = decide_pair(&engine, &prefills, &decodes);
+    assert_eq!(pair_of(&decision), (1, 1));
+    assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
 }

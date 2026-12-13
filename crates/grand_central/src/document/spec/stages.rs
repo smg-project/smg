@@ -841,6 +841,7 @@ impl From<FilterStage> for FilterSpec {
 #[non_exhaustive]
 pub enum FilterStage {
     HasRoom(HasRoomParams),
+    HasCapacity(HasCapacityParams),
 }
 
 impl FilterStage {
@@ -848,8 +849,36 @@ impl FilterStage {
     pub fn name(&self) -> &'static str {
         match self {
             Self::HasRoom(_) => HasRoomRule::NAME,
+            Self::HasCapacity(_) => HAS_CAPACITY,
         }
     }
+
+    /// Whether the stage is `has-capacity` and says that a pool its limits
+    /// close on every worker is refused: `None` where it says nothing.
+    pub(crate) fn refuses_when_all_overloaded(&self) -> Option<bool> {
+        match self {
+            Self::HasCapacity(p) => p.refuse_when_all_overloaded,
+            Self::HasRoom(_) => None,
+        }
+    }
+}
+
+/// The name of the filter that keeps a worker under its role limits.
+const HAS_CAPACITY: &str = "has-capacity";
+
+/// `has-capacity` with what its profile does where the filter refuses
+/// every worker it may take on overload. Written bare, the profile's own
+/// scorers and picker choose among those workers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct HasCapacityParams {
+    /// Return HTTP 503 when the load limits of their role close every
+    /// worker the profile may take. Left out or false, the profile's own
+    /// scorers and picker choose among them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub refuse_when_all_overloaded: Option<bool>,
 }
 
 /// `has-room` by a rule: a worker has room where what it holds is at most
@@ -1089,6 +1118,7 @@ impl Serialize for FilterSpec {
                 let mut map = serializer.serialize_map(Some(1))?;
                 match stage {
                     FilterStage::HasRoom(p) => map.serialize_entry(stage.name(), p)?,
+                    FilterStage::HasCapacity(p) => map.serialize_entry(stage.name(), p)?,
                 }
                 map.end()
             }
@@ -1345,6 +1375,8 @@ impl<'de> Deserialize<'de> for FilterSpec {
                 let entry = if name == HasRoomRule::NAME {
                     let RoomRule(rule) = map.next_value()?;
                     FilterSpec::Params(FilterStage::HasRoom(rule))
+                } else if name == HAS_CAPACITY {
+                    FilterSpec::Params(FilterStage::HasCapacity(map.next_value()?))
                 } else {
                     let Written(written) = map.next_value()?;
                     FilterSpec::Added { name, written }

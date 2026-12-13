@@ -238,8 +238,7 @@ fn a_place_stated_twice_stops_a_debug_build() {
 }
 
 /// A pool whose every worker is over its thresholds is steered among the
-/// places: the fewest requests in flight of the workers kept, whatever the
-/// workers left out hold.
+/// places: the profile picks among the workers kept alone.
 #[test]
 fn a_pool_over_its_thresholds_is_steered_among_the_places() {
     let engine = stock("round_robin", false);
@@ -253,7 +252,9 @@ fn a_pool_over_its_thresholds_is_steered_among_the_places() {
     for seed in 1..=8 {
         let (cx, mut scratch) = (stating(&[1, 4, 6]), Scratch::new());
         let decision = engine.decide(&facts(seed), &of(&rows), &rows, &cx, &mut scratch);
-        assert_eq!(named(&decision), [4, 6, 1], "seed {seed}");
+        let mut kept = named(&decision);
+        kept.sort_unstable();
+        assert_eq!(kept, [1, 4, 6], "seed {seed}");
         let pick = decision.pick().expect("a pick");
         assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
     }

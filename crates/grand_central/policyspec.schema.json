@@ -552,6 +552,18 @@
             "has-room"
           ],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "has-capacity": {
+              "$ref": "#/$defs/HasCapacityParams"
+            }
+          },
+          "required": [
+            "has-capacity"
+          ],
+          "additionalProperties": false
         }
       ]
     },
@@ -631,6 +643,17 @@
           "pattern": "^signal\\.[a-z][a-z0-9_]{0,62}$"
         }
       ]
+    },
+    "HasCapacityParams": {
+      "description": "`has-capacity` with what its profile does where the filter refuses\nevery worker it may take on overload. Written bare, the profile's own\nscorers and picker choose among those workers.",
+      "type": "object",
+      "properties": {
+        "refuse_when_all_overloaded": {
+          "description": "Return HTTP 503 when the load limits of their role close every\nworker the profile may take. Left out or false, the profile's own\nscorers and picker choose among them.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
     },
     "ScoreSpec": {
       "description": "A scorer: its bare name (a stock scorer at its defaults, or a scorer the host adds at weight one), a stock scorer mapped to its weight and parameters, or the name of a scorer the host adds mapped to its weight and parameters. The stock scorers a document names bare: least-load, least-requests, fewest-sessions, session-affinity, prefix-affinity, kv-pressure, warmup-slice, bucket, consistent-hash.",

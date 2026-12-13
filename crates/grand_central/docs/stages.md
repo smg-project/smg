@@ -22,7 +22,17 @@ A *soft* filter steps aside when it would drop the last ones.
 <!-- filters: end -->
 
 No filter takes a parameter under its bare name.
-`has-room` alone can be written with a rule.
+`has-room` can be written with a rule.
+`has-capacity` can be written as `{has-capacity: {refuse_when_all_overloaded: true}}`.
+
+### When every worker is overloaded
+
+- Where `has-capacity` or `not-overloaded` refuses every usable worker on overload alone, the profile's own scorers and picker choose among those workers.
+- With `refuse_when_all_overloaded: true` on `has-capacity`, the request is refused instead: 503 `worker_overload_protection_shed`, with `Retry-After`.
+- The binding's older `overload.shed_when_all_vetoed: true` refuses the same way.
+  The profiles of one binding, and that block, must not say different words.
+- A request a sessions rule pins or places goes to the worker with the fewest requests in flight there, and the pick pins no key.
+- A profile that lists neither filter does no overload steering or refusal.
 
 ### `not-overloaded`
 
@@ -51,7 +61,7 @@ No filter takes a parameter under its bare name.
 - On a pair's prefill side, a shed under `has-capacity` says a wait for room.
   Where the side's own run sheds, a picker's decline aside, it is named for a prefill with an open partner that stands but for its limit.
 
-- It is named too where the pair's default takes a prefill at its limit, under a profile that lists it as a hard filter.
+- It is named too where every prefill the pair's default may take is at its limit, under a profile that lists it as a hard filter.
 
 - Behind the pair's default and its question of saturation, where no prefill at the request's places stands but for the limit, the side's stage is read with it set aside.
 

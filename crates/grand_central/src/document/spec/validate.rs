@@ -14,7 +14,7 @@ use std::{
 
 use self::{
     admission::{check_admissions, check_admissions_alike, check_binding_admission, Host},
-    overload::check_overload_filters,
+    overload::{check_overload_filters, sheds_all_overloaded},
     profile::{accounting_of, check_own_rings, check_profile},
 };
 use super::{
@@ -2999,11 +2999,7 @@ impl PolicySpec {
             let matched = (&mut asked, &mut held);
             let built = check_binding(binding, &cx, &mut needs, matched, &mut deferred)?;
             if let Some(built) = built {
-                if binding
-                    .overload
-                    .as_ref()
-                    .is_some_and(|overload| overload.shed_when_all_vetoed)
-                {
+                if sheds_all_overloaded(binding, &self.profiles)? {
                     sheds.push(bindings.len());
                 }
                 if binding.profile_override == Override::Allowed {

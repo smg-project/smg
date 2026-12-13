@@ -18,7 +18,7 @@ use smg_grand_central::{
 
 use super::{
     hold::limited_spec,
-    tests::{engine_on, one_pair, pairs_of, pd_registry, MODEL},
+    tests::{engine_on, http_registry, one_pair, pairs_of, pd_registry, MODEL},
     *,
 };
 use crate::{
@@ -754,4 +754,19 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
         "the seconds until the limit has room"
     );
     assert_eq!(counted_as(&policies, "refused"), [2, 1]);
+}
+
+/// The engine's shed as saturated is the overload refusal over a pool in
+/// which no worker flags itself overloaded, with the shed flag off.
+#[test]
+fn an_overload_refusal_does_not_need_a_worker_flag() {
+    let registry = http_registry(&["http://h:1", "http://h:2"]);
+    let pool = candidates(&registry, MODEL, RoutingPool::HttpRegular, None);
+    let saturated = SingleMiss::of(&shed(ShedReason::Saturated, "has-capacity", 1));
+    let refusal = match miss_failure(saturated, pool.as_slice(), MODEL, false) {
+        PlacementFailure::AllOverloaded(refusal) => refusal,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(refusal.headers().contains_key("retry-after"));
 }

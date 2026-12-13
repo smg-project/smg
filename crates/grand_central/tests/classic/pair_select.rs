@@ -570,7 +570,7 @@ fn replay_by(text: &str, source: &str, by_rule: bool) -> (usize, Vec<String>) {
         .iter()
         .flat_map(|row| {
             let name = &row.name;
-            replay(row, by_rule)
+            crate::apart_by_overload(name, replay(row, by_rule))
                 .into_iter()
                 .map(move |why| format!("{source}: {name}: {why}"))
         })
