@@ -1408,7 +1408,7 @@ spells such a worker's structural tags without `optional`, `plus` and `star` (a
 Both SGLang gRPC servicers support inference with adapters loaded at startup:
 
 ```bash
-sglang serve --model-path BASE_MODEL --grpc-mode \
+python -m smg_grpc_servicer.sglang --model-path BASE_MODEL \
     --enable-lora --lora-paths adapter=/weights/adapter
 ```
 
@@ -1499,8 +1499,8 @@ address wants the Rust servicer.
 
 #### Rust request path (`--servicer-impl rust`)
 
-`sglang serve --grpc-mode` (`python -m sglang.launch_server --grpc-mode`)
-hands the process to this package's `serve_grpc`. With `--servicer-impl rust`
+`python -m smg_grpc_servicer.sglang` (and `sglang serve --grpc-mode` on
+SGLang `< 1.0`) hands the process to this package's `serve_grpc`. With `--servicer-impl rust`
 that entry serves the `sglang.grpc.scheduler.SglangScheduler` contract from
 Rust (`smg.servicer.SglangGrpcServer`, which needs the `smg` wheel) instead:
 the scheduler runs headless in a spawned child over the msgpack ZMQ wire
@@ -1515,13 +1515,13 @@ deprecation line). A `SGLANG_PLUGINS` whitelist without
 
 ```bash
 # Rust request path (the default)
-sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000
+python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000
 
 # The deprecated Python servicer, same entrypoint (the launcher logs the deprecation)
-sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000 --servicer-impl python
+python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000 --servicer-impl python
 
 # The environment form, overridden by the flag when both are given
-SMG_SGLANG_SERVICER_IMPL=python sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000
+SMG_SGLANG_SERVICER_IMPL=python python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000
 ```
 
 `python -m sglang.launch_server --help` lists the flag; `sglang serve --help`
@@ -1664,7 +1664,7 @@ on this path; the families above are their counterparts. A listener that
 cannot start is logged, and the servicer runs on.
 
 ```bash
-sglang serve --model-path Qwen/Qwen3-0.6B --grpc-mode --port 30000 --metrics-port 29100
+python -m smg_grpc_servicer.sglang --model-path Qwen/Qwen3-0.6B --port 30000 --metrics-port 29100
 ```
 
 #### Headless over ZMQ (no SGLang change)
@@ -1735,8 +1735,8 @@ decodes them unchanged; a struct change upstream otherwise shows up in
 
 An engine whose tensor-parallel ranks span pods is launched on every pod with
 the same flags, `--nnodes N --dist-init-addr <the leader>:<port>` among them,
-and the pod's own `--node-rank <k>`: the gRPC servicer (`sglang serve
---grpc-mode`) or the headless launcher above on the leader pod (`--node-rank
+and the pod's own `--node-rank <k>`: the gRPC servicer (`python -m
+smg_grpc_servicer.sglang`, or `sglang serve --grpc-mode` on SGLang `< 1.0`) or the headless launcher above on the leader pod (`--node-rank
 0`), the scheduler ranks alone on the worker pods. Every rank joins the
 process group through the TCP store at `--dist-init-addr`, which rank 0 on
 the leader pod hosts, and keeps that connection for its lifetime, so the
@@ -1848,7 +1848,7 @@ smg-grpc-servicer[sglang]  ──optional dep──>  sglang     (lazy import)
 smg-grpc-servicer          ──external runtime──>  tensorrt_llm (the shim beside its LLM API, lazy)
 smg-grpc-servicer          ──depends on────>  smg-grpc-proto  (hard dependency)
 vllm                       ──optional──────>  smg-grpc-servicer (via vllm serve --grpc)
-sglang                     ──optional──────>  smg-grpc-servicer (via --grpc-mode)
+sglang                     ──optional──────>  smg-grpc-servicer (via python -m smg_grpc_servicer.sglang or --grpc-mode on SGLang < 1.0)
 ```
 
 Backend dependencies are isolated via extras or runtime installs to avoid conflicts between vLLM, MLX, TokenSpeed, SGLang, and TensorRT-LLM.

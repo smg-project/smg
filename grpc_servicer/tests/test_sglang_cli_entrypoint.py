@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 import types
+from unittest.mock import Mock
+
+import pytest
 
 
-def test_sglang_cli_main_loads_plugins_parses_args_and_runs_serve_grpc(monkeypatch):
+def _install_stubs(
+    monkeypatch,
+    *,
+    server_args=None,
+    serve_grpc_coro=None,
+    epd_run_server=None,
+    servicer_impl: str = "rust",
+):
     calls: list[tuple] = []
-    sentinel_args = object()
+    sentinel_args = (
+        server_args if server_args is not None else types.SimpleNamespace(enable_metrics=False)
+    )
 
     sglang_pkg = types.ModuleType("sglang")
     srt_pkg = types.ModuleType("sglang.srt")
@@ -16,6 +30,13 @@ def test_sglang_cli_main_loads_plugins_parses_args_and_runs_serve_grpc(monkeypat
     server_args_mod = types.ModuleType("sglang.srt.server_args")
     utils_mod = types.ModuleType("sglang.srt.utils")
     servicer_server_mod = types.ModuleType("smg_grpc_servicer.sglang.server")
+    servicer_rust_mod = types.ModuleType("smg_grpc_servicer.sglang.rust")
+    epd_launcher_mod = types.ModuleType("smg_grpc_servicer.sglang.epd_launcher")
+
+    def fake_kill(pid, *, include_parent):
+        calls.append(("kill", pid, include_parent))
+
+    kill_mock = Mock(side_effect=fake_kill)
 
     def fake_load_plugins():
         calls.append(("load_plugins",))
@@ -24,16 +45,26 @@ def test_sglang_cli_main_loads_plugins_parses_args_and_runs_serve_grpc(monkeypat
         calls.append(("prepare_server_args", list(argv)))
         return sentinel_args
 
-    def fake_kill_process_tree(pid, include_parent=False):
-        calls.append(("kill_process_tree", pid, include_parent))
+    def fake_configure_logger(args):
+        calls.append(("configure_logger", args))
 
-    async def fake_serve_grpc(server_args):
-        calls.append(("serve_grpc", server_args))
+    if serve_grpc_coro is None:
+
+        async def serve_grpc_coro(args):
+            calls.append(("serve_grpc", args))
+
+    if epd_run_server is None:
+
+        def epd_run_server(args):
+            calls.append(("epd_run_server", args))
 
     plugins_mod.load_plugins = fake_load_plugins
     server_args_mod.prepare_server_args = fake_prepare_server_args
-    utils_mod.kill_process_tree = fake_kill_process_tree
-    servicer_server_mod.serve_grpc = fake_serve_grpc
+    utils_mod.configure_logger = fake_configure_logger
+    utils_mod.kill_process_tree = kill_mock
+    servicer_server_mod.serve_grpc = serve_grpc_coro
+    servicer_rust_mod.servicer_impl_source = lambda _args: (servicer_impl, "flag")
+    epd_launcher_mod.run_server = epd_run_server
 
     for name, mod in (
         ("sglang", sglang_pkg),
@@ -42,62 +73,89 @@ def test_sglang_cli_main_loads_plugins_parses_args_and_runs_serve_grpc(monkeypat
         ("sglang.srt.server_args", server_args_mod),
         ("sglang.srt.utils", utils_mod),
         ("smg_grpc_servicer.sglang.server", servicer_server_mod),
+        ("smg_grpc_servicer.sglang.rust", servicer_rust_mod),
+        ("smg_grpc_servicer.sglang.epd_launcher", epd_launcher_mod),
     ):
         monkeypatch.setitem(sys.modules, name, mod)
+
+    return calls, sentinel_args, kill_mock
+
+
+def test_sglang_cli_main_loads_plugins_configures_logger_and_runs_serve_grpc(monkeypatch):
+    monkeypatch.delenv("SMG_SGLANG_EPD", raising=False)
+    calls, sentinel_args, kill_mock = _install_stubs(monkeypatch)
 
     from smg_grpc_servicer.sglang.__main__ import main
 
     main(["--model-path", "test-model", "--port", "50051", "--servicer-impl", "rust"])
 
-    assert calls[0] == ("load_plugins",)
-    assert calls[1] == (
-        "prepare_server_args",
-        ["--model-path", "test-model", "--port", "50051", "--servicer-impl", "rust"],
-    )
-    assert calls[2] == ("serve_grpc", sentinel_args)
-    assert calls[3][0] == "kill_process_tree"
-    assert calls[3][2] is False
+    assert calls[:4] == [
+        ("load_plugins",),
+        (
+            "prepare_server_args",
+            ["--model-path", "test-model", "--port", "50051", "--servicer-impl", "rust"],
+        ),
+        ("configure_logger", sentinel_args),
+        ("serve_grpc", sentinel_args),
+    ]
+    kill_mock.assert_called_once_with(os.getpid(), include_parent=False)
 
 
 def test_sglang_cli_main_cleans_up_process_tree_on_system_exit(monkeypatch):
-    cleaned_up: list[tuple[int, bool]] = []
+    monkeypatch.delenv("SMG_SGLANG_EPD", raising=False)
 
-    sglang_pkg = types.ModuleType("sglang")
-    srt_pkg = types.ModuleType("sglang.srt")
-    plugins_mod = types.ModuleType("sglang.srt.plugins")
-    server_args_mod = types.ModuleType("sglang.srt.server_args")
-    utils_mod = types.ModuleType("sglang.srt.utils")
-    servicer_server_mod = types.ModuleType("smg_grpc_servicer.sglang.server")
-
-    plugins_mod.load_plugins = lambda: None
-    server_args_mod.prepare_server_args = lambda argv: object()
-    utils_mod.kill_process_tree = lambda pid, include_parent=False: cleaned_up.append(
-        (pid, include_parent)
-    )
-
-    async def fake_serve_grpc(_server_args):
+    async def failing_serve_grpc(_server_args):
         raise SystemExit(2)
 
-    servicer_server_mod.serve_grpc = fake_serve_grpc
-
-    for name, mod in (
-        ("sglang", sglang_pkg),
-        ("sglang.srt", srt_pkg),
-        ("sglang.srt.plugins", plugins_mod),
-        ("sglang.srt.server_args", server_args_mod),
-        ("sglang.srt.utils", utils_mod),
-        ("smg_grpc_servicer.sglang.server", servicer_server_mod),
-    ):
-        monkeypatch.setitem(sys.modules, name, mod)
+    _, _, kill_mock = _install_stubs(monkeypatch, serve_grpc_coro=failing_serve_grpc)
 
     from smg_grpc_servicer.sglang.__main__ import main
 
-    try:
+    with pytest.raises(SystemExit) as exc_info:
         main(["--model-path", "test-model"])
-    except SystemExit as exc:
-        assert exc.code == 2
-    else:
-        raise AssertionError("expected SystemExit(2)")
 
-    assert len(cleaned_up) == 1
-    assert cleaned_up[0][1] is False
+    assert exc_info.value.code == 2
+    kill_mock.assert_called_once_with(os.getpid(), include_parent=False)
+
+
+def test_sglang_cli_main_delegates_to_managed_epd_when_enabled(monkeypatch):
+    monkeypatch.setenv("SMG_SGLANG_EPD", "1")
+    calls, sentinel_args, kill_mock = _install_stubs(monkeypatch)
+
+    from smg_grpc_servicer.sglang.__main__ import main
+
+    main(["--model-path", "test-model", "--disaggregation-mode", "prefill"])
+
+    assert ("epd_run_server", sentinel_args) in calls
+    assert not any(call[0] == "serve_grpc" for call in calls)
+    kill_mock.assert_called_once_with(os.getpid(), include_parent=False)
+
+
+def test_sglang_cli_main_rejects_python_servicer_with_enable_metrics(monkeypatch):
+    monkeypatch.delenv("SMG_SGLANG_EPD", raising=False)
+    args = types.SimpleNamespace(enable_metrics=True)
+    calls, _, kill_mock = _install_stubs(
+        monkeypatch, server_args=args, servicer_impl="python"
+    )
+
+    from smg_grpc_servicer.sglang.__main__ import main
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--model-path", "test-model", "--servicer-impl", "python", "--enable-metrics"])
+
+    assert exc_info.value.code == 2
+    assert not any(call[0] == "serve_grpc" for call in calls)
+    kill_mock.assert_called_once_with(os.getpid(), include_parent=False)
+
+
+def test_sglang_cli_help_lists_smg_plugin_flags_when_sglang_installed():
+    pytest.importorskip("sglang")
+    result = subprocess.run(
+        [sys.executable, "-m", "smg_grpc_servicer.sglang", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    for flag in ("--servicer-impl", "--metrics-port", "--metrics-host"):
+        assert flag in result.stdout
