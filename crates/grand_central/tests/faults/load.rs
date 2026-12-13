@@ -1,12 +1,13 @@
 //! A load on the gateways, and what its client saw.
 
 use std::{
+    future::{ready, Future},
     net::SocketAddr,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use openai_protocol::chat::ChatCompletionResponse;
@@ -15,9 +16,10 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     task::{JoinError, JoinSet},
+    time::{self, Instant},
 };
 
-use crate::{bed::PACE, replicas::ROOM};
+use crate::{bed::PACE, net::loopback, replicas::ROOM};
 
 pub(crate) const MODEL: &str = "mock-model";
 
@@ -33,12 +35,12 @@ pub struct Outcome {
     worker: Option<String>,
 }
 
-impl Outcome {
-    fn from_task(result: Result<Self, JoinError>) -> Self {
-        result.unwrap_or_else(|error| Self {
+fn record_join_failure(outcomes: &Mutex<Vec<Outcome>>, result: Result<(), JoinError>) {
+    if let Err(error) = result {
+        outcomes.lock().push(Outcome {
             status: Err(format!("request task failed: {error}")),
             worker: None,
-        })
+        });
     }
 }
 
@@ -54,6 +56,17 @@ pub struct Load {
 
 impl Load {
     pub fn start(gateways: Vec<SocketAddr>, rate: u32) -> Self {
+        Self::drive(gateways, rate, chat)
+    }
+
+    fn drive<F>(
+        gateways: Vec<SocketAddr>,
+        rate: u32,
+        send: impl Fn(SocketAddr) -> F + Send + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<(u16, Option<String>), String>> + Send + 'static,
+    {
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let rate = Arc::new(AtomicU32::new(rate));
@@ -61,29 +74,32 @@ impl Load {
         let (kept, stopped, paced) = (Arc::clone(&outcomes), Arc::clone(&stop), Arc::clone(&rate));
         driver.spawn(async move {
             let mut sends = JoinSet::new();
-            let mut next = tokio::time::Instant::now();
+            let mut next = Instant::now();
             for &gateway in gateways.iter().cycle() {
                 next += Duration::from_secs(1) / paced.load(Ordering::Relaxed);
-                tokio::time::sleep_until(next).await;
+                time::sleep_until(next).await;
                 if stopped.load(Ordering::Relaxed) {
                     break;
                 }
+                let request = send(gateway);
+                let replies = Arc::clone(&kept);
                 sends.spawn(async move {
-                    let answer = tokio::time::timeout(REQUEST_WAIT, chat(gateway))
+                    let answer = time::timeout(REQUEST_WAIT, request)
                         .await
                         .unwrap_or_else(|_| Err(format!("no answer in {REQUEST_WAIT:?}")));
                     let (status, worker) = match answer {
                         Ok((status, worker)) => (Ok(status), worker),
                         Err(error) => (Err(error), None),
                     };
-                    Outcome { status, worker }
+                    // A phase can start before the driver dispatches again.
+                    replies.lock().push(Outcome { status, worker });
                 });
                 while let Some(sent) = sends.try_join_next() {
-                    kept.lock().push(Outcome::from_task(sent));
+                    record_join_failure(&kept, sent);
                 }
             }
             while let Some(sent) = sends.join_next().await {
-                kept.lock().push(Outcome::from_task(sent));
+                record_join_failure(&kept, sent);
             }
         });
         Self {
@@ -113,7 +129,7 @@ impl Load {
                     self.answered()
                 ));
             }
-            tokio::time::sleep(PACE).await;
+            time::sleep(PACE).await;
         }
         Ok(())
     }
@@ -344,12 +360,36 @@ fn only_a_whole_chat_answer_is_a_success() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn each_reply_counts_before_the_next_dispatch_and_only_once() {
+    for (reply, failed) in [
+        (Ok((200, Some("worker".to_owned()))), 0),
+        (Ok((503, None)), 2),
+        (Err("connection closed".to_owned()), 2),
+    ] {
+        let load = Load::drive(vec![loopback()], 1, move |_| ready(reply.clone()));
+        for phase in 1..=2 {
+            time::timeout(Duration::from_millis(1_500), load.until_answered(1))
+                .await
+                .expect("the reply counts before the next dispatch")
+                .expect("one reply");
+            assert_eq!(load.answered(), phase);
+        }
+        let outcomes = load.stop().await;
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes.failed().len(), failed);
+    }
+}
+
 #[tokio::test]
 async fn a_cancelled_request_counts_as_a_failure() {
     let mut sends = JoinSet::new();
     sends.spawn(std::future::pending()).abort();
     let sent = sends.join_next().await.expect("one request");
-    let outcomes = Outcomes(vec![Outcome::from_task(sent)]);
+    let kept = Mutex::default();
+    record_join_failure(&kept, sent);
+    let outcomes = Outcomes(kept.into_inner());
+    assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes.failed().len(), 1);
 }
 
