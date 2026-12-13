@@ -165,6 +165,29 @@ impl ShortPieceKey {
         }
     }
 
+    /// [`Self::at`] with its range tested once ([`Self::len_between`]),
+    /// for the uncased single-stage walks; the other walks keep [`Self::at`]
+    /// (see `NativeEncoder::tokenize_piece_at_folded`). Near the end of the
+    /// text a piece of up to three bytes is read by its bytes, which keeps
+    /// that read free of a loop behind the one range test.
+    #[inline(always)]
+    pub(super) fn at_folded(text: &[u8], start: usize, end: usize) -> Option<Self> {
+        let len = Self::len_between(start, end)?;
+        match Self::window(text, start) {
+            Some(window) => Some(Self::of_window(window, len)),
+            None => {
+                let piece = text.get(start..end)?;
+                let bytes = match *piece {
+                    [a] => u128::from(a),
+                    [a, b] => u128::from(u16::from_le_bytes([a, b])),
+                    [a, b, c] => u128::from(u32::from_le_bytes([a, b, c, 0])),
+                    _ => return Self::of(piece),
+                };
+                Some(Self(bytes | ((len as u128) << LENGTH_SHIFT)))
+            }
+        }
+    }
+
     /// [`Self::at`] by its sixteen-byte read alone: `None` also for a piece
     /// with fewer than sixteen bytes of the text from its start on, which
     /// [`Self::at`] reads on its own. For a probe compiled into a loop, which
@@ -177,6 +200,19 @@ impl ShortPieceKey {
         }
         let window = text.get(start..)?.first_chunk::<16>()?;
         Some(Self::of_window(window, len))
+    }
+
+    /// The length of `start..end` when a key can stand for it, `1..=15`:
+    /// one test for an end before the start, an empty range and one too
+    /// long, since the length of an end before its start wraps past them.
+    fn len_between(start: usize, end: usize) -> Option<usize> {
+        let len = end.wrapping_sub(start);
+        (len.wrapping_sub(1) < SHORT_PIECE_MAX_BYTES).then_some(len)
+    }
+
+    /// The sixteen bytes of `text` from `start` on, when there are as many.
+    fn window(text: &[u8], start: usize) -> Option<&[u8; 16]> {
+        text.get(start..)?.first_chunk::<16>()
     }
 
     /// The key of the piece of `len` bytes, `1..=15`, that `window` opens
@@ -234,6 +270,14 @@ impl Entry {
         key: 0,
         ids: [0; INLINE_IDS],
     };
+
+    /// Whether the entry is the one of `key`: their bytes and lengths equal,
+    /// the stored count left out, by shifting it out of the high half.
+    fn holds(&self, key: ShortPieceKey) -> bool {
+        debug_assert_eq!(key.0 >> COUNT_SHIFT, 0, "a probe key has no count");
+        let differ = self.key ^ key.0;
+        (((differ >> 64) as u64) << (128 - COUNT_SHIFT)) | (differ as u64) == 0
+    }
 
     /// Appends the entry's ids to `out` when it holds them inline, all four
     /// and then the length set to the count, and answers true; false, with
@@ -462,6 +506,18 @@ impl ShortPieceTable {
         }
     }
 
+    /// [`Self::lookup`] by [`Self::probe_folded`].
+    #[inline(always)]
+    pub(super) fn lookup_folded(&self, key: ShortPieceKey, out: &mut Vec<u32>) -> Option<Vacancy> {
+        match self.probe_folded(key) {
+            Ok(entry) => {
+                self.append(entry, out);
+                None
+            }
+            Err(vacancy) => Some(vacancy),
+        }
+    }
+
     /// [`Self::lookup`] for a probe compiled into a loop, which keeps only
     /// the answer of an entry with inline ids there: such a hit appends the
     /// ids. `Err` for every other piece: with the vacancy of a miss, or with
@@ -490,6 +546,30 @@ impl ShortPieceTable {
             if found == tag {
                 let entry = &self.entries[slot];
                 if entry.key & KEY_MASK == key.0 {
+                    return Ok(entry);
+                }
+            } else if found == EMPTY_TAG {
+                return Err(Vacancy {
+                    key,
+                    slot: slot as u32,
+                    mask: self.mask as u32,
+                    tag,
+                });
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    /// [`Self::probe`] comparing keys by [`Entry::holds`], for the
+    /// uncased single-stage walks (see [`ShortPieceKey::at_folded`]).
+    #[inline(always)]
+    pub(super) fn probe_folded(&self, key: ShortPieceKey) -> Result<&Entry, Vacancy> {
+        let (mut slot, tag) = self.first_slot(key);
+        loop {
+            let found = self.tags[slot];
+            if found == tag {
+                let entry = &self.entries[slot];
+                if entry.holds(key) {
                     return Ok(entry);
                 }
             } else if found == EMPTY_TAG {
@@ -1062,6 +1142,69 @@ mod tests {
             }
         }
         assert_eq!(ShortPieceKey::in_window(&text, 5, 4), None);
+    }
+
+    /// The folded read answers as [`ShortPieceKey::at`] does for every
+    /// range of texts of 0 to 40 bytes: ranges that end before they start,
+    /// that are empty, too long or past the text, and pieces near the end
+    /// of the text read on their own, one to three bytes and more.
+    #[test]
+    fn the_folded_read_answers_as_the_read_of_the_other_walks() {
+        let edges = [
+            (0, usize::MAX),
+            (usize::MAX, 0),
+            (usize::MAX - 3, 5),
+            (10, 10 + (1 << 16) + 3),
+            (41, 42),
+            (100, 101),
+        ];
+        for len in 0..=40usize {
+            let text: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(37) ^ 0xA5)
+                .collect();
+            for start in 0..=len + 2 {
+                for end in 0..=len + 2 {
+                    assert_eq!(
+                        ShortPieceKey::at_folded(&text, start, end),
+                        ShortPieceKey::at(&text, start, end),
+                        "{len}: {start}..{end}"
+                    );
+                }
+            }
+            for (start, end) in edges {
+                assert_eq!(
+                    ShortPieceKey::at_folded(&text, start, end),
+                    ShortPieceKey::at(&text, start, end),
+                    "{len}: {start}..{end}"
+                );
+            }
+        }
+    }
+
+    /// An entry is the one of a key whatever count it stores, and of no key
+    /// that differs from its own in the length's highest bit or in the top
+    /// byte of a fifteen-byte piece, the bits nearest the count.
+    #[test]
+    fn an_entry_is_its_keys_at_every_count_and_no_key_next_to_it() {
+        let long = key(&[0xFF; 15]);
+        let mut other = [0xFF; 15];
+        other[14] = 0x7F;
+        let short = key(&[0x41]);
+        let nine = key(&[0x41, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for count in 1..=MAX_IDS as u128 {
+            for (stored, same, near) in [
+                (long, long, key(&other)),
+                (short, short, nine),
+                (nine, nine, short),
+            ] {
+                let entry = Entry {
+                    key: stored.0 | (count << COUNT_SHIFT),
+                    ids: [0; INLINE_IDS],
+                };
+                assert!(entry.holds(same), "{count}");
+                assert!(!entry.holds(near), "{count}");
+            }
+        }
     }
 
     #[test]

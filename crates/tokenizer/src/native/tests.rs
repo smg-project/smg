@@ -8665,3 +8665,58 @@ fn the_run_bound_refuses_the_stores_a_walk_slot_by_slot_refuses() {
         }
     }
 }
+
+/// Only the uncased walks ask by the folded key read and probe
+/// (`NativeEncoder::tokenize_piece_at_folded`): over every shape, on an
+/// all-ASCII text and a text whose units go by blocks, no piece of the
+/// cased block walk or the chain asks by it, and the uncased block walk
+/// and `encode_single_stage` do. Every walk is reached.
+#[test]
+fn only_the_uncased_walks_ask_by_the_folded_form() {
+    let mut state = 0x5C0F_E000_0000_0001u64;
+    // Stretches of ASCII, so a unit is cut by blocks; not all ASCII, so
+    // the lean scan does not take it.
+    let mixed: String = (0..600u32)
+        .map(|item| {
+            let head = if item.is_multiple_of(20) {
+                "Caf\u{e9} "
+            } else {
+                ""
+            };
+            format!("{head}Item {item} costs {}, ", item * 37 % 1000)
+        })
+        .collect();
+    let ascii = "Plain words, then more words: 12345 and Words In Capitals. ".repeat(40);
+    let (mut units, mut folded) = ([0usize; 5], [0usize; 5]);
+    for shape in shapes() {
+        let tokenizer = tokenizer_of(&shape, &mut state);
+        let native = seeded(&tokenizer);
+        for text in [&mixed, &ascii] {
+            for _ in 0..2 {
+                assert!(native
+                    .encode(Some(tokenizer.get_model()), text, false)
+                    .is_ok());
+            }
+        }
+        let cache = native.piece_cache_for_call();
+        for (walk, name) in [(2, "the cased block walk"), (3, "the chain")] {
+            assert_eq!(
+                cache.folded_pieces[walk], 0,
+                "{}: {name} asked by the folded form",
+                shape.name
+            );
+        }
+        for walk in 0..5 {
+            units[walk] += cache.block_units[walk];
+            folded[walk] += cache.folded_pieces[walk];
+        }
+    }
+    assert!(
+        units[1..].iter().all(|&count| count > 0),
+        "every walk is reached: {units:?}"
+    );
+    assert!(
+        folded[1] > 0 && folded[4] > 0,
+        "the uncased walks ask by the folded form: {folded:?}"
+    );
+}

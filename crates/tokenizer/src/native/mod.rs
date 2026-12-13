@@ -799,6 +799,17 @@ struct PieceCache {
     /// When the thread's last long text started, and its bytes
     /// (`Self::reads_back`); none when it ran with a processor to spare.
     last_long: Option<(Instant, usize)>,
+    /// The walk running: 0 for none, 1 for the uncased block walk, 2 for
+    /// the cased one, 3 for the chain, 4 for `encode_single_stage`; the
+    /// units each encoded and the pieces asked by the folded key read and
+    /// probe (`NativeEncoder::tokenize_piece_at_folded`) while each ran. The
+    /// tests hold that only the uncased walks ask by the folded form.
+    #[cfg(test)]
+    walk: usize,
+    #[cfg(test)]
+    block_units: [usize; 5],
+    #[cfg(test)]
+    folded_pieces: [usize; 5],
 }
 
 impl PieceCache {
@@ -827,6 +838,12 @@ impl PieceCache {
             asks_from: 0,
             mapped: String::new(),
             last_long: None,
+            #[cfg(test)]
+            walk: 0,
+            #[cfg(test)]
+            block_units: [0; 5],
+            #[cfg(test)]
+            folded_pieces: [0; 5],
         }
     }
 
@@ -4058,6 +4075,11 @@ impl NativeEncoder {
                 // as the references they are either way. `fallback` goes in
                 // as a `&mut` to the local: the option is `Copy`, and a moved
                 // copy would lose the result read behind the match.
+                #[cfg(test)]
+                {
+                    cache.walk = 3;
+                    cache.block_units[3] += 1;
+                }
                 let (mapped, ids, cache) = (&mut *mapped, &mut *ids, &mut *cache);
                 let fallback = &mut fallback;
                 chain.pieces(
@@ -4474,6 +4496,11 @@ impl NativeEncoder {
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
+        #[cfg(test)]
+        {
+            cache.walk = 4;
+            cache.block_units[4] += 1;
+        }
         if ASCII && !stage.pattern.has_lean_scan() {
             // No lean scan: the block pass where the pattern gives that
             // reader (the cased-letter template), else the walk as it was.
@@ -4505,7 +4532,7 @@ impl NativeEncoder {
                     }
                 }
                 if let Err(declined) =
-                    self.tokenize_piece_at(model, text, start..end, mapped, ids, cache)
+                    self.tokenize_piece_at_folded(model, text, start..end, mapped, ids, cache)
                 {
                     fallback = Some(declined);
                 }
@@ -4531,7 +4558,7 @@ impl NativeEncoder {
         }
         if gaps && cursor < text.len() {
             if let Err(declined) =
-                self.tokenize_piece_at(model, text, cursor..text.len(), mapped, ids, cache)
+                self.tokenize_piece_at_folded(model, text, cursor..text.len(), mapped, ids, cache)
             {
                 fallback = Some(declined);
             }
@@ -4567,7 +4594,7 @@ impl NativeEncoder {
             #[inline(always)]
             |start, end| {
                 if let Err(declined) =
-                    self.tokenize_piece_at(model, text, start..end, mapped, ids, cache)
+                    self.tokenize_piece_at_by::<CASED>(model, text, start..end, mapped, ids, cache)
                 {
                     fallback = Some(declined);
                 }
@@ -4590,11 +4617,21 @@ impl NativeEncoder {
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
-        if cache.packed.slots() > ASK_AHEAD_SLOTS {
+        #[cfg(test)]
+        {
+            cache.walk = 1 + usize::from(CASED);
+            cache.block_units[cache.walk] += 1;
+        }
+        let encoded = if cache.packed.slots() > ASK_AHEAD_SLOTS {
             self.encode_single_stage_asked_ahead(model, blocks, text, words, mapped, ids, cache)
         } else {
             self.encode_single_stage_by_blocks(model, blocks, text, words, mapped, ids, cache)
+        };
+        #[cfg(test)]
+        {
+            cache.walk = 0;
         }
+        encoded
     }
 
     /// [`Self::encode_single_stage_by_blocks`] for a table past
@@ -4625,7 +4662,11 @@ impl NativeEncoder {
             words,
             #[inline(always)]
             |start, end| {
-                let key = ShortPieceKey::at(bytes, start, end);
+                let key = if CASED {
+                    ShortPieceKey::at(bytes, start, end)
+                } else {
+                    ShortPieceKey::at_folded(bytes, start, end)
+                };
                 // A piece without a key holds hash 0: its touch reads the
                 // table's first lines again, cheaper than a test a piece.
                 let hash = key.map_or(0, ShortPieceTable::hash_of);
@@ -4693,7 +4734,9 @@ impl NativeEncoder {
 
     /// [`Self::tokenize_piece`] for the piece `text[piece]` of a unit: the
     /// key is read from the text around the piece (`ShortPieceKey::at`), and
-    /// the piece is cut out of the text only off the hot path.
+    /// the piece is cut out of the text only off the hot path. The chain,
+    /// cased and sentencepiece walks and the out-of-line paths call it; the
+    /// uncased single-stage walks call [`Self::tokenize_piece_at_folded`].
     #[inline(always)]
     fn tokenize_piece_at(
         &self,
@@ -4706,6 +4749,59 @@ impl NativeEncoder {
     ) -> Result<(), Fallback> {
         let vacancy = match ShortPieceKey::at(text.as_bytes(), piece.start, piece.end) {
             Some(key) => match cache.packed.lookup(key, ids) {
+                None => return Ok(()),
+                Some(vacancy) if self.seeded(vacancy, ids, cache) => return Ok(()),
+                vacancy => vacancy,
+            },
+            None => None,
+        };
+        self.tokenize_piece_slow(model, &text.as_bytes()[piece], vacancy, mapped, ids, cache)
+    }
+
+    /// The piece by [`Self::tokenize_piece_at_folded`] for the uncased
+    /// single-stage walks and by [`Self::tokenize_piece_at`] for the cased
+    /// ones, whose block scan ran more instructions a block with the folded
+    /// forms compiled in.
+    #[inline(always)]
+    fn tokenize_piece_at_by<const CASED: bool>(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        piece: Range<usize>,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        if CASED {
+            self.tokenize_piece_at(model, text, piece, mapped, ids, cache)
+        } else {
+            self.tokenize_piece_at_folded(model, text, piece, mapped, ids, cache)
+        }
+    }
+
+    /// [`Self::tokenize_piece_at`] by the folded key read and probe
+    /// ([`ShortPieceKey::at_folded`], [`ShortPieceTable::lookup_folded`]):
+    /// one range test and the count shifted out of the stored key. Only the
+    /// uncased single-stage walks call it ([`Self::tokenize_piece_at_by`],
+    /// [`Self::encode_single_stage`]); the chain, cased and sentencepiece
+    /// walks keep [`Self::tokenize_piece_at`], since the folded form
+    /// compiled into their loops changes how those loops are laid out.
+    #[inline(always)]
+    fn tokenize_piece_at_folded(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        piece: Range<usize>,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        #[cfg(test)]
+        {
+            cache.folded_pieces[cache.walk] += 1;
+        }
+        let vacancy = match ShortPieceKey::at_folded(text.as_bytes(), piece.start, piece.end) {
+            Some(key) => match cache.packed.lookup_folded(key, ids) {
                 None => return Ok(()),
                 Some(vacancy) if self.seeded(vacancy, ids, cache) => return Ok(()),
                 vacancy => vacancy,
