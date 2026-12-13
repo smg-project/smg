@@ -26,6 +26,8 @@ use crate::{
 struct Gateway {
     state: Arc<ProbeState>,
     engine: &'static InProcess,
+    registry: WorkerRegistry,
+    config: RouterConfig,
     _policies: Arc<PolicyRegistry>,
 }
 
@@ -89,6 +91,8 @@ fn gateway_under(config: &RouterConfig, spec: AppliedSpec) -> Gateway {
     Gateway {
         state,
         engine,
+        registry,
+        config: config.clone(),
         _policies: policies,
     }
 }
@@ -117,6 +121,12 @@ async fn a_gateway_under_a_share_of_auto_is_not_ready_before_a_first_count() {
         let (_, body) = answer(&gateway.state).await;
         assert_eq!(body["reason"], NO_COUNT_OF_GATEWAYS, "ahead of the upkeep");
         gateway.engine.sweep(Instant::now());
+        let (_, body) = answer(&gateway.state).await;
+        assert_eq!(
+            body["reason"], "load report not yet kept",
+            "ahead of a recompute"
+        );
+        recompute(&gateway.state, &gateway.registry, &gateway.config);
         assert_eq!(answer(&gateway.state).await.0, StatusCode::OK);
     }
 
