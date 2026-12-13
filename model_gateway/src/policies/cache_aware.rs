@@ -217,6 +217,7 @@ struct SpillPoolContext<'a> {
     avg_local_load: f64,
     avg_reported_load: Option<f64>,
     reported_count: usize,
+    sampled_indices: Option<&'a [usize]>,
     all_reported: bool,
     min_backlog: Option<u64>,
 }
@@ -368,17 +369,25 @@ fn effective_load(local: usize, fresh: Option<FreshRankLoad>) -> usize {
 
 /// Adjust `spill.avg_reported_load` for a candidate whose waiting requests were
 /// discounted by `effective_load_for_candidate` so its own excluded queue does
-/// not inflate the comparison mean it is judged against.
+/// not inflate the comparison mean it is judged against. Only applied when the
+/// candidate actually contributed to `avg_reported_load` (always true in full
+/// pool scans; checked via binary search on `sampled_indices` in large sampled
+/// pools so an unsampled cache holder never subtracts its own queue from peers'
+/// mean).
 #[inline]
 fn adjusted_avg_reported_load(
     spill: SpillPoolContext<'_>,
+    idx: usize,
     local: usize,
     fresh: FreshRankLoad,
     eff: usize,
 ) -> Option<f64> {
     let avg = spill.avg_reported_load?;
     let baseline_eff = effective_load(local, Some(fresh));
-    if fresh.all_fresh && spill.reported_count > 0 && eff < baseline_eff {
+    let contributed = spill
+        .sampled_indices
+        .is_none_or(|sample| sample.binary_search(&idx).is_ok());
+    if contributed && fresh.all_fresh && spill.reported_count > 0 && eff < baseline_eff {
         let discount = (baseline_eff - eff) as f64;
         Some((avg - discount / spill.reported_count as f64).max(0.0))
     } else {
@@ -1853,6 +1862,7 @@ impl CacheAwarePolicy {
             avg_reported_load: (reported_count > 0)
                 .then(|| reported_sum as f64 / reported_count as f64),
             reported_count,
+            sampled_indices: None,
             all_reported: reported_count == healthy_indices.len(),
             min_backlog: (reported_count > 0).then_some(min_backlog),
         };
@@ -2002,6 +2012,7 @@ impl CacheAwarePolicy {
             avg_reported_load: (reported_count > 0)
                 .then(|| reported_sum as f64 / reported_count as f64),
             reported_count,
+            sampled_indices: Some(sample),
             all_reported: reported_count == sampled,
             min_backlog: (reported_count > 0).then_some(min_backlog),
         };
@@ -2397,6 +2408,7 @@ impl CacheAwarePolicy {
     #[inline]
     fn over_dual_count_gate(
         &self,
+        idx: usize,
         local: usize,
         fresh: Option<FreshRankLoad>,
         spill: SpillPoolContext<'_>,
@@ -2405,7 +2417,7 @@ impl CacheAwarePolicy {
     ) -> bool {
         if let Some(fresh) = fresh {
             let eff = effective_load_for_candidate(local, Some(fresh), held_tokens);
-            let reported_over = adjusted_avg_reported_load(spill, local, fresh, eff)
+            let reported_over = adjusted_avg_reported_load(spill, idx, local, fresh, eff)
                 .is_some_and(|avg| self.over_count_pressure_gate(eff as f64, avg, priced_held));
             let local_over = !spill.all_reported
                 && self.over_count_pressure_gate(local as f64, spill.avg_local_load, priced_held);
@@ -2434,7 +2446,7 @@ impl CacheAwarePolicy {
             return self.over_count_pressure_gate(local as f64, spill.avg_local_load, priced_held);
         }
         let report = fresh_rank_load_for(spill.loads, worker, spill.now);
-        if self.over_dual_count_gate(local, report, spill, held_tokens, priced_held) {
+        if self.over_dual_count_gate(idx, local, report, spill, held_tokens, priced_held) {
             return true;
         }
         let Some(min_backlog) = spill.min_backlog else {
@@ -2477,7 +2489,8 @@ impl CacheAwarePolicy {
         let reported = report.map_or(0, reported_requests);
         let eff = effective_load_for_candidate(local, report, held_tokens);
         let load = eff as f64;
-        let count_spill = self.over_dual_count_gate(local, report, spill, held_tokens, priced_held);
+        let count_spill =
+            self.over_dual_count_gate(selected, local, report, spill, held_tokens, priced_held);
         let queued = reported_queued_tokens(report);
         let queue_spill = spill
             .min_backlog
@@ -2485,7 +2498,7 @@ impl CacheAwarePolicy {
         let requires_spill = count_spill || queue_spill;
         if cache_trace::enabled() {
             let trace_avg = report
-                .and_then(|fresh| adjusted_avg_reported_load(spill, local, fresh, eff))
+                .and_then(|fresh| adjusted_avg_reported_load(spill, selected, local, fresh, eff))
                 .unwrap_or(spill.avg_local_load);
             cache_trace::gate(serde_json::json!({
                 "worker": workers[selected].redacted_url(), "load": load, "local_load": local,
@@ -2756,7 +2769,7 @@ impl CacheAwarePolicy {
                 && safe_affinity.iter().all(|&idx| {
                     let worker = &workers[idx];
                     let report = fresh_rank_load_for(spill.loads, worker, spill.now);
-                    self.over_dual_count_gate(worker.load(), report, spill, 0.0, 0.0)
+                    self.over_dual_count_gate(idx, worker.load(), report, spill, 0.0, 0.0)
                 })
             {
                 Metrics::record_cache_aware_prefix_margin_held();

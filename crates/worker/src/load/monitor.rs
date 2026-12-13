@@ -581,18 +581,14 @@ fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
         // vLLM's discovered `dp_size` label is cluster-wide
         // (`parallel_config.data_parallel_size`), whereas a multi-frontend
         // vLLM deployment only pushes records for ranks managed by that
-        // frontend (`vllm/servicer.py:managed_ranks`). Use only a verified
-        // per-worker rank count or local-rank label; otherwise keep the floor
-        // at 1 so a frontend serving a subset of cluster ranks is not excluded
-        // from spill baselines while its pushes suppress polling.
-        let local = worker.dp_size().or_else(|| {
-            let labels = &worker.metadata().discovered_labels;
-            labels
-                .get("dp_size_local")
-                .or_else(|| labels.get("data_parallel_size_local"))
-                .and_then(|value| value.parse::<usize>().ok())
-        });
-        return local.unwrap_or(1).clamp(1, value_bounds::MAX_RANKS);
+        // frontend (`vllm/servicer.py:managed_ranks`). Use only the worker's
+        // verified `spec.dp_size` when present; otherwise deliberately keep the
+        // floor at 1 so a multi-frontend worker serving a subset of cluster
+        // ranks is not excluded forever while its pushes suppress polling.
+        return worker
+            .dp_size()
+            .unwrap_or(1)
+            .clamp(1, value_bounds::MAX_RANKS);
     }
     let declared = worker.dp_size().or_else(|| {
         let labels = &worker.metadata().discovered_labels;
@@ -1281,11 +1277,6 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some(file) = file.filter(|_| load.ranks_are_dp_ranks()) else {
             return (Vec::new(), None);
         };
-        if load.dp_rank_count > 0 {
-            file.expected_dp_ranks = usize::try_from(load.dp_rank_count)
-                .unwrap_or(1)
-                .clamp(1, value_bounds::MAX_RANKS);
-        }
         let on_file = file.report.loads.len();
         let mut newer = Vec::new();
         file.retain_rows(|row, stated| {
@@ -1307,7 +1298,8 @@ impl<G: Generation> WorkerMonitor<G> {
         });
         let report = &mut file.report;
         if report.loads.len() < on_file {
-            report.dp_rank_count = i32::try_from(report.loads.len()).unwrap_or(i32::MAX);
+            report.dp_rank_count =
+                i32::try_from(report.loads.len().max(file.expected_dp_ranks)).unwrap_or(i32::MAX);
             if let Some(classic) = &self.classic {
                 classic.retain_receipts(file.pusher.url(), report);
             }
@@ -1604,12 +1596,14 @@ impl<G: Generation> WorkerMonitor<G> {
                 file.series_held = false;
             }
             let report = &file.report;
+            let dp_rank_count =
+                i32::try_from(report.loads.len().max(file.expected_dp_ranks)).unwrap_or(i32::MAX);
             fresh.push((
                 worker,
                 Arc::new(WorkerLoadResponse {
                     timestamp: timestamp.clone(),
                     version: "pushed".to_string(),
-                    dp_rank_count: report.dp_rank_count,
+                    dp_rank_count,
                     loads: report.loads.clone(),
                     aggregate: None,
                     sampled_at: report.sampled_at,
@@ -1929,6 +1923,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let workers = self.worker_registry.get_all();
         let mut group_keys: HashMap<WorkerGroupKey, ()> = HashMap::new();
         for worker in workers {
+            worker.enable_load_timeline();
             for key in group_keys_for_worker(&worker) {
                 group_keys.insert(key, ());
             }
@@ -3129,6 +3124,7 @@ async fn run_event_loop<G: Generation>(
         };
         match event {
             Ok(WorkerEvent::Registered { worker, .. }) => {
+                worker.enable_load_timeline();
                 // A loop that stands is told of the worker ahead of the
                 // reconcile: a loop the reconcile starts asks the worker
                 // at its own first beat.
@@ -3159,6 +3155,7 @@ async fn run_event_loop<G: Generation>(
                 // its first beat.
                 monitor.evict_worker_loads(&old);
                 monitor.forget_joined(&old);
+                new.enable_load_timeline();
                 monitor.ask_joined(&new);
                 let mut keys = group_keys_for_worker(&old);
                 keys.extend(group_keys_for_worker(&new));
@@ -3183,6 +3180,7 @@ async fn run_event_loop<G: Generation>(
                 // worker that is the registry's `Ready` worker again keeps
                 // its loads: its feed has carried on since.
                 if new_status == WorkerStatus::Ready {
+                    worker.enable_load_timeline();
                     // A `Pending` worker joined its groups behind a beat:
                     // their loops ask it ahead of the next. A worker that
                     // comes back into the ready set is picked up by the
@@ -7788,6 +7786,87 @@ mod native_loads_tests {
                 "{label} serving 2 of 4 cluster ranks must report complete once both managed ranks push"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn short_fallback_poll_preserves_verified_dp_rank_count_on_subsequent_pushes() {
+        let (registry, monitor) = monitor_with_readers(LoadReaders::Aware);
+        let grouped: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://vllm-4ranks.invalid:50051")
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .zmq_engine_group(4)
+                .build(),
+        );
+        grouped.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&grouped)).unwrap();
+
+        let t0 = Instant::now();
+        monitor.apply_pushed_load(&grouped, 0, &PushedRecord::requests(0, 0), t0);
+        monitor.flush_pushed();
+
+        // Simulate a short 1-row fallback poll (as vLLM's GetLoads returns when
+        // only 1 of 4 ranks has usable scheduler stats).
+        let short_poll = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let _ = monitor.apply_polled_load(grouped.url(), &short_poll, t0);
+
+        // Next distinct rank pushes: only 2 of 4 managed ranks have reported,
+        // so dp_rank_count must still be 4 (partial), not lowered to 2.
+        monitor.apply_pushed_load(&grouped, 1, &PushedRecord::requests(0, 0), t0);
+        monitor.flush_pushed();
+        let report = monitor
+            .load_state
+            .snapshot()
+            .get(grouped.url())
+            .expect("published partial report")
+            .clone();
+        assert_eq!(report.loads.len(), 2);
+        assert_eq!(report.dp_rank_count, 4);
+        assert!(
+            !report.lists_every_rank(),
+            "a short fallback poll must not lower a verified 4-rank worker's expected rank count"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_push_after_monitor_registration_reconciles_local_baseline_for_subsequent_burst()
+    {
+        let (registry, monitor) = monitor_with_readers(LoadReaders::Aware);
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://first-push.invalid:50051")
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).unwrap();
+        // Bootstrap monitor before the first push arrives (matching live startup).
+        monitor.reconcile_from_registry();
+        // Wait past PUSHED_ONE_WAY_MARGIN (20 ms) before the first pushed record arrives.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let received_at = Instant::now();
+        monitor.apply_pushed_load(&worker, 0, &PushedRecord::requests(10, 0), received_at);
+        monitor.flush_pushed();
+        let (_, _, local_at_sample) = monitor
+            .load_state
+            .snapshot()
+            .report_for_worker(&worker)
+            .expect("first pushed report published");
+        assert_eq!(
+            local_at_sample,
+            Some(0),
+            "first pushed report must reconcile its 0 baseline so post-push bursts count as growth"
+        );
     }
 }
 

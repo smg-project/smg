@@ -1205,17 +1205,23 @@ impl WorkerRuntime {
 
     /// Enable bounded `(Instant, load_counter)` transition recording on this
     /// worker and seed an initial anchor at the current instant if empty.
+    ///
+    /// Synchronizes with concurrent `load_counter` RMWs via `SeqCst`: the
+    /// enabled flag is published under the timeline lock before reading the
+    /// initial counter, while counter updates perform a `SeqCst` RMW before
+    /// reading the flag. Every racing update is therefore either visible in
+    /// the initial anchor or observes `true` and records behind the lock.
     pub fn enable_load_timeline(&self) {
         if self.load_timeline_enabled.load(Ordering::Acquire) {
             return;
         }
         let mut timeline = self.load_timeline.lock();
         if !self.load_timeline_enabled.load(Ordering::Relaxed) {
+            self.load_timeline_enabled.store(true, Ordering::SeqCst);
             if timeline.entries.is_empty() {
-                let load = self.load_counter.load(Ordering::Acquire);
+                let load = self.load_counter.load(Ordering::SeqCst);
                 timeline.record(Instant::now(), load);
             }
-            self.load_timeline_enabled.store(true, Ordering::Release);
         }
     }
 
@@ -1237,7 +1243,7 @@ impl WorkerRuntime {
 
     #[inline]
     fn maybe_record_load_transition(&self) {
-        if self.load_timeline_enabled.load(Ordering::Relaxed) {
+        if self.load_timeline_enabled.load(Ordering::SeqCst) {
             self.record_load_transition();
         }
     }
@@ -1246,12 +1252,12 @@ impl WorkerRuntime {
     fn record_load_transition(&self) {
         let mut timeline = self.load_timeline.lock();
         let at = Instant::now();
-        let load = self.load_counter.load(Ordering::Acquire);
+        let load = self.load_counter.load(Ordering::SeqCst);
         timeline.record(at, load);
     }
 
     pub fn increment_load(&self) {
-        let prev = self.load_counter.fetch_add(1, Ordering::Relaxed);
+        let prev = self.load_counter.fetch_add(1, Ordering::SeqCst);
         self.maybe_record_load_transition();
         if prev == 0 {
             self.note_busy_started();
@@ -1261,7 +1267,7 @@ impl WorkerRuntime {
     pub fn try_increment_load(&self, max: usize) -> bool {
         match self
             .load_counter
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
                 current.checked_add(1).filter(|next| *next <= max)
             }) {
             Ok(0) => {
@@ -1334,7 +1340,7 @@ impl WorkerRuntime {
     pub fn try_decrement_load(&self) -> bool {
         match self
             .load_counter
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
                 current.checked_sub(1)
             }) {
             Ok(1) => {

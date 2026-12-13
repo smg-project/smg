@@ -82,11 +82,13 @@ struct LoadEntry {
     /// (the latest the sample can have been taken).
     sampled_at: Instant,
     /// This router's reconciled local in-flight baseline for the report:
-    /// captured at `sampled_at` via [`Worker::load_at`] on fresh updates,
-    /// preserved across idle-only DP heartbeats with unchanged rank
-    /// membership, and clamped down to `min(prev, current_load)` when an idle
-    /// DP rank disappears (`None` for synthetic snapshots built without live
-    /// workers).
+    /// captured via [`Worker::load_at_window`] across the busy ranks' sample
+    /// instants on fresh updates, preserved across idle-only DP heartbeats
+    /// with unchanged rank membership, and cleared to `None` when an idle DP
+    /// rank disappears while `prev > 0`, when retained timeline history does
+    /// not cover the sample, or when busy ranks span distinct instants across a
+    /// local load change (`None` also for synthetic snapshots without live
+    /// workers; skips additive post-sample credit).
     local_at_sample: Option<usize>,
     /// True for test/benchmark fixtures built without live worker incarnations
     /// so [`LoadSnapshot::report_for_worker`] matches by URL alone.
@@ -729,6 +731,8 @@ fn reconcile_local_at_sample(
     sampled_at: Instant,
 ) -> Option<usize> {
     let mut busy_window: Option<(Instant, Instant)> = None;
+    let mut all_busy_zero = true;
+    let mut any_busy = false;
     if load.ranks_are_dp_ranks() {
         for row in &load.loads {
             let is_busy = row.num_running_reqs > 0
@@ -737,15 +741,28 @@ fn reconcile_local_at_sample(
             if !is_busy {
                 continue;
             }
+            any_busy = true;
             let at = row.sampled_at.unwrap_or(sampled_at);
             busy_window = Some(match busy_window {
                 Some((lo, hi)) => (lo.min(at), hi.max(at)),
                 None => (at, at),
             });
+            if all_busy_zero && worker.load_at_window(at, at) != Some(0) {
+                all_busy_zero = false;
+            }
         }
     }
     let (start, end) = busy_window.unwrap_or((sampled_at, sampled_at));
-    worker.load_at_window(start, end)
+    if let Some(baseline) = worker.load_at_window(start, end) {
+        return Some(baseline);
+    }
+    // If local load was 0 at every contributing busy rank's sample instant,
+    // none of those ranks can include any currently active or subsequent local
+    // dispatch even if a transient request started and finished between them.
+    if any_busy && all_busy_zero {
+        return Some(0);
+    }
+    None
 }
 
 /// How [`LoadState::publish`] updates `local_at_sample` when a same-incarnation
@@ -1666,6 +1683,46 @@ mod tests {
             state2.snapshot().report_for_worker(&worker2).map(|r| r.2),
             Some(None),
             "merged busy ranks spanning a local load change must yield an unknown baseline"
+        );
+
+        // If local load was 0 at every contributing busy rank's sample instant,
+        // a transient local request that started and finished between t0 and t1
+        // must still preserve a 0 baseline so subsequent dispatches count as growth.
+        let (registry3, state3) = setup();
+        let worker3 = ready_worker("http://w3:8080", "m");
+        worker3.enable_load_timeline();
+        registry3.register(Arc::clone(&worker3)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let t3_a = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        worker3.increment_load();
+        worker3.decrement_load();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let t3_b = Instant::now();
+        let external_both_zero = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 2,
+            sampled_at: Some(t3_a),
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 5,
+                    sampled_at: Some(t3_a),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 5,
+                    sampled_at: Some(t3_b),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let _ = state3.publish_group(&[], vec![(Arc::clone(&worker3), external_both_zero)]);
+        assert_eq!(
+            state3.snapshot().report_for_worker(&worker3).map(|r| r.2),
+            Some(Some(0)),
+            "zero local load at every busy rank's sample instant must preserve a 0 baseline across a transient request"
         );
     }
 }

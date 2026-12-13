@@ -6603,6 +6603,7 @@ fn the_slice_through_standing_rows_books_no_count_of_a_handed_on_id() {
             avg_local_load: 0.0,
             avg_reported_load: None,
             reported_count: 0,
+            sampled_indices: None,
             all_reported: false,
             min_backlog: None,
         },
@@ -7926,5 +7927,38 @@ fn discounted_waiting_reqs_do_not_inflate_comparison_mean_for_overloaded_holder(
         policy4.select_worker(&workers4, &info),
         Some(holder4),
         "multi-replica holder with local=7 above idle peers must still spill under deep-prefix protection"
+    );
+}
+
+#[test]
+fn unsampled_holder_does_not_subtract_its_waiting_queue_from_sampled_peer_mean() {
+    // 16 sampled peers each run 6 requests (avg_reported_load = 6.0). An
+    // unsampled cache holder (idx = 20, outside sampled_indices 0..16) also
+    // runs 6 requests plus 96 short waits whose queued tokens fit inside its
+    // 16K held prefix. Because idx = 20 did not contribute to the sampled mean,
+    // `adjusted_avg_reported_load` must keep avg = 6.0 (not subtract 96/16 = 6
+    // down to 0.0) so the balanced holder does not falsely spill.
+    let policy = CacheAwarePolicy::with_config(launcher_defaults());
+    let sampled: Vec<usize> = (0..16).collect();
+    let spill = SpillPoolContext {
+        loads: None,
+        now: None,
+        avg_local_load: 0.0,
+        avg_reported_load: Some(6.0),
+        reported_count: 16,
+        sampled_indices: Some(&sampled),
+        all_reported: true,
+        min_backlog: Some(0),
+    };
+    let holder_fresh = FreshRankLoad {
+        running_reqs: 6,
+        waiting_reqs: 96,
+        queued_tokens: 12_288,
+        local_at_sample: Some(0),
+        all_fresh: true,
+    };
+    assert!(
+        !policy.over_dual_count_gate(20, 0, Some(holder_fresh), spill, 16_384.0, 0.0),
+        "an unsampled holder must not subtract its discounted waiting_reqs from peers' sampled mean"
     );
 }
