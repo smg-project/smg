@@ -1764,6 +1764,71 @@ fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
     }
 }
 
+/// A Nemotron-H Omni image takes its one-pass wire as the one large buffer, in `bfloat16`
+/// and in `float32`, the dtypes it writes in one pass: no float tensor of the patches is
+/// made beside it. An image too thin for a patch
+/// grid is refused on the float path and on the one-pass wire path before anything large
+/// is allocated. Each call is counted with nothing idle in the pool, so the wire's take
+/// is an allocation the count sees, as a take ahead of the refusal would be.
+#[test]
+fn a_nemotron_omni_image_takes_its_wire_alone_and_a_thin_one_nothing() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = NemotronOmniProcessor::new();
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    }));
+    // Too thin for a grid: its rows round to more patches than an image may hold, its
+    // columns then to none.
+    let thin = DynamicImage::ImageRgb8(RgbImage::new(1, 300_000));
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (result, count) = counted(|| processor.preprocess(&[&thin]).map(drop));
+    assert!(result.is_err());
+    assert_eq!(count.large, 0, "{count:?}");
+    for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+        // Warm: the first pass pays for the thread-local scratch.
+        returned(
+            processor
+                .preprocess_wire(&[&image], dtype)
+                .expect("the dtype is written in one pass")
+                .expect("warm"),
+        );
+        // Nothing idle in the byte pool or on the float shelf: a buffer another test, or
+        // the warm pass, left there would serve a take without an allocation to count.
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (inputs, count) = counted(|| {
+            processor
+                .preprocess_wire(&[&image], dtype)
+                .expect("the dtype is written in one pass")
+                .expect("preprocess")
+        });
+        assert!(
+            matches!(&inputs.encoder_input, EncoderInput::Wire { dtype: own, .. } if *own == dtype),
+            "{dtype}"
+        );
+        returned(inputs);
+        assert_eq!(
+            count.large, 1,
+            "{dtype}: the wire is the one large buffer, with no float tensor beside it: {count:?}"
+        );
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (result, count) = counted(|| {
+            processor
+                .preprocess_wire(&[&thin], dtype)
+                .map(|answer| answer.map(drop))
+        });
+        assert!(
+            matches!(result, Some(Err(_))),
+            "{dtype}: the wire path answers with the refusal"
+        );
+        assert_eq!(count.large, 0, "{dtype}: {count:?}");
+    }
+}
+
 /// One image's planes are taken behind its resize, so the resize's own buffers (its
 /// band rows among them) are gone by then: the thread holds at most two buffers of the
 /// image's scale at once, the resized image and the planes.
