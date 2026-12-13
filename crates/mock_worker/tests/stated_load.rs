@@ -309,9 +309,41 @@ async fn a_canned_grpc_worker_pushes_only_the_kv_fields_its_wire_reports() -> an
         }};
     }
     check_wire!(Vllm, VllmEngineClient, Some(0.1), None);
-    check_wire!(Sglang, SglangSchedulerClient, None, None);
+    check_wire!(Sglang, SglangSchedulerClient, Some(0.1), None);
     check_wire!(Trtllm, TrtllmServiceClient, None, None);
     check_wire!(TokenSpeed, TokenSpeedSchedulerClient, Some(0.1), Some(23));
+
+    // Verify SGLang poll/push parity for explicit zero and absent active_token_usage.
+    let sglang_port = common::grpc_port(Config {
+        grpc_wire: SchedulerWire::Sglang,
+        ..Config::default()
+    })
+    .await?;
+    let sglang_client = SglangSchedulerClient::connect(&format!("http://127.0.0.1:{sglang_port}"))
+        .await
+        .map_err(anyhow::Error::from_boxed)?;
+    let (mut records, idle) = first_load(sglang_client.subscribe_load_records()).await?;
+    assert_eq!(idle.active_token_usage, None);
+    let url = format!("{admin}/load/grpc:{sglang_port}");
+    answer(http.post(&url).json(&json!({
+        "token_usage": 0.9,
+        "active_token_usage": 0.0
+    })))
+    .await?;
+    let zero_push = next_change(&mut records, idle).await?;
+    let zero_poll = sglang_client.get_loads(vec![]).await?;
+    assert_eq!(zero_push.active_token_usage, Some(0.0));
+    assert_eq!(zero_poll.loads[0].active_token_usage, Some(0.0));
+
+    answer(http.post(&url).json(&json!({
+        "token_usage": 0.4,
+        "active_token_usage": null
+    })))
+    .await?;
+    let absent_push = next_change(&mut records, zero_push).await?;
+    let absent_poll = sglang_client.get_loads(vec![]).await?;
+    assert_eq!(absent_push.active_token_usage, None);
+    assert_eq!(absent_poll.loads[0].active_token_usage, None);
     Ok(())
 }
 

@@ -7731,6 +7731,15 @@ mod native_loads_tests {
             connection_mode: ConnectionMode::Http,
         };
         poll_group_once(&monitor, &key, Duration::from_secs(10), Instant::now()).await;
+        assert_eq!(
+            monitor
+                .load_state
+                .snapshot()
+                .get(&url)
+                .and_then(|report| report.total_active_kv_tokens()),
+            None,
+            "HTTP /v1/loads counts without a usage ratio must stay uncounted"
+        );
         assert!(
             monitor
                 .worker_load_manager

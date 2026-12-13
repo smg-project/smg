@@ -1822,7 +1822,7 @@ pub struct NamedValue {
 
 /// The scheduler's load report for one data-parallel rank.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(default)]
+#[serde(default, remote = "Self")]
 pub struct SchedulerLoadSnapshot {
     /// URL of the worker this rank belongs to. Set by a gateway serving a
     /// fleet-wide `/loads`; engines reporting their own load leave it unset.
@@ -1945,6 +1945,33 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub sampled_at: Option<std::time::Instant>,
+    /// Whether `token_usage` was absent when deserializing this rank from JSON
+    /// (such as an HTTP `/v1/loads` report carrying token counts without a
+    /// usage ratio), as opposed to an explicit `0.0`. Serializing omits
+    /// `token_usage` when set so round-tripping preserves absence.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub token_usage_omitted: bool,
+}
+
+impl Serialize for SchedulerLoadSnapshot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.token_usage_omitted {
+            return value_bounds::serialize_snapshot(self, serializer, |row, s| {
+                Self::serialize(row, s)
+            });
+        }
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SchedulerLoadSnapshot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (mut row, omitted) =
+            value_bounds::deserialize_snapshot(deserializer, |d| Self::deserialize(d))?;
+        row.token_usage_omitted = omitted;
+        Ok(row)
+    }
 }
 
 impl SchedulerLoadSnapshot {
@@ -2016,10 +2043,24 @@ impl SchedulerLoadSnapshot {
         self.values.iter().cloned().chain(fixed)
     }
 
+    /// Measured `token_usage` ratio, or `None` if `token_usage` was omitted on
+    /// JSON deserialization.
+    pub fn measured_token_usage(&self) -> Option<f64> {
+        (!self.token_usage_omitted).then_some(self.token_usage)
+    }
+
+    /// Measured non-evictable KV occupancy ratio (`active_token_usage`, else
+    /// `token_usage` when present), or `None` if neither ratio was reported.
+    pub fn measured_active_token_usage(&self) -> Option<f64> {
+        self.active_token_usage
+            .or_else(|| self.measured_token_usage())
+    }
+
     /// Non-evictable KV tokens currently allocated on this rank for active
     /// requests, or `None` when the rank reports no positive KV capacity
-    /// (such as a ratio-only Prometheus scrape) or when the selected ratio is
-    /// non-finite (`NaN` or `±inf`).
+    /// (such as a ratio-only Prometheus scrape), when neither
+    /// `active_token_usage` nor `token_usage` was present on JSON ingestion,
+    /// or when the selected ratio is non-finite (`NaN` or `±inf`).
     ///
     /// Derived from `active_token_usage` when present, otherwise `token_usage`,
     /// multiplied by `max_total_num_tokens`. Both ratios are core fields that
@@ -2030,7 +2071,7 @@ impl SchedulerLoadSnapshot {
         if self.max_total_num_tokens <= 0 {
             return None;
         }
-        let ratio = self.active_token_usage.unwrap_or(self.token_usage);
+        let ratio = self.measured_active_token_usage()?;
         if !ratio.is_finite() {
             return None;
         }
@@ -2238,24 +2279,36 @@ impl WorkerLoadResponse {
         Some(self)
     }
 
-    /// Average token usage ratio across DP ranks. Returns 0.0 if empty.
+    /// Average measured token usage ratio across DP ranks reporting `token_usage`.
+    /// Returns `0.0` if empty or no rank reported `token_usage`.
     pub fn effective_token_usage(&self) -> f64 {
-        if self.loads.is_empty() {
-            return 0.0;
-        }
-        self.loads.iter().map(|l| l.token_usage).sum::<f64>() / self.loads.len() as f64
+        Self::mean_measured(
+            self.loads
+                .iter()
+                .filter_map(SchedulerLoadSnapshot::measured_token_usage),
+        )
     }
 
-    /// Average non-evictable KV pressure, with the legacy fallback per rank.
+    /// Average measured non-evictable KV pressure across DP ranks reporting a
+    /// ratio (`active_token_usage`, else `token_usage` when present). Returns
+    /// `0.0` if empty or no rank reported either ratio.
     pub fn effective_kv_pressure(&self) -> f64 {
-        if self.loads.is_empty() {
-            return 0.0;
+        Self::mean_measured(
+            self.loads
+                .iter()
+                .filter_map(SchedulerLoadSnapshot::measured_active_token_usage),
+        )
+    }
+
+    fn mean_measured(ratios: impl Iterator<Item = f64>) -> f64 {
+        let (sum, count) = ratios.fold((0.0, 0usize), |(sum, count), ratio| {
+            (sum + ratio, count + 1)
+        });
+        if count == 0 {
+            0.0
+        } else {
+            sum / count as f64
         }
-        self.loads
-            .iter()
-            .map(|load| load.active_token_usage.unwrap_or(load.token_usage))
-            .sum::<f64>()
-            / self.loads.len() as f64
     }
 
     /// Total used tokens summed across all DP ranks.
@@ -3482,6 +3535,65 @@ mod active_kv_and_rank_coverage_tests {
                 .expect("reported row")
                 .verified_dp_rank_count(),
             Some(1)
+        );
+
+        // JSON ingestion tracks omitted `token_usage` across standalone rows and
+        // `WorkerLoadResponse`, omits it on round-trip, and ignores unmeasured ranks.
+        let parse_row = |s| serde_json::from_str::<SchedulerLoadSnapshot>(s).unwrap();
+        let parse_resp = |s| serde_json::from_str::<WorkerLoadResponse>(s).unwrap();
+        let counts_only = parse_row(
+            r#"{"dp_rank":0,"num_used_tokens":900,"max_total_num_tokens":1000,"values":[{"name":"token_usage","unit":"ratio","value":0.5}]}"#,
+        );
+        let rt_json = serde_json::to_string(&counts_only).unwrap();
+        let round_tripped = parse_row(&rt_json);
+        assert!(counts_only.token_usage_omitted && round_tripped.token_usage_omitted);
+        assert!(serde_json::to_value(&counts_only)
+            .unwrap()
+            .get("token_usage")
+            .is_none());
+        assert!(
+            counts_only.active_kv_tokens().is_none() && round_tripped.active_kv_tokens().is_none()
+        );
+
+        let mixed = parse_resp(
+            r#"{"dp_rank_count":2,"loads":[{"dp_rank":0,"num_running_reqs":1,"num_used_tokens":180000,"max_total_num_tokens":200000,"token_usage":0.9},{"dp_rank":1,"num_running_reqs":1,"num_used_tokens":180000,"max_total_num_tokens":200000}]}"#,
+        );
+        assert_eq!(mixed.total_active_kv_tokens(), None);
+        assert!(
+            (mixed.effective_kv_pressure() - 0.9).abs() < 1e-12
+                && (mixed.effective_token_usage() - 0.9).abs() < 1e-12
+        );
+
+        let all_omitted = parse_resp(r#"{"dp_rank_count":1,"loads":[{}]}"#);
+        assert!(
+            all_omitted.effective_kv_pressure() == 0.0
+                && all_omitted.effective_token_usage() == 0.0
+        );
+
+        let explicit = parse_resp(
+            r#"{"dp_rank_count":1,"loads":[{"dp_rank":0,"num_used_tokens":0,"max_total_num_tokens":1000,"token_usage":0.0}]}"#,
+        );
+        let explicit_json = serde_json::to_string(&explicit).unwrap();
+        let explicit_rt = parse_resp(&explicit_json);
+        assert!(
+            !explicit.loads[0].token_usage_omitted && !explicit_rt.loads[0].token_usage_omitted
+        );
+        assert!(explicit_json.contains("\"token_usage\":0.0"));
+        assert!(
+            explicit.total_active_kv_tokens() == Some(0)
+                && explicit_rt.total_active_kv_tokens() == Some(0)
+        );
+
+        let active_zero = parse_resp(
+            r#"{"dp_rank_count":1,"loads":[{"dp_rank":0,"num_used_tokens":900,"max_total_num_tokens":1000,"active_token_usage":0.0}]}"#,
+        );
+        assert!(
+            active_zero.loads[0].token_usage_omitted
+                && active_zero.loads[0].active_kv_tokens() == Some(0)
+        );
+        assert!(
+            active_zero.effective_kv_pressure() == 0.0
+                && active_zero.effective_token_usage() == 0.0
         );
     }
 }

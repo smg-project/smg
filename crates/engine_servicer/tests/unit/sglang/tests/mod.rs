@@ -4726,13 +4726,14 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     )
     .await;
     chunk(stream.message().bounded().await.unwrap().unwrap());
-    let busy = h.client.get_loads(own).await.unwrap().into_inner();
+    let busy = h.client.get_loads(own.clone()).await.unwrap().into_inner();
     assert_eq!(
         (
             busy.loads[0].num_running_reqs,
-            busy.loads[0].num_waiting_reqs
+            busy.loads[0].num_waiting_reqs,
+            busy.loads[0].active_token_usage,
         ),
-        (1, 2),
+        (1, 2, None),
         "the tail reached the report: {busy:?}"
     );
     let state = &h.server.state;
@@ -4743,6 +4744,31 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     );
     assert_eq!(state.rank_load(None), state.rank_load(Some(0)));
     assert!(state.rank_load(Some(1)).is_none());
+
+    // Finishing the last request while prefix-cache blocks stay resident keeps
+    // retained `token_usage` and sets `active_token_usage = Some(0.0)` on both
+    // `GetLoads` polls and pushed `EngineLoad` records.
+    send(
+        &mut h.engine_out,
+        &batch("rl", vec![11], 2, Some("length"), Some((1, 0, 700, 1000))),
+    )
+    .await;
+    while stream.message().bounded().await.unwrap().is_some() {}
+    let drained = h.client.get_loads(own).await.unwrap().into_inner();
+    assert_eq!(
+        (
+            drained.loads[0].num_running_reqs,
+            drained.loads[0].num_waiting_reqs,
+            drained.loads[0].active_token_usage,
+        ),
+        (0, 0, Some(0.0)),
+    );
+    assert!((drained.loads[0].token_usage - 0.7).abs() < 1e-9);
+    assert_eq!(
+        state.rank_load(Some(0)),
+        Some(record_of(&drained.loads[0])),
+        "after the rank drains idle with retained prefix cache"
+    );
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 

@@ -366,6 +366,16 @@ pub struct LoadRow {
     /// count them sends none, which is not a count of zero. The host's own
     /// reading of the report, in no plugin's view.
     pub resident_counted: bool,
+    /// Non-evictable active KV tokens summed across DP ranks (`0` if uncounted). Host-only.
+    pub active_kv_tokens: u32,
+    /// Whether `active_kv_tokens` comes from verified absolute KV capacity. Host-only.
+    pub active_kv_tokens_counted: bool,
+    /// Whether a decode report's active KV pressure is `NaN` (scored as missing). Host-only.
+    pub active_kv_invalid: bool,
+    /// Verified DP scheduler count behind this report (`0` reads as `1`). Host-only.
+    pub dp_ranks: u16,
+    /// Shared attention-DP divisor (`0`/`1` plain DP, `k` for a `k`-wide group). Host-only.
+    pub attn_dp_width: u16,
     /// Age of the report's sample at the decision, in milliseconds. On a
     /// row a store lends, it is the age the report carried when it was
     /// recorded. The request's `now_micros` less the row's
@@ -828,7 +838,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 107 bytes, and the row is
+/// what every decision reads. Its fields take 117 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -973,6 +983,9 @@ pub struct Candidate {
     /// only: no wire form carries it. After the contract's first cut (the
     /// wire numbers its fields in the record's order).
     pub engine: u32,
+    /// Attention-DP divisor for a rank-pinned decode worker (`0`/`1` when
+    /// unpinned or plain DP), used when its load report is missing. Host-only.
+    pub pinned_attn_dp_width: u16,
 }
 
 impl Candidate {

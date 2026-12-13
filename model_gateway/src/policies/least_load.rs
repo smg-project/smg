@@ -219,13 +219,23 @@ impl SincePollDispatch {
 ///   `waiting_reqs · p̄`, keeping the queue visible in time units rather than
 ///   scoring a backlogged worker as idle. Only a backend reporting neither
 ///   scores `queued_tokens = 0`;
-/// - running requests are estimated
-///   at `running_reqs · p̄`: a poll releases dispatch credit but does not mean
-///   the request finished. This is a fallback estimate, not remaining prefill;
+/// - running requests are estimated at `running_reqs · p̄` for prefill,
+///   regular, and encode workers: a poll releases dispatch credit but does not
+///   mean the request finished. For decode workers, when every reporting
+///   decode candidate reports absolute KV token capacity, running work is
+///   floored at the worker's non-evictable active KV tokens
+///   (`max(active_kv_tokens, running_reqs · p̄)`), while unaccounted in-transit
+///   requests are priced at `p̄` (`mean_prefill_tokens`). This prevents
+///   long-context decode requests from dropping from their prompt length to
+///   `p̄` at poll release and pulling new long-context arrivals onto a nearly
+///   full decode worker; mixed pools with ratio-only decode peers fall back
+///   uniformly to `running_reqs · p̄`;
 /// - prefill workers: the sum of valid computed input rates across all DP
 ///   ranks, or the candidate fleet's nominal input rate when unavailable;
 ///   without any measured candidate, use configured `default_throughput`;
-/// - decode workers: configured `default_throughput` (a decode worker's live
+/// - decode workers: configured `default_throughput` scaled by verified
+///   independent DP replicas (`dp_ranks / attn_dp_width`, or `1 / attn_dp_width`
+///   for a rank-pinned attention-DP worker; a decode worker's live
 ///   `gen_throughput` grows with `num_running_reqs`, so dividing work by it
 ///   cancels the running count and prices new dispatches lower on busier
 ///   workers);
@@ -363,12 +373,19 @@ struct ReportFacts {
     running_estimated_tokens: f64,
     /// Running plus waiting requests: what the report says the worker holds.
     reported_requests: u64,
+    /// Effective decode drain rate (`default_throughput * dp_ranks /
+    /// attn_dp_width`), or `default_throughput` for non-decode roles.
+    decode_drain_rate: f64,
     kv_pressure: f64,
     /// Resident token usage, for the trace record.
     token_usage: f64,
     /// Context tokens of the requests the worker holds, when every rank
     /// reports them (see `WorkerLoadResponse::total_resident_tokens`).
     resident_tokens: Option<f64>,
+    /// Total non-evictable active KV tokens across all DP ranks, when every
+    /// rank reports absolute KV capacity (see
+    /// `WorkerLoadResponse::total_active_kv_tokens`).
+    active_kv_tokens: Option<f64>,
     /// The worker's live drain rate when it has one (see
     /// `LeastLoadPolicy::live_drain_rate`): the live output rate of a regular
     /// worker, the measured input capacity of a prefill worker, and `None` for
@@ -381,6 +398,10 @@ struct ReportFacts {
 struct ScoreInputs {
     nominal_throughput: f64,
     fleet_has_loads: bool,
+    /// Whether every reporting decode candidate in this decision carries
+    /// absolute active KV token counts, so decode workers can be priced by
+    /// their active KV occupancy without skewing against ratio-only peers.
+    decode_uses_active_kv: bool,
     /// The best-known reporting peer's score: what a worker without a
     /// fresh report scores before its own in-flight.
     peer_baseline: f64,
@@ -561,16 +582,30 @@ impl LeastLoadPolicy {
         load: &WorkerLoadResponse,
         pressure_scored: bool,
     ) -> Option<ReportFacts> {
+        let (active_kv_tokens, decode_drain_rate) =
+            if matches!(worker.worker_type(), WorkerType::Decode) {
+                let (active_kv, verified, div) =
+                    worker.metadata().decode_load_options().summarize(load);
+                (
+                    active_kv.map(|t| t as f64),
+                    self.default_throughput * f64::from(verified.unwrap_or(1).max(1))
+                        / f64::from(div.max(1)),
+                )
+            } else {
+                (None, self.default_throughput)
+            };
         let facts = ReportFacts {
             queued_tokens: self.queued_tokens(load),
             running_estimated_tokens: self.running_estimated_tokens(load),
             reported_requests: u64::try_from(load.total_running_reqs() + load.total_waiting_reqs())
                 .unwrap_or(0),
+            decode_drain_rate,
             kv_pressure: load.effective_kv_pressure(),
             token_usage: load.effective_token_usage(),
             resident_tokens: load
                 .total_resident_tokens()
                 .map(|tokens| tokens.max(0) as f64),
+            active_kv_tokens,
             live_rate: Self::live_drain_rate(worker, load),
         };
         (!(pressure_scored && facts.kv_pressure.is_nan())).then_some(facts)
@@ -624,8 +659,10 @@ impl LeastLoadPolicy {
     /// Expected-wait score for a resolved candidate (lower is better).
     ///
     /// `nominal_throughput` (a peer-derived mean) estimates drain rate for a
-    /// worker missing a fresh snapshot or reporting no live rate;
-    /// `fleet_has_loads` is false only when no
+    /// prefill/encode worker missing a fresh snapshot or reporting no live rate,
+    /// while regular workers drain at `default_throughput` and decode workers
+    /// drain at `decode_drain_rate` (or `default_throughput / attention_dp_divisor`
+    /// when a snapshot is missing). `fleet_has_loads` is false only when no
     /// worker reports at all, in which case we fall back to join-shortest-queue
     /// on the live in-flight count (which, unlike the since-poll estimate,
     /// reflects completions and so suits backends that never report loads).
@@ -633,21 +670,27 @@ impl LeastLoadPolicy {
         let ScoreInputs {
             nominal_throughput,
             fleet_has_loads,
+            decode_uses_active_kv,
             peer_baseline,
         } = *inputs;
         match candidate.report {
             Some(report) => {
                 let queued_tokens = report.queued_tokens
-                    + report.running_estimated_tokens
+                    + Self::running_tokens(worker, &report, decode_uses_active_kv)
                     + Self::unaccounted_requests(
                         worker,
                         report.reported_requests,
                         candidate.since_poll_requests,
                     ) as f64
-                        * f64::from(self.mean_prefill_tokens);
+                        * self.mean_prefill_tokens as f64;
                 ExpectedWait::new(
                     queued_tokens,
-                    self.drain_rate_for(worker, report.live_rate, nominal_throughput),
+                    self.drain_rate_for(
+                        worker,
+                        report.live_rate,
+                        nominal_throughput,
+                        report.decode_drain_rate,
+                    ),
                     report.kv_pressure,
                     self.kv_pressure_weight,
                 )
@@ -659,7 +702,17 @@ impl LeastLoadPolicy {
             // idle, or every request would herd onto the one worker whose
             // report is missing; nor must it be starved.
             None if fleet_has_loads => {
-                let rate = self.drain_rate_for(worker, None, nominal_throughput);
+                let rate = match worker.worker_type() {
+                    WorkerType::Decode => {
+                        let div = worker
+                            .metadata()
+                            .decode_load_options()
+                            .attention_dp_divisor(None);
+                        self.default_throughput / f64::from(div)
+                    }
+                    WorkerType::Regular => self.default_throughput,
+                    WorkerType::Prefill | WorkerType::Encode => nominal_throughput,
+                };
                 peer_baseline + worker.load() as f64 * self.mean_prefill_tokens as f64 / rate
             }
             // Whole fleet dark (cold start, or a backend that never reports
@@ -678,8 +731,10 @@ impl LeastLoadPolicy {
     ///   servers): dividing queued, running, and since-poll work by
     ///   `gen_throughput` cancels the running count and prices new prompts lower
     ///   on busier workers, pulling traffic onto the busiest worker until KV
-    ///   saturation. Returning `None` drains every decode and regular worker at
-    ///   `default_throughput`.
+    ///   saturation. Returning `None` delegates draining to `drain_rate_for`,
+    ///   which uses the report's `decode_drain_rate` (`default_throughput`
+    ///   scaled by verified DP ranks over the attention-DP divisor) for decode
+    ///   workers and `default_throughput` for regular workers.
     /// - Encode workers use live generation throughput from ranks with requests
     ///   running (see `live_throughput`).
     ///
@@ -711,28 +766,28 @@ impl LeastLoadPolicy {
     /// live rate when it has one (`live_rate`, from `Self::live_drain_rate`:
     /// measured input capacity for prefill, `live_throughput` for encode), else
     /// `nominal_throughput`. Decode and regular workers never call this helper;
-    /// [`Self::drain_rate_for`] returns `self.default_throughput` for them
-    /// unconditionally.
+    /// [`Self::drain_rate_for`] returns `decode_drain_rate` for decode workers
+    /// and `self.default_throughput` unconditionally for regular workers.
     fn drain_rate(live_rate: Option<f64>, nominal_throughput: f64) -> f64 {
         live_rate.unwrap_or(nominal_throughput)
     }
 
-    /// Effective drain rate for `worker`: decode and regular (aggregated)
-    /// workers always use `default_throughput` even in a mixed slice, while
-    /// prefill/encode roles use their live rate or `nominal_throughput`.
+    /// Effective drain rate for `worker`: decode uses `decode_drain_rate`,
+    /// regular (aggregated) uses `default_throughput`, and prefill/encode
+    /// use their live rate or `nominal_throughput`.
     fn drain_rate_for(
         &self,
         worker: &Arc<dyn Worker>,
         live_rate: Option<f64>,
         nominal_throughput: f64,
+        decode_drain_rate: f64,
     ) -> f64 {
-        if matches!(
-            worker.worker_type(),
-            WorkerType::Decode | WorkerType::Regular
-        ) {
-            self.default_throughput
-        } else {
-            Self::drain_rate(live_rate, nominal_throughput)
+        match worker.worker_type() {
+            WorkerType::Decode => decode_drain_rate,
+            WorkerType::Regular => self.default_throughput,
+            WorkerType::Prefill | WorkerType::Encode => {
+                Self::drain_rate(live_rate, nominal_throughput)
+            }
         }
     }
 
@@ -747,22 +802,35 @@ impl LeastLoadPolicy {
     /// starved by one. The baseline is computed only when some candidate
     /// lacks a report, so the common all-reporting case pays nothing for it.
     fn score_inputs(&self, workers: &[Arc<dyn Worker>], candidates: &[Candidate]) -> ScoreInputs {
-        let (tp_sum, tp_count) = candidates
-            .iter()
-            .filter_map(|candidate| candidate.report.and_then(|report| report.live_rate))
-            .fold((0.0, 0u32), |(s, n), t| (s + t, n + 1));
+        let mut tp_sum = 0.0f64;
+        let mut tp_count = 0u32;
+        let mut reporting = 0usize;
+        let mut decode_reporting = false;
+        let mut decode_all_active_kv = true;
+        for candidate in candidates {
+            if let Some(report) = candidate.report {
+                reporting += 1;
+                if let Some(rate) = report.live_rate {
+                    tp_sum += rate;
+                    tp_count += 1;
+                }
+                if matches!(workers[candidate.idx].worker_type(), WorkerType::Decode) {
+                    decode_reporting = true;
+                    if report.active_kv_tokens.is_none() {
+                        decode_all_active_kv = false;
+                    }
+                }
+            }
+        }
         let nominal_throughput = if tp_count > 0 && tp_sum.is_finite() {
             tp_sum / tp_count as f64
         } else {
             self.default_throughput
         };
-        let reporting = candidates
-            .iter()
-            .filter(|candidate| candidate.report.is_some())
-            .count();
         let mut inputs = ScoreInputs {
             nominal_throughput,
             fleet_has_loads: reporting > 0,
+            decode_uses_active_kv: decode_reporting && decode_all_active_kv,
             peer_baseline: 0.0,
         };
         if reporting < candidates.len() {
@@ -876,12 +944,34 @@ impl LeastLoadPolicy {
 
     /// Load snapshots do not report remaining running token-work. Keep running
     /// requests visible after the poll resets dispatch credit, including during
-    /// a mixed-version rollout: optional KV fields must not change this cost.
+    /// a mixed-version rollout: optional KV fields must not change this cost
+    /// for non-decode roles or mixed ratio-only decode pools.
     fn running_estimated_tokens(&self, load: &WorkerLoadResponse) -> f64 {
         load.loads
             .iter()
             .map(|rank| rank.num_running_reqs.max(0) as f64 * self.mean_prefill_tokens as f64)
             .sum()
+    }
+
+    /// Running-request token-work for `worker`.
+    ///
+    /// Decode workers keep each active request's KV context across its full
+    /// generation lifetime. When every reporting decode peer carries absolute
+    /// active KV token counts (`decode_uses_active_kv`), running work is
+    /// floored at `active_kv_tokens` so long-context prompts do not collapse
+    /// to `running * mean_prefill_tokens` on poll release. Other roles and
+    /// mixed ratio-only decode pools keep `running * mean_prefill_tokens`.
+    fn running_tokens(
+        worker: &Arc<dyn Worker>,
+        report: &ReportFacts,
+        decode_uses_active_kv: bool,
+    ) -> f64 {
+        if decode_uses_active_kv && matches!(worker.worker_type(), WorkerType::Decode) {
+            if let Some(active_kv) = report.active_kv_tokens {
+                return active_kv.max(report.running_estimated_tokens);
+            }
+        }
+        report.running_estimated_tokens
     }
 
     /// Requests the router holds on `worker` beyond what its report and the
@@ -1120,11 +1210,18 @@ impl LeastLoadPolicy {
                     "source": "expected_wait", "worker": worker.redacted_url(), "score": score,
                     "score_unit": if inputs.fleet_has_loads { "seconds" } else { "requests" },
                     "queued_tokens": report.map(|report| report.queued_tokens),
-                    "running_estimated_tokens": report.map(|report| report.running_estimated_tokens),
+                    "running_estimated_tokens": report.map(|report| {
+                        Self::running_tokens(worker, &report, inputs.decode_uses_active_kv)
+                    }),
                     "kv_pressure": report.map(|report| report.kv_pressure),
                     "resident_token_usage": report.map(|report| report.token_usage),
                     "drain_rate": report.map(|report| {
-                        self.drain_rate_for(worker, report.live_rate, inputs.nominal_throughput)
+                        self.drain_rate_for(
+                            worker,
+                            report.live_rate,
+                            inputs.nominal_throughput,
+                            report.decode_drain_rate,
+                        )
                     }),
                     "since_poll_tokens": candidate.since_poll_tokens,
                     "unaccounted_requests": report.map(|report| {
@@ -1272,6 +1369,7 @@ mod tests {
     use std::collections::HashMap;
 
     use openai_protocol::worker::SchedulerLoadSnapshot;
+    use smg_grpc_client::{common_proto, sglang_proto};
     use smg_worker::{
         identity::basic::WorkerType,
         load::state::{one_rank_load, one_rank_load_reqs_only, TestFeed},
@@ -1946,6 +2044,7 @@ mod tests {
         let inputs = ScoreInputs {
             nominal_throughput: 2000.0,
             fleet_has_loads: true,
+            decode_uses_active_kv: false,
             peer_baseline: 0.0,
         };
         let candidates = policy.resolve_for_test(&workers, &[0, 1]);
@@ -3090,5 +3189,263 @@ mod tests {
             "the second pick, after one credit, agrees"
         );
         assert_eq!(seven.2, eight.2, "the tallies agree");
+    }
+
+    fn decode_rank_load(
+        dp_rank: i32,
+        running: i32,
+        capacity: i32,
+        token_usage: f64,
+        active_token_usage: Option<f64>,
+    ) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank,
+            num_running_reqs: running,
+            num_used_tokens: (token_usage * f64::from(capacity)).round() as i32,
+            max_total_num_tokens: capacity,
+            token_usage,
+            active_token_usage,
+            ..Default::default()
+        }
+    }
+
+    fn decode_response(ranks: Vec<SchedulerLoadSnapshot>) -> WorkerLoadResponse {
+        WorkerLoadResponse {
+            dp_rank_count: i32::try_from(ranks.len()).unwrap_or(1),
+            loads: ranks,
+            ..Default::default()
+        }
+    }
+
+    /// Decode `least_load` floors running work at active KV tokens across poll
+    /// releases, keeps the `running * p̄` floor for short prompts, falls back
+    /// uniformly beside ratio-only or `TokenSpeed` peers, isolates `NaN`
+    /// pressure reports, and scales drain capacity by `dp_ranks / attn_dp_width`.
+    #[test]
+    fn decode_prices_active_kv_across_polls_and_scales_dp_drain() {
+        use smg_worker::identity::basic::RuntimeType;
+
+        let policy = LeastLoadPolicy::with_params(0.15, 1_024, 2_000.0).with_tie_break_seed(7);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        let decode_worker = |url: &str,
+                             rt: Option<RuntimeType>,
+                             dp: Option<(usize, usize)>,
+                             attn_dp: Option<&str>|
+         -> Arc<dyn Worker> {
+            let mut b = BasicWorkerBuilder::new(url).worker_type(WorkerType::Decode);
+            if let Some(rt) = rt {
+                b = b.runtime_type(rt);
+            }
+            if let Some((rank, size)) = dp {
+                b = b.dp_config(rank, size);
+            }
+            if let Some(w) = attn_dp {
+                b = b.label("attn_dp_size", w);
+            }
+            Arc::new(b.build())
+        };
+        let publish = |entries: Vec<(&Arc<dyn Worker>, WorkerLoadResponse)>| {
+            let map: HashMap<_, _> = entries
+                .into_iter()
+                .map(|(w, r)| (w.url().to_string(), r))
+                .collect();
+            feed.publish(&map);
+        };
+
+        let one = |running, cap, usage, active| {
+            decode_response(vec![decode_rank_load(0, running, cap, usage, active)])
+        };
+        let multi = |n: i32, cap, usage| {
+            decode_response(
+                (0..n)
+                    .map(|r| decode_rank_load(r, 1, cap, usage, None))
+                    .collect(),
+            )
+        };
+        let d0 = worker_of("http://decode-0:8000", WorkerType::Decode);
+        let d1 = worker_of("http://decode-1:8000", WorkerType::Decode);
+        let workers = vec![Arc::clone(&d0), Arc::clone(&d1)];
+
+        // D0 holds 3 long-context streams (136.5k / 195k KV); D1 is idle, then
+        // takes 2 running (91k KV) at the mid-burst poll.
+        publish(vec![
+            (&d0, one(3, 195_000, 0.70, None)),
+            (&d1, one(0, 195_000, 0.0, None)),
+        ]);
+        let prompt = vec![1u32; 45_500];
+        let info = SelectWorkerInfo {
+            tokens: Some(&prompt),
+            ..Default::default()
+        };
+        let mut to_d1 = 0usize;
+        for step in 0..6 {
+            to_d1 += usize::from(policy.select_worker(&workers, &info) == Some(1));
+            if step == 2 {
+                publish(vec![
+                    (&d0, one(3, 195_000, 0.70, None)),
+                    (&d1, one(2, 195_000, 91_000.0 / 195_000.0, None)),
+                ]);
+            }
+        }
+        assert!(to_d1 >= 5, "expected >=5/6 dispatches on D1, got {to_d1}");
+
+        // Idle SGLang rank with 70% retained prefix cache (`active_token_usage = Some(0.0)`)
+        // scores 0.0 and beats a busy peer on both polled and pushed wire paths.
+        let idle_proto = sglang_proto::SchedulerLoad {
+            dp_rank: 0,
+            num_used_tokens: 136_500,
+            max_total_num_tokens: 195_000,
+            token_usage: 0.70,
+            active_token_usage: Some(0.0),
+            ..Default::default()
+        };
+        let pushed_record = common_proto::EngineLoad::from(&idle_proto);
+        let polled = WorkerLoadResponse::from(sglang_proto::GetLoadsResponse {
+            dp_rank_count: 1,
+            loads: vec![idle_proto],
+            dp_rank_count_verified: true,
+            ..Default::default()
+        });
+        let pushed = decode_response(vec![SchedulerLoadSnapshot::from(&pushed_record)]);
+        for idle_report in [polled, pushed] {
+            publish(vec![(&d0, idle_report), (&d1, one(1, 195_000, 0.10, None))]);
+            let cands = policy.resolve_for_test(&workers, &[0, 1]);
+            let inputs = policy.score_inputs(&workers, &cands);
+            assert_eq!(policy.score(&workers[0], &cands[0], &inputs), 0.0);
+            assert!(policy.score(&workers[1], &cands[1], &inputs) > 0.0);
+        }
+
+        // Short-context concurrency floor (`24 * 1024 > 12_000` active KV) still governs.
+        publish(vec![
+            (&d0, one(24, 200_000, 0.06, None)),
+            (&d1, one(1, 200_000, 0.06, None)),
+        ]);
+        let cands = policy.resolve_for_test(&workers, &[0, 1]);
+        let inputs = policy.score_inputs(&workers, &cands);
+        assert!(inputs.decode_uses_active_kv);
+        let b06 = 0.15 * 0.06 / 0.94;
+        assert!(
+            (policy.score(&workers[0], &cands[0], &inputs) - (24.0 * 1_024.0 / 2_000.0 + b06))
+                .abs()
+                < 1e-9
+        );
+
+        // Mixed ratio-only fallback (`max_total_num_tokens = 0`) disables active KV uniformly.
+        publish(vec![
+            (&d0, one(1, 200_000, 0.50, None)),
+            (&d1, one(1, 0, 0.06, None)),
+        ]);
+        let cands = policy.resolve_for_test(&workers, &[0, 1]);
+        let inputs = policy.score_inputs(&workers, &cands);
+        assert!(!inputs.decode_uses_active_kv);
+        assert!(
+            (policy.score(&workers[0], &cands[0], &inputs) - (1_024.0 / 2_000.0 + 0.15)).abs()
+                < 1e-9
+        );
+
+        // `NaN` pressure peer scores as missing without disabling active-KV on healthy peers.
+        let d2 = worker_of("http://decode-nan:8000", WorkerType::Decode);
+        let three = vec![Arc::clone(&d0), Arc::clone(&d1), Arc::clone(&d2)];
+        publish(vec![
+            (&d0, one(1, 200_000, 0.50, None)),
+            (&d1, one(1, 200_000, 0.05, None)),
+            (&d2, one(1, 200_000, f64::NAN, None)),
+        ]);
+        let cands = policy.resolve_for_test(&three, &[0, 1, 2]);
+        let inputs = policy.score_inputs(&three, &cands);
+        assert!(inputs.decode_uses_active_kv);
+        assert!(
+            (policy.score(&three[0], &cands[0], &inputs) - (100_000.0 / 2_000.0 + 0.15)).abs()
+                < 1e-9
+        );
+
+        // Heterogeneous DP & attention-DP drain scaling: DP=2 (4k), grouped adp=4 (2k),
+        // rank-pinned adp=4 reported & missing (500 tok/s).
+        let dp2 = worker_of("http://decode-dp2:8000", WorkerType::Decode);
+        let grouped = decode_worker("http://decode-adp-g:8000", None, None, Some("4"));
+        let pinned = decode_worker("http://decode-adp-p:8000", None, Some((0, 4)), Some("4"));
+        let missing = decode_worker("http://decode-adp-m:8000", None, Some((1, 4)), Some("4"));
+        missing.increment_load();
+        let dp_fleet = vec![dp2, grouped, pinned, missing];
+        publish(vec![
+            (&dp_fleet[0], multi(2, 100_000, 0.20)),
+            (&dp_fleet[1], multi(4, 25_000, 0.20)),
+            (&dp_fleet[2], one(1, 25_000, 0.20, None)),
+        ]);
+        let cands = policy.resolve_for_test(&dp_fleet, &[0, 1, 2, 3]);
+        let inputs = policy.score_inputs(&dp_fleet, &cands);
+        let b20 = 0.15 * 0.20 / 0.80;
+        let base = 10.0 + b20;
+        for (idx, expected) in [(0, base), (1, base), (2, base), (3, base + 1_024.0 / 500.0)] {
+            assert!((policy.score(&dp_fleet[idx], &cands[idx], &inputs) - expected).abs() < 1e-9);
+        }
+
+        // TokenSpeed opts out of active-KV pricing and scales 4-rank `attn_dp_size=4`
+        // (and unlabeled TokenSpeed groups when `GetServerInfo` fails) to 1x drain.
+        for label in [Some("4"), None] {
+            let ts_adp = decode_worker(
+                "http://decode-ts:8000",
+                Some(RuntimeType::TokenSpeed),
+                None,
+                label,
+            );
+            let ts_fleet = vec![ts_adp, Arc::clone(&d0)];
+            publish(vec![
+                (&ts_fleet[0], multi(4, 25_000, 0.20)),
+                (&ts_fleet[1], one(1, 100_000, 0.20, None)),
+            ]);
+            let cands = policy.resolve_for_test(&ts_fleet, &[0, 1]);
+            let inputs = policy.score_inputs(&ts_fleet, &cands);
+            assert!(!inputs.decode_uses_active_kv);
+            assert!(
+                (policy.score(&ts_fleet[0], &cands[0], &inputs) - (4.0 * 1_024.0 / 2_000.0 + b20))
+                    .abs()
+                    < 1e-9
+            );
+        }
+
+        // JSON-ingested HTTP report with counts but omitted usage ratio falls
+        // back uniformly across the pool, while explicit zero keeps active KV.
+        let omitted_ratio: WorkerLoadResponse = serde_json::from_str(
+            r#"{"dp_rank_count":1,"loads":[{"dp_rank":0,"num_running_reqs":1,"num_used_tokens":900,"max_total_num_tokens":1000}]}"#,
+        )
+        .unwrap();
+        publish(vec![
+            (&d0, one(1, 200_000, 0.50, None)),
+            (&d1, omitted_ratio),
+        ]);
+        let cands = policy.resolve_for_test(&workers, &[0, 1]);
+        assert!(!policy.score_inputs(&workers, &cands).decode_uses_active_kv);
+
+        // Mixed-rank `[0.9, absent]` averages only measured pressure (0.9) so it loses
+        // to single-rank `0.6`, whereas explicit `[0.9, 0.0]` retains 0.45 (`worker.rs` tests ratio).
+        let mixed_rank_omitted: WorkerLoadResponse = serde_json::from_str(
+            r#"{"dp_rank_count":2,"loads":[{"dp_rank":0,"num_running_reqs":1,"num_used_tokens":180000,"max_total_num_tokens":200000,"token_usage":0.9},{"dp_rank":1,"num_running_reqs":1,"num_used_tokens":180000,"max_total_num_tokens":200000}]}"#,
+        )
+        .unwrap();
+        publish(vec![
+            (&d0, mixed_rank_omitted),
+            (&d1, one(1, 100_000, 0.60, None)),
+        ]);
+        let cands = policy.resolve_for_test(&workers, &[0, 1]);
+        let inputs = policy.score_inputs(&workers, &cands);
+        assert!(!inputs.decode_uses_active_kv);
+        assert!(
+            policy.score(&workers[0], &cands[0], &inputs)
+                > policy.score(&workers[1], &cands[1], &inputs)
+        );
+
+        let explicit_zero: WorkerLoadResponse = serde_json::from_str(
+            r#"{"dp_rank_count":1,"loads":[{"dp_rank":0,"num_running_reqs":0,"num_used_tokens":0,"max_total_num_tokens":1000,"token_usage":0.0}]}"#,
+        )
+        .unwrap();
+        publish(vec![
+            (&d0, one(1, 200_000, 0.50, None)),
+            (&d1, explicit_zero),
+        ]);
+        let cands = policy.resolve_for_test(&workers, &[0, 1]);
+        let inputs = policy.score_inputs(&workers, &cands);
+        assert!(inputs.decode_uses_active_kv);
+        assert_eq!(policy.score(&workers[1], &cands[1], &inputs), 0.0);
     }
 }

@@ -23,9 +23,12 @@ use crate::{
         },
         builder::BasicWorkerBuilder,
         endpoint::Endpoint,
+        metadata::attention_dp_width_from_labels,
     },
     jobs::WorkerRegistrationMode,
-    labels::{has_control_character, SUPPORTS_VISION_LABEL},
+    labels::{
+        has_control_character, ATTN_DP_SIZE_LABEL, ENABLE_DP_ATTENTION_LABEL, SUPPORTS_VISION_LABEL,
+    },
     model_card::ModelCard,
     model_type::ModelType,
     registry::WorkerOrigin,
@@ -847,22 +850,15 @@ pub fn report_for_rank(
 
 /// The labels that size a rank's share of the engine's window
 /// (`attention_dp_width`).
-pub const DP_WIDTH_LABELS: [&str; 2] = ["attn_dp_size", "enable_dp_attention"];
+pub const DP_WIDTH_LABELS: [&str; 2] = [ATTN_DP_SIZE_LABEL, ENABLE_DP_ATTENTION_LABEL];
 
 /// Read the width that shares a window. A reported attention-DP width
 /// excludes replicas. With only the attention-DP flag, use the rank count.
 fn attention_dp_width(labels: &HashMap<String, String>, size: usize) -> Option<u64> {
-    let resolved = labels
-        .get("attn_dp_size")
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|width| *width > 1);
-    if resolved.is_some() {
-        return resolved;
+    match attention_dp_width_from_labels(labels)? {
+        0 => Some(size as u64),
+        width => Some(u64::from(width)),
     }
-    labels
-        .get("enable_dp_attention")
-        .is_some_and(|value| value == "true")
-        .then_some(size as u64)
 }
 
 /// The refusal of a create for an address that already has a worker.

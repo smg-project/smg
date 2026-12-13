@@ -64,6 +64,12 @@ pub fn cache_partition_support(worker: &dyn Worker) -> (bool, bool) {
     (passes("cache_salt"), passes("extra_key"))
 }
 
+/// Explicit SGLang attention-DP group width label (`attn_dp_size > 1`).
+pub const ATTN_DP_SIZE_LABEL: &str = "attn_dp_size";
+
+/// Legacy SGLang boolean label placing all DP schedulers in one attention-DP group.
+pub const ENABLE_DP_ATTENTION_LABEL: &str = "enable_dp_attention";
+
 /// The label that carries the media processor a worker advertises
 /// (`GetServerInfo.mm_processor`): how it processes the media a request
 /// hands it by reference. A worker with no such label processes none. The
@@ -201,7 +207,7 @@ pub fn routing_dp_width_from_labels(
             })
             .transpose()
     };
-    let (dp_size, attn_dp_size) = (width("dp_size")?, width("attn_dp_size")?);
+    let (dp_size, attn_dp_size) = (width("dp_size")?, width(ATTN_DP_SIZE_LABEL)?);
     if dp_size.is_none() && attn_dp_size.is_none() {
         return Ok(None);
     }

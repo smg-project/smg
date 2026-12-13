@@ -14,7 +14,7 @@ pub use engine_zmq_adapter::{
 };
 use llm_tokenizer::traits::Tokenizer;
 use smg_grpc_client::engine_labels::{ModelInfo, ServerInfo};
-use smg_worker::identity::basic::CONTEXT_WINDOW_LABELS;
+use smg_worker::{identity::basic::CONTEXT_WINDOW_LABELS, labels::ATTN_DP_SIZE_LABEL};
 
 use crate::routers::{common::placement::CountAtSend, grpc::proto_wrapper::ProtoGenerateRequest};
 
@@ -79,7 +79,7 @@ pub(crate) fn link_labels(client: &ZmqEngineClient) -> HashMap<String, String> {
 }
 
 /// The labels of [`tokenspeed_running_window`].
-const RUNNING_WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "attn_dp_size"];
+const RUNNING_WINDOW_LABELS: [&str; 2] = ["max_num_seqs", ATTN_DP_SIZE_LABEL];
 
 /// A ZMQ worker's `record` of its engine's labels with what its link reports
 /// now. The record holds a rank worker's running window as that rank's
@@ -96,19 +96,18 @@ pub(crate) fn refreshed_labels(
     fresh
 }
 
-/// A TokenSpeed link's running window as the engine's report carries it:
-/// `max_num_seqs`, which every engine of a group declares as the whole
-/// group's, and the number of attention-DP ranks that share it, so a rank
-/// worker takes its share (`labels_for_rank`) and a grouped worker the whole.
-/// An engine that declares no window gives none.
+/// A TokenSpeed link's running window (`max_num_seqs`, when the engine
+/// declares one) and connected attention-DP width (`attn_dp_size`, whenever
+/// `engines > 1`, independent of whether a running window was declared), so a
+/// rank worker takes its share (`labels_for_rank`) and decode `least_load`
+/// scales the group's drain rate by its shared attention-DP width.
 fn tokenspeed_running_window(max_num_seqs: u64, engines: usize) -> HashMap<String, String> {
     let mut labels = HashMap::new();
-    if max_num_seqs == 0 {
-        return labels;
+    if max_num_seqs > 0 {
+        labels.insert("max_num_seqs".to_string(), max_num_seqs.to_string());
     }
-    labels.insert("max_num_seqs".to_string(), max_num_seqs.to_string());
     if engines > 1 {
-        labels.insert("attn_dp_size".to_string(), engines.to_string());
+        labels.insert(ATTN_DP_SIZE_LABEL.to_string(), engines.to_string());
     }
     labels
 }

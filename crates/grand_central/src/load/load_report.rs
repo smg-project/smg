@@ -6,7 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use smg_worker::worker::{NamedValue, WorkerLoadResponse};
+use smg_worker::{
+    identity::metadata::DecodeLoadOptions,
+    worker::{NamedValue, WorkerLoadResponse},
+};
 
 use crate::{
     document::spec::AcrossRanks,
@@ -35,7 +38,13 @@ pub fn load_row(
     sampled_at: Instant,
     source: SignalSource,
 ) -> LoadRow {
-    let (mut row, oldest) = sampled_row(report, role, sampled_at, source);
+    let (mut row, oldest) = sampled_row_with_options(
+        report,
+        role,
+        DecodeLoadOptions::default(),
+        sampled_at,
+        source,
+    );
     let age = now.saturating_duration_since(oldest).as_millis();
     row.report_age_ms = u32::try_from(age).unwrap_or(u32::MAX);
     row
@@ -43,9 +52,10 @@ pub fn load_row(
 
 /// The summed row with age zero and the oldest sample in the sum.
 /// A decision sets the age later on its own clock.
-pub(crate) fn sampled_row(
+pub(crate) fn sampled_row_with_options(
     report: &WorkerLoadResponse,
     role: Role,
+    options: DecodeLoadOptions,
     sampled_at: Instant,
     source: SignalSource,
 ) -> (LoadRow, Instant) {
@@ -55,9 +65,17 @@ pub(crate) fn sampled_row(
     let mut uncached: i64 = 0;
     let mut max_running: i64 = 0;
     let mut kv_usage = 0.0f64;
+    let mut kv_usage_count = 0usize;
     let mut active_kv = 0.0f64;
+    let mut active_kv_count = 0usize;
     let mut live_rate = 0.0f64;
     let complete = report.lists_every_rank();
+    let is_decode = role == Role::Decode;
+    let (active_kv_tokens, verified_dp_ranks, attn_dp_width) = if is_decode {
+        options.summarize(report)
+    } else {
+        (None, None, 1)
+    };
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
     for rank in &report.loads {
@@ -67,8 +85,14 @@ pub(crate) fn sampled_row(
         queued += i64::from(rank.num_waiting_reqs);
         uncached += i64::from(rank.num_waiting_uncached_tokens);
         max_running += i64::from(rank.max_running_requests);
-        kv_usage += rank.token_usage;
-        active_kv += rank.active_token_usage.unwrap_or(rank.token_usage);
+        if let Some(usage) = rank.measured_token_usage() {
+            kv_usage += usage;
+            kv_usage_count += 1;
+        }
+        if let Some(active) = rank.measured_active_token_usage() {
+            active_kv += active;
+            active_kv_count += 1;
+        }
         match role {
             Role::Prefill => {
                 prefill_rate = prefill_rate
@@ -88,13 +112,13 @@ pub(crate) fn sampled_row(
     if role == Role::Prefill {
         live_rate = prefill_rate.unwrap_or(0.0);
     }
-    let ranks = report.loads.len().max(1) as f64;
+    let mean = |sum: f64, count: usize| if count == 0 { 0.0 } else { sum / count as f64 };
     let row = LoadRow {
         running: narrow(running),
         queued: narrow(queued),
         waiting_uncached_tokens: narrow(uncached),
-        kv_usage_permille: permille(kv_usage / ranks),
-        active_kv_permille: permille(active_kv / ranks),
+        kv_usage_permille: permille(mean(kv_usage, kv_usage_count)),
+        active_kv_permille: permille(mean(active_kv, active_kv_count)),
         live_rate: if live_rate.is_finite() && live_rate > 0.0 {
             // Zero says no rate: cut to it, a rate under one token a second
             // would drain its row at the mean rate of the row's peers.
@@ -105,6 +129,12 @@ pub(crate) fn sampled_row(
         resident_tokens: resident.map_or(0, narrow),
         // Counted when the report is complete and every rank it lists sends it.
         resident_counted: resident.is_some(),
+        active_kv_tokens: active_kv_tokens
+            .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX)),
+        active_kv_tokens_counted: active_kv_tokens.is_some(),
+        active_kv_invalid: is_decode && active_kv.is_nan(),
+        dp_ranks: verified_dp_ranks.map_or(0, |n| u16::try_from(n).unwrap_or(u16::MAX)),
+        attn_dp_width: u16::try_from(attn_dp_width).unwrap_or(u16::MAX),
         report_age_ms: 0,
         source,
         max_running: narrow(max_running),

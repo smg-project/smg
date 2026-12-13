@@ -672,6 +672,10 @@ message SchedulerLoad {
   // measurement; absent if unknown or stale. Numbered 18 (the next free
   // number) so the existing field numbers stay stable.
   optional double prefill_throughput = 18;
+  // Non-evictable KV occupancy, excluding retained prefix cache (for example
+  // `0.0` once engine-confirmed completion empties the rank). Absent on old
+  // workers.
+  optional double active_token_usage = 19;
   // Values the engine reports by name, as a pushed record carries them
   // (smg.grpc.common.EngineLoad.values, under the same field number). An
   // answer's list is that answer's alone: a name it leaves out says nothing

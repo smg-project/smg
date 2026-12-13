@@ -2161,7 +2161,13 @@ impl Held {
         if !sample.starting && !report_samples(report, sampled_at, &mut self.samples) {
             return false;
         }
-        let (mut row, at) = stated_report(report, sampled_at, self.role, clock);
+        let (mut row, at) = stated_report(
+            report,
+            sampled_at,
+            self.role,
+            self.worker.metadata().decode_load_options(),
+            clock,
+        );
         if sample.starting {
             // A start supersedes previous rank samples and acknowledges no sends.
             self.samples.clear();

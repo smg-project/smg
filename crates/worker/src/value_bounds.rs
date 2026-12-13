@@ -8,12 +8,11 @@ use std::{fmt, sync::Arc};
 
 use serde::{
     de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor},
-    Deserializer,
+    ser::{self, SerializeStruct},
+    Deserializer, Serializer,
 };
 
-use crate::worker::NamedValue;
-#[cfg(feature = "runtime")]
-use crate::worker::SchedulerLoadSnapshot;
+use crate::worker::{NamedValue, SchedulerLoadSnapshot};
 
 /// How many ranks of a worker a report considers: the ranks below it, and
 /// the one rank of its engine a worker is registered for. A record or a
@@ -75,6 +74,291 @@ pub(crate) fn bound_ranks(
     });
     loads.shrink_to(MAX_RANKS);
     left
+}
+
+/// Deserializes [`SchedulerLoadSnapshot`] via `deserialize` while recording
+/// whether a top-level `"token_usage"` field was present in JSON.
+pub(crate) fn deserialize_snapshot<'de, D: Deserializer<'de>>(
+    source: D,
+    deserialize: impl FnOnce(TrackTokenUsage<'_, D>) -> Result<SchedulerLoadSnapshot, D::Error>,
+) -> Result<(SchedulerLoadSnapshot, bool), D::Error> {
+    let mut saw_token_usage = false;
+    let row = deserialize(TrackTokenUsage {
+        inner: source,
+        saw: &mut saw_token_usage,
+    })?;
+    Ok((row, !saw_token_usage))
+}
+
+/// Serializes [`SchedulerLoadSnapshot`] via `serialize` while omitting the
+/// top-level `"token_usage"` field when it was absent on ingestion.
+pub(crate) fn serialize_snapshot<S: Serializer>(
+    row: &SchedulerLoadSnapshot,
+    serializer: S,
+    serialize: impl FnOnce(&SchedulerLoadSnapshot, SkipTokenUsage<S>) -> Result<S::Ok, S::Error>,
+) -> Result<S::Ok, S::Error> {
+    serialize(row, SkipTokenUsage(serializer))
+}
+
+pub(crate) struct TrackTokenUsage<'a, D> {
+    inner: D,
+    saw: &'a mut bool,
+}
+
+macro_rules! forward_deser_visitor {
+    ($wrapper:ident; $($method:ident),* $(,)?) => {
+        $(fn $method<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+            self.inner.$method($wrapper { inner: v, saw: self.saw })
+        })*
+    };
+}
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for TrackTokenUsage<'_, D> {
+    type Error = D::Error;
+
+    forward_deser_visitor!(TrackVisitor; deserialize_any, deserialize_map);
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        v: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_struct(
+            name,
+            fields,
+            TrackVisitor {
+                inner: v,
+                saw: self.saw,
+            },
+        )
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct enum identifier ignored_any
+    }
+}
+
+struct TrackVisitor<'a, V> {
+    inner: V,
+    saw: &'a mut bool,
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for TrackVisitor<'_, V> {
+    type Value = V::Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.expecting(formatter)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        self.inner.visit_map(TrackMap {
+            inner: map,
+            saw: self.saw,
+        })
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        self.inner.visit_seq(seq)
+    }
+}
+
+struct TrackMap<'a, A> {
+    inner: A,
+    saw: &'a mut bool,
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for TrackMap<'_, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        self.inner.next_key_seed(TrackKeySeed {
+            inner: seed,
+            saw: self.saw,
+        })
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.next_value_seed(seed)
+    }
+}
+
+struct TrackKeySeed<'a, K> {
+    inner: K,
+    saw: &'a mut bool,
+}
+
+impl<'de, K: DeserializeSeed<'de>> DeserializeSeed<'de> for TrackKeySeed<'_, K> {
+    type Value = K::Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, source: D) -> Result<Self::Value, D::Error> {
+        self.inner.deserialize(TrackKey {
+            inner: source,
+            saw: self.saw,
+        })
+    }
+}
+
+struct TrackKey<'a, D> {
+    inner: D,
+    saw: &'a mut bool,
+}
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for TrackKey<'_, D> {
+    type Error = D::Error;
+
+    forward_deser_visitor!(
+        TrackKeyVisitor;
+        deserialize_any,
+        deserialize_identifier,
+        deserialize_str,
+        deserialize_string,
+        deserialize_bytes,
+        deserialize_byte_buf,
+    );
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char option unit
+        unit_struct newtype_struct seq tuple tuple_struct map struct enum
+        ignored_any
+    }
+}
+
+struct TrackKeyVisitor<'a, V> {
+    inner: V,
+    saw: &'a mut bool,
+}
+
+macro_rules! visit_key {
+    ($($method:ident($ty:ty, $expected:expr)),* $(,)?) => {
+        $(fn $method<E: Error>(self, v: $ty) -> Result<Self::Value, E> {
+            if v == $expected {
+                *self.saw = true;
+            }
+            self.inner.$method(v)
+        })*
+    };
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for TrackKeyVisitor<'_, V> {
+    type Value = V::Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.expecting(formatter)
+    }
+
+    visit_key!(
+        visit_str(&str, "token_usage"),
+        visit_borrowed_str(&'de str, "token_usage"),
+        visit_string(String, "token_usage"),
+        visit_bytes(&[u8], b"token_usage"),
+        visit_borrowed_bytes(&'de [u8], b"token_usage"),
+        visit_byte_buf(Vec<u8>, b"token_usage"),
+    );
+
+    fn visit_u64<E: Error>(self, v: u64) -> Result<Self::Value, E> {
+        self.inner.visit_u64(v)
+    }
+
+    fn visit_i64<E: Error>(self, v: i64) -> Result<Self::Value, E> {
+        self.inner.visit_i64(v)
+    }
+}
+
+pub(crate) struct SkipTokenUsage<S>(S);
+
+pub(crate) struct SkipTokenUsageStruct<S>(S);
+
+impl<S: SerializeStruct> SerializeStruct for SkipTokenUsageStruct<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_field<T: ?Sized + ser::Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        if key == "token_usage" {
+            return Ok(());
+        }
+        self.0.serialize_field(key, value)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.0.end()
+    }
+}
+
+macro_rules! forward_ser {
+    ($($method:ident($($arg:ident : $ty:ty),*) -> $ret:ty),* $(,)?) => {
+        $(fn $method(self $(, $arg: $ty)*) -> Result<$ret, Self::Error> {
+            self.0.$method($($arg),*)
+        })*
+    };
+}
+
+macro_rules! forward_ser_generic {
+    ($($method:ident<$bound:path>($($arg:ident : $ty:ty),*)),* $(,)?) => {
+        $(fn $method<T: ?Sized + $bound>(self $(, $arg: $ty)*) -> Result<Self::Ok, Self::Error> {
+            self.0.$method($($arg),*)
+        })*
+    };
+}
+
+impl<S: Serializer> Serializer for SkipTokenUsage<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+    type SerializeSeq = S::SerializeSeq;
+    type SerializeTuple = S::SerializeTuple;
+    type SerializeTupleStruct = S::SerializeTupleStruct;
+    type SerializeTupleVariant = S::SerializeTupleVariant;
+    type SerializeMap = S::SerializeMap;
+    type SerializeStruct = SkipTokenUsageStruct<S::SerializeStruct>;
+    type SerializeStructVariant = S::SerializeStructVariant;
+
+    forward_ser!(
+        serialize_bool(v: bool) -> Self::Ok, serialize_i8(v: i8) -> Self::Ok,
+        serialize_i16(v: i16) -> Self::Ok, serialize_i32(v: i32) -> Self::Ok,
+        serialize_i64(v: i64) -> Self::Ok, serialize_u8(v: u8) -> Self::Ok,
+        serialize_u16(v: u16) -> Self::Ok, serialize_u32(v: u32) -> Self::Ok,
+        serialize_u64(v: u64) -> Self::Ok, serialize_f32(v: f32) -> Self::Ok,
+        serialize_f64(v: f64) -> Self::Ok, serialize_char(v: char) -> Self::Ok,
+        serialize_str(v: &str) -> Self::Ok, serialize_bytes(v: &[u8]) -> Self::Ok,
+        serialize_none() -> Self::Ok, serialize_unit() -> Self::Ok,
+        serialize_unit_struct(name: &'static str) -> Self::Ok,
+        serialize_unit_variant(name: &'static str, i: u32, variant: &'static str) -> Self::Ok,
+        serialize_seq(len: Option<usize>) -> Self::SerializeSeq,
+        serialize_tuple(len: usize) -> Self::SerializeTuple,
+        serialize_tuple_struct(name: &'static str, len: usize) -> Self::SerializeTupleStruct,
+        serialize_tuple_variant(name: &'static str, i: u32, var: &'static str, len: usize) -> Self::SerializeTupleVariant,
+        serialize_map(len: Option<usize>) -> Self::SerializeMap,
+        serialize_struct_variant(name: &'static str, i: u32, var: &'static str, len: usize) -> Self::SerializeStructVariant,
+    );
+
+    forward_ser_generic!(
+        serialize_some<ser::Serialize>(value: &T),
+        serialize_newtype_struct<ser::Serialize>(name: &'static str, value: &T),
+        serialize_newtype_variant<ser::Serialize>(name: &'static str, variant_index: u32, variant: &'static str, value: &T),
+        collect_str<fmt::Display>(value: &T),
+    );
+
+    fn serialize_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        self.0
+            .serialize_struct(name, len.saturating_sub(1))
+            .map(SkipTokenUsageStruct)
+    }
 }
 
 /// Reads the rows of a polled answer: the first row alone, and from a
