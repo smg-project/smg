@@ -166,7 +166,6 @@ fn a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent() {
     tried(a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent_in_a_try);
 }
 
-/// One try of the case above, told its number: whether it stood.
 fn a_lazy_init_long_on_the_clock_is_the_decisions_budget_spent_in_a_try(made: u32) -> bool {
     const CASE: &str = "a lazy init long on the clock";
     /// How long the steered clock takes to answer.
@@ -377,7 +376,6 @@ fn a_kept_lazy_init_is_charged_its_fuel_at_the_calibration() {
     tried(a_kept_lazy_init_is_charged_its_fuel_at_the_calibration_in_a_try);
 }
 
-/// One try of the case above, told its number: whether it stood.
 fn a_kept_lazy_init_is_charged_its_fuel_at_the_calibration_in_a_try(made: u32) -> bool {
     const CASE: &str = "a kept lazy init is charged its fuel";
     let runtime = runtime();
@@ -506,8 +504,7 @@ fn a_kept_lazy_init_is_charged_the_larger_of_its_terms_not_their_sum() {
 /// after it, whose time is what the thread had. The window of sixty-four
 /// holds one slow sample and opens nothing, over inits that keep their
 /// instance and over inits that refuse (a threshold of a hundred failures
-/// keeps their count out of it). Before that rule a wait the host serves
-/// was the plugin's sixty-four times, and the window opened. That it stays
+/// keeps their count out of it). That it stays
 /// shut is asserted where no cold decision's thread had half the budget on
 /// the CPU: an `init` that long by a reading is slow by it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -649,8 +646,6 @@ fn a_lazy_init_slow_by_its_own_fuel_on_every_cold_slot_opens_the_window() {
     let mut row = spec("init-burns", guest::record_guest(), mode::BURN_IN_INIT);
     row.fuel_per_micro = CALIBRATION;
     let plugin = loaded(&runtime, row);
-    // The load ran `init` once: its fuel at the calibration, the same every
-    // time.
     let init_micros = u32::try_from(plugin.stats().fuel_used.div_ceil(CALIBRATION)).expect("fits");
     let engine = plugin_engine(&plugin);
     let decide_cold = |seed: u64| {
@@ -706,8 +701,6 @@ fn a_lazy_init_is_read_against_the_init_frame_under_a_request_with_no_budget() {
         let mut gauge = spec("init-gauge", guest::record_guest(), mode::BURN_IN_INIT);
         gauge.fuel_per_micro = CALIBRATION;
         let gauge = loaded(&runtime, gauge);
-        // The load ran `init` once: its fuel at the calibration, the same
-        // every time.
         let init_micros =
             u32::try_from(gauge.stats().fuel_used.div_ceil(CALIBRATION)).expect("fits");
         let mut row = spec(
@@ -779,8 +772,6 @@ fn a_lazy_inits_time_is_in_the_sample_of_the_decision_that_paid_it_alone() {
     let mut row = spec("init-burns", guest::record_guest(), mode::BURN_IN_INIT);
     row.fuel_per_micro = CALIBRATION;
     let plugin = loaded(&runtime, row);
-    // The load ran `init` once: its fuel at the calibration, the same every
-    // time.
     let init_micros = u32::try_from(plugin.stats().fuel_used.div_ceil(CALIBRATION)).expect("fits");
     let engine = plugin_engine(&plugin);
     let decide_under = |seed: u64| {
@@ -910,7 +901,6 @@ fn an_inits_sample_is_read_over_the_init_frame_alone_behind_a_decision_that_char
     );
     for seed in 1..=64 {
         plugin.forget_instance();
-        // The clock's answer of two makes the guest's `init` spin.
         decide_at(3, seed);
     }
     let stats = plugin.stats();
@@ -984,7 +974,6 @@ fn a_call_its_own_bound_ended_marks_no_later_decision() {
                     &Constraints::default(),
                     &mut Scratch::new(),
                 );
-                // One reading of the wall clock's end serves both terms.
                 let on_the_wall = wall.elapsed();
                 let off_the_cpu = on_the_wall.saturating_sub(bound_clock().saturating_sub(cpu));
                 assert!(

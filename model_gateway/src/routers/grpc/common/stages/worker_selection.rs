@@ -241,6 +241,61 @@ impl WorkerSelectionStage {
         }
     }
 
+    /// The widest decode window among the pairs a selection of `model_id`
+    /// under `pin` could place a request on, with the rooms the request needs
+    /// on that decode's runtime (`rooms_on`), when every one of those decodes
+    /// is narrower than its runtime's count: the request can never be held.
+    /// Of equally wide decodes, the one whose runtime needs fewer rooms.
+    /// `None` where one of them holds it or reports no window, where no pair
+    /// exists, and where another router may take the model's requests: an
+    /// HTTP pair or a regular worker, whose routers claim no rooms.
+    /// Membership decides, not health.
+    pub(crate) fn widest_decode_short_of(
+        &self,
+        model_id: &str,
+        pin: Option<WireConstraint>,
+        rooms_on: impl Fn(RuntimeType) -> usize,
+    ) -> Option<(usize, usize)> {
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let mode = self.policy_registry.pd_pairing_mode();
+        if !snapshot.pd_pairs(PdWire::Http, mode).prefill.is_empty()
+            || !snapshot.pool(RoutingPool::GrpcPipelineRegular).is_empty()
+            || !snapshot.pool(RoutingPool::HttpRegular).is_empty()
+        {
+            return None;
+        }
+        let pairs = snapshot.pd_pairs(PdWire::Grpc, mode);
+        let mut read: Vec<&Arc<[Arc<dyn Worker>]>> = Vec::new();
+        let mut widest: Option<(usize, usize)> = None;
+        for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
+            // Prefills with equal descriptors share one list.
+            if !WireConstraint::admits(pin, prefill.as_ref())
+                || read.iter().any(|list| Arc::ptr_eq(list, partners))
+            {
+                continue;
+            }
+            read.push(partners);
+            let runtime = prefill.metadata().spec.runtime_type;
+            let rooms = rooms_on(runtime);
+            for decode in partners.iter().filter(|decode| {
+                WireConstraint::admits(pin, decode.as_ref())
+                    && decode.metadata().spec.runtime_type == runtime
+            }) {
+                let window = usize::from(pd_admission::admission_window(decode.as_ref())?);
+                if rooms <= window {
+                    return None;
+                }
+                let wider = widest.is_none_or(|(needed, widest)| {
+                    window > widest || (window == widest && rooms < needed)
+                });
+                if wider {
+                    widest = Some((rooms, window));
+                }
+            }
+        }
+        widest
+    }
+
     /// Refuse a request that reaches selection more than `timeout` after the
     /// gateway accepted it (`--queue-timeout-secs`); zero leaves the wait
     /// unbounded.
@@ -661,6 +716,7 @@ impl<'a> SelectionInputs<'a> {
             decode_needs_vision: self.demand.decode,
             language_model_reads_grids: self.language_model_reads_grids,
             cache_partition: self.partition,
+            runtime_pin: self.wire,
         }
     }
 
@@ -762,14 +818,14 @@ impl WorkerSelectionStage {
         // by this one call.
         let (policies, input) = (&self.policy_registry, &ctx.input);
         let caller = move || {
-            let (headers, meta) = (&input.headers, &input.tenant_request_meta);
+            let meta = &input.tenant_request_meta;
             let stated = placement::Stated::nothing();
             let callers = policies.callers();
             if input.rate_limit_cell.is_none() || meta.is_none() {
-                return callers.states(stated, headers.as_ref(), meta.as_ref());
+                return callers.states(stated, meta.as_ref());
             }
             let size = || u32::try_from(prep.total_input_token_count()).unwrap_or(u32::MAX);
-            callers.states_sized(stated, headers.as_ref(), meta.as_ref(), size)
+            callers.states_sized(stated, meta.as_ref(), size)
         };
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
@@ -1249,7 +1305,7 @@ impl WorkerSelectionStage {
                 let (policies, caller) = (&self.policy_registry, ctx.caller.as_ref());
                 let restated = move || {
                     let stated = placement::Stated::nothing();
-                    policies.callers().states(stated, headers, caller)
+                    policies.callers().states(stated, caller)
                 };
                 // The registry's engine is read once, as at a first
                 // attempt. A gateway that started none is under no
@@ -1390,7 +1446,7 @@ impl WorkerSelectionStage {
                         .as_ref()
                         .and_then(WorkerSelection::decode)
                         .map_or_else(placement::Stated::nothing, Placed::stated);
-                    policies.callers().states(kept, headers, caller)
+                    policies.callers().states(kept, caller)
                 };
                 let (pair, guard) = self
                     .admit_pd_pair(
@@ -6708,7 +6764,7 @@ mod tests {
                 let acme = caller("auth:acme");
                 until("the spec that binds the tenant", || {
                     let callers = app.policy_registry.callers();
-                    let stated = callers.states(placement::Stated::nothing(), None, Some(&acme));
+                    let stated = callers.states(placement::Stated::nothing(), Some(&acme));
                     stated.tenant != 0
                 })
                 .await;
@@ -9496,6 +9552,7 @@ mod tests {
                 decode_needs_vision: false,
                 language_model_reads_grids: true,
                 cache_partition: CachePartitionDemand::default(),
+                runtime_pin: None,
             },
             wire,
             constraint_decided_on: None,

@@ -155,7 +155,6 @@ fn a_claim_whose_commit_landed_elsewhere_is_withdrawn_before_the_pins_move() {
     assert_eq!(table.pins(s(2)), Some([WorkerId(2), WorkerId(1)]));
     table.dispatched(s(2), SessionVerdict::Claimed(WorkerId(2)), WorkerId(3), 0);
     assert_eq!(table.pins(s(2)), Some([WorkerId(3), WorkerId(1)]));
-    // A dispatch to the claimed worker confirms the claim.
     let seen = table.lookup(s(2), 30, &RULE);
     assert_eq!(
         table.claim(s(2), seen, WorkerId(4), 0, &RULE),
@@ -323,7 +322,6 @@ fn a_word_of_an_older_lease_leaves_a_newer_claim_on_the_same_worker() {
         let seen = table.lookup(s(1), 10, rule);
         assert_eq!(table.claim(s(1), seen, id(2), 10, rule), Claim::Made(id(2)));
         assert_eq!(table.move_claim(s(1), id(2), id(0), 10), pinned);
-        // A later decision claims 2 again.
         let seen = table.lookup(s(1), later, rule);
         assert_eq!(seen, [id(0); 2]);
         assert_eq!(
@@ -343,7 +341,6 @@ fn a_word_of_an_older_lease_leaves_a_newer_claim_on_the_same_worker() {
             _ => ([id(2), id(0)], [id(0); 2]),
         };
         assert_eq!(table.pins(s(1)), Some(joined), "{later}");
-        // The newer lease's own refusal takes its claim back.
         assert_eq!(table.move_claim(s(1), id(2), id(0), later), pinned);
         assert_eq!(table.pins(s(1)), Some(left), "{later}");
     }
@@ -785,7 +782,6 @@ fn a_move_at_the_cap_writes_nothing_into_a_life_its_decision_did_not_read() {
         assert_eq!(table.pins(s(7)), kept, "no move");
         table.dispatched(s(7), SessionVerdict::Respill, id(3), 20);
         assert_eq!(table.pins(s(7)), kept, "no dispatch behind it");
-        // A mover that read this life, and one that states no instant.
         table.respilled(s(7), id(2), 5_000);
         assert_eq!(table.pins(s(7)), Some([id(2), id(5)]), "its reader's");
         table.respilled(s(7), id(4), 0);
@@ -1084,7 +1080,6 @@ fn a_decode_calls_dispatch_takes_the_keys_pin_with_it_from_its_leases_first_clai
     table.respilled(s(1), id(4), 0);
     table.dispatched(s(1), claimed(id(3)), id(3), 10);
     assert_eq!(table.pins(s(1)), Some([id(4), id(3)]), "behind a move");
-    // The lease's refusal takes the call's claim back alone.
     let table = called(id(2));
     assert_eq!(
         table.move_claim(s(1), id(3), id(0), 10),
@@ -1146,7 +1141,6 @@ fn a_move_onto_the_leading_worker_keeps_both_pins_behind_the_leases_dispatch() {
         table.respilled(s(1), both[0], 20);
         table.dispatched(s(1), claimed(id(3)), id(3), 10);
         assert_eq!(table.pins(s(1)), Some(both), "the call's worker");
-        // The call is taken back and the lease's first decode is sent.
         let table = called();
         table.respilled(s(1), both[0], 20);
         table.dispatched(s(1), claimed(id(2)), id(2), 10);
@@ -1185,8 +1179,6 @@ fn a_decode_calls_dispatch_leaves_the_pin_of_a_request_that_followed_the_first_c
         assert_eq!(table.pins(s(1)), Some([id(3), id(0)]), "the call's worker");
         table
     };
-    // The pins behind the call's claim, by the rule: the newer worker
-    // fronted, or appended.
     for (rule, both) in [(&RULE, [id(3), id(2)]), (&ORIGINAL, [id(2), id(3)])] {
         // The request that followed 2 at 20 is sent there.
         let table = sent(rule);
@@ -1276,8 +1268,6 @@ fn a_decode_calls_tie_to_its_leases_first_claim_reads_no_instant_a_rename_and_a_
         Some([id(3), id(2)]),
         "no instant, no take-back"
     );
-    // The pair's lease is of 10: its first decision claims 2, and its
-    // decode call claims 3 at 40.
     let called = || {
         let table = SessionTable::new(RULE.sweep_micros);
         let seen = table.lookup(s(1), 10, &RULE);
@@ -1317,8 +1307,6 @@ fn a_decode_calls_tie_to_its_leases_first_claim_reads_no_instant_a_rename_and_a_
 #[test]
 fn a_tied_dispatch_on_the_id_a_worker_had_withdraws_the_calls_claim() {
     let (id, claimed) = (WorkerId, SessionVerdict::Claimed);
-    // The pair's lease is of 10: its first decision claims 2, and its
-    // decode call claims 3 at 40.
     let table = SessionTable::new(RULE.sweep_micros);
     let seen = table.lookup(s(1), 10, &RULE);
     assert_eq!(
@@ -1458,7 +1446,6 @@ fn a_claim_of_a_pin_its_decision_read_is_no_claim() {
             table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(5), 0);
             table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(1), 0);
             let read = table.lookup(s(1), 20, &rule);
-            // The decision picks the pin it read behind the lead.
             let pick = read[1];
             let claim = table.claim(s(1), read, pick, 0, &rule);
             assert_eq!(claim, Claim::Standing(pick, read));

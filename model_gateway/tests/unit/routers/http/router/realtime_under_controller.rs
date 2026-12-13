@@ -589,7 +589,7 @@ async fn an_asked_set_up_is_taken_by_the_binding_its_caller_names() {
         let other = TenantRequestMeta::new(TenantKey::new("auth:other"));
         let binds = || {
             let callers = app.policy_registry.callers();
-            let stated = callers.states(placement::Stated::nothing(), None, Some(&acme));
+            let stated = callers.states(placement::Stated::nothing(), Some(&acme));
             stated.tenant != 0
         };
         until("the spec that binds the tenant", binds).await;
