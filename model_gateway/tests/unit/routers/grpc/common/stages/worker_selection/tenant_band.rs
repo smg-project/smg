@@ -1,6 +1,6 @@
 //! A tenant's highest band under a controller, over the gRPC stage. The
-//! controller's spec states `tenants`. A request states its band to the
-//! controller with its ask, and the controller cuts that band to the
+//! controller's spec states `tenants`. The engine reads the priority
+//! header for its ask, and the controller cuts the requested band to the
 //! highest of the request's tenant where it decides the request. The
 //! binding of the cut band takes the request, and the controller counts
 //! the cut.
@@ -12,13 +12,14 @@ const BOUND: &str = "auth:acme";
 
 /// [`binding_the_bands_over_default`] for a single request, whose
 /// `tenants` holds [`BOUND`] to the band zero: no binding takes a request
-/// of that tenant, whatever band it states. The section is laid into the
-/// spec's text and the text is read back.
+/// of that tenant, whatever its priority header asks.
 fn binding_the_bands_over_a_bound_tenant() -> PolicySpec {
-    let spec = binding_the_bands_over_default(false);
-    let mut text = serde_json::to_value(spec).expect("the spec's text");
-    text["tenants"] = serde_json::json!({ BOUND: { "max_priority": 0 } });
-    serde_json::from_value(text).expect("a spec with the section `tenants`")
+    let mut spec = binding_the_bands_over_default(false);
+    spec.tenants
+        .entry(BOUND.to_owned())
+        .or_default()
+        .max_priority = Some(0);
+    spec
 }
 
 /// The cuts that `page` tells, a read of a controller's admin page
@@ -46,9 +47,8 @@ async fn turn_of(
 /// tenant. The controller's spec binds the bands over `default` alone, and
 /// its `tenants` holds one tenant to the band zero
 /// ([`binding_the_bands_over_a_bound_tenant`]). The gateway takes that
-/// spec. Every tenant's highest class is `system` at this gateway, so a
-/// request under the priority header `interactive` states the band 100
-/// with its ask.
+/// spec. Its engine reads `interactive` from the request's priority header
+/// and sends the band 100 with its ask.
 ///
 /// Another tenant's request of that class keeps its band. The case asks it
 /// until the controller's own answer places one, and the controller's page
@@ -70,12 +70,8 @@ async fn a_grpc_request_under_a_controller_is_bound_by_its_tenants_highest_band(
     let (store, holder) = (&served.store, &served.holder);
     let url = "grpc://127.0.0.1:8446";
     tell_over(store, holder, url, Role::Single, MODEL, WireModes::GRPC);
-    let settings = RouterConfig {
-        priority_scheduler_default_max_class: "system".to_owned(),
-        ..RouterConfig::default()
-    };
     let mode = WorkerSelectionMode::Regular;
-    let (app, stage) = stage_under(&served, settings, pushed, 1, mode).await;
+    let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 1, mode).await;
 
     let mut last = None;
     let theirs = async {
