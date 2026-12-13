@@ -1277,6 +1277,15 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some(file) = file.filter(|_| load.ranks_are_dp_ranks()) else {
             return (Vec::new(), None);
         };
+        // Retain the distinct rank count observed in a poll as a lower bound
+        // for this worker incarnation so a full poll of a grouped worker with
+        // no registered width (e.g. vLLM) teaches its managed rank count
+        // without allowing a short fallback poll to lower a verified width.
+        let mut seen_ranks: Vec<i32> = load.loads.iter().map(|r| r.dp_rank).collect();
+        seen_ranks.sort_unstable();
+        seen_ranks.dedup();
+        let polled_distinct = seen_ranks.len().min(value_bounds::MAX_RANKS);
+        file.expected_dp_ranks = file.expected_dp_ranks.max(polled_distinct);
         let on_file = file.report.loads.len();
         let mut newer = Vec::new();
         file.retain_rows(|row, stated| {
@@ -1923,7 +1932,6 @@ impl<G: Generation> WorkerMonitor<G> {
         let workers = self.worker_registry.get_all();
         let mut group_keys: HashMap<WorkerGroupKey, ()> = HashMap::new();
         for worker in workers {
-            worker.enable_load_timeline();
             for key in group_keys_for_worker(&worker) {
                 group_keys.insert(key, ());
             }
@@ -3124,7 +3132,6 @@ async fn run_event_loop<G: Generation>(
         };
         match event {
             Ok(WorkerEvent::Registered { worker, .. }) => {
-                worker.enable_load_timeline();
                 // A loop that stands is told of the worker ahead of the
                 // reconcile: a loop the reconcile starts asks the worker
                 // at its own first beat.
@@ -3155,7 +3162,6 @@ async fn run_event_loop<G: Generation>(
                 // its first beat.
                 monitor.evict_worker_loads(&old);
                 monitor.forget_joined(&old);
-                new.enable_load_timeline();
                 monitor.ask_joined(&new);
                 let mut keys = group_keys_for_worker(&old);
                 keys.extend(group_keys_for_worker(&new));
@@ -3180,7 +3186,6 @@ async fn run_event_loop<G: Generation>(
                 // worker that is the registry's `Ready` worker again keeps
                 // its loads: its feed has carried on since.
                 if new_status == WorkerStatus::Ready {
-                    worker.enable_load_timeline();
                     // A `Pending` worker joined its groups behind a beat:
                     // their loops ask it ahead of the next. A worker that
                     // comes back into the ready set is picked up by the
@@ -7838,8 +7843,56 @@ mod native_loads_tests {
     }
 
     #[tokio::test]
-    async fn first_push_after_monitor_registration_reconciles_local_baseline_for_subsequent_burst()
-    {
+    async fn full_poll_sets_minimum_rank_count_for_subsequent_partial_pushes() {
+        let (registry, monitor) = monitor_with_readers(LoadReaders::Aware);
+        let grouped: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://vllm-unregistered-width.invalid:50051")
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        grouped.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&grouped)).unwrap();
+
+        let t0 = Instant::now();
+        monitor.apply_pushed_load(&grouped, 0, &PushedRecord::requests(0, 0), t0);
+        monitor.flush_pushed();
+
+        // A full poll observes 4 distinct managed ranks on this frontend.
+        let full_poll = WorkerLoadResponse {
+            dp_rank_count: 4,
+            loads: (0..4)
+                .map(|rank| SchedulerLoadSnapshot {
+                    dp_rank: rank,
+                    num_running_reqs: i32::from(rank >= 2),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let _ = monitor.apply_polled_load(grouped.url(), &full_poll, t0);
+
+        // Rank 1 later pushes idle: only 2 rows are on the push file, so the
+        // learned 4-rank lower bound must keep the report partial (2 of 4).
+        monitor.apply_pushed_load(&grouped, 1, &PushedRecord::requests(0, 0), t0);
+        monitor.flush_pushed();
+        let report = monitor
+            .load_state
+            .snapshot()
+            .get(grouped.url())
+            .expect("published partial report after full poll")
+            .clone();
+        assert_eq!(report.loads.len(), 2);
+        assert_eq!(report.dp_rank_count, 4);
+        assert!(
+            !report.lists_every_rank(),
+            "observed full poll rank count must stay a lower bound for subsequent partial pushes"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_push_after_stream_timeline_enable_reconciles_local_baseline() {
         let (registry, monitor) = monitor_with_readers(LoadReaders::Aware);
         let worker: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://first-push.invalid:50051")
@@ -7849,12 +7902,11 @@ mod native_loads_tests {
         );
         worker.set_status(WorkerStatus::Ready);
         registry.register(Arc::clone(&worker)).unwrap();
-        // Bootstrap monitor before the first push arrives (matching live startup).
-        monitor.reconcile_from_registry();
-        // Wait past PUSHED_ONE_WAY_MARGIN (20 ms) before the first pushed record arrives.
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Matches `subscription.rs` enabling the timeline before opening a
+        // load-carrying push stream (without starting any polling loop).
+        worker.enable_load_timeline();
+        let received_at = Instant::now() + PUSHED_ONE_WAY_MARGIN + Duration::from_millis(10);
 
-        let received_at = Instant::now();
         monitor.apply_pushed_load(&worker, 0, &PushedRecord::requests(10, 0), received_at);
         monitor.flush_pushed();
         let (_, _, local_at_sample) = monitor
