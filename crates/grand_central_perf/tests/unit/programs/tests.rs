@@ -1,4 +1,4 @@
-use std::{fs::Permissions, os::unix::fs::symlink};
+use std::{cell::Cell, fs::Permissions, os::unix::fs::symlink};
 
 use super::*;
 
@@ -318,6 +318,7 @@ fn a_builds_folder_is_no_side_while_its_builder_holds_it() {
     fs::write(stage.join(COMMIT_FILE), "0123abc\n").unwrap();
     assert!(refused().contains("is not whole"));
     drop(held);
+    let _reader = shared(&stage, true).expect("wait for any inherited lock to clear");
     assert_eq!(Side::open("pr", &stage).unwrap().commit, "0123abc");
 }
 
@@ -327,7 +328,7 @@ fn a_builds_folder_is_a_side_once_its_builder_let_go_while_a_copy_of_its_descrip
     let dir = tempfile::tempdir().unwrap();
     let (stage, held) = staged(dir.path()).unwrap();
     fs::write(stage.join(COMMIT_FILE), "0123abc\n").unwrap();
-    let _copy = held.0.try_clone().unwrap();
+    let _copy = held.file.try_clone().unwrap();
     drop(held);
     assert_eq!(Side::open("pr", &stage).unwrap().commit, "0123abc");
 }
@@ -339,12 +340,12 @@ fn no_copy_of_a_descriptor_keeps_a_lock_that_was_let_go() {
     let rows: [Row; 4] = [
         ("a build's own folder, by its builder", |dir| {
             let (stage, held) = staged(dir).unwrap();
-            (stage.join(HELD), held.0.try_clone().unwrap())
+            (stage.join(HELD), held.file.try_clone().unwrap())
         }),
         ("a process's lock file", |dir| {
             let path = dir.join("run.lock");
             let held = lock(&path, "busy").unwrap();
-            (path, held.0.try_clone().unwrap())
+            (path, held.file.try_clone().unwrap())
         }),
         ("a named build, waited for", |dir| {
             let path = dir.join(HELD);
@@ -352,7 +353,7 @@ fn no_copy_of_a_descriptor_keeps_a_lock_that_was_let_go() {
             let held = locked(File::open(&path).unwrap(), &path, true)
                 .unwrap()
                 .unwrap();
-            (path, held.0.try_clone().unwrap())
+            (path, held.file.try_clone().unwrap())
         }),
         ("a build's own folder, tried", |dir| {
             let path = dir.join(HELD);
@@ -360,7 +361,7 @@ fn no_copy_of_a_descriptor_keeps_a_lock_that_was_let_go() {
             let held = locked(File::open(&path).unwrap(), &path, false)
                 .unwrap()
                 .unwrap();
-            (path, held.0.try_clone().unwrap())
+            (path, held.file.try_clone().unwrap())
         }),
     ];
     for (row, take) in rows {
@@ -394,6 +395,31 @@ fn a_lock_that_fails_returns_the_systems_error() {
     let failed = TryLockError::Error(io::Error::from(ErrorKind::PermissionDenied));
     let error = Held::taken(file, Err(failed)).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+}
+
+thread_local! {
+    pub(super) static UNLOCK_ERROR: Cell<Option<io::Error>> = const { Cell::new(None) };
+}
+
+#[test]
+fn a_build_reports_a_failed_unlock_after_publication() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo");
+    repository(&repo);
+    let out = dir.path().join("head");
+    let target = dir.path().join("target");
+    UNLOCK_ERROR.set(Some(io::Error::from(ErrorKind::PermissionDenied)));
+    let error = build_side(&repo, Some(&target), &out, "first")
+        .expect_err("build_side reported success after unlock failed");
+
+    let current = fs::read_to_string(out.join(CURRENT))?;
+    let build = out.join(current.trim());
+    assert_eq!(fs::read_to_string(build.join(COMMIT_FILE))?, "first\n");
+    let lock = build.join(HELD);
+    assert_eq!(error.to_string(), format!("unlocking {}", lock.display()));
+    let cause = error.downcast::<io::Error>()?;
+    assert_eq!(cause.kind(), ErrorKind::PermissionDenied);
+    Ok(())
 }
 
 /// A build whose name cannot be written leaves nothing of itself: the folder it made

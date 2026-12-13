@@ -55,12 +55,18 @@ pub use crate::policies::prefix_hash::Head;
 /// How the `consistent_hashing` policy is composed: its filters, its scorers
 /// and its picker.
 pub(crate) fn profile() -> ProfileSpec {
+    use crate::document::spec::{ConsistentHashParams, ScoreStage};
+
     // The ring owner of the decision's key, its next members as the
     // alternates; a request with no session key is placed by its client's
     // key, and one with neither is the picker's draw.
     ProfileSpec {
         filter: standard_filters(),
-        score: vec!["consistent-hash".into()],
+        score: vec![ScoreStage::ConsistentHash(ConsistentHashParams {
+            session_key_keeps_overloaded_owner: Some(true),
+            ..ConsistentHashParams::default()
+        })
+        .into()],
         pick: "best".into(),
         sent_ttl_ms: None,
         sent_report_delay_ms: None,
@@ -179,6 +185,15 @@ impl Ring {
     }
 
     /// The id of the member a walk names by `index`.
+    ///
+    /// ```
+    /// use smg_grand_central::{engine::WorkerId, policies::consistent_hashing::{Ring, WalkStep}};
+    ///
+    /// let mut ring = Ring::new();
+    /// ring.add(WorkerId(7), 7);
+    /// let owner = ring.walk(1, |member| WalkStep::Take(ring.member_id(member)));
+    /// assert_eq!(owner, Some(Some(WorkerId(7))));
+    /// ```
     pub fn member_id(&self, index: u32) -> Option<WorkerId> {
         self.members.get(index as usize).copied()
     }

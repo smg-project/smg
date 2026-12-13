@@ -86,11 +86,9 @@ impl Loads {
     /// Keeps the newest snapshot of `feed` at hand, behind `tell`, which
     /// is handed it first: a decision reads no report of it in the
     /// engine's snapshot until `tell` has ended. A list first asked
-    /// between the telling and the keep enters its workers in its load
-    /// limits' pool with the reports of the snapshot before. They read the
-    /// newer reports at the next telling: as a rule the monitor's next
-    /// publication.
-    fn keep(&self, feed: Option<&mut LoadReceiver>, tell: impl FnOnce(&LoadSnapshot)) {
+    /// between the telling and the keep reads the newer reports from the
+    /// admission's latest publication.
+    fn keep(&self, feed: Option<&mut LoadReceiver>, tell: impl FnOnce(&Arc<LoadSnapshot>)) {
         if let Some(feed) = feed {
             let newest = Arc::clone(&feed.borrow_and_update());
             tell(&newest);
@@ -275,7 +273,7 @@ impl InProcess {
     /// the engine and reads its load monitor's channel itself. A panic in
     /// it is held and counted ([`Self::upkeep_faults`]): the host's read
     /// goes on.
-    pub(crate) fn reported(&self, loads: &LoadSnapshot, now: Instant) {
+    pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let _restated = self.held(|| self.admitted_loads(loads, now));
     }
 

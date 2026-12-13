@@ -1,9 +1,8 @@
 shows: A tenant's highest band cuts the band its requests ask for before a binding matches, while another tenant keeps the band it asks for.
 
 gateway:
-  # The tenant is the value of the `x-smg-tenant-id` header. A caller may
-  # state a class up to interactive, band 100.
-  args: [--trust-tenant-header, --priority-scheduler-default-max-class, interactive]
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
 
 workers:
   - name: a

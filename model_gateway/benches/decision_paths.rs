@@ -268,7 +268,7 @@
 //! binary counts instructions under callgrind (two counts, one difference).
 //!
 //! ```text
-//! cargo bench -p smg --bench decision_paths -- \
+//! cargo bench -p smg --features test-util --bench decision_paths -- \
 //!     --path classic --route grpc --policy round_robin --workers 64 --callers 1 --decisions 2000000
 //! ```
 #![expect(

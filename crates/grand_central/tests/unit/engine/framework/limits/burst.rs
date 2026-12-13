@@ -145,7 +145,7 @@ fn a_bucket_of_a_whole_count_holds_it_and_sixty_seconds_are_the_amount_to_the_bi
     // their product with sixty, over sixty, is another number.
     for stated in 1..=2_000 {
         for share in [0.01, 0.1, 0.3, 0.7, 1.0] {
-            let whole = || Budget::of([Some(stated), None, None, None, None], share);
+            let whole = || Budget::of([Some(stated), None, None, None, None, None], share);
             let [amount, ..] = whole().0;
             let [sixty, ..] = whole().bursting(60).0;
             assert_eq!(

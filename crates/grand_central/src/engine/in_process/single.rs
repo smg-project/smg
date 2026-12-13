@@ -51,7 +51,7 @@ use crate::{
         lease_events,
         records::{self, DecisionClock, PoolRecords},
         sticky_sessions::SessionVerdict,
-        view::{AffinityHolder, Constraints, Phase, RequestFacts, Session, WorkerId},
+        view::{AffinityHolder, Constraints, Phase, RequestFacts, Role, Session, WorkerId},
     },
     stages::Lifecycle,
     tracking::lease::{EventKind, Lease, LeaseId, LeaseKind, Side, DISPATCH_TTL},
@@ -961,7 +961,13 @@ pub(super) fn decide_lent(
     // whether such a decision may be answered the rows a rank left in front.
     let first_alone =
         document.fronts_first_asks && late.is_some_and(Made::names_first_target_alone);
+    let verdicts = if late.is_some_and(Made::passed) {
+        None
+    } else {
+        own.worker_verdicts(facts, &[members], loads, now)
+    };
     let live = records::Live::of_front(spec.engine(), &own.clock, now, loads, key)
+        .judged_by(Role::Single, verdicts.as_ref())
         .turning(&members.rotation.0)
         .unread(unread)
         .first_alone(first_alone);
