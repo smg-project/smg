@@ -1060,12 +1060,19 @@ fn a_ready_socket_is_probed_without_reopening_the_departing_owner() {
         assert!(!controller.has_another_member());
         members.pod_not_ready("r1");
         let peer = controller.probe_targets();
-        assert_eq!(peer["r1"].address, "127.0.0.1:5", "the peer's report outlives the pod");
+        assert_eq!(
+            peer["r1"].address, "127.0.0.1:5",
+            "the peer's report outlives the pod"
+        );
         assert!(!Probe::can_relay(&state.read(), "self", &targets["r1"]));
         members.pod_ready("r1", address.to_string());
         members.pod_deleted("r1");
         assert_eq!(state.read()["r1"], leave);
-        assert_eq!(controller.probe_targets(), peer, "the peer's report outlives the pod");
+        assert_eq!(
+            controller.probe_targets(),
+            peer,
+            "the peer's report outlives the pod"
+        );
         assert!(!Probe::can_relay(&state.read(), "self", &targets["r1"]));
     }
     members.pod_ready("r1", leave.address.clone());
@@ -1422,7 +1429,11 @@ fn a_reply_sent_before_the_pod_went_away_cannot_restore_its_member() {
         let sent = Probe::start(&targets["r1"], &state.read(), "self");
         members.pod_ready("r1", socket.into());
         withdraw(&members);
-        assert_eq!(controller.probe_targets(), targets, "case {case}: the report stays");
+        assert_eq!(
+            controller.probe_targets(),
+            targets,
+            "case {case}: the report stays"
+        );
         assert!(
             GossipController::record_in_table(&state, "self", &sent, &alive).is_none(),
             "case {case}"
@@ -1447,7 +1458,9 @@ fn a_replaced_pod_at_the_same_socket_is_not_retired_by_the_old_pods_reply() {
     let held = state.read()["r1"].clone();
     let probe = Probe::start(&held, &state.read(), "self");
     members.pod_replaced("r1");
-    let (_, fresh) = members.pod_ready("r1", socket.into()).expect("a new version");
+    let (_, fresh) = members
+        .pod_ready("r1", socket.into())
+        .expect("a new version");
     let stale = NodeUpdate {
         name: "Mesh_ab".into(),
         address: socket.into(),
