@@ -24,17 +24,14 @@ pub(super) fn by_turns() -> PolicySpec {
 }
 
 /// An engine under `document`, whose first binding names the admission
-/// `batch` as `written` states it, under a host that states each request's
-/// priority band.
+/// `batch` as `written` states it.
 pub(super) fn admitting(mut document: PolicySpec, written: Value) -> &'static InProcess {
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
     // The host holds a binding's labels too: one case lists them.
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_labels();
+    let catalog = StageRegistry::builtin().holding_labels();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(applied.expect("the document validates")))
 }

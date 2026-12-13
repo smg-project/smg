@@ -12,7 +12,7 @@ An admission can also set rate limits: [Rate limit tenants](rate-limit-tenants.m
 ## What a hold does
 
 1. A spec lists its admissions by name, and a binding points to one.
-2. Each request has a *priority band*, a number for how urgent it is.
+2. Each request has a [priority band](policy-spec.md#tenants), its number after its tenant's cap.
    Bands up to the highest queue priority may wait, or every band if the top queue states none.
 3. A request in any other band is never held: it is *placed*, which means that a worker is chosen for it, as before.
 4. The admission measures each worker with up to six *load limits* across all roles.
@@ -99,7 +99,7 @@ Each model's held requests then get their turns in order, one for each worker wi
 A queue can change that order: [Which requests it holds](#which-requests-it-holds) says how.
 A `load.` figure still counts work that ended: that capacity comes back all at once, at the worker's next report.
 
-A client marks a request as batch work with the header `x-smg-priority: bulk`, which puts it in band -100.
+Under this spec a client can lower a batch request to band -100 with `x-smg-priority: bulk`.
 
 Suppose two workers report 3 and 4 queued requests and each has a limit of 4.
 The filter `not-overloaded` leaves only the first worker, so it gets the first `bulk` request.
@@ -178,7 +178,9 @@ Under `enforce` it holds.
 |---|---|---|
 | An SMG gateway alone | Yes. | Yes, with the gateway's priority scheduler off. |
 | SMG gateways that ask a controller | Yes. | Yes, with each gateway's priority scheduler off. |
-| A program that links the library | Yes, where it states its requests' bands (`stating_priorities`). | Yes, where it also keeps a held request until its turn (`holding_requests`). |
+| A program that links the library | Yes. | Yes, where it keeps a held request until its turn (`holding_requests`). |
+
+A cap under `"*"` alone needs no tenant declaration from the host.
 
 A queue's `can_preempt` acts under `enforce`, in a program that also waits for the word that puts a placed request out.
 An SMG gateway waits for it, alone and under a controller.
@@ -199,28 +201,15 @@ The priority scheduler is the gateway's own, set by its flags; this page's plain
 
 ## Which requests it holds
 
-A request's priority band is its *class* as a number.
-The gateway reads the class from the request's `x-smg-priority` header, and caps it at the highest class that the caller's *tenant* may use.
-A tenant is one caller, as the gateway knows it.
-
-| Class | Band |
-|---|---|
-| `system` | 200 |
-| `interactive` | 100 |
-| `default` | 0 |
-| `bulk` | -100 |
-
-A request with no such header, or with a value that is not a class, is `default`.
-`--priority-scheduler-default-max-class` sets the highest class for every tenant, and its default is `default`.
-With that default, a header of `interactive` or `system` counts as `default`.
-The file that `--priority-scheduler-config` points to can set another class for one tenant.
-The gateway reads both with its priority scheduler off too.
+A queue takes a request by its priority after the [tenant's cap](policy-spec.md#tenants).
+The policy spec can name its own priority header and values, and a tenant can have a priority of its own.
+With the default table and no written cap, a caller can mark work down to `bulk`, while `interactive` and `system` both reach band 0.
 
 A queue holds its own `priority` and every lower number above the next queue's priority.
 The lowest queue holds every number below its own.
 
-A lone queue with `priority: -1` holds every band below 0, including `bulk`, and never a request with no class.
-A queue that takes priority 0 holds unmarked requests too.
+A lone queue with `priority: -1` holds every band below 0: `bulk`, and an unmarked request whose tenant's `priority` puts it there.
+A queue that takes priority 0 holds unmarked requests at the table's default of 0 too.
 A queue that leaves `priority` out is the top queue: it takes every band above the other queues, and every band where it stands alone.
 One queue at most leaves it out.
 A request whose band no queue takes is never held.
@@ -238,6 +227,7 @@ The queue at 99 holds priorities -99 through 99.
 apiVersion: smg.policy/v1
 view:
   max_report_age_ms: 15000
+tenants: { "*": { max_priority: 100 } }
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -270,9 +260,9 @@ bindings:
     admission: batch
 ```
 
-The middle queue holds band 0, so an unmarked request waits in it too.
-A request is of band 100 only where its tenant may state `interactive`.
-A `system` request, band 200, falls in no queue: where its tenant may state it, this admission never holds it.
+The cap of 100 lets callers reach the `interactive` queue.
+When the workers are busy, an unmarked gateway request waits in the middle queue at 0 and a `system` request in the first at 100.
+With a cap of 200 for its tenant, a `system` request would pass all three queues.
 
 The example leaves out the scheduler's `size`, the load limit's `headroom_percent` and `reopen_at_percent` and each queue's `order` and `can_preempt`: they keep their defaults.
 It leaves out each queue's `starvation_threshold_ms` and `reserved_share` too, so no queue ages or reserves.
@@ -341,8 +331,8 @@ bindings:
 ```
 
 A request of a band below 0, such as `bulk`, waits ten minutes at most there, and the hold keeps 100 of them at most.
-An unmarked request is of band 0, the first queue's: it waits that queue's `timeout_ms` at most, a minute.
-With `--priority-scheduler-default-max-class` at its default, a request marked `interactive` or `system` is of band 0 too, so this admission holds it as well.
+Here an unmarked gateway request is in band 0 and waits at most a minute, the first queue's `timeout_ms`.
+This spec writes no `max_priority`, so requests marked `interactive` or `system` also reach band 0 and may wait in the first queue.
 The scheduler's `size`, 500, bounds both queues together.
 
 This example leaves out the load limit's `headroom_percent` and `reopen_at_percent` and each queue's `order` and `can_preempt`: they keep their defaults.
@@ -400,6 +390,7 @@ This admission gives its upper queue `can_preempt` among its words, and its lowe
 apiVersion: smg.policy/v1
 view:
   max_report_age_ms: 15000
+tenants: { "*": { max_priority: 100 } }
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -433,6 +424,8 @@ bindings:
     profile: default
     admission: batch
 ```
+
+The cap of 100 lets an `interactive` request reach band 100 in the queue that can put a lower band out.
 
 | Field | Here | What it does |
 |---|---|---|
@@ -763,7 +756,7 @@ It writes one warning for each worker that states no running window under `limit
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep each queue's `timeout_ms` under that proxy's idle time. |
 | One request is larger than a worker's whole ceiling. | It can pass on arrival. Under `first-fit` and `best-fit` its ticket needs a worker at or below the reopen mark until it starves. |
 | A large held request stands first in its queue, with smaller ones behind it. | Under `fifo` it goes first. Until it reaches the queue's threshold, `order: first-fit` tries the queue's first 32 against one worker's remaining capacity, and `order: smallest-first` its 32 smallest. |
-| Work that nobody marked floods the workers. | A highest queue priority below 0 never holds unmarked requests. Raise it to 0, or mark the batch work `bulk` with it at -100 or above. |
+| Work that nobody marked floods the workers. | Unmarked work takes its tenant's `priority`, else the table's `default`. Raise the highest queue priority to that band, or mark the batch work `bulk` with it at -100 or above. |
 | A controller gives no answer. | The gateway holds a request that may wait, to its longest wait at most: it waits for an answer still due, or asks again. [Under a controller](admission.md#under-a-controller) has the exceptions. |
 | The controller's leader changes. | Gateways ask the new leader again for their held requests. It files old tickets by queue priority, then by number, ahead of new tickets in the same queue. |
 | A gateway has not asked the new leader yet. | Until it asks, another request can go ahead of its held one. New arrivals can also fill the hold: a held request that would still wait then gets 429 `policy_hold_full`. |

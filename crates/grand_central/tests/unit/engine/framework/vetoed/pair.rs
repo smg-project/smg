@@ -1004,3 +1004,38 @@ fn a_decode_asked_for_a_held_prefill_is_put_to_the_rule() {
         assert_eq!(steered.trace().lifted, LiftedVeto::Liveness);
     }
 }
+
+/// A strict decode asked for a held prefill names overload when
+/// `has-capacity` refuses partners with a free slot, and keeps the slot's
+/// refusal when no partner has one.
+#[test]
+fn a_held_prefills_partners_over_their_limits_are_saturated() {
+    let prefills = [classed(free(0, 0), 1)];
+    let capacity: Vec<Box<dyn Filter>> = vec![Box::new(Healthy), Box::new(HasCapacity)];
+    let engine = pair_engine_of(true, [vetoes(), capacity]);
+    let asked = |decodes: &[Candidate]| {
+        let pools = PairPools {
+            prefills: &prefills,
+            decodes,
+            ..PairPools::default()
+        };
+        let (pool, cx) = (PoolFacts::default(), Constraints::default());
+        let scratch = &mut Scratch::new();
+        engine.decide_decode(&facts(1), &pool, pools, prefills[0].id, None, &cx, scratch)
+    };
+    let mut busy = [over(0, 2), over(1, 1)].map(|worker| classed(worker, 1));
+    for decode in &mut busy {
+        decode.has_capacity = true;
+    }
+    assert_eq!(
+        shed_of(&asked(&busy)),
+        (ShedReason::Saturated, "not-overloaded")
+    );
+    for decode in &mut busy {
+        decode.has_capacity = false;
+    }
+    assert_eq!(
+        shed_of(&asked(&busy)),
+        (ShedReason::NoEndpoints, "has-capacity")
+    );
+}

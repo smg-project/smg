@@ -11,8 +11,8 @@ use super::*;
 /// queue of its own, which ages and states `order`, or no order. Its one
 /// load limit reads the tokens sent: a worker holds a hundred, and has room
 /// again under ninety.
-/// Its host states each request's band and its tenant, and holds requests:
-/// an order by tenant is taken under a host that states tenants alone.
+/// Its host states each request's tenant and holds requests: an order by
+/// tenant is taken under a host that states tenants alone.
 fn ordered(order: Option<&str>) -> &'static InProcess {
     let load_limits =
         json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }] });
@@ -34,7 +34,6 @@ fn ordered(order: Option<&str>) -> &'static InProcess {
     ]);
     let document = queued(holding(stock("round_robin"), 1, load_limits, 3), queues);
     let catalog = StageRegistry::builtin()
-        .stating_priorities()
         .holding_requests()
         .stating_tenants();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -264,6 +263,56 @@ fn a_first_fit_arrival_puts_nobody_out_whose_end_leaves_no_room_for_its_part() {
             "{tokens}: the worker is at its limit"
         );
         // Its end brings the worker to its reopen mark of 8 either way.
+        let out = put_out::put_out(&wait).is_some();
+        assert_eq!(out, goes, "{tokens} tokens beside the 8 that stay");
+        drop((stays, listed, wait));
+    }
+}
+
+#[test]
+fn a_first_fit_pair_puts_nobody_out_where_no_decode_takes_its_part_behind_the_end() {
+    let ids = [7_u32; 8];
+    for (tokens, goes) in [(3, false), (2, true)] {
+        let load_limits = json!({
+            "prefill": [{
+                "limit": 1, "metrics": [{ "name": "sent.requests" }], "reopen_at_percent": 100,
+            }],
+            "decode": [{
+                "limit": 10, "metrics": [{ "name": "sent.tokens" }], "reopen_at_percent": 100,
+            }],
+        });
+        let queues = json!([
+            {
+                "priority": -1, "size": 4, "timeout_ms": 1000, "can_preempt": true,
+                "order": "first-fit", "starvation_threshold_ms": 999,
+            },
+            { "priority": -11, "size": 4, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+        ]);
+        let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+        let engine = hosted(&queued(holding(presets, 1, load_limits, 4), queues));
+        let sides = Sides::two();
+        sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
+        let place = |priority: i32, tokens: usize| {
+            let request = PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..tokens]),
+                    ..Prompt::NONE
+                },
+                ..request(priority, 0, None, WorkerLists::Pair(sides.lists()))
+            };
+            engine.preemptible(|| engine.place(&request))
+        };
+        let (listed, wait) = place(-100, 1);
+        let (listed, wait) = (listed.expect("room on both pools"), wait.expect("listed"));
+        let stays = place(-5, 8)
+            .0
+            .expect("the other prefill, 9 of 10 on the decode");
+        let (arrival, _) = place(-5, tokens);
+        assert!(
+            matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+            "{tokens}: both prefills are at their limit"
+        );
+        // The decode has room, and the listed pair's end takes 1 of its 9 tokens off.
         let out = put_out::put_out(&wait).is_some();
         assert_eq!(out, goes, "{tokens} tokens beside the 8 that stay");
         drop((stays, listed, wait));

@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::{
-    between, load_limit, room, DispatchCredit, Key, LoadLimitRule, Part, Room, SentSettings,
+    between, load_limit, look, room, DispatchCredit, Key, LoadLimitRule, Part, Room, SentSettings,
     BETWEEN, FIRST, QUEUED,
 };
 use crate::{
@@ -122,6 +122,27 @@ fn a_restate_that_lost_its_exchange_to_a_clear_judges_the_worker_again() {
 }
 
 #[test]
+fn a_restate_keeps_no_mark_that_a_clear_dropped_since_its_read() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 10.0, Some(&tally));
+    let (room, _) = leaked(vec![rule]);
+    for seed in 0..6 {
+        assert!(room.pick(seed, 0, Part::default()));
+    }
+    let named = (room.ids[0], 0);
+    let member = room.admitted.member_of(&room.load_limits, 0, named);
+    let member = member.expect("a load limit counts the worker");
+    // The restate read the mark at 10; a release cleared it at 4 and picks raised it to 6.
+    let mark = over_bit(0, 0);
+    member.restated(mark, mark);
+    assert_eq!(
+        member.load.over.load(SeqCst) & mark,
+        0,
+        "six requests of ten, under the mark of ten"
+    );
+}
+
+#[test]
 fn a_close_after_the_latch_read_keeps_the_last_worker_closed() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
@@ -188,4 +209,33 @@ fn a_send_that_saw_the_old_mark_inside_a_restate_keeps_the_worker_closed() {
         !room.load_limits.open(),
         "the second send still fills the worker"
     );
+}
+
+#[test]
+fn a_release_inside_a_restate_leaves_the_worker_to_the_restates_judgment() {
+    for (sent, booked, open) in [(6, 4, false), (4, 6, true)] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally));
+        let (room, start) = leaked(vec![rule]);
+        // Behind the report's sample: the restate keeps the sends.
+        let at = start + Duration::from_secs(1);
+        room.send(&tally, 0, sent, at);
+        let part = Part {
+            tokens: booked,
+            uncached: 0,
+        };
+        assert!(room.pick(1, 0, part));
+        assert!(
+            !room.load_limits.open(),
+            "{sent} sent and {booked} booked of 10"
+        );
+        // The release reads the worker after the restate took its sends and before it states them.
+        look::on_the_look_step(move || room.admitted.unbook(Key::Seed(1), FIRST));
+        room.admitted.swept(&room.clock, at);
+        assert_eq!(
+            room.load_limits.open(),
+            open,
+            "{sent} sent against the reopen mark of 5"
+        );
+    }
 }

@@ -272,9 +272,7 @@ async fn an_ask_with_no_answer_at_its_turn_leaves_the_engines_own_ticket_to_the_
     let by_report = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut next = in_part(limited("enforce", by_report));
     next.generation = 2;
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
     let applied = host.engine.apply(next.expect("the document validates"));
     applied.expect("a number above the standing one");
@@ -428,9 +426,7 @@ async fn a_host_whose_controllers_specs_are_read_is_under_a_controller_from_ther
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     let host = Host::of(holds(limited("enforce", reading())), 2, &peer);
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let put = |_: PolicySpec, spec: AppliedSpec| host.engine.apply(spec);
     let mut reads = pin!(apply_pushes(&host.link, host.engine, &catalog, &[], put));
     // The pass's first poll: it reads no push yet, and waits for one.
@@ -464,9 +460,7 @@ async fn a_spec_put_in_force_under_a_controller_tells_no_load_limit_that_reads_a
     let by_report = json!({ "single": [{ "limit": 32, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut next = limited("enforce", by_report);
     next.generation = 2;
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
     let applied = host.engine.apply(next.expect("the document validates"));
     applied.expect("a number above the standing one");
@@ -551,9 +545,7 @@ async fn a_request_placed_behind_the_store_of_a_spec_takes_no_ticket_under_a_con
     let by_report = json!({ "single": [{ "limit": 32, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut next = limited("enforce", by_report);
     next.generation = 2;
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
 
     let answered = Rc::new(Cell::new(None));

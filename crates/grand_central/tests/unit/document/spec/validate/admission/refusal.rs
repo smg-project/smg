@@ -248,10 +248,7 @@ fn the_limits_in_enforce_of_one_admission_answer_alike_by_amount() {
 #[cfg(feature = "in-process")]
 #[test]
 fn a_written_block_of_an_admission_that_is_on_asks_its_hosts_word() {
-    let silent = || {
-        let stated = StageRegistry::builtin().stating_priorities();
-        stated.stating_tenants()
-    };
+    let silent = || StageRegistry::builtin().stating_tenants();
     let answers = silent().answering_refusal_blocks();
     let lacks = |path: &str| SpecError::NotInBuild {
         path: path.to_owned(),

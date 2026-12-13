@@ -378,7 +378,7 @@ pub(super) fn emptied(
     // A strict pass names overload only if lifting it would leave a usable slot.
     let capacity =
         ended == HasCapacity.name() || (ended == NotOverloaded.name() && lists(HasCapacity.name()));
-    if !steers && !cx.overload_lifted && set.plain() && capacity {
+    if !steers && !cx.overload_lifted && !set.encode && capacity {
         let pass = lifted_cx(cx, true, false);
         if let Some(hard) = filter(profile, facts, &pass, buf, set.shedding()) {
             return hard;

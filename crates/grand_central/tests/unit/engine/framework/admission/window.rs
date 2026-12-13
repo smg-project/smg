@@ -162,6 +162,38 @@ fn a_controller_takes_over_the_report_but_the_host_still_counts_its_sends() {
     assert_eq!(judged(&room), Some(Judged::WouldHold));
 }
 
+/// Under a controller the host books queue turns only on pools it counts by itself:
+/// a decode limit that also reads a report reserves no decode for a ticket.
+#[test]
+fn a_controller_host_books_no_turn_on_a_pool_it_cannot_count() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let prefills = load_limit(&[(SENT, 1.0)], 1.0, Some(&tally));
+    let decodes = LoadLimitRule {
+        role: "decode",
+        pool: 1,
+        ..queued_and_sent(4.0)
+    };
+    let room = room(vec![prefills, decodes], 2);
+    let decoders = list(2, 1);
+    let decode_ids: Vec<_> = decoders.iter().map(|worker| worker_id(&**worker)).collect();
+    let at = Instant::now();
+    room.admitted.hear_no_report();
+    room.staffed(&LoadSnapshot::default(), at);
+    let list = (&decoders, &*decode_ids, None);
+    let none = LoadSnapshot::default();
+    room.admitted
+        .staffed(&room.load_limits, 1, list, Some(&none), &room.clock, at);
+    let part = Part {
+        tokens: 1,
+        uncached: 0,
+    };
+    assert!(room.load_limits.book(part, FIRST | DECODES));
+    assert!(
+        room.load_limits.book(part, FIRST | DECODES),
+        "a second prefill is free"
+    );
+}
+
 #[test]
 fn a_worker_is_held_to_the_window_that_its_report_states() {
     let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[None]);

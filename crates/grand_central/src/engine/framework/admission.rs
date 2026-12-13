@@ -986,10 +986,9 @@ impl LoadLimits {
 
     /// The load limits of `rules` over pools that hold nobody yet: every
     /// level stands closed until a worker is counted. A load limit of the
-    /// encoders closes none, from the load limits' first pass on
-    /// ([`Self::encoders_absent`]). `of` is the model they are made for,
-    /// and the value that will hold them: the list of the requests an
-    /// arrival may put out keeps both, where the entries state that right.
+    /// encoders closes none: it counts no sends. `of` is the model they are
+    /// made for, and the value that will hold them: the list of the requests
+    /// an arrival may put out keeps both, where the entries state that right.
     fn new(
         name: &str,
         bands: (i32, i32),
@@ -1077,8 +1076,22 @@ impl LoadLimits {
         self.filtered_pools & (1 << Self::ENCODERS) != 0
     }
 
+    /// Whether every limit that counts sends also reads a report: no pool
+    /// holds a ticket by the host's own counts alone.
     pub(crate) fn needs_reports_to_hold(&self) -> bool {
         self.local_pools == 0
+    }
+
+    /// The pools whose queue this host checks: under a controller, only
+    /// those it counts without a report ([`Self::hears_no_report`]). Where
+    /// it counts none, every pool stands closed: the host holds no request
+    /// that states no ticket ([`Self::needs_reports_to_hold`]).
+    fn enforced_queue_pools(&self) -> u8 {
+        if self.hears_no_report() && !self.needs_reports_to_hold() {
+            self.local_pools
+        } else {
+            self.queue_pools
+        }
     }
 
     /// Whether the host of these load limits hears no load report
@@ -1123,13 +1136,8 @@ impl LoadLimits {
 
     /// Whether the encoders' pool holds no list with a worker: none of
     /// its lists was asked yet, none stands, or the one that stands holds
-    /// no worker. A load limit of the encoders closes nothing then. No pass
-    /// closes the latch by it ([`Self::latched`]), no turn reads it
-    /// ([`Self::book`], [`Self::candidate`]), and no ticket takes its turn by
-    /// it ([`Self::unstaffed`], [`Self::unlisted`]). A host lends the
-    /// encoders' list with a request that states an item. So until one
-    /// comes, and between two lists, a request of the held bands is
-    /// judged by its pair's load limits alone.
+    /// no worker. The series and the edge log read it. No queue reads the
+    /// encoders' pool: a load limit of the encoders counts no sends.
     ///
     /// The state is the pool's count of members alone
     /// ([`Self::members`]): zero, a list's count under the bit that says
@@ -1168,7 +1176,7 @@ impl LoadLimits {
     fn closed(&self) -> u64 {
         let mut closed = 0;
         for (pool, room) in self.pools.iter().enumerate() {
-            if self.queue_pools & (1 << pool) != 0 {
+            if self.enforced_queue_pools() & (1 << pool) != 0 {
                 closed |= self.closed_by(room);
             }
         }
@@ -1182,7 +1190,7 @@ impl LoadLimits {
     pub(super) fn lacking(&self, level: usize) -> u8 {
         let mut lacking = 0;
         for (pool, room) in self.pools.iter().enumerate() {
-            let read = self.queue_pools & (1 << pool) != 0;
+            let read = self.enforced_queue_pools() & (1 << pool) != 0;
             if read && self.closed_by(room) & crossed_for(level) != 0 {
                 lacking |= 1 << pool;
             }
@@ -1358,6 +1366,9 @@ struct WorkerLoad {
     /// Odd while the worker's restate holds its sends in neither [`Self::on`]
     /// nor what it states: a look for a request to put out says no there.
     restating: AtomicU32,
+    /// Set by a recheck that met a restate under way and left the worker
+    /// to it ([`Since::rejudged`]): the restate rechecks it at its end.
+    rejudge: AtomicBool,
 }
 
 /// One pool a worker stands in: the load limits that count it, its sends since
@@ -1546,6 +1557,9 @@ impl Held {
             }
             since.restated(was, is);
             load.restating.fetch_add(1, SeqCst);
+            if load.rejudge.swap(false, SeqCst) {
+                since.rejudged();
+            }
         }
     }
 
@@ -1582,6 +1596,7 @@ impl Held {
                 stated: load_limits.unstated(),
                 near: Tally::default(),
                 restating: AtomicU32::new(0),
+                rejudge: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
             load_limits.size_on(pool, (id, first), Some(&load));

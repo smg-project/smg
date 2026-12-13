@@ -4,15 +4,16 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::Arc,
+    sync::{atomic::Ordering::SeqCst, Arc},
     time::{Duration, Instant},
 };
 
 use super::{
-    load_limit, room_holding, BandEntries, Hold, LoadLimitRule, Part, Room, COUNT_ONLY, FIRST,
+    load_limit, room_holding, BandEntries, Hold, LoadLimitRule, Part, Room, Worker, COUNT_ONLY,
+    FIRST,
 };
 use crate::{
-    document::spec::QueuePreemptible,
+    document::spec::{QueueOrder, QueuePreemptible},
     engine::{
         decision::{Pair, Target},
         framework::admission::{
@@ -302,4 +303,155 @@ fn a_decode_over_what_a_count_holds_frees_what_it_counts() {
     };
     assert_eq!(out(false), Some(-50), "before the restate");
     assert_eq!(out(true), Some(-50), "behind it");
+}
+
+/// Sets the step that runs once: inside the next restate, behind its take of
+/// the sends, or between the two looks at a victim.
+pub(super) fn on_the_look_step(step: impl FnMut() + 'static) {
+    AT_THE_LOOK.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+/// A prefill worker and a decode worker, each under a load limit of ten tokens
+/// that holds it until its use falls under the limit, with one pair of one
+/// token listed on both. The bands that put out size their tickets. The
+/// prefill's count keeps a send for `ttl_ms` where it states one.
+struct Paired {
+    room: &'static Room,
+    tallies: [Arc<DispatchCredit>; 2],
+    sent: Instant,
+}
+
+impl Paired {
+    fn of(ttl_ms: Option<u32>) -> Self {
+        let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
+            bands,
+            queue_order: QueueOrder::BestFit,
+            ..BandTerms::default()
+        });
+        let words = [
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ];
+        let hold = Hold {
+            entries: BandEntries::of(entries).putting_out(words),
+            ..putting_out()
+        };
+        let settings = [ttl_ms, None].map(|ttl_ms| SentSettings {
+            ttl_ms,
+            ..SentSettings::default()
+        });
+        let tallies = settings.map(|settings| Arc::new(DispatchCredit::new(settings)));
+        let rule = |pool: usize, role| LoadLimitRule {
+            role,
+            index: pool,
+            pool,
+            reopen: 100,
+            ..load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tallies[pool]))
+        };
+        let rules = vec![rule(0, "prefill"), rule(1, "decode")];
+        let room: &'static Room = Box::leak(Box::new(room_holding(hold, |_| rules, 2)));
+        let start = Instant::now();
+        let loads = room.loads(&[(0, 0), (1, 0)], start);
+        for pool in 0..2 {
+            // A pool keeps its list while the list stands.
+            let workers: Arc<[Arc<dyn Worker>]> = Arc::from(&room.workers[pool..=pool]);
+            let workers: &'static _ = Box::leak(Box::new(workers));
+            let list = (workers, &room.ids[pool..=pool], None);
+            let limits = &room.load_limits;
+            room.admitted
+                .staffed(limits, pool, list, Some(&loads), &room.clock, start);
+        }
+        let target = Target {
+            id: room.ids[0],
+            pair: Some(Pair {
+                decode_id: room.ids[1],
+                ..Pair::default()
+            }),
+            ..Target::default()
+        };
+        let pair = Part {
+            tokens: 1,
+            uncached: 0,
+        };
+        let pools = FIRST | DECODES;
+        let limits = &room.load_limits;
+        assert!(room
+            .admitted
+            .record(Key::Seed(1), limits, pair, pools, &target));
+        let listed =
+            room.admitted
+                .list_placed(limits, (pair, pools, -50), &target, Carried::default());
+        assert!(listed.is_some(), "listed");
+        let sent = start + Duration::from_secs(1);
+        Self {
+            room,
+            tallies,
+            sent,
+        }
+    }
+
+    /// Sends `tokens` to the worker of `pool`.
+    fn send(&self, pool: usize, tokens: u32) {
+        self.room.send(&self.tallies[pool], pool, tokens, self.sent);
+    }
+
+    /// The look of an arrival of band 0 whose part of `tokens` books `pools`.
+    fn put_out(&self, tokens: u32, pools: u8) -> Option<i32> {
+        let part = Part {
+            tokens,
+            uncached: 0,
+        };
+        self.room.load_limits.put_out(0, Some((part, pools)))
+    }
+}
+
+#[test]
+fn a_count_that_keeps_its_sends_frees_no_room_for_an_arrival_by_an_end() {
+    for (ttl_ms, out) in [(None, Some(-50)), (Some(60_000), None)] {
+        let paired = Paired::of(ttl_ms);
+        paired.send(1, 9);
+        paired.send(0, 8);
+        // The decode is full and the pair's end reopens it. The prefill holds
+        // 9 of 10: the end leaves room for 2 more only where the count lets it go.
+        assert_eq!(paired.put_out(2, FIRST), out, "{ttl_ms:?}");
+    }
+}
+
+#[test]
+fn the_second_look_reads_anew_which_pools_take_the_arrival() {
+    for (dispatch, out) in [(false, Some(-50)), (true, None)] {
+        let paired = Paired::of(None);
+        paired.send(0, 9);
+        paired.send(1, 6);
+        // The prefill is full and the pair's end reopens it. The decode at 7
+        // of 10 takes 3 more, and at 9 it does not, even behind the pair's end.
+        let (room, tally, sent) = (paired.room, Arc::clone(&paired.tallies[1]), paired.sent);
+        if dispatch {
+            on_the_look_step(move || room.send(&tally, 1, 2, sent));
+        }
+        assert_eq!(paired.put_out(3, DECODES), out, "{dispatch}");
+        drop(AT_THE_LOOK.with(RefCell::take));
+    }
+}
+
+#[test]
+fn a_worker_whose_restate_is_under_way_takes_no_arrival_for_a_put_out() {
+    for under_way in [false, true] {
+        let paired = Paired::of(None);
+        paired.send(0, 9);
+        paired.send(1, 8);
+        if under_way {
+            // The decode's restate took its sends and has not stated them yet.
+            let named = (paired.room.ids[1], 0);
+            let member = paired
+                .room
+                .admitted
+                .member_of(&paired.room.load_limits, 1, named);
+            let load = &member.expect("a load limit counts the decode").load;
+            load.restating.fetch_add(1, SeqCst);
+            load.on.less(load.sent.take());
+        }
+        // The decode holds 9 of 10: the pair's end leaves no room for 3 more.
+        assert_eq!(paired.put_out(3, DECODES), None, "{under_way}");
+    }
 }

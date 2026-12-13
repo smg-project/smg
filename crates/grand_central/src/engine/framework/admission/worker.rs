@@ -283,7 +283,7 @@ impl LoadLimits {
                 count.fetch_add(1, SeqCst);
             }
         };
-        if self.queue_pools & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
+        if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let free = self.pools[pool].free.iter().enumerate();
             for (level, free) in free.take(self.hold.entries.levels()) {
                 let free_at = |word| has_room(word & self.queue_rules, level);
@@ -401,6 +401,11 @@ impl Since {
 
     /// Recheck after clearing a mark. A concurrent send may have observed the
     /// old mark and skipped its own write.
+    ///
+    /// A restate under way holds its sends in neither the tally nor what it
+    /// states, so the recheck reads only a worker no restate is moving: it
+    /// leaves one under way to recheck the worker at its end
+    /// ([`Self::leave_to_restate`]).
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) {
@@ -408,6 +413,14 @@ impl Since {
         let entries = &load_limits.hold.entries;
         let mut was = self.load.over.load(SeqCst);
         loop {
+            let turn = self.load.restating.load(SeqCst);
+            if turn & 1 != 0 {
+                if self.leave_to_restate(turn) {
+                    return;
+                }
+                was = self.load.over.load(SeqCst);
+                continue;
+            }
             let mut next = was;
             let rules = load_limits.readings(&self.load);
             for (at, (rule, stated)) in rules.enumerate() {
@@ -432,6 +445,11 @@ impl Since {
                     }
                 }
             }
+            if self.load.restating.load(SeqCst) != turn {
+                // A restate began inside the reads: judge again.
+                was = self.load.over.load(SeqCst);
+                continue;
+            }
             if next == was {
                 // A smaller part can let a ticket fit without clearing a mark.
                 load_limits.resized(self.pool);
@@ -455,11 +473,21 @@ impl Since {
         }
     }
 
-    /// Keep marks added since this restate began, then check any mark we cleared.
+    /// Asks the restate of `turn` to recheck the worker at its end: true
+    /// where that restate is still under way, so it will. The ask is
+    /// stored ahead of the second read, and the restate takes it behind
+    /// its own end.
+    fn leave_to_restate(&self, turn: u32) -> bool {
+        self.load.rejudge.store(true, SeqCst);
+        self.load.restating.load(SeqCst) == turn
+    }
+
+    /// Keep marks set or cleared since this restate began, then check any mark we cleared.
     pub(super) fn restated(&self, read: u64, is: u64) {
         let mut was = read;
         loop {
-            let next = is | (was & !read);
+            let moved = was ^ read;
+            let next = (is & !moved) | (was & moved);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     if was != next {

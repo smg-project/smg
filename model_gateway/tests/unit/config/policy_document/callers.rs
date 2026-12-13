@@ -1,6 +1,6 @@
 //! The cases of a policy spec that matches by a request's caller, as this
-//! gateway's start checks it: the tenant keys and the priority ranges it
-//! takes, and each one it refuses, by field, value and reason.
+//! gateway's start checks it, and of the tenant caps it writes when it
+//! builds a spec from its routing settings.
 
 use smg_grand_central::document::{CanarySpec, ProfileNames};
 
@@ -88,15 +88,13 @@ fn a_tenant_no_request_resolves_to_is_refused_by_its_path() {
     assert!(said.starts_with(begins), "{said}");
 }
 
-/// A `match.priority` is taken where the range holds a class's band, by
-/// the numbers the plugin contract names: bulk is -100, default 0,
-/// interactive 100 and system 200. A range that holds none of the four is
-/// refused, by the field's path, its value and the reason: one under the
-/// lowest band, one over the highest and one between two. Each answer is
-/// the same with the priority scheduler on and off: the gateway states a
-/// request's band either way.
+/// The gateway accepts priority ranges above, below and between the
+/// scheduler's classes as well as ranges that contain a class's number.
+/// A range of one number that is no class's is taken too, as a spec's own
+/// table may state it. The spec owns the numbers with the scheduler on or
+/// off.
 #[test]
-fn a_priority_match_is_taken_over_a_class_band_with_the_scheduler_on_or_off() {
+fn a_priority_match_is_taken_across_any_valid_range_with_the_scheduler_on_or_off() {
     for scheduler in [true, false] {
         let config = gateway(scheduler, false);
         for range in [
@@ -105,20 +103,14 @@ fn a_priority_match_is_taken_over_a_class_band_with_the_scheduler_on_or_off() {
             r#"{"min":200,"max":900}"#,
             r#"{"min":-700,"max":-100}"#,
             r#"{"min":100,"max":100}"#,
-        ] {
-            let spec = matching(&format!(r#""priority":{range}"#));
-            assert_eq!(hosted(&config, &spec), Ok(()), "{range}, {scheduler}");
-        }
-        for range in [
             r#"{"min":201}"#,
             r#"{"max":-101}"#,
             r#"{"min":1,"max":99}"#,
             r#"{"min":-99,"max":-1}"#,
+            r#"{"min":25,"max":25}"#,
         ] {
             let spec = matching(&format!(r#""priority":{range}"#));
-            let answer = hosted(&config, &spec);
-            let refusal = refused("priority", range, NO_BAND_IN_RANGE);
-            assert_eq!(answer, refusal, "{range}, {scheduler}");
+            assert_eq!(hosted(&config, &spec), Ok(()), "{range}, {scheduler}");
         }
     }
 }
@@ -164,7 +156,7 @@ fn a_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     let callers = Callers::default();
     callers.read_spec(&taken);
     let acme = RouteRequestMeta::new(TenantKey::new("auth:acme"));
-    let stated = callers.states(Stated::nothing(), None, Some(&acme));
+    let stated = callers.states(Stated::nothing(), Some(&acme));
     let fingerprint = smg_grand_central::engine::fingerprint(b"auth:acme");
     assert_eq!(stated.tenant, fingerprint);
 
@@ -302,11 +294,8 @@ fn an_epd_canary_is_taken_by_a_share_a_header_or_tenant_keys() {
     );
 }
 
-/// A spec that matches by no caller is checked as it was: over the stock
-/// table and over this gateway's catalog alike, with the scheduler on or
-/// off. The catalog says the gateway states a tenant and a band either
-/// way: over it the crate's own check takes a tenant match and a priority
-/// match.
+/// Both tables take matches by prompt size and priority. The gateway's
+/// catalog also states a tenant, with the scheduler on or off.
 #[test]
 fn the_catalog_says_what_this_gateway_states_of_a_caller() {
     let by_size = matching(r#""prompt_tokens":{"min":8}"#);
@@ -320,7 +309,8 @@ fn the_catalog_says_what_this_gateway_states_of_a_caller() {
         assert_eq!(hosted(&config, &by_size), Ok(()));
         let stock = StageRegistry::builtin();
         assert!(config.hosted_policy(&by_size, &stock).is_ok());
-        assert!(!checked(&by_tenant, &stock) && !checked(&by_band, &stock));
+        assert!(!checked(&by_tenant, &stock));
+        assert!(checked(&by_band, &stock));
 
         let catalog = config.stage_table(None);
         assert!(checked(&by_tenant, &catalog));
@@ -328,9 +318,8 @@ fn the_catalog_says_what_this_gateway_states_of_a_caller() {
     }
 }
 
-/// A `match.priority` whose `min` is above its `max` holds no band either.
-/// The gateway's answer leaves it to the document's own check, which names
-/// the bound that is wrong.
+/// The document's own check refuses a `match.priority` whose `min` is
+/// above its `max` and names the bound that is wrong.
 #[test]
 fn an_inverted_priority_range_is_refused_by_the_documents_own_check() {
     for (range, min) in [
@@ -412,4 +401,192 @@ fn a_pairs_plan_stands_beside_a_single_binding_that_matches_by_a_tenant() {
     };
     let unresolved = hosted(&config, &spec(r#","tenant":"acme""#));
     assert_eq!(unresolved, Err(refusal));
+}
+
+/// The spec that the routing settings of `config` mean, as a gateway with
+/// no spec of its own runs it.
+fn built(config: &RouterConfig) -> PolicySpec {
+    let built = config.policy_document().expect("the settings' spec");
+    let in_force = config.policy_document_in_force();
+    assert_eq!(in_force.as_ref(), Ok(&built), "the spec in force");
+    built
+}
+
+/// A gateway whose scheduler settings stand at their defaults builds a spec
+/// that writes no `tenants`, as a preset does. The spec holds every request
+/// at priority 0, the number of the class `default`: the scheduler's own
+/// default.
+#[test]
+fn a_gateway_at_its_schedulers_defaults_builds_a_spec_with_no_cap() {
+    assert!(built(&RouterConfig::default()).tenants.is_empty());
+}
+
+/// A `priority_scheduler_default_max_class` that is not `default` is the
+/// built spec's cap for every tenant: the entry `"*"`, by the class's
+/// number. The start's own check takes the spec.
+#[test]
+fn a_default_max_class_of_the_scheduler_is_the_built_specs_cap_for_every_tenant() {
+    for (class, number) in [("interactive", 100), ("system", 200), ("bulk", -100)] {
+        let config = RouterConfig {
+            priority_scheduler_default_max_class: class.to_owned(),
+            ..RouterConfig::default()
+        };
+        let spec = built(&config);
+        assert_eq!(spec.tenants.len(), 1, "{class}");
+        assert_eq!(spec.tenants["*"].max_priority, Some(number), "{class}");
+        assert_eq!(hosted(&config, &spec), Ok(()), "{class}");
+    }
+}
+
+/// Each tenant of the scheduler's file is an entry of the built spec, by
+/// its own class's number. A key that no request of this gateway resolves
+/// to is left out: the spec's check would refuse it, and no request reads
+/// it.
+#[test]
+fn a_tenant_of_the_schedulers_file_is_an_entry_of_the_built_spec() {
+    let file = tempfile::NamedTempFile::new().expect("a scheduler file");
+    let text = "tenant_policies:\n  \"auth:acme\":\n    max_class: interactive\n  \"header:team\":\n    max_class: system\n";
+    std::fs::write(file.path(), text).expect("the file's text");
+    let config = RouterConfig {
+        priority_scheduler_config: Some(file.path().display().to_string()),
+        ..RouterConfig::default()
+    };
+    // The tenant header is not trusted: no request resolves to `header:team`.
+    let spec = built(&config);
+    assert_eq!(spec.tenants.keys().collect::<Vec<_>>(), ["auth:acme"]);
+    assert_eq!(spec.tenants["auth:acme"].max_priority, Some(100));
+    assert_eq!(hosted(&config, &spec), Ok(()));
+
+    let mut trusting = config.clone();
+    trusting.tenant_resolution.trust_tenant_header = true;
+    let spec = built(&trusting);
+    assert_eq!(spec.tenants.len(), 2);
+    assert_eq!(spec.tenants["header:team"].max_priority, Some(200));
+    assert_eq!(hosted(&trusting, &spec), Ok(()));
+}
+
+/// When the scheduler's file cannot be read, the routing settings still
+/// build a spec. It writes no cap and logs the field whose read failed.
+#[test]
+#[tracing_test::traced_test]
+fn a_failed_read_of_the_schedulers_settings_leaves_the_built_spec_without_a_cap() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let gone = dir.path().join("priority-scheduler.yaml");
+    let config = RouterConfig {
+        priority_scheduler_config: Some(gone.display().to_string()),
+        priority_scheduler_default_max_class: "interactive".to_owned(),
+        ..RouterConfig::default()
+    };
+    let spec = config.policy_document().expect("the settings' spec");
+    assert!(spec.tenants.is_empty());
+    logs_assert(|lines: &[&str]| {
+        let said = "the spec built from the routing settings takes no priority cap";
+        let warnings = lines
+            .iter()
+            .filter(|line| line.contains(said))
+            .collect::<Vec<_>>();
+        match warnings.as_slice() {
+            [line] if line.contains("priority_scheduler_config") => Ok(()),
+            _ => Err(format!(
+                "expected one warning naming the field, got {warnings:?}"
+            )),
+        }
+    });
+}
+
+impl RouterConfig {
+    /// [`RouterConfig::hosted_policy_with_caps`] for a case that holds no
+    /// maker: by the caps read here, as a maker reads them once.
+    pub(crate) fn hosted_policy_with_labels(
+        &self,
+        labels: &BTreeMap<String, String>,
+        generation: u64,
+        stages: &StageRegistry,
+    ) -> Result<(PolicySpec, AppliedSpec), String> {
+        let caps = self.scheduler_caps();
+        self.hosted_policy_with_caps(labels, generation, stages, caps.as_ref())
+    }
+}
+
+/// A maker of later specs reads the scheduler's settings once. A spec
+/// that it rebuilds for a worker's label holds those caps and reads no
+/// file: the file may be gone since, and the rebuilt spec does not turn.
+#[test]
+fn a_rebuilt_spec_holds_the_caps_that_its_maker_read() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let file = dir.path().join("priority-scheduler.yaml");
+    let text = "tenant_policies:\n  \"auth:acme\":\n    max_class: bulk\n";
+    std::fs::write(&file, text).expect("the file's text");
+    let config = RouterConfig {
+        priority_scheduler_config: Some(file.display().to_string()),
+        ..RouterConfig::default()
+    };
+    let caps = config.scheduler_caps();
+    std::fs::remove_file(&file).expect("the file goes");
+    let labels = BTreeMap::from([("llama".to_owned(), "round_robin".to_owned())]);
+    let stock = config.stage_table(None);
+    let rebuilt = config.hosted_policy_with_caps(&labels, 7, &stock, caps.as_ref());
+    let (document, _) = rebuilt.expect("the labelled spec");
+    assert_eq!(document.tenants["auth:acme"].max_priority, Some(-100));
+    // A maker whose read failed holds no cap, as the start's own spec.
+    let rebuilt = config.hosted_policy_with_caps(&labels, 8, &stock, None);
+    let (document, _) = rebuilt.expect("the labelled spec");
+    assert!(document.tenants.is_empty());
+}
+
+/// A configuration takes its own printed spec beside the settings that
+/// printed it. The print holds the scheduler's caps under `tenants`, and
+/// the settings' document is compared with those caps or without them. A
+/// supplied spec with other entries under `tenants` is another document.
+#[test]
+fn a_configuration_takes_the_spec_it_printed_beside_its_own_settings() {
+    let config = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        priority_scheduler_default_max_class: "interactive".to_owned(),
+        ..RouterConfig::default()
+    };
+    let printed = config.policy_document().expect("the settings' spec");
+    assert_eq!(printed.tenants["*"].max_priority, Some(100));
+    let fed = RouterConfig {
+        policy_spec: Some(printed.clone()),
+        ..config.clone()
+    };
+    let in_force = fed.policy_document_in_force().expect("the same document");
+    assert_eq!(in_force.tenants, printed.tenants);
+    assert_eq!(in_force.profiles, printed.profiles);
+
+    let mut other = printed;
+    other
+        .tenants
+        .entry("*".to_owned())
+        .or_default()
+        .max_priority = Some(50);
+    let fed = RouterConfig {
+        policy_spec: Some(other),
+        ..config
+    };
+    let refused = fed
+        .policy_document_in_force()
+        .expect_err("another document");
+    assert!(refused.to_string().contains("tenants"), "{refused}");
+}
+
+/// A worker's `policy` label rebuilds the spec in force. The rebuilt spec
+/// holds the scheduler's caps as the start's own spec holds them: a label
+/// lifts no tenant's cap.
+#[test]
+fn a_spec_rebuilt_for_a_workers_label_keeps_the_schedulers_caps() {
+    let config = RouterConfig {
+        priority_scheduler_default_max_class: "bulk".to_owned(),
+        ..RouterConfig::default()
+    };
+    let labels = BTreeMap::from([("llama".to_owned(), "round_robin".to_owned())]);
+    let stock = config.stage_table(None);
+    let rebuilt = config.hosted_policy_with_labels(&labels, 7, &stock);
+    let (document, _) = rebuilt.expect("the labelled spec");
+    assert_eq!(document.tenants["*"].max_priority, Some(-100));
+    let said = config.policy_document_with_labels(&labels);
+    let mut said = said.expect("the settings' spec with labels");
+    said.generation = 7;
+    assert_eq!(document, said);
 }

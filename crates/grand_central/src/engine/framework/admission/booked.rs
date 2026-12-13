@@ -151,7 +151,7 @@ impl LoadLimits {
     /// request with an item alone ([`ENCODERS`]). So under a model with no
     /// encoder a request with an item passes to the decision that sheds it.
     /// One with no item is judged by its pair's load limits: a load limit
-    /// of the encoders closes nothing there ([`Self::encoders_absent`]).
+    /// of the encoders counts no sends, so it holds no queue.
     pub(crate) fn unstaffed_on(&self, road: u8) -> bool {
         let required = road & self.filtered_pools;
         self.members.iter().enumerate().any(|(pool, members)| {
@@ -169,10 +169,8 @@ impl LoadLimits {
     /// the load limits says it again while it holds: the file of tickets gives
     /// one ticket its turn by it, whose request has the list asked.
     ///
-    /// The word is a pair's two pools': a request with no item asks no
-    /// list of the encoders, so their pool says it to nobody. Its bit
-    /// stands until its next list, as the pool's state
-    /// ([`Self::encoders_absent`]).
+    /// The word is a pair's two pools': a load limit of the encoders
+    /// counts no sends, so their pool says it to nobody.
     pub(crate) fn unlisted(&self) -> bool {
         let mut said = false;
         for (pool, members) in self.members.iter().enumerate() {
@@ -227,11 +225,12 @@ impl LoadLimits {
     /// its limit takes the next request whatever its size.
     pub(crate) fn book(&self, part: impl Booked, pools: u8) -> bool {
         let level = part.level();
-        let on = pools & self.queue_pools & (FIRST | DECODES);
+        let enforced = self.enforced_queue_pools();
+        let on = pools & enforced & (FIRST | DECODES);
         let mut stands = true;
         for (pool, room) in self.pools.iter().enumerate() {
             let bit = 1 << pool;
-            if self.queue_pools & bit == 0 {
+            if enforced & bit == 0 {
                 continue;
             }
             let out = if on & bit == 0 {
@@ -280,10 +279,10 @@ impl LoadLimits {
             return false;
         }
         let level = part.level();
+        let enforced = self.enforced_queue_pools();
         self.pools.iter().enumerate().all(|(pool, room)| {
             let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
-            self.queue_pools & (1 << pool) == 0
-                || i64::from(free) > i64::from(room.turns_out.load(SeqCst))
+            enforced & (1 << pool) == 0 || i64::from(free) > i64::from(room.turns_out.load(SeqCst))
         })
     }
 
@@ -296,7 +295,7 @@ impl LoadLimits {
         if self.before_count() {
             self.first.finish(self.number, false);
         }
-        let on = pools & self.queue_pools & (FIRST | DECODES);
+        let on = pools & self.enforced_queue_pools() & (FIRST | DECODES);
         if on == 0 {
             return;
         }
@@ -415,13 +414,24 @@ pub(crate) trait Booked: Copy {
 }
 
 impl LoadLimits {
-    fn takes(&self, load: &WorkerLoad, pool: usize, level: usize, part: Part) -> bool {
-        if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+    /// Whether the worker of `load` takes `part` now. Where `steady`, it
+    /// says yes only of a worker no restate moved inside the reads: a
+    /// restate under way holds its sends in neither the tally nor what it
+    /// states.
+    fn takes(
+        &self,
+        load: &WorkerLoad,
+        pool: usize,
+        (level, part): (usize, Part),
+        steady: bool,
+    ) -> bool {
+        let turn = load.restating.load(SeqCst);
+        if steady && turn & 1 != 0 || !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
             return false;
         }
         let counted = self.counted(pool, part);
         let mut rules = self.readings(load);
-        rules.all(|(rule, stated)| {
+        let takes = rules.all(|(rule, stated)| {
             if rule.pool != pool || !rule.reads_sends() {
                 return true;
             }
@@ -434,7 +444,8 @@ impl LoadLimits {
             } else {
                 self.is_back(marks, held, added, 0.0)
             }
-        })
+        });
+        takes && (!steady || load.restating.load(SeqCst) == turn)
     }
 
     /// What `part` adds on a worker of `pool`: one request, its tokens, and
@@ -504,18 +515,23 @@ impl LoadLimits {
     /// A ticket must fit one worker under all limits that count sends.
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
-        let on = pools & self.queue_pools;
+        let on = pools & self.enforced_queue_pools();
         self.candidate(part)
-            && self.pools.iter().enumerate().all(|(pool, room)| {
-                let Some(sizing) = room.sizing.as_deref().filter(|_| on & (1 << pool) != 0) else {
-                    return true;
-                };
-                sizing
-                    .lock()
-                    .values()
-                    .filter_map(Weak::upgrade)
-                    .any(|member| self.takes(&member, pool, part.level(), part.whole()))
-            })
+            && (0..self.pools.len())
+                .filter(|pool| on & (1 << pool) != 0)
+                .all(|pool| self.taken_on(pool, (part.level(), part.whole()), false))
+    }
+
+    /// Whether a member of `pool` takes `part` of `level` now: true of a
+    /// pool whose members no sized order consults. Where `steady`, a member
+    /// that a restate moved inside the reads takes nothing ([`Self::takes`]).
+    pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), steady: bool) -> bool {
+        let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
+            return true;
+        };
+        let members = sizing.lock();
+        let mut members = members.values().filter_map(Weak::upgrade);
+        members.any(|member| self.takes(&member, pool, asked, steady))
     }
 }
 
