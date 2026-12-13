@@ -191,7 +191,7 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 | `mean_prefill_tokens` | 1024 | Above zero. |
 | `default_throughput` | 2000 tokens a second | Finite, above zero. |
 
-`default_throughput` is used when no compared worker reports a live rate.
+`default_throughput` is always used for `single` and `decode` workers, and for other roles when no compared worker reports a live rate.
 
 ### `prefix-affinity`
 

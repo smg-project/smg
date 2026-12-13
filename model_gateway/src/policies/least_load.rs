@@ -707,13 +707,12 @@ impl LeastLoadPolicy {
         }
     }
 
-    /// The rate a worker's queued work drains at: its live rate when it has
-    /// one (`live_rate`, the worker's `Self::live_drain_rate`: measured input
-    /// capacity for prefill, `None` for decode and regular workers), else
-    /// `nominal_throughput`. No live rate (decode, regular, none reported, or
-    /// only idle ranks) means the fleet's nominal rate, so an idle worker
-    /// beside busy peers reads as fast as they are, not slower; with no live
-    /// rate anywhere that is the configured default.
+    /// The rate a non-decode, non-regular worker's queued work drains at: its
+    /// live rate when it has one (`live_rate`, from `Self::live_drain_rate`:
+    /// measured input capacity for prefill, `live_throughput` for encode), else
+    /// `nominal_throughput`. Decode and regular workers never call this helper;
+    /// [`Self::drain_rate_for`] returns `self.default_throughput` for them
+    /// unconditionally.
     fn drain_rate(live_rate: Option<f64>, nominal_throughput: f64) -> f64 {
         live_rate.unwrap_or(nominal_throughput)
     }
@@ -2259,8 +2258,19 @@ mod tests {
 
     #[test]
     fn throughput_normalization_prefers_faster_worker() {
-        // Same queued tokens; the faster worker (higher throughput) drains sooner.
-        let (policy, feed, workers) = fed_pair(LeastLoadPolicy::new());
+        // Same queued tokens; the faster encode worker (higher live throughput) drains sooner.
+        let policy = LeastLoadPolicy::new();
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        let workers: Vec<Arc<dyn Worker>> = ["http://a:8000", "http://b:8000"]
+            .into_iter()
+            .map(|url| {
+                Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .worker_type(WorkerType::Encode)
+                        .build(),
+                ) as Arc<dyn Worker>
+            })
+            .collect();
         let mut loads = HashMap::new();
         loads.insert("http://a:8000".to_string(), one_rank_load(5000, 0.2, 50.0));
         loads.insert("http://b:8000".to_string(), one_rank_load(5000, 0.2, 500.0));

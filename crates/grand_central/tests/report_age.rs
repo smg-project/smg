@@ -375,6 +375,7 @@ fn both_sides_of_a_pair_use_the_report_age_limit() {
         let mut rows = [stale, candidate(1, NOW)];
         for row in &mut rows {
             row.id.0 += base;
+            row.role = smg_grand_central::engine::Role::Prefill;
             row.pair_class = 1;
             row.has_capacity = true;
             row.has_room = true;

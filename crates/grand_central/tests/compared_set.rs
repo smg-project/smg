@@ -39,7 +39,9 @@
 
 use smg_grand_central::{
     document::PolicySpec,
-    engine::{Candidate, Constraints, Engine, LoadRow, PoolFacts, RequestFacts, Scratch, WorkerId},
+    engine::{
+        Candidate, Constraints, Engine, LoadRow, PoolFacts, RequestFacts, Role, Scratch, WorkerId,
+    },
     policies::power_of_two::PowerOfTwoMetric::{self, ExpectedWait, LeastRequests, Requests},
 };
 
@@ -93,6 +95,7 @@ fn counts(metric: PowerOfTwoMetric, workers: &[Worker], prompt_tokens: u32) -> V
             row.position = i as u32;
             row.id = WorkerId(1_000 + i as u64);
             row.key = 1_000 + i as u32;
+            row.role = Role::Prefill;
             row.health.healthy = true;
             row.in_flight = worker.in_flight;
             row.load = worker.report.map(|report| {

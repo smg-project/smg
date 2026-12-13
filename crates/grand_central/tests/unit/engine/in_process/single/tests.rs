@@ -2432,15 +2432,15 @@ fn two_holders_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_dec
         let (quick, slow) = (holders[0], holders[1]);
         let reports = || {
             let reports = (0..4_u32).map(|at| {
-                let (queued, rate) = if at == quick {
-                    (10_000, 100_000.0)
+                let (queued, kv, rate) = if at == quick {
+                    (10_000, 0.1, 100_000.0)
                 } else if at == slow {
-                    (2_000, 1_000.0)
+                    (2_000, 0.99, 1_000.0)
                 } else {
-                    (50_000, 1_000.0)
+                    (50_000, 0.5, 1_000.0)
                 };
                 let url = format!("http://worker-{at}:8000");
-                (url, one_rank_load(queued, 0.1, rate))
+                (url, one_rank_load(queued, kv, rate))
             });
             LoadSnapshot::from_loads_for_test(reports.collect())
         };
