@@ -1411,10 +1411,21 @@ impl<G: Generation> WorkerMonitor<G> {
         let owner = worker.or_else(|| file.as_deref().map(|file| &file.pusher));
         let pinned = owner.and_then(|w| w.dp_rank());
         let declared = owner.map_or(1, pushed_expected_dp_ranks);
-        let polled_distinct = if pinned.is_some() {
+        let polled_width = if pinned.is_some() {
             usize::from(!load.loads.is_empty())
         } else {
-            distinct_dp_ranks(load)
+            // Whole-frontend gRPC `GetLoads` answers advertise managed width via
+            // `dp_rank_count` even when some or all ranks lack telemetry; keep
+            // HTTP tests' existing short-answer row-count behavior untouched.
+            let advertised = if owner.is_some_and(|w| *w.connection_mode() == ConnectionMode::Grpc)
+            {
+                usize::try_from(load.dp_rank_count)
+                    .unwrap_or(0)
+                    .min(value_bounds::MAX_RANKS)
+            } else {
+                0
+            };
+            distinct_dp_ranks(load).max(advertised)
         };
         let confirmed_complete = if load.loads.is_empty() {
             load.dp_rank_count <= 0
@@ -1425,12 +1436,7 @@ impl<G: Generation> WorkerMonitor<G> {
             if let Some(worker) = worker
                 .filter(|w| w.dp_rank().is_none() && self.worker_registry.is_current_handle(w))
             {
-                self.update_polled_rank_width(
-                    worker,
-                    declared,
-                    polled_distinct,
-                    confirmed_complete,
-                );
+                self.update_polled_rank_width(worker, declared, polled_width, confirmed_complete);
             }
             return (Vec::new(), None);
         };
@@ -1460,9 +1466,9 @@ impl<G: Generation> WorkerMonitor<G> {
         file.expected_dp_ranks = if pinned.is_some() {
             1
         } else if !stale_version && (confirmed_complete || departed) {
-            declared.max(polled_distinct).max(retained)
+            declared.max(polled_width).max(retained)
         } else {
-            file.expected_dp_ranks.max(polled_distinct).max(declared)
+            file.expected_dp_ranks.max(polled_width).max(declared)
         };
         report.dp_rank_count =
             i32::try_from(retained.max(file.expected_dp_ranks)).unwrap_or(i32::MAX);
@@ -2585,6 +2591,25 @@ impl<G: Generation> WorkerMonitor<G> {
         response
     }
 
+    /// Preserve an empty unpinned engine response's advertised `dp_rank_count`
+    /// when `for_dp_rank(None)` returns `None`, so temporarily unavailable
+    /// telemetry across all managed ranks does not collapse `dp_rank_count`
+    /// to 0 and trigger false rank-departure retractions.
+    fn scoped_report(
+        report: Option<WorkerLoadResponse>,
+        dp_rank: Option<usize>,
+        unpinned_empty_count: i32,
+    ) -> WorkerLoadResponse {
+        match report {
+            Some(report) => report,
+            None if dp_rank.is_none() && unpinned_empty_count > 0 => WorkerLoadResponse {
+                dp_rank_count: unpinned_empty_count,
+                ..Default::default()
+            },
+            None => WorkerLoadResponse::default(),
+        }
+    }
+
     /// A native answer as one worker's report. An engine's is scoped to the
     /// worker's DP rank, if any: a missing rank is unavailable, not a reason
     /// to substitute the backend-wide Prometheus average. A gateway's fleet
@@ -2595,7 +2620,14 @@ impl<G: Generation> WorkerMonitor<G> {
         dp_rank: Option<usize>,
     ) -> WorkerLoadResponse {
         match path {
-            NativeLoadsPath::Engine => load.for_dp_rank(dp_rank).unwrap_or_default(),
+            NativeLoadsPath::Engine => {
+                let empty_count = if load.loads.is_empty() {
+                    load.dp_rank_count
+                } else {
+                    0
+                };
+                Self::scoped_report(load.for_dp_rank(dp_rank), dp_rank, empty_count)
+            }
             NativeLoadsPath::Gateway => load,
         }
     }
@@ -2611,11 +2643,19 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some((last, ahead)) = members.split_last() else {
             return;
         };
+        let empty_count = if answer.loads.is_empty() {
+            answer.dp_rank_count
+        } else {
+            0
+        };
         for member in ahead {
-            let own = Self::copy_for_dp_rank(&answer, member.dp_rank());
-            reports.push(Some(own.unwrap_or_default()));
+            let dp_rank = member.dp_rank();
+            let own = Self::copy_for_dp_rank(&answer, dp_rank);
+            reports.push(Some(Self::scoped_report(own, dp_rank, empty_count)));
         }
-        reports.push(Some(answer.for_dp_rank(last.dp_rank()).unwrap_or_default()));
+        let last_rank = last.dp_rank();
+        let own = answer.for_dp_rank(last_rank);
+        reports.push(Some(Self::scoped_report(own, last_rank, empty_count)));
     }
 
     /// [`WorkerLoadResponse::for_dp_rank`] of a copy, for a member that
@@ -8440,6 +8480,170 @@ mod native_loads_tests {
         assert_eq!(after_push.loads.len(), 4);
         assert_eq!(after_push.dp_rank_count, 4);
         assert!(after_push.lists_every_rank());
+    }
+
+    #[tokio::test]
+    async fn partial_poll_before_first_push_retains_advertised_dp_rank_count() {
+        let (registry, monitor) = monitor_with_readers(LoadReaders::Aware);
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://vllm-partial-first-poll.invalid:50051")
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).unwrap();
+
+        let t0 = Instant::now();
+        let one_of_four = WorkerLoadResponse {
+            dp_rank_count: 4,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_total_num_tokens: 1000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // First poll returns 1 of 4 advertised ranks before any push exists.
+        let _ = monitor.apply_polled_load(worker.url(), &one_of_four, t0);
+
+        monitor.apply_pushed_load(&worker, 0, &PushedRecord::requests(0, 0), t0);
+        monitor.flush_pushed();
+        let after_one = monitor
+            .load_state
+            .snapshot()
+            .get(worker.url())
+            .expect("published 1-of-4 after poll-then-push")
+            .clone();
+        assert_eq!(after_one.loads.len(), 1);
+        assert_eq!(after_one.dp_rank_count, 4);
+        assert!(!after_one.lists_every_rank());
+
+        monitor.apply_pushed_load(&worker, 1, &PushedRecord::requests(0, 0), t0);
+        monitor.flush_pushed();
+        let after_two = monitor
+            .load_state
+            .snapshot()
+            .get(worker.url())
+            .expect("published 2-of-4 after second rank pushes")
+            .clone();
+        assert_eq!(after_two.loads.len(), 2);
+        assert_eq!(after_two.dp_rank_count, 4);
+        assert!(!after_two.lists_every_rank());
+
+        // Also cover push(rank 0) -> partial 1-of-4 poll -> push(rank 1).
+        let push_first: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://vllm-push-then-partial-poll.invalid:50051")
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        push_first.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&push_first)).unwrap();
+        monitor.apply_pushed_load(&push_first, 0, &PushedRecord::requests(0, 0), t0);
+        let _ = monitor.apply_polled_load(push_first.url(), &one_of_four, t0);
+        monitor.apply_pushed_load(&push_first, 1, &PushedRecord::requests(0, 0), t0);
+        monitor.flush_pushed();
+        let push_first_two = monitor
+            .load_state
+            .snapshot()
+            .get(push_first.url())
+            .expect("published 2-of-4 after push-poll-push")
+            .clone();
+        assert_eq!(push_first_two.loads.len(), 2);
+        assert_eq!(push_first_two.dp_rank_count, 4);
+        assert!(!push_first_two.lists_every_rank());
+    }
+
+    #[tokio::test]
+    async fn empty_vllm_poll_preserving_dp_rank_count_survives_scope_and_retains_pushed_ranks() {
+        let (registry, monitor) = monitor_with_readers(LoadReaders::Aware);
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://vllm-empty-poll.invalid:50051")
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).unwrap();
+
+        let t0 = Instant::now();
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(&worker, rank, &PushedRecord::requests(2, 1), t0);
+        }
+        monitor.flush_pushed();
+
+        let empty_of_four = WorkerLoadResponse {
+            dp_rank_count: 4,
+            loads: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            WorkerMonitor::scoped_native_load(
+                NativeLoadsPath::Engine,
+                empty_of_four.clone(),
+                None,
+            )
+            .dp_rank_count,
+            4
+        );
+        let mut scoped = Vec::new();
+        WorkerMonitor::scope_to_members(
+            &mut scoped,
+            std::slice::from_ref(&worker),
+            empty_of_four.clone(),
+        );
+        let scoped_answer = scoped.pop().flatten().expect("scoped unpinned answer");
+        assert_eq!(scoped_answer.dp_rank_count, 4);
+        assert!(scoped_answer.loads.is_empty());
+
+        let mut engine = vec![(Arc::clone(&worker), Some(scoped_answer))];
+        let _ = monitor.reconcile_engine(&mut engine, t0 + Duration::from_secs(10));
+        assert!(monitor.has_receipt(worker.url(), 0));
+        assert!(monitor.has_receipt(worker.url(), 1));
+
+        monitor.apply_pushed_load(
+            &worker,
+            0,
+            &PushedRecord::requests(0, 0),
+            t0 + Duration::from_secs(11),
+        );
+        monitor.flush_pushed();
+        let after = monitor
+            .load_state
+            .snapshot()
+            .get(worker.url())
+            .expect("previously pushed ranks remain after empty 4-rank poll")
+            .clone();
+        assert_eq!(after.loads.len(), 2);
+        assert_eq!(after.dp_rank_count, 4);
+        assert!(!after.lists_every_rank());
+
+        // Pre-push empty 4-rank poll also seeds expected_dp_ranks == 4 before first push.
+        let pre_push: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://vllm-empty-pre-push.invalid:50051")
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        pre_push.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&pre_push)).unwrap();
+        let _ = monitor.apply_polled_load(pre_push.url(), &empty_of_four, t0);
+        monitor.apply_pushed_load(&pre_push, 0, &PushedRecord::requests(0, 0), t0);
+        monitor.flush_pushed();
+        let pre_push_report = monitor
+            .load_state
+            .snapshot()
+            .get(pre_push.url())
+            .expect("published 1-of-4 after empty poll then push")
+            .clone();
+        assert_eq!(pre_push_report.loads.len(), 1);
+        assert_eq!(pre_push_report.dp_rank_count, 4);
+        assert!(!pre_push_report.lists_every_rank());
     }
 }
 
