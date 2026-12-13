@@ -52,7 +52,8 @@ pub(crate) fn settings_digest(
 
 /// The spec part of a settings digest. A peer that has applied nothing is `Unapplied`, since
 /// the push or event behind its hello replaces what it runs. A gateway that refused a push runs
-/// its own spec, `Running`, even at generation 0, and so never matches an `Unapplied` digest.
+/// its own spec, `Running`, even at generation 0, so a controller at generation 0 also takes the
+/// digest of the spec it runs itself.
 #[cfg(any(feature = "follower", feature = "controller"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpecState {

@@ -102,7 +102,7 @@ use crate::{
             self,
             grand_central_server::{GrandCentral, GrandCentralServer},
         },
-        protocol::{settings_digest, spec_once_applied},
+        protocol::{settings_digest, spec_once_applied, SpecState},
         replication::{Log, NotLeading},
     },
     stages::registry::StageRegistry,
@@ -442,8 +442,15 @@ impl Shared {
 
     pub(super) fn compare_gateway(&self, hello: &proto::Hello) -> (u64, Option<Mismatch>) {
         let (generation, spec) = self.generations.standing();
-        let spec = spec_once_applied(hello.generation, spec);
-        let digest = settings_digest(spec, &self.objects.breaker_settings(), &[]);
+        let breaker = self.objects.breaker_settings();
+        // A gateway that accepted no push may still run this controller's spec: one that refused
+        // a push keeps its own, and the controller may have come back to it.
+        let running = settings_digest(SpecState::Running(spec), &breaker, &[]);
+        let digest = if hello.generation == 0 && hello.settings_digest != running {
+            settings_digest(SpecState::Unapplied, &breaker, &[])
+        } else {
+            running
+        };
         let mismatch = self.mismatches.compare(
             "gateway",
             &hello.gateway_id,

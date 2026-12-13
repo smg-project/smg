@@ -1830,6 +1830,23 @@ fn an_entry_between_an_applys_two_stores_reads_a_document_the_engine_held() {
     assert_eq!(engine.in_force().spec.generation(), 2, "the number stands");
 }
 
+/// The call that puts a document in force holds the digest a hello reads
+/// from ahead of its store to behind it, so a hello made between states the
+/// new document's digest and never the standing one's.
+#[cfg(feature = "follower")]
+#[test]
+fn a_hello_between_an_applys_store_and_its_digest_waits_for_the_digest() {
+    let engine = InProcess::new(stock("random", 1));
+    let digest = engine.digest_in_force();
+    let held = Arc::new(Mutex::new(None));
+    let (seen, read) = (Arc::clone(&held), Arc::clone(&digest));
+    behind_the_store(move || *seen.lock() = Some(read.0.try_lock().is_none()));
+    let applied = engine.apply(stock("least_load", 2));
+    applied.expect("a number above the standing one");
+    assert_eq!(*held.lock(), Some(true), "the digest is held behind the store");
+    assert_eq!(digest.get(), engine.in_force().spec.digest());
+}
+
 /// An entry made while a thread's own storage is torn down answers, and
 /// does not panic: where the thread's kept document is gone already, the
 /// entry reads the engine's cell. A value the thread holds from ahead of

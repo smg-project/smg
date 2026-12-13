@@ -883,11 +883,15 @@ async fn a_gateway_settings_mismatch_warns_once_and_leaves_with_its_session() {
     assert_ne!(generation, 0);
     assert_ne!(before, matching);
     // A gateway that accepted no push yet states no spec, and the push behind the Welcome
-    // settles it; a digest that is not 32 bytes long is skipped.
+    // settles it; a digest that is not 32 bytes long is skipped. One that refused a push runs
+    // its own spec, which matches where the controller came back to that spec.
+    let other = settings_digest(SpecState::Running(None), &breaker, &[]);
     for (accepted, digest, count) in [
         (generation, Vec::new(), 0),
-        (generation, matching, 0),
+        (generation, matching.clone(), 0),
         (0, before.clone(), 0),
+        (0, matching, 0),
+        (0, other, 1),
         (generation, before[..31].to_vec(), 0),
         (generation, before, 1),
     ] {
@@ -915,8 +919,11 @@ async fn a_gateway_settings_mismatch_warns_once_and_leaves_with_its_session() {
         .lines()
         .filter(|line| line.contains("settings differ"))
         .collect();
-    assert_eq!(warnings.len(), 1, "{text}");
-    assert!(warnings[0].contains(GATEWAY) && warnings[0].contains("WARN"));
+    // One warning for each session that differs.
+    assert_eq!(warnings.len(), 2, "{text}");
+    assert!(warnings
+        .iter()
+        .all(|line| line.contains(GATEWAY) && line.contains("WARN")));
 }
 
 #[tokio::test]

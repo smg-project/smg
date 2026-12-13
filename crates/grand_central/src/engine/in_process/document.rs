@@ -1155,16 +1155,20 @@ impl InProcess {
         // Lock order: `telling`, then the file, then the load limits' `kept` or the `feed`.
         let push = self.tickets.pushing();
         push.tells(&*next);
+        // The digest a hello states is held from ahead of the store to behind it: a hello between
+        // would state the standing document's digest with the new one in force.
         #[cfg(feature = "follower")]
-        let digest = next.spec.digest();
-        self.document.store(next);
+        let mut digest = self.digest.0.lock();
         #[cfg(feature = "follower")]
         {
-            *self.digest.0.lock() = digest;
+            *digest = next.spec.digest();
         }
+        self.document.store(next);
         // A case's step runs here, behind the store.
         #[cfg(test)]
         tests::run_behind_the_store();
+        #[cfg(feature = "follower")]
+        drop(digest);
         // The document first, its number second: an entry that reads the new number finds the new
         // document. Until then a thread that kept the standing one decides under it once more;
         // the other way round, an entry between would keep the standing one under the new number.
