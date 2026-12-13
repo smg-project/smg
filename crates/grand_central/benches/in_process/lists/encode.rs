@@ -432,12 +432,6 @@ pub(super) fn runs(run: &Run) -> bool {
         !elsewhere,
         "an encode cell lists a label at its first binding"
     );
-    // The cell's requests state no tenant, and none is counted for a
-    // budget that refuses.
-    assert!(
-        !super::admitted::states_tenants(run) && !super::admitted::refuses(run),
-        "an encode cell's requests state no tenant, and each is placed"
-    );
     assert!(
         run.other_models == 0,
         "an encode cell states no other model"

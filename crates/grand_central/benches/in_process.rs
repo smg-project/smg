@@ -447,6 +447,10 @@ impl Cell {
         self.single_request() && self.caller.is_none()
     }
 
+    fn binds_once(&self) -> bool {
+        (self.document)().bindings.len() == 1
+    }
+
     /// The cell `name` names.
     fn named(name: &str) -> Self {
         let named = CELLS.iter().find(|cell| cell.name == name);
@@ -3043,6 +3047,7 @@ fn main() {
     threads::fits(&run);
     rebuilt::fits(&run);
     composed::fits(&run);
+    admitted::met(&run);
     // `--lists 2` is a single request's cell's. A pair's cell and an encode
     // request's are run by their own files below, which turn between no
     // lists, and such a run would print the switch all the same.
@@ -3340,10 +3345,6 @@ fn main() {
             return;
         }
         if admitted::refuses(&run) {
-            assert!(
-                run.entry == "place",
-                "--limit-mode refused at the entry `place`"
-            );
             let tenants = admitted::states_tenants(&run);
             if run.block != admitted::Block::No {
                 // Chosen ahead of the run: no other turn lends a cell.
@@ -3362,7 +3363,6 @@ fn main() {
         if admitted::states_tenants(&run) && run.tenants != 0 {
             // Chosen ahead of the run: a turn among the bench's own
             // tenants divides by no stated number.
-            assert!(run.entry == "place", "--tenants at the entry `place`");
             let tenants = run.tenants;
             measure(&run, &host, publish, converted, |seed| {
                 ask(beside);
@@ -3371,7 +3371,6 @@ fn main() {
             return;
         }
         if admitted::states_tenants(&run) {
-            assert!(run.entry == "place", "--limit tenant at the entry `place`");
             measure(&run, &host, publish, converted, |seed| {
                 ask(beside);
                 place::of_tenants(&host, seed, place::TENANTS)
@@ -3384,14 +3383,6 @@ fn main() {
         });
         return;
     }
-    assert!(
-        !admitted::states_tenants(&run),
-        "--limit tenant takes the entry `place`: the engine's own entry states no tenant here"
-    );
-    assert!(
-        !admitted::refuses(&run),
-        "--limit-mode refused takes the entry `place`: a turn that a limit sheds counts there"
-    );
     // The cell's workers published a second time: a list of its own, asked
     // ahead of each turn's own decision (`--lists 2`).
     assert!(matches!(run.lists, 1 | 2), "one list or two");

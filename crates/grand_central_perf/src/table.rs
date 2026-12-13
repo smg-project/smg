@@ -75,7 +75,7 @@ pub struct Cell {
     /// The cell's own two run lengths, where the table's do not fit it: the lengths a
     /// run is asked take the table's place, and not these.
     pub counts: Option<[u64; 2]>,
-    /// The set the cell runs in: every pull request's, or the nightly run's alone.
+    /// The set the cell runs in: the whole run's, or the nightly set's alone.
     #[serde(default)]
     pub set: CellSet,
 }
@@ -84,10 +84,11 @@ pub struct Cell {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum CellSet {
-    /// Run for every pull request.
+    /// Taken by a run that names no cell, as a pull request's run is.
     #[default]
     PullRequest,
-    /// Run by the nightly job alone: a pull request's run would take too long with it.
+    /// Run under `--set nightly` or by name alone: a pull request's run would take too
+    /// long with it.
     Nightly,
 }
 
@@ -186,11 +187,31 @@ impl Table {
         cell.counts.or(asked).unwrap_or(self.counts)
     }
 
-    /// The cells a run takes, in the table's order. No name asks for every cell. A
-    /// named cell brings the cell it is read beside.
+    /// The names a run asks for by `--set` or `--cells`. The pull-request set is the
+    /// whole run, which names none: it also reads the cells the head's table dropped.
+    pub fn asked(&self, set: Option<CellSet>, names: &[String]) -> Result<Vec<String>> {
+        match set {
+            None => Ok(names.to_vec()),
+            Some(CellSet::PullRequest) => Ok(Vec::new()),
+            Some(CellSet::Nightly) => {
+                let cells = self.of_set(CellSet::Nightly);
+                if cells.is_empty() {
+                    bail!("--set: the head's table holds no cell of that set");
+                }
+                Ok(cells)
+            }
+        }
+    }
+
+    /// The cells a run takes, in the table's order. No name asks for every cell of the
+    /// pull-request set. A named cell brings the cell it is read beside.
     pub fn selected(&self, names: &[String]) -> Result<Vec<&Cell>> {
         if names.is_empty() {
-            return Ok(self.cells.iter().collect());
+            let whole = self
+                .cells
+                .iter()
+                .filter(|cell| cell.set == CellSet::PullRequest);
+            return Ok(whole.collect());
         }
         let mut wanted: BTreeSet<&str> = BTreeSet::new();
         for name in names {
@@ -221,8 +242,9 @@ impl Table {
             bail!("sizes: one pool size or more, each at least 1 and none twice");
         }
         ordered("counts", self.counts)?;
-        if self.cells.is_empty() {
-            bail!("no cell");
+        // A run that names no cell reads the pull-request set: with none it would pass.
+        if self.of_set(CellSet::PullRequest).is_empty() {
+            bail!("no cell of the pull-request set");
         }
         for name in self.programs.keys() {
             // A side's folder keeps a program under its name, beside its commit's file.

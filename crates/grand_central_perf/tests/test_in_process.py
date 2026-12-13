@@ -37,9 +37,9 @@ class Workloads(unittest.TestCase):
     def test_switches_are_checked_before_a_cell_can_take_over(self):
         main = BENCH.with_suffix(".rs").read_text().split("fn main() {", 1)[1]
         first_dispatch = min(main.index(f"if {kind}::runs(") for kind in ("pair", "encode"))
-        for module in ("rebuilt", "composed"):
-            with self.subTest(module=module):
-                self.assertIn(f"{module}::fits(&run)", main[:first_dispatch])
+        for check in ("rebuilt::fits", "composed::fits", "admitted::met"):
+            with self.subTest(check=check):
+                self.assertIn(f"{check}(&run)", main[:first_dispatch])
 
     def test_every_run_takes_the_snapshot_before_the_first_decision(self):
         measure = BENCH.with_suffix(".rs").read_text().split("fn measure(")[1]
@@ -61,6 +61,9 @@ class Workloads(unittest.TestCase):
         ]:
             with self.subTest(name=name):
                 self.assertEqual(table[name]["control"], control)
+        with self.subTest(step="document"):
+            turn = rebuild.split("let decide", 1)[1].split("measure(", 1)[0]
+            self.assertNotIn("document.clone()", turn)
         with self.subTest(step="list"):
             self.assertIn("published(workers)", rebuild)
             self.assertNotIn("host.place(", rebuild)
@@ -229,6 +232,32 @@ class InProcess(unittest.TestCase):
             ]:
                 with self.subTest(limit=by, extra=extra):
                     self.refuses("--tenants", "1000", "--entry", "place", "--limit", by, *extra)
+
+    def test_every_limit_a_run_names_is_met_by_each_timed_turn(self):
+        place = "--cell power_of_two --entry place"
+        refused = [
+            ("--limit", "tenant", "--cell host_scorer --entry place_text --limit-mode refused"),
+            ("--limit", "tenant", "--cell power_of_two --entry place_text"),
+            ("--limit", "both", "--cell power_of_two --entry place_handed"),
+            ("--limit", "tenant", "--cell power_of_two --entry place_by"),
+            ("--limit", "tenant", "--cell power_of_two --entry decide_at"),
+            ("--limit", "tenant", "--cell pair_round_robin --entry place"),
+            ("--limit", "tenant", f"{place} --admission enforced-turn"),
+            ("--limit", "admission", "--cell pair_round_robin_by_estimate --entry place"),
+            ("--admission", "held", "--cell cache_aware_by_size --entry place"),
+        ]
+        for switch, value, line in refused:
+            with self.subTest(switch=switch, value=value, line=line):
+                self.refuses(switch, value, *line.split())
+        for line in [
+            f"{place} --limit tenant --limit-mode refused",
+            "--cell host_scorer --entry place --limit tenant",
+            "--cell power_of_two --entry place_text --limit admission",
+            "--cell pair_round_robin --entry place --limit admission",
+        ]:
+            with self.subTest(line=line):
+                run = self.bench(*line.split())
+                self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_clock_and_tenant_runs_also_require_the_standard_loop(self):
         for name in CUSTOM_LOOPS:

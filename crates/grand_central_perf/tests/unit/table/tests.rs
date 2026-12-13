@@ -203,6 +203,43 @@ fn a_cell_runs_for_every_pull_request_unless_its_set_says_nightly() {
 }
 
 #[test]
+fn a_run_that_names_no_cell_is_the_whole_run_of_the_pull_request_set() {
+    let cells = [
+        cell("plain", LINE, ""),
+        cell("turn", LINE, "control = \"plain\""),
+        cell("long", LINE, "control = \"plain\"\nset = \"nightly\""),
+    ];
+    let parsed = Table::parse(&table(&cells.concat())).unwrap();
+    let long = || vec!["long".to_string()];
+    // What a run names, what it asks for, and the cells it reads. A run that asks for
+    // no name also reads every cell the head's table dropped.
+    let cases = [
+        (None, vec![], vec![], ["plain", "turn"]),
+        (
+            Some(CellSet::PullRequest),
+            vec![],
+            vec![],
+            ["plain", "turn"],
+        ),
+        (Some(CellSet::Nightly), vec![], long(), ["plain", "long"]),
+        (None, long(), long(), ["plain", "long"]),
+    ];
+    for (set, names, asked, read) in cases {
+        let got = parsed.asked(set, &names).unwrap();
+        assert_eq!(got, asked, "{set:?} {names:?}");
+        let selected = parsed.selected(&got).unwrap();
+        let names: Vec<&str> = selected.iter().map(|cell| cell.name.as_str()).collect();
+        assert_eq!(names, read, "{set:?}");
+    }
+    let daily = Table::parse(&table(&cells[..2].concat())).unwrap();
+    let error = daily.asked(Some(CellSet::Nightly), &[]).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("no cell of that set"),
+        "{error:#}"
+    );
+}
+
+#[test]
 fn a_line_takes_the_pool_size_and_the_run_length() {
     let table = Table::parse(&table(&cell("plain", LINE, ""))).unwrap();
     let plain = table.cell("plain").unwrap();
@@ -239,6 +276,10 @@ fn a_table_is_refused_by_what_is_wrong_in_it() {
             "names --workers twice",
         ),
         (table(&format!("{plain}{plain}")), "stands twice"),
+        (
+            table(&cell("long", LINE, "set = \"nightly\"")),
+            "no cell of the pull-request set",
+        ),
         (table(&cell("Plain cell", LINE, "")), "lower-case"),
         (
             table(&cell("plain", LINE, "control = \"plain\"")),

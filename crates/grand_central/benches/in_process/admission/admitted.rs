@@ -562,6 +562,27 @@ pub(super) fn fits(run: &Run) {
     );
 }
 
+/// Every limit a run names is met by each timed turn. Only the `place`
+/// entry's own turn on the standard loop states a tenant and counts a shed
+/// turn. The admission is written into the cell's first binding, which
+/// takes each turn only where it is the cell's one binding.
+pub(super) fn met(run: &Run) {
+    let own_turn = run.entry == "place"
+        && run.cell.uses_standard_loop()
+        && run.ticketed == Ticketed::No
+        && super::waited::stated(run).is_none();
+    assert!(
+        own_turn || !(states_tenants(run) || refuses(run)),
+        "--limit tenant, --limit both and --limit-mode refused: --entry place on a single \
+         request's cell whose callers ask the run's turn, with no ticket and no --put-out 2 or 3"
+    );
+    let limited = run.admission.is_some() || run.limit.is_some();
+    assert!(
+        !limited || run.cell.binds_once(),
+        "--admission and --limit: a cell whose document holds one binding, which takes each turn"
+    );
+}
+
 /// The window each worker's label states under `--window 1`: the widest a
 /// label states.
 pub(super) const WINDOW: (&str, &str) = ("max_running_requests", "65535");

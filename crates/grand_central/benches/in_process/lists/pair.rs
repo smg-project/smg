@@ -955,14 +955,6 @@ pub(super) fn runs(run: &Run) -> bool {
             binding.overload = Some(overload);
         }
     }
-    assert!(
-        !super::admitted::states_tenants(run),
-        "--limit tenant takes a single request's cell: a pair's request states no tenant here"
-    );
-    assert!(
-        !super::admitted::refuses(run),
-        "--limit-mode refused takes a single request's cell: a pair's turn counts no limit's shed"
-    );
     super::admitted::named(run, &mut document);
     let validate = super::admitted::validator(run, catalog());
     let spec = validate(&document);

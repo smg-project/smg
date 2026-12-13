@@ -5,11 +5,9 @@
 //! `list` measures publication and the first decision. `validate` adds the
 //! next generation's validation. `apply` also installs that generation.
 
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc, OnceLock,
-};
+use std::sync::{Arc, OnceLock};
 
+use parking_lot::Mutex;
 use smg_grand_central::document::{AppliedSpec, PolicySpec};
 use smg_worker::identity::basic::Worker;
 
@@ -64,12 +62,15 @@ pub(super) fn measured(
     let Some(&what) = STATED.get() else {
         return false;
     };
-    let generation = AtomicU64::new(document.generation);
+    // The one caller takes the lock uncontended, and no turn copies the document.
+    let next = Mutex::new(document.clone());
     let decide = |seed| {
         if what != Rebuilt::List {
-            let mut next = document.clone();
-            next.generation = generation.fetch_add(1, Ordering::Relaxed) + 1;
-            let spec = validate(&next);
+            let spec = {
+                let mut next = next.lock();
+                next.generation += 1;
+                validate(&next)
+            };
             if what == Rebuilt::Apply {
                 host.engine
                     .apply(spec)

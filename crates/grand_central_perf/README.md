@@ -43,7 +43,7 @@ Useful switches of `run`:
 | Switch | What it does |
 |---|---|
 | `--cells plain,turn-fifo` | Runs these cells with the cell each is read beside, and that cell's own: by the head's table, or the base's where the head's names none. |
-| `--set pull-request` | Runs the cells of one set of the head's table, `pull-request` or `nightly`, in the place of `--cells`. |
+| `--set nightly` | Runs the cells of one set of the head's table in the place of `--cells`. `pull-request`, the default, is the whole run. |
 | `--sizes 8,512` | Runs these pool sizes. |
 | `--repeats 5` | Interleaved repeats a side. The default is the gate file's `repeats`, 3. |
 | `--counts 2000,6000` | Two run lengths in the place of the table's. A cell that states its own keeps them. |
@@ -115,9 +115,10 @@ The wait requests under `--put-out 2` and `--put-out 3` carry no tenant.
 For counted runs above 65,536 tenants, each caller must cover the warm-up seeds, at least 4,096 or eight per worker, whichever is larger.
 The total across callers must fit 65,536 counters, including each caller's 256 untimed requests.
 
-A cell's `set` says when it runs: every pull request, or `nightly` alone.
-`spec-apply` and `sessions-million` run nightly with their controls.
-A run of one set (`--set`) reads no cell the head's table dropped, as a run of named cells reads none.
+A cell's `set` is `pull-request`, the default, or `nightly`.
+A run that names no cell, or `--set pull-request`, runs the pull-request cells and reads every cell the head's table dropped.
+`--set nightly` runs `spec-apply` and `sessions-million` with their controls, as a run of named cells does.
+No workflow runs `--set nightly`.
 
 Several cells name a control, the cell they are read beside.
 `admitted` beside `plain` is what the admission adds to a decision.
@@ -189,7 +190,7 @@ Its figure has an id of its own, so no table reads it beside `perf stat`'s.
 
 ## On pull requests
 
-[`benchmark-grand-central-perf.yml`](../../.github/workflows/benchmark-grand-central-perf.yml) runs every cell at every size on a pull request that touches Grand Central's code or its benches.
+[`benchmark-grand-central-perf.yml`](../../.github/workflows/benchmark-grand-central-perf.yml) runs every pull-request cell at every size on a pull request that touches Grand Central's code or its benches.
 It builds both sides on a hosted runner and counts instructions under valgrind.
 It posts `summary.md` as a comment that each run updates, and writes every page to the job's summary.
 It is advisory: it fails only where the run fails.

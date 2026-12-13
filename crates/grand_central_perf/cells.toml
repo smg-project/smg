@@ -9,8 +9,8 @@
 # In a line, `{workers}` is the pool's size and `{count}` the run's length. A line names
 # each once, and no switch twice.
 #
-# A cell's `set` says when it runs: `pull-request`, the default, for every pull request,
-# and `nightly` for the nightly run alone. `run --set <set>` runs the cells of one set.
+# A cell's `set` says when it runs: `pull-request`, the default, in a run that names no
+# cell, and `nightly` only under `run --set nightly` or by name.
 
 # The pool sizes every cell runs at.
 sizes = [8, 64, 512]

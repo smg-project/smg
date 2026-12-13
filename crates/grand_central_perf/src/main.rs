@@ -95,10 +95,10 @@ struct RunCmd {
     /// The run's folder [target/grand-central-perf/<stamp>]
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Comma-separated cells [every cell of the head's table]
+    /// Comma-separated cells [every pull-request cell of the head's table]
     #[arg(long, value_delimiter = ',')]
     cells: Vec<String>,
-    /// The cells of one set of the head's table, in the place of `--cells` [every set]
+    /// The cells of one set of the head's table, in the place of `--cells` [pull-request]
     #[arg(long, value_enum, conflicts_with = "cells")]
     set: Option<CellSet>,
     /// Comma-separated pool sizes [the head's table's]
@@ -188,14 +188,7 @@ fn run_settings(cmd: &RunCmd) -> Result<Settings> {
         None => report::gates_of(cmd.gates.as_deref())?.repeats,
     };
     let head = Side::open("pr", &folder(cmd.head.as_ref(), &repo, "head"))?;
-    // Selecting by name also excludes cells dropped from the head's table.
-    let cells = match cmd.set {
-        Some(set) => head.table.of_set(set),
-        None => cmd.cells.clone(),
-    };
-    if cells.is_empty() && cmd.set.is_some() {
-        bail!("--set: the head's table holds no cell of that set");
-    }
+    let cells = head.table.asked(cmd.set, &cmd.cells)?;
     Ok(Settings {
         out: folder(cmd.out.as_ref(), &repo, &stamp()),
         base: Side::open("base", &folder(cmd.base.as_ref(), &repo, "base"))?,
