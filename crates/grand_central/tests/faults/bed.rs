@@ -6,8 +6,9 @@ use std::{
     fs::File,
     future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -24,6 +25,7 @@ use axum::{
 use openai_protocol::worker::RuntimeType;
 use parking_lot::Mutex;
 use prost_types::Timestamp;
+use rustix::process::Signal;
 use serde_json::{json, Value};
 use smg_grand_central::{
     engine::fingerprint,
@@ -37,7 +39,9 @@ use smg_grand_central::{
     },
 };
 use smg_worker::connection::client_factory::worker_client_builder;
-use tokio::{net::TcpListener as Listener, sync::oneshot, task::JoinSet};
+use tokio::{
+    net::TcpListener as Listener, sync::oneshot, task::JoinSet, time::Instant as TokioInstant,
+};
 use tonic::{metadata::AsciiMetadataValue, transport::Channel, Request};
 
 use crate::{
@@ -1105,15 +1109,82 @@ fn draining_with_room(view: &proto::Snapshot, worker: u64, held: usize, gateway:
 /// Where a kill lands in the leader's renew cycle.
 #[derive(Clone, Copy, Debug)]
 pub enum KillAt {
-    /// At the test's first sight of a renewal in the lease file.
+    /// As soon as the test can date a renewal in the lease file.
     AfterRenewal,
-    /// [`AHEAD_OF_RENEWAL`] before the renewal after that one is due.
+    /// `AHEAD_OF_RENEWAL` before the next renewal is due.
     BeforeRenewal,
 }
 
-/// A renewal is seen a look after its write; the next comes a renew period on, or later.
+impl KillAt {
+    fn delay(self, lease: ElectionSettings) -> Duration {
+        match self {
+            Self::AfterRenewal => Duration::ZERO,
+            Self::BeforeRenewal => lease.renew_period - AHEAD_OF_RENEWAL,
+        }
+    }
+}
+
 const AHEAD_OF_RENEWAL: Duration = Duration::from_millis(50);
 const LEASE_LOOK: Duration = Duration::from_millis(1);
+const KILL_TOLERANCE: Duration = Duration::from_millis(20);
+
+struct LeaseRead {
+    started: TokioInstant,
+    bytes: Vec<u8>,
+}
+
+impl LeaseRead {
+    /// A renewal can land as the previous read starts. From then through
+    /// SIGKILL, allow only the intended delay plus `KILL_TOLERANCE`.
+    async fn try_kill(
+        &mut self,
+        delay: Duration,
+        deadline: TokioInstant,
+        mut read: impl FnMut() -> Result<Self, String>,
+        kill: impl Future<Output = Result<(), String>>,
+    ) -> Result<Option<(Instant, Duration)>, String> {
+        // Keep rejected reads so a retry must see a fresh renewal.
+        let previous = std::mem::replace(self, read()?);
+        let due = TokioInstant::now() + delay;
+        let latest = deadline.min(previous.started + delay + KILL_TOLERANCE);
+        if self.bytes == previous.bytes || due > latest {
+            return Ok(None);
+        }
+        if !delay.is_zero() {
+            tokio::time::sleep_until(due).await;
+        }
+        // The next tick dates from the start of the last tick. A slow
+        // write can leave less than a period between visible renewals.
+        let renewed = std::mem::replace(self, read()?);
+        if renewed.bytes != self.bytes {
+            return Ok(None);
+        }
+        let killed = TokioInstant::now();
+        if killed > latest {
+            return Ok(None);
+        }
+        kill.await?;
+        let sent = TokioInstant::now();
+        if sent > latest {
+            return Err(format!(
+                "SIGKILL returned {:?} past the deadline",
+                sent - latest
+            ));
+        }
+        Ok(Some((killed.into_std(), killed - previous.started)))
+    }
+}
+
+fn check_exit(status: ExitStatus, renewed: &[u8], after: &[u8]) -> Result<(), String> {
+    // A signal to a child that exited but has not been reaped may succeed.
+    if status.signal() != Some(Signal::KILL.as_raw()) {
+        return Err(format!("expected SIGKILL, the leader exited with {status}"));
+    }
+    if after != renewed {
+        return Err("the lease changed between the final read and the exit check".to_owned());
+    }
+    Ok(())
+}
 
 /// How many of the pairs' own numbers a leader's start tries.
 const NUMBERS: usize = 16;
@@ -1412,45 +1483,33 @@ impl Controllers {
         }
     }
 
-    /// SIGKILL to the leader where `at` places it, and its exit waited for:
-    /// the instant of the kill, or an error where a renewal came first.
-    pub async fn kill_leader(&mut self, at: KillAt) -> Result<Instant, String> {
-        let (renewed, seen) = self.renewal().await?;
-        if let KillAt::BeforeRenewal = at {
-            let due = seen + self.election.renew_period - AHEAD_OF_RENEWAL;
-            tokio::time::sleep_until(due.into()).await;
-        }
-        let killed = Instant::now();
-        self.replicas[0].kill()?;
-        self.replicas[0].exited()?;
-        if self.lease()? != renewed {
-            return Err(format!(
-                "a renewal landed ahead of the kill, {:?} after the one seen",
-                killed - seen
-            ));
-        }
-        Ok(killed)
-    }
-
-    /// The lease file as the next renewal wrote it, and when it was seen.
-    async fn renewal(&self) -> Result<(Vec<u8>, Instant), String> {
-        let started = Instant::now();
-        let last = self.lease()?;
-        loop {
-            let now = self.lease()?;
-            if now != last {
-                return Ok((now, Instant::now()));
-            }
-            if started.elapsed() > ROOM {
-                return Err(format!("the lease was not renewed in {ROOM:?}"));
-            }
+    /// Return the signal time and the oldest the last renewal could be then.
+    /// A missed window can be retried only before sending SIGKILL.
+    pub async fn kill_leader(&mut self, at: KillAt) -> Result<(Instant, Duration), String> {
+        let delay = at.delay(self.election);
+        let file = &self.lease_file;
+        let read = || {
+            let started = TokioInstant::now();
+            let bytes =
+                std::fs::read(file).map_err(|error| format!("{}: {error}", file.display()))?;
+            Ok(LeaseRead { started, bytes })
+        };
+        let mut last = read()?;
+        let deadline = last.started + ROOM;
+        let leader = &mut self.replicas[0];
+        while TokioInstant::now() < deadline {
             tokio::time::sleep(LEASE_LOOK).await;
+            if let Some(sample) = last
+                .try_kill(delay, deadline, read, async { leader.kill() })
+                .await?
+            {
+                check_exit(leader.exited()?, &last.bytes, &read()?.bytes)?;
+                return Ok(sample);
+            }
         }
-    }
-
-    fn lease(&self) -> Result<Vec<u8>, String> {
-        std::fs::read(&self.lease_file)
-            .map_err(|error| format!("{}: {error}", self.lease_file.display()))
+        Err(format!(
+            "no renewal in {ROOM:?} allowed a kill within {KILL_TOLERANCE:?} of {at:?}"
+        ))
     }
 
     /// Asks the standby who leads until it answers that it does, above the
@@ -1509,6 +1568,110 @@ async fn rows_at(replica: &Replica) -> Result<Vec<proto::WorkerRow>, String> {
     match first.and_then(|event| event.event) {
         Some(WorkerEvent::Snapshot(rows)) => Ok(rows.workers),
         other => Err(format!("a watch opened with {other:?}")),
+    }
+}
+
+fn lease_read(value: u8) -> LeaseRead {
+    LeaseRead {
+        started: TokioInstant::now(),
+        bytes: vec![value],
+    }
+}
+
+#[test]
+fn only_sigkill_with_the_same_lease_counts_as_the_fault() {
+    for (exit, lease, valid) in [
+        (9, 1, true),
+        (9, 2, false),
+        (0, 1, false),
+        (1 << 8, 1, false),
+        (137 << 8, 1, false),
+        (15, 1, false),
+    ] {
+        let status = ExitStatus::from_raw(exit);
+        let result = check_exit(status, &[1], &[lease]);
+        assert_eq!(result.is_ok(), valid, "{status}, lease {lease}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_or_superseded_read_requires_a_new_renewal_before_either_kill() {
+    let ms = Duration::from_millis;
+    for at in [KillAt::AfterRenewal, KillAt::BeforeRenewal] {
+        let mut last = lease_read(0);
+        let delay = at.delay(ElectionSettings::default());
+        let deadline = last.started + ROOM;
+        for (gap, reading, value, confirmed, allowed) in [
+            (800, 0, 1, 1, false),
+            (1, 0, 1, 1, false),
+            (3_500, 0, 2, 2, false),
+            (1, 0, 2, 2, false),
+            (1, 20, 3, 3, false),
+            (1, 0, 4, 4, false),
+            (1, 0, 5, 6, false),
+            (1, 0, 6, 6, false),
+            (2, 1, 7, 7, true),
+        ] {
+            tokio::time::advance(ms(gap)).await;
+            let mut next = Some(lease_read(value));
+            tokio::time::advance(ms(reading)).await;
+            let mut sent = false;
+            let read = || Ok(next.take().unwrap_or_else(|| lease_read(confirmed)));
+            let sample = last
+                .try_kill(delay, deadline, read, async {
+                    sent = true;
+                    Ok(())
+                })
+                .await
+                .expect("the signal fits");
+            assert_eq!(sent, allowed, "{at:?}, lease {value}, gap {gap} ms");
+            assert_eq!(
+                sample.map(|(_, age)| age),
+                allowed.then_some(ms(gap + reading) + delay)
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lease_reads_wakeup_and_signal_share_one_timing_budget() {
+    let ms = Duration::from_millis;
+    for (at, target) in [(KillAt::AfterRenewal, 0), (KillAt::BeforeRenewal, 950)] {
+        let delay = at.delay(ElectionSettings::default());
+        assert_eq!(delay, ms(target));
+        for (gap, late, signal, remaining, expected) in [
+            (20, 0, 0, 1_000, Ok(Some(20))),
+            (21, 0, 0, 1_000, Ok(None)),
+            (5, 15, 0, 1_000, Ok(Some(20))),
+            (5, 16, 0, 1_000, Ok(None)),
+            (1, 3_500, 0, 5_000, Ok(None)),
+            (1, 0, 19, 1_000, Ok(Some(1))),
+            (1, 0, 20, 1_000, Err(())),
+            (2, 0, 0, 1, Ok(None)),
+        ] {
+            if delay.is_zero() && late != 0 {
+                continue;
+            }
+            let mut last = lease_read(0);
+            let deadline = last.started + ms(remaining);
+            tokio::time::advance(ms(gap)).await;
+            let mut sent = false;
+            let kill = async {
+                sent = true;
+                tokio::time::advance(ms(signal)).await;
+                Ok(())
+            };
+            let (result, ()) = tokio::join!(biased;
+                last.try_kill(delay, deadline, || Ok(lease_read(1)), kill),
+                tokio::time::advance(delay + ms(late))
+            );
+            assert_eq!(sent, expected != Ok(None));
+            assert_eq!(
+                result.map_err(|_| ()).map(|kill| kill.map(|(_, age)| age)),
+                expected.map(|age| age.map(|age| ms(age) + delay)),
+                "{at:?}, gap {gap}, late {late}, signal {signal}"
+            );
+        }
     }
 }
 

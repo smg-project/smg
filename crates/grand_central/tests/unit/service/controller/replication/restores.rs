@@ -434,9 +434,11 @@ impl Journal for AtTheCut {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        overloaded: bool,
         models: Arc<[String]>,
     ) -> bool {
-        self.log.status(at, term, epoch, id, from, to, models)
+        self.log
+            .status(at, term, epoch, id, from, to, overloaded, models)
     }
 
     fn term_rose(&self, term: u64) {

@@ -202,6 +202,7 @@ Moved to [`design-status.md`](design-status.md#16-the-order-of-work).
 
 The next shape of the policy document stands on [`design-target-spec.md`](design-target-spec.md), and [`full-spec.md`](full-spec.md) shows that document whole, in one file.
 Main now uses one `profile` key, holds workers to the binding's `labels` and requires each tenant a binding or canary names to be listed.
+The engine reads the [priority table and tenant priorities](policy-spec.md#tenants).
 In short:
 
 - One filter, `has-capacity`, asks whether a worker is overloaded, and it reads load limits.
@@ -213,8 +214,6 @@ In short:
   What a document writes is enforced: the key `mode` goes.
 
 - A rate limit is each tenant's own budget.
-
-- One table under `view` says how a request's priority is read.
 
 - A block `refusal` states the status and the headers of a refusal, at each place that refuses.
 

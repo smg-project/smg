@@ -443,6 +443,10 @@ path = "tests/replicas/failover.rs"
 required-features = ["client"]
 
 [[test]]
+name = "faults"
+required-features = ["controller"]
+
+[[test]]
 name = "fleet"
 path = "tests/controller/fleet.rs"
 required-features = ["client"]
@@ -583,6 +587,11 @@ harness = false
 [[bench]]
 name = "store_journal"
 harness = false
+
+[[bench]]
+name = "store_journal_parked"
+harness = false
+path = "benches/service/store_journal_parked.rs"
 
 [[bench]]
 name = "power_of_two"

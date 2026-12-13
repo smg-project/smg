@@ -172,19 +172,19 @@ pub(crate) enum Claim {
 }
 
 impl Claim {
-    /// The worker to follow: `None` if `held == seen` (the claim is taken); else the first
-    /// non-empty pin of `held` not in `seen`, or `target` when no pin is new.
+    /// The worker to follow: `None` if `pins == seen` (the claim is taken); else the first
+    /// non-empty pin of `pins` not in `seen`, or `target` when no pin is new.
     #[inline(always)]
     pub(crate) fn standing(
-        held: &SessionPins,
+        pins: &SessionPins,
         seen: &SessionPins,
         target: WorkerId,
     ) -> Option<WorkerId> {
-        if held == seen {
+        if pins == seen {
             return None;
         }
         Some(
-            held.iter()
+            pins.iter()
                 .copied()
                 .find(|pin| *pin != WorkerId(0) && !seen.contains(pin))
                 .unwrap_or(target),
@@ -192,9 +192,9 @@ impl Claim {
     }
 }
 
-/// What the claim of record replaced ([`Entry::over`]).
+/// What the claim of record replaced ([`Entry::tie`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Over {
+enum ClaimTie {
     /// No earlier claim, or one no longer tracked: a later write fronted or appended a pin.
     #[default]
     None,
@@ -206,11 +206,11 @@ enum Over {
         expect(dead_code, reason = "the dating of a claim alone writes it")
     )]
     Own,
-    /// The lease's dispatch on its decode call's worker withdrew its first claim from the first
-    /// pin (`leased` keeps it): a request that followed that pin and is sent there puts it back.
-    Led,
-    /// As [`Self::Led`], withdrawn from the second pin.
-    Trailed,
+    /// The lease's dispatch on its decode call's worker withdrew its first claim (`leased` keeps
+    /// it): a request that followed it and is sent there puts it back as the first pin.
+    WithdrawnReturnsToFirstPin,
+    /// As [`Self::WithdrawnReturnsToFirstPin`], put back as the second pin.
+    WithdrawnReturnsToSecondPin,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -229,23 +229,23 @@ struct Entry {
     /// ([`SessionTable::move_claim`]) withdraws it, no other dispatch elsewhere does.
     claim: WorkerId,
     /// The id the claim's lease names (the id its decision read); differs from `claim` if the
-    /// worker was registered again. Under `Over::Led` or `Over::Trailed`: the withdrawn worker.
+    /// worker was registered again. Under `ClaimTie::WithdrawnReturnsTo*Pin`: the withdrawn worker.
     leased: WorkerId,
     /// The low 32 bits of the claim's lease instant, telling a later claim on the same worker apart
     /// ([`Entry::reached_by`]); two such claims a multiple of 2^32 microseconds apart read as one.
     claimed_at: u32,
     /// The oldest instant a decision that read this life sends its calls under; never rises within
-    /// a life. A dispatch, move or decode call dated before it is dropped ([`Entry::outlived`]).
+    /// a life. A dispatch, move or decode call dated earlier is dropped ([`Entry::predates_life`]).
     /// `0`: no date (an entry a claim, dispatch or stated pin made, or a reader with no instant).
     oldest_reader_micros: u64,
     /// What the claim of record replaced. Beside its lease's unconfirmed first claim
-    /// ([`Over::Own`]), the lease's dispatch on one of the two may withdraw the other; after the
-    /// first claim's withdrawal it keeps that slot until a write fronts or appends a pin or the pin
-    /// is put back. One byte of the slot's padding.
-    over: Over,
+    /// ([`ClaimTie::Own`]), the lease's dispatch on one of the two may withdraw the other; after
+    /// the first claim's withdrawal it keeps that slot until a write fronts or appends a pin or the
+    /// pin is put back. One byte of the slot's padding.
+    tie: ClaimTie,
     /// Whether another call may have read this life where the dates cannot show it; such a life
-    /// gives no room back ([`Entry::spare`]). One byte of the slot's padding.
-    shared: bool,
+    /// gives no room back ([`Entry::gives_room_back`]). One byte of the slot's padding.
+    hidden_reader: bool,
 }
 
 impl Entry {
@@ -269,7 +269,7 @@ impl Entry {
             None => {
                 // A second read at one instant leaves the same dates, so the life records it.
                 if self.touched_at_micros == now_micros {
-                    self.shared = true;
+                    self.hidden_reader = true;
                 }
                 self.expires_at_micros = u64::MAX;
             }
@@ -282,18 +282,18 @@ impl Entry {
     /// expiry. Returns whether the key holds `worker` after.
     #[cfg(feature = "controller")]
     fn restored(&mut self, worker: WorkerId, read: u64, ends: u64, now_micros: u64) -> bool {
-        let stands = self.expires_at_micros > now_micros;
-        // An end of `0` (a dispatch made the entry) has not passed: a claim there holds.
-        let claimed = self.claim != WorkerId(0) && (stands || self.expires_at_micros == 0);
+        let unexpired = self.expires_at_micros > now_micros;
+        // An end of `0` (a dispatch made the entry) has not passed: a claim there is kept.
+        let claimed = self.claim != WorkerId(0) && (unexpired || self.expires_at_micros == 0);
         // Read or stated no earlier than this pin; at clock start (both `0`) the later end wins.
         let touched = self.touched_at_micros;
         let later =
             touched > read || (touched == read && (read != 0 || self.expires_at_micros >= ends));
-        let kept = stands && (self.oldest_reader_micros != 0 || later);
+        let kept = unexpired && (self.oldest_reader_micros != 0 || later);
         if claimed || kept {
-            return stands && self.holds(worker);
+            return unexpired && self.holds(worker);
         }
-        if stands && self.holds(worker) {
+        if unexpired && self.holds(worker) {
             self.touched_at_micros = read;
             self.expires_at_micros = self.expires_at_micros.max(ends);
             return true;
@@ -303,7 +303,7 @@ impl Entry {
             expires_at_micros: ends,
             touched_at_micros: read,
             // Its readers leave no date: the entry gives no room back.
-            shared: true,
+            hidden_reader: true,
             ..Self::default()
         };
         true
@@ -320,21 +320,21 @@ impl Entry {
     fn front(&mut self, target: WorkerId) {
         if self.pins[0] != target {
             self.pins = [target, self.pins[0]];
-            self.over = Over::None;
+            self.tie = ClaimTie::None;
         }
     }
 
-    /// Writes `stands` as the claim of record, joined to the pins by the recovery, under lease id
+    /// Writes `worker` as the claim of record, joined to the pins by the recovery, under lease id
     /// `leased` issued at `at`. Returns the unconfirmed claim it replaced (lease id, date).
-    fn claimed(&mut self, stands: WorkerId, leased: WorkerId, at: u64) -> Option<(WorkerId, u32)> {
-        self.place(stands);
+    fn claimed(&mut self, worker: WorkerId, leased: WorkerId, at: u64) -> Option<(WorkerId, u32)> {
+        self.place(worker);
         let replaced = (self.claim != WorkerId(0)).then_some((self.leased, self.claimed_at));
-        self.over = if replaced.is_some() {
-            Over::Replaced
+        self.tie = if replaced.is_some() {
+            ClaimTie::Replaced
         } else {
-            Over::None
+            ClaimTie::None
         };
-        self.claim = stands;
+        self.claim = worker;
         self.leased = leased;
         // The low 32 bits: the map's slot keeps its size.
         self.claimed_at = at as u32;
@@ -350,8 +350,8 @@ impl Entry {
     }
 
     /// If `leased` and `at` reach the current claim: re-dates it to `issued` (`0` keeps the date)
-    /// and sets [`Over::Own`] if it replaced an unconfirmed claim that `own` (from [`Stood`]) says
-    /// was this lease's first, on `first`, the key's other pin; else `over` becomes `None`.
+    /// and sets [`ClaimTie::Own`] if it replaced an unconfirmed claim that `own` says was this
+    /// lease's first, on `first`, the key's other pin; else `tie` becomes `None`.
     #[cfg(any(test, feature = "in-process"))]
     fn dated(&mut self, leased: WorkerId, at: u64, issued: u64, first: WorkerId, own: bool) {
         if !self.reached_by(leased, at) {
@@ -360,14 +360,14 @@ impl Entry {
         if issued != 0 {
             self.claimed_at = issued as u32;
         }
-        self.over = if self.over == Over::Replaced
+        self.tie = if self.tie == ClaimTie::Replaced
             && own
             && first != WorkerId(0)
             && (self.pins == [first, self.claim] || self.pins == [self.claim, first])
         {
-            Over::Own
+            ClaimTie::Own
         } else {
-            Over::None
+            ClaimTie::None
         };
     }
 
@@ -375,7 +375,7 @@ impl Entry {
         self.claimed_at == at as u32
     }
 
-    fn begun(now_micros: u64) -> Self {
+    fn started_by_read(now_micros: u64) -> Self {
         Self {
             oldest_reader_micros: now_micros,
             ..Self::default()
@@ -397,21 +397,22 @@ impl Entry {
     }
 
     /// A read at `date` behind the newest reader. With no reader's date or a `date` of `0` the
-    /// dates cannot show it, so it marks `shared`. Branch-free: it is on the renewing read's path.
+    /// dates cannot show it, so it marks `hidden_reader`. Branch-free: the renewing read's path.
     fn read_behind(&mut self, date: u64) {
-        self.shared |= self.oldest_reader_micros == 0 || date == 0;
+        self.hidden_reader |= self.oldest_reader_micros == 0 || date == 0;
         self.read_under(date);
     }
 
     /// The entry stays after a withdrawn claim no worker replaced. With no reader's date the dates
-    /// say nothing of earlier readers, so it marks `shared`: no later call gives its room back.
+    /// say nothing of earlier readers, so it marks `hidden_reader`: no later call gives its room
+    /// back.
     fn outlasts_its_claim(&mut self) {
-        self.shared |= self.oldest_reader_micros == 0;
+        self.hidden_reader |= self.oldest_reader_micros == 0;
     }
 
     /// Whether a call dated `at` is an older life's: dated before the oldest reader's date. Never
     /// for `at == 0` or in an entry with no reader's date.
-    fn outlived(&self, at: u64) -> bool {
+    fn predates_life(&self, at: u64) -> bool {
         at != 0 && at < self.oldest_reader_micros
     }
 
@@ -432,7 +433,7 @@ impl Entry {
     /// writes nothing.
     #[cfg(feature = "in-process")]
     fn settled(&self) -> bool {
-        self.claim == WorkerId(0) && self.over == Over::None && self.pins != [WorkerId(0); 2]
+        self.claim == WorkerId(0) && self.tie == ClaimTie::None && self.pins != [WorkerId(0); 2]
     }
 
     fn confirm_claim(&mut self, worker: WorkerId) {
@@ -475,17 +476,17 @@ impl Entry {
     fn moved(&mut self, target: WorkerId) {
         // Onto the pin that stayed after a first claim's withdrawal: a late request on the
         // withdrawn pin now joins behind it, as after the respill's own dispatch.
-        if self.over == Over::Led && self.pins[0] == target {
-            self.over = Over::Trailed;
+        if self.tie == ClaimTie::WithdrawnReturnsToFirstPin && self.pins[0] == target {
+            self.tie = ClaimTie::WithdrawnReturnsToSecondPin;
         }
         // Onto the leading pin nothing is written, but the move ends a tie of two claims.
-        if self.pins[0] == target && matches!(self.over, Over::Replaced | Over::Own) {
-            self.over = Over::None;
+        if self.pins[0] == target && matches!(self.tie, ClaimTie::Replaced | ClaimTie::Own) {
+            self.tie = ClaimTie::None;
         }
         self.front(target);
     }
 
-    /// [`SessionTable::dispatched`] for a key whose `over` is set; `named` is the id looked up by,
+    /// [`SessionTable::dispatched`] for a key whose `tie` is set; `named` is the id looked up by,
     /// `target` its current id. Cold: other keys pay one test.
     #[cold]
     #[inline(never)]
@@ -496,25 +497,25 @@ impl Entry {
         target: WorkerId,
         at: u64,
     ) {
-        match self.over {
-            Over::Own if self.claim != WorkerId(0) => {
+        match self.tie {
+            ClaimTie::Own if self.claim != WorkerId(0) => {
                 // A decode call's claim beside its lease's first claim, both unconfirmed.
                 let dated = self.dated_at(at);
                 if claimed_here {
                     // The lease's own dispatch (no instant, or dated alike in the low 32 bits)
                     // withdraws the first claim. Another request's only confirms the call's.
                     if at == 0 || dated {
-                        self.over = Over::None;
-                        let held = self.pins.iter().position(|pin| *pin == target);
-                        let first = held.map_or(WorkerId(0), |held| self.pins[1 - held]);
+                        self.tie = ClaimTie::None;
+                        let target_slot = self.pins.iter().position(|pin| *pin == target);
+                        let first = target_slot.map_or(WorkerId(0), |slot| self.pins[1 - slot]);
                         if first != WorkerId(0) {
                             self.withdraw(first);
                             // Kept for a request that followed the withdrawn pin.
                             self.leased = first;
-                            self.over = if held == Some(1) {
-                                Over::Led
+                            self.tie = if target_slot == Some(1) {
+                                ClaimTie::WithdrawnReturnsToFirstPin
                             } else {
-                                Over::Trailed
+                                ClaimTie::WithdrawnReturnsToSecondPin
                             };
                         }
                     }
@@ -527,39 +528,39 @@ impl Entry {
                     // The lease went to its first claim, by that claim's verdict: the call's goes.
                     let pin = std::mem::replace(&mut self.claim, WorkerId(0));
                     self.withdraw(pin);
-                    self.over = Over::None;
+                    self.tie = ClaimTie::None;
                 } else {
-                    self.over = Over::None;
+                    self.tie = ClaimTie::None;
                 }
             }
-            Over::Led | Over::Trailed => {
+            ClaimTie::WithdrawnReturnsToFirstPin | ClaimTie::WithdrawnReturnsToSecondPin => {
                 // A follower of the withdrawn pin puts it back in its slot; a respill onto the
                 // pin that stayed moves that slot behind it.
                 if target == self.leased {
                     if verdict == SessionVerdict::Pinned {
-                        self.pins = if self.over == Over::Led {
+                        self.pins = if self.tie == ClaimTie::WithdrawnReturnsToFirstPin {
                             [target, self.pins[0]]
                         } else {
                             [self.pins[0], target]
                         };
-                        self.over = Over::None;
+                        self.tie = ClaimTie::None;
                     }
                 } else if verdict == SessionVerdict::Respill && self.pins[0] == target {
-                    self.over = Over::Trailed;
+                    self.tie = ClaimTie::WithdrawnReturnsToSecondPin;
                 }
             }
-            Over::Replaced | Over::Own | Over::None => self.over = Over::None,
+            ClaimTie::Replaced | ClaimTie::Own | ClaimTie::None => self.tie = ClaimTie::None,
         }
     }
 
-    /// A rename's step for this key: pins and claim take the ids `stands` gives, and two pins of
-    /// one worker become one. If the key also held the claim's worker under another id, the claim
-    /// mark goes: it is a plain pin, and a dispatch elsewhere withdraws nothing.
-    fn follow(&mut self, stands: impl Fn(WorkerId) -> WorkerId) {
+    /// A rename's step for this key: pins and claim take the ids `current_id` gives, and two pins
+    /// of one worker become one. If the key also held the claim's worker under another id, the
+    /// claim mark goes: it is a plain pin, and a dispatch elsewhere withdraws nothing.
+    fn follow(&mut self, current_id: impl Fn(WorkerId) -> WorkerId) {
         let claim = self.claim;
-        let claimed = stands(claim);
+        let claimed = current_id(claim);
         for pin in &mut self.pins {
-            let id = stands(*pin);
+            let id = current_id(*pin);
             if id == claimed && *pin != claim {
                 self.claim = WorkerId(0);
             }
@@ -574,10 +575,13 @@ impl Entry {
             self.claim = claimed;
         }
         // A withdrawn first claim takes its current id; if that leads the pins, nothing is owed.
-        if matches!(self.over, Over::Led | Over::Trailed) {
-            let withdrawn = stands(self.leased);
+        if matches!(
+            self.tie,
+            ClaimTie::WithdrawnReturnsToFirstPin | ClaimTie::WithdrawnReturnsToSecondPin
+        ) {
+            let withdrawn = current_id(self.leased);
             if withdrawn == self.pins[0] {
-                self.over = Over::None;
+                self.tie = ClaimTie::None;
             } else {
                 self.leased = withdrawn;
             }
@@ -588,7 +592,7 @@ impl Entry {
         if self.pins.contains(&target) {
             return;
         }
-        self.over = Over::None;
+        self.tie = ClaimTie::None;
         if self.pins[0] == WorkerId(0) {
             self.pins[0] = target;
         } else if self.pins[1] == WorkerId(0) {
@@ -605,16 +609,18 @@ impl Entry {
         }
     }
 
-    /// Removes the pins of `workers`; `false` if that removed the key's last pin (a key that held
-    /// none stays). An entry no read began that loses a pin marks `shared`: followers left no date.
+    /// Unpins `workers`; `false` if it removed the key's last pin (a key that held none stays). An
+    /// entry no read began that loses a pin marks `hidden_reader`: followers left no date.
     fn unpin(&mut self, workers: &[WorkerId]) -> bool {
         let before = self.pins;
-        let held = self.pins[0] != WorkerId(0);
+        let had_pin = self.pins[0] != WorkerId(0);
         // No putting back once the withdrawn worker or the pin that stayed is removed.
-        if matches!(self.over, Over::Led | Over::Trailed)
-            && (workers.contains(&self.leased) || workers.contains(&self.pins[0]))
+        if matches!(
+            self.tie,
+            ClaimTie::WithdrawnReturnsToFirstPin | ClaimTie::WithdrawnReturnsToSecondPin
+        ) && (workers.contains(&self.leased) || workers.contains(&self.pins[0]))
         {
-            self.over = Over::None;
+            self.tie = ClaimTie::None;
         }
         if workers.contains(&self.pins[1]) {
             self.pins[1] = WorkerId(0);
@@ -622,19 +628,19 @@ impl Entry {
         if workers.contains(&self.pins[0]) {
             self.pins = [self.pins[1], WorkerId(0)];
         }
-        self.shared |= self.pins != before && self.oldest_reader_micros == 0;
-        !held || self.pins[0] != WorkerId(0)
+        self.hidden_reader |= self.pins != before && self.oldest_reader_micros == 0;
+        !had_pin || self.pins[0] != WorkerId(0)
     }
 
     fn read_again(&mut self) {
-        self.shared = true;
+        self.hidden_reader = true;
     }
 
-    /// Whether the call at `at` gives this key's room back: not `shared`, no pin, no claim, no end,
-    /// `at != 0`, the newest reader at `at`, and either the oldest reader at `at` with `past()` (no
-    /// life begun behind the call's read) or no reader's date. A life another call read stays.
-    fn spare(&self, at: u64, past: impl FnOnce() -> bool) -> bool {
-        !self.shared
+    /// Whether the call at `at` gives the key's room back: not `hidden_reader`, no pin, claim or
+    /// end, `at != 0`, the newest reader at `at`, and either the oldest at `at` with `past()` (no
+    /// life begun behind its read) or no reader's date. A life another call read stays.
+    fn gives_room_back(&self, at: u64, past: impl FnOnce() -> bool) -> bool {
+        !self.hidden_reader
             && self.pins == [WorkerId(0); 2]
             && self.claim == WorkerId(0)
             && self.expires_at_micros == u64::MAX
@@ -655,12 +661,12 @@ pub(crate) fn shards_for_this_host() -> usize {
 /// Own cache lines: a decision in the next shard writes neither its lock nor its map's header.
 #[derive(Debug, Default)]
 #[repr(align(128))]
-struct Shard(Mutex<FxHashMap<u64, Entry>>, Stood);
+struct Shard(Mutex<FxHashMap<u64, Entry>>, LastReplaced);
 
 /// The claim last replaced in this shard (key, lease id, date): an entry keeps only its current
 /// claim, so dating a decode call's claim reads here what it replaced. Under the shard's mutex.
 #[derive(Debug, Default)]
-struct Stood {
+struct LastReplaced {
     key: AtomicU64,
     leased: AtomicU64,
     at: AtomicU64,
@@ -676,7 +682,7 @@ const KEYS: usize = 4_194_304;
 /// Key count and give-back instant, on their own cache lines: a held key's decision reads neither.
 #[derive(Debug, Default)]
 #[repr(align(128))]
-struct Held {
+struct Room {
     keys: AtomicUsize,
     /// The newest instant at or before which a key's life may have begun unseen by a decision
     /// under way: the newest read dated on a key a walk removed, or one a full table refused. A
@@ -701,8 +707,8 @@ pub(crate) const RENAMED_WORKERS: usize = 4_096;
 pub struct SessionTable {
     /// A power of two of shards, picked by the key's bits above the low 32 ([`Self::shard`]).
     shards: Box<[Shard]>,
-    /// Counted before an entry is made, uncounted after removal, under the shard: never too low.
-    held: Held,
+    /// Counted before an entry is made, uncounted after removal, under the shard.
+    room: Room,
     /// The decision clock at the next sweep, of idle keys or a leave; `u64::MAX` if none is owed.
     next_sweep_micros: AtomicU64,
     /// Next pass over idle keys; a leave's sweep skips them until then. `u64::MAX`: no rule sweeps.
@@ -715,7 +721,7 @@ pub struct SessionTable {
     absent: Mutex<Vec<(WorkerId, u64)>>,
     absence_micros: AtomicU64,
     /// Old worker ids, each with its worker's current id ([`Self::rename_worker`]). Read under a
-    /// shard's mutex ([`Self::stands`]); written with no shard held.
+    /// shard's mutex ([`Self::current_id`]); written with no shard held.
     renamed: RwLock<FxHashMap<WorkerId, WorkerId>>,
     /// `renamed`'s length, read before its lock so a table that renamed no worker skips it.
     renamed_len: AtomicUsize,
@@ -729,7 +735,7 @@ impl SessionTable {
     pub fn new(sweep_micros: u64) -> Self {
         Self {
             shards: empty_shards(SHARDS),
-            held: Held::default(),
+            room: Room::default(),
             next_sweep_micros: AtomicU64::new(if sweep_micros == 0 { u64::MAX } else { 0 }),
             next_pass_micros: AtomicU64::new(if sweep_micros == 0 { u64::MAX } else { 0 }),
             sweep_micros: AtomicU64::new(sweep_micros),
@@ -791,7 +797,7 @@ impl SessionTable {
     }
 
     #[inline]
-    fn stood(&self, key: u64) -> &Stood {
+    fn last_replaced(&self, key: u64) -> &LastReplaced {
         &self.shard_of(key).1
     }
 
@@ -804,11 +810,11 @@ impl SessionTable {
     /// Records the claim `key`'s newest claim replaced, under the shard's mutex. Cold: rare.
     #[cold]
     #[inline(never)]
-    fn replaced(&self, key: u64, (leased, at): (WorkerId, u32)) {
-        let stood = self.stood(key);
-        stood.key.store(key, Ordering::Relaxed);
-        stood.leased.store(leased.0, Ordering::Relaxed);
-        stood.at.store(u64::from(at), Ordering::Relaxed);
+    fn record_replaced(&self, key: u64, (leased, at): (WorkerId, u32)) {
+        let last = self.last_replaced(key);
+        last.key.store(key, Ordering::Relaxed);
+        last.leased.store(leased.0, Ordering::Relaxed);
+        last.at.store(u64::from(at), Ordering::Relaxed);
     }
 
     /// `key`'s entry, made if new and the table has room; `None` when a full table does not hold
@@ -816,26 +822,26 @@ impl SessionTable {
     /// room: at most one key per shard past [`KEYS`]. Always inlined: on every keyed decision.
     #[inline(always)]
     fn slot<'a>(&self, shard: &'a mut FxHashMap<u64, Entry>, key: u64) -> Option<&'a mut Entry> {
-        self.slot_laid(shard, key, Entry::default)
+        self.slot_or_make(shard, key, Entry::default)
     }
 
-    /// [`Self::slot`] with `laid` making a new key's entry, called only when there is room.
+    /// [`Self::slot`] with `make` making a new key's entry, called only when there is room.
     #[inline(always)]
-    fn slot_laid<'a>(
+    fn slot_or_make<'a>(
         &self,
         shard: &'a mut FxHashMap<u64, Entry>,
         key: u64,
-        laid: impl FnOnce() -> Entry,
+        make: impl FnOnce() -> Entry,
     ) -> Option<&'a mut Entry> {
         match shard.entry(key) {
-            hash_map::Entry::Occupied(held) => Some(held.into_mut()),
+            hash_map::Entry::Occupied(occupied) => Some(occupied.into_mut()),
             hash_map::Entry::Vacant(free) => {
                 // A full table refuses on a load alone; a key that enters adds once, no retry.
-                if self.held.keys.load(Ordering::Relaxed) >= KEYS {
+                if self.room.keys.load(Ordering::Relaxed) >= KEYS {
                     return None;
                 }
-                self.held.keys.fetch_add(1, Ordering::Relaxed);
-                Some(free.insert(laid()))
+                self.room.keys.fetch_add(1, Ordering::Relaxed);
+                Some(free.insert(make()))
             }
         }
     }
@@ -853,14 +859,14 @@ impl SessionTable {
         let mut shard = self.shard(key).lock();
         let Some(entry) = self.slot(&mut shard, key) else {
             // No row records this read: a life begun later at this instant is another's.
-            if self.held.instant.load(Ordering::Relaxed) < now_micros {
-                self.held.instant.fetch_max(now_micros, Ordering::Relaxed);
+            if self.room.instant.load(Ordering::Relaxed) < now_micros {
+                self.room.instant.fetch_max(now_micros, Ordering::Relaxed);
             }
             return [WorkerId(0); 2];
         };
         if entry.expires_at_micros <= now_micros {
             // Past its end (or end 0): the key starts over, this decision its first reader.
-            *entry = Entry::begun(now_micros);
+            *entry = Entry::started_by_read(now_micros);
         }
         entry.touch(now_micros, rule);
         entry.pins
@@ -886,8 +892,8 @@ impl SessionTable {
             return Claim::Standing(target, seen);
         }
         let mut shard = self.shard(key).lock();
-        let laid = || Entry::made_by_claim(at, rule);
-        let Some(entry) = self.slot_laid(&mut shard, key, laid) else {
+        let make = || Entry::made_by_claim(at, rule);
+        let Some(entry) = self.slot_or_make(&mut shard, key, make) else {
             return Claim::NoRoom;
         };
         // A zero date would let every older call through. An entry this call made keeps no date:
@@ -896,15 +902,15 @@ impl SessionTable {
             entry.read_under(at);
         }
         // Moved pins take a pending rename step whatever the target: the answer names a pin.
-        let stood = entry.pins == seen;
-        let stands = if stood {
-            self.stands(entry, target)
+        let pins_unchanged = entry.pins == seen;
+        let current = if pins_unchanged {
+            self.current_id(entry, target)
         } else if self.renamed_len.load(Ordering::Relaxed) != 0 {
-            self.standing(entry, target)
+            self.follow_renames(entry, target)
         } else {
             target
         };
-        if (stood || entry.pins == seen) && entry.holds(stands) {
+        if (pins_unchanged || entry.pins == seen) && entry.holds(current) {
             return Claim::Standing(target, entry.pins);
         }
         if let Some(owner) = entry.newcomer(&seen, target) {
@@ -912,8 +918,8 @@ impl SessionTable {
             entry.read_again();
             return Claim::Standing(owner, entry.pins);
         }
-        if let Some(replaced) = entry.claimed(stands, target, at) {
-            self.replaced(key, replaced);
+        if let Some(replaced) = entry.claimed(current, target, at) {
+            self.record_replaced(key, replaced);
         }
         Claim::Made(target)
     }
@@ -927,11 +933,11 @@ impl SessionTable {
             return;
         }
         if let Some(entry) = self.shard(key).lock().get_mut(&key) {
-            if entry.outlived(at) {
+            if entry.predates_life(at) {
                 return;
             }
             // Ask the renames here: the following dispatch finds the worker pinned and asks none.
-            let target = self.stands(entry, target);
+            let target = self.current_id(entry, target);
             entry.moved(target);
         }
     }
@@ -954,23 +960,23 @@ impl SessionTable {
             return SessionVerdict::Pinned;
         };
         // First: a pending rename step may clear the claim's mark, and then nothing moves.
-        let stands = self.stands(entry, target);
+        let current = self.current_id(entry, target);
         if !entry.reached_by(claimed, at) {
             return SessionVerdict::Pinned;
         }
         entry.withdraw_claim();
-        if target == WorkerId(0) || entry.holds(stands) {
+        if target == WorkerId(0) || entry.holds(current) {
             if target == WorkerId(0) {
                 if self.gives_back(entry, at) {
                     shard.remove(&key);
-                    self.held.keys.fetch_sub(1, Ordering::Relaxed);
+                    self.uncount(1, &shard);
                 } else {
                     entry.outlasts_its_claim();
                 }
             }
             return SessionVerdict::Pinned;
         }
-        entry.claimed(stands, target, at);
+        entry.claimed(current, target, at);
         SessionVerdict::Claimed(target)
     }
 
@@ -988,14 +994,23 @@ impl SessionTable {
             .is_some_and(|entry| self.gives_back(entry, now_micros))
         {
             shard.remove(&key);
-            self.held.keys.fetch_sub(1, Ordering::Relaxed);
+            self.uncount(1, &shard);
         }
     }
 
-    /// [`Entry::spare`], where `past` is whether `at` is after [`Held::instant`]. Asked under the
-    /// key's shard mutex, so a walk of that shard is seen after its store.
+    /// Lowers the key count by the `removed` keys `shard` dropped; its keys left are still counted.
+    fn uncount(&self, removed: usize, shard: &FxHashMap<u64, Entry>) {
+        let counted = self.room.keys.fetch_sub(removed, Ordering::Relaxed);
+        debug_assert!(
+            counted >= removed + shard.len(),
+            "the key count is never below the keys held"
+        );
+    }
+
+    /// [`Entry::gives_room_back`], where `past` is whether `at` is after [`Room::instant`]. Asked
+    /// under the key's shard mutex, so a walk of that shard is seen after its store.
     fn gives_back(&self, entry: &Entry, at: u64) -> bool {
-        entry.spare(at, || at > self.held.instant.load(Ordering::Relaxed))
+        entry.gives_room_back(at, || at > self.room.instant.load(Ordering::Relaxed))
     }
 
     /// A decode call read `key` at `at` under its pair's lease issued at `issued`, a reader's date
@@ -1016,7 +1031,7 @@ impl SessionTable {
             return;
         }
         if let Some(entry) = self.shard(key).lock().get_mut(&key) {
-            if entry.outlived(at) {
+            if entry.predates_life(at) {
                 return;
             }
             if issued != 0 {
@@ -1024,13 +1039,13 @@ impl SessionTable {
             }
             if let Some(leased) = claimed {
                 // Was the replaced claim the lease's first (by id, and date unless `issued` is
-                // 0)? Once another key of the shard replaced one, `Stood` no longer says.
-                let own = entry.over == Over::Replaced && {
-                    let stood = self.stood(key);
-                    stood.key.load(Ordering::Relaxed) == key
-                        && stood.leased.load(Ordering::Relaxed) == first.0
+                // 0)? Once another key of the shard replaced one, `LastReplaced` no longer says.
+                let own = entry.tie == ClaimTie::Replaced && {
+                    let last = self.last_replaced(key);
+                    last.key.load(Ordering::Relaxed) == key
+                        && last.leased.load(Ordering::Relaxed) == first.0
                         && (issued == 0
-                            || stood.at.load(Ordering::Relaxed) == u64::from(issued as u32))
+                            || last.at.load(Ordering::Relaxed) == u64::from(issued as u32))
                 };
                 entry.dated(leased, at, issued, first, own);
             }
@@ -1040,7 +1055,7 @@ impl SessionTable {
     /// `key`'s dispatch went to `target` under `verdict`. It confirms a claim on `target`; the
     /// claiming decision's dispatch elsewhere ([`Entry::reached_by`] with `at`) withdraws it; then
     /// [`Entry::served`]. An old id counts as the worker's current one. Dated before the oldest
-    /// reader's date it writes nothing ([`Entry::outlived`]); a missing entry is made if room.
+    /// reader's date it writes nothing ([`Entry::predates_life`]); a missing entry is made if room.
     pub(crate) fn dispatched(
         &self,
         key: Session,
@@ -1056,15 +1071,15 @@ impl SessionTable {
         let Some(entry) = self.slot(&mut shard, key) else {
             return;
         };
-        if entry.outlived(at) {
+        if entry.predates_life(at) {
             return;
         }
         // On a claim's lease id, look up by the claim even if a respill dropped its pin: the key
         // may hold the worker under an id a rename walk has not reached.
         let claimed_here = entry.leased_on(target);
         let named = entry.of_record(target);
-        let target = self.stands(entry, named);
-        if entry.over != Over::None {
+        let target = self.current_id(entry, named);
+        if entry.tie != ClaimTie::None {
             entry.tied(verdict, (claimed_here, named), target, at);
         }
         entry.confirm_claim(target);
@@ -1074,6 +1089,13 @@ impl SessionTable {
             }
         }
         entry.served(target, verdict);
+        debug_assert!(
+            !matches!(
+                entry.tie,
+                ClaimTie::WithdrawnReturnsToFirstPin | ClaimTie::WithdrawnReturnsToSecondPin
+            ) || entry.claim == WorkerId(0),
+            "no claim is held beside a withdrawn first claim"
+        );
     }
 
     /// A worker left: its pins stay, unroutable while no row holds its id, until the absence time
@@ -1135,13 +1157,17 @@ impl SessionTable {
 
     /// `old`, and every id mapped to `old`, now map to `new`; `new` itself maps to nothing.
     fn remember(&self, old: WorkerId, new: WorkerId) {
+        debug_assert!(
+            old != WorkerId(0) && new != WorkerId(0),
+            "the renamed-worker map holds no empty id"
+        );
         let mut renamed = self.renamed.write();
         if renamed.len() >= RENAMED_WORKERS {
             renamed.clear();
         }
-        for standing in renamed.values_mut() {
-            if *standing == old {
-                *standing = new;
+        for current in renamed.values_mut() {
+            if *current == old {
+                *current = new;
             }
         }
         renamed.insert(old, new);
@@ -1152,9 +1178,9 @@ impl SessionTable {
     /// `target` if it is a pin as written (the write adds no pin) or no worker was renamed, else
     /// its current id. Each write of a worker id asks, under the shard: it may have been renamed.
     #[inline]
-    fn stands(&self, entry: &mut Entry, target: WorkerId) -> WorkerId {
+    fn current_id(&self, entry: &mut Entry, target: WorkerId) -> WorkerId {
         if !entry.holds(target) && self.renamed_len.load(Ordering::Relaxed) != 0 {
-            self.standing(entry, target)
+            self.follow_renames(entry, target)
         } else {
             target
         }
@@ -1164,11 +1190,11 @@ impl SessionTable {
     /// ids before it walks, so an entry not yet walked may hold old ids. Cold: rarely asked.
     #[cold]
     #[inline(never)]
-    fn standing(&self, entry: &mut Entry, target: WorkerId) -> WorkerId {
+    fn follow_renames(&self, entry: &mut Entry, target: WorkerId) -> WorkerId {
         let renamed = self.renamed.read();
-        let stands = |id: WorkerId| renamed.get(&id).copied().unwrap_or(id);
-        entry.follow(stands);
-        stands(target)
+        let current_id = |id: WorkerId| renamed.get(&id).copied().unwrap_or(id);
+        entry.follow(current_id);
+        current_id(target)
     }
 
     /// Removes `workers` from the absent list and every key in one walk: a key whose preferred
@@ -1205,8 +1231,8 @@ impl SessionTable {
         let left = before - keys.len();
         if left != 0 {
             // Under the shard's lock: a give-back of one of its keys reads it after this store.
-            self.held.instant.fetch_max(left_micros, Ordering::Relaxed);
-            self.held.keys.fetch_sub(left, Ordering::Relaxed);
+            self.room.instant.fetch_max(left_micros, Ordering::Relaxed);
+            self.uncount(left, &keys);
             let kept = keys.len();
             if kept < keys.capacity() / 4 {
                 keys.shrink_to(2 * kept);
@@ -1252,11 +1278,11 @@ impl SessionTable {
         let Some(absent) = self.absent.try_lock() else {
             return;
         };
-        let stands = (
+        let latest = (
             self.next_sweep_micros.load(Ordering::Relaxed),
             self.sweep_micros(),
         );
-        if stands == read {
+        if latest == read {
             self.sweep(absent, now_micros);
         }
     }
@@ -1286,8 +1312,8 @@ impl SessionTable {
         self.next_sweep_micros.store(next, Ordering::Relaxed);
         // When an absence ended, walk under the lock: a worker joining again waits, and loses no
         // pin given to it after.
-        let held = (!ended.is_empty()).then_some(absent);
-        if held.is_none() && !idle {
+        let walk_lock = (!ended.is_empty()).then_some(absent);
+        if walk_lock.is_none() && !idle {
             return;
         }
         for shard in &self.shards {
@@ -1296,7 +1322,7 @@ impl SessionTable {
                 stays && entry.unpin(&ended)
             });
         }
-        drop(held);
+        drop(walk_lock);
     }
 
     /// The pins a decision at `now_micros` would find, writing nothing (no renewal, no sweep).
@@ -1311,7 +1337,11 @@ impl SessionTable {
     /// For an operator: [`Self::pins_at`] and microseconds since a decision last read the key (or
     /// its gateway last stated it; at most the clock's age). `None` with no current pin.
     #[cfg(any(test, feature = "controller"))]
-    pub(crate) fn told_at(&self, key: Session, now_micros: u64) -> Option<(SessionPins, u64)> {
+    pub(crate) fn pins_and_idle_at(
+        &self,
+        key: Session,
+        now_micros: u64,
+    ) -> Option<(SessionPins, u64)> {
         let key = key.get();
         let shard = self.shard(key).lock();
         let entry = shard.get(&key)?;
@@ -1322,11 +1352,12 @@ impl SessionTable {
         })
     }
 
-    /// A gateway states `key`'s requests went to `worker`, the last `idle_micros` ago. Unless a
-    /// claim stands, or the current entry was begun by a decision or read or stated no earlier,
-    /// the key holds `worker` as its one pin, ending by the TTL and interval from that request; if
-    /// held already, only its dates move (its end only forward). A written entry has no reader's
-    /// date and is `shared`. Returns whether the key then holds `worker` (none past its end).
+    /// A gateway states `key`'s requests went to `worker`, the last `idle_micros` ago. Unless the
+    /// key has an unexpired claim (an end of `0` never passes), or the current entry was begun by a
+    /// decision or read or stated no earlier, the key holds `worker` as its one pin, ending by the
+    /// TTL and interval from that request; if held already, only its dates move (its end only
+    /// forward). A written entry has no reader's date and is `hidden_reader`. Returns whether the
+    /// key then holds `worker` (none past its end).
     #[cfg(feature = "controller")]
     pub(crate) fn restored(
         &self,
@@ -1354,7 +1385,7 @@ impl SessionTable {
             return false;
         };
         // The worker may have been registered again since the caller checked its id.
-        let worker = self.stands(entry, worker);
+        let worker = self.current_id(entry, worker);
         entry.restored(worker, read, ends, now_micros)
     }
 
@@ -1448,7 +1479,7 @@ impl SessionTable {
 
     /// By the count: no shard is locked.
     pub fn len(&self) -> usize {
-        self.held.keys.load(Ordering::Relaxed)
+        self.room.keys.load(Ordering::Relaxed)
     }
 
     pub fn is_empty(&self) -> bool {

@@ -9,11 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use openai_protocol::chat::ChatCompletionResponse;
 use parking_lot::Mutex;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    task::JoinSet,
+    task::{JoinError, JoinSet},
 };
 
 use crate::{bed::PACE, replicas::ROOM};
@@ -30,6 +31,15 @@ pub struct Outcome {
     status: Result<u16, String>,
     /// The worker the gateway named in its answer.
     worker: Option<String>,
+}
+
+impl Outcome {
+    fn from_task(result: Result<Self, JoinError>) -> Self {
+        result.unwrap_or_else(|error| Self {
+            status: Err(format!("request task failed: {error}")),
+            worker: None,
+        })
+    }
 }
 
 /// One chat request every `1 / rate` seconds, sent to the gateways in
@@ -52,13 +62,12 @@ impl Load {
         driver.spawn(async move {
             let mut sends = JoinSet::new();
             let mut next = tokio::time::Instant::now();
-            for gateway in gateways.iter().cycle() {
+            for &gateway in gateways.iter().cycle() {
                 next += Duration::from_secs(1) / paced.load(Ordering::Relaxed);
                 tokio::time::sleep_until(next).await;
                 if stopped.load(Ordering::Relaxed) {
                     break;
                 }
-                let (gateway, kept) = (*gateway, Arc::clone(&kept));
                 sends.spawn(async move {
                     let answer = tokio::time::timeout(REQUEST_WAIT, chat(gateway))
                         .await
@@ -67,11 +76,15 @@ impl Load {
                         Ok((status, worker)) => (Ok(status), worker),
                         Err(error) => (Err(error), None),
                     };
-                    kept.lock().push(Outcome { status, worker });
+                    Outcome { status, worker }
                 });
-                while sends.try_join_next().is_some() {}
+                while let Some(sent) = sends.try_join_next() {
+                    kept.lock().push(Outcome::from_task(sent));
+                }
             }
-            while sends.join_next().await.is_some() {}
+            while let Some(sent) = sends.join_next().await {
+                kept.lock().push(Outcome::from_task(sent));
+            }
         });
         Self {
             outcomes,
@@ -109,7 +122,9 @@ impl Load {
     /// request's outcome.
     pub async fn stop(mut self) -> Outcomes {
         self.stop.store(true, Ordering::Relaxed);
-        while self.driver.join_next().await.is_some() {}
+        while let Some(result) = self.driver.join_next().await {
+            result.expect("the load driver completed");
+        }
         Outcomes(std::mem::take(&mut *self.outcomes.lock()))
     }
 }
@@ -162,17 +177,186 @@ async fn chat(gateway: SocketAddr) -> Result<(u16, Option<String>), String> {
         .read_to_end(&mut response)
         .await
         .map_err(|error| error.to_string())?;
-    let text = String::from_utf8_lossy(&response);
-    let head = text.split("\r\n\r\n").next().unwrap_or_default();
+    answer_of(&response)
+}
+
+/// The status and the named worker of a whole answer. A 200 counts only
+/// with its whole body, as its head frames it, holding a chat completion
+/// whose every choice is an assistant message.
+fn answer_of(response: &[u8]) -> Result<(u16, Option<String>), String> {
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or("an answer with no end to its head")?;
+    let head = String::from_utf8_lossy(&response[..split]);
     let status = head
         .split(' ')
         .nth(1)
         .and_then(|code| code.parse().ok())
         .ok_or_else(|| format!("no status line in {head:?}"))?;
-    let worker = head.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("x-smg-routed-worker-id")
-            .then(|| value.trim().trim_end_matches('/').to_owned())
-    });
+    let worker =
+        header(&head, "x-smg-routed-worker-id").map(|value| value.trim_end_matches('/').to_owned());
+    if status == 200 {
+        let body = framed_body(&head, &response[split + 4..])?;
+        let chat: ChatCompletionResponse = serde_json::from_slice(&body)
+            .map_err(|error| format!("a 200 with no chat completion: {error}"))?;
+        let answered = chat.object == "chat.completion"
+            && !chat.choices.is_empty()
+            && chat.choices.iter().all(|choice| {
+                choice.message.role == "assistant" && choice.message.content.is_some()
+            });
+        if !answered {
+            return Err(format!("a 200 with no assistant message: {chat:?}"));
+        }
+    }
     Ok((status, worker))
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+/// The body as `Content-Length` or chunks frame it: an error where it ends
+/// short. With neither, the connection's close ends it.
+fn framed_body(head: &str, rest: &[u8]) -> Result<Vec<u8>, String> {
+    if let Some(length) = header(head, "content-length") {
+        let length: usize = length
+            .parse()
+            .map_err(|_| format!("a content length of {length:?}"))?;
+        return match rest.get(..length) {
+            Some(body) => Ok(body.to_vec()),
+            None => Err(format!("{} of {length} body bytes", rest.len())),
+        };
+    }
+    if !header(head, "transfer-encoding").is_some_and(|coding| coding.contains("chunked")) {
+        return Ok(rest.to_vec());
+    }
+    let mut body = Vec::new();
+    let mut at = 0;
+    loop {
+        let line = line_at(rest, at).ok_or("a chunked body cut before its end")?;
+        at += line.len() + 2;
+        let line = String::from_utf8_lossy(line);
+        let size = line.split(';').next().unwrap_or_default().trim();
+        let size =
+            usize::from_str_radix(size, 16).map_err(|_| format!("a chunk size of {size:?}"))?;
+        if size == 0 {
+            // The trailers, if any, end at an empty line.
+            loop {
+                let trailer = line_at(rest, at).ok_or("a chunked body cut before its end")?;
+                if trailer.is_empty() {
+                    return Ok(body);
+                }
+                at += trailer.len() + 2;
+            }
+        }
+        let chunk = rest
+            .get(at..)
+            .and_then(|remaining| remaining.get(..size))
+            .ok_or("a chunked body cut inside a chunk")?;
+        body.extend_from_slice(chunk);
+        at += chunk.len();
+        if rest.get(at..at + 2) != Some(&b"\r\n"[..]) {
+            return Err("a chunk with no line end after its data".to_owned());
+        }
+        at += 2;
+    }
+}
+
+/// The bytes from `at` up to the next line end, or none where no line ends.
+fn line_at(rest: &[u8], at: usize) -> Option<&[u8]> {
+    let from = rest.get(at..)?;
+    let end = from.windows(2).position(|window| window == b"\r\n")?;
+    from.get(..end)
+}
+
+#[test]
+fn only_a_whole_chat_answer_is_a_success() {
+    const HEAD: &str = "HTTP/1.1 200 OK\r\nx-smg-routed-worker-id: http://127.0.0.1:9/\r\n";
+    const CHAT: &str = r#"{"id":"c","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
+    const TEXT: &str = r#"{"id":"c","object":"text_completion","created":0,"model":"m","choices":[{"index":0,"text":"hi","finish_reason":"stop"}]}"#;
+    let chunked = format!("{:x}\r\n{CHAT}\r\n0\r\n\r\n", CHAT.len());
+    let rows = [
+        (
+            format!("{HEAD}content-length: {}\r\n\r\n{CHAT}", CHAT.len()),
+            Some(200),
+        ),
+        (
+            format!(
+                "{HEAD}content-length: {}\r\n\r\n{}",
+                CHAT.len(),
+                &CHAT[..20]
+            ),
+            None,
+        ),
+        (
+            format!("{HEAD}transfer-encoding: chunked\r\n\r\n{chunked}"),
+            Some(200),
+        ),
+        (
+            format!(
+                "{HEAD}transfer-encoding: chunked\r\n\r\n{:x}\r\n",
+                usize::MAX
+            ),
+            None,
+        ),
+        (
+            format!("{HEAD}transfer-encoding: chunked\r\n\r\n4\r\nabc"),
+            None,
+        ),
+        (
+            format!(
+                "{HEAD}transfer-encoding: chunked\r\n\r\n{}",
+                &chunked[..chunked.len() - 5]
+            ),
+            None,
+        ),
+        (
+            format!("{HEAD}content-length: {}\r\n\r\n{TEXT}", TEXT.len()),
+            None,
+        ),
+        (
+            format!(
+                "{HEAD}transfer-encoding: chunked\r\n\r\n{}",
+                &chunked[..chunked.len() - 2]
+            ),
+            None,
+        ),
+        (format!("{HEAD}content-length: 2\r\n\r\n{{}}"), None),
+        (format!("{HEAD}\r\n{}", &CHAT[..20]), None),
+        (
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 40\r\n\r\nbusy".to_owned(),
+            Some(503),
+        ),
+    ];
+    assert_eq!(
+        answer_of(rows[0].0.as_bytes()).map(|(_, worker)| worker),
+        Ok(Some("http://127.0.0.1:9".to_owned()))
+    );
+    for (response, expected) in rows {
+        let counted = answer_of(response.as_bytes())
+            .ok()
+            .map(|(status, _)| status);
+        assert_eq!(counted, expected, "{response:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_request_counts_as_a_failure() {
+    let mut sends = JoinSet::new();
+    sends.spawn(std::future::pending()).abort();
+    let sent = sends.join_next().await.expect("one request");
+    let outcomes = Outcomes(vec![Outcome::from_task(sent)]);
+    assert_eq!(outcomes.failed().len(), 1);
+}
+
+#[tokio::test]
+#[should_panic(expected = "the load driver")]
+async fn a_cancelled_load_driver_fails_the_case() {
+    let mut load = Load::start(Vec::new(), 1);
+    load.driver.abort_all();
+    load.stop().await;
 }

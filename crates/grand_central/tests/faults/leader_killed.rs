@@ -4,6 +4,7 @@
 
 use std::{
     io::Write,
+    ops::RangeInclusive,
     path::PathBuf,
     time::{Duration, Instant, SystemTime},
 };
@@ -16,29 +17,26 @@ use crate::{
     replicas::ROOM,
 };
 
-/// The dead leader renewed within one renew period of the kill, and a
-/// standby times the lease from its own first sight of that renewal, at a
-/// look once a renew period: it leads within the duration and one look of
-/// the kill, and no sooner than the duration less one renew period (#11743).
-fn leads_between(lease: ElectionSettings, copies: bool) -> (Duration, Duration) {
+/// A standby times the lease from its own first sight of the dead leader's
+/// last renewal. It checks once per renew period (#11743).
+fn leads_between(
+    lease: ElectionSettings,
+    copies: bool,
+    renewal_age: Duration,
+) -> Option<RangeInclusive<Duration>> {
     let periods = if copies {
         1
     } else {
         1 + UNSYNCED_EXTRA_PERIODS
     };
-    (
-        lease.duration - lease.renew_period - EARLY_ROOM,
-        lease.duration + lease.renew_period * periods,
-    )
+    let remaining = lease.duration.checked_sub(renewal_age)?;
+    let latest = lease.duration + lease.renew_period * periods;
+    (!remaining.is_zero()).then_some(remaining..=latest)
 }
 
-/// None today: #11600 will make a standby that copies nothing wait two
-/// renew periods more.
-const UNSYNCED_EXTRA_PERIODS: u32 = 0;
-
-/// The lower bound's room: the dead leader's loop woken late, and its last
-/// renewal's lock, write and rename.
-const EARLY_ROOM: Duration = Duration::from_millis(100);
+/// A standby out of sync at its first sight of the lease may wait two
+/// renew periods more (#11570).
+const UNSYNCED_EXTRA_PERIODS: u32 = 2;
 
 /// A link's redial: a wait cut to 1 s, plus up to 1 s (`LinkKeeper::start`).
 const REDIALS_WITHIN: Duration = Duration::from_secs(2);
@@ -144,7 +142,15 @@ async fn a_standby_that_copies_nothing_takes_over_a_leader_killed_just_before_a_
 async fn killed_under_load(copies: bool, at: KillAt) {
     let case = async {
         let programs = Programs::find().expect("the programs");
-        let dir = tempfile::tempdir().expect("a temp dir");
+        // Kept unless the case passes: a failure's logs stay to be read.
+        let mut dir = tempfile::tempdir().expect("a temp dir");
+        dir.disable_cleanup(true);
+        writeln!(
+            std::io::stdout().lock(),
+            "LEADER_KILLED copies={copies} at={at:?} logs={}",
+            dir.path().display()
+        )
+        .expect("stdout");
         let log = |name: String| -> PathBuf { dir.path().join(format!("{name}.log")) };
         let spec = dir.path().join("policy.yaml");
         std::fs::write(&spec, spec_text()).expect("the spec file");
@@ -204,9 +210,11 @@ async fn killed_under_load(copies: bool, at: KillAt) {
             .await
             .expect("the load above the fleet's room");
 
-        let (earliest, latest) = leads_between(controllers.election(), copies);
         let before = decisions(&gateways).await;
-        let killed = controllers.kill_leader(at).await.expect("the kill");
+        let (killed, renewal_age) = controllers.kill_leader(at).await.expect("the kill");
+        let bounds = leads_between(controllers.election(), copies, renewal_age)
+            .expect("the lease was still current at the kill");
+        let latest = *bounds.end();
         let killed_wall = SystemTime::now() - killed.elapsed();
         let led_after = controllers
             .promoted(latest + ROOM)
@@ -225,13 +233,13 @@ async fn killed_under_load(copies: bool, at: KillAt) {
             killed.elapsed() + PROVEN_WITHIN + REDIALS_WITHIN
         };
         let mut answered_after: Vec<Option<Duration>> = vec![None; GATEWAYS];
-        let mut alone_during = vec![0; GATEWAYS];
+        let mut at_answer = before.clone();
         while answered_after.iter().any(Option::is_none) {
             let now = decisions(&gateways).await;
             for (n, now) in now.iter().enumerate() {
                 if answered_after[n].is_none() && now.since(at_promotion[n]).by_controller() > 0 {
                     answered_after[n] = Some(killed.elapsed());
-                    alone_during[n] = now.since(before[n]).alone();
+                    at_answer[n] = *now;
                 }
             }
             assert!(
@@ -241,18 +249,25 @@ async fn killed_under_load(copies: bool, at: KillAt) {
             tokio::time::sleep(PACE).await;
         }
         let answered_wall = SystemTime::now();
-        let at_answered = decisions(&gateways).await;
         load.until_answered(OVER_AFTER)
             .await
             .expect("the load above the fleet's room");
         let outcomes = load.stop().await;
         let ended_wall = SystemTime::now();
+        // Each gateway's counts are cut only at its own samples, so every
+        // placement from the kill on falls before or after its first answer.
+        let to_answer: Vec<Decisions> = at_answer
+            .iter()
+            .zip(&before)
+            .map(|(now, then)| now.since(*then))
+            .collect();
         let after: Vec<Decisions> = decisions(&gateways)
             .await
             .iter()
-            .zip(&at_answered)
+            .zip(&at_answer)
             .map(|(now, then)| now.since(*then))
             .collect();
+        let alone_during: Vec<u64> = to_answer.iter().map(|decided| decided.alone()).collect();
         let mut arrivals = Vec::with_capacity(WORKERS);
         for worker in &workers {
             arrivals.push(worker.arrivals().await.expect("a worker's arrivals"));
@@ -301,8 +316,8 @@ async fn killed_under_load(copies: bool, at: KillAt) {
         .expect("stdout");
 
         assert!(
-            (earliest..=latest).contains(&led_after),
-            "the standby leads {earliest:?} to {latest:?} after the kill: {led_after:?}"
+            bounds.contains(&led_after),
+            "the standby must lead within {bounds:?} after the kill, saw {led_after:?}"
         );
         for answered in answered_after.iter().flatten() {
             assert!(
@@ -361,6 +376,7 @@ async fn killed_under_load(copies: bool, at: KillAt) {
              {peak_before} and {peak_after}"
         );
         controllers.check().expect("one leader at a time");
+        dir.disable_cleanup(false);
     };
     tokio::time::timeout(CASE, Box::pin(case))
         .await
@@ -373,4 +389,51 @@ async fn decisions(gateways: &[Gateway]) -> Vec<Decisions> {
         read.push(gateway.decisions().await.expect("a gateway's metrics"));
     }
     read
+}
+
+#[test]
+fn a_standby_leads_no_sooner_than_the_lease_left_at_the_kill() {
+    let lease = ElectionSettings::default();
+    let ms = Duration::from_millis;
+    // The renewal's age at the kill, a takeover's time after it, and
+    // whether that time is in bounds.
+    let rows = [
+        (ms(1), ms(2_800), false),
+        (ms(1), ms(2_999), true),
+        (ms(20), ms(2_979), false),
+        (ms(20), ms(2_980), true),
+        (ms(200), ms(2_800), true),
+        (ms(200), ms(2_799), false),
+        (ms(951), ms(2_049), true),
+        (ms(951), ms(2_000), false),
+        (ms(970), ms(2_029), false),
+        (ms(970), ms(2_030), true),
+        (ms(3_000), ms(0), false),
+        (ms(3_500), ms(2_200), false),
+    ];
+    for copies in [true, false] {
+        for (renewal_age, led, in_bounds) in rows {
+            let allowed = leads_between(lease, copies, renewal_age);
+            assert_eq!(
+                allowed.is_some_and(|bounds| bounds.contains(&led)),
+                in_bounds,
+                "renewed {renewal_age:?} before the kill, led {led:?} after, copies={copies}"
+            );
+        }
+    }
+}
+
+#[test]
+fn at_default_lease_settings_a_synced_standby_leads_within_4_s_an_unsynced_one_within_6_s() {
+    let lease = ElectionSettings::default();
+    for renewal_age in [Duration::ZERO, lease.renew_period] {
+        for (copies, within) in [(true, 4), (false, 6)] {
+            let bounds = leads_between(lease, copies, renewal_age).expect("a current renewal");
+            assert_eq!(
+                *bounds.end(),
+                Duration::from_secs(within),
+                "renewed {renewal_age:?} before the kill, copies={copies}"
+            );
+        }
+    }
 }
