@@ -18,7 +18,7 @@ use tracing::warn;
 use super::{dp_rank_token_loads, LoadConsumer, PushedFile, WorkerLoadManager};
 use crate::{
     health::overload::{log_overload_edge, OverloadReading},
-    identity::basic::Worker,
+    identity::basic::{ConnectionMode, Worker},
     load::port::{GroupTick, LoadSink, PollMode, PolledMember, PolledRanks},
     registry::{Generation, WorkerRegistry},
     worker::WorkerLoadResponse,
@@ -157,6 +157,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         load: &WorkerLoadResponse,
         on_file: Option<&WorkerLoadResponse>,
         polled_at: Instant,
+        is_grpc: bool,
         ranks: &mut PolledRanks,
     ) {
         // A rollup from a gateway registered as a worker is keyed by
@@ -169,13 +170,11 @@ impl<G: Generation> ClassicLoadSink<G> {
         let Some(report) = on_file else {
             return;
         };
-        // A backend-wide gauge has no token capacity. A short answer may
-        // feed the rank cache but cannot establish that a rank left.
-        let lists_ranks = if load.loads.is_empty() {
-            load.dp_rank_count <= 0
-        } else {
-            load.has_absolute_token_data() && load.lists_every_rank()
-        };
+        // A backend-wide HTTP gauge has no token capacity; a short answer
+        // may feed the rank cache but cannot establish that a rank left.
+        // gRPC `GetLoads` always returns per-rank entries even when KV token
+        // capacity is unprofiled (`vllm/scheduler_loads.py:get_loads`).
+        let lists_ranks = super::confirms_complete_ranks(is_grpc, load);
         let pushed_at = self.pushed_at.lock();
         let receipts = pushed_at.get(url);
         for row in &report.loads {
@@ -220,7 +219,8 @@ impl<G: Generation> ClassicLoadSink<G> {
         let url = worker.url();
         match member.answer {
             Some(load) => {
-                self.merge(url, load, member.on_file, polled_at, ranks);
+                let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
+                self.merge(url, load, member.on_file, polled_at, is_grpc, ranks);
                 if !load.loads.is_empty() {
                     return;
                 }
