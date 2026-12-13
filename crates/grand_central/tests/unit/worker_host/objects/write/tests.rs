@@ -77,6 +77,7 @@ impl Journal for Told {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        _: bool,
         models: Arc<[String]>,
     ) -> bool {
         self.0.lock().push(Word::Status((id, from, to, models)));
@@ -187,7 +188,10 @@ pub(crate) fn a_removal_unwinds(
         );
         assert!(registry.get(&under).is_none(), "no object in the registry");
         assert_eq!(objects.object(row.id), None, "and none in the holder");
-        let Ok(WorkerEvent::Removed { worker_id, worker }) = told else {
+        let Ok(WorkerEvent::Removed {
+            worker_id, worker, ..
+        }) = told
+        else {
             panic!("the registry told no leave");
         };
         assert_eq!(worker_id, under, "the leave of the row's object");
@@ -263,7 +267,15 @@ impl Replica {
                 Word::Member(member) => (member.0, member.1.clone()),
                 Word::Status(status) => {
                     let &(id, from, to, _) = status;
-                    (MembershipChange::StatusChanged { id, from, to }, None)
+                    (
+                        MembershipChange::StatusChanged {
+                            id,
+                            from,
+                            to,
+                            overloaded: false,
+                        },
+                        None,
+                    )
                 }
             });
             events.collect()

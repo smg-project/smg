@@ -105,8 +105,7 @@ fn a_run_folder_that_meets_the_cells_folder_is_refused() {
 
 /// A new run folder is made by the run itself: a folder that stands at a
 /// name already, of another user or an earlier run, is passed over and kept
-/// as it is. The folder is open to its owner alone, and stays after the
-/// run.
+/// as it is. The folder is open to its owner alone.
 #[test]
 fn a_new_run_folder_is_made_where_nothing_stood_and_for_its_owner_alone() {
     let root = tempfile::tempdir().unwrap();
@@ -554,4 +553,50 @@ async fn a_spec_that_leads_to_what_an_earlier_run_saw_is_copied_whole() {
     assert!(!failed.contains("the spec"), "{failed}");
     assert_eq!(fs::read_to_string(dir.join(SPEC_FILE)).unwrap(), spec);
     assert!(!dir.join(SEEN_FILE).exists());
+}
+
+/// A run folder the harness made goes once every cell passed. It stays, and
+/// the last line names it, once a cell failed. A folder the user named stays.
+#[test]
+fn a_made_run_folder_goes_when_every_cell_passed_and_a_named_one_stays() {
+    let root = tempfile::tempdir().unwrap();
+    let ended = |name: &str, finding: Option<&str>| Outcome {
+        name: name.to_string(),
+        findings: finding.map(str::to_string).into_iter().collect(),
+        took: Duration::ZERO,
+        dir: root.path().join(name),
+    };
+    let passed = [ended("plans/one", None), ended("plans/two", None)];
+    let failed = [
+        ended("plans/one", None),
+        ended("plans/two", Some("no answer")),
+    ];
+    let filled = |name: &str| {
+        let out = root.path().join(name);
+        fs::create_dir_all(out.join("plans/one")).unwrap();
+        fs::write(out.join("plans/one").join(SEEN_FILE), "seen").unwrap();
+        out
+    };
+
+    let made = filled("made-passed");
+    assert_eq!(close_run_folder(&made, true, &passed).unwrap(), None);
+    assert!(!made.exists());
+
+    let made = filled("made-failed");
+    let line = close_run_folder(&made, true, &failed).unwrap();
+    assert_eq!(
+        line,
+        Some(format!("the run folder is kept: {}", made.display()))
+    );
+    assert!(made.join("plans/one").join(SEEN_FILE).is_file());
+
+    let named = filled("named-passed");
+    assert_eq!(close_run_folder(&named, false, &passed).unwrap(), None);
+    assert!(named.join("plans/one").join(SEEN_FILE).is_file());
+    let line = close_run_folder(&named, false, &failed).unwrap();
+    assert_eq!(
+        line,
+        Some(format!("the run folder is kept: {}", named.display()))
+    );
+    assert!(named.join("plans/one").join(SEEN_FILE).is_file());
 }

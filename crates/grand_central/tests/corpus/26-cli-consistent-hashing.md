@@ -26,7 +26,9 @@ view:
 profiles:
   consistent_hashing:
     filter: [healthy, not-overloaded, not-tried]
-    score: [consistent-hash]
+    score:
+      - consistent-hash:
+          session_key_keeps_overloaded_owner: true
     pick: best
 bindings:
   - match: { model: "*" }

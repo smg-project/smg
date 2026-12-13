@@ -81,6 +81,7 @@ fn a_demand_no_worker_meets_is_refused_by_the_decision_where_the_rule_takes_none
         };
         let ruled = PlaceRequest {
             admits: Some(&nobody),
+            made: Default::default(),
             ..plain
         };
         let refused = || Unplaced::Shed {

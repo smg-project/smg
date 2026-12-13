@@ -53,7 +53,7 @@ const NUMBERED: &str = r#", "routing_key": { "sources": [
 fn estimating(held: bool, key: &str, profile: &str) -> AppliedSpec {
     let (admissions, admission) = if held {
         let admissions = r#""admissions": { "batch": {
-            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
+            "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
             "scheduler": { "mode": "enforce", "retry_after_s": { "min": 1, "max": 2 },
               "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }] } } },"#;
         (admissions, r#", "admission": "batch""#)
@@ -78,7 +78,7 @@ fn estimating(held: bool, key: &str, profile: &str) -> AppliedSpec {
     );
     let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
     let served = Controller::served_catalog(StageRegistry::builtin());
-    let served = served.stating_priorities().holding_requests();
+    let served = served.holding_requests();
     let applied = AppliedSpec::validate_in(&document, &served, &[]);
     applied.expect("a controller takes a single binding's match by the estimate")
 }

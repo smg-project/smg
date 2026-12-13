@@ -60,6 +60,7 @@ use crate::{
             body_policy::REASON_MODEL_SELECTION,
             header_utils::ROUTING_KEY_HINT_MAX_BYTES,
             pair_index::PdWire,
+            placement,
             snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error as route_error,
@@ -713,6 +714,73 @@ impl Gateway {
         self.enable_igw && (model_id.trim().is_empty() || model_id == UNKNOWN_MODEL_ID)
     }
 
+    /// The model a model-less `/generate` goes to: the one named model of
+    /// the workers in reach, those of `scope` where the request has one,
+    /// else every worker. An untagged worker serves no model. Several named
+    /// models, or untagged workers alone outside a pool, are
+    /// `400 missing_model`. A pool with no named model, or an empty model
+    /// index, is a 503: naming a model would not help.
+    fn model_for_model_less_generate(
+        &self,
+        scope: Option<&InferencePoolScope>,
+    ) -> Result<String, Response> {
+        let registry = &self.worker_registry;
+        let mut sole: Option<String> = None;
+        // False at a second distinct model.
+        let mut take = |model: &str| {
+            model == UNKNOWN_MODEL_ID || sole.get_or_insert_with(|| model.to_string()) == model
+        };
+        // One read of the index decides, so a worker it does not list yet
+        // reads as none rather than as an untagged fleet.
+        let mut indexed_none = false;
+        let at_most_one = match scope {
+            // Of the index's keys only the wildcard is no model.
+            None => {
+                registry.model_count() <= 2 && {
+                    let models = registry.get_models();
+                    indexed_none = models.is_empty();
+                    models.iter().all(|model| take(model))
+                }
+            }
+            Some(scope) => registry
+                .get_routing_workers()
+                .iter()
+                .filter(|worker| scope.accepts(worker.as_ref()))
+                .all(|worker| {
+                    let mut has_card = false;
+                    let second = worker.any_model(&mut |card| {
+                        has_card = true;
+                        !take(&card.id)
+                    });
+                    !second && (has_card || take(worker.model_id()))
+                }),
+        };
+        match (at_most_one, sole, scope) {
+            (true, Some(model), _) => Ok(model),
+            (true, None, Some(scope)) => Err(pool_unavailable(format!(
+                "InferencePool {scope} has no worker that names a model"
+            ))),
+            (true, None, None) if indexed_none => Err(placement::report_refusal(
+                registry,
+                placement::RefusalSite {
+                    function: "Gateway::route_generate",
+                    mode: "Regular",
+                    pools: &[
+                        ("http", RoutingPool::HttpRegular),
+                        ("grpc", RoutingPool::GrpcPipelineRegular),
+                    ],
+                },
+                None,
+                UNKNOWN_MODEL_ID,
+                placement::no_available_workers("No workers are available"),
+            )),
+            _ => Err(route_error::bad_request(
+                "missing_model",
+                "/generate requests must include a model unless IGW serves exactly one",
+            )),
+        }
+    }
+
     /// Selects the router serving `model_id` strictly within `scope`.
     ///
     /// In single-router mode (`!enable_igw`), returns the default router so it
@@ -1015,16 +1083,23 @@ impl RouterTrait for Gateway {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: GenerateRequest,
+        mut body: GenerateRequest,
         model_id: &str,
     ) -> Response {
-        if self.requires_explicit_generate_model(model_id) {
-            return route_error::bad_request(
-                "missing_model",
-                "/generate requests must include a model when IGW routing is enabled",
-            );
-        }
-        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+        let scope = scope_of_meta(Some(tenant_meta));
+        let sole_model;
+        let model_id = if self.requires_explicit_generate_model(model_id) {
+            sole_model = match self.model_for_model_less_generate(scope) {
+                Ok(model) => model,
+                Err(refusal) => return refusal,
+            };
+            // The model travels as the routing id; the body names none, as sent.
+            body.model = UNKNOWN_MODEL_ID.to_string();
+            sole_model.as_str()
+        } else {
+            model_id
+        };
+        if let Some(scope) = scope {
             return match self.select_router_in_pool(scope, Some(model_id)) {
                 Ok(router) => {
                     router
@@ -2780,22 +2855,102 @@ mod tests {
         serde_json::from_value(serde_json::json!({ "text": "hello" })).unwrap()
     }
 
+    /// Answers a generate request with the model it was handed and the model its
+    /// forwarded body names, `-` for none.
+    #[derive(Debug)]
+    struct GenerateModelEchoRouter;
+
+    #[async_trait]
+    impl RouterTrait for GenerateModelEchoRouter {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        async fn route_generate(
+            &self,
+            _headers: Option<&HeaderMap>,
+            _tenant_meta: &TenantRequestMeta,
+            body: GenerateRequest,
+            model_id: &str,
+        ) -> Response {
+            let forwarded = serde_json::to_value(&body).unwrap();
+            let named = forwarded
+                .get("model")
+                .map_or_else(|| "-".to_string(), serde_json::Value::to_string);
+            (StatusCode::OK, format!("{model_id}/{named}")).into_response()
+        }
+
+        fn router_type(&self) -> &'static str {
+            "echo"
+        }
+    }
+
+    /// Under IGW a model-less `/generate` takes the sole model; with no worker it
+    /// is `no_available_workers`, else `missing_model`. `None` is an untagged worker.
     #[tokio::test]
-    async fn igw_generate_rejects_default_unknown_model() {
-        let manager = test_gateway(true);
-        let request = generate_request_without_model();
+    async fn igw_generate_without_a_model_takes_the_one_model_served() {
+        let cases: [(&[Option<&str>], &str, StatusCode, &str); 7] = [
+            (
+                &[],
+                UNKNOWN_MODEL_ID,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no_available_workers",
+            ),
+            (&[Some("m")], UNKNOWN_MODEL_ID, StatusCode::OK, "m/-"),
+            (&[Some("m")], " ", StatusCode::OK, "m/-"),
+            (
+                &[Some("m"), Some("n")],
+                UNKNOWN_MODEL_ID,
+                StatusCode::BAD_REQUEST,
+                "missing_model",
+            ),
+            (
+                &[None],
+                UNKNOWN_MODEL_ID,
+                StatusCode::BAD_REQUEST,
+                "missing_model",
+            ),
+            (&[Some("m"), None], UNKNOWN_MODEL_ID, StatusCode::OK, "m/-"),
+            (
+                &[Some("m"), Some("n"), None],
+                UNKNOWN_MODEL_ID,
+                StatusCode::BAD_REQUEST,
+                "missing_model",
+            ),
+        ];
+        for (models, asked, status, answer) in cases {
+            let mut gateway = Gateway::new(Arc::new(WorkerRegistry::new()));
+            gateway.enable_igw = true;
+            gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(GenerateModelEchoRouter));
+            for (index, model) in models.iter().enumerate() {
+                let mut worker = BasicWorkerBuilder::new(format!("http://worker-{index}:8080"))
+                    .connection_mode(ConnectionMode::Http)
+                    .status(WorkerStatus::Ready);
+                if let Some(model) = model {
+                    worker = worker.model(ModelCard::new(*model));
+                }
+                gateway
+                    .worker_registry
+                    .register(Arc::new(worker.build()))
+                    .unwrap();
+            }
+            let mut request = generate_request_without_model();
+            request.model = asked.to_string();
 
-        assert_eq!(request.model, UNKNOWN_MODEL_ID);
+            let response = gateway
+                .route_generate(None, &test_tenant_meta(), request.clone(), &request.model)
+                .await;
 
-        let response = manager
-            .route_generate(None, &test_tenant_meta(), request.clone(), &request.model)
-            .await;
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            route_error::extract_error_code_from_response(&response),
-            "missing_model"
-        );
+            // A refusal answers with its code, a routed request with its models.
+            let code = route_error::extract_error_code_from_response(&response).to_string();
+            let (got_status, body) = answered_by(response).await;
+            let got = if got_status.is_success() { body } else { code };
+            assert_eq!(
+                (got_status, got.as_str()),
+                (status, answer),
+                "served: {models:?}, asked: {asked:?}"
+            );
+        }
     }
 
     #[tokio::test]

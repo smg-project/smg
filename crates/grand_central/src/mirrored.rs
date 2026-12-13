@@ -427,7 +427,8 @@ pub fn limit_amount() -> &'static [&'static str] {
             Tokens,
             OutputTokens,
             UncachedTokens,
-            CachedTokens
+            CachedTokens,
+            InputTokens
         }
     )
 }

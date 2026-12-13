@@ -1,0 +1,9 @@
+# One profile and no bindings: its picker draws a worker at random and
+# reads neither the score nor the counts in flight. The filter leaves out
+# a worker over the overload thresholds.
+apiVersion: smg.policy/v1
+profiles:
+  draw:
+    filter: [not-overloaded]
+    score: [least-load]
+    pick: random
