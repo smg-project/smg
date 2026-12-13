@@ -1285,7 +1285,7 @@ mod under_a_controller_tests {
                 let at = format!("the option {grand_central}, {uri}: {body}");
                 assert_eq!(body["loads"], json!([]), "{at}");
                 assert_eq!(body["dp_rank_count"], json!(0), "{at}");
-                let version = concat!("smg-", env!("CARGO_PKG_VERSION"));
+                let version = format!("smg-{}", smg::version::VERSION);
                 assert_eq!(body["version"], json!(version), "{at}");
             }
         }

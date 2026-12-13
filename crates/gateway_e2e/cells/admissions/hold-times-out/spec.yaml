@@ -1,5 +1,4 @@
-# One worker may carry one request. The scheduler holds what finds no room,
-# for two seconds at most.
+# One send fills the limit at 1. Only a running request brings the use ratio to 2.
 apiVersion: smg.policy/v1
 view:
   max_report_age_ms: 5000
@@ -11,7 +10,7 @@ admissions:
     load_limits:
       single:
         - limit: 1
-          metrics: [{ name: load.running }, { name: sent.requests }]
+          metrics: [{ name: load.running, multiplier: 2 }, { name: sent.requests }]
     scheduler:
       mode: enforce
       retry_after_s: { min: 1, max: 5 }

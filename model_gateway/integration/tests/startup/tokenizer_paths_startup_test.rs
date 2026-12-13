@@ -48,7 +48,7 @@ fn launch(args: &[&str], log_path: &Path) -> Launch {
     let [port, metrics_port] = free_ports();
     let ip = IP.to_string();
     let log = File::create(log_path).expect("log file");
-    let mut gateway = Command::new(env!("CARGO_BIN_EXE_smg"));
+    let mut gateway = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"));
     for proxy in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
         gateway.env_remove(proxy).env_remove(proxy.to_lowercase());
     }

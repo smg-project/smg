@@ -47,7 +47,7 @@ fn launch(args: &[&str], log_path: &Path) -> Launch {
     let [port, metrics_port] = free_ports();
     let ip = IP.to_string();
     let log = File::create(log_path).expect("log file");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_smg"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
         .args(["--enable-igw", "--host", &ip, "--port", &port.to_string()])
         .args(["--prometheus-host", &ip])
         .args(["--prometheus-port", &metrics_port.to_string()])
