@@ -105,7 +105,7 @@ impl Filter {
                     && !health.draining
             }
             Self::NotOverloaded => !health.overloaded || lifted.overload,
-            Self::HasCapacity => row.has_capacity,
+            Self::HasCapacity => row.has_capacity && (!health.overloaded || lifted.overload),
             Self::HasRoom => row.has_room,
         }
     }
@@ -539,7 +539,10 @@ impl Profile {
             Err(filter) => filter,
         };
         let overloaded = pool.iter().any(|row| row.health.overloaded);
-        if overloaded && self.ran_by(Filter::NotOverloaded, emptied_by) {
+        if overloaded
+            && (self.ran_by(Filter::NotOverloaded, emptied_by)
+                || self.ran_by(Filter::HasCapacity, emptied_by))
+        {
             let lifted = Lifted {
                 overload: true,
                 stall: false,
@@ -896,7 +899,7 @@ fn every_target_of_a_drawn_pick_is_a_survivor_named_once() {
 /// picker takes the second.
 #[test]
 fn a_lifted_veto_picks_the_fewer_in_flight_of_two() {
-    let refused_by = [Filter::Healthy, Filter::NotOverloaded];
+    let refused_by = [Filter::Healthy, Filter::NotOverloaded, Filter::HasCapacity];
     for (number, (veto, picker)) in refused_by
         .into_iter()
         .flat_map(|veto| Picker::ALL.map(|picker| (veto, picker)))
@@ -905,7 +908,7 @@ fn a_lifted_veto_picks_the_fewer_in_flight_of_two() {
         let mut pool = pool_in_flight(&[3, 1]);
         for row in &mut pool {
             row.health.stalled = veto == Filter::Healthy;
-            row.health.overloaded = veto == Filter::NotOverloaded;
+            row.health.overloaded = veto != Filter::Healthy;
         }
         let profile = Profile {
             filters: vec![veto],

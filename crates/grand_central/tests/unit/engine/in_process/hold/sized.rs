@@ -42,7 +42,7 @@ use crate::{
                 handed_whole_of, hashed_document, keyed_by_block, lending, lending_map_of,
                 lending_text, recorded, recorded_at, under_sessions, Words,
             },
-            task::tests::{monitor, settle, spawned},
+            task::tests::publish_reports,
         },
         view::{AffinityFacts, Identity},
         CacheIndex, CacheIndexes, Demands, HashSeeds, HeaderRead, PromptEntry, SessionVerdict,
@@ -367,62 +367,58 @@ async fn a_ticketed_request_of_a_pinned_key_renews_no_pin() {
         let list = pool(2);
         let members = PublishedList::new(Arc::clone(&list));
         let talks = [(MANUAL_SESSION_HEADER, "talk-1")];
-        let place =
-            |priority: i32, headers: &dyn HeaderRead, ticket: Option<Ticket>, first: u32| {
-                let tokens = prompt(first);
-                let entry = Entry(&tokens);
-                let placed = engine.place(&stating(priority, ticket, &members, &entry, headers));
-                placed.map(Placement::kept)
-            };
-        let key = RequestFacts {
-            model: MODEL,
-            session_key: Identity::plain("talk-1"),
-            ..RequestFacts::default()
+        let tokens = prompt(0);
+        let entry = Entry(&tokens);
+        let place = |ticket| {
+            let request = stating(-100, ticket, &members, &entry, &talks);
+            engine.place(&request).map(Placement::kept)
         };
-        // How long ago a decision last read the key, as of one instant
-        // behind every decision of this case: a later read shortens it.
-        let from = engine
-            .clock
-            .micros(Instant::now() + Duration::from_secs(60));
+        // Date the pin before the arrival so a renewal is observable without waiting.
+        let at = Instant::now()
+            .checked_sub(Duration::from_millis(2))
+            .expect("an earlier instant");
+        let mut asks = Asks::of(stated(), Some(&members));
+        asks.key = Some(&tokens);
+        asks.request.facts.session_key = Identity::plain("talk-1");
+        asks.request.facts.prompt_tokens = PROMPT;
+        let first = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &asks, at);
+        let mut first = first.expect("a decision");
+        let target = first.take(0).expect("the first target");
+        let pinned = &list[target.position as usize];
+        first.dispatched(at);
+        let from = engine.clock.micros(at + Duration::from_secs(60));
         let idle = || {
             let document = engine.in_force();
             let sessions = document.spec.engine().sessions();
-            let told = sessions.pins_and_idle_at(key.session(), from);
+            let told = sessions.pins_and_idle_at(asks.request.facts.session(), from);
             told.expect("the key's pin").1
         };
 
-        // The key's first request is its profile's, and its dispatch
-        // makes the pin: its worker stands at its limit. A held request of
-        // no key is then sent to the other worker, by name.
-        let mut first = place(0, &talks, None, 0).expect("a placement");
-        first.sent(Side::Single);
         let made = idle();
-        let beside = |worker: &dyn Worker| worker.url() != first.worker.url();
-        let tokens = prompt(1_000_000);
-        let entry = Entry(&tokens);
+        let beside = |worker: &dyn Worker| worker.url() != pinned.url();
+        let other_prompt = prompt(1_000_000);
+        let other_entry = Entry(&other_prompt);
         let named = PlaceRequest {
             admits: Some(&beside),
-            ..stating(-100, None, &members, &entry, &())
+            ..stating(-100, None, &members, &other_entry, &())
         };
         let other = engine.place(&named).map(Placement::kept);
         let mut other = other.expect("the other worker has room");
         other.sent(Side::Single);
         let whole = f64::from(PROMPT);
         assert_eq!(loads(engine), [whole, whole], "{rule_placed:?}");
-        thread::sleep(Duration::from_millis(2));
-
-        let waits = place(-100, &talks, None, 0).map(|_| ());
+        let waits = place(None).map(drop);
         let Err(Unplaced::Held(ticket)) = waits else {
             panic!("{rule_placed:?}: no worker has room: {waits:?}");
         };
         assert_eq!(counted(engine, AdmissionResult::Held), 1);
         assert_eq!(idle(), made, "{rule_placed:?}: no pin is renewed");
 
-        drop(other);
+        drop(first);
         engine.sweep(Instant::now());
         assert_eq!(engine.turn(ticket).await, Turn::Now);
-        let mut turned = place(-100, &talks, Some(ticket), 0).expect("its turn came");
-        assert!(Arc::ptr_eq(&turned.worker, &first.worker), "the pin");
+        let mut turned = place(Some(ticket)).expect("its turn came");
+        assert!(Arc::ptr_eq(&turned.worker, pinned), "the pin");
         assert!(idle() < made, "{rule_placed:?}: followed and renewed");
 
         // Its send counts whole under either word: a pick the rule keeps
@@ -1639,15 +1635,14 @@ fn idle(sampled: &[Instant]) -> HashMap<String, WorkerLoadResponse> {
 
 #[tokio::test(start_paused = true)]
 async fn each_workers_load_stands_at_zero_behind_passes_a_ticket_a_refusal_and_the_reports() {
-    let document = holding(stock("cache_aware"), 1, limit_of(PROMPT), 1);
+    let limit = PROMPT + 1_024;
+    let document = holding(stock("cache_aware"), 1, limit_of(limit), 1);
     let (engine, _tree) = lending(validated(&document));
     let engine = kept(engine);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let start = tokio::time::Instant::now().into_std();
-    let (feed, channel) = monitor(&idle(&[start, start]));
-    engine.set_loads(channel);
-    let task = spawned(engine.run()).await;
+    publish_reports(engine, &idle(&[start, start]));
     let place = |priority: i32, ticket: Option<Ticket>, first: u32| {
         let tokens = prompt(first);
         let entry = Entry(&tokens);
@@ -1668,18 +1663,19 @@ async fn each_workers_load_stands_at_zero_behind_passes_a_ticket_a_refusal_and_t
 
     let first = send(place(0, None, 0).expect("a placement"), whole);
     let again = send(place(-100, None, 0).expect("room"), FLOOR);
+    assert!(Arc::ptr_eq(&first.worker, &again.worker));
     let bare = request(-100, 0, None, WorkerLists::Single(members.lent()));
     let unsized_one = engine.place(&bare).expect("room");
     // A whole prompt is booked on the other worker, by name.
     let beside = |worker: &dyn Worker| worker.url() != first.worker.url();
-    let tokens = prompt(1_000_000);
+    let tokens: Vec<_> = (1_000_000..1_000_000 + limit).collect();
     let entry = Entry(&tokens);
     let named = PlaceRequest {
         admits: Some(&beside),
         ..stating(-100, None, &members, &entry, &())
     };
     let booked = engine.place(&named).map(Placement::kept).expect("room");
-    assert_eq!(held(engine), (vec![2.0 * whole + FLOOR], 2));
+    assert_eq!(held(engine), (vec![2.0 * f64::from(limit)], 2));
     let waits = place(-100, None, 2_000_000).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
         panic!("no worker has room for it: {waits:?}");
@@ -1708,13 +1704,11 @@ async fn each_workers_load_stands_at_zero_behind_passes_a_ticket_a_refusal_and_t
     assert_eq!(sent[0] + sent[1], 2.0 * whole + FLOOR);
 
     // The first worker's report, sampled behind the sends, ends its own.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
     let later = tokio::time::Instant::now().into_std();
-    feed.publish(&idle(&[later, start]));
-    settle().await;
+    publish_reports(engine, &idle(&[later, start]));
     assert_eq!(held(engine), (vec![sent[1]], 0), "the second's stand");
-    feed.publish(&idle(&[later, later]));
-    settle().await;
+    publish_reports(engine, &idle(&[later, later]));
     assert_eq!(held(engine), (vec![0.0], 0), "the sum at zero");
     assert_eq!(
         stood(engine),
@@ -1722,7 +1716,6 @@ async fn each_workers_load_stands_at_zero_behind_passes_a_ticket_a_refusal_and_t
         "each worker's load at zero, and no turn out"
     );
     drop((first, again, turned));
-    task.abort();
 }
 
 /// A form that asks its step again reads the first answer: the step is

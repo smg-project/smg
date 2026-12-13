@@ -225,14 +225,25 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
         output_window,
         decoding,
         realtime,
+        cache_salt,
+        extra_key,
+        prefill_vision,
+        references_unless_stripped,
+        media_hints,
+        media_detail,
     } = *stated;
-    let references = match proto::demands::References::try_from(references) {
-        Ok(proto::demands::References::None) => References::None,
-        Ok(proto::demands::References::Any) => References::Any,
-        Ok(proto::demands::References::Caller) => References::Caller,
-        Ok(proto::demands::References::Worker) => References::Worker,
-        Err(_) => return Err(Refusal::OutOfRange("demands.references")),
+    let read = |value: i32, path| match proto::demands::References::try_from(value) {
+        Ok(proto::demands::References::None) => Ok(References::None),
+        Ok(proto::demands::References::Any) => Ok(References::Any),
+        Ok(proto::demands::References::Caller) => Ok(References::Caller),
+        Ok(proto::demands::References::Worker) => Ok(References::Worker),
+        Err(_) => Err(Refusal::OutOfRange(path)),
     };
+    let references = read(references, "demands.references")?;
+    let references_unless_stripped = read(
+        references_unless_stripped,
+        "demands.references_unless_stripped",
+    )?;
     let Ok(decoding) = u8::try_from(decoding) else {
         return Err(Refusal::OutOfRange("demands.decoding"));
     };
@@ -244,5 +255,11 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
         output_window,
         decoding,
         realtime,
+        cache_salt,
+        extra_key,
+        prefill_vision,
+        references_unless_stripped,
+        media_hints,
+        media_detail,
     })
 }

@@ -1261,6 +1261,7 @@ impl InProcess {
         Loaded {
             object: self,
             document,
+            reserved: None,
         }
     }
 }
