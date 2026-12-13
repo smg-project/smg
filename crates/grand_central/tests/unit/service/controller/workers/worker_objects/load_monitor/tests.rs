@@ -1329,6 +1329,86 @@ async fn a_veto_pushed_ahead_of_a_policy_rebuild_ends_with_the_thresholds_that_r
     assert!(replica.stopped().await);
 }
 
+/// A leader whose monitor misses a short spell as a standby keeps its
+/// object's veto through no stop. Another leader cleared the row in that
+/// spell, so the new term drops the object's veto with it.
+#[tokio::test(start_paused = true)]
+async fn a_returning_leader_drops_a_veto_its_row_no_longer_holds() {
+    let mut replica = Replica::new();
+    replica.store.set_term(2);
+    replica.register(facts(A));
+    replica.role.send_replace(Some(2));
+    replica.poll_queue(Some(9)).await;
+    assert!(replica.overloaded(A));
+    let holder = replica.workers.holder();
+    let row = holder.read_row_under(A).expect("the worker");
+    assert!(row.overloaded);
+
+    // Both changes land before the monitor reads the role again.
+    replica.role.send_replace(None);
+    let none = || Arc::from(Vec::<String>::new());
+    let word = LeadWord::FREE;
+    assert!(replica
+        .store
+        .overload_told(row.id, row.revision, None, word, none));
+    assert!(
+        replica.overloaded(A),
+        "a followed row leaves the object alone"
+    );
+    replica.store.set_term(4);
+    replica.role.send_replace(Some(4));
+    assert!(
+        comes(|| !replica.overloaded(A)).await,
+        "the ended term's veto"
+    );
+    assert!(!holder.checkpoint(&replica.store).rows[0].overloaded);
+    assert!(replica.stopped().await);
+}
+
+/// A report can reach the object a threshold change built before the
+/// change settles its row. Its veto is judged under the new thresholds,
+/// so the settle keeps it on the object and the row.
+#[tokio::test(start_paused = true)]
+async fn a_veto_the_rebuilt_object_took_before_its_settle_stands() {
+    let mut replica = Replica::stating(OverloadThresholds {
+        waiting_requests: Some(4),
+        token_usage: None,
+    });
+    let mut worker = facts(A);
+    worker.overload.kv_usage_permille = Some(900);
+    replica.register(worker);
+    replica.role.send_replace(Some(1));
+    replica.poll_queue(Some(0)).await;
+    let holder = replica.workers.holder();
+    let row = holder.read_row_under(A).expect("the worker");
+    assert!(!row.overloaded);
+    let registry = replica.workers.objects().registry();
+    let before = registry.get_by_url(A).expect("the object");
+    // The settle asks its lead first under the new object's lock: the
+    // report lands there, as one between the lay and the settle would.
+    let reported = std::cell::Cell::new(false);
+    let leads = || {
+        if !reported.replace(true) {
+            let object = registry.get_by_url(A).expect("the new object");
+            assert!(!Arc::ptr_eq(&object, &before), "laid anew");
+            let none = || Arc::from(Vec::<String>::new());
+            let word = LeadWord::FREE;
+            assert!(replica
+                .store
+                .overload_told(row.id, row.revision, Some(true), word, none));
+            assert!(registry.set_worker_overloaded(&object, true));
+        }
+        true
+    };
+    assert_eq!(
+        holder.state_overload_switch(&replica.store, false, &leads),
+        1
+    );
+    assert!(replica.overloaded(A));
+    assert!(holder.checkpoint(&replica.store).rows[0].overloaded);
+    assert!(replica.stopped().await);
+}
+
 /// Lets the replica's tasks run until `holds`, a millisecond of the
 /// paused clock at a time and well inside one poll interval: whether it
 /// came to hold.

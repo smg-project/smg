@@ -181,10 +181,41 @@ impl<G: Generation> Objects<G> {
             term,
             leads: &|| term.is_some() && leader.term() == term,
         };
-        let vetoed = store.told().overloads().filter(|&(_, veto)| veto);
-        for object in vetoed.filter_map(|(id, _)| self.object_of(id)) {
-            self.judge_overload(store, word, &object, None);
+        for (id, veto) in store.told().overloads() {
+            let Some(object) = self.object_of(id) else {
+                continue;
+            };
+            if veto {
+                self.judge_overload(store, word, &object, None);
+            } else {
+                self.drop_unpublished_veto(store, &object);
+            }
         }
+    }
+
+    /// A leader raises a veto on its row before its object, so a veto the
+    /// object holds and its row does not is an ended term's: a returning
+    /// leader whose stop never ran, behind another leader that cleared the
+    /// row. Read under the object's lock, as a report writes both.
+    #[cfg(feature = "controller")]
+    fn drop_unpublished_veto(&self, store: &MemoryStore, object: &Arc<dyn Worker>) {
+        let Some(id) = self.registry.get_id_by_url(object.url()) else {
+            return;
+        };
+        let drop = |current: &Arc<dyn Worker>| {
+            if Arc::ptr_eq(current, object) && current.is_overloaded() {
+                let published = self
+                    .standing_of(&id, current)
+                    .and_then(|at| store.told_health(at.row, at.revision))
+                    .is_some_and(|(_, veto)| veto);
+                if !published {
+                    self.registry.set_worker_overloaded(current, false);
+                }
+            }
+            ((), None)
+        };
+        self.registry
+            .apply_if_revision(&id, object.revision(), drop);
     }
 
     /// Tell `store` the status that stands on the object under `id`, where
@@ -399,8 +430,11 @@ impl<G: Generation> Objects<G> {
                 let models = || served(object.as_ref());
                 #[cfg(feature = "controller")]
                 if let (Write::Rebuilt(changed), Some(_)) = (write, self.overload_defaults) {
-                    // No veto outlives the thresholds that raised it.
-                    if changed {
+                    // No veto outlives the thresholds that raised it. The
+                    // object was built clear under its new thresholds, and
+                    // a report can land between its lay and this write: a
+                    // veto it holds is that report's, so it stands.
+                    if changed && !object.is_overloaded() {
                         self.publish_overload(store, standing, object, word, None);
                     } else {
                         self.write_overload(store, standing, object, word, None);
