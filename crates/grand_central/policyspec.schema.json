@@ -1609,7 +1609,7 @@
       ]
     },
     "Admission": {
-      "description": "A binding can name an admission with load limits, rate limits or both. Load limits\nrequire a scheduler. The host keeps one queue cap per admission, with separate orders\nand worker counts for each model. Unused admissions are checked only for their shape.",
+      "description": "A binding can name an admission with load limits, rate limits or both.\nOnly load limits with a `sent.` metric require a scheduler. Each model has\nits own order and worker counts. The queues share one cap per admission.",
       "type": "object",
       "properties": {
         "share": {
@@ -1639,12 +1639,12 @@
           "maxItems": 4
         },
         "load_limits": {
-          "description": "The load limits of the hold, by the role whose workers each list\nmeasures: `single`, `prefill`, `decode` or `encode`. A role that is\nwritten lists one load limit or more, and the roles list 4 together\nat the most: the reader counts them over the roles, where the schema\nbounds each role's list alone. An admission with a load limit states\na `scheduler`. One with none holds no request, and states a rate\nlimit where a binding names it.",
+          "description": "List up to six limits across `single`, `prefill`, `decode` and `encode`.\nEach role listed has at least one limit. The schema bounds each list\nseparately. A worker is overloaded if any limit of its role closes.\nA missing or stale required measurement closes that limit. Limits\nthat read only reports or signals steer placement without holding a request.",
           "type": "object",
           "additionalProperties": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 4,
+            "maxItems": 6,
             "items": {
               "$ref": "#/$defs/AdmissionLoadLimit"
             }
@@ -1659,7 +1659,7 @@
           }
         },
         "scheduler": {
-          "description": "The scheduler of the hold: written where the admission has a load\nlimit, and only there.",
+          "description": "Required exactly when a load limit names a `sent.` metric.",
           "anyOf": [
             {
               "$ref": "#/$defs/AdmissionScheduler"
@@ -1915,7 +1915,7 @@
       ]
     },
     "AdmissionScheduler": {
-      "description": "The scheduler of an admission's hold: whether it holds, the range of a\nrefusal's retry hint, the cap over all its queues, and the queues. An\nadmission states one where it has a load limit, and only there. A\nrequest whose band no queue takes never waits.",
+      "description": "A scheduler sets the queues, their combined size and the retry hint.\nOnly a limit that counts sends can hold a request. A request outside\nthe queues' priority bands never waits.",
       "type": "object",
       "properties": {
         "mode": {
@@ -2056,7 +2056,7 @@
       "additionalProperties": false
     },
     "QueueOrder": {
-      "description": "Higher queues go first unless a ticket has starved. Within a queue, `first-fit`\nand `best-fit` require a ticket to fit one worker in each required role.\nThat worker must have room under all the role's load limits.",
+      "description": "Higher queues go first unless a ticket has starved. Within a queue, `first-fit`\nand `best-fit` require a ticket to fit one worker in each required role.\nThat worker must have room under each limit that counts sends.",
       "oneOf": [
         {
           "description": "The earliest ticket goes, and no ticket passes it.",

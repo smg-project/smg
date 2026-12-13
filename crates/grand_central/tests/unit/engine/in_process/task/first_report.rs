@@ -19,7 +19,7 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
         decision::Decision,
-        in_process::{admitted, lists::PublishedList, InProcess, Loaded},
+        in_process::{lists::PublishedList, InProcess, Loaded},
         view::RequestFacts,
     },
     load::{load_report::tests::ranked_load, SignalCells},
@@ -120,7 +120,7 @@ fn join(own: Loaded<'_, '_>, list: &PublishedList, loads: Option<&Arc<LoadSnapsh
         ..RequestFacts::default()
     };
     let now = Instant::now().into_std();
-    assert!(admitted::held_by(own, &facts, &[members], loads, now).is_some());
+    assert!(own.holding_limits(&facts, &[members], loads, now).is_some());
 }
 
 fn capacity(engine: &InProcess) -> Vec<(u32, f64)> {

@@ -1,7 +1,7 @@
-//! Load limits apply to individual workers. A pool has room for a band while
-//! more workers have room at its level than there are turns outstanding.
-//! A worker must be counted and below every applicable limit. Each limit
-//! has its own reopen mark. The use ratio sums workers only at scrape time.
+//! Each worker has a crossing and a reopen mark per limit and priority level.
+//! Placement reads all limits. The queue counts only limits that read sends.
+//! A pool has room while more workers have room than there are turns out.
+//! The use ratio sums workers only at scrape time.
 //!
 //! A report, a change of membership or an upkeep pass restates a worker.
 //! Between passes, picks add to the worker's tally. A dispatch transfers
@@ -237,6 +237,7 @@ mod worker;
 
 pub(crate) use bands::{BandEntries, BandTerms, Hold};
 pub(crate) use booked::{FirstPass, DECODES, ENCODERS, FIRST};
+pub(crate) use worker::Verdicts;
 
 /// The bit of a model's latch that says no worker of some pool has room
 /// ([`LoadLimits::closed`]): for a band of the highest level, which reads
@@ -301,12 +302,12 @@ const fn uncounted_bit(rule: usize) -> u64 {
     1 << (put_out::RULES * BandEntries::LEVELS + rule)
 }
 
-/// [`uncounted_bit`] of every load limit.
-const UNCOUNTED: u64 = ((1 << put_out::RULES) - 1) << (put_out::RULES * BandEntries::LEVELS);
+/// Health excludes a worker from counts without changing its load verdict.
+const NOT_READY: u64 = uncounted_bit(put_out::RULES);
+const UNCOUNTED: u64 =
+    NOT_READY | (((1 << put_out::RULES) - 1) << (put_out::RULES * BandEntries::LEVELS));
 
-// A member's word holds a bit for each load limit and level, and one more
-// for each load limit.
-const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) <= 64);
+const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) < 64);
 
 /// Whether a worker whose word is `word` has room for the bands of
 /// `level`: every load limit of its pool counts it, and none reads it
@@ -938,13 +939,12 @@ pub(crate) struct LoadLimits {
     rules: Arc<[LoadLimitRule]>,
     /// What the load limits keep of each pool's workers ([`PoolRoom`]).
     pools: [PoolRoom; POOLS],
-    /// The pools that a load limit reads, a bit a pool: a request is
-    /// judged over these, and its turn counts on those of them that its
-    /// road holds ([`LoadLimits::book`]).
-    ruled: u8,
-    /// Whether a part weighs on a worker ([`LoadLimits::prices_sends`]):
-    /// said once, where the load limits are made.
-    prices: bool,
+    /// One bit per pool. Only limits with sends can hold a queue.
+    filtered_pools: u8,
+    local_pools: u8,
+    queue_pools: u8,
+    /// Crossing and uncounted bits of the limits that count sends.
+    queue_rules: u64,
     /// The workers that each load limit counts, one place a rule: the log
     /// and the series read them, and no request does.
     counted: Box<[AtomicU32]>,
@@ -1000,10 +1000,9 @@ impl LoadLimits {
 
     /// The load limits of `rules` over pools that hold nobody yet: every
     /// level stands closed until a worker is counted. A load limit of the
-    /// encoders closes none, from the load limits' first pass on
-    /// ([`Self::encoders_absent`]). `of` is the model they are made for,
-    /// and the value that will hold them: the list of the requests an
-    /// arrival may put out keeps both, where the entries state that right.
+    /// encoders closes none: it counts no sends. `of` is the model they are
+    /// made for, and the value that will hold them: the list of the requests
+    /// an arrival may put out keeps both, where the entries state that right.
     fn new(
         name: &str,
         bands: (i32, i32),
@@ -1017,25 +1016,35 @@ impl LoadLimits {
         // The latch's own word of the entries, which no pass takes down.
         let banded = if hold.entries.banded() { BANDED } else { 0 };
         let waiting = if hold.follows() { BEFORE_COUNT } else { 0 };
-        let ruled = rules.iter().fold(0, |ruled, rule| ruled | 1 << rule.pool);
-        let left = rules.iter().find_map(|rule| rule.left.as_ref());
-        let floor = left.map_or(0, |count| count.floor());
         let mut pools: [PoolRoom; POOLS] = Default::default();
-        if hold.entries.sizes_tickets() {
-            for rule in rules.iter().filter(|rule| rule.reads_sends()) {
-                if let Some(room) = pools.get_mut(rule.pool) {
-                    room.sizing.get_or_insert_with(Box::default);
-                }
+        let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
+        for (at, rule) in rules.iter().enumerate() {
+            let pool = 1 << rule.pool;
+            filtered_pools |= pool;
+            if !rule.reads_sends() {
+                continue;
+            }
+            if !rule.reads_report() {
+                local_pools |= pool;
+            }
+            queue_pools |= pool;
+            queue_rules |= NOT_READY | uncounted_bit(at) | (every * over_bit(at, 0));
+            if hold.entries.sizes_tickets() {
+                pools[rule.pool].sizing.get_or_insert_with(Box::default);
             }
         }
+        let left = rules.iter().find_map(|rule| rule.left.as_ref());
+        let floor = left.map_or(0, |count| count.floor());
         Self {
             latch: AtomicU64::new(every | banded | waiting),
             first: first.clone(),
             bands,
             rules: Arc::clone(rules),
             pools,
-            ruled,
-            prices: rules.iter().any(LoadLimitRule::reads_sends) || floor != 0,
+            filtered_pools,
+            local_pools,
+            queue_pools,
+            queue_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
             members: Default::default(),
@@ -1078,15 +1087,25 @@ impl LoadLimits {
 
     /// Whether a load limit reads the encoders' pool ([`Self::ENCODERS`]).
     pub(crate) fn reads_encoders(&self) -> bool {
-        self.rules.iter().any(|rule| rule.pool == Self::ENCODERS)
+        self.filtered_pools & (1 << Self::ENCODERS) != 0
     }
 
-    /// Whether a load limit of these counts a worker by its report alone
-    /// ([`LoadLimitRule::reads_report`]). A host that hears no load report
-    /// counts no worker on such a load limit, whose pool has nobody with
-    /// room there for as long as its spec stands.
-    pub(crate) fn reads_reports(&self) -> bool {
-        self.rules.iter().any(LoadLimitRule::reads_report)
+    /// Whether every limit that counts sends also reads a report: no pool
+    /// holds a ticket by the host's own counts alone.
+    pub(crate) fn needs_reports_to_hold(&self) -> bool {
+        self.local_pools == 0
+    }
+
+    /// The pools whose queue this host checks: under a controller, only
+    /// those it counts without a report ([`Self::hears_no_report`]). Where
+    /// it counts none, every pool stands closed: the host holds no request
+    /// that states no ticket ([`Self::needs_reports_to_hold`]).
+    fn enforced_queue_pools(&self) -> u8 {
+        if self.hears_no_report() && !self.needs_reports_to_hold() {
+            self.local_pools
+        } else {
+            self.queue_pools
+        }
     }
 
     /// Whether the host of these load limits hears no load report
@@ -1131,13 +1150,8 @@ impl LoadLimits {
 
     /// Whether the encoders' pool holds no list with a worker: none of
     /// its lists was asked yet, none stands, or the one that stands holds
-    /// no worker. A load limit of the encoders closes nothing then. No pass
-    /// closes the latch by it ([`Self::latched`]), no turn reads it
-    /// ([`Self::book`], [`Self::candidate`]), and no ticket takes its turn by
-    /// it ([`Self::unstaffed`], [`Self::unlisted`]). A host lends the
-    /// encoders' list with a request that states an item. So until one
-    /// comes, and between two lists, a request of the held bands is
-    /// judged by its pair's load limits alone.
+    /// no worker. The series and the edge log read it. No queue reads the
+    /// encoders' pool: a load limit of the encoders counts no sends.
     ///
     /// The state is the pool's count of members alone
     /// ([`Self::members`]): zero, a list's count under the bit that says
@@ -1173,13 +1187,10 @@ impl LoadLimits {
     /// The levels for whose bands no worker has room now, one bit a level
     /// ([`crossed_for`]): in some pool that a load limit reads, the
     /// workers with room for the level are no more than the turns out.
-    /// The encoders' pool closes nothing while it holds no list with a
-    /// worker ([`Self::encoders_absent`]).
     fn closed(&self) -> u64 {
         let mut closed = 0;
         for (pool, room) in self.pools.iter().enumerate() {
-            let read = self.ruled & (1 << pool) != 0;
-            if read && !(pool == Self::ENCODERS && self.encoders_absent()) {
+            if self.enforced_queue_pools() & (1 << pool) != 0 {
                 closed |= self.closed_by(room);
             }
         }
@@ -1193,9 +1204,8 @@ impl LoadLimits {
     pub(super) fn lacking(&self, level: usize) -> u8 {
         let mut lacking = 0;
         for (pool, room) in self.pools.iter().enumerate() {
-            let read = self.ruled & (1 << pool) != 0;
-            let absent = pool == Self::ENCODERS && self.encoders_absent();
-            if read && !absent && self.closed_by(room) & crossed_for(level) != 0 {
+            let read = self.enforced_queue_pools() & (1 << pool) != 0;
+            if read && self.closed_by(room) & crossed_for(level) != 0 {
                 lacking |= 1 << pool;
             }
         }
@@ -1413,6 +1423,7 @@ struct Held {
     /// That report's named values, one row of them, where a load limit of the
     /// document names a signal: empty until a report is read.
     cells: SignalCells,
+    valid_through: u64,
     of: Vec<Member>,
 }
 
@@ -1427,10 +1438,20 @@ impl Held {
             publication: 0,
             samples: Vec::new(),
             cells: SignalCells::default(),
+            valid_through: u64::MAX,
             of: Vec::new(),
         }
     }
 
+    fn forget_report(&mut self) {
+        self.report = None;
+        self.cells = SignalCells::default();
+        self.valid_through = 0;
+    }
+
+    /// Reads each new report of this worker and its named values as a
+    /// decision does. A publication that holds none changes nothing: the
+    /// report kept ages out by its sample.
     fn read(
         &mut self,
         given: Option<&LoadSnapshot>,
@@ -1503,30 +1524,29 @@ impl Held {
             load.on.less(load.sent.take());
             #[cfg(test)]
             tests::look::run_the_look_step();
-            let mut is = 0;
+            let mut is = if ready { 0 } else { NOT_READY };
             let mut near = (i64::MAX, i64::MAX, i64::MAX);
             let rules = load_limits.readings(load);
             for (at, ((rule, stated), part)) in rules.zip(&mut member.parts).enumerate() {
                 if rule.pool != pool {
                     continue;
                 }
-                let part_now = || {
-                    rule.part(
-                        id,
-                        ranks,
-                        (worker, report.as_ref()),
-                        cells,
-                        (now_micros, max_age_micros),
-                        stated.before_end.as_deref(),
-                    )
-                };
-                *part = ready.then(part_now).flatten();
+                *part = rule.part(
+                    id,
+                    ranks,
+                    (worker, report.as_ref()),
+                    cells,
+                    (now_micros, max_age_micros),
+                    stated.before_end.as_deref(),
+                );
                 let Some((used, cap, sends)) = *part else {
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
-                    is |= uncounted_bit(at);
+                    if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
+                        is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
+                    }
                     continue;
                 };
-                if rule.unbound(cap) && member.warned & (1 << at) == 0 {
+                if ready && rule.unbound(cap) && member.warned & (1 << at) == 0 {
                     member.warned |= 1 << at;
                     worker::warn_of_no_window(load_limits.name(), rule, worker.url());
                 }
@@ -1565,6 +1585,9 @@ impl Held {
                     }
                 }
             }
+            if !ready {
+                member.parts.fill(None);
+            }
             since.restated(was, is);
             load.restating.fetch_add(1, SeqCst);
             if load.rejudge.swap(false, SeqCst) {
@@ -1583,13 +1606,14 @@ impl Held {
         object(&self.worker)
     }
 
-    /// A replacement inherits pool membership alone.
-    fn stand_as(&mut self, worker: &Arc<dyn Worker>) {
-        let of = std::mem::take(&mut self.of);
-        *self = Self {
-            of,
-            ..Self::of(worker)
-        };
+    /// Takes the object `worker` in the place of the one held, in the same
+    /// pools: its report is read anew.
+    fn stand_as(&mut self, worker: &Arc<dyn Worker>, key: Key) {
+        let old = std::mem::replace(self, Self::of(worker));
+        for member in old.of {
+            member.since.gone();
+            self.join(&member.load_limits, member.pool, key);
+        }
     }
 
     /// Joins `pool` of `load_limits` where the worker stands in it not
@@ -1720,6 +1744,8 @@ struct Kept {
 enum Update<'a> {
     Join(Option<&'a LoadSnapshot>),
     Publication,
+    /// A report or a named value aged out: restate those workers alone.
+    Refresh,
     Sweep,
 }
 
@@ -1785,6 +1811,7 @@ pub(crate) struct Admitted {
     trues: bool,
     /// The age past which a report is stale (`view.max_report_age_ms`).
     max_age_micros: u64,
+    valid_through: AtomicU64,
     senders: ArcSwap<Senders>,
     kept: Mutex<Kept>,
     /// What stands until a request's lease ends it, by the key of each
@@ -1868,6 +1895,7 @@ impl Admitted {
             limited_of_binding: vec![None; bindings],
             trues: false,
             max_age_micros,
+            valid_through: AtomicU64::new(u64::MAX),
             senders: ArcSwap::default(),
             kept: Mutex::default(),
             bookings: booked::Bookings::default(),
@@ -2068,8 +2096,7 @@ impl Admitted {
         self.of_binding(at).is_some() || !self.limits_of(at).is_empty()
     }
 
-    /// Whether an admission states a load limit: the load limits read each
-    /// send.
+    /// Whether any binding names an admission with load limits.
     pub(crate) fn has_load_limits(&self) -> bool {
         !self.admissions.is_empty()
     }
@@ -2240,15 +2267,13 @@ impl Admitted {
     /// tokens, which charges that size. A load limit that reads the tokens left
     /// to prefill counts sends and prices them by their tokens.
     pub(crate) fn needs(&self) -> (bool, bool) {
-        let rules = || {
-            self.admissions
-                .iter()
-                .flat_map(|admission| admission.rules.iter())
-        };
-        let loads = rules().any(|rule| rule.loads || rule.sent.is_some() || rule.left.is_some());
+        let mut rules = self.admissions.iter().flat_map(|a| a.rules.iter());
+        let sizes = rules.any(|rule| rule.terms.sizes_sends() || rule.left.is_some());
         let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
-        let sizes = rules().any(|rule| rule.terms.sizes_sends() || rule.left.is_some());
-        (loads, sizes || limits.any(Limit::counts_tokens))
+        (
+            self.has_load_limits(),
+            sizes || limits.any(Limit::counts_tokens),
+        )
     }
 
     /// The longest wait of `admission` (a queue's `timeout_ms`), where it holds
@@ -2299,10 +2324,17 @@ impl Admitted {
     /// told, and those made later bear the word ([`Self::load_limits`]). A
     /// second call changes nothing.
     pub(crate) fn hear_no_report(&self) {
-        self.hears_no_report.store(true, Relaxed);
-        for known in &self.kept.lock().known {
+        let mut kept = self.kept.lock();
+        if self.hears_no_report.swap(true, Relaxed) {
+            return;
+        }
+        for known in &kept.known {
             known.load_limits.hear_no_report();
         }
+        for held in kept.workers.values_mut() {
+            held.forget_report();
+        }
+        self.valid_through.store(0, Release);
     }
 
     /// The load limits of `admission` for `model`, made at the model's first
@@ -2395,9 +2427,12 @@ impl Admitted {
         for ((_, key), worker) in members {
             let held = held.entry(key).or_insert_with(|| Held::of(worker));
             if !held.holds(worker) {
-                // A replacement starts with no report. The last list asked wins
-                // until a whole pass removes lists that no longer stand.
-                held.stand_as(worker);
+                // The address registered again: the list asked last holds
+                // the object that stands, and its report is read anew. A
+                // list asked behind its successor holds it only while it
+                // stands: a whole pass gives the entry of a list that fell
+                // the object a standing list names.
+                held.stand_as(worker, key);
             }
             held.join(load_limits, pool, key);
         }
@@ -2409,6 +2444,7 @@ impl Admitted {
         self.restated(&mut kept, Update::Join(loads), clock, now);
     }
 
+    /// A publication updates workers with a new sample or a measurement that expired.
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {
         let mut kept = self.kept.lock();
         kept.latest = self.has_load_limits().then(|| Arc::clone(loads));
@@ -2563,6 +2599,7 @@ impl Admitted {
         let (whole, given, published) = match update {
             Update::Join(loads) => (true, loads, latest.as_deref()),
             Update::Publication => (false, None, latest.as_deref()),
+            Update::Refresh => (false, None, None),
             Update::Sweep => (true, None, None),
         };
         if whole {
@@ -2615,7 +2652,7 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        held.stand_as(stands);
+                        held.stand_as(stands, *key);
                     }
                 }
                 // A member that leaves is counted by no load limit from
@@ -2641,13 +2678,25 @@ impl Admitted {
             // misses reads the table that names the member.
             self.senders.store(Arc::new(senders));
         }
+        let (given, published) = if self.hears_no_report.load(Relaxed) {
+            (None, None)
+        } else {
+            (given, published)
+        };
+        let mut through = u64::MAX;
         for (key, held) in workers.iter_mut() {
-            let changed = held.read(given, published, clock, &self.columns);
-            if changed || whole {
-                held.restate(*key, now_micros, self.max_age_micros);
-            }
+            let new = held.read(given, published, clock, &self.columns);
+            let until = held.refresh_until(
+                *key,
+                now_micros,
+                self.max_age_micros,
+                &self.columns,
+                new || whole,
+            );
+            through = through.min(until);
         }
         self.latched(known);
+        self.valid_through.store(through, Release);
     }
 
     /// Where every restate ends: each load limits' latch is set by the
@@ -3055,6 +3104,9 @@ impl Admitted {
                 if held || cells != [0; ENDS] {
                     *told = Some((band, cells));
                 }
+            }
+            if ended.iter().all(Option::is_none) {
+                continue;
             }
             each(TicketCounts {
                 admission: &admission.name,

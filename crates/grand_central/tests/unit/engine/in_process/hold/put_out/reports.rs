@@ -1,5 +1,4 @@
-//! A request put out under a load limit that reads a report: its room goes on at the
-//! report that states its end, and a gate that reads a report stays shut until then.
+//! A mixed limit can preempt a request. Reports alone cannot.
 
 use super::*;
 
@@ -113,7 +112,7 @@ fn gates_close(rows: &[(f64, f64, u8, i32, i32)]) {
                 { "limit": 8, "metrics": [{ "name": "sent.requests" }] },
                 {
                     "limit": limit,
-                    "metrics": [{ "name": "load.queued", "multiplier": multiplier }],
+                    "metrics": [{ "name": "load.queued", "multiplier": multiplier }, { "name": "sent.requests" }],
                     "headroom_percent": headroom,
                 },
             ],
@@ -123,9 +122,7 @@ fn gates_close(rows: &[(f64, f64, u8, i32, i32)]) {
         let engine = hosted(&document);
         let list = pool(1);
         let members = PublishedList::new(Arc::clone(&list));
-        let report = |waiting: i32| {
-            thread::sleep(Duration::from_millis(2));
-            let sampled = Instant::now();
+        let report = |waiting: i32, sampled| {
             let stated = list.iter().map(|worker| {
                 let mut load = one_rank_load_reqs_only(waiting, 0.0, 0.0);
                 load.sampled_at = Some(sampled);
@@ -133,16 +130,16 @@ fn gates_close(rows: &[(f64, f64, u8, i32, i32)]) {
             });
             let loads = LoadSnapshot::from_loads_for_test(stated.collect());
             engine.admitted_loads(&loads, sampled);
-            thread::sleep(Duration::from_millis(2));
         };
         let place = |priority: i32| {
             let request = request(priority, 0, None, WorkerLists::Single(members.lent()));
             engine.place(&request)
         };
         drop(place(0).expect("a placement"));
-        report(open);
+        let start = Instant::now();
+        report(open, start);
         drop(place(-100).expect("the gate is open"));
-        report(full);
+        report(full, start + Duration::from_millis(1));
         let arrival = place(-100).map(|_| ());
         assert!(
             matches!(arrival, Err(Unplaced::Held(_))),
@@ -152,80 +149,26 @@ fn gates_close(rows: &[(f64, f64, u8, i32, i32)]) {
 }
 
 #[test]
-fn a_gate_that_reads_a_report_stays_shut_to_the_ticket_until_its_next_report() {
+fn a_report_only_limit_never_puts_a_request_out() {
     let load_limits = json!({
-        "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }, { "limit": 1, "metrics": [{ "name": "load.queued" }] }],
+        "single": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 1, "metrics": [{ "name": "load.queued" }] },
+        ],
     });
     let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
     document.view.max_report_age_ms = Some(15_000);
     let engine = hosted(&document);
-    let list = pool(2);
-    let members = PublishedList::new(Arc::clone(&list));
-    let report = |queues: [i32; 2]| {
-        thread::sleep(Duration::from_millis(2));
-        let sampled = Instant::now();
-        let stated = list.iter().zip(queues).map(|(worker, waiting)| {
-            let mut load = one_rank_load_reqs_only(waiting, 0.0, 0.0);
-            load.sampled_at = Some(sampled);
-            (worker.url().to_owned(), load)
-        });
-        let loads = LoadSnapshot::from_loads_for_test(stated.collect());
-        engine.admitted_loads(&loads, sampled);
-        thread::sleep(Duration::from_millis(2));
-    };
-    let place = |priority: i32, ticket: Option<Ticket>| {
-        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
-        engine.preemptible(|| engine.place(&request))
-    };
-    // An unheld request registers both workers before the first report.
-    drop(place(0, None).0.expect("a placement"));
-    report([0, 0]);
-    let (first, first_wait) = place(-100, None);
-    let (second, second_wait) = place(-100, None);
-    let (mut first, mut second) = (first.expect("room"), second.expect("room"));
-    first.sent(Side::Single);
-    second.sent(Side::Single);
-    assert_eq!(held(engine), (vec![2.0, 0.0], 0), "two sends, no queue");
-
-    // Each worker's next report states its send and one request in its
-    // queue: the engine's own count lets the sends go, and the gate is full.
-    report([1, 1]);
-    assert_eq!(held(engine).0, [0.0, 2.0], "the gate is full");
-    let (arrival, _) = place(-5, None);
-    let Err(Unplaced::Held(ticket)) = arrival.map(|_| ()) else {
-        panic!("the gate is full: the arrival takes a ticket");
-    };
-    let second_wait = second_wait.expect("listed");
-    assert!(
-        put_out(&second_wait).is_some(),
-        "the request placed last is put out"
-    );
-
-    // Its host ends its call to the worker, and ends the placement. No
-    // report came: the gate stands full, and no booking passes it.
-    let left = second.worker.url().to_owned();
-    drop(second);
-    let (waits, _) = place(-5, Some(ticket));
-    let Err(Unplaced::Held(ticket)) = waits.map(|_| ()) else {
-        panic!("the gate is full still: the ticket's ask is held");
-    };
-    assert_eq!(held(engine), (vec![0.0, 2.0], 0), "none passed the gate");
-    // The ticket asked again, and an arrival of its band comes behind it:
-    // neither puts the request placed first out.
-    let first_wait = first_wait.expect("listed");
-    let (behind, _) = place(-5, None);
-    let Err(Unplaced::Held(_)) = behind.map(|_| ()) else {
-        panic!("the gate is full: the arrival behind takes a ticket");
-    };
-    assert!(
-        put_out(&first_wait).is_none(),
-        "one request is put out for one that waits"
-    );
-
-    report(std::array::from_fn(|at| i32::from(list[at].url() != left)));
-    let (placed, _) = place(-5, Some(ticket));
-    let placed = placed.expect("the gate opened: the ticket's turn came");
-    drop((first, first_wait, second_wait, placed));
+    let members = PublishedList::new(pool(2));
+    let listed = two_listed(engine, &members);
+    engine.reported(&stating_queued([1, 1]), Instant::now());
+    assert_eq!(held(engine).0, [2.0, 2.0]);
+    let arrival = request(-5, 0, None, WorkerLists::Single(members.lent()));
+    let placed = engine.place(&arrival).expect("no ticket for a report");
+    for (_, wait) in &listed {
+        assert!(put_out(wait).is_none());
+    }
+    drop((placed, listed));
 }
 
 #[test]

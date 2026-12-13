@@ -1656,7 +1656,7 @@ impl InProcess {
             return Err(declined(ENCODE_ITEMS));
         }
         let document = self.in_force();
-        placed_under(self.under(&document), request)
+        placed_under(self.under(&document).for_request(request), request)
     }
 
     /// Waits for `ticket`'s turn. It ends at the turn, at the ticket's

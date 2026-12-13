@@ -40,6 +40,7 @@ use crate::{
         view::{Constraints, Identity, RequestFacts, WorkerId},
         PlaceRequest,
     },
+    load::SignalCells,
     store::GatewayId,
     tracking::{
         lease::{Outcome, Side, TransportClass},
@@ -99,6 +100,14 @@ pub(in crate::engine::in_process) fn monitor(
     let mut channel = channel.expect("the feed's channel");
     channel.mark_unchanged();
     (feed, channel)
+}
+
+pub(in crate::engine::in_process) fn publish_reports(
+    engine: &InProcess,
+    reports: &HashMap<String, WorkerLoadResponse>,
+) {
+    let (_feed, mut channel) = monitor(reports);
+    engine.keep_loads(&mut None, &mut SignalCells::default(), Some(&mut channel));
 }
 
 /// A request stated ahead over one list, with the snapshot its host gives

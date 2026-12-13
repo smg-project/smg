@@ -93,9 +93,8 @@ const BY_TENANT_WITH_NO_TENANT: &str = "a rate limit by tenant, under a host tha
 /// order by tenant would find every ticket in the one line there.
 const TENANT_FAIR_WITH_NO_TENANT: &str = "an order by tenant, under a host that states no tenant";
 
-/// What an admission with a load limit is held to: it states a scheduler.
 const NO_SCHEDULER: &str =
-    "a scheduler with one queue or more: an admission with a load limit states one";
+    "a scheduler with one queue or more: an admission with a `sent.` metric states one";
 
 /// What a scheduler is held to in an admission with no load limit: such an
 /// admission holds no request.
@@ -392,12 +391,6 @@ fn named_by_sided_plans_alone(spec: &PolicySpec, name: &str) -> bool {
     plans.next().is_some_and(sided) && plans.all(sided)
 }
 
-/// One admission's fields. A word that left the layout is refused first
-/// ([`check_old_words`]). A load limit and a scheduler come together: an
-/// admission with a load limit states a scheduler, whose words are held to
-/// their ranges, and one with none is refused a scheduler. An admission
-/// that a binding names (`named`) states a load limit, a rate limit or
-/// both.
 fn check_admission(
     admission: &Admission,
     spec: &PolicySpec,
@@ -420,7 +413,7 @@ fn check_admission(
     let load_limits: usize = admission.load_limits.values().map(Vec::len).sum();
     if load_limits > MAX_ADMISSION_LOAD_LIMITS {
         let written = format!("{load_limits} load limits");
-        let reason = "at most 4 load limits over all roles";
+        let reason = "at most 6 load limits over all roles";
         return Err(at.bad("load_limits", written, reason));
     }
     if load_limits != 0 {
@@ -524,9 +517,6 @@ fn check_limits(limits: &[AdmissionRateLimit], at: &At) -> Result<(), SpecError>
     check_one_block_an_amount(limits, at)
 }
 
-/// The words of the hold in an admission with a load limit: its load
-/// limits, of which one counts the engine's own sends, then its scheduler:
-/// the retry range, the cap and the queues.
 fn check_hold(
     admission: &Admission,
     spec: &PolicySpec,
@@ -539,19 +529,20 @@ fn check_hold(
         let at = At::new(format!("{}.load_limits.{role}[{index}]", at.0));
         counts_sends |= check_load_limit(load_limit, role, spec, signals, &at, sizing)?;
     }
-    // A report states a send late. A load limit that counts the engine's own
-    // sends holds the room a send takes until a report states it.
+    let Some(scheduler) = &admission.scheduler else {
+        return if counts_sends {
+            Err(at.bad("scheduler", UNSET, NO_SCHEDULER))
+        } else {
+            Ok(())
+        };
+    };
     if !counts_sends {
         return Err(at.bad(
             "load_limits",
             "no `sent.` metric",
-            "load limits of which one names a `sent.` metric: a load limit counts the engine's own sends",
+            "a scheduler needs a load limit with a `sent.` metric",
         ));
     }
-    // A load limit and a scheduler come together.
-    let Some(scheduler) = &admission.scheduler else {
-        return Err(at.bad("scheduler", UNSET, NO_SCHEDULER));
-    };
     let at = at.sub("scheduler");
     // The retry range has no default: it is an operator's promise, and one
     // left out is refused by its path.
@@ -1051,7 +1042,9 @@ pub(super) fn check_admissions_alike(
                 one_plan.then_some(SECOND_ADMISSION)
             } else if held[first] != held[second] {
                 Some(OTHER_LABELS)
-            } else if keep_one_tally(earlier, later, profiles) {
+            } else if admissions[name].scheduler.is_none()
+                || keep_one_tally(earlier, later, profiles)
+            {
                 None
             } else {
                 Some(OTHER_TALLY)

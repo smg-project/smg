@@ -1,11 +1,6 @@
-//! A load limit of the `encode` role, under an admission of a binding
-//! of the plan `epd`. Such a load limit only gates: it reads what the encoders
-//! report, and every request of the bands its admission holds reads it,
-//! with an item or with none. No request books on it, and an item adds no
-//! part. A request that lends three lists has the encoders' list asked,
-//! once a list, where its own load limits may read that role.
+//! Encoder reports steer requests with media without holding the pair.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use serde_json::{json, Value};
 use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
@@ -18,7 +13,7 @@ use crate::{
     document::spec::ProfileNames,
     engine::{
         framework::admission::LoadLimits,
-        in_process::task::tests::{monitor, settle},
+        in_process::task::tests::{monitor, publish_reports, settle},
     },
     tracking::lease::Side,
 };
@@ -109,19 +104,50 @@ fn sent<'a>(
     Ok(placement)
 }
 
+#[test]
+fn each_side_uses_both_limits_of_its_own_pool() {
+    let mut document = by_turns();
+    document.view.max_report_age_ms = Some(15_000);
+    for profile in document.profiles.values_mut() {
+        profile.filter = vec!["healthy".into(), "has-capacity".into()];
+    }
+    let limits = |queued: u32, kv: u32| {
+        json!([
+            { "limit": queued, "metrics": [{ "name": "load.queued" }] },
+            { "limit": kv, "metrics": [{ "name": "load.active_kv_permille" }] }
+        ])
+    };
+    let roles = json!({
+        "prefill": limits(4, 500), "decode": limits(3, 800), "encode": limits(2, 1000)
+    });
+    let engine = admitting(document, json!({ "load_limits": roles }));
+    let three = Three::of([5; 3], |_, _| false);
+    let samples = [(4, 0.0), (3, 0.2), (2, 0.5), (1, 0.8), (0, 1.0)];
+    let mut loads = HashMap::new();
+    for role in ["prefill", "decode", "encoder"] {
+        for (at, (waiting, kv)) in samples.into_iter().enumerate() {
+            let url = format!("http://{role}-{at}:8000");
+            loads.insert(url, one_rank_load_reqs_only(waiting, kv, 0.0));
+        }
+    }
+    publish_reports(engine, &loads);
+    let item = EncodeItems {
+        keys: &KEYS,
+        ..EncodeItems::default()
+    };
+    for _ in 0..3 {
+        let placed = sent(engine, &three, (&[PLAIN; 5], &[1; 5]), Some(item)).expect("room");
+        assert_eq!(three.places(&placed), (1, 2, vec![3]));
+    }
+    assert_eq!(counted(engine), (0, 0));
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_load_limit_of_the_encoders_gates_every_request_of_its_bands() {
+async fn a_report_limit_on_encoders_counts_no_would_hold() {
     let engine = gating();
     let three = Three::of([2, 2, 1], |_, _| false);
     let said: Said<'_> = (&[PLAIN; 1], &[1; 2]);
-    let (feed, channel) = monitor(&queued(&[3]));
-    engine.set_loads(channel);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the case holds the task's handle and ends the task"
-    )]
-    let task = tokio::spawn(engine.run());
-    settle().await;
+    publish_reports(engine, &queued(&[3]));
     let item = EncodeItems {
         keys: &KEYS,
         ..EncodeItems::default()
@@ -136,26 +162,25 @@ async fn a_load_limit_of_the_encoders_gates_every_request_of_its_bands() {
         "the encoders' load limit reads their reports, and no send"
     );
 
-    feed.publish(&queued(&[5]));
-    settle().await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+    publish_reports(engine, &queued(&[5]));
     assert_eq!(load_limits_of(engine)[1], (5.0, 4.0, 1));
     let second = sent(engine, &three, said, Some(item)).expect("placed at once");
-    assert_eq!(counted(engine), (1, 1), "the encoder is overloaded");
+    assert_eq!(counted(engine), (2, 0), "the encoder is overloaded");
     let bare = sent(engine, &three, said, None).expect("placed at once");
     assert!(bare.encoders.workers().is_empty(), "no item: no encoder");
-    assert_eq!(counted(engine), (1, 2), "a request with no item reads it");
+    assert_eq!(counted(engine), (3, 0), "no item needs it");
 
-    feed.publish(&queued(&[1]));
-    settle().await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+    publish_reports(engine, &queued(&[1]));
     let third = sent(engine, &three, said, None).expect("a placement");
-    assert_eq!(counted(engine), (2, 2), "the load limit reopened");
+    assert_eq!(counted(engine), (4, 0), "the load limit reopened");
     assert_eq!(
         load_limits_of(engine)[1],
         (1.0, 4.0, 1),
         "four requests were placed, and none added a part"
     );
     drop((first, second, bare, third));
-    task.abort();
 }
 
 /// A request that lends three lists has the encoders' list asked, with an
