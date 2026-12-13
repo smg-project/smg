@@ -483,7 +483,7 @@ async fn register_and_dispatch(initial: u16, ranks: u16) {
         let _ = stopped.await;
     });
     let gateway = async {
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let recorder = PrometheusBuilder::new().build_recorder();
         let _recording = metrics::set_default_local_recorder(&recorder);
         let scrape = recorder.handle();
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -917,8 +917,9 @@ async fn only_a_503_increments_both_admission_shed_counters() {
             Some((5, 4)),
             Err(StatusCode::SERVICE_UNAVAILABLE),
         ),
-        (Some(0), 0, Some((5, 4)), Ok(0)),
-        (None, 0, Some((5, 4)), Ok(0)),
+        // No window (a zero reads as none) counts the rooms without a bound.
+        (Some(0), 0, Some((5, 4)), Ok(5)),
+        (None, 0, Some((5, 4)), Ok(5)),
     ] {
         let decode = decode_worker("grpc://127.0.0.1:9915", window);
         let _held = if busy == 0 {
