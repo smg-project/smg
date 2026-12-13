@@ -798,9 +798,8 @@ async fn a_serve_under_a_grace_period_the_clock_cannot_hold_leaves_with_its_leas
             }
             leave.send(()).expect("the serve waits for its leave");
         };
-        let (served, ()) = timeout(Duration::from_secs(60), async { tokio::join!(serve, told) })
-            .await
-            .expect("the serve ends");
+        let wait = timeout(Duration::from_secs(60), async { tokio::join!(serve, told) });
+        let (served, ()) = Box::pin(wait).await.expect("the serve ends");
         if by_error {
             assert!(matches!(served, Err(Error::Task(_))), "{served:?}");
         } else {
