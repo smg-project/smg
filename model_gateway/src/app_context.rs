@@ -902,6 +902,8 @@ impl AppContextBuilder {
         // words. The engine is started last, from the document that was
         // checked here.
         let (policy, policy_stages, caps) = Self::spec_checked(&router_config, policy_stages)?;
+        ConfigValidator::validate_grand_central_address(&router_config)
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
         // The maker of every later spec takes the very table that check
         // read: a spec a worker's `policy` label builds is validated over it.
         // A gateway under a controller is handed none: its workers and their
@@ -1528,21 +1530,14 @@ impl AppContextBuilder {
     /// The keeper dials for the life of the context, and waits and dials
     /// again while the controller is away: the start waits for no list. The
     /// dial is under TLS where `grand_central_ca_cert_path` is set, and
-    /// plain where it is not ([`controller_tls`]). The address is held to
-    /// the validator's refusals here too, for a configuration that was never
-    /// validated. Without an address no follower is started: a gateway alone
-    /// watches its own spec file where it was started with one
-    /// ([`Self::with_spec_watch`]), over the same `stages`.
+    /// plain otherwise. Without an address, the gateway watches its own
+    /// spec file if it has one, using the same `stages`.
     fn with_worker_follower(
         mut self,
         config: &RouterConfig,
         stages: Option<StageRegistry>,
         caps: Option<SchedulerSettings>,
     ) -> Result<Self, String> {
-        // Held ahead of the address's own read: a root given with no
-        // address is one of the refusals.
-        ConfigValidator::validate_grand_central_address(config)
-            .map_err(|refused| format!("Grand Central: {refused}"))?;
         let Some(address) = &config.grand_central_address else {
             return Ok(self.with_spec_watch(config, stages, caps));
         };

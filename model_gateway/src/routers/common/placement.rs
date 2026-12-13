@@ -1304,6 +1304,7 @@ impl OwnPlacer {
                 return Decider::Controller(Asking {
                     engine,
                     under,
+                    wait: policies.controller_answer_wait(),
                     demands: Demands::default(),
                 });
             }
@@ -1451,26 +1452,12 @@ fn classic_single(
     classic_over(registry, policies, model_id, &snapshot, pool, wire, inputs)
 }
 
-/// How long a request waits for its controller's decision before the
-/// gateway's own engine decides it: a single request, a pair, and a pair's
-/// decode asked again behind its prefill. The round trip of one ask reads
-/// in tenths of a millisecond, so a controller that answers is heard, and
-/// one that hangs costs a request this much. One constant, and no option.
-///
-/// Two requests are exceptions, by the crate's asking call
-/// ([`InProcess::place_asked_overriding`]). The ask of a request that
-/// states its controller's ticket waits as long as the ticket has left,
-/// and with no answer the request keeps the ticket. A first ask of a band
-/// that the gateway's own spec holds takes a ticket of the gateway's own
-/// where no answer comes. The route of either waits on its ticket and
-/// asks again ([`turn`]).
-pub(crate) const CONTROLLER_WAIT: Duration = Duration::from_millis(5);
-
-/// The wait of a route's ask: [`CONTROLLER_WAIT`].
+/// The wait of a route's ask: the configured wait
+/// ([`PolicyRegistry::controller_answer_wait`]).
 #[cfg(not(test))]
 #[inline]
-const fn controller_wait() -> Duration {
-    CONTROLLER_WAIT
+const fn controller_wait(configured: Duration) -> Duration {
+    configured
 }
 
 #[cfg(test)]
@@ -1479,15 +1466,15 @@ tokio::task_local! {
     static CASE_WAIT: Duration;
 }
 
-/// The wait of a route's ask: [`CONTROLLER_WAIT`], or the wait the case
+/// The wait of a route's ask: the configured wait, or the wait the case
 /// that runs the route holds it to ([`controller_answers_within`]).
 #[cfg(test)]
-fn controller_wait() -> Duration {
-    CASE_WAIT.try_with(|wait| *wait).unwrap_or(CONTROLLER_WAIT)
+fn controller_wait(configured: Duration) -> Duration {
+    CASE_WAIT.try_with(|wait| *wait).unwrap_or(configured)
 }
 
 /// Runs `case` with each ask its own task makes waiting `wait` for the
-/// controller's answer, in place of [`CONTROLLER_WAIT`]. A case that reads
+/// controller's answer, in place of the configured wait. A case that reads
 /// what its controller decides runs under a wait a loaded machine meets:
 /// the controller's round trip, in process, can outlast five milliseconds
 /// there, and the gateway's own engine would decide the request.
@@ -1525,12 +1512,13 @@ impl Decider {
 }
 
 /// The route keeps this link through placement, even if the gateway leaves.
-/// With no answer, the gateway's own engine decides unless the request
-/// waits on a ticket. It then keeps its ticket or takes a local one.
+/// With no answer within `wait`, the gateway's own engine decides unless the
+/// request waits on a ticket. It then keeps its ticket or takes a local one.
 pub(crate) struct Asking {
     engine: &'static InProcess,
     under: Arc<UnderController>,
     demands: Demands,
+    wait: Duration,
 }
 
 fn apply_demands(request: &mut PlaceRequest<'_>, mut demands: Demands) {
@@ -1688,7 +1676,7 @@ fn single_ask<'k, const REALTIME: bool>(
     let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
     let asks = |request: &mut PlaceRequest<'_>| {
         apply_demands(request, asking.demands);
-        let wait = controller_wait();
+        let wait = controller_wait(asking.wait);
         engine.place_asked_overriding(&under.link, &under.objects, request, named, wait)
     };
     // The ask's frame states the issued id, and its answer is no placed
@@ -3264,7 +3252,7 @@ pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send 
 /// one placing call ([`InProcess::place_by`]): no second fallback stands
 /// here. A pair that waits on a ticket is not decided so: with no answer
 /// it keeps its ticket, or takes one of the gateway's own
-/// ([`CONTROLLER_WAIT`]). A controller's pair is counted under the profile
+/// after the wait. A controller's pair is counted under the profile
 /// `controller` on both sides.
 ///
 /// Under a document that picks the decode with its prefill, the decode
@@ -3323,8 +3311,8 @@ impl AskedPair<'_> {
 
 impl Asking {
     /// Ask for both workers over the current index. The route waits up to
-    /// `CONTROLLER_WAIT` or the time left on its ticket, then places the
-    /// answer with `select_pair`.
+    /// the configured answer wait or the time left on its ticket, then
+    /// places the answer with `select_pair`.
     ///
     /// It answers `None`, and nothing of the request is stated, for a pair
     /// the index cannot pair at all: the route's own placement refuses it
@@ -3388,7 +3376,7 @@ impl Asking {
                     objects,
                     request,
                     profile,
-                    controller_wait(),
+                    controller_wait(self.wait),
                     Some((since, |start| {
                         Metrics::record_controller_ask("pair", false, start.elapsed());
                     })),
@@ -4620,7 +4608,7 @@ impl Asking {
     /// `decode` is the pair's decode as [`select_pair`] answered it, and
     /// `call` states the request again for the call's frame
     /// ([`PlacementSide::decode_asked`]). The route waits for the answer,
-    /// [`CONTROLLER_WAIT`] at most, and hands it to the second half
+    /// up to the configured limit, and hands it to the second half
     /// ([`Self::decode_placed`]).
     ///
     /// It answers `None`, and states nothing, for a decode that is owed no
@@ -4650,7 +4638,7 @@ impl Asking {
                 side.decode_asked_with_cancel(
                     &under.objects,
                     request,
-                    controller_wait(),
+                    controller_wait(self.wait),
                     Some((since, |start| {
                         Metrics::record_controller_ask("decode", false, start.elapsed());
                     })),

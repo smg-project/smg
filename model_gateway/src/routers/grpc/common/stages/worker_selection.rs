@@ -329,8 +329,7 @@ impl WorkerSelectionStage {
     /// which can outlast the bound, and after a regular request's wait for
     /// its controller's answer, which is cut at the bound
     /// ([`Self::admit_within_budget`]) and can land right at it. An encode
-    /// request's wait for its controller's answer, `CONTROLLER_WAIT` at
-    /// most, stands inside the prefill admission: under its budget, and
+    /// request waits for its controller within the prefill admission budget,
     /// ahead of this second check. An ask that states its controller's
     /// ticket waits as long as the ticket has left, and that wait is held
     /// to the bound as any ask's is: a ticket's time on its turn alone is
@@ -4140,7 +4139,7 @@ impl WorkerSelectionStage {
     /// holds. Membership can explain a controller's refusal to the client
     /// without another decision. A queue holds
     /// the request, as a ticket does that the request keeps or takes where
-    /// no answer came (the placement's `CONTROLLER_WAIT`): the stage waits
+    /// no answer came in time. A request with a ticket waits
     /// for the turn and asks the controller again with the ticket. The ask
     /// the classic lines make once more is the gateway's own engine's
     /// always: a controller is asked once at each round of a request.
@@ -6461,8 +6460,6 @@ mod tests {
     /// the read of who decides a request is the stage's.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     mod under_controller {
-        use std::sync::mpsc;
-
         use smg_grand_central::{
             document::{DecodePick, PolicySpec, ProfileNames},
             engine::{Role, WireModes, WorkerId},
@@ -6479,9 +6476,9 @@ mod tests {
         use crate::{
             app_context::{
                 worker_follower_tests::{
-                    binding_the_tenant_alone, controller_config, gateway_following, link,
-                    proven_from_its_first_lead, tell_over, until, until_one_waits, Apart, MODEL,
-                    PUSHED,
+                    after_answer_wait, binding_the_tenant_alone, controller_config,
+                    gateway_following, link, placed_without_controller, proven_from_its_first_lead,
+                    tell_over, until, until_one_waits, Apart, ANSWER_WAIT_MS, MODEL, PUSHED,
                 },
                 AppContext,
             },
@@ -6651,6 +6648,24 @@ mod tests {
             selections.any(|line| line.contains("policy=\"controller\""))
         }
 
+        async fn first_controller_pick<F: Future>(
+            counted: &metrics_exporter_prometheus::PrometheusHandle,
+            turn: &impl Fn() -> F,
+        ) -> F::Output {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let pick = turn().await;
+                    if counted_for_the_controller(counted) {
+                        return pick;
+                    }
+                    drop(pick);
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the controller places a request")
+        }
+
         /// Answered and unanswered asks, in that order.
         fn asks_timed(
             counted: &metrics_exporter_prometheus::PrometheusHandle,
@@ -6711,44 +6726,27 @@ mod tests {
                 tell_over(&store, &holder, URL, Role::Single, MODEL, WireModes::GRPC);
                 let app = gateway_following(address, URL).await;
                 let stage = stage_of(&app);
-
-                // The controller decides, and its answer names the followed
-                // worker. An answer that comes behind the wait leaves its
-                // request to the gateway's own engine, which is no fault:
-                // the case asks again, so no assertion needs an answer
-                // inside the wait. The first turn the series counts for
-                // the controller is the one its answer placed.
-                let asked = async {
-                    loop {
-                        let mut ctx = generate_ctx(&app);
-                        stage
-                            .execute(&mut ctx)
-                            .await
-                            .expect("a worker for the model");
-                        let placed = selected(ctx.state.workers.take());
-                        assert_eq!(placed.url(), URL);
-                        if counted_for_the_controller(counted) {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
+                let turn = || async {
+                    let mut ctx = generate_ctx(&app);
+                    stage
+                        .execute(&mut ctx)
+                        .await
+                        .expect("a worker for the model");
+                    let placed = selected(ctx.state.workers.take());
+                    assert_eq!(placed.url(), URL);
+                    placed
                 };
-                tokio::time::timeout(Duration::from_secs(10), asked)
-                    .await
-                    .expect("a placement of the controller's");
+                let placed = first_controller_pick(counted, &turn).await;
+                placed.take_count().count();
+                drop(placed);
+                assert_eq!(placed_without_controller(&app, &[]), 0);
 
-                // The controller stops: the session ends, and the gateway
-                // decides by itself over the list it followed.
                 stop.send(()).expect("the controller still serves");
                 until("the session's end", || !link(&app).stands()).await;
-                let mut ctx = generate_ctx(&app);
-                stage
-                    .execute(&mut ctx)
-                    .await
-                    .expect("a worker for the model");
-                let placed = selected(ctx.state.workers.take());
-                assert_eq!(placed.url(), URL);
+                let placed = turn().await;
                 assert!(!placed.tells_end());
+                placed.take_count().count();
+                assert_eq!(placed_without_controller(&app, &[]), 1);
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");
@@ -7154,91 +7152,65 @@ mod tests {
             .await;
         }
 
-        /// The wait for a controller's answer counts against the queue
-        /// bound. The controller here hangs, so a request would wait the
-        /// whole wait, and the bound ends half-way through it: the request
-        /// reaches the stage inside the bound, and the bound ends on it
-        /// while it waits. The stage cuts the ask there and refuses the
-        /// request as one held past the bound, 503 under the bound's own
-        /// code, and selects no worker. With the wait outside the bound
-        /// the gateway's own engine would place it on the followed worker.
-        ///
-        /// The controller is served on a thread of its own, which the case
-        /// holds still while it asks. A turn refused in less than a quarter
-        /// of the wait was refused at the stage's entry, or with little of
-        /// its bound left: the case asks again.
+        const QUEUE_BOUND_MS: u64 = 25;
+
+        async fn refused_at_queue_bound(stage: &WorkerSelectionStage, body: serde_json::Value) {
+            let turn = async {
+                let accepted = Some(AcceptedAt::clock_now());
+                let registry = Arc::clone(&stage.worker_registry);
+                let mut ctx = prepared_ctx_of(registry, accepted, body);
+                ctx.input.model_id = MODEL.to_string();
+                let refused = stage
+                    .execute(&mut ctx)
+                    .await
+                    .expect_err("the queue deadline precedes the controller wait");
+                assert!(ctx.state.workers.is_none());
+                assert!(ctx.state.pd_prefill_guard.is_none());
+                refused
+            };
+            let refused = after_answer_wait(QUEUE_BOUND_MS, turn).await;
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                error::extract_error_code_from_response(&refused),
+                SELECTION_QUEUE_TIMEOUT_ERROR_CODE
+            );
+        }
+
         #[tokio::test]
         async fn a_request_the_controllers_wait_carries_past_the_queue_bound_is_refused() {
             const URL: &str = "grpc://127.0.0.1:8395";
             carried_past_the_queue_bound(
                 URL,
                 |holder, store| tell_over(store, holder, URL, Role::Single, MODEL, WireModes::GRPC),
-                &serde_json::json!({"model": MODEL, "text": "Hello"}),
+                serde_json::json!({"model": MODEL, "text": "Hello"}),
             )
             .await;
         }
 
-        /// The wait counts against the queue bound for a first attempt
-        /// pinned to a wire too. The controller is told a worker on the
-        /// adapter's wire and hangs. A request that names an adapter is
-        /// asked of it as any other: it waits until the bound ends, and
-        /// the stage refuses it there, under the bound's own code. A
-        /// stage that asked nobody for it would place it on the followed
-        /// worker at once.
         #[tokio::test]
         async fn a_pinned_first_attempt_the_wait_carries_past_the_queue_bound_is_refused() {
             const URL: &str = "grpc://127.0.0.1:8397";
             carried_past_the_queue_bound(
                 URL,
                 |holder, store| tell_engine(holder, store, URL, "sglang"),
-                &serde_json::json!({"model": MODEL, "text": "Hello", "lora_path": "an-adapter"}),
+                serde_json::json!({"model": MODEL, "text": "Hello", "lora_path": "an-adapter"}),
             )
             .await;
         }
 
-        /// The turns of the two cases above. `tell` tells the controller
-        /// the one worker the gateway follows, at `url`, and each turn
-        /// sends `body`.
         async fn carried_past_the_queue_bound(
             url: &str,
             tell: impl FnOnce(&Objects<Members>, &Arc<MemoryStore>),
-            body: &serde_json::Value,
+            body: serde_json::Value,
         ) {
             let apart = Apart::serving(PUSHED[1].as_bytes().to_vec()).await;
             tell(&apart.holder, &apart.store);
             let app = gateway_following(apart.address, url).await;
-            let stage = stage_of(&app).with_queue_timeout(placement::CONTROLLER_WAIT / 2);
+            let stage = stage_of(&app).with_queue_timeout(Duration::from_millis(QUEUE_BOUND_MS));
 
-            // The controller's one thread is held still: its session
-            // stands, and it answers nothing until the case lets it go.
             let let_go = apart.held().await;
             assert!(link(&app).stands());
-
-            let held_past = async {
-                loop {
-                    let accepted = Some(AcceptedAt::clock_now());
-                    let body = body.clone();
-                    let mut ctx = prepared_ctx_of(Arc::clone(&app.worker_registry), accepted, body);
-                    ctx.input.model_id = MODEL.to_string();
-                    let began = Instant::now();
-                    let refused = stage
-                        .execute(&mut ctx)
-                        .await
-                        .expect_err("a request held past the queue bound is refused");
-                    assert!(ctx.state.workers.is_none());
-                    if began.elapsed() >= placement::CONTROLLER_WAIT / 4 {
-                        break refused;
-                    }
-                }
-            };
-            let refused = tokio::time::timeout(Duration::from_secs(10), held_past)
-                .await
-                .expect("a request the stage's entry lets in");
-            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(
-                error::extract_error_code_from_response(&refused),
-                SELECTION_QUEUE_TIMEOUT_ERROR_CODE
-            );
+            refused_at_queue_bound(&stage, body).await;
 
             let_go.send(()).expect("the controller's thread waits");
             apart.stopped().await;
@@ -7370,6 +7342,7 @@ mod tests {
             let config = crate::config::RouterConfig {
                 grand_central: true,
                 grand_central_address: Some(address.to_string()),
+                grand_central_answer_wait_ms: ANSWER_WAIT_MS,
                 ..crate::config::RouterConfig::default()
             };
             let app = AppContext::from_config(config, 60, None, None)
@@ -7444,41 +7417,44 @@ mod tests {
                 let app = gateway_following_a_pair(address, PAIR).await;
                 pair_spec_in_force(&app).await;
                 let stage = pair_stage_of(&app);
-                // One turn of the stage: the pair it selected, which is the
-                // followed pair whoever decides, and its decode's answer.
                 let turn = || async {
                     let mut ctx = generate_ctx(&app);
                     stage.execute(&mut ctx).await.expect("a pair for the model");
+                    let ahead = ctx
+                        .state
+                        .pd_prefill_guard
+                        .take()
+                        .expect("the prefill's load");
                     let (prefill, decode) = selected_pair(ctx.state.workers.take());
                     assert_eq!([prefill.as_str(), decode.url()], PAIR);
-                    decode
+                    (ahead, decode)
                 };
-
-                // A late answer leaves the placement to the gateway. Check the
-                // first turn that the controller's answer actually placed.
-                let timed = || asks_timed(&counted, "pair");
-                let asked = async {
-                    loop {
-                        let [answered, unanswered] = timed();
-                        drop(turn().await);
-                        if counted_for_the_controller(&counted) {
-                            assert_eq!(timed(), [answered + 1, unanswered], "one pair ask");
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                // The turn the controller's answer places times one answered
+                // pair ask; a late answer leaves that turn to the gateway.
+                let timed_turn = || async {
+                    let [answered, unanswered] = asks_timed(&counted, "pair");
+                    let pick = turn().await;
+                    if counted_for_the_controller(&counted) {
+                        let after = asks_timed(&counted, "pair");
+                        assert_eq!(after, [answered + 1, unanswered], "one pair ask");
                     }
+                    pick
                 };
-                tokio::time::timeout(Duration::from_secs(10), asked)
-                    .await
-                    .expect("a placement of the controller's");
-                // The controller stops: the session ends, and the gateway
-                // decides the pair by itself over the list it followed. No
-                // ask leaves, and no round trip is timed.
+                let (ahead, decode) = first_controller_pick(&counted, &timed_turn).await;
+                let (load, count) = ahead.sent();
+                count.count();
+                drop((load, decode));
+                assert_eq!(placed_without_controller(&app, &[]), 0);
+
                 stop.send(()).expect("the controller still serves");
                 until("the session's end", || !link(&app).stands()).await;
-                let before = timed();
-                assert!(!turn().await.tells_end());
-                assert_eq!(timed(), before);
+                let before = asks_timed(&counted, "pair");
+                let (ahead, decode) = turn().await;
+                assert!(!decode.tells_end());
+                let (_load, count) = ahead.sent();
+                count.count();
+                assert_eq!(placed_without_controller(&app, &[]), 1);
+                assert_eq!(asks_timed(&counted, "pair"), before, "no ask leaves");
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");
@@ -7947,31 +7923,7 @@ mod tests {
         /// controller's answer that came inside the gateway's wait.
         const ROUNDS: usize = 32;
 
-        /// A controller's answer for a gRPC pair behind a full prefill. The
-        /// stage's admission lets one pair at a time onto a prefill, and the
-        /// fleet holds one pair. A first pair is the controller's, and it
-        /// keeps the prefill's place with its context. The next pair is
-        /// asked too, and its answer names the prefill that is full: the
-        /// pick is given up, and the pair waits in the admission's queue.
-        /// It is not shed. Once the first pair lets go, the selection made
-        /// again at the queue's head is the gateway's own engine's, and it
-        /// says that it asks again: a controller's answer is placed once,
-        /// as its pair arrives.
-        ///
-        /// The spec turns an admission on that holds no request, so the
-        /// gateway's own engine counts each request it judges, at its
-        /// first ask. Its controller judged the pair whose pick is given
-        /// up, so that engine judges the pair no time: not as the pair
-        /// arrives, and not at the queue's head.
-        ///
-        /// The gateway waits [`placement::CONTROLLER_WAIT`] for an answer,
-        /// and no case holds a served controller to that. An answer that
-        /// comes behind the wait leaves its pair to the gateway's own
-        /// engine from the start, which judges it once: the case below
-        /// holds that. On the gateway only this count tells such a round,
-        /// and it is no fault here, as it is none for the first pair. The
-        /// case takes rounds until one answer came in time, and it holds
-        /// that round: it fails where no round reads no judgment.
+        /// Only a pair placed locally from the start counts toward the gateway's admission.
         #[tokio::test]
         async fn a_controllers_answer_for_a_grpc_pair_behind_a_full_prefill_is_given_up() {
             const PAIR: [&str; 2] = ["grpc://127.0.0.1:8407", "grpc://127.0.0.1:8408"];
@@ -8334,129 +8286,41 @@ mod tests {
             served.expect("the controller stops clean");
         }
 
-        /// The wait for a controller's answer to a pair counts against the
-        /// queue bound, inside the budget the pair's admission is held to.
-        /// The controller here hangs, so a pair would wait the whole wait,
-        /// and the bound ends half-way through it: the pair reaches the
-        /// stage inside the bound, and the bound ends on it while it
-        /// waits. The stage refuses it as one held past the bound, 503
-        /// under the bound's own code, with no worker selected and no
-        /// claim on the prefill admission. With the wait outside that
-        /// budget the gateway's own engine would place the pair behind the
-        /// wait.
-        ///
-        /// The controller is served on a thread of its own, which the case
-        /// holds still while it asks. A turn refused in less than a quarter
-        /// of the wait was refused at the stage's entry, or with little of
-        /// its bound left: the case asks again. Once the controller is let
-        /// go the next pair is admitted: with one claim a prefill and no
-        /// queue, a claim a refused pair kept would refuse it.
         #[tokio::test]
         async fn a_pair_the_controllers_wait_carries_past_the_queue_bound_is_refused() {
             const PAIR: [&str; 2] = ["grpc://127.0.0.1:8405", "grpc://127.0.0.1:8406"];
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("the controller's runtime");
-            let its_thread = runtime.handle().clone();
-            let (bound, told) = oneshot::channel();
-            let (stop, stopped) = oneshot::channel::<()>();
-            let serving = std::thread::spawn(move || {
-                runtime.block_on(async {
-                    let (controller, _spec) = controller_with_a_pair_spec().await;
-                    let address = controller
-                        .addresses()
-                        .of(Scope::Gateway)
-                        .expect("the gateway scope is mounted");
-                    let parts = (
-                        address,
-                        controller.readiness(),
-                        controller.store(),
-                        controller.workers(),
-                    );
-                    assert!(
-                        bound.send(parts).is_ok(),
-                        "the case waits for the controller"
-                    );
-                    let served = controller.serve(async {
-                        let _ = stopped.await;
-                    });
-                    served.await.expect("the controller stops clean");
-                });
-            });
-            let (address, mut readiness, store, holder) =
-                told.await.expect("the controller is bound");
-            assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-            tell_pair(&store, &holder, PAIR);
-            let app = gateway_following_a_pair(address, PAIR).await;
+            let spec = serde_json::to_vec(&pair_spec()).expect("the pair spec");
+            let apart = Apart::serving(spec).await;
+            tell_pair(&apart.store, &apart.holder, PAIR);
+            let app = gateway_following_a_pair(apart.address, PAIR).await;
             pair_spec_in_force(&app).await;
             let stage = pd_stage(
                 Arc::clone(&app.worker_registry),
                 Arc::clone(&app.policy_registry),
                 Arc::new(PrefillAdmission::new(1, 0, Duration::from_secs(1))),
             )
-            .with_queue_timeout(placement::CONTROLLER_WAIT / 2);
+            .with_queue_timeout(Duration::from_millis(QUEUE_BOUND_MS));
             let pool = app
                 .worker_registry
                 .get_routing_pool(MODEL, RoutingPool::GrpcPrefill);
             let prefill = pool.iter().next().expect("the followed prefill");
 
-            // The controller's one thread is held still: its session
-            // stands, and it answers nothing until the case lets it go.
-            let (held, holding) = oneshot::channel::<()>();
-            let (let_go, gone) = mpsc::channel::<()>();
-            drop(its_thread.spawn(async move {
-                assert!(held.send(()).is_ok(), "the case waits for the hold");
-                let _ = gone.recv();
-            }));
-            holding.await.expect("the controller's thread is held");
+            let let_go = apart.held().await;
             assert!(link(&app).stands());
+            let body = serde_json::json!({"model": MODEL, "text": "Hello"});
+            refused_at_queue_bound(&stage, body).await;
+            assert_eq!(prefill.load(), 0);
 
-            let held_past = async {
-                loop {
-                    let body = serde_json::json!({"model": MODEL, "text": "Hello"});
-                    let accepted = Some(AcceptedAt::clock_now());
-                    let mut ctx = prepared_ctx_of(Arc::clone(&app.worker_registry), accepted, body);
-                    ctx.input.model_id = MODEL.to_string();
-                    let began = Instant::now();
-                    let refused = stage
-                        .execute(&mut ctx)
-                        .await
-                        .expect_err("a pair held past the queue bound is refused");
-                    assert!(ctx.state.workers.is_none());
-                    assert!(ctx.state.pd_prefill_guard.is_none());
-                    assert_eq!(prefill.load(), 0);
-                    if began.elapsed() >= placement::CONTROLLER_WAIT / 4 {
-                        break refused;
-                    }
-                }
-            };
-            let refused = tokio::time::timeout(Duration::from_secs(10), held_past)
-                .await
-                .expect("a pair the stage's entry lets in");
-            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(
-                error::extract_error_code_from_response(&refused),
-                SELECTION_QUEUE_TIMEOUT_ERROR_CODE
-            );
-
-            // The controller answers again, or the gateway's own engine
-            // decides behind its wait: either admits the next pair.
             let_go.send(()).expect("the controller's thread waits");
             let mut ctx = generate_ctx(&app);
             stage
                 .execute(&mut ctx)
                 .await
-                .expect("a pair behind the refused ones");
+                .expect("the next pair can take the only prefill slot");
             let (admitted, decode) = selected_pair(ctx.state.workers.take());
             assert_eq!([admitted.as_str(), decode.url()], PAIR);
 
-            stop.send(()).expect("the controller still serves");
-            // Joined off this thread: the gateway's side of the session's
-            // end runs here.
-            let joined = tokio::task::spawn_blocking(move || serving.join());
-            let ended = joined.await.expect("the join is waited for");
-            ended.expect("the controller's thread ends");
+            apart.stopped().await;
         }
 
         /// A controller for a later decode's cases: bound, taking
