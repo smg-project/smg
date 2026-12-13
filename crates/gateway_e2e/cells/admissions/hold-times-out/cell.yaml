@@ -12,7 +12,7 @@ script:
       open: true
       body: { model: mock-model, max_tokens: 40, messages: [{ role: user, content: hello }] }
   - until:
-      gateway_reads: { worker: a, running: 1 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 2 }
       within_ms: 2000
   - send:
       as: behind
