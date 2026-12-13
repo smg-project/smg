@@ -1,6 +1,61 @@
 use super::*;
 use crate::routers::grpc::test_engine::mock_engine;
 
+#[tokio::test]
+async fn a_retained_grpc_client_cannot_abort_after_its_pool_revokes_plaintext() {
+    use std::collections::{HashMap, HashSet};
+
+    use smg_grpc_client::AbortOnDropClient;
+    use smg_worker::{
+        connection::{
+            backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+            http_client::STALE_POOL_TLS_POLICY,
+        },
+        inference_pool::InferencePoolKey,
+        worker::ConnectionMode,
+    };
+
+    use crate::routers::grpc::{
+        backend_client::{get_backend_client, BackendClient, BasicWorkerBuilder},
+        test_engine::mock_engine_asking,
+    };
+
+    for key in [Some("worker-key"), None] {
+        let (url, engine) = match key {
+            Some(key) => mock_engine_asking("m", key).await,
+            None => mock_engine("m").await,
+        };
+        let registry = Arc::new(PoolBackendTlsRegistry::new());
+        let pool = InferencePoolKey::new("ml", "engines").expect("a pool");
+        registry.replace_snapshot(HashMap::new(), HashSet::from([pool.clone()]));
+        let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&registry), pool);
+        let mut builder = BasicWorkerBuilder::new(url.replacen("http://", "grpc://", 1))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .http_client_policy_guard(guard);
+        if let Some(key) = key {
+            builder = builder.api_key(key);
+        }
+        let worker = builder.build();
+        let client = get_backend_client(&worker)
+            .await
+            .expect("dial")
+            .expect("gRPC");
+        let BackendClient::Grpc(GrpcClient::TokenSpeed(client)) = client.as_ref() else {
+            panic!("expected TokenSpeed");
+        };
+        let abort = || client.clone().abort_for_drop("dropped".to_owned());
+        abort().await.expect("the engine accepts the abort");
+        registry.replace(HashMap::new());
+        let error = abort()
+            .await
+            .expect_err("the retained client sent an abort");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(error.message(), STALE_POOL_TLS_POLICY);
+        engine.abort();
+    }
+}
+
 /// The predicate and the connect name the same runtimes. A connect
 /// with a wire dials, and nothing listens here. A connect with none
 /// refuses the name ahead of the dial.

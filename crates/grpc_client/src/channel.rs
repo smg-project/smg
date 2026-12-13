@@ -44,7 +44,7 @@ use std::{
 
 use h2::{client, Reason, RecvStream, SendStream};
 use http_body::Frame;
-use smg_worker::worker::EngineDial;
+use smg_worker::worker::{EngineDial, GrpcSendPolicy};
 use tonic::{
     codegen::{
         http::{
@@ -99,6 +99,7 @@ const USER_AGENT_VALUE: &str = concat!("smg-grpc-client/", env!("CARGO_PKG_VERSI
 #[derive(Clone)]
 pub struct Channel {
     shared: Arc<Shared>,
+    policy: Option<Arc<dyn GrpcSendPolicy>>,
 }
 
 /// The response's body: h2's receive stream as an HTTP body, each data
@@ -148,8 +149,13 @@ impl Service<Request<tonic::body::Body>> for Channel {
         let request = Request::from_parts(parts, ());
         let ended = body.is_end_stream();
         let shared = Arc::clone(&self.shared);
+        let policy = self.policy.clone();
         Box::pin(async move {
             let mut connection = shared.ready().await?;
+            // A queued call or a retained client's Abort can outlive plaintext permission.
+            if let Some(policy) = policy {
+                policy.check().map_err(tonic::Status::failed_precondition)?;
+            }
             let (response, stream) = connection
                 .requests
                 .send_request(request, ended)
@@ -279,7 +285,7 @@ pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
 
 // --- the channel's own machinery --------------------------------------------
 
-struct Shared {
+pub(crate) struct Shared {
     /// The `http://` origin: the scheme and authority of every call's URI.
     origin: Uri,
     /// The worker's API key as every call's `authorization` header, made
@@ -317,18 +323,15 @@ impl Channel {
         connect_timeout: Duration,
         dial: &EngineDial,
     ) -> Result<Self, BoxError> {
-        let origin = origin_of(endpoint)?;
-        let authorization = dial.api_key().map(bearer).transpose()?;
-        Ok(Self {
-            shared: Arc::new(Shared {
-                origin,
-                authorization,
-                connect_timeout,
-                live: Mutex::new(None),
-                dial: tokio::sync::Mutex::new(None),
-                dials: AtomicU64::new(0),
-            }),
-        })
+        let shared = Shared::unconnected(endpoint, connect_timeout, dial.api_key())?;
+        Ok(Self::from_shared(shared, dial))
+    }
+
+    pub(crate) fn from_shared(shared: Arc<Shared>, dial: &EngineDial) -> Self {
+        Self {
+            shared,
+            policy: dial.policy_guard().cloned(),
+        }
     }
 
     /// The peer as the diagnostics name it: host and port.
@@ -402,6 +405,21 @@ fn peer_of(origin: &Uri) -> String {
 }
 
 impl Shared {
+    pub(crate) fn unconnected(
+        endpoint: &str,
+        connect_timeout: Duration,
+        key: Option<&str>,
+    ) -> Result<Arc<Self>, BoxError> {
+        Ok(Arc::new(Self {
+            origin: origin_of(endpoint)?,
+            authorization: key.map(bearer).transpose()?,
+            connect_timeout,
+            live: Mutex::new(None),
+            dial: tokio::sync::Mutex::new(None),
+            dials: AtomicU64::new(0),
+        }))
+    }
+
     /// The connection the clones share, if there is one.
     fn live(&self) -> Option<Connection> {
         self.live

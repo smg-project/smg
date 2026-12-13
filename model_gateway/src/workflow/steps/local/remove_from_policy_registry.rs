@@ -123,11 +123,8 @@ impl RemoveFromPolicyRegistryStep {
             app_context
                 .policy_registry
                 .remove_worker_from_policies(worker.url());
-            // Its pooled encode connections go too: the pool is keyed by
-            // this URL and outlived the worker otherwise. A worker
-            // registered under the URL while the cleanups above ran keeps
-            // the pool.
-            Self::forget_encode_pool_if_unserved(&app_context.worker_registry, worker.url());
+            // Ranks share the dialled address. A registration there during cleanup keeps the pool.
+            Self::forget_encode_pool_if_unserved(&app_context.worker_registry, worker.base_url());
         }
 
         // The removed workers' URLs leave their models' trees too, those of

@@ -11,7 +11,7 @@ use tracing::warn;
 use super::{
     host::POOL_TLS_SUPERSEDED,
     model_list::ModelsResponse,
-    reach::http_base_url,
+    reach::{check_grpc_policy, connect_grpc_for_probe, http_base_url},
     runtimes::{http_runtime, MetadataRead},
 };
 use crate::{
@@ -21,7 +21,7 @@ use crate::{
     },
     identity::{
         basic::{ConnectionMode, RuntimeType},
-        endpoint::{grpc_base_url, Endpoint},
+        endpoint::Endpoint,
         metadata::check_worker_key,
         sampling_defaults::{SamplingDefaults, DEFAULT_SAMPLING_PARAMS_LABEL},
     },
@@ -251,8 +251,8 @@ pub async fn discover_engine_labels_guarded(
             Ok((labels, None))
         }
         ConnectionMode::Grpc => {
-            let dial = EngineDial::for_key(api_key);
-            fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, &dial, policy_guard)
+            let dial = EngineDial::for_key(api_key).with_policy_guard(policy_guard.cloned());
+            fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, &dial)
                 .await
                 .map(|(labels, runtime)| (labels, Some(runtime)))
         }
@@ -439,11 +439,6 @@ async fn read_model_list_and_path_guarded(
     Ok(labels)
 }
 
-/// The gRPC model and server info as labels. Registration tolerates a
-/// server-info failure (`strict == false`: the model info alone is kept); a
-/// refresh must not mistake it for an engine that reports less, so with
-/// `strict` it is an error. The engine is reached through `connector`, as the
-/// runtime `runtime_type` names.
 #[cfg(test)]
 pub(super) async fn fetch_grpc_metadata(
     connector: &dyn EngineConnector,
@@ -452,37 +447,31 @@ pub(super) async fn fetch_grpc_metadata(
     strict: bool,
 ) -> Result<(HashMap<String, String>, String), String> {
     let dial = EngineDial::default();
-    fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, &dial, None).await
+    fetch_grpc_metadata_guarded(connector, url, runtime_type, strict, &dial).await
 }
 
-/// [`fetch_grpc_metadata`] over a connection made with `dial`, whose API key
-/// rides each read, under the pool's TLS policy where `policy_guard` holds one.
+/// Registration can keep model labels alone if server info fails. A strict
+/// refresh must distinguish a failed read from labels the engine dropped.
 pub(super) async fn fetch_grpc_metadata_guarded(
     connector: &dyn EngineConnector,
     url: &str,
     runtime_type: &str,
     strict: bool,
     dial: &EngineDial,
-    policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<(HashMap<String, String>, String), String> {
-    check_metadata_policy(policy_guard)?;
-    let grpc_url = grpc_base_url(url);
-
     let runtime: RuntimeType = runtime_type
         .parse()
         .map_err(|_| format!("Failed to connect to gRPC: Unknown runtime type: {runtime_type}"))?;
-    let connection = connector
-        .connect_grpc_with(&grpc_url, runtime, dial)
+    let connection = connect_grpc_for_probe(connector, url, runtime, dial)
         .await
         .map_err(|e| format!("Failed to connect to gRPC: {e}"))?;
 
-    check_metadata_policy(policy_guard)?;
     let mut labels = connection
         .model_labels()
         .await
         .map_err(|e| format!("Failed to fetch gRPC model info: {e}"))?;
 
-    check_metadata_policy(policy_guard)?;
+    check_grpc_policy(dial)?;
     match connection.server_labels().await {
         Ok(server) => labels.extend(server),
         // An engine that does not implement the call offers nothing to read;

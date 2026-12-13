@@ -19,7 +19,7 @@ use tonic::Request;
 use tracing::{debug, warn};
 
 use crate::{
-    channel::{Channel, DEFAULT_CONNECT_TIMEOUT},
+    channel::{Channel, Shared, DEFAULT_CONNECT_TIMEOUT},
     BoxedTraceInjector, NoopTraceInjector,
 };
 
@@ -36,18 +36,16 @@ use crate::{
 /// credit. So hold a small POOL of independent connections per endpoint and
 /// round-robin RPCs across them (independent sockets = independent windows).
 ///
-/// A pool sends the API key it was built with on every call, so a call that
-/// brings another key (a worker registered again under the same endpoint
-/// with a new key) replaces the endpoint's pool.
+/// Each connection retains its key, so a key change replaces the pool.
+/// The same address and key can serve callers with different live policies.
 fn channel_cache() -> &'static Mutex<HashMap<String, KeyedPool>> {
     static CACHE: OnceLock<Mutex<HashMap<String, KeyedPool>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// An endpoint's pool and the API key its channels send.
 struct KeyedPool {
     api_key: Option<String>,
-    channels: Vec<Channel>,
+    channels: Vec<Arc<Shared>>,
 }
 
 /// How many independent HTTP/2 connections to keep per encode endpoint.
@@ -93,9 +91,9 @@ impl TokenSpeedEncoderClient {
         endpoint: &str,
         dial: &EngineDial,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        // Round-robin, so concurrent images spread across the pool's sockets.
-        let pick = |pool: &[Channel]| {
-            pool[ENCODE_CONN_CURSOR.fetch_add(1, Ordering::Relaxed) % pool.len()].clone()
+        let pick = |pool: &[Arc<Shared>]| {
+            let index = ENCODE_CONN_CURSOR.fetch_add(1, Ordering::Relaxed) % pool.len();
+            Channel::from_shared(Arc::clone(&pool[index]), dial)
         };
         let mut cache = channel_cache()
             .lock()
@@ -106,13 +104,14 @@ impl TokenSpeedEncoderClient {
             }
         }
         let channels = (0..ENCODE_CONNS_PER_ENDPOINT)
-            .map(|_| Channel::unconnected_with(endpoint, DEFAULT_CONNECT_TIMEOUT, dial))
+            .map(|_| Shared::unconnected(endpoint, DEFAULT_CONNECT_TIMEOUT, dial.api_key()))
             .collect::<Result<Vec<_>, _>>()?;
+        let channel = pick(&channels);
         debug!(
             "pooling {ENCODE_CONNS_PER_ENDPOINT} connections to the TokenSpeed encoder at {}, each dialled on its first call",
-            channels[0].peer()
+            channel.peer()
         );
-        let client = Self::from_channel(pick(&channels));
+        let client = Self::from_channel(channel);
         let api_key = dial.api_key().map(str::to_owned);
         cache.insert(endpoint.to_string(), KeyedPool { api_key, channels });
         Ok(client)

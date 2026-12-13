@@ -1288,6 +1288,36 @@ fn replacement_adopts_the_backend_client_only_at_the_same_base_address() {
 }
 
 #[test]
+fn a_grpc_replacement_cannot_adopt_a_different_pools_channel() {
+    use crate::{
+        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        inference_pool::InferencePoolKey,
+    };
+
+    let build = |guarded| {
+        let mut builder = BasicWorkerBuilder::new("grpc://engine:30000")
+            .connection_mode(ConnectionMode::Grpc)
+            .api_key("same-key");
+        if guarded {
+            let registry = Arc::new(PoolBackendTlsRegistry::new());
+            let pool = InferencePoolKey::new("ml", "pool").expect("a pool");
+            builder =
+                builder.http_client_policy_guard(PoolTlsPolicyGuard::plaintext(registry, pool));
+        }
+        builder.build()
+    };
+    for (before, after) in [(false, true), (true, false), (true, true), (false, false)] {
+        let (old, new) = (build(before), build(after));
+        assert!(new.inherit_shared_state_from(&old));
+        let adopted = Arc::ptr_eq(
+            &old.engine_connection.load_full(),
+            &new.engine_connection.load_full(),
+        );
+        assert_eq!(adopted, !before && !after, "{before} to {after}");
+    }
+}
+
+#[test]
 fn a_grpc_replacement_adopts_the_backend_client_only_under_the_same_api_key() {
     // A gRPC connection sends the key it was made with on every call: a
     // replacement whose key changed makes its own. A ZMQ link sends no key,

@@ -89,14 +89,14 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                     .as_deref()
                     .unwrap_or(&config_runtime);
                 let connector = require_host(context.data.host.as_ref())?.engine_connector();
-                let dial = EngineDial::for_key(config.api_key.as_deref());
+                let dial =
+                    EngineDial::for_key(config.api_key.as_deref()).with_policy_guard(policy_guard);
                 fetch_grpc_metadata_guarded(
                     connector.as_ref(),
                     &config.url,
                     runtime_type,
                     false,
                     &dial,
-                    policy_guard.as_ref(),
                 )
                 .await
                 .map(|(labels, rt)| (labels, Some(rt)))

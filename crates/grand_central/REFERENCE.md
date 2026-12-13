@@ -384,10 +384,10 @@ Each refusal that prints "is not in this build" has an item here.
   Its row turns ready by its registration's connect signal, which a row whose policy turns probes off gets; with its probes on, nothing readies it yet.
   No field of a registration or of a worker object names a gateway yet, so the controller's doors refuse a worker of that wire.
 
-- A probe with a key, but for a worker the controller's discovery found: its probe carries the worker key of the controller's start, over HTTP and over gRPC.
-  The probe of any other worker carries no API key.
-  An HTTP worker's URL userinfo goes out as Basic authentication, as the HTTP client sends it for every call.
-  A gRPC worker's channel cuts the userinfo, so no credential of its URL goes out.
+- Only discovered workers receive the controller's key on probes over HTTP or explicit `grpc://`.
+  Replicas check the original discovery address before applying their keys.
+  HTTP sends URL userinfo as Basic authentication on every call.
+  The gRPC channel strips userinfo.
 
 - A worker's count of failed probes kept across a change of leader.
   A new leader counts from nothing, and no word on a standby's stream carries the count yet.

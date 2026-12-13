@@ -1,9 +1,12 @@
+#[cfg(feature = "engine-port")]
+mod policy;
+
 use std::{
     future::{poll_fn, Future},
     io,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     task::{Context, Poll},
@@ -26,7 +29,7 @@ use super::{
         KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, STREAM_WINDOW,
     },
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
-    normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, Shared, DEFAULT_CONNECT_TIMEOUT,
+    normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, DEFAULT_CONNECT_TIMEOUT,
 };
 use crate::{tokenspeed_proto, NoopTraceInjector, TokenSpeedSchedulerClient};
 
@@ -179,7 +182,6 @@ where
     .await
 }
 
-/// `channel_over` with the keep-alive of the test's choice.
 async fn channel_over_with<IO>(
     io: IO,
     stream_window: u32,
@@ -200,16 +202,14 @@ where
     tokio::spawn(async move {
         let _ = drive(driver, pings, interval, timeout, &ended).await;
     });
-    Channel {
-        shared: Arc::new(Shared {
-            origin: "http://unused.invalid".parse().expect("uri"),
-            authorization: None,
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            live: Mutex::new(Some(Connection { requests, end })),
-            dial: tokio::sync::Mutex::new(None),
-            dials: AtomicU64::new(0),
-        }),
-    }
+    let channel = Channel::unconnected("http://unused.invalid", DEFAULT_CONNECT_TIMEOUT)
+        .expect("a plain origin");
+    *channel
+        .shared
+        .live
+        .lock()
+        .expect("the test channel's connection lock") = Some(Connection { requests, end });
+    channel
 }
 
 /// A gRPC request on `path` with `body`.

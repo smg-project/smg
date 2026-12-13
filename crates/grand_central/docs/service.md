@@ -335,10 +335,10 @@ The stock image holds neither command, so the provider cannot start there: run i
 - The controller sends the key on registration reads, health probes and load polls for discovered HTTP workers.
   Use an explicit `https://` URL to protect the key in transit.
 
-- A keyed gRPC worker needs an explicit `grpc://` URL.
-  The worker channel sends the bearer key in clear text on every call.
-  A bare address is probed over gRPC without the key.
-  The gateway uses the key supplied in the worker's registration.
+- For gRPC, only explicit `grpc://` URLs carry keys, in clear text on every call.
+  Registration rejects keys invalid in gRPC headers.
+  Bare addresses get keyless gRPC probes.
+  The gateway uses the worker's registration key.
   Workers registered through `RegisterWorker` receive no key.
 
 - The key stays in the process.

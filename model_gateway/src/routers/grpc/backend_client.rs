@@ -1110,17 +1110,15 @@ pub(crate) async fn send_tokenspeed_encode_frame(
 /// worker acknowledges after shipping the embedding to the prefill side; a
 /// request it did not accept is an error.
 pub(crate) async fn send_tokenspeed_encode_rpc(
-    endpoint: String,
+    endpoint: &str,
     dial: EngineDial,
     request: tokenspeed_encoder::EncodeRequest,
     count: CountAtSend,
 ) -> Result<(), String> {
-    // The endpoint is the worker's registered address. A failure's text is
-    // the dispatch's error line: it names the address masked, rendered only
-    // when a send fails.
-    let shown = || Endpoint::redacted_url(&endpoint);
+    // Format the masked dial address only on failure.
+    let shown = || Endpoint::redacted_url(endpoint);
     count.count();
-    let client = TokenSpeedEncoderClient::connect_cached_with(&endpoint, &dial)
+    let client = TokenSpeedEncoderClient::connect_cached_with(endpoint, &dial)
         .await
         .map_err(|e| format!("connect to encode worker {} failed: {e}", shown()))?;
     let response = client

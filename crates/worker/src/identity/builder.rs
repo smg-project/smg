@@ -9,7 +9,7 @@ use super::{
         WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
-    metadata::DecodingLabels,
+    metadata::{check_worker_key, DecodingLabels},
 };
 use crate::{
     connection::{
@@ -51,6 +51,7 @@ pub fn rank_url(base: &str, rank: usize) -> String {
 /// its own ([`ConnectorDefault`]).
 pub struct BasicWorkerBuilder<D = NoConnector> {
     spec: WorkerSpec,
+    discovery_key_check: Result<(), &'static str>,
     /// Resolved health config (router defaults + per-worker overrides).
     /// If not set, falls back to `HealthCheckConfig::default()`.
     health_config: Option<HealthCheckConfig>,
@@ -118,6 +119,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     pub fn from_spec(spec: WorkerSpec) -> Self {
         Self {
             spec,
+            discovery_key_check: Ok(()),
             health_config: None,
             health_endpoint: "/health".to_string(),
             zmq_startup_timeout: None,
@@ -165,6 +167,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         // `from_spec` starts on the built-in breaker config; with the live one
         // the registry's replacement adopts the live breaker and its state.
         if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
+            builder.discovery_key_check = previous.key_check;
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
             builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
             builder
@@ -203,6 +206,14 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// Set the API key
     pub fn api_key(mut self, api_key: impl Into<String>) -> Self {
         self.spec.api_key = Some(api_key.into());
+        self
+    }
+
+    /// Detection can add a scheme to a bare address. Only the original can authorize the key.
+    pub fn discovery_api_key(mut self, original: &str, key: &str) -> Self {
+        self.discovery_key_check =
+            check_worker_key(original, Some(self.spec.key_transport()), true);
+        self.spec.api_key = self.discovery_key_check.is_ok().then(|| key.to_owned());
         self
     }
 
@@ -515,7 +526,10 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             discovered_labels: Arc::new(self.discovered_labels),
         };
 
-        let engine_connector = if metadata.spec.check_key().is_ok() {
+        let key_check = self
+            .discovery_key_check
+            .and_then(|()| metadata.spec.check_key());
+        let engine_connector = if key_check.is_ok() {
             self.engine_connector.or_else(D::default_connector)
         } else {
             self.engine_connection = None;
@@ -567,6 +581,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let metric_handles = Arc::new(WorkerHandles::new(metadata.spec.url.as_str()));
 
         BasicWorker {
+            key_check,
             zmq_rank_discovery: self.zmq_rank_discovery,
             kv_engine_id: Arc::new(ArcSwapOption::new(
                 metadata.spec.kv_engine_id.clone().map(Arc::new),
@@ -648,6 +663,37 @@ mod tests {
 
     /// The builder without a default connector, as this module has it.
     type BasicWorkerBuilder = super::BasicWorkerBuilder;
+
+    #[test]
+    fn discovery_checks_the_original_scheme_in_either_builder_order() {
+        use crate::test_support::NoEngine;
+
+        let grpc = "grpc://worker:50051";
+        for (original, allowed) in [(grpc, true), ("worker:50051", false)] {
+            let builder = || BasicWorkerBuilder::new(grpc).engine_connection(NoEngine);
+            for worker in [
+                builder()
+                    .discovery_api_key(original, "key")
+                    .connection_mode(ConnectionMode::Grpc),
+                builder()
+                    .connection_mode(ConnectionMode::Grpc)
+                    .discovery_api_key(original, "key"),
+            ] {
+                let worker: Arc<dyn Worker> = Arc::new(worker.build());
+                let rebuilt = BasicWorkerBuilder::carrying(&worker)
+                    .engine_connection(NoEngine)
+                    .build();
+                for held in [worker.as_ref(), &rebuilt] {
+                    assert_eq!(held.api_key().is_some(), allowed, "{original}");
+                    assert_eq!(
+                        held.engine_connection_if_initialized().is_some(),
+                        allowed,
+                        "{original}"
+                    );
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn a_keyed_grpc_worker_with_an_http_url_cannot_reuse_a_connection() {

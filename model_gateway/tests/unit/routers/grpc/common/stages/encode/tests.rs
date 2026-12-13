@@ -409,7 +409,7 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         ("a declined request", declining),
     ] {
         let sent = send_tokenspeed_encode_rpc(
-            with_secrets(port),
+            &with_secrets(port),
             EngineDial::default(),
             request(),
             CountAtSend::default(),
@@ -447,47 +447,58 @@ async fn a_failed_encode_send_names_its_worker_masked() {
     );
 }
 
-/// A gRPC encode worker registered with an API key gets it on every encode
-/// call, and a worker registered again under its address without the key
-/// sends none: the pool keyed for the first is not reused.
-#[tokio::test]
-async fn an_encode_call_sends_the_workers_api_key() {
+fn grpc_encode_item() -> PreparedEncodeItem {
     use std::collections::HashMap;
 
-    use crate::routers::grpc::{
-        proto_wrapper::{TokenSpeedModality, TokenSpeedTensor},
-        test_engine::mock_encoder_asking,
-    };
+    use crate::routers::grpc::proto_wrapper::{TokenSpeedModality, TokenSpeedTensor};
 
-    const KEY: &str = "made-up-key";
-    let (http_url, engine) = mock_encoder_asking(KEY).await;
-    let item = || TokenSpeedMultimodalItem {
+    let image = TokenSpeedMultimodalItem {
         modality: TokenSpeedModality::Image,
-        encoder_input: TokenSpeedTensor::inline(vec![0u8; 4], vec![1], "float32".to_string()),
+        encoder_input: TokenSpeedTensor::inline(vec![0; 4], vec![1], "float32".to_string()),
         model_specific_tensors: HashMap::new(),
         placeholder_token_id: None,
         mm_placeholders: vec![(4, 2)],
         content_hash: vec![7; 32],
     };
+    PreparedEncodeItem::tokenspeed(image, false, 0)
+}
+
+/// A gRPC encode worker registered with an API key gets it on every encode
+/// call, and a worker registered again under its address without the key
+/// sends none: the pool keyed for the first is not reused.
+#[tokio::test]
+async fn an_encode_call_sends_the_workers_api_key() {
+    use crate::routers::grpc::test_engine::mock_encoder_asking;
+
+    const KEY: &str = "made-up-key";
+    let (http_url, engine) = mock_encoder_asking(KEY).await;
     let url = http_url.replacen("http://", "grpc://", 1);
     let ambiguous = BasicWorkerBuilder::new(&http_url)
         .connection_mode(ConnectionMode::Grpc)
         .runtime_type(RuntimeType::TokenSpeed)
         .api_key(KEY)
         .build();
-    let refusal = PreparedEncodeItem::tokenspeed(item(), false, 0)
+    let refusal = grpc_encode_item()
         .dispatch(&ambiguous, EncodeTarget::Grpc, 42, CountAtSend::default())
         .await
         .expect_err("the key needs an explicit grpc:// URL");
     assert!(refusal.contains("explicit grpc:// URL"), "{refusal}");
-    for key in [Some(KEY), None] {
+    for (rank, key) in [
+        (None, Some(KEY)),
+        (Some(0), Some(KEY)),
+        (Some(1), None),
+        (None, None),
+    ] {
         let mut builder = BasicWorkerBuilder::new(&url)
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(RuntimeType::TokenSpeed);
+        if let Some(rank) = rank {
+            builder = builder.dp_config(rank, 2);
+        }
         if let Some(key) = key {
             builder = builder.api_key(key);
         }
-        let sent = PreparedEncodeItem::tokenspeed(item(), false, 0)
+        let sent = grpc_encode_item()
             .dispatch(
                 &builder.build(),
                 EncodeTarget::Grpc,
@@ -503,21 +514,67 @@ async fn an_encode_call_sends_the_workers_api_key() {
     engine.abort();
 }
 
-/// A keyed encode worker whose pool no longer allows plaintext gets no
-/// encode call: the call would carry its key in clear text.
 #[tokio::test]
-async fn an_encode_call_is_not_sent_once_the_pool_revokes_plaintext() {
-    use std::collections::HashMap;
+async fn a_queued_encode_rechecks_its_own_pool_before_sending() {
+    use std::collections::{HashMap, HashSet};
 
+    use smg_grpc_client::tokenspeed_encoder::TokenSpeedEncoderClient;
     use smg_worker::{
         connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
         inference_pool::InferencePoolKey,
     };
 
-    use crate::routers::grpc::{
-        proto_wrapper::{TokenSpeedModality, TokenSpeedTensor},
-        test_engine::mock_encoder_asking,
+    use crate::routers::grpc::test_engine::mock_encoder_asking;
+
+    const KEY: &str = "made-up-key";
+    let (url, engine) = mock_encoder_asking(KEY).await;
+    let url = url.replacen("http://", "grpc://", 1);
+    let pool = InferencePoolKey::new("ml", "encoders").expect("a pool");
+    TokenSpeedEncoderClient::forget_cached(&url);
+    // A cache hit must bind the caller's policy even when the pool was created without one.
+    for (seed_unguarded, revoke) in [(false, true), (false, false), (true, true)] {
+        if seed_unguarded {
+            TokenSpeedEncoderClient::forget_cached(&url);
+            let dial = EngineDial::for_key(Some(KEY));
+            TokenSpeedEncoderClient::connect_cached_with(&url, &dial)
+                .await
+                .expect("an unused pool");
+        }
+        let registry = Arc::new(PoolBackendTlsRegistry::new());
+        registry.replace_snapshot(HashMap::new(), HashSet::from([pool.clone()]));
+        let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&registry), pool.clone());
+        let worker = BasicWorkerBuilder::new(&url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .api_key(KEY)
+            .http_client_policy_guard(guard)
+            .build();
+        let send =
+            grpc_encode_item().dispatch(&worker, EncodeTarget::Grpc, 42, CountAtSend::default());
+        tokio::pin!(send);
+        if revoke {
+            assert!(futures::poll!(&mut send).is_pending());
+            registry.replace(HashMap::new());
+            let error = send.await.expect_err("the queued encode was sent");
+            assert!(error.contains(STALE_POOL_TLS_POLICY), "{error}");
+        } else {
+            send.await.expect("this pool allows plaintext");
+        }
+    }
+    TokenSpeedEncoderClient::forget_cached(&url);
+    engine.abort();
+}
+
+/// A keyed encode worker whose pool no longer allows plaintext gets no
+/// encode call: the call would carry its key in clear text.
+#[tokio::test]
+async fn an_encode_call_is_not_sent_once_the_pool_revokes_plaintext() {
+    use smg_worker::{
+        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        inference_pool::InferencePoolKey,
     };
+
+    use crate::routers::grpc::test_engine::mock_encoder_asking;
 
     const KEY: &str = "made-up-key";
     let (url, engine) = mock_encoder_asking(KEY).await;
@@ -531,15 +588,7 @@ async fn an_encode_call_is_not_sent_once_the_pool_revokes_plaintext() {
         .api_key(KEY)
         .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(registry, pool))
         .build();
-    let item = TokenSpeedMultimodalItem {
-        modality: TokenSpeedModality::Image,
-        encoder_input: TokenSpeedTensor::inline(vec![0u8; 4], vec![1], "float32".to_string()),
-        model_specific_tensors: HashMap::new(),
-        placeholder_token_id: None,
-        mm_placeholders: vec![(4, 2)],
-        content_hash: vec![7; 32],
-    };
-    let sent = PreparedEncodeItem::tokenspeed(item, false, 0)
+    let sent = grpc_encode_item()
         .dispatch(&worker, EncodeTarget::Grpc, 42, CountAtSend::default())
         .await;
     assert_eq!(sent, Err(STALE_POOL_TLS_POLICY.to_string()));
@@ -561,7 +610,7 @@ async fn encode_sends_that_meet_a_new_endpoint_together_share_its_pool() {
         tokio::time::timeout(
             Duration::from_millis(200),
             send_tokenspeed_encode_rpc(
-                endpoint.clone(),
+                &endpoint,
                 EngineDial::default(),
                 tokenspeed_encoder::EncodeRequest::default(),
                 CountAtSend::default(),

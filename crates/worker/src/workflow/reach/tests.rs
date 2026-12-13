@@ -322,7 +322,7 @@ async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
     grpc_health_answer(&connector, url, 5, another)
         .await
         .expect_err("another runtime's service does not answer there");
-    let err = do_grpc_health_check(&connector, url, 5, runtime, &EngineDial::default(), None)
+    let err = do_grpc_health_check(&connector, url, 5, runtime, &EngineDial::default())
         .await
         .expect_err("an engine reporting not healthy must not pass the probe");
     assert_eq!(
@@ -343,7 +343,7 @@ async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
         healthy: true,
         message: String::new(),
     }));
-    do_grpc_health_check(&connector, url, 5, runtime, &EngineDial::default(), None)
+    do_grpc_health_check(&connector, url, 5, runtime, &EngineDial::default())
         .await
         .expect("a healthy engine passes the probe");
     try_grpc_reachable(&connector, url, 5)
@@ -351,10 +351,7 @@ async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
         .expect("a healthy engine is reachable");
 }
 
-/// Revoking a plaintext `InferencePool` policy while `connect_grpc` is in
-/// flight must abort before sending the `health_answer` RPC in both
-/// `grpc_health_answer_guarded` and `try_grpc_reachable_guarded`, returning
-/// `POOL_TLS_SUPERSEDED` so registration fails closed without retrying.
+/// Both probes must return `POOL_TLS_SUPERSEDED` so registration stops retrying.
 #[tokio::test]
 async fn grpc_health_probe_aborts_before_health_rpc_when_policy_revoked_during_connect() {
     use std::{
@@ -484,8 +481,7 @@ async fn grpc_health_probe_aborts_before_health_rpc_when_policy_revoked_during_c
         "grpc://10.0.0.9:50051",
         5,
         GRPC_RUNTIMES[0],
-        &EngineDial::default(),
-        Some(&guard),
+        &EngineDial::default().with_policy_guard(Some(guard)),
     )
     .await
     .expect_err("revoking plaintext during connect_grpc must abort before health_answer");
@@ -496,15 +492,14 @@ async fn grpc_health_probe_aborts_before_health_rpc_when_policy_revoked_during_c
         "health_answer RPC must never be sent after mid-connect revocation"
     );
 
-    // 2. Per-runtime fan-out in `try_grpc_reachable_guarded` (DetectConnectionModeStep).
+    // 2. Per-runtime fan-out in `try_grpc_reachable_with` (DetectConnectionModeStep).
     registry.replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
     let guard = PoolTlsPolicyGuard::plaintext(registry, pool_key);
-    let err = try_grpc_reachable_guarded(
+    let err = try_grpc_reachable_with(
         &connector,
         "grpc://10.0.0.9:50051",
         5,
-        &EngineDial::default(),
-        Some(&guard),
+        &EngineDial::default().with_policy_guard(Some(guard)),
     )
     .await
     .expect_err("revoking plaintext during fan-out connect must abort before health_answer");
@@ -512,7 +507,7 @@ async fn grpc_health_probe_aborts_before_health_rpc_when_policy_revoked_during_c
     assert_eq!(
         health_calls.load(Ordering::SeqCst),
         0,
-        "no health_answer RPC may be sent during try_grpc_reachable_guarded after revocation"
+        "no health_answer RPC may be sent during try_grpc_reachable_with after revocation"
     );
 }
 
@@ -531,4 +526,23 @@ async fn the_keyed_grpc_reach_check_connects_with_the_key() {
     let connector = CountingConnector::default();
     let _ = try_grpc_reachable(&connector, "grpc://10.0.0.9:50051", 5).await;
     assert!(connector.keys().iter().all(Option::is_none));
+}
+
+#[tokio::test]
+async fn a_keyed_reach_checks_the_original_address_and_key_before_the_transport_dial() {
+    let connector = ScriptedConnector::default().refusing_the_dial("transport dial");
+    for (url, key, reason) in [
+        ("grpc://engine:9000", Some("secret"), "transport dial"),
+        ("engine:9000", None, "transport dial"),
+        ("engine:9000", Some("secret"), "explicit grpc://"),
+        ("grpcs://engine:9000", Some("secret"), "authenticated TLS"),
+        ("grpc://engine:9000", Some("secret "), "gRPC header"),
+    ] {
+        let dial = EngineDial::for_key(key);
+        let error = try_grpc_reachable_with(&connector, url, 5, &dial)
+            .await
+            .expect_err("no successful dial");
+        assert!(error.contains(reason), "{url} {error}");
+        assert!(!error.contains("secret"));
+    }
 }

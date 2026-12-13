@@ -14,8 +14,8 @@ use crate::{
     model_type::{Endpoint, ModelType},
     pd::pairing::PdPairing,
     worker::{
-        ConnectionMode, ConstrainedDecoding, GrammarStart, HealthCheckConfig, ProviderType,
-        TagVocabulary, WorkerSpec,
+        ConnectionMode, ConstrainedDecoding, EngineDial, GrammarStart, HealthCheckConfig,
+        ProviderType, TagVocabulary, WorkerSpec,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -131,6 +131,18 @@ pub const KEYED_GRPC_NEEDS_TLS: &str =
 pub const KEYED_GRPC_NEEDS_EXPLICIT_URL: &str =
     "a keyed gRPC worker needs an explicit grpc:// URL. The worker channel sends the key in clear text.";
 
+pub(crate) const UNSENT_KEY: &str = "the worker's API key cannot travel in a gRPC header";
+
+impl EngineDial {
+    /// Check the original address before adding a scheme. A malformed key cannot authorize an anonymous probe.
+    pub fn check_grpc(&self, url: &str) -> Result<(), &'static str> {
+        if self.key_unsent() {
+            return Err(UNSENT_KEY);
+        }
+        check_worker_key(url, Some(ConnectionMode::Grpc), self.api_key().is_some())
+    }
+}
+
 /// Check the address and the worker's transport before sending a key.
 pub fn check_worker_key(
     url: &str,
@@ -158,17 +170,21 @@ pub fn check_worker_key(
 }
 
 impl WorkerSpec {
+    // A registration spec defaults to HTTP before connection detection.
+    pub(crate) fn key_transport(&self) -> ConnectionMode {
+        if self.url.starts_with("grpc://") {
+            ConnectionMode::Grpc
+        } else {
+            self.connection_mode
+        }
+    }
+
     /// Check the transport before probing or reusing a worker connection.
     pub fn check_key(&self) -> Result<(), &'static str> {
         if self.api_key.is_none() {
             return Ok(());
         }
-        // A registration spec defaults to HTTP before connection detection.
-        let mode = if self.url.starts_with("grpc://") {
-            ConnectionMode::Grpc
-        } else {
-            self.connection_mode
-        };
+        let mode = self.key_transport();
         check_worker_key(&self.url, Some(mode), true)?;
         if let (ConnectionMode::Grpc, Some(base)) = (mode, &self.dp_base_url) {
             check_worker_key(base, Some(ConnectionMode::Grpc), true)?;

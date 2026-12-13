@@ -601,6 +601,11 @@ async fn a_keyed_grpc_label_refresh_requires_a_grpc_url_before_dialing() {
         ),
         (grpc.as_str(), ConnectionMode::Http, "requires gRPC"),
         (grpcs.as_str(), ConnectionMode::Http, "authenticated TLS"),
+        (
+            "https://worker-a:9000",
+            ConnectionMode::Grpc,
+            "authenticated TLS",
+        ),
     ] {
         let error = discover_engine_labels(
             &client,

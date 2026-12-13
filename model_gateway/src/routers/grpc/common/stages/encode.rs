@@ -51,9 +51,8 @@ use smg_grpc_client::{
 use smg_worker::identity::basic::WorkerType;
 use smg_worker::{
     connection::http_client::STALE_POOL_TLS_POLICY,
-    identity::{
-        basic::{is_tls_policy_current, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard},
-        metadata::check_worker_key,
+    identity::basic::{
+        is_tls_policy_current, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard,
     },
     pd::prepared_input,
     worker::EngineDial,
@@ -324,17 +323,16 @@ impl PreparedEncodeItem {
                     .unwrap_or_default();
                 let _shm_guard = TokenSpeedShmCleanupGuard(shm_handles);
                 match target {
-                    // The call carries the worker's key: it is sent only
-                    // while the worker's pool still allows plaintext.
+                    // Refuse before checkout too, so a revoked worker cannot replace a keyed pool.
                     EncodeTarget::Grpc if !is_tls_policy_current(worker) => {
                         Err(STALE_POOL_TLS_POLICY.to_string())
                     }
                     EncodeTarget::Grpc => {
-                        let key = worker.api_key().map(String::as_str);
-                        check_worker_key(worker.url(), Some(ConnectionMode::Grpc), key.is_some())?;
-                        let dial = EngineDial::for_key(key);
-                        send_tokenspeed_encode_rpc(worker.url().to_string(), dial, request, count)
-                            .await
+                        let endpoint = worker.base_url();
+                        let dial = EngineDial::for_worker(worker);
+                        dial.check_grpc(worker.url())?;
+                        dial.check_grpc(endpoint)?;
+                        send_tokenspeed_encode_rpc(endpoint, dial, request, count).await
                     }
                     EncodeTarget::Zmq { rendezvous } => {
                         send_tokenspeed_encode_frame(worker, &rendezvous, request, count).await

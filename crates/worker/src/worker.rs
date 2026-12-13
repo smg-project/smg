@@ -1199,30 +1199,36 @@ impl std::str::FromStr for MmProcessingMode {
 
 // ── Engine dial ─────────────────────────────────────────────────────
 
-/// What a dial to a worker's gRPC engine brings beside its address: the
-/// worker's API key, where its registration states one.
-///
-/// A connection made with a key sends it on every call, as
-/// `authorization: Bearer KEY`, the form an HTTP worker's key takes on
-/// every request to it. A dial with no key ([`EngineDial::default`]) sends
-/// none. The key never prints: the debug form writes `<redacted>`.
+/// A retained channel must still have permission to send when it is ready.
+pub trait GrpcSendPolicy: Send + Sync {
+    fn check(&self) -> Result<(), &'static str>;
+}
+
+/// The live transport policy and bearer key for every gRPC call. Debug output masks the key.
 #[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct EngineDial {
     api_key: Option<String>,
     key_unsent: bool,
+    policy: Option<Arc<dyn GrpcSendPolicy>>,
 }
 
 impl EngineDial {
-    /// The dial of a worker whose registration states `key`, or none.
     pub fn for_key(key: Option<&str>) -> Self {
         key.map_or_else(Self::default, |key| Self::default().with_api_key(key))
     }
 
-    /// This dial with `key` as the worker's API key. The dial keeps none for
-    /// an empty key, which states no key, and none for a key that a gRPC
-    /// header cannot carry (a space or tab at its end, a control character):
-    /// such a worker is dialed with no key, as before keys were sent.
+    #[must_use]
+    pub fn with_policy_guard(mut self, guard: Option<impl GrpcSendPolicy + 'static>) -> Self {
+        self.policy = guard.map(|guard| Arc::new(guard) as Arc<dyn GrpcSendPolicy>);
+        self
+    }
+
+    pub fn policy_guard(&self) -> Option<&Arc<dyn GrpcSendPolicy>> {
+        self.policy.as_ref()
+    }
+
+    /// Empty means no key. A nonempty key that HTTP/2 cannot carry sets `key_unsent`.
     #[must_use]
     pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
         let key = key.into();
@@ -1232,20 +1238,16 @@ impl EngineDial {
         self
     }
 
-    /// The worker's API key, `None` for a worker that states none.
     pub fn api_key(&self) -> Option<&str> {
         self.api_key.as_deref()
     }
 
-    /// Whether the worker states a key that this dial does not send, because
-    /// a gRPC header cannot carry it.
     pub fn key_unsent(&self) -> bool {
         self.key_unsent
     }
 }
 
-/// Whether `Bearer KEY` is a field value HTTP/2 carries: a key that is not
-/// empty, holds no control character and ends in no space or tab.
+/// HTTP/2 allows a tab inside the field value but no trailing whitespace.
 fn header_carries(key: &str) -> bool {
     !key.is_empty()
         && !key.ends_with([' ', '\t'])
@@ -3061,25 +3063,21 @@ mod debug_tests {
             format!("{bare:?}"),
             "EngineDial { api_key: None, key_unsent: false }"
         );
-        // An empty key states none; keys a gRPC header cannot carry are
-        // stated and not sent.
-        let empty = EngineDial::for_key(Some(""));
-        assert_eq!((empty.api_key(), empty.key_unsent()), (None, false));
-        for key in [
-            "made-up-key ",
-            "made-up-key\t",
-            "made-up\nkey",
-            "made-up\u{7f}key",
+        for (key, expected, unsent) in [
+            ("", None, false),
+            ("made-up-key ", None, true),
+            ("made-up-key\t", None, true),
+            ("made-up\nkey", None, true),
+            ("made-up\u{7f}key", None, true),
+            ("made up\tkey", Some("made up\tkey"), false),
         ] {
             let dial = EngineDial::for_key(Some(key));
-            assert_eq!((dial.api_key(), dial.key_unsent()), (None, true), "{key:?}");
+            assert_eq!(
+                (dial.api_key(), dial.key_unsent()),
+                (expected, unsent),
+                "{key:?}"
+            );
         }
-        let inner = EngineDial::default().with_api_key("made up\tkey");
-        assert_eq!(
-            inner.api_key(),
-            Some("made up\tkey"),
-            "inner blanks are carried"
-        );
     }
 
     #[test]

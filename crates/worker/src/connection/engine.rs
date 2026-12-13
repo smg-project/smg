@@ -24,8 +24,19 @@ use tokio::sync::OnceCell;
 
 use crate::{
     common_proto::KvEventBatch,
-    worker::{EngineDial, ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType},
+    connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
+    worker::{
+        EngineDial, GrpcSendPolicy, ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType,
+    },
 };
+
+impl GrpcSendPolicy for PoolTlsPolicyGuard {
+    fn check(&self) -> Result<(), &'static str> {
+        (self.expected_digest().is_none() && self.is_current())
+            .then_some(())
+            .ok_or(STALE_POOL_TLS_POLICY)
+    }
+}
 
 type ConnectionCell = OnceCell<Arc<dyn EngineConnection>>;
 

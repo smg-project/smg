@@ -18,6 +18,7 @@ use tokio::{
 };
 
 pub use super::metadata::WorkerMetadata;
+use super::metadata::UNSENT_KEY;
 pub(crate) use crate::runtime::COLD_PREFILL_TOKENS_PER_SEC;
 // The wire type, re-exported beside the worker that carries it
 pub use crate::worker::ConnectionMode;
@@ -84,13 +85,6 @@ pub const NIXL_CONNECTOR: &str = "NixlConnector";
 
 /// The MoRI-IO KV connector's name
 pub const MORIIO_CONNECTOR: &str = "MoRIIOConnector";
-
-/// The one warning of a gRPC worker whose API key a gRPC header cannot carry
-/// (a space or tab at its end, a control character): its engine is dialed
-/// with no key. It is said once for each connection that is made, and a
-/// registration's failed gRPC check names it. The words name no part of the key.
-pub(crate) const UNSENT_KEY: &str =
-    "the worker's API key cannot travel in a gRPC header; its engine is dialed with no key";
 
 /// Worker label naming a MoRI-IO engine's transfer mode, `read` or `write`.
 pub const MORIIO_MODE_LABEL: &str = "moriio_mode";
@@ -1102,6 +1096,13 @@ pub fn tls_policy_guard<W: Worker + ?Sized>(worker: &W) -> Option<PoolTlsPolicyG
     own.and_then(|basic| basic.http_client.policy_guard().cloned())
 }
 
+impl EngineDial {
+    pub fn for_worker(worker: &dyn Worker) -> Self {
+        Self::for_key(worker.api_key().map(String::as_str))
+            .with_policy_guard(tls_policy_guard(worker))
+    }
+}
+
 /// The client of an HTTP worker's admin post, or the post's failure where
 /// the host built no client for the worker.
 fn admin_http_client<W: Worker + ?Sized>(
@@ -1161,6 +1162,7 @@ pub(crate) enum ZmqRankDiscovery {
 
 /// Basic worker implementation
 pub struct BasicWorker {
+    pub(crate) key_check: Result<(), &'static str>,
     pub(crate) zmq_rank_discovery: ZmqRankDiscovery,
     pub metadata: WorkerMetadata,
     /// The prepared-input capability among the worker's labels, parsed once
@@ -1240,6 +1242,7 @@ pub struct BasicWorker {
 impl Clone for BasicWorker {
     fn clone(&self) -> Self {
         Self {
+            key_check: self.key_check,
             metadata: self.metadata.clone(),
             zmq_rank_discovery: self.zmq_rank_discovery.clone(),
             prepared_input: self.prepared_input.clone(),
@@ -1489,21 +1492,22 @@ impl BasicWorker {
     /// Only a replacement that dials the same base address adopts it. The
     /// URL alone does not say so: a host may key a worker by a URL of its own
     /// and state the engine's address beside it, and a replacement under that
-    /// key whose address moved reads another engine. A gRPC replacement whose
-    /// API key changed adopts nothing either: the connection sends the key it
-    /// was made with on every call.
+    /// key whose address moved reads another engine. A gRPC channel also
+    /// retains its key and live policy, which can belong to another registry.
     ///
     /// `zmq_connect_started` is deliberately left cleared rather than copied:
     /// the shared cell already dedupes a handshake in flight, and a cleared
     /// guard lets the replacement retry (and signal under its own revision) if
     /// that handshake fails.
     fn adopt_backend_client_from(&self, other: &BasicWorker) {
-        if self.metadata.spec.check_key().is_err()
+        if self.key_check.is_err()
             || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
             || self.metadata.base_url() != other.metadata.base_url()
             || (self.metadata.spec.connection_mode == ConnectionMode::Grpc
-                && self.api_key() != other.api_key())
+                && (self.api_key() != other.api_key()
+                    || self.http_client_policy_guard().is_some()
+                    || other.http_client_policy_guard().is_some()))
             || self.engine_connection.load_full().get().is_some()
         {
             return;
@@ -2254,16 +2258,12 @@ impl Worker for BasicWorker {
         match self.metadata.spec.connection_mode {
             ConnectionMode::Http => Ok(None),
             ConnectionMode::Grpc => {
-                if let Err(reason) = self.metadata.spec.check_key() {
-                    return Err(WorkerError::ConnectionFailed {
-                        url: self.metadata.spec.url.clone(),
-                        reason: reason.to_owned(),
-                    });
-                }
-                let stale_err = || WorkerError::ConnectionFailed {
+                let refused = |reason: &str| WorkerError::ConnectionFailed {
                     url: self.metadata.spec.url.clone(),
-                    reason: STALE_POOL_TLS_POLICY.to_string(),
+                    reason: reason.to_owned(),
                 };
+                self.key_check.map_err(refused)?;
+                let stale_err = || refused(STALE_POOL_TLS_POLICY);
                 if !self.http_client.is_policy_current() {
                     return Err(stale_err());
                 }
@@ -2306,9 +2306,7 @@ impl Worker for BasicWorker {
                             // DP-expanded workers carry a `{base}@{rank}` URL; connect to the base
                             let connected = match &self.engine_connector {
                                 Some(connector) => {
-                                    // The worker's key rides every call.
-                                    let dial =
-                                        EngineDial::for_key(self.api_key().map(String::as_str));
+                                    let dial = EngineDial::for_worker(self);
                                     let connected = connector
                                         .connect_grpc_with(
                                             self.metadata.base_url(),
@@ -2319,7 +2317,7 @@ impl Worker for BasicWorker {
                                     if connected.is_ok() && dial.key_unsent() {
                                         tracing::warn!(
                                             worker = %self.metadata.redacted_url,
-                                            "{UNSENT_KEY}"
+                                            "{UNSENT_KEY}, connected without a key"
                                         );
                                     }
                                     connected

@@ -346,6 +346,30 @@ async fn a_bare_grpc_address_registers_without_the_hosts_key_and_refuses_an_api_
     assert!(err.to_string().contains("answers gRPC"), "{err}");
 }
 
+#[tokio::test]
+async fn a_failed_bare_probe_explains_when_grpc_gets_a_key_and_still_retries() {
+    let refused = RefusedAddress::reserve();
+    for code in [tonic::Code::Unauthenticated, tonic::Code::Unavailable] {
+        for key in [Some("worker-secret"), None] {
+            let engine = Arc::new(ScriptedAnswers::answering_health(Err(code)));
+            let connector = ScriptedConnector::default().with_engine(GRPC_RUNTIMES[0], engine);
+            let mut spec = WorkerSpec::new(format!("127.0.0.1:{}", refused.port()));
+            spec.api_key = key.map(str::to_owned);
+            let mut ctx = local_context(ProbingHost::new(false, connector), spec);
+            let err = DetectConnectionModeStep
+                .execute(&mut ctx)
+                .await
+                .expect_err("both probes fail");
+            let message = err.to_string();
+            assert_eq!(message.contains("explicit grpc://"), key.is_some(), "{err}");
+            assert!(!message.contains("worker-secret"), "{err}");
+            assert!(<DetectConnectionModeStep as StepExecutor<
+                WorkerRegistrationWorkflowData<ProbingHost>,
+            >>::is_retryable(&DetectConnectionModeStep, &err));
+        }
+    }
+}
+
 /// A gRPC engine still loading answers no gRPC probe, and its port answers HTTP/1.1 with
 /// nothing: no request carries the key, nor the address's userinfo.
 #[tokio::test]
@@ -479,8 +503,8 @@ async fn a_keyed_bare_address_sends_the_key_to_the_route_it_identified() {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("must name its transport"), "{err}");
-        // A keyed worker cannot register under either gRPC scheme, so the refusal names neither.
-        assert!(!err.to_string().contains("grpc://"), "{err}");
+        // Only plaintext gRPC supports a worker key.
+        assert!(err.to_string().contains("grpc://"), "{err}");
         assert!(!err.to_string().contains("grpcs://"), "{err}");
         assert!(!<DetectConnectionModeStep as StepExecutor<
             WorkerRegistrationWorkflowData<ProbingHost>,
@@ -566,25 +590,39 @@ async fn an_explicit_grpc_address_no_engine_answers_at_fails_the_step() {
     assert_eq!(ctx.data.connection_mode, None);
 }
 
-/// A failed gRPC check names a stated key that no gRPC header carries, so
-/// the refusal of an engine that asks for it reads as the key's, in words
-/// that hold no part of it. A key that was sent is not named.
 #[tokio::test]
-async fn a_failed_grpc_check_names_a_key_it_did_not_send() {
-    let url = "grpc://worker-a:9000";
-    for (key, named) in [
-        ("made-up-key\n", true),
-        ("made-up-key ", true),
-        ("made-up-key", false),
+async fn an_invalid_grpc_key_stops_registration_before_any_probe() {
+    for (key, valid) in [
+        (None, true),
+        (Some(""), true),
+        (Some("made-up-key"), true),
+        (Some("made-up-key\n"), false),
+        (Some("made-up-key "), false),
+        (Some("made-up-key\t"), false),
+        (Some("made-up\u{7f}key"), false),
     ] {
-        let mut spec = WorkerSpec::new(url);
-        spec.api_key = Some(key.to_owned());
-        let mut ctx = local_context(host(false), spec);
-
-        let err = DetectConnectionModeStep.execute(&mut ctx).await;
-        let message = err.unwrap_err().to_string();
-        assert_eq!(message.contains(UNSENT_KEY), named, "{url}: {message}");
-        assert!(!message.contains("made-up"), "{message}");
+        let mut spec = WorkerSpec::new("grpc://worker-a:9000");
+        spec.api_key = key.map(str::to_owned);
+        let host = ProbingHost::new(false, grpc_engine(true));
+        let mut ctx = local_context(Arc::clone(&host), spec);
+        let result = DetectConnectionModeStep.execute(&mut ctx).await;
+        if valid {
+            assert_eq!(result.expect("the engine answers"), StepResult::Success);
+            assert!(host.connects() > 0);
+        } else {
+            assert_eq!(host.connects(), 0, "an invalid key reached the engine");
+            let err = result.expect_err("the key cannot be sent");
+            assert!(
+                err.to_string().contains("cannot travel in a gRPC header"),
+                "{err}"
+            );
+            assert!(!err.to_string().contains("made-up"), "{err}");
+            assert!(!<DetectConnectionModeStep as StepExecutor<
+                WorkerRegistrationWorkflowData<ProbingHost>,
+            >>::is_retryable(
+                &DetectConnectionModeStep, &err
+            ));
+        }
     }
 }
 

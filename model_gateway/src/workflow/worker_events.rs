@@ -43,7 +43,7 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
             if let Some(WorkerEvent::Removed { worker, .. }) = &event {
                 RemoveFromPolicyRegistryStep::forget_encode_pool_if_unserved(
                     &context.worker_registry,
-                    worker.url(),
+                    worker.base_url(),
                 );
             }
             match event {

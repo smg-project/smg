@@ -163,6 +163,84 @@ fn found(url: &str) -> WorkerJob {
 const WORKER_KEY: &str = "discovery-key";
 
 #[tokio::test]
+async fn the_model_info_fallback_checks_the_original_address_and_key() {
+    use smg_worker::{test_support::CountingConnector, worker::EngineDial};
+
+    for (url, key, dials) in [
+        ("grpc://engine:1", Some(WORKER_KEY), 1),
+        ("engine:1", None, 1),
+        ("engine:1", Some(WORKER_KEY), 0),
+        ("https://engine:1", Some(WORKER_KEY), 0),
+        ("grpc://engine:1", Some("bad\n"), 0),
+    ] {
+        let connector = CountingConnector::default();
+        super::implements_no_model_info(&connector, url, "vllm", &EngineDial::for_key(key)).await;
+        assert_eq!(connector.connects(), dials, "{url}");
+    }
+}
+
+#[tokio::test]
+async fn a_replica_checks_the_original_discovery_address_before_applying_its_key() {
+    use crate::engine::WireModes;
+
+    let grpc = "grpc://engine:50051";
+    let http = "http://engine:50051";
+    let bare = "engine:50051";
+    for (original, engine, wire_modes, keyed) in [
+        (grpc, grpc, WireModes::GRPC, true),
+        (bare, grpc, WireModes::GRPC, false),
+        (http, grpc, WireModes::GRPC, false),
+        ("grpcs://engine:50051", grpc, WireModes::GRPC, false),
+        (bare, http, WireModes::HTTP, true),
+        (http, http, WireModes::HTTP, true),
+    ] {
+        for (dp_size, dp_rank) in [(1, 0_u16), (2, 0), (2, 1)] {
+            let local = FoundDial {
+                credential: Some(WORKER_KEY.to_owned()),
+                ..FoundDial::default()
+            };
+            let (store, objects, _writer) = door_of(true, local);
+            let key = if dp_size == 1 {
+                engine.to_owned()
+            } else {
+                rank_url(engine, usize::from(dp_rank))
+            };
+            let facts = WorkerFacts {
+                key: key.clone(),
+                engine: engine.to_owned(),
+                models: vec!["served".to_owned()],
+                dp_size,
+                dp_rank,
+                wire_modes,
+                engine_kind: "vllm".to_owned(),
+                ..WorkerFacts::default()
+            };
+            let maker = Registrant::provider("discovery", original).expect("discovery");
+            objects
+                .upsert(&store, facts, maker)
+                .expect("a discovery row");
+            let worker = objects.registry().get_by_url(&key).expect("the worker");
+            assert_eq!(
+                worker.api_key().map(String::as_str),
+                keyed.then_some(WORKER_KEY),
+                "{original} as {key}"
+            );
+            assert_eq!(
+                worker.engine_connector().is_some(),
+                keyed,
+                "{original} as {key}"
+            );
+            if !keyed {
+                assert!(
+                    worker.engine_connection().await.is_err(),
+                    "{original} as {key}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_replica_with_a_key_refuses_an_existing_grpc_worker_with_an_http_url() {
     use crate::engine::WireModes;
 
@@ -187,7 +265,7 @@ async fn a_replica_with_a_key_refuses_an_existing_grpc_worker_with_an_http_url()
         .upsert(&store, facts, maker)
         .expect("the worker row");
     let worker = objects.registry().get_by_url(&url).expect("a worker");
-    assert_eq!(worker.api_key().map(String::as_str), Some(WORKER_KEY));
+    assert!(worker.api_key().is_none());
     let error = worker.engine_connection().await.err().expect("refused");
     assert!(
         error.to_string().contains("explicit grpc:// URL"),

@@ -1514,9 +1514,8 @@ fn engine_id_may_be_stale(launched_status: WorkerStatus, worker: &dyn Worker) ->
 /// complete (retry later) from an engine that reports no id (nothing to
 /// retry).
 ///
-/// The read carries the worker's key, so it is asked only while the
-/// worker's pool policy still allows plaintext: before the dial and again
-/// before the call.
+/// The call carries the worker's key. Check plaintext permission before
+/// the dial and again before the RPC in case the policy changed.
 async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String> {
     let policy_current = || {
         is_tls_policy_current(worker)
@@ -1527,7 +1526,7 @@ async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String
     let connected = match worker.engine_connector() {
         Some(connector) => {
             let runtime = worker.metadata().spec.runtime_type;
-            let dial = EngineDial::for_key(worker.api_key().map(String::as_str));
+            let dial = EngineDial::for_worker(worker);
             connector
                 .connect_grpc_with(&grpc_base_url(worker.base_url()), runtime, &dial)
                 .await
