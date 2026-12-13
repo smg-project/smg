@@ -2,7 +2,7 @@ use std::sync::{Condvar, Mutex};
 
 use llm_multimodal::{
     types::{ImageDetail, ImageSize},
-    ImageSource, Tokenizer, TransformError, TransparencyPolicy, VisionPreProcessor,
+    EncoderInput, ImageSource, Tokenizer, TransformError, TransparencyPolicy, VisionPreProcessor,
 };
 use ndarray::Array2;
 
@@ -1532,4 +1532,104 @@ async fn independent_bf16_images_match_uncached_with_mixed_hits_and_budget_bypas
             }
         }
     }
+}
+
+/// A single-image `EncoderInput::U8` from a pooled processor keeps its pooled
+/// class when uncached, and is shrunk to its exact `nbytes()` before entering
+/// the pixel cache so retained capacity matches what the cache charges.
+#[tokio::test]
+async fn cached_u8_single_image_shrinks_backing_capacity_to_nbytes() {
+    let image = Arc::new(ImageFrame::new(
+        image::RgbImage::from_pixel(224, 224, image::Rgb([17, 42, 199])).into(),
+        Default::default(),
+        Default::default(),
+        ImageSource::InlineBytes,
+        "gemma4-u8-single".to_string(),
+    ));
+    let batch = MediaBatch::Images(vec![Arc::clone(&image)]);
+    let model = "gemma4";
+    let (mut components, _, _) = setup(true, false);
+    let config = MultimodalModelConfig::new(
+        serde_json::json!({"model_type": model}),
+        PreProcessorConfig::default(),
+        None,
+    );
+    let registry = Arc::clone(&components.model_registry);
+    let spec = registry
+        .lookup(&ModelMetadata {
+            model_id: model,
+            tokenizer: &NoTokenizer,
+            config: &config.config,
+        })
+        .unwrap();
+    let wire = Some(EncoderDtype::Uint8);
+
+    // Uncached path preserves power-of-two buffer_pool reuse.
+    let uncached = {
+        let ctx = context(&components, &config, spec, model, model, wire, None);
+        preprocess_batch(&batch, &ctx, None).await.unwrap()
+    };
+    let expected_bytes = uncached.encoder_input.write_as(EncoderDtype::Uint8);
+    let nbytes = uncached.encoder_input.nbytes();
+    let pooled_cap = llm_multimodal::buffer_pool::allocation_capacity(nbytes);
+    assert!(
+        pooled_cap > nbytes,
+        "test image must sit strictly below its buffer_pool class ({nbytes} vs {pooled_cap})"
+    );
+    let EncoderInput::U8 { patches, .. } = uncached.encoder_input else {
+        panic!("expected Gemma 4 device-normalized input to be EncoderInput::U8");
+    };
+    let (uncached_raw, _) = patches.into_raw_vec_and_offset();
+    assert_eq!(uncached_raw.len(), nbytes);
+    assert_eq!(
+        uncached_raw.capacity(),
+        pooled_cap,
+        "uncached path must keep buffer_pool allocation class"
+    );
+
+    // Cached path shrinks the stored U8 tensor's backing Vec to logical nbytes().
+    let cache = Arc::new(PixelCache::new(64 << 20));
+    components.pixel_cache = Some(Arc::clone(&cache));
+    let fingerprint = {
+        let ctx = context(&components, &config, spec, model, model, wire, None);
+        let fill = preprocess_modality(&batch, &ctx).await.unwrap();
+        assert_eq!(
+            fill.encoder_input.write_as(EncoderDtype::Uint8),
+            expected_bytes
+        );
+        let replay = preprocess_modality(&batch, &ctx).await.unwrap();
+        assert_eq!(
+            replay.encoder_input.write_as(EncoderDtype::Uint8),
+            expected_bytes
+        );
+        image_cache_fingerprint(&ctx).unwrap()
+    };
+    let key = PixelCacheKey {
+        image_hash: image.hash.clone(),
+        config_fingerprint: fingerprint,
+    };
+    let cached = cache.get(&key).expect("single Gemma 4 U8 image is cached");
+    assert_eq!(cached.preprocessed.encoder_input.nbytes(), nbytes);
+    assert!(cached
+        .preprocessed
+        .encoder_input
+        .shared_allocation()
+        .is_none());
+
+    // Drop the cache so `cached` is the sole owner and inspect its raw Vec capacity.
+    drop(components);
+    drop(cache);
+    let entry = Arc::try_unwrap(cached).expect("sole owner of cached entry");
+    let EncoderInput::U8 { patches, .. } = entry.preprocessed.encoder_input else {
+        panic!("expected cached Gemma 4 input to remain EncoderInput::U8");
+    };
+    let (cached_raw, offset) = patches.into_raw_vec_and_offset();
+    assert_eq!(offset, Some(0));
+    assert_eq!(cached_raw.len(), nbytes);
+    assert_eq!(
+        cached_raw.capacity(),
+        nbytes,
+        "cached U8 backing capacity must equal logical nbytes() charged by PixelCache"
+    );
+    assert_eq!(cached_raw, expected_bytes);
 }

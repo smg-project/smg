@@ -79,6 +79,7 @@ impl KimiK3Processor {
                 merge_size: DEFAULT_MERGE_SIZE,
                 in_patch_limit: DEFAULT_IN_PATCH_LIMIT,
                 patch_limit_on_one_side: DEFAULT_PATCH_LIMIT_ON_ONE_SIDE,
+                normalize: true,
                 mean: KIMI_K3_MEAN,
                 std: KIMI_K3_STD,
             },
@@ -137,6 +138,10 @@ impl VisionPreProcessor for KimiK3Processor {
 
     fn default_std(&self) -> [f64; 3] {
         KIMI_K3_STD
+    }
+
+    fn emits_pixel_bytes(&self) -> bool {
+        !self.params.normalize
     }
 
     fn preprocess(
