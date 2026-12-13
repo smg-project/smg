@@ -6191,25 +6191,23 @@ fn torch_cubic_passes(
     // The tests the path makes, cheapest first, so that a resize the path
     // gives to the nesting stops at the first that refuses it: the fewest
     // values before either axis is scanned, the height axis (a few entries
-    // where the width has thousands) before the width axis.
-    if x_axis.len().saturating_mul(y_axis.len()) >= CUBIC_KEPT_MIN_VALUES {
-        if let Some(source) = tensor.as_slice() {
-            let y_run = StridedTaps::of(y_axis);
-            if cubic_whole_stride(y_axis, y_run.as_ref()).is_some() {
-                let x_run = StridedTaps::of(x_axis);
-                let path = torch_cubic_path(x_axis, y_axis, x_run.as_ref(), y_run.as_ref());
-                if let CubicPath::Kept { stride } = path {
-                    debug_assert_eq!(
-                        x_run.as_ref().map(|run| run.stride),
-                        Some(stride),
-                        "the kept path's stride is its strided run's"
-                    );
-                    return torch_cubic_kept(source, tensor.dim(), x_axis, y_axis, x_run.as_ref());
-                }
-            }
-        }
-    }
-    torch_cubic_passes_nested(tensor, x_axis, y_axis)
+    // where the width has thousands) before the width axis. The nesting
+    // stays the one early return below: reached any other way it compiled to
+    // more instructions.
+    let y_run = (x_axis.len().saturating_mul(y_axis.len()) >= CUBIC_KEPT_MIN_VALUES)
+        .then(|| StridedTaps::of(y_axis))
+        .flatten();
+    let x_run = cubic_whole_stride(y_axis, y_run.as_ref()).and_then(|_| StridedTaps::of(x_axis));
+    let path = torch_cubic_path(x_axis, y_axis, x_run.as_ref(), y_run.as_ref());
+    let (Some(source), CubicPath::Kept { stride }) = (tensor.as_slice(), path) else {
+        return torch_cubic_passes_nested(tensor, x_axis, y_axis);
+    };
+    debug_assert_eq!(
+        x_run.as_ref().map(|run| run.stride),
+        Some(stride),
+        "the kept path's stride is its strided run's"
+    );
+    torch_cubic_kept(source, tensor.dim(), x_axis, y_axis, x_run.as_ref())
 }
 
 /// [`torch_cubic_kept_passes`] in the form for the stride of `strided`, the
