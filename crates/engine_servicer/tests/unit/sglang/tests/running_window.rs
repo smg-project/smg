@@ -38,7 +38,40 @@ async fn check_windows(args: &str, configured: i32, expected: [u32; 2]) {
         )
     };
     let _first = dial(0, 8).await.expect("rank 0");
-    let _second = dial(1, 16).await.expect("rank 1");
+    let (mut second_in, mut second_out) = dial(1, 16).await.expect("rank 1").split();
+    check_records(&server, args, expected).await;
+
+    wait_until(|| server.engine_ready()).await;
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+    let mut request = generate_request("busy", true, Vec::new());
+    request.data_parallel_rank = Some(1);
+    let mut replies = client
+        .generate(request)
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut second_in).await;
+    let busy = BatchTokenIDSlimOutput {
+        engine_index: 1,
+        ..batch("busy", vec![10], 1, None, Some((1, 2, 50, 1000)))
+    };
+    send(&mut second_out, &busy).await;
+    chunk(replies.message().bounded().await.unwrap().unwrap());
+    let report = info::loads(&server.state, None).expect("GetLoads");
+    assert_eq!(report.loads[1].num_running_reqs, 1, "{args}");
+    check_records(&server, args, expected).await;
+
+    let info = info::server_info(&server.state);
+    let scheduler = info.scheduler_info.expect("scheduler info");
+    let total = if configured == 0 { 8 } else { configured };
+    assert_eq!(
+        scheduler.fields["max_running_requests"].kind,
+        Some(Kind::NumberValue(f64::from(total)))
+    );
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+async fn check_records(server: &SglangServicerServer, args: &str, expected: [u32; 2]) {
     let mut stream = load_records_of(&server.state);
     let mut windows = [0; 2];
     for _ in 0..2 {
@@ -59,13 +92,5 @@ async fn check_windows(args: &str, configured: i32, expected: [u32; 2]) {
         .iter()
         .map(|load| load.max_running_requests)
         .collect();
-    assert_eq!(limits, expected.map(|limit| limit as i32));
-    let info = info::server_info(&server.state);
-    let scheduler = info.scheduler_info.expect("scheduler info");
-    let total = if configured == 0 { 8 } else { configured };
-    assert_eq!(
-        scheduler.fields["max_running_requests"].kind,
-        Some(Kind::NumberValue(f64::from(total)))
-    );
-    server.stop(Duration::from_secs(5)).expect("clean stop");
+    assert_eq!(limits, expected.map(|limit| limit as i32), "{args}");
 }
