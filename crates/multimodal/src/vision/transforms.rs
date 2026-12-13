@@ -6095,6 +6095,15 @@ enum CubicPath {
     Kept { stride: usize },
 }
 
+/// The stride of `run`, the strided run of `axis` ([`StridedTaps::of`]),
+/// where it covers every entry of the axis but at most four clamped at the
+/// edges (a whole ratio; a run of one entry has a stride of 1); `None`
+/// otherwise, and then [`torch_cubic_path`] takes the nesting.
+fn cubic_whole_stride(axis: &[([usize; 4], [f32; 4])], run: Option<&StridedTaps>) -> Option<usize> {
+    run.filter(|run| run.entries.len() + 4 >= axis.len())
+        .map(|run| run.stride)
+}
+
 /// The path of a resize of a tensor in standard layout with the axes
 /// `x_axis` and `y_axis`, whose strided runs are `x_run` and `y_run`
 /// ([`StridedTaps::of`]). The width dots are kept only where the resize has
@@ -6116,14 +6125,13 @@ fn torch_cubic_path(
     x_run: Option<&StridedTaps>,
     y_run: Option<&StridedTaps>,
 ) -> CubicPath {
-    let stride = |axis: &[([usize; 4], [f32; 4])], run: Option<&StridedTaps>| {
-        run.filter(|run| run.entries.len() + 4 >= axis.len())
-            .map(|run| run.stride)
-    };
     if x_axis.len().saturating_mul(y_axis.len()) < CUBIC_KEPT_MIN_VALUES {
         return CubicPath::Nested;
     }
-    match (stride(x_axis, x_run), stride(y_axis, y_run)) {
+    match (
+        cubic_whole_stride(x_axis, x_run),
+        cubic_whole_stride(y_axis, y_run),
+    ) {
         (Some(stride @ 1..=CUBIC_FIXED_STRIDE), Some(1 | 2))
         | (Some(stride @ 1..=CUBIC_THIRD_MAX_STRIDE), Some(3))
         | (Some(stride @ 1..=CUBIC_UNSHARED_MAX_STRIDE), Some(_))
@@ -6157,22 +6165,28 @@ fn torch_cubic_passes(
     x_axis: &[([usize; 4], [f32; 4])],
     y_axis: &[([usize; 4], [f32; 4])],
 ) -> Array3<f32> {
-    let x_run = StridedTaps::of(x_axis);
-    let path = torch_cubic_path(
-        x_axis,
-        y_axis,
-        x_run.as_ref(),
-        StridedTaps::of(y_axis).as_ref(),
-    );
-    let (Some(source), CubicPath::Kept { stride }) = (tensor.as_slice(), path) else {
-        return torch_cubic_passes_nested(tensor, x_axis, y_axis);
-    };
-    debug_assert_eq!(
-        x_run.as_ref().map(|run| run.stride),
-        Some(stride),
-        "the kept path's stride is its strided run's"
-    );
-    torch_cubic_kept(source, tensor.dim(), x_axis, y_axis, x_run.as_ref())
+    // The tests the path makes, cheapest first, so that a resize the path
+    // gives to the nesting stops at the first that refuses it: the fewest
+    // values before either axis is scanned, the height axis (a few entries
+    // where the width has thousands) before the width axis.
+    if x_axis.len().saturating_mul(y_axis.len()) >= CUBIC_KEPT_MIN_VALUES {
+        if let Some(source) = tensor.as_slice() {
+            let y_run = StridedTaps::of(y_axis);
+            if cubic_whole_stride(y_axis, y_run.as_ref()).is_some() {
+                let x_run = StridedTaps::of(x_axis);
+                let path = torch_cubic_path(x_axis, y_axis, x_run.as_ref(), y_run.as_ref());
+                if let CubicPath::Kept { stride } = path {
+                    debug_assert_eq!(
+                        x_run.as_ref().map(|run| run.stride),
+                        Some(stride),
+                        "the kept path's stride is its strided run's"
+                    );
+                    return torch_cubic_kept(source, tensor.dim(), x_axis, y_axis, x_run.as_ref());
+                }
+            }
+        }
+    }
+    torch_cubic_passes_nested(tensor, x_axis, y_axis)
 }
 
 /// [`torch_cubic_kept_passes`] in the form for the stride of `strided`, the
