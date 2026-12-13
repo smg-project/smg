@@ -6116,6 +6116,16 @@ fn torch_cubic_dots_at(stride: usize, span: &[f32], weights: [f32; 4], dots: &mu
     }
 }
 
+/// The fewest output columns of a resize whose width dots
+/// [`torch_cubic_passes`] keeps: the kept path pays a fixed cost a row (the
+/// slots, the run bookkeeping), which on a narrow row outweighs the width
+/// dots it saves, the more so the fewer output rows share a source row. A
+/// bound chosen by measured instructions on x86-64 with AVX2 and FMA, over
+/// outputs 4 to 128 columns wide and 336 to 4,096 rows tall at height strides
+/// 1 to 4: from 24 columns every kept resize read below the nesting. A
+/// resize of fewer columns runs the nesting.
+const CUBIC_KEPT_MIN_COLUMNS: usize = 24;
+
 /// The fewest output values of a resize whose width dots
 /// [`torch_cubic_passes`] keeps: the kept path zeroes its 8 KiB of slots once
 /// a resize, which weighs on a resize of few values. A bound chosen by
@@ -6161,7 +6171,7 @@ fn cubic_whole_stride(axis: &[([usize; 4], [f32; 4])], run: Option<&StridedTaps>
 /// The path of a resize of a tensor in standard layout with the axes
 /// `x_axis` and `y_axis`, whose strided runs are `x_run` and `y_run`
 /// ([`StridedTaps::leading`]). The width dots are kept only where the resize has
-/// at least [`CUBIC_KEPT_MIN_VALUES`] values, where each axis has a whole
+/// at least [`CUBIC_KEPT_MIN_COLUMNS`] columns and [`CUBIC_KEPT_MIN_VALUES`] values, where each axis has a whole
 /// stride ([`cubic_whole_stride`]: a strided run of two entries or more),
 /// and where the width stride is at most
 /// the bound for the height stride: any width stride at a height stride of 1
@@ -6177,7 +6187,9 @@ fn torch_cubic_path(
     x_run: Option<&StridedTaps>,
     y_run: Option<&StridedTaps>,
 ) -> CubicPath {
-    if x_axis.len().saturating_mul(y_axis.len()) < CUBIC_KEPT_MIN_VALUES {
+    if x_axis.len() < CUBIC_KEPT_MIN_COLUMNS
+        || x_axis.len().saturating_mul(y_axis.len()) < CUBIC_KEPT_MIN_VALUES
+    {
         return CubicPath::Nested;
     }
     match (
@@ -6219,13 +6231,14 @@ fn torch_cubic_passes(
 ) -> Array3<f32> {
     // The tests the path makes, cheapest first, so that a resize the path
     // gives to the nesting stops at the first that refuses it: the fewest
-    // values before either axis is scanned, the shorter axis before the
+    // columns and values before either axis is scanned, the shorter axis before the
     // longer, and each scan stopped where no run it finds could be accepted
     // ([`StridedTaps::leading`]). A thin output (one column of thousands of
     // rows, or a ratio that is not whole on its short side) then pays a few
     // entries, not the long axis. The nesting stays the one early return
     // below: reached any other way it compiled to more instructions.
-    let enough = x_axis.len().saturating_mul(y_axis.len()) >= CUBIC_KEPT_MIN_VALUES;
+    let enough = x_axis.len() >= CUBIC_KEPT_MIN_COLUMNS
+        && x_axis.len().saturating_mul(y_axis.len()) >= CUBIC_KEPT_MIN_VALUES;
     let height_first = y_axis.len() <= x_axis.len();
     let (short, long) = if height_first {
         (y_axis, x_axis)
@@ -7150,7 +7163,21 @@ mod tests {
         assert_eq!(cubic_path_of(3 * 1400, 9, 1400, 3), kept(3));
         assert_eq!(cubic_path_of(4 * 1024, 16, 1024, 4), kept(4));
         assert_eq!(cubic_path_of(6 * 1024, 16, 1024, 4), CubicPath::Nested);
-        assert_eq!(cubic_path_of(8, 2 * 2048, 2, 2048), kept(4));
+        // The fewest columns: a narrow output takes the nesting at any
+        // stride, from 24 columns the bounds of the strides.
+        assert_eq!(cubic_path_of(8, 2 * 2048, 2, 2048), CubicPath::Nested);
+        for (ws, hs) in [(1, 1), (2, 2), (3, 3), (5, 4), (16, 1)] {
+            assert_eq!(
+                cubic_path_of(23 * ws, 1024 * hs, 23, 1024),
+                CubicPath::Nested,
+                "23 columns at {ws}x{hs}"
+            );
+            assert_eq!(
+                cubic_path_of(24 * ws, 1024 * hs, 24, 1024),
+                kept(ws),
+                "24 columns at {ws}x{hs}"
+            );
+        }
     }
 
     /// A row of 336 columns (the Phi-3 global view's) is one run of columns,
