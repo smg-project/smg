@@ -3241,8 +3241,8 @@ fn main() {
             });
             return;
         }
-        // A run that times one caller's ticket stands every worker but the
-        // last full, so that each turn's request finds the one worker left.
+        // A run that times one caller's ticket stands every worker but one
+        // full, so that each turn's request finds the one worker left.
         admitted::stand(&run, &host, &workers);
         // A turn that puts one request out, under `--put-out 4`: ahead of
         // the admission's own turn of that run.
