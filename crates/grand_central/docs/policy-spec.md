@@ -2724,8 +2724,7 @@ The sides are `prefill` and `decode`, with `encode` too under `epd`.
   Its words are told as every lease's are, to every stage of the spec that takes them, whichever profile decided.
   A shadow's decision issues no lease and tells no stage.
 
-- The decision's trace names the profile that decided.
-  Under a kept sample, [an explain record](metrics.md#what-a-record-names) names the canary profile and its stages.
+- Under `single`, [an explain record](metrics.md#what-a-record-names) from the current generation names the canary profile and its stages for a request the canary decided.
 
 - Every request of a binding that names a canary takes the engine's whole decision.
 
@@ -2746,8 +2745,8 @@ The sides are `prefill` and `decode`, with `encode` too under `epd`.
 These two forms draw nothing.
 A request is the canary's by what it states, the same at every decision:
 
-- `tenants` lists tenant ids, as in `canary: { profile: next, tenants: [acme] }`.
-  List the id at the top level with `tenants: { acme: {} }`.
+- `tenants` lists tenant ids declared in the [top-level table](#tenants).
+  [The canary examples](try-a-change-safely.md#a-canary) show both declarations for a tenant using a tenant API key.
   The canary decides the requests of those tenants.
   An id is compared byte for byte, and an empty one is refused.
 
@@ -2983,8 +2982,7 @@ A `pd-pair` or an `epd` binding names its canary's profiles by side, as in `cana
 
 - A pair the canary takes asks no side's shadow, at either decision.
 
-- A pair's trace names its prefill side's profile.
-  Under a canary that names the decode side alone, that is the binding's own.
+- [Which profile decided](try-a-change-safely.md#which-profile-decided) shows how to read a pair's `trace.profile` and `profile_name` for picks and refusals.
 
 - A pair says whether the canary decided it, in its decode byte: `DecodePlacing::under_canary`.
   Its first decision writes what the canary answered.

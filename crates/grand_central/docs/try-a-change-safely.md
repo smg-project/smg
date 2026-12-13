@@ -119,13 +119,14 @@ bindings:
     canary: { profile: next, percent: 5 }
 ```
 
-A canary names exactly one of three ways to choose its requests:
+Choose exactly one of these forms in place of `percent: 5` above.
+For `tenants` or `header`, use the same gateway tenant key or header name in the canary and the top-level declaration.
 
 | Form | Example | Which requests the canary decides |
 |---|---|---|
 | `percent` | `percent: 5` | The requests of about that many in a hundred routing keys, and about that many in a hundred of the requests with no key. From 1 to 100. |
-| `tenants` | `tenants: [acme]` | Requests from the listed [tenants](policy-spec.md#the-tenant-and-the-priority-band). Declare each id at the top level, as in `tenants: { acme: {} }`. |
-| `header` | `header: { name: x-canary, values: ["on"] }` | The requests that carry the header with one of its `values`, or with any text value where none is listed; list the header in [`view.headers`](policy-spec.md#the-view). |
+| `tenants` | `tenants: ["auth:acme"]` | Requests from the listed [tenants](policy-spec.md#the-tenant-and-the-priority-band). For `acme` using a tenant API key, set `tenants: { "auth:acme": {} }` at the top level. |
+| `header` | `header: { name: x-canary, values: ["on"] }` | Requests with a listed header value, or any text value if none is listed. Include the header in [the view](policy-spec.md#the-view) with `view: { headers: [x-canary] }`. |
 
 Under a controller, a gateway sends each listed header by its position in the `view.headers` of the spec that it runs.
 So until a gateway runs the controller's spec, a `header` canary can read another header there, or none.
@@ -148,9 +149,23 @@ So until a gateway runs the controller's spec, a `header` canary can read anothe
   One cause is the rule's `inflight_cap`, 2 by default.
   Once the pinned worker has that many of the session's requests in flight, the next one can be placed again, and the pin can move.
 
-The canary's decision is a live one: it serves the request.
-If you keep [decision records](watch-it.md#read-one-decision), the record for a single worker names the profile that picked it.
-For a pair, `trace.profile` identifies the prefill profile, so it cannot tell you whether a canary for `decode` alone ran.
+### Which profile decided
+
+For a single worker, a [decision record](watch-it.md#read-one-decision) from the current generation names the profile that picked it.
+On a successful pair pick, `trace.profile` identifies the prefill profile, so it cannot tell you whether a canary for `decode` alone ran.
+If every decode attempt after a prefill pick fails, the refusal keeps the last decode attempt's trace.
+
+When `trace.no_profile` is false, `trace.profile` gives the profile's position in that generation of the spec, counting from 0 in name order.
+The table shows which profile that number identifies when a canary replaces `prefill` with `next-p`, `decode` with `next-d`, or both.
+
+| Pair decision | No canary | Prefill only | Decode only | Both sides |
+|---|---|---|---|---|
+| Pair picked | `prefill` | `next-p` | `prefill` | `next-p` |
+| Prefill profile finds no worker | `prefill` | `next-p` | `prefill` | `next-p` |
+| All decode attempts refused after a prefill pick | `decode` | `decode` | `next-d` | `next-d` |
+
+For a pair, `profile_name` is empty when the binding names the traced profile only in its `canary`.
+Here that happens wherever the table shows `next-p` or `next-d`.
 
 No series has a label for a canary.
 In a gateway that decides in its own process, a request whose one worker the canary profile picked counts in `smg_worker_selection_total` under that profile's name, in the `policy` label.
