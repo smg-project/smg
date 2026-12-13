@@ -444,8 +444,9 @@ const POD_PROBE: &str = "probe-pod:";
 const PEER_PROBE: &str = "probe-peer:";
 const PROBE_SOURCES: [&str; 2] = [POD_PROBE, PEER_PROBE];
 // What this node last saw of the pod: `[1]` Ready, `[0]` present but not
-// ready, no mark when it is gone or never seen. A failed probe consumes the
-// pod's report, never this mark, so a later withdrawal still counts.
+// ready, no mark when it is gone, never seen, or ready at this node's own
+// address. A failed probe consumes the pod's report, never this mark, so a
+// later step from Ready to not ready still counts.
 const POD_SEEN: &str = "pod-seen:";
 const SEEN_READY: u8 = 1;
 const SEEN_NOT_READY: u8 = 0;
@@ -562,10 +563,11 @@ fn note_probe_address(
             own.metadata.remove(&format!("{POD_SEEN}{name}"));
         }
         // A peer's report outlives the pod, but no reply sent before the pod
-        // went away may restore the member. Each step of the pod's own going
-        // away counts once: Ready to not ready, present to deleted, and a new
-        // pod. A relist that finds the pod still not ready, or gone, leaves
-        // later probes standing.
+        // went away may restore the member. Ready to not ready counts once,
+        // so a relist that finds the pod still not ready leaves later probes
+        // standing. Every deletion counts: a terminating pod is reported
+        // deleted again when it is finally removed, and a reply it sent in
+        // between proves nothing. A new pod always counts.
         Write::NotReady(_) | Write::Deleted(_) | Write::Replaced(_) => {
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
             let seen = own.metadata.remove(&format!("{POD_SEEN}{name}"));
@@ -575,7 +577,6 @@ fn note_probe_address(
                         .insert(format!("{POD_SEEN}{name}"), vec![SEEN_NOT_READY]);
                     seen.as_deref() == Some(&[SEEN_READY])
                 }
-                Write::Deleted(_) => seen.is_some(),
                 _ => true,
             };
             if went_away {

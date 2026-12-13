@@ -1513,7 +1513,7 @@ fn a_failed_pod_probe_does_not_hide_the_pod_going_away() {
 }
 
 #[test]
-fn a_relist_of_a_pod_already_gone_keeps_a_later_reply() {
+fn a_relist_of_a_pod_still_not_ready_keeps_a_later_reply() {
     use super::{write_member, NodeUpdate, Write};
     use crate::MemberTable;
 
@@ -1528,27 +1528,61 @@ fn a_relist_of_a_pod_already_gone_keeps_a_later_reply() {
         address: socket.into(),
         status: NodeStatus::Alive as i32,
     };
-    let withdrawals: [fn(&MemberTable); 2] = [
-        |members| drop(members.pod_not_ready("r1")),
-        |members| drop(members.pod_deleted("r1")),
-    ];
-    for (case, withdraw) in withdrawals.into_iter().enumerate() {
-        let (controller, state, _) = controller_with_peer(leave.clone());
-        let members = MemberTable::new(Arc::clone(&state), "self");
-        let peer = NodeState {
-            address: socket.into(),
-            ..node("r1")
-        };
-        write_member(&mut state.write(), "self", Write::Peer(peer));
-        members.pod_ready("r1", socket.into());
-        withdraw(&members);
-        let targets = controller.probe_targets();
-        let fresh = Probe::start(&targets["r1"], &state.read(), "self");
-        withdraw(&members);
-        let back = GossipController::record_in_table(&state, "self", &fresh, &alive)
-            .expect("a relist is no new withdrawal");
-        assert_eq!(back.status, NodeStatus::Alive as i32, "case {case}");
-    }
+    let (controller, state, _) = controller_with_peer(leave);
+    let members = MemberTable::new(Arc::clone(&state), "self");
+    let peer = NodeState {
+        address: socket.into(),
+        ..node("r1")
+    };
+    write_member(&mut state.write(), "self", Write::Peer(peer));
+    members.pod_ready("r1", socket.into());
+    members.pod_not_ready("r1");
+    let targets = controller.probe_targets();
+    let fresh = Probe::start(&targets["r1"], &state.read(), "self");
+    members.pod_not_ready("r1");
+    let back = GossipController::record_in_table(&state, "self", &fresh, &alive)
+        .expect("a relist is no new withdrawal");
+    assert_eq!(back.status, NodeStatus::Alive as i32);
+}
+
+#[test]
+fn a_reply_sent_while_the_pod_terminates_cannot_restore_its_member() {
+    use super::{write_member, NodeUpdate, Write};
+    use crate::MemberTable;
+
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..node("r1")
+    };
+    let socket = "127.0.0.1:5";
+    let alive = NodeUpdate {
+        name: "r1".into(),
+        address: socket.into(),
+        status: NodeStatus::Alive as i32,
+    };
+    let (controller, state, _) = controller_with_peer(leave.clone());
+    let members = MemberTable::new(Arc::clone(&state), "self");
+    let peer = NodeState {
+        address: socket.into(),
+        ..node("r1")
+    };
+    write_member(&mut state.write(), "self", Write::Peer(peer));
+    members.pod_ready("r1", socket.into());
+    // The update that starts the pod's termination, then its final removal.
+    members.pod_deleted("r1");
+    let targets = controller.probe_targets();
+    let sent = Probe::start(&targets["r1"], &state.read(), "self");
+    members.pod_deleted("r1");
+    assert!(
+        GossipController::record_in_table(&state, "self", &sent, &alive).is_none(),
+        "a reply sent while the pod terminated"
+    );
+    assert_eq!(state.read()["r1"], leave);
+    let fresh = Probe::start(&targets["r1"], &state.read(), "self");
+    let back = GossipController::record_in_table(&state, "self", &fresh, &alive)
+        .expect("a probe sent after the removal still counts");
+    assert_eq!(back.status, NodeStatus::Alive as i32);
 }
 
 #[test]
