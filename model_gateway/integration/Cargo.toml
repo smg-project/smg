@@ -11,7 +11,7 @@ autoexamples = false
 
 # Mirrors the `smg` features the integration tests gate on.
 [features]
-default = ["grpc-client", "jemalloc-stats", "providers"]
+default = ["smg/default", "grpc-client", "jemalloc-stats", "providers"]
 gateway-api = ["smg/gateway-api"]
 tokenizers-v1 = ["smg/tokenizers-v1"]
 grpc-client = ["smg/grpc-client"]
@@ -24,7 +24,7 @@ jemalloc-profiling = [
 provider-openai = ["smg/provider-openai", "smg-test-harness/provider-openai"]
 provider-anthropic = ["smg/provider-anthropic"]
 provider-gemini = ["smg/provider-gemini"]
-providers = ["provider-openai", "provider-anthropic", "provider-gemini"]
+providers = ["smg/providers", "provider-openai", "provider-anthropic", "provider-gemini"]
 
 # The gateway executable the startup tests launch (`CARGO_BIN_EXE_smg-test-gateway`);
 # a distinct name keeps it from colliding with the shipped `smg` binary.

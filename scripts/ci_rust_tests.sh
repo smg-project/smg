@@ -20,8 +20,9 @@
 # runs a shard only when a pull request touches a path that can change what
 # it tests (the rust-* filters of detect-changes in pr-test-rust.yml;
 # scripts/tests/test_ci_rust_tests.py checks those filters against the
-# manifests). The gateway's integration test binaries share one Rust cache
-# restore and one build. Its unit tests and doctests run in their own shard.
+# manifests). The gateway's integration test binaries, harness unit tests, and
+# doctests share one Rust cache restore and one `smg` rlib build. Its unit tests
+# run in their own shard without compiling the `smg` rlib.
 #
 # The --features of a shard reproduce the feature set the crate's tests had
 # under the whole-workspace `cargo test` (where the gateway's dependencies
@@ -62,7 +63,7 @@ shard_row() {
 packages_of() {
     case "$1" in
         gateway-unit) echo smg ;;
-        gateway-integration) echo smg-gateway-tests smg-test-harness ;;
+        gateway-integration) echo smg smg-gateway-tests smg-test-harness ;;
         bindings)   echo smg-python smg-golang ;;
         tokenizer)  echo llm-tokenizer ;;
         multimodal) echo llm-multimodal ;;
@@ -106,18 +107,20 @@ commands_of() {
     local shard=$1
     case "$shard" in
         gateway-unit)
-            # The lib's unit tests. The command line's cases run with the library, and
-            # neither executable builds a test harness (their manifest entries say
-            # test = false).
-            echo "-p smg --lib --features smg/gateway-api"
-            echo "-p smg --doc --features smg/gateway-api" ;;
+            # The lib's unit tests alone (no `smg` rlib build needed). The command
+            # line's cases run with the library, and neither executable builds a
+            # test harness (their manifest entries say test = false).
+            echo "-p smg --lib --features smg/gateway-api" ;;
         gateway-integration)
             local selectors
             selectors=$(test_targets smg-gateway-tests | sed 's/^/ --test /' | tr -d '\n')
             [ -n "$selectors" ] || { echo "no gateway integration test targets" >&2; exit 2; }
             # One invocation for both packages: on its own, the harness's `-p` would unify the gateway
             # down to the harness's feature set and build the gateway lib a second time.
-            echo "-p smg-gateway-tests -p smg-test-harness --lib$selectors" ;;
+            echo "-p smg-gateway-tests -p smg-test-harness --lib$selectors"
+            # Doctests require the `smg` rlib, which this shard already builds (gateway-unit never builds it).
+            # Enabling `test-util` matches the feature set unified above so rustdoc reuses that rlib.
+            echo "-p smg --doc --features smg/test-util" ;;
         bindings)
             echo "-p smg-python -p smg-golang" ;;
         tokenizer)
@@ -177,16 +180,8 @@ run_commands() {
         if [ "$mode" = build ]; then
             # Doc tests compile when they run; cargo refuses --doc with --no-run.
             case " $cargo_args " in *" --doc "*) continue ;; esac
-            if [ "$cargo_args" = "-p smg --lib --features smg/gateway-api" ]; then
-                # Build `smg` rlib in parallel with the unit-test binary (without
-                # linking any `bin` test harness) so `--doc` reuses the rlib
-                # during `run` instead of compiling it serially in the test step.
-                # shellcheck disable=SC2086
-                (set -x; cargo build --profile test $cargo_args --tests)
-            else
-                # shellcheck disable=SC2086
-                (set -x; cargo test $cargo_args --no-run)
-            fi
+            # shellcheck disable=SC2086
+            (set -x; cargo test $cargo_args --no-run)
         # A shard names several binaries per invocation and may run several
         # invocations: without --no-fail-fast cargo stops at the first binary that
         # fails, and under the script's errexit a failed invocation would end this
@@ -302,13 +297,16 @@ for line in sys.stdin:
 problems = []
 if smg_targets:
     problems.append(f"smg has integration test targets {sorted(smg_targets)}; move them to smg-gateway-tests")
-# Every workspace package is tested by exactly one shard.
+# Only `smg` is split: unit tests in gateway-unit (no rlib), doctests in gateway-integration (reuses rlib).
 owners = {}
 for shard, pkgs in packages.items():
     for p in pkgs: owners.setdefault(p, set()).add(shard)
 for p in sorted(members):
     got = owners.get(p, set())
-    if len(got) != 1: problems.append(f"{p}: tested by {sorted(got)}, expected exactly one shard")
+    if p == "smg":
+        want = {"gateway-unit", "gateway-integration"}
+        if got != want: problems.append(f"{p}: tested by {sorted(got)}, expected {sorted(want)}")
+    elif len(got) != 1: problems.append(f"{p}: tested by {sorted(got)}, expected exactly one shard")
 for p in owners:
     if p not in members: problems.append(f"{p}: in a shard but not a workspace package")
 # Every -p in the commands of a shard is in its package list and the other way round.
