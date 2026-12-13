@@ -30,7 +30,7 @@ use super::{
     decision::{Decision, Target},
     decision_engine::HeldDecision,
     framework::{admission::booked::Key, Engine, Issuing, Stated},
-    view::{Session, WorkerId},
+    view::{tokens_or_text, Session, WorkerId},
 };
 use crate::tracking::{
     lease::{Lease, ReleaseReason, Said, Side},
@@ -75,6 +75,25 @@ fn held_at(decision: &Decision, lease: &Lease, index: usize) -> u32 {
     };
     pick.share_at(index).held_of(lease.prompt_size())
 }
+
+/// The prompt size and its held prefix as charged at dispatch. A decode
+/// carries its own prompt size and takes no credit for the cached prefix.
+pub(crate) fn held_at_send(held: &HeldDecision<'_>, side: Side, index: u8) -> (u32, u32) {
+    if side == Side::Decode {
+        return (tokens_or_text(held.decode.tokens, held.decode.bytes), 0);
+    }
+    let cached = if stages_hear(held.decision, side) {
+        held_at(held.decision, held.lease, usize::from(index))
+    } else {
+        0
+    };
+    (held.lease.prompt_size(), cached)
+}
+
+/// The side the counts take a single's send on, whatever side its frame
+/// names: its end gives back what its dispatch took, and its listing frees
+/// what their sums hold (`lease_words::sent_on_file`).
+pub(crate) const SINGLE_SEND: Side = Side::Single;
 
 /// What a single's dispatch states of its request ([`Stated`]) where the
 /// requests of its engine book their parts on an admission's load limits
@@ -218,7 +237,8 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                 ..Target::default()
             };
             let (side, since) = (dispatch.side, dispatch.since_decision_micros);
-            let own = stages_hear(held.decision, Side::Single);
+            let counted = SINGLE_SEND;
+            let own = stages_hear(held.decision, counted);
             if own {
                 // The test goes to the count by value, with the worker and
                 // the rank it is asked of: a test of no size leaves the
@@ -235,7 +255,7 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                     };
                     hearers
                         .sends
-                        .dispatched_held(&lease, &target, side, since, listed, stated);
+                        .dispatched_held(&lease, &target, counted, since, listed, stated);
                 } else {
                     // What the worker holds of the prompt is the decision's
                     // own statement: a count that credits a send's remainder
@@ -243,7 +263,7 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                     let stated = || holding(held.decision, &lease);
                     hearers
                         .sends
-                        .dispatched_held(&lease, &target, side, since, listed, stated);
+                        .dispatched_held(&lease, &target, counted, since, listed, stated);
                 }
             } else {
                 // A kept pick: no count of sends takes its send. The part
@@ -258,12 +278,12 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                     };
                     hearers
                         .sends
-                        .dispatched_untold(&lease, &target, side, since, listed, stated);
+                        .dispatched_untold(&lease, &target, counted, since, listed, stated);
                 } else {
                     // A hearer whose requests book no part states none.
                     hearers
                         .sends
-                        .dispatched_untold(&lease, &target, side, since, listed, || 0);
+                        .dispatched_untold(&lease, &target, counted, since, listed, || 0);
                 }
             }
             let Some(engine) = hearers.issuing else {
@@ -279,14 +299,14 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
             // force take it, ahead of what the issuing engine hears. A
             // request that no count took ends none (`ends_a_send`).
             if hearers.sends.ends_sends()
-                && ends_a_send(&hearers.dispatched, held.decision, Side::Single)
+                && ends_a_send(&hearers.dispatched, held.decision, SINGLE_SEND)
             {
                 let went = (held.target.id, held.target.dp_rank);
                 let index = usize::from(held.index);
                 let sent = Sent {
                     lease: held.lease,
                     went,
-                    side: Side::Single,
+                    side: SINGLE_SEND,
                     index,
                 };
                 send_ended(hearers.sends, held.decision, sent);
@@ -704,9 +724,7 @@ fn pair_send_ended(sends: &Engine, held: &HeldDecision<'_>, said: Said, decode: 
 /// pick of the target it took. A count that credits a send's remainder
 /// asks what that target held of the prompt, as the send's dispatch did
 /// ([`held_at`]): a pair's decode states nothing held. A single's end
-/// states the side `Single`. Where its host named another side at the
-/// dispatch, such a count took the send whole and gives the remainder
-/// back: it reads high by what the worker held, to the next report.
+/// states [`SINGLE_SEND`], as its dispatch's count did ([`single`]).
 struct Sent<'a> {
     lease: &'a Lease,
     went: (WorkerId, u16),

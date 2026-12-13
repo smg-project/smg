@@ -1301,6 +1301,88 @@ async fn a_probe_delay_past_the_schedules_bound_is_refused_on_post_put_and_patch
     }
 }
 
+#[tokio::test]
+async fn a_keyed_grpc_worker_requires_a_grpc_url_on_post_put_and_patch() {
+    use openai_protocol::worker::ConnectionMode;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let url = "engine:50051";
+    let bare = BasicWorkerBuilder::new(url)
+        .connection_mode(ConnectionMode::Grpc)
+        .build();
+    registry.register(Arc::new(bare)).expect("bare gRPC worker");
+    let id = registry.reserve_id_for_url(url);
+    let dial_url = "http://scheduler:50051";
+    let scheduler = BasicWorkerBuilder::new(dial_url)
+        .connection_mode(ConnectionMode::Grpc)
+        .build();
+    registry.register(Arc::new(scheduler)).expect("scheduler");
+    let scheduler_id = registry.reserve_id_for_url(dial_url);
+    let group_url = "http://group:50051";
+    for rank in 0..2 {
+        let worker = BasicWorkerBuilder::new(group_url)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(rank, 2)
+            .build();
+        registry.register(Arc::new(worker)).expect("a rank");
+    }
+    let group_id = registry.reserve_id_for_url(group_url);
+    let service = make_service(registry);
+    let keyed = |url: &str| {
+        let mut spec = worker_spec(url);
+        spec.api_key = Some("worker-secret".to_owned());
+        spec
+    };
+    let patch = || serde_json::from_value(json!({"api_key": "worker-secret"})).expect("PATCH");
+    let mut declared = keyed(dial_url);
+    declared.connection_mode = ConnectionMode::Grpc;
+    let mut ranked = keyed("grpc://other:50051@0");
+    ranked.dp_base_url = Some("http://other:50051".to_owned());
+    for error in [
+        service
+            .create_worker(ranked)
+            .await
+            .expect_err("POST with an HTTP dial URL"),
+        service
+            .replace_worker(id.as_str(), keyed(url))
+            .await
+            .expect_err("PUT"),
+        service
+            .update_worker(id.as_str(), patch())
+            .await
+            .expect_err("PATCH"),
+        service
+            .replace_worker(scheduler_id.as_str(), declared)
+            .await
+            .expect_err("PUT with a gRPC dial URL"),
+        service
+            .update_worker(scheduler_id.as_str(), patch())
+            .await
+            .expect_err("PATCH with a gRPC dial URL"),
+        service
+            .replace_worker(scheduler_id.as_str(), keyed(dial_url))
+            .await
+            .expect_err("PUT that omits the mode of a gRPC worker"),
+        service
+            .update_worker(group_id.as_str(), patch())
+            .await
+            .expect_err("PATCH of a gRPC data-parallel group"),
+    ] {
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{error}");
+        assert!(
+            error.to_string().contains("explicit grpc:// URL"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("worker-secret"));
+    }
+    for url in ["https://other:50051", "grpc://other:50051"] {
+        assert!(matches!(
+            service.create_worker(keyed(url)).await,
+            Err(WorkerServiceError::QueueNotInitialized)
+        ));
+    }
+}
+
 /// A discovered worker's spec and labels are changed at its discovery
 /// source: a PUT of it is a 409 naming its provider, whatever the body —
 /// the worker's own spec sent back included — and so is a PATCH that
@@ -1310,7 +1392,7 @@ async fn a_probe_delay_past_the_schedules_bound_is_refused_on_post_put_and_patch
 #[tokio::test]
 async fn put_and_a_label_patch_of_a_discovered_worker_are_refused_naming_its_provider() {
     let registry = Arc::new(WorkerRegistry::new());
-    let url = "grpc://10.0.0.10:8000";
+    let url = "https://10.0.0.10:8000";
     let worker = BasicWorkerBuilder::new(url)
         .worker_type(WorkerType::Regular)
         .model(ModelCard::new("m"))

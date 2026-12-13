@@ -581,6 +581,44 @@ fn describing(
 const GRPC_RUNTIME: RuntimeType = HTTP_RUNTIMES[0].runtime;
 const GRPC_URL: &str = "grpc://worker-a:9000";
 
+#[tokio::test]
+async fn a_keyed_grpc_label_refresh_requires_a_grpc_url_before_dialing() {
+    let connector = describing(Ok(&[("model_path", "org/model-a")]), Ok(&[]));
+    let client = worker_client();
+    let port = RefusedAddress::reserve();
+    let grpc = format!("grpc://{}", port.addr());
+    let grpcs = format!("GRPCS://{}", port.addr());
+    for (url, mode, reason) in [
+        (
+            "http://worker-a:9000",
+            ConnectionMode::Grpc,
+            "explicit grpc:// URL",
+        ),
+        (
+            "worker-a:9000",
+            ConnectionMode::Grpc,
+            "explicit grpc:// URL",
+        ),
+        (grpc.as_str(), ConnectionMode::Http, "requires gRPC"),
+        (grpcs.as_str(), ConnectionMode::Http, "authenticated TLS"),
+    ] {
+        let error = discover_engine_labels(
+            &client,
+            &connector,
+            url,
+            mode,
+            GRPC_RUNTIME.as_str(),
+            Some("worker-secret"),
+            true,
+        )
+        .await
+        .expect_err("the requested transport is refused");
+        assert!(error.contains(reason), "{url} {mode}: {error}");
+        assert!(!error.contains("worker-secret"));
+        assert_eq!(connector.connects(), 0);
+    }
+}
+
 /// The gRPC read joins the model labels and the server labels under the
 /// canonical keys, drops what is the engine's passing state, and says the
 /// runtime it read as.

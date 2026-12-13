@@ -73,7 +73,7 @@ use super::{
 };
 use crate::{
     document::spec::AppliedSpec,
-    load::{load_row, signal_values, ReportSignals, SignalCells, SignalColumn},
+    load::{load_report::sampled_row, signal_values, ReportSignals, SignalCells, SignalColumn},
     policies::round_robin::RoundRobin,
 };
 
@@ -174,6 +174,12 @@ impl Default for DecisionClock {
     }
 }
 
+/// Whether a worker is over a load limit of its role, by its id and rank.
+/// `None` where no load limit of the role judges the worker.
+pub(crate) trait WorkerVerdict: std::fmt::Debug + Send + Sync {
+    fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool>;
+}
+
 /// Where and when the live half of a record is read for one decision: the
 /// decision's instant on the engine's clock, the load monitor's snapshot,
 /// and the request's session key where a stage counts its requests. Made
@@ -182,6 +188,8 @@ impl Default for DecisionClock {
 #[derive(Clone, Copy, Debug)]
 pub struct Live<'a> {
     clock: &'a DecisionClock,
+    verdicts: Option<&'a dyn WorkerVerdict>,
+    role: Role,
     now_micros: u64,
     loads: Option<&'a Arc<LoadSnapshot>>,
     /// The name the request's session key is counted under on a worker
@@ -210,7 +218,7 @@ pub struct Live<'a> {
 /// without the age of its report.
 ///
 /// One byte, so a front's copies of its reads
-/// ([`Live::counted_under`], [`Live::rested_where`]) are no wider: a
+/// ([`Live::for_side`], [`Live::rested_where`]) are no wider: a
 /// separate flag cost two instructions more at each copy. The engine keeps
 /// a front's byte ready (`Engine::front_rows`), so one load takes both.
 #[derive(Clone, Copy, Debug)]
@@ -249,6 +257,19 @@ thread_local! {
 }
 
 impl<'a> Live<'a> {
+    /// These reads with each row's overload bit taken from `verdicts` for
+    /// the workers of `role` they judge.
+    #[must_use]
+    pub(crate) fn judged_by(
+        mut self,
+        role: Role,
+        verdicts: Option<&'a impl WorkerVerdict>,
+    ) -> Self {
+        self.role = role;
+        self.verdicts = verdicts.map(|v| v as &dyn WorkerVerdict);
+        self
+    }
+
     /// The reads of one decision at `now` on `clock`, under `engine`'s
     /// spec: reports from `loads`, the load snapshot as the caller holds it
     /// for the decision, and `session_key`, the name the request's session
@@ -291,6 +312,8 @@ impl<'a> Live<'a> {
         );
         Self {
             clock,
+            verdicts: None,
+            role: Role::Single,
             now_micros: clock.micros(now),
             loads,
             counted_key: session_key.filter(|_| needs.session_in_flight),
@@ -324,11 +347,16 @@ impl<'a> Live<'a> {
         Self::made(engine, clock, now, loads, session_key, engine.front_rows())
     }
 
+    /// A role limit can cross without a change to a worker's published state.
+    fn can_rest(&self, stands: impl FnOnce() -> bool) -> bool {
+        self.verdicts.is_none() && stands()
+    }
+
     /// These reads with every record of the decision written at rest: the
     /// row is copied and written ready with no other health bit, as the
     /// object would say, its counts left as copied, and no worker object is
-    /// read to fill it. For a pair's or an encode request's decision, and
-    /// only where both hold:
+    /// read to fill it. A pair or encode request can reuse these records
+    /// only without role verdicts and when both conditions hold.
     /// - `stands`: no stage the decision runs reads a count only a worker
     ///   object holds, by its binding's word ([`Engine::rows_stand_under`]);
     /// - `stand`, asked of the process's word of published states
@@ -346,7 +374,7 @@ impl<'a> Live<'a> {
     #[must_use]
     pub(crate) fn rested_where(self, stands: bool, stand: impl FnOnce(u64) -> bool) -> Self {
         Self {
-            rest: stands && stand(published_word()),
+            rest: stands && self.can_rest(|| stand(published_word())),
             ..self
         }
     }
@@ -383,7 +411,7 @@ impl<'a> Live<'a> {
     /// pool's facts made by them lend it ([`PoolFacts::word`]), so a picker
     /// that takes turns counts a draw's turn in it too. A pair's decision
     /// reads two lists by one value of these, the decodes' under their
-    /// side's own name ([`Self::counted_under`]), and lends none.
+    /// side's own name ([`Self::for_side`]), and lends none.
     #[must_use]
     pub(crate) fn turning(self, word: &'a AtomicU64) -> Self {
         Self {
@@ -430,10 +458,12 @@ impl<'a> Live<'a> {
     /// These reads with the request's key counted under `session_key`: for
     /// a pair's decode records, as each side keeps its own session and so
     /// its own name. The caller names a key only under a spec that reads
-    /// the count, as [`Self::at`] does.
+    /// the count, as [`Self::at`] does. `role` is the side's, whatever role
+    /// its workers registered with.
     #[must_use]
-    pub(crate) fn counted_under(self, session_key: Option<&'a str>) -> Self {
+    pub(crate) fn for_side(self, role: Role, session_key: Option<&'a str>) -> Self {
         Self {
+            role,
             counted_key: session_key,
             ..self
         }
@@ -526,6 +556,12 @@ impl<'a> Live<'a> {
             Some(state) => state_stated(state),
             None => object_stated(worker),
         };
+        if let Some(overloaded) = self
+            .verdicts
+            .and_then(|v| v.overloaded(self.role, (row.id, row.dp_rank)))
+        {
+            row.health.overloaded = overloaded;
+        }
         if let Some(key) = self.counted_key {
             row.session_in_flight =
                 u16::try_from(worker.routing_key_inflight(key)).unwrap_or(u16::MAX);
@@ -573,7 +609,7 @@ impl<'a> Live<'a> {
         workers: &[Arc<dyn Worker>],
         states: &[Arc<WorkerRuntime>],
     ) {
-        if self.counts_sessions() {
+        if self.counts_sessions() || self.verdicts.is_some() {
             for ((row, worker), state) in rows.iter_mut().zip(workers).zip(states) {
                 self.object_as::<false>(Some(state.as_ref()), worker.as_ref(), row);
                 if AGED {
@@ -658,13 +694,10 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
     (health, u32::try_from(state.load).unwrap_or(u32::MAX))
 }
 
-/// Writes `worker`'s report of `loads` into `row`, with the sample's
-/// instant on `clock`, and says whether the snapshot holds a report of the
-/// worker: one look-up of the worker's address, one conversion
-/// ([`load_row`]). The report's age is left at rest: it is a decision's to
-/// state ([`Live::age`]). The report is the snapshot's own, or the last
-/// one it keeps of a worker whose load fetch fails
-/// ([`LoadSnapshot::report_or_kept`]): as old as its sample.
+/// Writes `worker`'s report into `row` and returns whether it found one.
+/// One lookup takes the current report or the last one kept after a failed
+/// fetch ([`LoadSnapshot::report_or_kept`]). The decision sets its age
+/// ([`Live::age`]).
 #[inline]
 fn report_into(
     worker: &dyn Worker,
@@ -705,10 +738,8 @@ pub(super) fn stated_ranks(spec: &WorkerSpec) -> usize {
     }
 }
 
-/// A worker's report as a record states it: the row of a worker of `role`,
-/// converted at the report's own sample ([`load_row`]), and the sample's
-/// instant on `clock`. One conversion for a list's record and for the
-/// report a stage is told ([`Signal::Load`](crate::tracking::lease::Signal)).
+/// Records, admission and stages share the row at rest and its oldest
+/// rank's sample on `clock`. Only a decision fills in the row's age.
 #[inline]
 pub(super) fn stated_report(
     report: &WorkerLoadResponse,
@@ -716,9 +747,8 @@ pub(super) fn stated_report(
     role: Role,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    // The conversion is asked the age of a report at its own sample.
-    let row = load_row(report, role, sampled_at, sampled_at, SignalSource::Poll);
-    (row, clock.micros(sampled_at))
+    let (row, oldest) = sampled_row(report, role, sampled_at, SignalSource::Poll);
+    (row, clock.micros(oldest))
 }
 
 /// Writes a report's named values into the row of `cells` at `position`,

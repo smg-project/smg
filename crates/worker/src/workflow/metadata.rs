@@ -22,6 +22,7 @@ use crate::{
     identity::{
         basic::{ConnectionMode, RuntimeType},
         endpoint::{grpc_base_url, Endpoint},
+        metadata::check_worker_key,
         sampling_defaults::{SamplingDefaults, DEFAULT_SAMPLING_PARAMS_LABEL},
     },
     labels::flat_labels,
@@ -228,6 +229,7 @@ pub async fn discover_engine_labels_guarded(
     strict: bool,
     policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<(HashMap<String, String>, Option<String>), String> {
+    check_worker_key(url, Some(connection_mode), api_key.is_some())?;
     match connection_mode {
         ConnectionMode::Http => {
             // The row of the runtime says how its metadata is read; a runtime

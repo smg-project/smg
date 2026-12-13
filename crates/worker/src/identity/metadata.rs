@@ -6,13 +6,16 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::{
     health::overload::OverloadThresholds,
-    identity::error::{WorkerError, WorkerResult},
+    identity::{
+        endpoint::Scheme,
+        error::{WorkerError, WorkerResult},
+    },
     model_card::ModelCard,
     model_type::{Endpoint, ModelType},
     pd::pairing::PdPairing,
     worker::{
-        ConstrainedDecoding, GrammarStart, HealthCheckConfig, ProviderType, TagVocabulary,
-        WorkerSpec,
+        ConnectionMode, ConstrainedDecoding, GrammarStart, HealthCheckConfig, ProviderType,
+        TagVocabulary, WorkerSpec,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -117,6 +120,60 @@ impl DecodingLabels {
                 spec.labels.get(TagVocabulary::LABEL).map(String::as_str),
             ),
         }
+    }
+}
+
+/// Why a keyed gRPC worker that asks for TLS is refused.
+pub const KEYED_GRPC_NEEDS_TLS: &str =
+    "the gRPC worker channel does not support authenticated TLS.";
+
+/// A keyed gRPC worker must explicitly select the plaintext worker channel.
+pub const KEYED_GRPC_NEEDS_EXPLICIT_URL: &str =
+    "a keyed gRPC worker needs an explicit grpc:// URL. The worker channel sends the key in clear text.";
+
+/// Check the address and the worker's transport before sending a key.
+pub fn check_worker_key(
+    url: &str,
+    mode: Option<ConnectionMode>,
+    has_key: bool,
+) -> Result<(), &'static str> {
+    if !has_key {
+        return Ok(());
+    }
+    if url.starts_with("grpc://") {
+        return match mode {
+            None | Some(ConnectionMode::Grpc) => Ok(()),
+            _ => Err("a grpc:// URL requires gRPC to send the API key."),
+        };
+    }
+    match (Scheme::split_from(url), mode) {
+        (Some((Scheme::Grpcs, _)), _) | (Some((Scheme::Https, _)), Some(ConnectionMode::Grpc)) => {
+            Err(KEYED_GRPC_NEEDS_TLS)
+        }
+        (Some((Scheme::Grpc, _)), _) | (_, Some(ConnectionMode::Grpc)) => {
+            Err(KEYED_GRPC_NEEDS_EXPLICIT_URL)
+        }
+        _ => Ok(()),
+    }
+}
+
+impl WorkerSpec {
+    /// Check the transport before probing or reusing a worker connection.
+    pub fn check_key(&self) -> Result<(), &'static str> {
+        if self.api_key.is_none() {
+            return Ok(());
+        }
+        // A registration spec defaults to HTTP before connection detection.
+        let mode = if self.url.starts_with("grpc://") {
+            ConnectionMode::Grpc
+        } else {
+            self.connection_mode
+        };
+        check_worker_key(&self.url, Some(mode), true)?;
+        if let (ConnectionMode::Grpc, Some(base)) = (mode, &self.dp_base_url) {
+            check_worker_key(base, Some(ConnectionMode::Grpc), true)?;
+        }
+        Ok(())
     }
 }
 

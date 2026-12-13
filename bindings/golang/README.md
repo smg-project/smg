@@ -249,6 +249,31 @@ type ClientConfig struct {
 }
 ```
 
+### GatewayConfig
+
+```go
+type GatewayConfig struct {
+    GrandCentralAnswerWaitMs *int
+}
+```
+
+`GatewayConfig.Command` prepares a command to run the `smg` executable on your path under a controller.
+Set `GrandCentralAnswerWaitMs` to pass `--grand-central-answer-wait-ms` or leave it nil for the 5 ms default.
+Each reply gets a wait of 1 to 50 milliseconds. A controller ticket can extend it.
+
+```go
+func runGateway(ctx context.Context) error {
+    wait := 37
+    config := smg.GatewayConfig{GrandCentralAnswerWaitMs: &wait}
+    cmd, err := config.Command(ctx, "controller:30100")
+    if err != nil {
+        return err
+    }
+    cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+    return cmd.Run()
+}
+```
+
 ## API Reference
 
 ### Client Methods

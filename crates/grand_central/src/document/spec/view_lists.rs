@@ -2,6 +2,8 @@
 //! ([`ViewLists`]), and what one worker's registration reads as under
 //! them ([`ViewListPositions`]).
 
+#[cfg(feature = "in-process")]
+use std::collections::HashMap;
 use std::{cmp::Ordering, collections::BTreeMap};
 
 use rustc_hash::FxHashMap;
@@ -29,6 +31,12 @@ struct LabelSelector {
     key: Box<str>,
     value: Option<Box<str>>,
     bit: u8,
+}
+
+impl LabelSelector {
+    fn matches(&self, value: &str) -> bool {
+        self.value.as_deref().is_none_or(|wanted| wanted == value)
+    }
 }
 
 /// What one worker's registration reads as under a generation's lists.
@@ -154,6 +162,18 @@ impl ViewLists {
         (at, outside)
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn matches_labels(&self, mask: u64, labels: &HashMap<String, String>) -> bool {
+        self.labels
+            .iter()
+            .filter(|selector| mask & (1 << selector.bit) != 0)
+            .all(|selector| {
+                labels
+                    .get(&*selector.key)
+                    .is_some_and(|value| selector.matches(value))
+            })
+    }
+
     /// The bits of the selectors a worker's labels meet, in one pass over
     /// the two, each in its keys' order.
     fn met(&self, labels: &BTreeMap<String, String>) -> u64 {
@@ -165,9 +185,7 @@ impl ViewLists {
                     Ordering::Less => {}
                     Ordering::Greater => continue 'held,
                     Ordering::Equal => {
-                        let value = want.value.as_deref();
-                        let met = value.is_none_or(|value| value == held.as_str());
-                        bits |= u64::from(met) << want.bit;
+                        bits |= u64::from(want.matches(held)) << want.bit;
                     }
                 }
                 wanted.next();

@@ -259,6 +259,7 @@ fn a_limits_refusal_is_written_with_the_amount_it_names() {
         (LimitAmount::OutputTokens, "LIMIT_AMOUNT_OUTPUT_TOKENS"),
         (LimitAmount::UncachedTokens, "LIMIT_AMOUNT_UNCACHED_TOKENS"),
         (LimitAmount::CachedTokens, "LIMIT_AMOUNT_CACHED_TOKENS"),
+        (LimitAmount::InputTokens, "LIMIT_AMOUNT_INPUT_TOKENS"),
     ] {
         let mut json = written(&record(shed_for(amount), None), &spec, before);
         let refusal = json["decision"]["shed"].as_object_mut().expect("a shed");
@@ -468,6 +469,7 @@ fn every_name_is_the_contracts_but_two_closed_lists() {
             proto::LimitAmount::UncachedTokens,
         ),
         (LimitAmount::CachedTokens, proto::LimitAmount::CachedTokens),
+        (LimitAmount::InputTokens, proto::LimitAmount::InputTokens),
     ];
     for (amount, wire) in amounts {
         assert_eq!(limit_amount(amount), wire.as_str_name());

@@ -14,10 +14,11 @@
 //! to a period late: a worker's count (high for a lease that ended, low on a target a dispatch
 //! moved a lease to) and a stage's record of lease events. With no watch and no thread at work,
 //! whoever locks the turn applies: the hand itself, or the gateways' sweep
-//! ([`MemoryStore::expire`]). The sweep, a stream's end ([`MemoryStore::hand_back`]) and a hand
-//! that finds the ring full also apply at a watched file while its decider waits. So a frame of a
-//! lease on file waits one period at most, except behind a thread that left its work by an unwind
-//! or rested on its watch: what it left waits for the file's next apply.
+//! ([`MemoryStore::expire`]). The sweep, a stream's end ([`MemoryStore::hand_back`]), a hand
+//! that finds the ring full and a reconnect's wait for its reports
+//! ([`MemoryStore::applied_through`]) also apply at a watched file while its decider waits. So a
+//! frame of a lease on file waits one period at most, except behind a thread that left its work by
+//! an unwind or rested on its watch: what it left waits for the file's next apply.
 //!
 //! A decision reads its own file after everything handed to it; what another file books lags by
 //! that file's next apply. A decision under a stage that may refuse on a count or on its record of
@@ -25,7 +26,7 @@
 //!
 //! # Invariants
 //!
-//! - A file's turn is locked first or not at all, and one at a time; only
+//! - Lock one turn at a time, before other store locks except the restore lock. Only
 //!   `MemoryStore::every_turn` holds them all, in the files' order.
 //! - Under a turn: the world's load (no lock), a stage's own lock, the engine's sessions table,
 //!   the journal's lock where it records a term, and the worker objects' lock the notifier reads.
@@ -42,16 +43,16 @@ use std::{
     sync::{
         atomic::{
             fence, AtomicBool, AtomicU64, AtomicUsize,
-            Ordering::{Relaxed, SeqCst},
+            Ordering::{Relaxed, Release, SeqCst},
         },
-        Arc, OnceLock,
+        Arc,
     },
     thread,
     time::{Duration, Instant},
 };
 
 use arc_swap::Guard;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 use super::{takes_dispatch, Key, Leases, MemoryStore};
 #[cfg(feature = "controller")]
@@ -71,8 +72,8 @@ use crate::{
 /// before the frame (both sides), what the frame said, and the decider
 /// whose file the lease is on, where the store's host named its deciders.
 /// A controller's notifier holds the replica's worker objects.
-type Notifier =
-    Arc<dyn Fn(&MemoryStore, &StoreSnapshot, &Sides, Said, Option<DecisionSlot>) + Send + Sync>;
+pub(super) type Notifier<Store, World> =
+    Box<dyn Fn(&Store, &World, &Sides, Said, Option<DecisionSlot>) + Send + Sync>;
 
 /// One load of the store's world for a run of notifications (the frames an apply finds in the
 /// ring, the leases an issue ends, the leases a sweep ends in a file), loaded at the run's first
@@ -144,6 +145,12 @@ mod ring {
         pub(super) fn waits(&self) -> bool {
             !self.0.is_empty()
         }
+
+        /// How many frames wait.
+        #[cfg(feature = "controller")]
+        pub(super) fn waiting(&self) -> u64 {
+            self.0.len() as u64
+        }
     }
 
     /// The reading end. It lives behind the file's turn, so only the
@@ -173,6 +180,14 @@ struct Shown {
     /// Whether the file's decider keeps its watch ([`AtWork::look`]): a hand that reads `true`
     /// leaves its frame in the ring. Written only where a watch starts or ends.
     watched: AtomicBool,
+}
+
+/// How many of a file's frames were taken from its ring and how many of them were applied,
+/// written only under the turn. Off the hands' lines: a hand never reads them.
+#[repr(align(128))]
+struct Progress {
+    taken: AtomicU64,
+    applied: AtomicU64,
 }
 
 /// Who is at work at a file, on cache lines of its own. A hand at a file
@@ -208,6 +223,7 @@ pub(super) struct File {
     /// Who is at work at the file: what a hand reads where the file has
     /// no watch.
     working: Working,
+    progress: Progress,
     /// The decider whose file this is, where the store's host named its
     /// deciders: the engine is notified of a lease's events under it.
     name: Option<DecisionSlot>,
@@ -229,6 +245,10 @@ impl File {
             },
             working: Working {
                 at_work: AtomicUsize::new(0),
+            },
+            progress: Progress {
+                taken: AtomicU64::new(0),
+                applied: AtomicU64::new(0),
             },
             name,
             #[cfg(debug_assertions)]
@@ -594,12 +614,10 @@ const FULL_RING_SLEEP: Duration = Duration::from_micros(50);
 /// panicked: a streak of faults writes one line.
 const STREAK: u64 = 1 << (u64::BITS - 1);
 
-/// The store's files of leases, one per decider, and the notifier the
-/// engine hears their events through.
+/// The store's files of leases, one per decider.
 pub(super) struct Files {
     files: Box<[File]>,
-    /// The controller's notifier, given once.
-    notifier: OnceLock<Notifier>,
+    restores: RwLock<()>,
     /// The lifecycle calls that panicked, below a bit ([`STREAK`]) that says the last call did
     /// ([`MemoryStore::lifecycle_faults`]).
     faults: AtomicU64,
@@ -611,14 +629,13 @@ impl Files {
     pub(super) fn one(leases: Leases) -> Self {
         Self {
             files: Box::new([File::new(leases, None)]),
-            notifier: OnceLock::new(),
+            restores: RwLock::new(()),
             faults: AtomicU64::new(0),
         }
     }
 
     /// One file per decider, each over the leases `leases` makes: a host
-    /// names [`DecisionSlot::COUNT`] deciders at most. The notifier and the
-    /// fault count of the files `before` carry over.
+    /// names [`DecisionSlot::COUNT`] deciders at most. The fault count carries over.
     pub(super) fn of(deciders: usize, before: &Self, leases: impl Fn() -> Leases) -> Self {
         let names = 0..=u8::MAX;
         let files = names
@@ -627,7 +644,7 @@ impl Files {
             .collect();
         Self {
             files,
-            notifier: before.notifier.clone(),
+            restores: RwLock::new(()),
             faults: AtomicU64::new(before.faults.load(Relaxed)),
         }
     }
@@ -685,7 +702,7 @@ impl MemoryStore {
             + Sync
             + 'static,
     ) -> bool {
-        self.files.notifier.set(Arc::new(notifier)).is_ok()
+        self.notifier.set(Box::new(notifier)).is_ok()
     }
 
     /// A lifecycle call the controller made for a lease panicked and was
@@ -725,7 +742,7 @@ impl MemoryStore {
     /// Notifies the engine of what `said` did to the lease as `found` held
     /// it, on the file at `at`: under `world` and the file's decider's name.
     pub(super) fn tell(&self, at: usize, world: &StoreSnapshot, found: &Sides, said: Said) {
-        if let Some(tell) = self.files.notifier.get() {
+        if let Some(tell) = self.notifier.get() {
             tell(self, world, found, said, self.files[at].name);
         }
     }
@@ -810,6 +827,78 @@ impl MemoryStore {
         turn
     }
 
+    pub(super) fn restoring_leases(&self) -> RwLockReadGuard<'_, ()> {
+        self.files.restores.read()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn try_restore_leases(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        self.files.restores.try_read()
+    }
+
+    /// Whether every file applied the frames its ring held when its mark was read. A file's mark is
+    /// `applied` plus the ring's length, read only when no frame is between its pop and its apply
+    /// (`taken` equals `applied` on both sides of the length): otherwise it is read on the next
+    /// call. A file behind with no thread at work there is applied here; one with a thread at work
+    /// is left to it.
+    #[cfg(feature = "controller")]
+    pub(crate) fn applied_through(&self, marks: &mut Vec<Option<u64>>) -> bool {
+        marks.resize(self.files.len(), None);
+        let mut through = true;
+        for (at, (file, mark)) in self.files.iter().zip(marks.iter_mut()).enumerate() {
+            let progress = &file.progress;
+            if mark.is_none() {
+                let applied = progress.applied.load(SeqCst);
+                let waiting = file.shown.hands.waiting();
+                if progress.taken.load(SeqCst) == applied {
+                    *mark = Some(applied + waiting);
+                }
+            }
+            let behind = |mark: Option<u64>| mark.is_none_or(|m| progress.applied.load(SeqCst) < m);
+            if behind(*mark) {
+                self.settle(at);
+                through &= !behind(*mark);
+            }
+        }
+        through
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn restores_idle(&self) -> bool {
+        self.files.restores.try_write().is_some()
+    }
+
+    /// The closed fence keeps new batches out. A busy file defers the rest to the next pass.
+    #[cfg(feature = "controller")]
+    #[must_use = "finish the old term before taking the election lease"]
+    pub(crate) fn finish_term(&self, stopped: impl Fn() -> bool) -> bool {
+        let Some(_exclusive) = self.files.restores.try_write() else {
+            return false;
+        };
+        let expired = Said::Released(None, lease::ReleaseReason::Expired);
+        let mut keys = Vec::new();
+        for (at, file) in self.files.iter().enumerate() {
+            if stopped() {
+                return false;
+            }
+            let Some(mut turn) = file.try_take() else {
+                return false;
+            };
+            if !self.applied(at, &mut turn) {
+                return false;
+            }
+            turn.collect_for_release(&mut keys);
+            let mut one = OneLoad::default();
+            for key in keys.drain(..) {
+                if stopped() {
+                    return false;
+                }
+                self.apply_frame(at, &mut turn, key, expired, &mut one);
+            }
+        }
+        true
+    }
+
     /// The turn of the file at `at` for a sweep at `now`, with everything
     /// handed applied: the sweep's whole admission to a file, in two steps
     /// ([`Self::sweep_asked`], [`Self::sweep_taken`]). `None` where either
@@ -853,8 +942,16 @@ impl MemoryStore {
             return false;
         }
         let Behind { leases, ring } = &mut *turn.behind;
+        let progress = &self.files[at].progress;
         let mut one = OneLoad::default();
-        while let Some((gateway, lease, entry)) = ring.pop() {
+        while ring.waits() {
+            // Counted before the pop: a frame out of the ring is never missing from the count.
+            let taken = progress.taken.load(Relaxed) + 1;
+            progress.taken.store(taken, SeqCst);
+            let Some((gateway, lease, entry)) = ring.pop() else {
+                progress.taken.store(taken - 1, SeqCst);
+                break;
+            };
             let key = (gateway, lease);
             match entry {
                 Entry::Said(said) => self.apply_frame(at, leases, key, said, &mut one),
@@ -863,6 +960,7 @@ impl MemoryStore {
                     self.apply_taken_back(at, leases, key, issue, reason, &mut one);
                 }
             }
+            progress.applied.store(taken, Release);
         }
         true
     }

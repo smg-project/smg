@@ -27,7 +27,7 @@ use crate::engine::view::Phase;
 /// ([`Self::share`]), key sources ([`Self::share_a_request`]) or ring positions
 /// ([`Self::second_ring`]). With one holder table per list, the validator rejects the spec
 /// if [`Self::second_holders`] finds a conflict. For hosts that read holders by profile,
-/// [`Self::rows_apart`] numbers the row sets instead. Checks compare two bindings at a time.
+/// `rows_apart` numbers the row sets of `single` profiles instead.
 /// [`Takers`] caches the first taker for each binding and phase.
 pub(crate) struct BesideAPair<'a> {
     bindings: &'a [Binding],
@@ -185,9 +185,7 @@ impl<'a> BesideAPair<'a> {
         PHASES.iter().any(untaken)
     }
 
-    /// Index of the first binding in spec order that conflicts with an earlier one on holder
-    /// rows, or `None`. The bindings must share a request at a phase ([`Self::share_at`]) and
-    /// their profiles there must both read holders but name rows differently ([`HoldersNamed`]).
+    /// The first binding that needs different rows from an earlier one, and their shared phase.
     /// `named` describes the rows by profile index, with `None` for profiles that read no holders.
     ///
     /// With one holder table per list, the first taker for that model and phase whose profile
@@ -196,11 +194,21 @@ impl<'a> BesideAPair<'a> {
     /// ([`Engine::decides_a_share`]). Unbound profiles do not count either. An override
     /// ([`Engine::allow_override`]) is checked with the requested profile on the binding and
     /// refused if it creates a conflict.
-    pub(crate) fn second_holders(&self, named: &[Option<HoldersNamed>]) -> Option<usize> {
-        (0..self.bindings.len()).find(|&second| {
-            let later = |&phase: &Phase| self.later_at(named, second, phase).is_some();
-            PHASES.iter().any(later)
-        })
+    pub(crate) fn second_holders(
+        &self,
+        named: &[Option<HoldersNamed>],
+        by_profile: bool,
+    ) -> Option<(usize, Phase)> {
+        self.bindings
+            .iter()
+            .enumerate()
+            .find_map(|(second, binding)| {
+                if by_profile && binding.plan == Plan::Single {
+                    return None;
+                }
+                let later = |&phase: &Phase| self.later_at(named, second, phase).is_some();
+                PHASES.into_iter().find(later).map(|phase| (second, phase))
+            })
     }
 
     /// The profile the binding at `second` names for `phase`, by its
@@ -242,7 +250,10 @@ impl<'a> BesideAPair<'a> {
         // The first profile of each set, by the set's place.
         let mut firsts: Vec<u16> = Vec::new();
         let words = |at: u16| named.get(usize::from(at)).and_then(Option::as_ref);
-        for second in 0..self.bindings.len() {
+        for (second, binding) in self.bindings.iter().enumerate() {
+            if binding.plan != Plan::Single {
+                continue;
+            }
             for &phase in &PHASES {
                 let Some(later) = self.later_at(named, second, phase) else {
                     continue;

@@ -105,22 +105,33 @@ fn context_length_from(models: &WorkerModels, model_id: &str) -> Option<u32> {
         .and_then(|card| card.context_length)
 }
 
-/// The labels that name a worker's running window, in the order the reader
-/// (`Worker::max_running_requests`) prefers them.
+/// The labels that name a worker's running window, the two spellings engines
+/// use for one count, in the order [`running_window`] prefers them: the order
+/// the servicer's load report reads them in, so the label and `GetLoads` agree.
 pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
 
-/// The running window `labels` name. Whoever builds a worker's metadata
-/// reads it here once, into [`WorkerMetadata::running_window`].
-pub fn running_window(labels: &HashMap<String, String>) -> Option<u16> {
-    WINDOW_LABELS
-        .iter()
-        .find_map(|key| labels.get(*key))
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|n| *n > 0)
-        // A figure wider than the count (an explicit flag above 65535 on
-        // a large engine) saturates: a window that wide is the widest the
-        // gate and the capacity sum can use, not no window at all.
-        .map(|n| u16::try_from(n).unwrap_or(u16::MAX))
+/// The running window `labels` name: the first label of [`WINDOW_LABELS`]
+/// that holds a count above zero. Whoever builds a worker's metadata reads
+/// it here once, into [`WorkerMetadata::running_window`].
+pub fn running_window(labels: &HashMap<String, String>, worker: &str) -> Option<u16> {
+    let window = WINDOW_LABELS.iter().find_map(|label| {
+        let value = labels.get(*label)?;
+        let window = value.parse::<u64>().ok().filter(|n| *n > 0);
+        if window.is_none() {
+            tracing::warn!(
+                %worker,
+                %label,
+                value = %value.chars().take(32).collect::<String>(),
+                bytes = value.len(),
+                "skipped a running-window label with no count"
+            );
+        }
+        window
+    })?;
+    // A figure wider than the count (an explicit flag above 65535 on
+    // a large engine) saturates: a window that wide is the widest the
+    // gate and the capacity sum can use, not no window at all.
+    Some(u16::try_from(window).unwrap_or(u16::MAX))
 }
 
 /// The labels that name a model's context window (one spelling per engine
@@ -438,22 +449,9 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Worker-reported in-flight capacity, if available.
-    ///
-    /// Reads the window parsed once at construction from the running-window
-    /// label ([`WorkerMetadata::running_window`]), which the metadata
-    /// discovery pipeline populates (Step 4 of the worker lifecycle).
-    /// Returns `None` when the worker hasn't reported a value or reports
-    /// zero (zero is meaningless for capacity accounting).
-    ///
-    /// Engines spell the same window two ways, `max_num_seqs` and
-    /// `max_running_requests`, and both are the count of requests the
-    /// scheduler will run at once, so both are read here rather than
-    /// leaving the workers of one spelling looking like
-    /// non-reporters. `max_num_seqs` wins when a worker reports both:
-    /// it is the authoritative name for the engines that use it, and
-    /// it is the order the servicer's load report reads them in,
-    /// so the label and the `GetLoads` report cannot disagree.
+    /// Worker-reported in-flight capacity: the window [`running_window`]
+    /// read once at construction ([`WorkerMetadata::running_window`]).
+    /// `None` when no label of [`WINDOW_LABELS`] holds a count above zero.
     ///
     /// `WorkerCapacity` uses this to derive total fleet capacity when
     /// every worker reports; falls back to a configured per-worker
@@ -1500,10 +1498,8 @@ impl BasicWorker {
     /// guard lets the replacement retry (and signal under its own revision) if
     /// that handshake fails.
     fn adopt_backend_client_from(&self, other: &BasicWorker) {
-        // A transport or runtime change means a different wire protocol, a
-        // base address change another engine, and a replacement that arrived
-        // with its own client keeps it.
-        if self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
+        if self.metadata.spec.check_key().is_err()
+            || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
             || self.metadata.base_url() != other.metadata.base_url()
             || (self.metadata.spec.connection_mode == ConnectionMode::Grpc
@@ -2258,6 +2254,12 @@ impl Worker for BasicWorker {
         match self.metadata.spec.connection_mode {
             ConnectionMode::Http => Ok(None),
             ConnectionMode::Grpc => {
+                if let Err(reason) = self.metadata.spec.check_key() {
+                    return Err(WorkerError::ConnectionFailed {
+                        url: self.metadata.spec.url.clone(),
+                        reason: reason.to_owned(),
+                    });
+                }
                 let stale_err = || WorkerError::ConnectionFailed {
                     url: self.metadata.spec.url.clone(),
                     reason: STALE_POOL_TLS_POLICY.to_string(),

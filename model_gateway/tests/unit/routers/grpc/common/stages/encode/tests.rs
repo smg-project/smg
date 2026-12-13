@@ -246,7 +246,10 @@ async fn a_zmq_encode_server_takes_its_items_inline_at_its_declared_rendezvous()
         TokenSpeedTensorStorage::Inline(_)
     ));
 
-    let (sent, frames) = tokio::join!(job.dispatch(), encoder_rank.recv_request());
+    let (sent, frames) = tokio::join!(
+        job.dispatch(CountAtSend::default()),
+        encoder_rank.recv_request()
+    );
     sent.expect("the frame left on the server's connection");
     let frames = frames.unwrap();
     assert_eq!(
@@ -310,12 +313,15 @@ async fn an_encode_call_ends_with_its_request() {
     };
     let worker: Arc<dyn Worker> =
         Arc::new(BasicWorkerBuilder::new(format!("http://{address}")).build());
-    let watch = launch_encode_dispatch(EncodeDispatchPlan::new(vec![PreparedEncodeJob {
-        item: PreparedEncodeItem::tokenspeed(item, false, 0),
-        target: EncodeTarget::Grpc,
-        worker: Arc::clone(&worker),
-        bootstrap_room: 42,
-    }]));
+    let watch = launch_encode_dispatch(
+        EncodeDispatchPlan::new(vec![PreparedEncodeJob {
+            item: PreparedEncodeItem::tokenspeed(item, false, 0),
+            target: EncodeTarget::Grpc,
+            worker: Arc::clone(&worker),
+            bootstrap_room: 42,
+        }]),
+        CountAtSend::default(),
+    );
     let mut dropped = tokio::time::timeout(Duration::from_secs(5), held.recv())
         .await
         .expect("the encode send never reached the encoder")
@@ -402,8 +408,13 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         ("a failed call", failing),
         ("a declined request", declining),
     ] {
-        let sent =
-            send_tokenspeed_encode_rpc(with_secrets(port), EngineDial::default(), request()).await;
+        let sent = send_tokenspeed_encode_rpc(
+            with_secrets(port),
+            EngineDial::default(),
+            request(),
+            CountAtSend::default(),
+        )
+        .await;
         failures.push((what, port, sent.expect_err(what)));
     }
     for (what, port, mode) in [
@@ -415,7 +426,13 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         ),
         ("a worker off the ZMQ lane", declining, ConnectionMode::Grpc),
     ] {
-        let sent = send_tokenspeed_encode_frame(&worker(port, mode), &rendezvous, request()).await;
+        let sent = send_tokenspeed_encode_frame(
+            &worker(port, mode),
+            &rendezvous,
+            request(),
+            CountAtSend::default(),
+        )
+        .await;
         failures.push((what, port, sent.expect_err(what)));
     }
     let unmasked: Vec<_> = failures
@@ -443,7 +460,7 @@ async fn an_encode_call_sends_the_workers_api_key() {
     };
 
     const KEY: &str = "made-up-key";
-    let (url, engine) = mock_encoder_asking(KEY).await;
+    let (http_url, engine) = mock_encoder_asking(KEY).await;
     let item = || TokenSpeedMultimodalItem {
         modality: TokenSpeedModality::Image,
         encoder_input: TokenSpeedTensor::inline(vec![0u8; 4], vec![1], "float32".to_string()),
@@ -452,6 +469,17 @@ async fn an_encode_call_sends_the_workers_api_key() {
         mm_placeholders: vec![(4, 2)],
         content_hash: vec![7; 32],
     };
+    let url = http_url.replacen("http://", "grpc://", 1);
+    let ambiguous = BasicWorkerBuilder::new(&http_url)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .api_key(KEY)
+        .build();
+    let refusal = PreparedEncodeItem::tokenspeed(item(), false, 0)
+        .dispatch(&ambiguous, EncodeTarget::Grpc, 42, CountAtSend::default())
+        .await
+        .expect_err("the key needs an explicit grpc:// URL");
+    assert!(refusal.contains("explicit grpc:// URL"), "{refusal}");
     for key in [Some(KEY), None] {
         let mut builder = BasicWorkerBuilder::new(&url)
             .connection_mode(ConnectionMode::Grpc)
@@ -460,7 +488,12 @@ async fn an_encode_call_sends_the_workers_api_key() {
             builder = builder.api_key(key);
         }
         let sent = PreparedEncodeItem::tokenspeed(item(), false, 0)
-            .dispatch(&builder.build(), EncodeTarget::Grpc, 42)
+            .dispatch(
+                &builder.build(),
+                EncodeTarget::Grpc,
+                42,
+                CountAtSend::default(),
+            )
             .await;
         match key {
             Some(_) => sent.expect("the keyed encode call is accepted"),
@@ -488,6 +521,7 @@ async fn an_encode_call_is_not_sent_once_the_pool_revokes_plaintext() {
 
     const KEY: &str = "made-up-key";
     let (url, engine) = mock_encoder_asking(KEY).await;
+    let url = url.replacen("http://", "grpc://", 1);
     // A registry whose snapshot names no pool allows the pool no plaintext.
     let registry = Arc::new(PoolBackendTlsRegistry::new());
     let pool = InferencePoolKey::new("ml", "encoders").expect("a pool key");
@@ -506,7 +540,7 @@ async fn an_encode_call_is_not_sent_once_the_pool_revokes_plaintext() {
         content_hash: vec![7; 32],
     };
     let sent = PreparedEncodeItem::tokenspeed(item, false, 0)
-        .dispatch(&worker, EncodeTarget::Grpc, 42)
+        .dispatch(&worker, EncodeTarget::Grpc, 42, CountAtSend::default())
         .await;
     assert_eq!(sent, Err(STALE_POOL_TLS_POLICY.to_string()));
     engine.abort();
@@ -530,6 +564,7 @@ async fn encode_sends_that_meet_a_new_endpoint_together_share_its_pool() {
                 endpoint.clone(),
                 EngineDial::default(),
                 tokenspeed_encoder::EncodeRequest::default(),
+                CountAtSend::default(),
             ),
         )
     }));
@@ -656,7 +691,9 @@ mod shm_lifecycle {
         // Bogus endpoint: the encode RPC fails, but the send-path guard still
         // reclaims the segment when dispatch() returns.
         let worker = BasicWorkerBuilder::new("http://127.0.0.1:1").build();
-        let _ = item.dispatch(&worker, EncodeTarget::Grpc, 7).await;
+        let _ = item
+            .dispatch(&worker, EncodeTarget::Grpc, 7, CountAtSend::default())
+            .await;
 
         assert!(
             !path.exists(),
@@ -1140,7 +1177,10 @@ mod prepared_input_plan {
             deadline: tokio::time::Instant::now() + Duration::from_secs(1),
         };
         assert_eq!(
-            job.dispatch().await.unwrap_err().to_string(),
+            job.dispatch(CountAtSend::default())
+                .await
+                .unwrap_err()
+                .to_string(),
             "encoder connection unavailable"
         );
     }
