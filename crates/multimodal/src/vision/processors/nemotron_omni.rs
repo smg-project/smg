@@ -353,12 +353,12 @@ const PATCH_VALUES: usize = 3 * PATCH_SIZE * PATCH_SIZE;
 /// The blocks of one packed patch, a row of a channel each.
 const PATCH_BLOCKS: usize = PATCH_VALUES / NORM_BLOCK;
 
-/// Channel `channel` of a block of `NORM_BLOCK` interleaved pixels on the
-/// byte scale (fewer leave the rest of the block zero), as
-/// `(x / 255 - mean) / std` in the reference's `f32` op order. The channel is
-/// gathered into a fixed array, then normalized there: the pixels are read
-/// once, and the divisions of the block run as one vector block, where
-/// normalizing inside the gather divides one value at a time and is slower.
+/// Channel `channel` of a block of interleaved pixels on the byte scale, as
+/// `(x / 255 - mean) / std` in the reference's `f32` op order. `pixels`
+/// holds `NORM_BLOCK` pixels. The channel is gathered into a fixed array,
+/// then normalized there: the pixels are read once, and the divisions of the
+/// block run as one vector block, where normalizing inside the gather divides
+/// one value at a time and is slower.
 /// A byte widens to `f32` exactly, so the bytes of an image and their floats
 /// give the same values.
 #[inline(always)]
@@ -368,6 +368,11 @@ fn normalized_block<T: Copy + Into<f32>>(
     mean: f32,
     std: f32,
 ) -> [f32; NORM_BLOCK] {
+    debug_assert_eq!(
+        pixels.len(),
+        NORM_BLOCK,
+        "a short block would hand on -mean / std for each missing pixel"
+    );
     let mut values = [0.0_f32; NORM_BLOCK];
     for (value, pixel) in values.iter_mut().zip(pixels) {
         *value = pixel[channel].into();
