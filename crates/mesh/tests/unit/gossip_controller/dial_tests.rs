@@ -23,6 +23,14 @@ fn ready_pod(state: &RwLock<BTreeMap<String, NodeState>>, name: &str, address: &
     crate::service::write_member(&mut state.write(), "self", pod).is_some()
 }
 
+/// This node's own entry without its marks of pods last seen Ready, which
+/// outlive any probe: what is left are its reports of probe sockets.
+fn probe_reports(own: &NodeState) -> NodeState {
+    let mut own = own.clone();
+    own.metadata.retain(|key, _| !key.starts_with("pod-ready:"));
+    own
+}
+
 fn node(name: &str) -> NodeState {
     NodeState {
         name: name.to_string(),
@@ -1374,7 +1382,7 @@ async fn a_failed_restart_probe_expires_only_the_socket_it_tried() {
             assert_eq!(state.read()["r1"], held);
         }
         assert!(controller.probe_targets().is_empty());
-        assert_eq!(state.read()["self"], own);
+        assert_eq!(probe_reports(&state.read()["self"]), own);
         controller.periodic_gc(120, &mut retries);
         assert!(retries.is_empty());
         assert_eq!(controller.dialer.channel_count(), 0, "both sockets expired");
@@ -1391,7 +1399,7 @@ async fn a_failed_restart_probe_expires_only_the_socket_it_tried() {
         assert_eq!(member.address, advertised);
         assert_eq!(member.version, held.version + 1);
         assert!(!crate::is_discovered(&member));
-        assert_eq!(state.read()["self"], own);
+        assert_eq!(probe_reports(&state.read()["self"]), own);
     }
 }
 
@@ -1443,6 +1451,64 @@ fn a_reply_sent_before_the_pod_went_away_cannot_restore_its_member() {
         let back = GossipController::record_in_table(&state, "self", &fresh, &alive)
             .expect("a probe sent after the pod left still counts");
         assert_eq!(back.status, NodeStatus::Alive as i32, "case {case}");
+    }
+}
+
+#[test]
+fn a_failed_pod_probe_does_not_hide_the_pod_going_away() {
+    use super::{write_member, NodeUpdate, Write};
+    use crate::MemberTable;
+
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..node("r1")
+    };
+    let socket = "127.0.0.1:5";
+    let alive = NodeUpdate {
+        name: "r1".into(),
+        address: socket.into(),
+        status: NodeStatus::Alive as i32,
+    };
+    let withdrawals: [fn(&MemberTable); 2] = [
+        |members| drop(members.pod_not_ready("r1")),
+        |members| drop(members.pod_deleted("r1")),
+    ];
+    for (case, withdraw) in withdrawals.into_iter().enumerate() {
+        let (controller, state, _) = controller_with_peer(leave.clone());
+        let members = MemberTable::new(Arc::clone(&state), "self");
+        let peer = NodeState {
+            address: socket.into(),
+            ..node("r1")
+        };
+        write_member(&mut state.write(), "self", Write::Peer(peer));
+        members.pod_ready("r1", "127.0.0.1:6".into());
+        let sync = Probe::state_sync(&state.read(), "self");
+        let own = sync.nodes.iter().find(|node| node.name == "self");
+        assert!(
+            own.is_some_and(|own| !own.metadata.keys().any(|key| key.starts_with("pod-ready:"))),
+            "case {case}: what this node saw stays local"
+        );
+        let pod_first = controller.probe_targets();
+        assert_eq!(pod_first["r1"].address, "127.0.0.1:6", "case {case}");
+        let tried = Probe::start(&pod_first["r1"], &state.read(), "self");
+        write_member(
+            &mut state.write(),
+            "self",
+            Write::Retire {
+                probe: &tried,
+                answered: None,
+            },
+        );
+        let targets = controller.probe_targets();
+        assert_eq!(targets["r1"].address, socket, "case {case}");
+        let sent = Probe::start(&targets["r1"], &state.read(), "self");
+        withdraw(&members);
+        assert!(
+            GossipController::record_in_table(&state, "self", &sent, &alive).is_none(),
+            "case {case}: a reply sent before the pod went away"
+        );
+        assert_eq!(state.read()["r1"], leave, "case {case}");
     }
 }
 
@@ -1601,7 +1667,7 @@ fn a_restart_probe_expires_only_the_observation_it_used() {
             }
             assert!(!controller.probe_targets().contains_key("r1"));
             assert_eq!(state.read()["r1"], leave);
-            assert_eq!(state.read()["self"], own);
+            assert_eq!(probe_reports(&state.read()["self"]), own);
         }
     }
 }
@@ -1629,7 +1695,7 @@ fn a_new_name_joins_separately_and_cannot_cancel_a_later_probe() {
     };
     GossipController::record_in_table(&state, "self", &probe, &reply);
     assert_eq!(state.read()["r1"], leave);
-    assert_eq!(state.read()["self"], own);
+    assert_eq!(probe_reports(&state.read()["self"]), own);
     let targets = controller.probe_targets();
     assert_eq!(targets.len(), 1);
     assert_eq!(targets["replacement"].address, reply.address);
