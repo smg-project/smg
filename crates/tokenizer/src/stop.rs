@@ -39,6 +39,15 @@ pub enum SequenceDecoderStep {
 }
 
 impl SequenceDecoderStep {
+    fn from_output(stopped: bool, appended: bool) -> Self {
+        match (stopped, appended) {
+            (false, false) => Self::Held,
+            (false, true) => Self::Text,
+            (true, false) => Self::Stopped,
+            (true, true) => Self::StoppedWithText,
+        }
+    }
+
     /// Whether a stop matched on this token.
     pub fn stopped(self) -> bool {
         matches!(self, Self::Stopped | Self::StoppedWithText)
@@ -222,48 +231,79 @@ pub struct StopSequenceDecoder {
     decoded_bytes: usize,
     /// Where the string stops rest, if anywhere
     /// ([`Self::rest_string_stops_between`]).
-    rest: Option<Rest>,
+    rest: Option<Box<Rest>>,
 }
 
-/// The span of a stream over which a decoder's string stops rest: a thought,
-/// behind the `open` token up to and with the `close` token, that only
-/// whitespace stands ahead of since the stream's start or the last close. An
-/// `open` token behind other text is text like any other.
-#[derive(Clone, Copy, Debug)]
+/// Follows the surrounding syntax so a literal delimiter, for example in
+/// a tool argument, does not change where string stops apply.
+pub trait StopContext: Send + Sync {
+    /// Read through one possible boundary. Return the state after a transition
+    /// (inside or outside), or `None` if the parser stayed in the same region.
+    fn advance(&mut self, text: &str) -> Result<Option<bool>>;
+    /// Restore the prompt's state.
+    fn reset(&mut self);
+}
+
 struct Rest {
-    open: TokenIdType,
-    close: TokenIdType,
-    /// Whether the stream starts within the span, which a reset restores.
+    open: Arc<str>,
+    close: Arc<str>,
     starts_inside: bool,
-    /// Whether the next token falls within the span.
     inside: bool,
-    /// Whether an `open` token opens the span: at the stream's start, which a
-    /// reset restores, and behind the close, until text other than
-    /// whitespace is read.
-    may_open: bool,
+    context: Option<Box<dyn StopContext>>,
+    pending: String,
+    // Byte ends and token counts while decoding or an opener delays matching.
+    token_ends: Vec<(usize, usize)>,
+    delayed: Vec<(usize, String)>,
+    matched_at: Option<usize>,
+    min_tokens: usize,
+    // A possible marker can delay matching bytes until after the token floor.
+    bytes_before_min: usize,
+}
+
+fn partial_marker(text: &str, marker: &str) -> usize {
+    let longest = text.len().min(marker.len() - 1);
+    (1..=longest)
+        .rev()
+        .find(|&len| text.as_bytes().ends_with(&marker.as_bytes()[..len]))
+        .unwrap_or(0)
 }
 
 impl Rest {
-    /// Whether `token_id` falls within the span; the span ends behind its close.
-    /// An `open` token that opens it is not within it: its text, with any text
-    /// the decoder released ahead of it, meets the string stops, and the span
-    /// opens behind it.
-    fn holds(&mut self, token_id: TokenIdType) -> bool {
-        if self.inside {
-            self.inside = token_id != self.close;
-            self.may_open = !self.inside;
-            return true;
+    // Only complete spellings before the current token belong to earlier
+    // tokens. Separate byte tokens can instead join into one new character.
+    fn note_delayed(&mut self, seq: &Sequence, id: Option<u32>, before: usize, decoded: usize) {
+        let text = &self.pending[before..];
+        let spelling = |id| {
+            seq.tokenizer()
+                .decode(&[id], seq.skip_special_tokens())
+                .ok()
+        };
+        if !self.inside && text.is_empty() && id.is_some() {
+            if let Some(held) = id.and_then(spelling).filter(|held| !held.is_empty()) {
+                self.delayed.push((seq.len(), held));
+            }
+            return;
         }
-        if self.may_open && token_id == self.open {
-            self.inside = true;
+        if self.delayed.is_empty() {
+            return;
         }
-        false
-    }
-
-    /// Notes the text of a token read outside the span: text other than
-    /// whitespace ends the stretch where an `open` token opens the span.
-    fn reads(&mut self, text: &str) {
-        self.may_open &= text.chars().all(char::is_whitespace);
+        let mut prefix = match id {
+            Some(id) => spelling(id)
+                .and_then(|own| text.strip_suffix(&own))
+                .unwrap_or_default(),
+            None => text,
+        };
+        let mut byte = decoded - text.len();
+        for (token, held) in self.delayed.drain(..) {
+            if let Some((_, tail)) = prefix.split_once(&held) {
+                byte += prefix.len() - tail.len();
+                self.token_ends.push((byte, token));
+                if token <= self.min_tokens {
+                    self.bytes_before_min = byte;
+                }
+                prefix = tail;
+            }
+        }
     }
 }
 
@@ -350,31 +390,83 @@ impl StopSequenceDecoder {
         }
     }
 
-    /// Lets the string stops rest between two token ids: behind `open` up to
-    /// and with `close`, each token's text is released as it is decoded, with
-    /// no string stop matched in it and none of it held, and behind `close` the
-    /// string stops match again; the text of `open`, with any text the decoder
-    /// released ahead of it, meets them. The span is a thought that only whitespace
-    /// stands ahead of: it opens where the stream starts within it (`inside`,
-    /// as [`reset`](Self::reset) restores it) or on an `open` token with no
-    /// text but whitespace ahead of it since the stream's start or the last
-    /// `close`; an `open` token behind other text, as where a call's arguments
-    /// write it, is text like any other. Stop token ids end the stream
-    /// wherever they stand, and a decoder without string stops is not changed.
-    /// Said before the first token.
+    /// Skip string matches from each opener through its close, inclusive.
+    /// The token IDs name the spellings. Output may spell either across tokens.
+    /// Set this before decoding. Stop IDs always apply. Reset restores `inside`.
     pub fn rest_string_stops_between(
         &mut self,
         open: TokenIdType,
         close: TokenIdType,
         inside: bool,
     ) {
-        self.rest = Some(Rest {
-            open,
-            close,
-            starts_inside: inside,
-            inside,
-            may_open: true,
-        });
+        let tokenizer = self.sequence.tokenizer();
+        if let (Some(open), Some(close)) =
+            (tokenizer.id_to_token(open), tokenizer.id_to_token(close))
+        {
+            self.rest_string_stops_in(open.into(), close.into(), inside, 0, None);
+        }
+    }
+
+    /// The nonempty string stops, if skipping special tokens loses none
+    /// of their text. Otherwise the worker must keep matching them.
+    pub fn preserved_string_stops(&self) -> Option<&[String]> {
+        let patterns = &self.rules.matcher.as_ref()?.patterns;
+        let tokenizer = self.sequence.tokenizer();
+        if self.skip_special_tokens() {
+            for stop in patterns {
+                let encoded = tokenizer.encode(stop, false).ok()?;
+                let ids = encoded.token_ids();
+                if tokenizer.decode(ids, true).ok()? != tokenizer.decode(ids, false).ok()? {
+                    return None;
+                }
+            }
+        }
+        Some(patterns)
+    }
+
+    /// Use the parser's boundaries in the decoded text. A string stop must end
+    /// past the first `min_tokens` generated tokens, even if it starts earlier.
+    pub fn rest_string_stops_in(
+        &mut self,
+        open: Arc<str>,
+        close: Arc<str>,
+        inside: bool,
+        min_tokens: u32,
+        context: Option<Box<dyn StopContext>>,
+    ) {
+        if self.rules.matcher.is_some() && !open.is_empty() && !close.is_empty() {
+            self.rest = Some(Box::new(Rest {
+                open,
+                close,
+                starts_inside: inside,
+                inside,
+                context,
+                pending: String::new(),
+                token_ends: Vec::new(),
+                delayed: Vec::new(),
+                matched_at: None,
+                min_tokens: min_tokens as usize,
+                bytes_before_min: 0,
+            }));
+        }
+    }
+
+    /// Generated tokens consumed, including a stop ID that bypassed decoding.
+    pub fn tokens_read(&self) -> usize {
+        self.sequence.len() + usize::from(self.stopped && self.matched_stop.is_none())
+    }
+
+    /// How many tokens may be scored, including the one that ended a stop.
+    /// A later token may be needed to rule out an opener.
+    pub fn tokens_resolved(&self) -> usize {
+        self.rest
+            .as_ref()
+            .and_then(|rest| {
+                rest.matched_at
+                    .or_else(|| rest.token_ends.first().map(|&(_, token)| token))
+                    .or_else(|| rest.delayed.first().map(|(token, _)| *token))
+            })
+            .unwrap_or_else(|| self.tokens_read())
     }
 
     /// Byte length of the longest suffix of the jail buffer that is a *proper*
@@ -382,8 +474,7 @@ impl StopSequenceDecoder {
     ///
     /// That suffix is the only part of the buffer that can still grow into a stop
     /// sequence once more tokens arrive; everything before it can never take part
-    /// in a match. A full-length match is excluded because the Aho-Corasick scan
-    /// has already ruled one out by the time this runs.
+    /// in a match. A match ignored under `min_tokens` can still start a longer one.
     fn pending_match_len(&self) -> usize {
         let buf = self.jail_buffer.as_bytes();
         let Some(&last) = buf.last() else {
@@ -450,7 +541,7 @@ impl StopSequenceDecoder {
     /// matched with text released before or with it); the text itself is in
     /// `out`, after what was there. A stream appends its tokens' text to one
     /// buffer this way, with no string per token. When the call fails, `out`
-    /// is as it was: nothing is appended before the last step that can fail.
+    /// is as it was before the call.
     pub fn process_token_into(
         &mut self,
         token_id: TokenIdType,
@@ -482,39 +573,13 @@ impl StopSequenceDecoder {
         let hidden_stop = self.rules.hidden_stop_ids.contains(token_id);
         let visible_stop = self.rules.visible_stop_ids.contains(token_id);
         if self.rules.matcher.is_none() && !hidden_stop && !visible_stop {
-            // The common path: no string stops and not a stop token, so the
-            // decoded text goes out as it is, with no jail to run.
             let before = out.len();
-            let step = if self.sequence.append_token_into(token_id, out)? {
-                SequenceDecoderStep::Text
-            } else {
-                SequenceDecoderStep::Held
-            };
+            let appended = self.sequence.append_token_into(token_id, out)?;
+            let step = SequenceDecoderStep::from_output(false, appended);
             let origin = observe_atom(&mut self.decoded_bytes, &out[before..], atom);
             return Ok((step, origin));
         }
-        // Under string stops: whether the token falls where they rest.
-        let resting = self.rest.as_mut().is_some_and(|rest| rest.holds(token_id));
-        if resting && !hidden_stop && !visible_stop {
-            // The token's text goes out as it is, as under no string stops.
-            // Text held as the start of a stop when the span opens, behind its
-            // opener, can no longer grow into one: it goes out ahead of the
-            // token's text.
-            let before = out.len();
-            let decoded = self.sequence.append_token_into(token_id, out)?;
-            let origin = observe_atom(&mut self.decoded_bytes, &out[before..], atom);
-            if self.jail_buffer.is_empty() {
-                let step = if decoded {
-                    SequenceDecoderStep::Text
-                } else {
-                    SequenceDecoderStep::Held
-                };
-                return Ok((step, origin));
-            }
-            out.insert_str(before, &self.jail_buffer);
-            self.jail_buffer.clear();
-            return Ok((SequenceDecoderStep::Text, origin));
-        }
+
         if hidden_stop || visible_stop {
             // A stop token ends the stream for the text held before it, which
             // is released as the stream's end releases it (a character the
@@ -533,20 +598,10 @@ impl StopSequenceDecoder {
                 None
             };
             let before = out.len();
-            let pending = self.sequence.finish()?;
-            self.decoded_bytes += pending.len();
-            self.jail_buffer.push_str(&pending);
-            // Where the string stops rest, the held text is matched against none.
-            let tail = if resting {
-                self.flush_into(out)
-            } else {
-                self.release(out)
-            };
-            if self.stopped {
+            let tail = self.finish_into(out)?;
+            if tail.stopped() {
                 return Ok((tail, None));
             }
-            out.push_str(&self.jail_buffer);
-            self.jail_buffer.clear();
             self.stopped = true;
             let origin = if let Some(stop_text) = stop_text {
                 let origin = observe_atom(&mut self.decoded_bytes, &stop_text, atom);
@@ -555,12 +610,18 @@ impl StopSequenceDecoder {
             } else {
                 None
             };
-            let step = if out.len() == before && hidden_stop {
-                SequenceDecoderStep::Stopped
-            } else {
-                SequenceDecoderStep::StoppedWithText
-            };
+            let step = SequenceDecoderStep::from_output(true, out.len() != before || !hidden_stop);
             return Ok((step, origin));
+        }
+
+        if let Some(rest) = &mut self.rest {
+            let before = rest.pending.len();
+            self.sequence
+                .append_token_into(token_id, &mut rest.pending)?;
+            let text = &rest.pending[before..];
+            let origin = observe_atom(&mut self.decoded_bytes, text, atom);
+            rest.note_delayed(&self.sequence, Some(token_id), before, self.decoded_bytes);
+            return Ok((self.release_scoped(out, false, before)?, origin));
         }
 
         // Under string stops the token's text goes through the jail. With
@@ -577,9 +638,6 @@ impl StopSequenceDecoder {
         let before = buffer.len();
         self.sequence.append_token_into(token_id, buffer)?;
         let origin = observe_atom(&mut self.decoded_bytes, &buffer[before..], atom);
-        if let Some(rest) = &mut self.rest {
-            rest.reads(&buffer[before..]);
-        }
         if !held {
             let text = &out.as_bytes()[before..];
             let (patterns, bitmap) = match &self.rules.matcher {
@@ -599,37 +657,138 @@ impl StopSequenceDecoder {
                 })
             });
             if !may_stop {
-                let step = if text.is_empty() {
-                    SequenceDecoderStep::Held
-                } else {
-                    SequenceDecoderStep::Text
-                };
+                let step = SequenceDecoderStep::from_output(false, !text.is_empty());
                 return Ok((step, origin));
             }
             self.jail_buffer.push_str(&out[before..]);
             out.truncate(before);
         }
-        Ok((self.release(out), origin))
+        Ok((self.release_scoped(out, false, 0)?, origin))
     }
 
-    /// Appends to `out` what the jail can let go: everything up to a string
-    /// stop (with the stop itself when it is visible), or everything but the
-    /// longest suffix that is still a partial stop sequence.
-    fn release(&mut self, out: &mut String) -> SequenceDecoderStep {
-        // Token-only fast path: no string stops means no jail is needed.
-        let Some(matcher) = &self.rules.matcher else {
-            if self.jail_buffer.is_empty() {
-                return SequenceDecoderStep::Held;
+    fn release_scoped(
+        &mut self,
+        out: &mut String,
+        finish: bool,
+        previous: usize,
+    ) -> Result<SequenceDecoderStep> {
+        let before = out.len();
+        if let Some(mut rest) = self.rest.take() {
+            let result = self.release_through_markers(&mut rest, out, finish, previous);
+            self.rest = Some(rest);
+            if let Err(error) = result {
+                out.truncate(before);
+                return Err(error);
             }
-            out.push_str(&self.jail_buffer);
-            self.jail_buffer.clear();
-            return SequenceDecoderStep::Text;
+        } else {
+            self.release(out, finish, 0);
+        }
+        Ok(SequenceDecoderStep::from_output(
+            self.stopped,
+            out.len() > before,
+        ))
+    }
+
+    // Hold incomplete markers until the parser can classify them. A recognized
+    // marker leaves intact on its last token, with no stop prefix held across it.
+    fn release_through_markers(
+        &mut self,
+        rest: &mut Rest,
+        out: &mut String,
+        finish: bool,
+        previous: usize,
+    ) -> Result<()> {
+        if self.sequence.len() <= rest.min_tokens {
+            rest.bytes_before_min = self.decoded_bytes;
+        }
+        let mut sent = if rest.inside { previous } else { 0 };
+        let mut text = rest.pending.as_str();
+        loop {
+            let marker: &str = if rest.inside { &rest.close } else { &rest.open };
+            let found = text.find(marker);
+            let end = match found {
+                Some(at) => at + marker.len(),
+                None if finish => text.len(),
+                None => text.len() - partial_marker(text, marker),
+            };
+            let piece = &text[..end];
+            let inside_after = match &mut rest.context {
+                Some(context) if !piece.is_empty() => {
+                    context.advance(piece)?.unwrap_or(rest.inside)
+                }
+                _ if found.is_some() => !rest.inside,
+                _ => rest.inside,
+            };
+            if rest.inside {
+                // Even an incomplete close belongs to the thought. Give its
+                // bytes to the reader on their own token for correct counts.
+                let through = if found.is_some() { end } else { text.len() };
+                out.push_str(&text[sent..through]);
+                sent = 0;
+            } else {
+                // A stop can end before an opener, but cannot span it.
+                let limit = if inside_after {
+                    found.unwrap_or(end)
+                } else {
+                    end
+                };
+                let start = self.decoded_bytes - text.len() - self.jail_buffer.len();
+                self.jail_buffer.push_str(&piece[..limit]);
+                let ignored = rest.bytes_before_min.saturating_sub(start);
+                let flush = inside_after || (finish && end == text.len());
+                if let Some(end) = self.release(out, flush, ignored) {
+                    rest.matched_at = rest
+                        .token_ends
+                        .iter()
+                        .find(|&&(byte, _)| byte >= start + end)
+                        .map(|&(_, token)| token);
+                    text = "";
+                    break;
+                }
+                out.push_str(&piece[limit..]);
+            }
+            rest.inside = inside_after;
+            text = &text[end..];
+            if found.is_none() || text.is_empty() {
+                break;
+            }
+        }
+        let consumed = rest.pending.len() - text.len();
+        if rest.inside || text.is_empty() {
+            rest.token_ends.clear();
+        } else {
+            rest.token_ends
+                .retain(|&(byte, _)| byte > self.decoded_bytes - text.len());
+            if rest.pending.len() > previous {
+                rest.token_ends
+                    .push((self.decoded_bytes, self.sequence.len()));
+            }
+        }
+        rest.pending.drain(..consumed);
+        Ok(())
+    }
+
+    // Return the match's end in the jail, including a hidden stop.
+    fn release(&mut self, out: &mut String, flush: bool, ignored: usize) -> Option<usize> {
+        let Some(matcher) = &self.rules.matcher else {
+            self.flush_into(out);
+            return None;
         };
 
-        // Check for stop sequences using Aho-Corasick. The jail only ever retains a
-        // proper prefix of some pattern, so the buffer is bounded by
-        // `longest_pattern + one token of text` and scanning it whole is cheap.
-        if let Some(mat) = matcher.automaton.find(Input::new(&self.jail_buffer)) {
+        // The jail keeps only a partial stop between steps. A suffix held
+        // across min_tokens may itself contain an earlier, overlapping stop.
+        let input = Input::new(&self.jail_buffer);
+        let matched = if ignored == 0 {
+            matcher.automaton.find(input)
+        } else if ignored >= self.jail_buffer.len() {
+            None
+        } else {
+            matcher
+                .automaton
+                .find_overlapping_iter(input)
+                .find(|m| m.end() > ignored)
+        };
+        if let Some(mat) = matched {
             self.stopped = true;
             self.matched_stop = Some(self.jail_buffer[mat.start()..mat.end()].to_string());
             let is_visible = mat.pattern().as_usize() >= self.rules.visible_boundary_idx;
@@ -638,25 +797,19 @@ impl StopSequenceDecoder {
             let end = if is_visible { mat.end() } else { mat.start() };
             out.push_str(&self.jail_buffer[..end]);
             self.jail_buffer.clear();
-            return if end == 0 {
-                SequenceDecoderStep::Stopped
-            } else {
-                SequenceDecoderStep::StoppedWithText
-            };
+            return Some(mat.end());
         }
 
         // Withhold only the longest suffix that is still a *partial* stop sequence.
         // Everything before it can never take part in a match, so emit it now
         // rather than trailing the stream by the length of the longest stop word.
-        let drain_to = self.jail_buffer.len() - self.pending_match_len();
+        let held = if flush { 0 } else { self.pending_match_len() };
+        let drain_to = self.jail_buffer.len() - held;
         if drain_to > 0 {
             out.push_str(&self.jail_buffer[..drain_to]);
             self.jail_buffer.replace_range(..drain_to, "");
-            return SequenceDecoderStep::Text;
         }
-
-        // The whole buffer is a partial stop sequence — hold it.
-        SequenceDecoderStep::Held
+        None
     }
 
     /// Process multiple tokens.
@@ -689,12 +842,15 @@ impl StopSequenceDecoder {
 
     /// Flush any held text to `out`. Returns `Held` if the buffer is empty.
     pub fn flush_into(&mut self, out: &mut String) -> SequenceDecoderStep {
-        if self.jail_buffer.is_empty() {
-            return SequenceDecoderStep::Held;
-        }
+        let before = out.len();
         out.push_str(&self.jail_buffer);
         self.jail_buffer.clear();
-        SequenceDecoderStep::Text
+        if let Some(rest) = self.rest.as_mut().filter(|rest| !rest.inside) {
+            out.push_str(&rest.pending);
+            rest.pending.clear();
+            rest.token_ends.clear();
+        }
+        SequenceDecoderStep::from_output(false, out.len() > before)
     }
 
     /// Finish token decoding, enforce stops on its tail, then release held text.
@@ -710,18 +866,16 @@ impl StopSequenceDecoder {
         }
         let pending = self.sequence.finish()?;
         self.decoded_bytes += pending.len();
-        self.jail_buffer.push_str(&pending);
-        if self.rest.is_some_and(|rest| rest.inside) {
-            return Ok(self.flush_into(out));
-        }
-        Ok(match self.release(out) {
-            SequenceDecoderStep::Text => {
-                self.flush_into(out);
-                SequenceDecoderStep::Text
-            }
-            SequenceDecoderStep::Held => self.flush_into(out),
-            stopped => stopped,
-        })
+        let previous = if let Some(rest) = &mut self.rest {
+            let previous = rest.pending.len();
+            rest.pending.push_str(&pending);
+            rest.note_delayed(&self.sequence, None, previous, self.decoded_bytes);
+            previous
+        } else {
+            self.jail_buffer.push_str(&pending);
+            0
+        };
+        self.release_scoped(out, true, previous)
     }
 
     /// Check if decoding has stopped
@@ -744,7 +898,14 @@ impl StopSequenceDecoder {
         self.decoded_bytes = 0;
         if let Some(rest) = &mut self.rest {
             rest.inside = rest.starts_inside;
-            rest.may_open = true;
+            rest.pending.clear();
+            rest.token_ends.clear();
+            rest.matched_at = None;
+            rest.delayed.clear();
+            rest.bytes_before_min = 0;
+            if let Some(context) = &mut rest.context {
+                context.reset();
+            }
         }
     }
 
@@ -760,6 +921,9 @@ impl StopSequenceDecoder {
             return;
         }
         self.stopped = false;
+        if let Some(rest) = &mut self.rest {
+            rest.matched_at = None;
+        }
         if let Some(matched) = self.matched_stop.take() {
             self.jail_buffer = matched;
             let pending = self.pending_match_len();
@@ -842,6 +1006,10 @@ mod tests {
             ("think", 5002),
             ("<|open|>", 5004),
             ("�", 5005),
+            ("a<|open|>Hello<|close|>bHello tail", 5006),
+            ("<|close|>Hello", 5007),
+            ("<", 5008),
+            ("Hi<", 5009),
         ]);
         StopSequenceDecoder::new(Arc::new(tokenizer), config, false)
     }
@@ -850,7 +1018,8 @@ mod tests {
     fn fed(decoder: &mut StopSequenceDecoder, ids: &[u32]) -> (Option<usize>, String) {
         let mut text = String::new();
         for (at, &id) in ids.iter().enumerate() {
-            if decoder.process_token_into(id, &mut text).unwrap().stopped() {
+            let step = decoder.process_token_into(id, &mut text).expect("token");
+            if step.stopped() {
                 return (Some(at), text);
             }
         }
@@ -858,127 +1027,186 @@ mod tests {
     }
 
     #[test]
-    fn a_string_stop_rests_between_the_two_ids_and_matches_behind_the_close() {
-        let mut decoder = origin_decoder(StopSequenceConfig::default().with_stop_sequence("Hello"));
-        decoder.rest_string_stops_between(5004, 5000, false);
-        let (stopped, text) = fed(&mut decoder, &[5004, 1, 5000, 2, 1, 2]);
-        assert_eq!(
-            stopped,
-            Some(4),
-            "the stop behind the close ends the stream"
-        );
-        assert_eq!(text, "<|open|> Hello <|close|> world ");
-        assert_eq!(decoder.matched_stop(), Some("Hello"));
+    fn string_stops_apply_only_outside_each_decoded_thought_and_reset_to_the_prompt() {
+        for (inside, ids) in [
+            (false, &[1][..]),
+            (false, &[5004, 1, 5000, 2, 1]),
+            (false, &[5, 5004, 1, 5000, 1]),
+            (false, &[3, 5004, 1, 5000, 1]),
+            (false, &[5006]),
+            (true, &[1, 5000, 1]),
+            (true, &[1, 5001, 1]),
+            (true, &[1, 5007]),
+            (false, &[5004, 1, 5000, 5004, 1, 5000, 1]),
+            (true, &[2, 5000, 5, 5, 5004, 1, 5000, 1]),
+        ] {
+            let (_, plain) = fed(&mut origin_decoder(StopSequenceConfig::default()), ids);
+            let (expected, _) = plain.rsplit_once("Hello").expect("last stop in the answer");
+            let mut decoder =
+                origin_decoder(StopSequenceConfig::default().with_stop_sequence("Hello"));
+            decoder.rest_string_stops_between(5004, 5000, inside);
+            let (at, text) = fed(&mut decoder, ids);
+            assert_eq!(at, Some(ids.len() - 1), "{ids:?}");
+            assert_eq!(text, expected, "{ids:?}");
+            assert_eq!(decoder.matched_stop(), Some("Hello"));
 
-        // Before the opener the stop matches as it does with no span.
-        decoder.reset();
-        assert_eq!(fed(&mut decoder, &[1, 5004]).0, Some(0));
+            decoder.reset();
+            assert_eq!(fed(&mut decoder, &[1, 2]).0, (!inside).then_some(0));
+        }
     }
 
     #[test]
-    fn a_stream_that_starts_inside_leaves_at_the_close_and_a_reset_starts_it_inside_again() {
-        let mut decoder = origin_decoder(StopSequenceConfig::default().with_stop_sequence("Hello"));
-        decoder.rest_string_stops_between(5004, 5000, true);
-        let (stopped, text) = fed(&mut decoder, &[1, 5000, 1]);
-        assert_eq!(stopped, Some(2));
-        assert_eq!(text, "Hello <|close|> ");
+    fn string_stops_match_before_the_opener_and_cannot_hold_any_of_it() {
+        use SequenceDecoderStep::{Stopped, StoppedWithText, Text};
 
-        decoder.reset();
-        assert_eq!(
-            fed(&mut decoder, &[1, 2]),
-            (None, "Hello world".to_string())
-        );
+        for (stop, prefix, expected, released) in [
+            ("<", &[][..], Text, "<|open|>"),
+            ("<", &[5000], Text, " <|open|>"),
+            ("open", &[5000], Text, " <|open|>"),
+            (">END", &[5000], Text, " <|open|>"),
+            ("  <", &[5], Text, "  <|open|>"),
+            (" Hello", &[5], Text, "  <|open|>"),
+            ("  ", &[5], Stopped, ""),
+            ("�", &[5000, 5005], StoppedWithText, " "),
+            ("� <", &[5000, 5005], Text, " � <|open|>"),
+            ("<", &[3], Text, " <|open|>"),
+        ] {
+            let mut decoder = origin_decoder(
+                StopSequenceConfig::default()
+                    .with_stop_sequence(stop)
+                    .with_stop_sequence("Hello"),
+            );
+            decoder.rest_string_stops_between(5004, 5000, prefix.first() == Some(&5000));
+            let (stopped, mut text) = fed(&mut decoder, prefix);
+            assert_eq!(stopped, None, "{stop:?}");
+            let before = text.len();
+            let marker = "<|open|>";
+            let (step, origin) = decoder
+                .process_token_into_with_origin(5004, &mut text, Some(marker))
+                .expect("opener");
+            assert_eq!(
+                (step, &text[before..]),
+                (expected, released),
+                "{stop:?} {prefix:?}"
+            );
+            if expected.stopped() {
+                assert_eq!(decoder.matched_stop(), Some(stop));
+            } else {
+                assert_eq!(origin, Some(text.len() - marker.len()..text.len()));
+                assert_eq!(fed(&mut decoder, &[1, 5000, 1]).0, Some(2), "{stop:?}");
+            }
+        }
     }
 
     #[test]
-    fn an_opener_behind_text_opens_no_span() {
-        let mut decoder = origin_decoder(StopSequenceConfig::default().with_stop_sequence("Hello"));
-        decoder.rest_string_stops_between(5004, 5000, false);
-        assert_eq!(
-            fed(&mut decoder, &[3, 5004, 1]).0,
-            Some(2),
-            "behind text the opener is text"
-        );
-        decoder.reset();
-        assert_eq!(
-            fed(&mut decoder, &[5, 3, 5004, 1]).0,
-            Some(3),
-            "behind whitespace and text the opener is text"
-        );
-        decoder.reset();
-        assert_eq!(
-            fed(&mut decoder, &[5004, 1, 5000, 3, 5004, 1]).0,
-            Some(5),
-            "behind the close and text, as where a call's arguments write it, the opener is text"
-        );
+    fn a_delayed_stop_belongs_to_the_token_that_wrote_it() {
+        for (ids, stop_id) in [
+            (&[5000, 5005, 5004][..], false),
+            (&[5000, 5005, 5004], true),
+            (&[5000, 5005, 2], false),
+            (&[5000, 5005, 5005, 5004], false),
+        ] {
+            let mut config = StopSequenceConfig::default().with_visible_stop_sequence("�");
+            if stop_id {
+                config = config.with_stop_token(5004);
+            }
+            let mut decoder = origin_decoder(config);
+            decoder.rest_string_stops_between(5004, 5000, true);
+            let (stopped, text) = fed(&mut decoder, ids);
+            assert_eq!(stopped, Some(ids.len() - 1));
+            assert_eq!(text, "<|close|> �");
+            assert_eq!(decoder.matched_stop(), Some("�"));
+            assert_eq!(decoder.tokens_resolved(), 2);
+        }
     }
 
     #[test]
-    fn an_opener_that_only_whitespace_stands_ahead_of_opens_the_span() {
-        let mut decoder = origin_decoder(StopSequenceConfig::default().with_stop_sequence("Hello"));
-        decoder.rest_string_stops_between(5004, 5000, false);
-        assert_eq!(
-            fed(&mut decoder, &[5, 5004, 1, 5000, 1]).0,
-            Some(4),
-            "behind whitespace at the stream's start the opener opens the span"
-        );
-        decoder.reset();
-        assert_eq!(
-            fed(&mut decoder, &[5004, 1, 5000, 5004, 1, 5000, 1]).0,
-            Some(6),
-            "right behind the close the opener opens the span again"
-        );
+    fn a_possible_close_releases_its_bytes_on_their_own_steps() {
+        for stop in ["<", "Hi", "Hello"] {
+            let mut decoder =
+                origin_decoder(StopSequenceConfig::default().with_stop_sequence(stop));
+            decoder.rest_string_stops_between(5004, 5000, true);
+            assert_eq!(fed(&mut decoder, &[5009]), (None, "Hi<".into()), "{stop}");
+            assert_eq!(fed(&mut decoder, &[5000]), (None, " <|close|>".into()));
+            assert_eq!(decoder.finish().expect("end"), SequenceDecoderOutput::Held);
+        }
+    }
 
-        // A second thought behind the one the stream starts in.
-        let mut decoder = origin_decoder(StopSequenceConfig::default().with_stop_sequence("Hello"));
-        decoder.rest_string_stops_between(5004, 5000, true);
-        let (stopped, text) = fed(&mut decoder, &[2, 5000, 5, 5, 5004, 1, 5000, 1]);
-        assert_eq!(
-            stopped,
-            Some(7),
-            "behind the close and whitespace the opener opens the span"
-        );
-        assert_eq!(text, "world <|close|>     <|open|> Hello <|close|> ");
+    fn with_minimum(config: StopSequenceConfig, min_tokens: u32) -> StopSequenceDecoder {
+        let mut decoder = origin_decoder(config);
+        let (open, close) = ("<|open|>".into(), "<|close|>".into());
+        decoder.rest_string_stops_in(open, close, false, min_tokens, None);
+        decoder
     }
 
     #[test]
-    fn whitespace_held_as_the_start_of_a_stop_goes_out_where_the_span_opens() {
-        let mut decoder =
-            origin_decoder(StopSequenceConfig::default().with_stop_sequence(" Hello"));
-        decoder.rest_string_stops_between(5004, 5000, false);
-        let mut text = String::new();
-        assert_eq!(
-            decoder.process_token_into(5, &mut text).unwrap(),
-            SequenceDecoderStep::Held
-        );
-        assert_eq!(
-            decoder.process_token_into(5004, &mut text).unwrap(),
-            SequenceDecoderStep::Text
-        );
-        assert_eq!(text, "  <|open|>");
-        assert_eq!(fed(&mut decoder, &[1, 5000, 1]).0, Some(2));
+    fn an_incomplete_opener_is_answer_text_at_the_end_of_the_stream() {
+        for (stop, min_tokens, text, matched) in [
+            ("<", 0, "Hi", Some("<")),
+            ("<", 1, "Hi<", None),
+            ("i<", 0, "H", Some("i<")),
+            ("i<more", 0, "Hi<", None),
+        ] {
+            let config = StopSequenceConfig::default().with_stop_sequence(stop);
+            let mut decoder = with_minimum(config, min_tokens);
+            let mut out = String::new();
+            decoder.process_token_into(5009, &mut out).expect("token");
+            let step = decoder.finish_into(&mut out).expect("end");
+            assert_eq!(out, text, "{stop} at {min_tokens}");
+            assert_eq!(step.stopped(), matched.is_some());
+            assert_eq!(decoder.matched_stop(), matched);
+            decoder.reset();
+            let (_, mut flushed) = fed(&mut decoder, &[5009]);
+            decoder.flush_into(&mut flushed);
+            assert_eq!(flushed, "Hi<");
+        }
     }
 
     #[test]
-    fn text_the_decoder_withholds_ahead_of_an_opener_meets_the_string_stops() {
-        // The decoder withholds a lone replacement character until the next
-        // token: the opener behind it releases both, and the stop matches.
-        let mut decoder = origin_decoder(StopSequenceConfig::default().with_stop_sequence("�"));
-        decoder.rest_string_stops_between(5004, 5000, true);
-        assert_eq!(fed(&mut decoder, &[5000, 5005, 5004, 1]).0, Some(2));
+    fn only_a_match_ending_past_the_minimum_can_stop_the_stream() {
+        for (min_tokens, ids, expected, matched) in [
+            (0, &[5008, 2][..], "", "<"),
+            (1, &[5008, 2, 1], "< world ", "Hello"),
+            (1, &[5005, 2, 1], "� world ", "Hello"),
+            (1, &[5005, 5005, 2, 1], "� ", "�"),
+            (1, &[1, 2, 1], "", "Hello world"),
+            (2, &[1, 2, 1], "Hello world ", "Hello"),
+        ] {
+            let config = StopSequenceConfig::default()
+                .with_stop_sequence("<")
+                .with_stop_sequence("�")
+                .with_stop_sequence("Hello")
+                .with_stop_sequence("Hello world");
+            let mut decoder = with_minimum(config, min_tokens);
+            for _ in 0..2 {
+                let (at, text) = fed(&mut decoder, ids);
+                assert!(at.is_some(), "no stop at {min_tokens} for {ids:?}");
+                assert_eq!(text, expected);
+                assert_eq!(decoder.matched_stop(), Some(matched));
+                decoder.reset();
+            }
+        }
     }
 
     #[test]
     fn a_stop_token_ends_the_stream_where_the_string_stops_rest() {
-        let mut decoder = origin_decoder(
-            StopSequenceConfig::default()
-                .with_stop_sequence("Hello")
-                .with_stop_token(2),
-        );
-        decoder.rest_string_stops_between(5004, 5000, true);
-        let (stopped, text) = fed(&mut decoder, &[1, 2, 5000]);
-        assert_eq!(stopped, Some(1));
-        assert_eq!(text, "Hello");
+        for (stop_id, at, expected) in [
+            (5004, 0, ""),
+            (2, 2, "<|open|> Hello"),
+            (5000, 3, "<|open|> Hello world"),
+        ] {
+            let mut decoder = origin_decoder(
+                StopSequenceConfig::default()
+                    .with_stop_sequence("Hello")
+                    .with_stop_token(stop_id),
+            );
+            decoder.rest_string_stops_between(5004, 5000, false);
+            let (stopped, text) = fed(&mut decoder, &[5004, 1, 2, 5000]);
+            assert_eq!(stopped, Some(at));
+            assert_eq!(decoder.tokens_read(), at + 1);
+            assert_eq!(text, expected);
+            assert_eq!(decoder.matched_stop(), None);
+        }
     }
 
     #[test]

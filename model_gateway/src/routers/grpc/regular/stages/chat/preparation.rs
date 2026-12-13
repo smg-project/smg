@@ -306,10 +306,24 @@ pub(crate) async fn prepare_chat_like(
             &tokenizer,
             "ChatPreparationStage::execute",
         )?;
-        let stop_rest = reading::stop_rest(
+        let skip_special_tokens = skips_special_tokens(
+            request,
+            provider,
+            json_schema_constraint,
+            preserve_reasoning_special_tokens,
+        );
+
+        let stop_decoder = utils::create_stop_decoder(
+            &tokenizer,
+            request.stop.as_ref(),
+            request.stop_token_ids.as_ref(),
+            skip_special_tokens,
+            request.no_stop_trim,
+            request.ignore_eos,
+        );
+        ctx.state.response.stop_rest = reading::stop_rest(
             reading.as_ref(),
             prompt_thought,
-            switch,
             || {
                 utils::resolve_user_thinking(
                     request.chat_template_kwargs.as_ref(),
@@ -320,39 +334,17 @@ pub(crate) async fn prepare_chat_like(
                 ) == Some(false)
             },
             request.stream,
-            request.stop.as_ref(),
+            &processed_messages.text,
             !matches!(tool_call_constraint, Ok(symphony::Prepared::None))
                 || own_format_constrains(request),
-            &tokenizer,
+            &stop_decoder,
         );
         ctx.state.parser_names = Some(parser_names);
         ctx.state.prompt_thought = Some(prompt_thought);
         ctx.state.reading = reading;
 
-        let skip_special_tokens = skips_special_tokens(
-            request,
-            provider,
-            json_schema_constraint,
-            preserve_reasoning_special_tokens,
-        );
-
-        // Step 5: Create stop sequence decoder (build once, reuse in non-stream)
-        let mut stop_decoder = utils::create_stop_decoder(
-            &tokenizer,
-            request.stop.as_ref(),
-            request.stop_token_ids.as_ref(),
-            skip_special_tokens,
-            request.no_stop_trim,
-            request.ignore_eos,
-        );
-        if let Some(rest) = stop_rest {
-            rest.rest(&mut stop_decoder);
-        }
-        ctx.state.response.stop_rest = stop_rest;
-
-        // Store the intermediate + decoder + derived skip_special_tokens on
-        // ctx (PreparationOutput is consumed by request_building before
-        // response_processing runs); hand the rest to the caller.
+        // Request building consumes PreparationOutput before response processing.
+        // The non-streaming decoder and the stream's settings must survive it.
         ctx.state.multimodal_intermediate = multimodal_intermediate;
         ctx.state.multimodal_refs = multimodal_refs;
         ctx.state.response.stop_decoder = Some(stop_decoder);

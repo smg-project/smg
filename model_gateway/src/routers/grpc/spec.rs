@@ -101,6 +101,7 @@ pub(crate) struct ChatResponseSpec {
     pub top_logprobs: Option<u32>,
     pub stop: Option<StringOrArray>,
     pub stop_token_ids: Option<Vec<u32>>,
+    pub min_tokens: u32,
     pub no_stop_trim: bool,
     pub ignore_eos: bool,
     /// Fallback when preparation derived no override.
@@ -123,7 +124,7 @@ pub(crate) struct ChatResponseSpec {
     pub symphony: Assignment,
     /// Where the string stops rest around a thought (`reading::stop_rest`), as
     /// preparation set it: every decoder of the response lets them rest there.
-    pub stop_rest: Option<StopRest>,
+    pub stop_rest: Option<Arc<StopRest>>,
 }
 
 /// Whether the response to a chat `request` is scanned for tool calls: the
@@ -196,6 +197,7 @@ impl ChatResponseSpec {
             top_logprobs: request.top_logprobs,
             stop: request.stop.clone(),
             stop_token_ids: request.stop_token_ids.clone(),
+            min_tokens: request.min_tokens.unwrap_or_default(),
             no_stop_trim: request.no_stop_trim,
             ignore_eos: request.ignore_eos,
             skip_special_tokens: request.skip_special_tokens,
@@ -260,7 +262,7 @@ pub(crate) struct MessagesResponseSpec {
     pub symphony: Assignment,
     /// Where the string stops rest around a thought (`reading::stop_rest`), as
     /// preparation set it: every decoder of the response lets them rest there.
-    pub stop_rest: Option<StopRest>,
+    pub stop_rest: Option<Arc<StopRest>>,
     /// `disable_parallel_tool_use: true`: only the first tool call is
     /// returned.
     pub first_tool_call_only: bool,

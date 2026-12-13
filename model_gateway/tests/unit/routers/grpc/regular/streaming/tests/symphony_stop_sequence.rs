@@ -9,31 +9,37 @@
 
 use std::{sync::Arc, time::Instant};
 
+use llm_tokenizer::traits::{Decoder, Encoder, Encoding};
 use openai_protocol::{
-    chat::ChatChoice,
+    chat::{ChatChoice, ChatCompletionRequest},
     common::{StringOrArray, Tool},
 };
 use serde_json::{json, Value};
 use smg_grpc_client::{
     tokenspeed_proto::{self, generate_complete::MatchedStop as TokenSpeedMatchedStop},
+    trtllm_proto,
     vllm_engine::proto::{self, generate_complete::MatchedStop},
 };
 use symphony::{
-    formats::{minimax_m3, minimax_m3::SEPARATOR, muse_spark, qwen3},
+    formats::{glm4, minimax_m3, minimax_m3::SEPARATOR, muse_spark, qwen3},
     CallSyntax, Format,
 };
 
 use super::{
     super::*,
     eof::{
-        chat_spec, chat_text, chunk, chunk_of_ids, collect_events, complete, dispatch, processor,
-        scripted_stream, CharacterTokenizer,
+        chat_spec, chat_text, chunk, chunk_of_ids, chunk_with_logprobs, collect_events, complete,
+        dispatch, processor, scripted_stream, CharacterTokenizer,
     },
     symphony_chat::{assigned, assigned_message, message_blocks, message_events},
 };
 use crate::routers::grpc::{
     proto_wrapper::ProtoGenerateComplete,
-    regular::{processor::ResponseProcessor, stages::reading::StopRest},
+    regular::{
+        processor::ResponseProcessor,
+        stages::reading::{stop_rest, StopRest},
+        symphony::{reasoning_open_for, Assignment, Reading},
+    },
 };
 
 /// A `lookup` call as a table writes it, ended by a stop: what the model wrote up to there
@@ -576,12 +582,8 @@ const MARKERS: [(&str, u32); 2] = [("<think>", OPEN), ("</think>", CLOSE)];
 #[derive(Default)]
 struct Marked(CharacterTokenizer);
 
-impl llm_tokenizer::traits::Encoder for Marked {
-    fn encode(
-        &self,
-        text: &str,
-        _add_special_tokens: bool,
-    ) -> anyhow::Result<llm_tokenizer::traits::Encoding> {
+impl Encoder for Marked {
+    fn encode(&self, text: &str, _add_special_tokens: bool) -> anyhow::Result<Encoding> {
         let mut ids = Vec::new();
         let mut rest = text;
         while let Some(character) = rest.chars().next() {
@@ -593,14 +595,14 @@ impl llm_tokenizer::traits::Encoder for Marked {
             ids.push(id);
             rest = &rest[len..];
         }
-        Ok(llm_tokenizer::traits::Encoding::Plain(ids))
+        Ok(Encoding::Plain(ids))
     }
 
     fn encode_batch(
         &self,
         texts: &[&str],
         add_special_tokens: bool,
-    ) -> anyhow::Result<Vec<llm_tokenizer::traits::Encoding>> {
+    ) -> anyhow::Result<Vec<Encoding>> {
         texts
             .iter()
             .map(|text| self.encode(text, add_special_tokens))
@@ -608,7 +610,7 @@ impl llm_tokenizer::traits::Encoder for Marked {
     }
 }
 
-impl llm_tokenizer::traits::Decoder for Marked {
+impl Decoder for Marked {
     fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> anyhow::Result<String> {
         ids.iter()
             .map(|id| match MARKERS.iter().find(|(_, marker)| marker == id) {
@@ -637,7 +639,7 @@ impl Tokenizer for Marked {
     }
 
     fn id_to_token(&self, id: u32) -> Option<String> {
-        llm_tokenizer::traits::Decoder::decode(self, &[id], false).ok()
+        self.decode(&[id], false).ok()
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -655,108 +657,303 @@ fn thought_output() -> Vec<u32> {
     marked_ids(&format!("{THOUGHT}</think>Hello {STOP} and more"))
 }
 
-/// A second thought right behind the first, as a Qwen3 output may write: only whitespace stands
-/// between the first close and the second opener, and the second thought holds the stop too.
-const SECOND_THOUGHT: &str = "STOP again";
-
-fn two_thoughts_output() -> Vec<u32> {
-    marked_ids(&format!(
-        "{THOUGHT}</think>\n\n<think>\n{SECOND_THOUGHT}\n</think>Hello {STOP} and more"
-    ))
-}
-
 fn marked_ids(text: &str) -> Vec<u32> {
-    let ids = llm_tokenizer::traits::Encoder::encode(&Marked::default(), text, false)
+    Marked::default()
+        .encode(text, false)
         .expect("ids")
         .token_ids()
-        .to_vec();
-    assert!(ids.contains(&CLOSE), "the close is one token");
-    ids
+        .to_vec()
 }
 
-/// The thought's span of the output under the prompt that opened it, where the request's string
-/// stops rest; `None` is the reading of a table whose markers are no single token.
-fn spans() -> [Option<StopRest>; 2] {
-    [
-        None,
-        Some(StopRest {
-            open: OPEN,
-            close: CLOSE,
-            inside: true,
-        }),
-    ]
+fn span_for(assignment: &Assignment, stop: &str) -> Arc<StopRest> {
+    let read = Reading(Arc::clone(&assignment.format), false);
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(Marked::default());
+    let stop = StringOrArray::String(stop.to_string());
+    stop_rest(
+        Some(&read),
+        Some(reasoning_open_for(&read, &assignment.prompt, false)),
+        || false,
+        true,
+        &assignment.prompt,
+        false,
+        &utils::create_stop_decoder(&tokenizer, Some(&stop), None, false, false, false),
+    )
+    .expect("a streamed, unconstrained request with both markers in the vocabulary")
 }
 
-fn chat_of_the_thought(span: Option<StopRest>) -> ChatResponseSpec {
-    let mut spec = assigned(chat_spec(false), qwen3(CallSyntax::Json), OPENED);
-    spec.stop_rest = span;
+async fn marked_chat(
+    mut spec: ChatResponseSpec,
+    stop: &str,
+    output: &[u32],
+    split: usize,
+) -> Vec<Value> {
+    spec.expected_choices = 1;
+    spec.stream_options.get_or_insert_default().include_usage = Some(true);
+    let (head, tail) = output.split_at(split);
+    let frames = vec![
+        chunk_of_ids(0, head.to_vec()),
+        chunk_of_ids(0, tail.to_vec()),
+        complete(0, "stop"),
+    ];
+    marked_events(spec, stop, frames, "0").await
+}
+
+async fn marked_events(
+    spec: ChatResponseSpec,
+    stop: &str,
+    frames: Vec<proto::GenerateResponse>,
+    status: &'static str,
+) -> Vec<Value> {
+    let (stream, server) = scripted_stream(frames, status).await;
+    let (tx, rx) = sse_channel();
+    let stop = Some(StringOrArray::String(stop.to_string()));
+    let result = processor()
+        .process_streaming_chunks(
+            stream,
+            dispatch(),
+            Arc::new(Marked::default()),
+            (stop, None, false, false, false),
+            spec,
+            &tx,
+            None,
+        )
+        .await;
+    drop(tx);
+    let events = collect_events(rx).await;
+    server.abort();
+    assert!(result.is_ok(), "{result:?}");
+    events
+}
+
+fn streaming_spec(prompt: &str, stop: &str, min_tokens: u32, choices: u32) -> ChatResponseSpec {
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "qwen3", "messages": [], "stream": true, "separate_reasoning": true,
+        "stop": [stop], "min_tokens": min_tokens, "n": choices
+    }))
+    .expect("chat request");
+    let mut spec = assigned(
+        ChatResponseSpec::from(&request),
+        qwen3(CallSyntax::Json),
+        prompt,
+    );
+    spec.stop_rest = Some(span_for(&spec.symphony, stop));
     spec
 }
 
-/// What a client reads of the thought and the answer, and the finish reason, for `span`: where
-/// the stop rests in the thought, the whole `thought`, and the answer cut at the stop; where it
-/// does not, the stop ends the output inside the thought.
-fn expected_reading(span: Option<StopRest>, thought: &str) -> (&str, &'static str) {
-    match span {
-        Some(_) => (thought, "Hello"),
-        None => ("weigh the", ""),
+#[tokio::test]
+async fn string_stops_follow_the_readers_thoughts_across_tokens_and_chunks() {
+    const TURN: &str = "<|im_start|>assistant\n";
+    for (prompt, output, thought, answer) in [
+        (TURN, "Hello STOP more", "", "Hello "),
+        (OPENED, "plan</think>Hello STOP more", "plan", "Hello "),
+        (
+            OPENED,
+            "plan</think>preface<think>STOP</think>answer STOP more",
+            "planSTOP",
+            "prefaceanswer ",
+        ),
+        (
+            TURN,
+            "preface<think>STOP</think>Hello STOP more",
+            "STOP",
+            "prefaceHello ",
+        ),
+    ] {
+        let spec = streaming_spec(prompt, STOP, 0, 1);
+        for ids in [marked_ids(output), output.chars().map(u32::from).collect()] {
+            let split = ids.len() / 2;
+            let events = marked_chat(spec.clone(), STOP, &ids, split).await;
+            assert_eq!(chat_text(&events, 0, "content"), answer, "{output}");
+            assert_eq!(
+                chat_text(&events, 0, "reasoning_content"),
+                thought,
+                "{output}"
+            );
+            assert_eq!(streamed_call(&events).3, STOP, "{output}");
+        }
     }
 }
 
-/// A string stop of the request's inside the thought rests there where the thought's span is
-/// set, as a streamed request's is: every decoder of the stream lets the stop rest, so the client
-/// reads the whole thought and the answer cut at the stop, a second thought right behind the
-/// first alike. Without the span the stop ends the output inside the thought.
+#[tokio::test]
+async fn each_choices_string_stops_count_only_after_min_tokens() {
+    for (stop, min_tokens, first, next, expected) in [
+        ("X", 3, "X", "yX tail", "Xy"),
+        ("XX", 4, "XX", "X tail", "X"),
+        (STOP, 5, "STO", "P tail", ""),
+        (STOP, 6, STOP, " again STOP tail", "STOP again "),
+    ] {
+        let spec = streaming_spec(OPENED, stop, min_tokens, 2);
+        let head = marked_ids(&format!("a</think>{first}"));
+        let frames = vec![
+            chunk_of_ids(0, head.clone()),
+            chunk_of_ids(1, head),
+            chunk(1, next),
+            chunk(0, next),
+            complete(0, "length"),
+            complete(1, "length"),
+        ];
+        let events = marked_events(spec, stop, frames, "0").await;
+        for index in [0, 1] {
+            assert_eq!(
+                chat_text(&events, index, "content"),
+                expected,
+                "{stop} at {min_tokens}"
+            );
+            let finish = events
+                .iter()
+                .map(|event| &event["choices"][0])
+                .find(|choice| choice["index"] == index && choice["finish_reason"].is_string())
+                .expect("choice finished");
+            assert_eq!(finish["matched_stop"], stop);
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_logprobs_end_with_the_token_that_completed_the_local_stop() {
+    for (stop, chunks, expected) in [
+        (STOP, &["answer STOP extra"][..], "answer STOP"),
+        (STOP, &["answer ST", "OP extra"], "answer STOP"),
+        (STOP, &["answer ", "STOP extra"], "answer STOP"),
+        ("�", &["answer �<think>extra"], "answer �"),
+        ("�", &["answer �", "<think>extra"], "answer �"),
+        ("�", &["answer �", "�", "<think>extra"], "answer �"),
+        ("�", &["answer ��"], "answer �"),
+        ("<", &["answer <tx"], "answer <"),
+        ("<", &["answer <", "t", "x"], "answer <"),
+        ("th", &["answer <t", "h", "ix"], "answer <th"),
+        ("<", &["answer <thi"], "answer <"),
+        (
+            "<",
+            &["answer <th", "ink>b</think><end"],
+            "answer <think>b</think><",
+        ),
+    ] {
+        let mut spec = streaming_spec(OPENED, stop, 0, 1);
+        spec.logprobs = true;
+        let mut frames = vec![chunk_of_ids(0, marked_ids("plan</think>"))];
+        frames.extend(chunks.iter().map(|text| chunk_with_logprobs(0, text)));
+        frames.push(complete(0, "length"));
+        let events = marked_events(spec, stop, frames, "0").await;
+        let scored: String = events
+            .iter()
+            .filter_map(|event| event["choices"][0]["logprobs"]["content"].as_array())
+            .flatten()
+            .filter_map(|row| row["token"].as_str())
+            .collect();
+        let answer = if stop == "th" { "answer <" } else { "answer " };
+        assert_eq!(chat_text(&events, 0, "content"), answer, "{chunks:?}");
+        assert_eq!(streamed_call(&events).3, stop);
+        assert_eq!(scored, expected, "{chunks:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_last_local_string_stop_finishes_chat_before_a_worker_error() {
+    let spec = streaming_spec(OPENED, STOP, 0, 2);
+    let frames = vec![
+        chunk_of_ids(0, marked_ids("a</think>first STOP")),
+        chunk_of_ids(1, marked_ids("b</think>second STOP")),
+    ];
+    let events = marked_events(spec, STOP, frames, "13").await;
+    for (index, answer) in [(0, "first "), (1, "second ")] {
+        assert_eq!(chat_text(&events, index, "content"), answer);
+        assert!(events.iter().any(|event| {
+            let choice = &event["choices"][0];
+            choice["index"] == index && choice["matched_stop"] == STOP
+        }));
+    }
+}
+
+#[test]
+fn a_local_stop_limits_chunk_and_cumulative_logprob_rows() {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
+    let stop = StringOrArray::String("d".into());
+    let mut decoder =
+        utils::create_stop_decoder(&tokenizer, Some(&stop), None, false, false, false);
+    decoder
+        .process_tokens(&marked_ids("abcdef"))
+        .expect("tokens");
+    assert_eq!(decoder.matched_stop(), Some("d"));
+    let check = |chunk: ProtoGenerateStreamChunk| {
+        let scores = PendingLogprobs::default()
+            .read(&chunk, 2, &decoder, &tokenizer, Some(1))
+            .expect("rows")
+            .into_chat(&tokenizer, Some(1));
+        let rows = serde_json::to_value(scores).expect("scores");
+        let rows = rows["content"].as_array().expect("positions");
+        assert_eq!(rows.len(), 2);
+        for (row, expected) in rows.iter().zip(["c", "d"]) {
+            assert_eq!(row["token"], expected);
+            assert_eq!(row["top_logprobs"][0]["token"], expected);
+        }
+    };
+    for (chunk, scored) in [("cdef", "cdef"), ("cdef", "abcdef"), ("cd", "abcd")] {
+        let ids = marked_ids(scored);
+        check(ProtoGenerateStreamChunk::TokenSpeed(
+            tokenspeed_proto::GenerateStreamChunk {
+                token_ids: marked_ids(chunk),
+                output_logprobs: Some(tokenspeed_proto::OutputLogProbs {
+                    token_logprobs: vec![-0.5; ids.len()],
+                    top_logprobs: ids
+                        .iter()
+                        .map(|&id| tokenspeed_proto::TopLogProbs {
+                            values: vec![-0.5],
+                            token_ids: vec![id],
+                        })
+                        .collect(),
+                    token_ids: ids,
+                }),
+                ..Default::default()
+            },
+        ));
+    }
+    let token_ids = marked_ids("cdef");
+    let logprobs = token_ids
+        .iter()
+        .map(|&token_id| trtllm_proto::TokenLogprob {
+            token_id,
+            top_logprobs: vec![trtllm_proto::TopLogprob {
+                token_id,
+                logprob: -0.5,
+            }],
+            ..Default::default()
+        })
+        .collect();
+    check(ProtoGenerateStreamChunk::Trtllm(
+        trtllm_proto::GenerateStreamChunk {
+            token_ids,
+            logprobs,
+            ..Default::default()
+        },
+    ));
+}
+
 #[tokio::test]
 async fn a_streamed_chat_reads_a_stop_inside_the_thought_as_thought_where_its_span_is_set() {
-    let outputs = [
-        (thought_output(), THOUGHT.to_string()),
-        (
-            two_thoughts_output(),
-            format!("{THOUGHT}\n{SECOND_THOUGHT}"),
-        ),
-    ];
-    for (span, (output, whole)) in spans()
-        .into_iter()
-        .flat_map(|span| outputs.iter().map(move |output| (span, output)))
-    {
-        let (head, tail) = output.split_at(4);
-        let frames = vec![
-            chunk_of_ids(0, head.to_vec()),
-            chunk_of_ids(0, tail.to_vec()),
-            complete(0, "stop"),
-        ];
-        let (stream, server) = scripted_stream(frames, "0").await;
-        let (tx, rx) = sse_channel();
-        let stop = Some(StringOrArray::String(STOP.to_string()));
-        let result = processor()
-            .process_streaming_chunks(
-                stream,
-                dispatch(),
-                Arc::new(Marked::default()),
-                (stop, None, false, false, false),
-                chat_of_the_thought(span),
-                &tx,
-                None,
-            )
-            .await;
-        drop(tx);
-        let events = collect_events(rx).await;
-        server.abort();
-        assert!(
-            result.is_ok(),
-            "{span:?}: the stream ends whole: {result:?}"
-        );
-        let (thought, answer) = expected_reading(span, whole);
+    let one = thought_output();
+    let two = marked_ids(&format!(
+        "{THOUGHT}</think>\n\n<think>\nSTOP again\n</think>Hello {STOP} and more"
+    ));
+    let both = format!("{THOUGHT}\nSTOP again");
+    for (span, output, thought, answer) in [
+        (false, &one, "weigh the", ""),
+        (false, &two, "weigh the", ""),
+        (true, &one, THOUGHT, "Hello"),
+        (true, &two, both.as_str(), "Hello"),
+    ] {
+        let mut spec = assigned(chat_spec(false), qwen3(CallSyntax::Json), OPENED);
+        spec.stop_rest = span.then(|| span_for(&spec.symphony, STOP));
+        let events = marked_chat(spec, STOP, output, 4).await;
         assert_eq!(
             chat_text(&events, 0, "reasoning_content").trim(),
             thought,
-            "{span:?} {whole:?}: the thought"
+            "{span:?} {thought:?}"
         );
         assert_eq!(
             chat_text(&events, 0, "content").trim(),
             answer,
-            "{span:?} {whole:?}: the answer"
+            "{span:?} {thought:?}"
         );
         let finish = events
             .iter()
@@ -766,31 +963,169 @@ async fn a_streamed_chat_reads_a_stop_inside_the_thought_as_thought_where_its_sp
     }
 }
 
-/// The Messages twin of the chat case: a stop sequence inside the thought rests there where the
-/// thought's span is set, so the thinking block holds the whole thought and the text block the
-/// answer cut at the stop; without the span the stop ends the output inside the thought. Either
-/// way the message ends on the stop sequence and names it.
+#[tokio::test]
+async fn string_stops_leave_each_opener_whole_and_count_the_reasoning_tokens() {
+    let qwen = assigned(chat_spec(false), qwen3(CallSyntax::Json), OPENED);
+    let glm = assigned(chat_spec(false), glm4(), "<|assistant|>");
+    for (spec, prefix, stop, thought, tokens) in [
+        (&qwen, "a</think>", ">END", "ab", 2),
+        (&qwen, "a</think>", "<", "ab", 2),
+        (&qwen, "a</think>", "think", "ab", 2),
+        (&glm, "\n", "<", "b", 1),
+        (&glm, "\n", ">END", "b", 1),
+    ] {
+        let mut spec = spec.clone();
+        spec.stop_rest = Some(span_for(&spec.symphony, stop));
+        let text = format!("{prefix}<think>b</think>Hello {stop}end");
+        let ids = marked_ids(&text);
+        let open = ids.iter().position(|&id| id == OPEN).expect("opener");
+        let spelled: Vec<u32> = text.chars().map(u32::from).collect();
+        for (output, split) in [
+            (&ids, open),
+            (&ids, open + 1),
+            (&ids, open + 2),
+            (&spelled, prefix.len() + 3),
+        ] {
+            let events = marked_chat(spec.clone(), stop, output, split).await;
+            assert_eq!(
+                chat_text(&events, 0, "reasoning_content"),
+                thought,
+                "{stop:?}"
+            );
+            assert_eq!(chat_text(&events, 0, "content"), "Hello ", "{stop:?}");
+            assert_eq!(streamed_call(&events).3, stop);
+            let usage = &events.last().expect("usage chunk")["usage"];
+            assert_eq!(
+                usage["completion_tokens_details"]["reasoning_tokens"], tokens,
+                "{stop:?} split at {split}: {events:#?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_literal_prefix_of_the_close_belongs_to_its_own_reasoning_tokens() {
+    for thought in ["<", "</", "</thi", "</think"] {
+        let ids = marked_ids(&format!("{thought}</think>Hi STOP extra"));
+        for split in 1..=thought.len() {
+            let spec = streaming_spec(OPENED, STOP, 0, 1);
+            let events = marked_chat(spec, STOP, &ids, split).await;
+            assert_eq!(chat_text(&events, 0, "reasoning_content"), thought);
+            assert_eq!(chat_text(&events, 0, "content"), "Hi ");
+            let usage = &events.last().expect("usage chunk")["usage"];
+            assert_eq!(
+                usage["completion_tokens_details"]["reasoning_tokens"],
+                thought.len(),
+                "{thought:?} at {split}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn showing_reasoning_as_content_keeps_the_same_stop_boundaries() {
+    for (prompt, output, answer) in [
+        (
+            OPENED,
+            "plan STOP</think>answer STOP more",
+            "plan STOP</think>answer ",
+        ),
+        (
+            "<|im_start|>assistant\n<tool_call>",
+            "<think>STOP more",
+            "<think>",
+        ),
+    ] {
+        let mut spec = streaming_spec(prompt, STOP, 0, 1);
+        spec.symphony.format =
+            Arc::new(qwen3(CallSyntax::Json).without_calls().without_reasoning());
+        let events = marked_chat(spec, STOP, &marked_ids(output), 1).await;
+        assert_eq!(chat_text(&events, 0, "content"), answer, "{prompt}");
+        assert_eq!(chat_text(&events, 0, "reasoning_content"), "");
+        assert_eq!(streamed_call(&events).3, STOP);
+    }
+}
+
+#[tokio::test]
+async fn a_literal_opener_in_a_tool_argument_leaves_answer_stops_active() {
+    let ids = marked_ids(concat!(
+        r#"plan</think><tool_call>{"name":"lookup","arguments":{"city":"<think>"}}"#,
+        "</tool_call>Hello STOP more"
+    ));
+    let mut spec = streaming_spec(OPENED, STOP, 0, 1);
+    spec.tools = Some(declared_tools());
+    let events = marked_chat(spec, STOP, &ids, 5).await;
+    let (names, arguments, finish, matched) = streamed_call(&events);
+    assert_eq!(names, ["lookup"]);
+    let arguments: Value = serde_json::from_str(&arguments).expect("lookup arguments");
+    assert_eq!(arguments, json!({"city": "<think>"}));
+    assert_eq!(chat_text(&events, 0, "content"), "Hello ");
+    assert_eq!(finish, "tool_calls");
+    assert_eq!(matched, STOP);
+}
+
+#[test]
+fn a_stop_can_cross_a_literal_marker_in_a_call_even_at_eof() {
+    use llm_tokenizer::mock::MockTokenizer;
+
+    let prefix = r#"plan</think><tool_call>{"name":"lookup","arguments":{"city":"<think"#;
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new().with_tokens(&[
+        ("<think>", OPEN),
+        ("</think>", CLOSE),
+        (&format!("{prefix}>x"), 5001),
+        (&format!("{prefix}>x�"), 5002),
+    ]));
+    let stop = StringOrArray::String(">x".into());
+    let spec = streaming_spec(OPENED, ">x", 0, 1);
+    let rest = spec.stop_rest.as_ref().expect("local stops");
+    for (id, held) in [(5001, false), (5002, true)] {
+        let mut decoder =
+            utils::create_stop_decoder(&tokenizer, Some(&stop), None, false, false, false);
+        rest.apply(&mut decoder, &spec.symphony, declared_tools(), 0);
+        let mut text = String::new();
+        decoder.process_token_into(id, &mut text).expect("token");
+        assert_eq!(text.is_empty(), held);
+        decoder.finish_into(&mut text).expect("end");
+        assert_eq!(decoder.matched_stop(), Some(">x"), "held={held}");
+        assert_eq!(text, prefix, "held={held}");
+    }
+}
+
 #[tokio::test]
 async fn a_streamed_message_reads_a_stop_inside_the_thought_as_thought_where_its_span_is_set() {
-    for span in spans() {
-        let output = thought_output();
-        let (head, tail) = output.split_at(4);
-        let frames = vec![
+    for (span, stop, output, thought, answer) in [
+        (false, STOP, thought_output(), "weigh the", ""),
+        (true, STOP, thought_output(), THOUGHT, "Hello"),
+        (
+            true,
+            "<",
+            marked_ids("a</think><think>b</think>Hello <end"),
+            "ab",
+            "Hello",
+        ),
+    ] {
+        let (head, tail) = output.split_at(3);
+        let mut frames = vec![
             chunk_of_ids(0, head.to_vec()),
             chunk_of_ids(0, tail.to_vec()),
-            complete(0, "stop"),
         ];
-        let (stream, server) = scripted_stream(frames, "0").await;
+        let status = if span {
+            "13"
+        } else {
+            frames.push(complete(0, "stop"));
+            "0"
+        };
+        let (stream, server) = scripted_stream(frames, status).await;
         let (tx, rx) = sse_channel();
         let mut spec = assigned_message(qwen3(CallSyntax::Json), OPENED, true);
-        spec.stop_rest = span;
-        let stop = Some(StringOrArray::String(STOP.to_string()));
+        spec.stop_rest = span.then(|| span_for(&spec.symphony, stop));
+        let sequences = Some(StringOrArray::String(stop.to_string()));
         let result = processor()
             .process_messages_streaming_chunks(
                 stream,
                 dispatch(),
                 Arc::new(Marked::default()),
-                (stop, None, false, false, false),
+                (sequences, None, false, false, false),
                 spec,
                 &tx,
                 None,
@@ -811,11 +1146,10 @@ async fn a_streamed_message_reads_a_stop_inside_the_thought_as_thought_where_its
                 .filter_map(|(_, _, body)| body.as_str())
                 .collect()
         };
-        let (thought, answer) = expected_reading(span, THOUGHT);
         assert_eq!(text_of("thinking").trim(), thought, "{span:?}: the thought");
         assert_eq!(text_of("text").trim(), answer, "{span:?}: the answer");
         let (_, stop_reason, stop_sequence) = streamed_input(&events);
         assert_eq!(stop_reason, "stop_sequence", "{span:?}: {events:#?}");
-        assert_eq!(stop_sequence, STOP, "{span:?}: the stop the message names");
+        assert_eq!(stop_sequence, stop, "{span:?}: the stop the message names");
     }
 }

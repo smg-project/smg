@@ -11,11 +11,17 @@
 
 use std::sync::Arc;
 
-use ::symphony::formats::{json::required_calls_schema, table_for, table_for_card, Table};
+use ::symphony::{
+    formats::{json::required_calls_schema, table_for, table_for_card, Table},
+    Declared, Engine, Event, Events, Format, Input, Parser as _,
+};
 use axum::response::Response;
-use llm_tokenizer::{stop::StopSequenceDecoder, traits::Tokenizer};
+use llm_tokenizer::{
+    stop::{StopContext, StopSequenceDecoder},
+    traits::Tokenizer,
+};
 use openai_protocol::{
-    common::{StringOrArray, Tool, ToolChoice},
+    common::{Tool, ToolChoice},
     profile::ProviderProfile,
 };
 use smg_worker::identity::basic::Worker;
@@ -35,81 +41,126 @@ use crate::routers::{
     },
 };
 
-/// Where a request's string stops rest: between the two markers of the
-/// thought its output can hold, as token ids of the served tokenizer
-/// (`StopSequenceDecoder::rest_string_stops_between`). No engine matches a
-/// stop around a thought, so request building takes the string stops off the
-/// worker request where one is set, and the router alone matches them
-/// ([`stop_rest`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The table before presentation options fold reasoning into content.
+#[derive(Debug)]
 pub(crate) struct StopRest {
-    /// The thought's opener.
-    pub open: u32,
-    /// The thought's close.
-    pub close: u32,
-    /// The prompt leaves the model inside the thought.
-    pub inside: bool,
+    format: Arc<Format>,
+    prompt: Arc<str>,
+    open: Arc<str>,
+    close: Arc<str>,
+    inside: bool,
 }
 
 impl StopRest {
-    /// Lets `decoder`'s string stops rest where this says.
-    pub(crate) fn rest(self, decoder: &mut StopSequenceDecoder) {
-        decoder.rest_string_stops_between(self.open, self.close, self.inside);
+    pub(crate) fn apply(
+        &self,
+        decoder: &mut StopSequenceDecoder,
+        assignment: &Assignment,
+        tools: Arc<[Tool]>,
+        min_tokens: u32,
+    ) {
+        let no_calls = assignment.format.call_syntax().is_none();
+        let context = ThoughtContext {
+            format: symphony::asked(Arc::clone(&self.format), no_calls, false),
+            prompt: Arc::clone(&self.prompt),
+            declared: Declared::shared(tools),
+            engine: None,
+            events: Events::new(),
+        };
+        decoder.rest_string_stops_in(
+            Arc::clone(&self.open),
+            Arc::clone(&self.close),
+            self.inside,
+            min_tokens,
+            Some(Box::new(context)),
+        );
     }
 }
 
-/// Where a request's string stops rest ([`StopRest`]), for a `streamed`
-/// request that carries a string stop (`stops`) and whose output can hold a
-/// thought: a table reads it whose thought opener and close are each one token
-/// of `tokenizer`, and the request did not turn thinking off, by a prompt that
-/// closed the thought or opened the answer or by its own word (`thinking_off`,
-/// read behind every other check). Whether the output starts inside the
-/// thought is the rule request building asks (`PromptThought::or_switch` over
-/// `switch`). `None` for every other request: its string stops match where
-/// they do. An unstreamed request keeps them on the engine: its collection
-/// reads the complete answer alone, so no stop of the router would end the
-/// engine's output. A `constrained` request keeps them there too: its
-/// constraint (a forced call, a response format other than `text`, a `regex`
-/// or an `ebnf`) decides whether the output writes the thought's close at all.
-/// So does a request with a stop that holds the opener's or the close's text:
-/// the span holds both markers, so the router would match that stop nowhere.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the reading, the prompt and its switch, what the request asks of the stream, its \
-              stops and its output, and the served tokenizer"
-)]
+// The response reader sees only bytes the decoder releases. Run the same
+// table ahead of it so a marker inside a call stays part of the argument.
+struct ThoughtContext {
+    format: Arc<Format>,
+    prompt: Arc<str>,
+    declared: Declared,
+    engine: Option<Engine>,
+    events: Events<'static>,
+}
+
+impl StopContext for ThoughtContext {
+    fn advance(&mut self, text: &str) -> anyhow::Result<Option<bool>> {
+        let mut events: Events<'_> = std::mem::take(&mut self.events);
+        let engine = match &mut self.engine {
+            Some(engine) => engine,
+            None => {
+                let mut engine = Engine::shared(Arc::clone(&self.format), self.declared.clone());
+                engine.feed(
+                    Input::Prompt {
+                        token_ids: &[],
+                        text: &self.prompt,
+                    },
+                    &mut events,
+                )?;
+                events = events.recycle();
+                self.engine.insert(engine)
+            }
+        };
+        engine.feed(
+            Input::Delta {
+                token_ids: &[],
+                text,
+                spans: &[],
+            },
+            &mut events,
+        )?;
+        let state = events.iter().rev().find_map(|event| match event {
+            Event::ReasoningStart => Some(true),
+            Event::ReasoningEnd => Some(false),
+            _ => None,
+        });
+        self.events = events.recycle();
+        Ok(state)
+    }
+
+    fn reset(&mut self) {
+        self.engine = None;
+    }
+}
+
+/// A unary reply arrives too late to abort, and a constraint may skip the
+/// thought. Keep worker stops in both cases and for stops naming a marker.
 pub(crate) fn stop_rest(
     reading: Option<&Reading>,
     prompt_thought: PromptReplay,
-    switch: bool,
     thinking_off: impl FnOnce() -> bool,
     streamed: bool,
-    stops: Option<&StringOrArray>,
+    prompt: &str,
     constrained: bool,
-    tokenizer: &Arc<dyn Tokenizer>,
-) -> Option<StopRest> {
-    let stops = stops.filter(|stops| !stops.is_empty())?;
+    decoder: &StopSequenceDecoder,
+) -> Option<Arc<StopRest>> {
     if !streamed || constrained {
         return None;
     }
+    let stops = decoder.preserved_string_stops()?;
     let Reading(format, _) = reading?;
     let (open, close) = format.thought_opener_and_close()?;
     if stops
         .iter()
         .any(|stop| stop.contains(open) || stop.contains(close))
-    {
-        return None;
-    }
-    if prompt_thought.is_some_and(|thought| thought.closed || thought.answer_opened)
+        || prompt_thought.is_some_and(|thought| thought.closed || thought.answer_opened)
         || thinking_off()
     {
         return None;
     }
-    Some(StopRest {
-        open: tokenizer.token_to_id(open)?,
-        close: tokenizer.token_to_id(close)?,
-        inside: prompt_thought.map_or(switch, |thought| thought.or_switch(|| switch)),
-    })
+    decoder.token_to_id(open)?;
+    decoder.token_to_id(close)?;
+    Some(Arc::new(StopRest {
+        format: Arc::clone(format),
+        prompt: format.replay(prompt).into(),
+        open: open.into(),
+        close: close.into(),
+        inside: prompt_thought.is_some_and(|thought| thought.open),
+    }))
 }
 
 /// What preparation found for the response.
@@ -642,7 +693,10 @@ pub(crate) fn decide(
 mod tests {
     use llm_tokenizer::TokenizerRegistry;
     use openai_protocol::{
-        chat::ChatCompletionRequest, messages::CreateMessageRequest, model_card::ModelCard,
+        chat::ChatCompletionRequest,
+        common::{StringOrArray, ToolChoiceValue},
+        messages::CreateMessageRequest,
+        model_card::ModelCard,
         worker::GrammarStart as WorkerGrammarStart,
     };
     use serde_json::json;
@@ -1557,15 +1611,6 @@ mod tests {
         }
     }
 
-    /// Where a request's string stops rest: between the thought's two markers, as ids of the
-    /// served tokenizer, where the table that reads the response names both and each is one
-    /// token, and the request did not turn thinking off, by its own word or by a prompt that
-    /// closed the thought, and streams with a string stop. The output starts inside the thought
-    /// where request building says so: a prompt that opened it, or the thinking switch where the
-    /// prompt has no marker. Every other request's string stops match where they do: an
-    /// unstreamed request, with no reader, where a marker is no one
-    /// token of the served tokenizer, or where a stop holds a marker's text. A streamed request
-    /// with no string stop reads nothing: not even its thinking switch.
     #[test]
     fn the_string_stops_rest_in_the_thought_where_both_markers_are_one_token() {
         const NEW_TURN: &str = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
@@ -1581,8 +1626,9 @@ mod tests {
             }))
             .expect("chat request"),
         );
-        let ctx =
-            RequestContext::for_chat(Arc::clone(&chat), None, SERVED.into(), pool("qwen3", None));
+        let context =
+            |request| RequestContext::for_chat(request, None, SERVED.into(), pool("qwen3", None));
+        let ctx = context(Arc::clone(&chat));
         let rest_for = |prompt: &str,
                         switch: bool,
                         off: bool,
@@ -1604,130 +1650,84 @@ mod tests {
             stop_rest(
                 prepared.reading.as_ref(),
                 prepared.prompt_thought,
-                switch,
                 || {
                     switch_reads.set(switch_reads.get() + 1);
                     off
                 },
                 streamed,
-                stops,
+                prompt,
                 !matches!(prepared.constraint, Ok(symphony::Prepared::None)),
-                served,
+                &utils::create_stop_decoder(served, stops, None, false, false, false),
             )
+            .map(|rest| rest.inside)
         };
         let stop = chat.stop.as_ref();
-        let rest = |prompt: &str, switch: bool, off: bool, served: &Arc<dyn Tokenizer>| {
-            rest_for(prompt, switch, off, true, stop, served)
-        };
-        let span = |inside| {
-            Some(StopRest {
-                open: 1,
-                close: 2,
-                inside,
-            })
-        };
         for switch in [true, false] {
-            assert_eq!(
-                rest(PROMPT, switch, false, &tokenizer),
-                span(true),
-                "the prompt opened the thought, the switch {switch}"
-            );
-            assert_eq!(
-                rest(NEW_TURN, switch, false, &tokenizer),
-                span(switch),
-                "no marker: the switch decides"
-            );
-            assert_eq!(
-                rest(PROMPT, switch, true, &tokenizer),
-                None,
-                "thinking off by the request's word"
-            );
-            assert_eq!(
-                rest(CLOSED, switch, false, &tokenizer),
-                None,
-                "the prompt closed the thought"
-            );
-            assert_eq!(
-                rest(PROMPT, switch, false, &no_markers),
-                None,
-                "markers that are no one token of the served tokenizer"
-            );
+            for (prompt, off, streamed, served, expected) in [
+                (PROMPT, false, true, &tokenizer, Some(true)),
+                (NEW_TURN, false, true, &tokenizer, Some(false)),
+                (PROMPT, true, true, &tokenizer, None),
+                (CLOSED, false, true, &tokenizer, None),
+                (PROMPT, false, true, &no_markers, None),
+                (PROMPT, false, false, &tokenizer, None),
+            ] {
+                assert_eq!(
+                    rest_for(prompt, switch, off, streamed, stop, served),
+                    expected,
+                    "{prompt:?} switch={switch} off={off} streamed={streamed}"
+                );
+            }
             for marker in ["</think>", "<think>", "</think>\n\n"] {
                 let stops = StringOrArray::Array(vec!["STOP".to_string(), marker.to_string()]);
                 assert_eq!(
                     rest_for(PROMPT, switch, false, true, Some(&stops), &tokenizer),
                     None,
-                    "a stop that holds a marker's text matches it on the engine: {marker:?}"
+                    "a stop containing a marker must still match it: {marker:?}"
                 );
             }
-            assert_eq!(
-                rest_for(PROMPT, switch, false, false, stop, &tokenizer),
-                None,
-                "an unstreamed request keeps its string stops on the engine"
-            );
             let reads = switch_reads.get();
             assert_eq!(
                 rest_for(PROMPT, switch, false, true, None, &tokenizer),
-                None,
-                "a streamed request with no string stop"
+                None
             );
-            assert_eq!(
-                switch_reads.get(),
-                reads,
-                "a request with no string stop reads no thinking switch"
-            );
-            assert_eq!(
-                stop_rest(None, None, switch, || false, true, stop, false, &tokenizer),
-                None,
-                "no reader"
-            );
+            assert_eq!(switch_reads.get(), reads);
         }
-        // A forced call is a constraint: whether its output writes the thought's close is the
-        // constraint's to decide, so its string stops stay on the engine.
-        let forced: Arc<ChatCompletionRequest> = Arc::new(
-            serde_json::from_value(json!({
-                "model": SERVED, "messages": [{"role": "user", "content": "hi"}],
-                "stop": ["STOP"], "stream": true, "tool_choice": "required",
-                "tools": [{"type": "function", "function": {"name": "lookup",
-                    "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}],
-            }))
-            .expect("forced chat request"),
-        );
-        let tools = forced.tools.clone().expect("the forced request's tools");
-        let forced_ctx = RequestContext::for_chat(
-            Arc::clone(&forced),
-            None,
-            SERVED.into(),
-            pool("qwen3", None),
-        );
-        let prepared = prepare(
-            &forced_ctx,
-            Asks::Chat(&forced),
-            &tools,
-            None,
-            PROMPT,
-            true,
-            &tokenizer,
-            "test",
-        )
-        .map_err(|response| response.status())
-        .expect("nothing refused");
-        let constrained = !matches!(prepared.constraint, Ok(symphony::Prepared::None));
-        assert!(constrained, "a forced call is a constraint");
-        assert_eq!(
-            stop_rest(
+        let decoder = utils::create_stop_decoder(&tokenizer, stop, None, false, false, false);
+        assert!(stop_rest(None, None, || false, true, PROMPT, false, &decoder).is_none());
+        let mut forced = forced(true);
+        let required = Some(ToolChoice::Value(ToolChoiceValue::Required));
+        for choice in [forced.tool_choice.clone(), required] {
+            let request = Arc::make_mut(&mut forced);
+            request.stream = true;
+            request.stop.clone_from(&chat.stop);
+            request.tool_choice = choice;
+            let tools = forced.tools.as_deref().expect("the forced request's tools");
+            let ctx = context(Arc::clone(&forced));
+            let prepared = prepare(
+                &ctx,
+                Asks::Chat(&forced),
+                tools,
+                None,
+                PROMPT,
+                true,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|response| response.status())
+            .expect("nothing refused");
+            let constrained = !matches!(prepared.constraint, Ok(symphony::Prepared::None));
+            assert!(constrained, "a forced call is a constraint");
+            let rest = stop_rest(
                 prepared.reading.as_ref(),
                 prepared.prompt_thought,
-                true,
                 || false,
-                true,
-                forced.stop.as_ref(),
+                forced.stream,
+                PROMPT,
                 constrained,
-                &tokenizer
-            ),
-            None,
-            "a forced call keeps its string stops on the engine"
-        );
+                &decoder,
+            );
+            assert!(rest.is_none(), "{:?}", forced.tool_choice);
+        }
     }
 
     /// A prompt that closed the thought itself overrules a thinking switch that says the model
@@ -1872,7 +1872,7 @@ mod tests {
                 // The reasoning and the content the reader takes from `output`.
                 let read = |output: &str| {
                     let mut delta = symphony::Delta::default();
-                    let mut events = ::symphony::Events::new();
+                    let mut events = Events::new();
                     let mut reader =
                         symphony::Reader::new(&assignment, Arc::clone(tools), &mut events)
                             .expect("a reader");
@@ -1891,8 +1891,8 @@ mod tests {
                     let mut content = String::new();
                     for event in events.as_slice() {
                         match event {
-                            ::symphony::Event::Reasoning(text) => reasoning.push_str(&text.text),
-                            ::symphony::Event::Content(text) => content.push_str(&text.text),
+                            Event::Reasoning(text) => reasoning.push_str(&text.text),
+                            Event::Content(text) => content.push_str(&text.text),
                             _ => {}
                         }
                     }

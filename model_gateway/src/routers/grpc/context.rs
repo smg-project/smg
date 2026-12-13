@@ -1318,12 +1318,10 @@ pub(crate) struct ResponseState {
     /// output can hold a thought (`reading::stop_rest`): request building
     /// takes the string stops off the worker request, and every decoder of
     /// the response lets them rest there.
-    pub stop_rest: Option<StopRest>,
+    pub stop_rest: Option<Arc<StopRest>>,
 
-    /// String stops the engine will never match, reported by
-    /// `BackendClient::finalize_generate_request` during request building.
-    /// Response processing must trim these from output text; empty when the
-    /// engine matches stops server-side.
+    /// Stops removed by `BackendClient::finalize_generate_request`.
+    /// Response decoders match the strings from the original request.
     pub router_stop_obligations: Vec<String>,
 
     /// Derived skip_special_tokens for streaming (set in preparation, read in response_processing).

@@ -4,18 +4,26 @@
 use std::sync::Arc;
 
 use llm_multimodal::MediaContentPart;
-use llm_tokenizer::TokenizerRegistry;
-use openai_protocol::{generate::GenerateRequest, model_card::ModelCard};
+use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer, TokenizerRegistry};
+use openai_protocol::{common::StringOrArray, generate::GenerateRequest, model_card::ModelCard};
 use smg_grpc_client::VllmEngineClient;
 use smg_worker::identity::basic::{ConnectionMode, WorkerType};
+use symphony::{formats::qwen3, CallSyntax};
 use tokio::task::JoinHandle;
 
 use super::*;
 use crate::routers::{
     common::snapshot::WorkerRegistry,
     grpc::{
-        backend_client::BasicWorkerBuilder, client::GrpcClient, context::SharedComponents,
-        multimodal::MediaPlan, regular::symphony::template::Templates, test_engine::mock_engine,
+        backend_client::BasicWorkerBuilder,
+        client::GrpcClient,
+        context::SharedComponents,
+        multimodal::MediaPlan,
+        regular::{
+            stages::reading::stop_rest,
+            symphony::{template::Templates, Reading},
+        },
+        test_engine::mock_engine,
     },
 };
 
@@ -67,6 +75,50 @@ async fn context_with_media_refs() -> (RequestContext, JoinHandle<()>) {
         max_long_side_pixel: None,
     }]));
     (ctx, server)
+}
+
+#[tokio::test]
+async fn stops_removed_before_backend_resolution_are_not_backend_obligations() {
+    let (mut ctx, server) = context_with_media_refs().await;
+    let tokenizer: Arc<dyn Tokenizer> =
+        Arc::new(MockTokenizer::new().with_tokens(&[("<think>", 10), ("</think>", 11)]));
+    let reading = Reading(Arc::new(qwen3(CallSyntax::Json)), false);
+    for (stream, skip, value, keep) in [
+        (false, false, "Hello", true),
+        (true, false, "Hello", false),
+        (true, true, "Hello", false),
+        (true, true, "<bos>", true),
+        (true, true, "Hello <bos>", true),
+        (true, false, "Hello <bos>", false),
+    ] {
+        let stop = StringOrArray::String(value.into());
+        let decoder = utils::create_stop_decoder(&tokenizer, Some(&stop), None, skip, false, false);
+        ctx.state.response.stop_rest =
+            stop_rest(Some(&reading), None, || false, stream, "", false, &decoder);
+        let mut request = ProtoGenerateRequest::Vllm(Box::new(vllm_proto::GenerateRequest {
+            sampling_params: Some(vllm_proto::SamplingParams {
+                stop: vec![value.to_string()],
+                stop_token_ids: vec![7],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        finish_generate_request(&mut ctx, &mut request, false, "test").expect("finished");
+        let ProtoGenerateRequest::Vllm(wire) = request else {
+            panic!("a vLLM request");
+        };
+        let params = wire.sampling_params.expect("sampling parameters");
+        assert_eq!(params.stop_token_ids, [7]);
+        let expected = keep.then_some(value);
+        assert_eq!(
+            params.stop,
+            expected.as_slice(),
+            "stream={stream} skip={skip} {value}"
+        );
+        let reported = &ctx.state.response.router_stop_obligations;
+        assert!(reported.is_empty(), "stream={stream} reported {reported:?}");
+    }
+    server.abort();
 }
 
 /// The media references are attached by the finishing every request

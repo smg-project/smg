@@ -1,5 +1,12 @@
 //! Shared utilities for gRPC routers.
 
+use std::sync::Arc;
+
+use llm_tokenizer::{stop::StopSequenceDecoder, traits::Tokenizer};
+use openai_protocol::common::{ChatLogProbs, ChatLogProbsContent};
+
+use super::proto_wrapper::{ProtoGenerateStreamChunk, ProtoOutputLogProbs};
+
 mod chat_utils;
 pub(crate) mod isolation;
 mod logprobs;
@@ -54,6 +61,92 @@ pub(crate) use pd_bootstrap::{account_pd_side_failure, dead_rendezvous_of, DeadR
 pub(crate) use prepared_tools::{forced_calls, prepare_tools, SERIAL as PREPARED_TOOLS_SERIAL};
 pub(crate) use prepared_tools::{ForcedCallKey, ForcedCalls, KeptCall};
 pub(crate) use stream_failure::{choice_mut, send_stream_failure, StreamFailure, StreamSource};
+
+pub(crate) enum StreamLogprobs<'a> {
+    View(ProtoOutputLogProbs<'a>),
+    Rows(Vec<ChatLogProbsContent>),
+}
+
+impl StreamLogprobs<'_> {
+    pub(crate) fn into_chat(
+        self,
+        tokenizer: &Arc<dyn Tokenizer>,
+        top: Option<u32>,
+    ) -> ChatLogProbs {
+        match self {
+            Self::View(view) => convert_proto_to_openai_logprobs(view, tokenizer, top),
+            Self::Rows(rows) => ChatLogProbs::Detailed {
+                content: Some(rows),
+                refusal: None,
+            },
+        }
+    }
+}
+
+/// A possible opener can hide a stop until a later chunk rules it out.
+/// Keep only the scores still waiting for that decision, in token order.
+#[derive(Default)]
+pub(crate) struct PendingLogprobs(Vec<(usize, ChatLogProbsContent)>);
+
+impl PendingLogprobs {
+    pub(crate) fn read<'a>(
+        &mut self,
+        chunk: &'a ProtoGenerateStreamChunk,
+        prior: usize,
+        decoder: &StopSequenceDecoder,
+        tokenizer: &Arc<dyn Tokenizer>,
+        top: Option<u32>,
+    ) -> Option<StreamLogprobs<'a>> {
+        let Some(view) = chunk.output_logprobs() else {
+            return self.release(decoder);
+        };
+        let count = chunk.token_ids().len();
+        let through = decoder.tokens_resolved();
+        if self.0.is_empty() && view.len() <= count && through >= prior + view.len() {
+            return Some(StreamLogprobs::View(view));
+        }
+        let keep = if decoder.is_stopped() {
+            through.saturating_sub(prior)
+        } else {
+            count
+        };
+        if keep == 0 {
+            return self.release(decoder);
+        }
+        // Some workers send per-chunk scores with a cumulative token count.
+        let skip = if !chunk.chunk_semantics().is_delta() && view.len() > count {
+            prior
+        } else {
+            0
+        };
+        if let ChatLogProbs::Detailed {
+            content: Some(rows),
+            ..
+        } = convert_proto_to_openai_logprobs(view, tokenizer, top)
+        {
+            self.0
+                .extend((prior + 1..).zip(rows.into_iter().skip(skip).take(keep)));
+        }
+        self.release(decoder)
+    }
+
+    pub(crate) fn release(
+        &mut self,
+        decoder: &StopSequenceDecoder,
+    ) -> Option<StreamLogprobs<'static>> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let through = decoder.tokens_resolved();
+        let count = self.0.partition_point(|(at, _)| *at <= through);
+        let ready = (count != 0)
+            .then(|| StreamLogprobs::Rows(self.0.drain(..count).map(|(_, row)| row).collect()));
+        if decoder.is_stopped() {
+            self.0.clear();
+        }
+        ready
+    }
+}
 
 /// The most tokens of a whole output decoded between two yields of
 /// [`decode_in_chunks`]. Measured on one runtime thread of a release build

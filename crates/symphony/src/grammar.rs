@@ -1662,28 +1662,32 @@ impl Format {
         Grammar::Sequence(elements)
     }
 
-    /// The thought's opener and its close as the table writes them: the marker that opens the
-    /// thought and the close the layout names ([`Self::thought_markers`]), where that close is
-    /// the one way out of the thought: every row out of it that does not end the output stands
-    /// on it. `None` for a table without a thought, for one whose thought closes only into the
-    /// calls, its close being their way in, and for one whose thought has another way out (a
-    /// second close, or a row straight into a call).
+    /// One pair must cover the parser's transitions, including recovery rows.
+    /// Exits that end the output need no close.
     pub fn thought_opener_and_close(&self) -> Option<(&str, &str)> {
-        let reasoning = self.state_emitting(Emits::Reasoning)?;
-        let (open, closes) = self.thought_markers(reasoning)?;
+        let (open, closes) = self.thought_markers(self.state_emitting(Emits::Reasoning)?)?;
         let &[close] = closes.as_slice() else {
             return None;
         };
         let turn_close = self.turn_close();
-        self.transitions()
-            .all(|(source, on, target)| {
-                source != reasoning
-                    || target == reasoning
-                    || Some(on) == turn_close
-                    || self.stops(on)
-                    || self.terminal_text(on) == close
-            })
-            .then_some((open, close))
+        for (on, marker) in self.terminal_texts().enumerate() {
+            let ends_output = Some(on) == turn_close || self.stops(on);
+            for from in 0..self.states() {
+                let Some(to) = self.next_after_text(from, on, false) else {
+                    continue;
+                };
+                let covered = match (self.emits(from), self.emits(to)) {
+                    (Emits::Reasoning, Emits::Reasoning) => true,
+                    (Emits::Reasoning, _) => marker == close || ends_output,
+                    (_, Emits::Reasoning) => marker == open,
+                    _ => true,
+                };
+                if !covered {
+                    return None;
+                }
+            }
+        }
+        Some((open, close))
     }
 
     /// The thought's opener and its close, where a row leads from the turn's own state, where the
@@ -4193,24 +4197,20 @@ mod tests {
         "<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n";
 
     #[test]
-    fn a_table_names_its_thoughts_opener_and_close_and_one_without_a_thought_none() {
-        assert_eq!(
-            formats::Table::Qwen3Tagged
-                .format()
-                .thought_opener_and_close(),
-            Some(("<think>", "</think>"))
-        );
-        assert_eq!(
-            formats::Table::Json.format().thought_opener_and_close(),
-            None
-        );
-        // A thought with a row straight into the calls beside its close has another way out.
+    fn a_single_pair_must_cover_every_way_into_and_out_of_a_thought() {
+        let qwen = formats::Table::Qwen3Tagged.format();
+        let pair = Some(("<think>", "</think>"));
+        assert_eq!(qwen.thought_opener_and_close(), pair);
         for table in [
-            formats::Table::KimiK2,
-            formats::Table::MinimaxM3,
-            formats::Table::DeepSeekV4_1,
+            qwen.clone()
+                .transition("content", "call_close", "reasoning"),
+            qwen.recovery_transition("reasoning", "call_close", "content"),
+            formats::Table::Json.format(),
+            formats::Table::KimiK2.format(),
+            formats::Table::MinimaxM3.format(),
+            formats::Table::DeepSeekV4_1.format(),
         ] {
-            assert_eq!(table.format().thought_opener_and_close(), None, "{table:?}");
+            assert_eq!(table.thought_opener_and_close(), None, "{}", table.name());
         }
     }
 

@@ -107,10 +107,8 @@ impl ProtoGenerateRequest {
         }
     }
 
-    /// Takes the string `stop`s off the request, on every engine's message
-    /// (MLX's carries none), and hands them back: the router alone matches
-    /// them where they rest between two tokens of the output
-    /// (`StopSequenceDecoder::rest_string_stops_between`). Stop token ids stay.
+    /// Remove string stops before a backend can turn them into stop IDs.
+    /// Explicit IDs stay on the request. MLX carries no strings.
     pub(crate) fn take_stop_strings(&mut self) -> Vec<String> {
         let stops = match self {
             Self::Sglang(req) => req.sampling_params.as_mut().map(|params| &mut params.stop),
