@@ -29,9 +29,9 @@
 //! A word to leave (`ElectionNotifier::hand_over` for a planned hand-over,
 //! `ElectionNotifier::saw` for a term a caller says it saw) is taken by the
 //! same thread between two steps: the fence closed, the lease released, no take
-//! for one lease duration (a replica alone over a lease in its own process
-//! takes it again at its next step, behind the word). The thread goes on
-//! stepping. A decider says the planned hand-over itself where its term's lease
+//! for one lease duration. Before another take it clears its old request leases.
+//! A lone controller keeps its leases and waits only for active restores.
+//! A decider asks for a hand-over when its term's lease
 //! ids pass their mark: the next take brings a term whose ids start again. The
 //! hand-over names that term, and the thread drops one whose term this replica
 //! no longer holds the lease under: that lease is left already.
@@ -85,10 +85,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Weak},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{
+    oneshot::{self, error::TryRecvError},
+    watch,
+};
 use tracing::{debug, info, warn};
 
 #[cfg(feature = "kubernetes")]
@@ -267,7 +270,7 @@ fn kubernetes_lease(
     inferred: kube::Config,
     namespace: Option<&str>,
     name: &str,
-    deadline: std::time::Duration,
+    deadline: Duration,
 ) -> Result<KubernetesLease, LeaseError> {
     let namespace = namespace.map_or_else(|| inferred.default_namespace.clone(), str::to_owned);
     let client = kube::Client::try_from(lease_config(inferred, deadline))
@@ -289,7 +292,7 @@ fn kubernetes_lease(
 /// later (429, 503, 504) would hold one call past that bound, so it is off:
 /// the thread's next step is the retry.
 #[cfg(feature = "kubernetes")]
-fn lease_config(mut inferred: kube::Config, deadline: std::time::Duration) -> kube::Config {
+fn lease_config(mut inferred: kube::Config, deadline: Duration) -> kube::Config {
     inferred.connect_timeout = Some(deadline);
     inferred.read_timeout = Some(deadline);
     inferred.write_timeout = Some(deadline);
@@ -582,9 +585,8 @@ fn leave(words: &mpsc::Sender<Word>, above: u64) -> Result<(), ElectError> {
 /// The thread counts a term said among the terms this replica saw. Where it
 /// leads under a lower term, or no term is said, it closes the fence,
 /// releases the lease under the highest term it saw and takes nothing for
-/// one lease duration: but a replica alone over its lease takes it again at
-/// its next step. A replica that leads at or above the term said keeps on as
-/// it is.
+/// one lease duration. A lone replica waits only for active restores.
+/// A replica that leads at or above the term said keeps on as it is.
 /// So does one that holds no lease: where it saw the lease released under a
 /// lower term, it writes that release again under the highest term it saw.
 #[derive(Clone)]
@@ -691,14 +693,63 @@ pub(crate) fn start(
     })
 }
 
+#[derive(Default)]
+struct LeaseCleanup {
+    cleared_through: u64,
+    pending: Option<oneshot::Receiver<bool>>,
+}
+
+impl LeaseCleanup {
+    /// Only acquisition waits for the release callbacks. The election keeps reading the holder.
+    fn ready(&mut self, elector: &Elector, store: &Arc<MemoryStore>) -> bool {
+        if elector.is_holder() || store.led() <= self.cleared_through {
+            return true;
+        }
+        if elector.is_alone() {
+            return store.restores_idle();
+        }
+        if let Some(pending) = &mut self.pending {
+            match pending.try_recv() {
+                Err(TryRecvError::Empty) => return false,
+                Ok(true) => {
+                    self.cleared_through = store.led();
+                    self.pending = None;
+                    return true;
+                }
+                Ok(false) => {}
+                Err(TryRecvError::Closed) => {
+                    warn!("request lease cleanup stopped before it finished");
+                }
+            }
+        }
+        let store = Arc::clone(store);
+        let (done, result) = oneshot::channel();
+        let started = thread::Builder::new()
+            .name("release-request-leases".to_owned())
+            .spawn(move || {
+                let cleared = store.finish_term(|| done.is_closed());
+                let _ = done.send(cleared);
+            });
+        match started {
+            Ok(_) => self.pending = Some(result),
+            Err(error) => {
+                self.pending = None;
+                warn!(%error, "could not start request lease cleanup");
+            }
+        }
+        false
+    }
+}
+
 fn run_loop(
     elector: &mut Elector,
-    store: &MemoryStore,
+    store: &Arc<MemoryStore>,
     standing: &watch::Sender<ElectionObservation>,
     words: &mpsc::Receiver<Word>,
 ) -> ElectionObservation {
     let period = elector.settings().renew_period;
     let deadline = elector.settings().renew_deadline;
+    let mut cleanup = LeaseCleanup::default();
     let mut seen = ElectionObservation::default();
     let mut following = String::new();
     let mut streak = Streak::default();
@@ -710,13 +761,14 @@ fn run_loop(
     let mut stamped: Option<Instant> = None;
     let mut late = false;
     loop {
+        let ready = cleanup.ready(elector, store);
         // One instant a step: it stamps the fence, and the next step begins
         // one renew period after it. The loop adds no time of its own to the
         // fence's margin: a renewal lands before the fence closes while its
         // own time, after the period or after a step that took longer than
         // the period, fits in the deadline.
         let began = Instant::now();
-        let ticked = elector.tick_taking(began, |term| taken(store, term));
+        let ticked = elector.tick_with_readiness(began, ready, |term| taken(store, term));
         // The standing's term is the highest this replica saw or was told,
         // read before anybody is named: the loop's one reader of a term. The
         // elector counts the term of every record a step read, whatever the
@@ -861,7 +913,13 @@ fn run_loop(
         // A stop or the channel's end ends the loop there, with no further
         // take and with the words behind it unread. A take that step makes
         // stands above a term counted there.
-        let mut next = if again { began } else { began + period };
+        let mut next = if again {
+            began
+        } else if !ready && elector.is_alone() {
+            began + Duration::from_millis(1)
+        } else {
+            began + period
+        };
         // Whether a successor's name was counted since the step above.
         let mut named = false;
         let stop = loop {
@@ -1071,8 +1129,7 @@ fn report(
             if was != Streak::Waiting {
                 info!(
                     identity = elector.identity(),
-                    term,
-                    "the lease stands free and this replica waits its turn; it takes the lease when its hold ends unless another replica takes it first"
+                    term, "the lease stands free and this replica waits its turn"
                 );
             }
         }
@@ -1185,7 +1242,7 @@ fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
                 info!(
                     identity = elector.identity(),
                     above,
-                    "stepped down; the lease is released and this replica, alone over its lease, takes it again at its next step"
+                    "stepped down; the lease is released and this replica, alone over its lease, takes it again at its next step after any active restore"
                 );
             } else {
                 info!(

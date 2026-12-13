@@ -724,6 +724,11 @@ impl<G: Generation> Objects<G> {
         self
     }
 
+    #[cfg(any(feature = "follower", feature = "controller"))]
+    pub(crate) fn breaker_settings(&self) -> CircuitBreakerConfig {
+        self.breaker.clone().unwrap_or_default()
+    }
+
     /// Hand the holder the KV tables its rows' lanes are made in. A row is
     /// stated to them where its facts are stated, and its lane retired
     /// where it leaves, so a lane exists exactly while a rank's batch can
