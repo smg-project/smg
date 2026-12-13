@@ -6567,6 +6567,24 @@ mod tests {
             .expect("the controller places a request")
         }
 
+        /// Answered and unanswered asks, in that order.
+        fn asks_timed(
+            counted: &metrics_exporter_prometheus::PrometheusHandle,
+            kind: &str,
+        ) -> [u64; 2] {
+            let page = counted.render();
+            let kind = format!("kind=\"{kind}\"");
+            let name = "smg_router_controller_ask_duration_seconds_count{";
+            ["answered", "unanswered"].map(|outcome| {
+                let label = format!("outcome=\"{outcome}\"");
+                page.lines()
+                    .filter(|line| line.starts_with(name) && line.contains(&kind))
+                    .filter(|line| line.contains(&label))
+                    .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                    .sum()
+            })
+        }
+
         /// A gateway under a controller asks it for a gRPC single request's
         /// worker, in the stage's own turn. The controller's decision
         /// places the request on the gateway's own object of the worker,
@@ -7275,20 +7293,11 @@ mod tests {
         /// thread under a recorder of its own, as the single request's do.
         #[test]
         fn a_gateway_under_a_controller_asks_it_for_a_grpc_pairs_workers() {
-            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-            let counted = recorder.handle();
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("a runtime of one thread");
-            metrics::with_local_recorder(&recorder, || {
-                runtime.block_on(a_pair_asked_then_left_alone(&counted));
-            });
+            counted_alone(a_pair_asked_then_left_alone);
         }
 
-        /// The turns of the case above, under its recorder.
         async fn a_pair_asked_then_left_alone(
-            counted: &metrics_exporter_prometheus::PrometheusHandle,
+            counted: metrics_exporter_prometheus::PrometheusHandle,
         ) {
             const PAIR: [&str; 2] = ["grpc://127.0.0.1:8401", "grpc://127.0.0.1:8402"];
             let (controller, _spec) = controller_with_a_pair_spec().await;
@@ -7321,7 +7330,7 @@ mod tests {
                     assert_eq!([prefill.as_str(), decode.url()], PAIR);
                     (ahead, decode)
                 };
-                let (ahead, decode) = first_controller_pick(counted, &turn).await;
+                let (ahead, decode) = first_controller_pick(&counted, &turn).await;
                 let (load, count) = ahead.sent();
                 count.count();
                 drop((load, decode));
@@ -7329,14 +7338,37 @@ mod tests {
 
                 stop.send(()).expect("the controller still serves");
                 until("the session's end", || !link(&app).stands()).await;
+                let before = asks_timed(&counted, "pair");
                 let (ahead, decode) = turn().await;
                 assert!(!decode.tells_end());
                 let (_load, count) = ahead.sent();
                 count.count();
                 assert_eq!(placed_without_controller(&app, &[]), 1);
+                assert_eq!(asks_timed(&counted, "pair"), before, "no ask leaves");
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");
+        }
+
+        #[test]
+        fn one_cancelled_pair_ask_records_one_unanswered_round_trip() {
+            counted_alone(|counted| {
+                over_two_pairs(move |app, stage| async move {
+                    let _following = app;
+                    let asking = asking(&stage);
+                    let ask = || {
+                        let inputs = PlacementInputs::default();
+                        let stated = placement::Stated::nothing();
+                        stage
+                            .ask_pd_pair(&asking, MODEL, inputs, None, stated)
+                            .expect("a pair")
+                    };
+                    drop(ask());
+                    assert_eq!(asks_timed(&counted, "pair"), [0, 0], "never polled");
+                    assert!(ask().now_or_never().is_none(), "waiting for the answer");
+                    assert_eq!(asks_timed(&counted, "pair"), [0, 1]);
+                })
+            });
         }
 
         /// The gRPC pair of the runtime that takes adapters, which a
@@ -8345,8 +8377,14 @@ mod tests {
         ///
         /// The encode stage of the same gateway names the controller too:
         /// its own cases ask it for an encode request's decode.
-        #[tokio::test]
-        async fn a_grpc_pairs_later_decode_is_asked_of_its_controller() {
+        ///
+        /// Each decode call the controller answered is timed once.
+        #[test]
+        fn a_grpc_pairs_later_decode_is_asked_of_its_controller() {
+            counted_alone(a_later_decode_asked);
+        }
+
+        async fn a_later_decode_asked(counted: metrics_exporter_prometheus::PrometheusHandle) {
             const PAIR: [&str; 2] = ["grpc://127.0.0.1:8411", "grpc://127.0.0.1:8412"];
             let (controller, _spec) = controller_picking_the_decode_later().await;
             let address = controller
@@ -8403,13 +8441,17 @@ mod tests {
                         let _sent = prefill.sent();
                         let mut guards = LoadGuards::behind_prefill(&workers, None, 1);
                         let request = request_again(&routing, &ledger, wire);
+                        let [answered, unanswered] = asks_timed(&counted, "decode");
                         let Some(wait) = stage.ask_decode(&asking, &request, decode) else {
                             continue;
                         };
                         let asked = wait.await;
-                        if read() != [1, 1] {
+                        let after = asks_timed(&counted, "decode");
+                        // A late booking can still be visible until its release arrives.
+                        if after == [answered, unanswered + 1] || read() != [1, 1] {
                             continue;
                         }
+                        assert_eq!(after, [answered + 1, unanswered], "one decode ask");
                         let mut moved = None;
                         guards.map_decode(|ahead| {
                             let (decode, guard) =

@@ -306,15 +306,17 @@ impl Link {
         request: DecideRequest,
         budget: Duration,
     ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
-        self.ask_cut(request, 0, budget).await
+        self.ask_cut(request, 0, budget, &mut false).await
     }
 
     /// [`Self::ask`] with `left_out` hashes its maker cut already, counted in [`Self::hashes_cut`].
+    /// Only a successful enqueue sets `queued`, before the first wait.
     pub(crate) async fn ask_cut(
         &self,
         mut request: DecideRequest,
         left_out: usize,
         budget: Duration,
+        queued: &mut bool,
     ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
         let cut = match fit(&mut request).and_then(|cut| in_range(&request).map(|()| cut)) {
             Ok(cut) => cut,
@@ -323,6 +325,7 @@ impl Link {
         };
         let deadline = Instant::now().checked_add(budget);
         let pending = self.shared.begin(request, deadline, cut + left_out)?;
+        *queued = true;
         if budget.is_zero() {
             return Err(DecisionUnavailable::Late);
         }
@@ -341,6 +344,7 @@ impl Link {
         left_out: usize,
         (budget, keep): (Duration, Duration),
         kept: &mut Option<Kept>,
+        queued: &mut bool,
     ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
         let cut = match fit(&mut request).and_then(|cut| in_range(&request).map(|()| cut)) {
             Ok(cut) => cut,
@@ -350,6 +354,7 @@ impl Link {
         let now = Instant::now();
         let (registered, cut) = (now.checked_add(keep), cut + left_out);
         let mut pending = self.shared.begin_kept(request, registered, cut)?;
+        *queued = true;
         let answer = pending.answered_by(now.checked_add(budget)).await;
         match answer {
             Ok(Ok(Answer::Decision(decision, encode))) => Ok((decision, encode)),
