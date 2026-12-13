@@ -280,7 +280,7 @@ where
             live: Mutex::new(Some(Connection { requests, end })),
             dial: tokio::sync::Mutex::new(None),
             dials: AtomicU64::new(0),
-            renewal_dial_failed: Mutex::new(None),
+            renewal_dial: Mutex::default(),
         }),
     }
 }

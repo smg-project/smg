@@ -237,9 +237,9 @@ fn tls_dial() -> Option<Connector> {
         .clone()
 }
 
-/// How long a channel keeps to the connection of before once a dial under
-/// this side's new certificate failed ([`Shared::connected`]): the next
-/// such dial is this much later at the least.
+/// The least time between the starts of two dials under this side's new
+/// certificate, while the calls keep to the connection of before
+/// ([`Shared::dial_beside_the_calls`]).
 const RENEWAL_REDIAL: Duration = Duration::from_secs(5);
 
 /// Whether the process dials under TLS alone ([`require_tls`]).
@@ -462,10 +462,35 @@ struct Shared {
     /// lock and knows, once it holds the lock, whether a dial ended while
     /// it waited.
     dials: AtomicU64,
-    /// When a dial under this side's new certificate last failed with the
-    /// connection of before still serving ([`Shared::connected`]). The
-    /// calls keep to that connection for [`RENEWAL_REDIAL`] from then.
-    renewal_dial_failed: Mutex<Option<Instant>>,
+    /// The dial under this side's new certificate that runs beside the
+    /// calls, while they keep to the connection of before
+    /// ([`Shared::dial_beside_the_calls`]).
+    renewal_dial: Mutex<RenewalDial>,
+}
+
+/// The dial under this side's new certificate, as the calls that start it
+/// find it.
+#[derive(Default)]
+struct RenewalDial {
+    /// When the last one started.
+    started: Option<Instant>,
+    /// Whether it still runs.
+    runs: bool,
+}
+
+/// Says the dial under this side's new certificate is over, when its task
+/// ends, however it ends. A task that panics, or is dropped with its
+/// runtime, marks the dial as over too, so a later call starts another.
+struct RenewalDialOver(Arc<Shared>);
+
+impl Drop for RenewalDialOver {
+    fn drop(&mut self) {
+        self.0
+            .renewal_dial
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .runs = false;
+    }
 }
 
 impl Channel {
@@ -515,7 +540,7 @@ impl Channel {
                 live: Mutex::new(None),
                 dial: tokio::sync::Mutex::new(None),
                 dials: AtomicU64::new(0),
-                renewal_dial_failed: Mutex::new(None),
+                renewal_dial: Mutex::default(),
             }),
         })
     }
@@ -688,29 +713,23 @@ impl Shared {
     /// no such connection, and dials, which asks the rules in use. The
     /// calls a retired connection has go on to their end on it.
     ///
-    /// One retired connection is taken all the same: the one this side's
-    /// own new certificate retired, for [`RENEWAL_REDIAL`] from a dial
-    /// under the new certificate that failed ([`Self::connected`]).
-    fn usable(&self) -> Option<Connection> {
-        self.live().filter(|connection| {
-            !connection.retired()
-                || (connection.retired_for_renewal_alone() && self.keeps_to_the_connection_before())
-        })
-    }
-
-    /// Whether a dial under this side's new certificate failed less than
-    /// [`RENEWAL_REDIAL`] ago.
-    fn keeps_to_the_connection_before(&self) -> bool {
-        self.renewal_dial_failed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some_and(|failed| failed.elapsed() < RENEWAL_REDIAL)
+    /// One retired connection is taken all the same, and the answer says
+    /// so with `true`: the one this side's own new certificate retired and
+    /// nothing else did. The engine serves it until the certificate it was
+    /// opened with runs out of date, and the calls keep to it until a dial
+    /// under the new certificate passes ([`Self::dial_beside_the_calls`]).
+    fn usable(&self) -> Option<(Connection, bool)> {
+        let live = self.live()?;
+        if !live.retired() {
+            return Some((live, false));
+        }
+        live.retired_for_renewal_alone().then_some((live, true))
     }
 
     /// The live connection, where this side's own new certificate retired
     /// it and nothing else did, the certificate it was opened with is in
-    /// date still, and it is not gone: the connection a dial under the new
-    /// certificate may fall back on.
+    /// date still, and it is not gone: the connection the calls keep to
+    /// while a dial under the new certificate runs.
     fn connection_before_renewal(&self) -> Option<Connection> {
         let mut before = self.live().filter(Connection::retired_for_renewal_alone)?;
         let mut probe = Context::from_waker(Waker::noop());
@@ -734,8 +753,11 @@ impl Shared {
     /// has room for a stream (h2 queues the call behind the peer's
     /// concurrency limit here, no error), else the one a dial under the
     /// call gives.
-    async fn ready(&self) -> Result<Connection, BoxError> {
-        if let Some(mut live) = self.usable() {
+    async fn ready(self: &Arc<Self>) -> Result<Connection, BoxError> {
+        if let Some((mut live, before_renewal)) = self.usable() {
+            if before_renewal {
+                self.dial_beside_the_calls();
+            }
             if poll_fn(|cx| live.requests.poll_ready(cx)).await.is_ok() {
                 return Ok(live);
             }
@@ -754,20 +776,10 @@ impl Shared {
     /// dialled meanwhile, else this caller's own dial, under the dial lock so
     /// a dead engine is dialled once however many callers queue. A dial that
     /// fails is the call's `UNAVAILABLE`, as tonic reads its connect errors.
-    ///
-    /// One failed dial is not the call's failure. This side took a new
-    /// certificate, which retired the live connection, and the engine does
-    /// not admit the new one yet: its allow list is a step behind, say. The
-    /// engine still serves the connection of before, until the certificate
-    /// it was opened with runs out. So the dial under the new certificate
-    /// waits for the engine's answer to a ping, and where it fails for any
-    /// reason but this side's refusal of the engine, the call takes the
-    /// connection of before. So do the calls of the next [`RENEWAL_REDIAL`],
-    /// with no dial. The first call after that dials again.
     async fn connected(&self) -> Result<Connection, BoxError> {
         let dials_before = self.dials.load(Ordering::Acquire);
         let mut last_dial = self.dial.lock().await;
-        if let Some(mut live) = self.usable() {
+        if let Some((mut live, _)) = self.usable() {
             // Alive unless h2 says the connection is gone: a connection at
             // the peer's concurrency limit is alive and queues the call.
             let mut probe = Context::from_waker(Waker::noop());
@@ -782,41 +794,99 @@ impl Shared {
         if let (true, Some(failure)) = (dialled_meanwhile, last_dial.as_ref()) {
             return Err(ConnectError(std::io::Error::other(failure.clone()).into()).into());
         }
-        let before = self.connection_before_renewal();
-        let dialled = match (self.dial(before.is_some()).await, before) {
-            (Err(error), Some(before))
-                if DialFailure::of(error.as_ref())
-                    .and_then(DialFailure::refusal)
-                    .is_none() =>
-            {
-                *self
-                    .renewal_dial_failed
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
-                warn!(
-                    "the dial of {} under this side's new certificate failed: {error}. The \
-                     connection opened under the certificate before it serves on, and the \
-                     dial is tried again in {RENEWAL_REDIAL:?}",
-                    peer_of(&self.origin)
-                );
-                Ok(before)
-            }
-            (dialled, _) => {
-                if dialled.is_ok() {
-                    *self
-                        .renewal_dial_failed
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = None;
-                }
-                dialled
-            }
-        };
+        let dialled = self.dial(false).await;
         *last_dial = dialled
             .as_ref()
             .err()
             .map(|error| DialFailure::replay_of(error.as_ref()));
         self.dials.fetch_add(1, Ordering::Release);
         Ok(dialled.map_err(ConnectError)?)
+    }
+
+    /// Starts the dial under this side's new certificate, in a task of its
+    /// own, for a call that took the connection of before. No dial starts
+    /// while one runs, nor less than [`RENEWAL_REDIAL`] after the start of
+    /// the one before.
+    ///
+    /// This side took a new certificate, which retired the live connection.
+    /// The engine may not admit the new one yet: its allow list is a step
+    /// behind, say. It still serves the connection of before, until the
+    /// certificate that was opened with runs out. So the calls keep to that
+    /// connection, and wait for no dial: one that hangs, on an engine whose
+    /// new connections get no answer, costs them nothing. The dial is no
+    /// call's, so no call that ends takes it along.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a dial leaves nothing to finish: the process may end with one in flight"
+    )]
+    fn dial_beside_the_calls(self: &Arc<Self>) {
+        {
+            let mut dial = self
+                .renewal_dial
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let paused = dial
+                .started
+                .is_some_and(|started| started.elapsed() < RENEWAL_REDIAL);
+            if dial.runs || paused {
+                return;
+            }
+            *dial = RenewalDial {
+                started: Some(Instant::now()),
+                runs: true,
+            };
+        }
+        let over = RenewalDialOver(Arc::clone(self));
+        tokio::spawn(async move {
+            over.0.dial_under_the_new_certificate().await;
+        });
+    }
+
+    /// One dial under this side's new certificate, under the dial lock,
+    /// while the connection of before serves the calls.
+    ///
+    /// The dial waits for the engine's answer to a ping: an engine that
+    /// does not admit the new certificate ends the connection at its own
+    /// handshake, after this side's is over. A dial that passes publishes
+    /// its connection, and the calls move to it. One that fails leaves the
+    /// calls where they are, and is tried again later.
+    ///
+    /// One failure moves them: this side's refusal of the engine, by the
+    /// certificate the engine shows now. The connection of before is then
+    /// to an engine this side would not dial, and no call takes it from
+    /// here on: each dials, and reads the refusal.
+    async fn dial_under_the_new_certificate(&self) {
+        let mut last_dial = self.dial.lock().await;
+        // As it stands under the lock: a dial that ran meanwhile may have
+        // published another connection, and this one may be gone.
+        let Some(before) = self.connection_before_renewal() else {
+            return;
+        };
+        let dialled = self.dial(true).await;
+        if let Err(error) = &dialled {
+            let refused = DialFailure::of(error.as_ref()).and_then(DialFailure::refusal);
+            if refused.is_some() {
+                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+                if live
+                    .as_ref()
+                    .is_some_and(|live| Arc::ptr_eq(&live.end, &before.end))
+                {
+                    *live = None;
+                }
+            } else {
+                warn!(
+                    "the dial of {} under this side's new certificate failed: {error}. The \
+                     connection opened under the certificate before it serves on, and the \
+                     dial is tried again in {RENEWAL_REDIAL:?}",
+                    peer_of(&self.origin)
+                );
+            }
+        }
+        *last_dial = dialled
+            .as_ref()
+            .err()
+            .map(|error| DialFailure::replay_of(error.as_ref()));
+        self.dials.fetch_add(1, Ordering::Release);
     }
 
     /// Dials the origin and publishes the connection to the clones. Under
@@ -826,8 +896,8 @@ impl Shared {
     /// and leaves what the dial before it found.
     ///
     /// With `answered`, the dial passes only once the peer answered a ping
-    /// on the new connection ([`connection::connect`]): for a caller that
-    /// has a connection to fall back on.
+    /// on the new connection ([`connection::connect`]): for the dial that
+    /// runs while the connection of before serves the calls.
     async fn dial(&self, answered: bool) -> Result<Connection, BoxError> {
         let connected = connection::connect(
             &self.origin,

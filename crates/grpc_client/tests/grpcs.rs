@@ -12,7 +12,10 @@
 use std::{
     io,
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, PoisonError,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -98,6 +101,16 @@ struct Engine {
     url: String,
     state: Arc<MockState>,
     handshakes: Handshakes,
+    held: Arc<Held>,
+}
+
+/// The connections the engine took and answers nothing on, while it is
+/// told to ([`Engine::hold_new_connections`]): what a dial meets on a
+/// network that drops its packets.
+#[derive(Default)]
+struct Held {
+    on: AtomicBool,
+    sockets: Mutex<Vec<TcpStream>>,
 }
 
 impl Engine {
@@ -111,6 +124,8 @@ impl Engine {
             listener.local_addr().expect("the bound address")
         );
         let handshakes = Handshakes::default();
+        let held = Arc::new(Held::default());
+        let holds = Arc::clone(&held);
         let (accepted, incoming) = mpsc::channel::<io::Result<Accepted>>(16);
         let seen = Arc::clone(&handshakes);
         #[expect(
@@ -119,6 +134,14 @@ impl Engine {
         )]
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
+                if holds.on.load(Ordering::Acquire) {
+                    holds
+                        .sockets
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(socket);
+                    continue;
+                }
                 let (acceptor, accepted, seen) =
                     (acceptor.clone(), accepted.clone(), Arc::clone(&seen));
                 #[expect(
@@ -153,7 +176,34 @@ impl Engine {
             url,
             state: spawn_mock_over(ReceiverStream::new(incoming)),
             handshakes,
+            held,
         }
+    }
+
+    /// From here on the engine takes each new connection and answers
+    /// nothing on it: no handshake. The connections it has serve on.
+    fn hold_new_connections(&self) {
+        self.held.on.store(true, Ordering::Release);
+    }
+
+    /// How many connections the engine holds unanswered.
+    fn held(&self) -> usize {
+        self.held
+            .sockets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// The engine closes the connections it held, and answers the new ones
+    /// again.
+    fn answer_new_connections(&self) {
+        self.held.on.store(false, Ordering::Release);
+        self.held
+            .sockets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// The outcome of the engine's `nth` handshake, awaited within a bound.
@@ -763,6 +813,140 @@ async fn a_router_whose_new_certificate_the_engine_does_not_admit_yet_keeps_its_
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the connection of before the renewal stayed on the list");
+}
+
+/// The router takes a new certificate while the engine's new connections
+/// get no answer: dropped packets, or a full accept queue. The engine still
+/// serves the connection of before. The calls keep to it and wait for no
+/// dial: each returns at once, and one dial under the new certificate hangs
+/// beside them all. Once the engine answers again, the next dial passes,
+/// and the calls move to its connection.
+#[tokio::test]
+async fn a_router_that_renewed_waits_for_no_dial_while_new_connections_hang() {
+    /// The channel's pause between the starts of two dials under the new
+    /// certificate.
+    const REDIAL: Duration = Duration::from_secs(5);
+    /// What a call on a connection that serves takes at the most: far less
+    /// than the dial's timeout ([`DIAL`]).
+    const AT_ONCE: Duration = Duration::from_secs(1);
+
+    let (pair, engine, dial) = router_and_engine().await;
+    let channel = connect_channel_with_tls(&engine.url, DIAL, &dial)
+        .await
+        .expect("a dial that passes");
+    reaches_the_worker(&channel).await.expect("a call");
+    assert_eq!(engine.handshake(0).await.map(drop), Ok(()));
+
+    // The engine admits the router's new certificate, and answers no new
+    // connection. The router's files then hold the new certificate.
+    let renewed = pair.authority.issue(ROUTER);
+    pair.listener_files
+        .put("allow.txt", &lines(&[&pair.dialer.serial, &renewed.serial]));
+    pair.listener_trust.reload();
+    engine.hold_new_connections();
+    pair.dialer_files.put("key.pem", &renewed.key_pem);
+    pair.dialer_files.put("chain.pem", &renewed.chain_pem);
+    assert_eq!(
+        pair.dialer_trust.reload(),
+        Reloaded::Changed {
+            checked: 1,
+            closed: 0
+        }
+    );
+
+    let renewed_at = tokio::time::Instant::now();
+    for call in 0..5 {
+        let started = tokio::time::Instant::now();
+        reaches_the_worker(&channel)
+            .await
+            .unwrap_or_else(|status| panic!("call {call}: {status:?}"));
+        let took = started.elapsed();
+        assert!(took < AT_ONCE, "call {call} waited {took:?} for a dial");
+    }
+    // One dial hangs beside them, and no more.
+    for _ in 0..500 {
+        if engine.held() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(engine.held(), 1, "the dials under the new certificate");
+    assert_eq!(channel.tls_refusal(), None);
+
+    // The engine answers again. The first call after the pause starts a
+    // dial that passes, and is served at once all the same.
+    engine.answer_new_connections();
+    tokio::time::sleep_until(renewed_at + REDIAL + Duration::from_millis(100)).await;
+    let started = tokio::time::Instant::now();
+    reaches_the_worker(&channel)
+        .await
+        .expect("a call once the engine answers again");
+    assert!(started.elapsed() < AT_ONCE);
+    assert_eq!(engine.handshake(1).await.map(drop), Ok(()));
+    assert_eq!(channel.tls_refusal(), None);
+
+    // The calls moved: the connection of before goes, and one is left.
+    for _ in 0..500 {
+        if pair.dialer_trust.live_connections() == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the connection of before the renewal stayed on the list");
+}
+
+/// The router takes a new certificate, and the engine holds a new one of
+/// its own by then, which the router's rules refuse. The connection of
+/// before was opened with the engine's old certificate and passes still,
+/// so the first call is served on it. The dial beside it meets the
+/// certificate the engine shows now, and this side refuses it. From there
+/// no call takes the connection of before, which is to an engine this side
+/// would not dial: each call dials, and reads the refusal.
+#[tokio::test]
+async fn a_router_that_renewed_keeps_to_no_connection_of_an_engine_it_refuses_now() {
+    let (pair, engine, dial) = router_and_engine().await;
+    let channel = connect_channel_with_tls(&engine.url, DIAL, &dial)
+        .await
+        .expect("a dial that passes");
+    reaches_the_worker(&channel).await.expect("a call");
+
+    // The engine's files hold its new certificate, which the router's
+    // allow list does not, and admit the router's new one. The router's
+    // files then hold that.
+    let engines = pair.authority.issue(ENGINE);
+    let renewed = pair.authority.issue(ROUTER);
+    pair.listener_files.put("key.pem", &engines.key_pem);
+    pair.listener_files.put("chain.pem", &engines.chain_pem);
+    pair.listener_files
+        .put("allow.txt", &lines(&[&pair.dialer.serial, &renewed.serial]));
+    pair.listener_trust.reload();
+    pair.dialer_files.put("key.pem", &renewed.key_pem);
+    pair.dialer_files.put("chain.pem", &renewed.chain_pem);
+    assert_eq!(
+        pair.dialer_trust.reload(),
+        Reloaded::Changed {
+            checked: 1,
+            closed: 0
+        }
+    );
+    assert_eq!(channel.tls_refusal(), None);
+
+    reaches_the_worker(&channel)
+        .await
+        .expect("a call on the connection of before");
+    for _ in 0..500 {
+        if channel.tls_refusal().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(channel.tls_refusal(), Some(Refusal::NotAllowed));
+
+    let status = reaches_the_worker(&channel)
+        .await
+        .expect_err("a call kept to the connection of an engine this side refuses");
+    assert_eq!(peer_refusal(&status), Some(Refusal::NotAllowed));
 }
 
 /// The router's first certificate runs out of date after the router took a
