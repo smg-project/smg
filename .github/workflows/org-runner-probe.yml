@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [smg-org-runner-cpu]
+        runner: [smg-org-ci-cpu, smg-org-review]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
