@@ -6212,6 +6212,39 @@ fn cubic_column_runs(out_w: usize) -> impl Iterator<Item = Range<usize>> {
         .map(move |first| first..out_w.min(first + CUBIC_COLUMNS))
 }
 
+/// Binds `$x_run` and `$y_run` to the strided runs of `$x_axis` and
+/// `$y_axis` as [`torch_cubic_path`] reads them for [`torch_cubic_passes`].
+/// The one place they are found: the path test expands it too, not a copy.
+/// A macro, not a function, because as a function (inlined or not) it
+/// compiled the kept passes to more instructions an output row.
+macro_rules! torch_cubic_runs {
+    ($x_axis:expr, $y_axis:expr => $x_run:ident, $y_run:ident) => {
+        // The tests the path makes, cheapest first, so that a resize the path
+        // gives to the nesting stops at the first that refuses it: the fewest
+        // columns and values before either axis is scanned, the shorter axis before the
+        // longer, and each scan stopped where no run it finds could be accepted
+        // ([`StridedTaps::leading`]). A thin output (one column of thousands of
+        // rows, or a ratio that is not whole on its short side) then pays a few
+        // entries, not the long axis.
+        let enough = $x_axis.len() >= CUBIC_KEPT_MIN_COLUMNS
+            && $x_axis.len().saturating_mul($y_axis.len()) >= CUBIC_KEPT_MIN_VALUES;
+        let height_first = $y_axis.len() <= $x_axis.len();
+        let (short, long) = if height_first {
+            ($y_axis, $x_axis)
+        } else {
+            ($x_axis, $y_axis)
+        };
+        let short_run = enough.then(|| StridedTaps::leading(short)).flatten();
+        let long_run =
+            cubic_whole_stride(short, short_run.as_ref()).and_then(|_| StridedTaps::leading(long));
+        let ($x_run, $y_run) = if height_first {
+            (long_run, short_run)
+        } else {
+            (short_run, long_run)
+        };
+    };
+}
+
 /// The output of [`resize_bicubic_torch_f32`] for every channel: the width
 /// dot of each of the four source rows, then the height dot of the four
 /// results, the kernel's own nesting. Where [`torch_cubic_path`] keeps them, a
@@ -6229,30 +6262,9 @@ fn torch_cubic_passes(
     x_axis: &[([usize; 4], [f32; 4])],
     y_axis: &[([usize; 4], [f32; 4])],
 ) -> Array3<f32> {
-    // The tests the path makes, cheapest first, so that a resize the path
-    // gives to the nesting stops at the first that refuses it: the fewest
-    // columns and values before either axis is scanned, the shorter axis before the
-    // longer, and each scan stopped where no run it finds could be accepted
-    // ([`StridedTaps::leading`]). A thin output (one column of thousands of
-    // rows, or a ratio that is not whole on its short side) then pays a few
-    // entries, not the long axis. The nesting stays the one early return
-    // below: reached any other way it compiled to more instructions.
-    let enough = x_axis.len() >= CUBIC_KEPT_MIN_COLUMNS
-        && x_axis.len().saturating_mul(y_axis.len()) >= CUBIC_KEPT_MIN_VALUES;
-    let height_first = y_axis.len() <= x_axis.len();
-    let (short, long) = if height_first {
-        (y_axis, x_axis)
-    } else {
-        (x_axis, y_axis)
-    };
-    let short_run = enough.then(|| StridedTaps::leading(short)).flatten();
-    let long_run =
-        cubic_whole_stride(short, short_run.as_ref()).and_then(|_| StridedTaps::leading(long));
-    let (x_run, y_run) = if height_first {
-        (long_run, short_run)
-    } else {
-        (short_run, long_run)
-    };
+    // The nesting stays the one early return: reached any other way it
+    // compiled to more instructions.
+    torch_cubic_runs!(x_axis, y_axis => x_run, y_run);
     let path = torch_cubic_path(x_axis, y_axis, x_run.as_ref(), y_run.as_ref());
     let (Some(source), CubicPath::Kept { stride }) = (tensor.as_slice(), path) else {
         return torch_cubic_passes_nested(tensor, x_axis, y_axis);
@@ -7080,12 +7092,8 @@ mod tests {
     /// [`torch_cubic_passes`] chooses it for a tensor in standard layout.
     fn cubic_path_of(w: usize, h: usize, out_w: usize, out_h: usize) -> CubicPath {
         let (x_axis, y_axis) = (torch_cubic_axis(w, out_w), torch_cubic_axis(h, out_h));
-        torch_cubic_path(
-            &x_axis,
-            &y_axis,
-            StridedTaps::of(&x_axis).as_ref(),
-            StridedTaps::of(&y_axis).as_ref(),
-        )
+        torch_cubic_runs!(&x_axis, &y_axis => x_run, y_run);
+        torch_cubic_path(&x_axis, &y_axis, x_run.as_ref(), y_run.as_ref())
     }
 
     /// Which path the Phi-3 global view's canvases take (columns x rows of
