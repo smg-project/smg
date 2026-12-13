@@ -14,10 +14,11 @@
 //! to a period late: a worker's count (high for a lease that ended, low on a target a dispatch
 //! moved a lease to) and a stage's record of lease events. With no watch and no thread at work,
 //! whoever locks the turn applies: the hand itself, or the gateways' sweep
-//! ([`MemoryStore::expire`]). The sweep, a stream's end ([`MemoryStore::hand_back`]) and a hand
-//! that finds the ring full also apply at a watched file while its decider waits. So a frame of a
-//! lease on file waits one period at most, except behind a thread that left its work by an unwind
-//! or rested on its watch: what it left waits for the file's next apply.
+//! ([`MemoryStore::expire`]). The sweep, a stream's end ([`MemoryStore::hand_back`]), a hand
+//! that finds the ring full and a reconnect's wait for its reports
+//! ([`MemoryStore::applied_through`]) also apply at a watched file while its decider waits. So a
+//! frame of a lease on file waits one period at most, except behind a thread that left its work by
+//! an unwind or rested on its watch: what it left waits for the file's next apply.
 //!
 //! A decision reads its own file after everything handed to it; what another file books lags by
 //! that file's next apply. A decision under a stage that may refuse on a count or on its record of
@@ -835,30 +836,28 @@ impl MemoryStore {
         self.files.restores.try_read()
     }
 
-    /// For each file, the count of applied frames at which every frame in its ring now is applied.
-    /// The ring's length is read before the count taken, so a frame taken between the reads is
-    /// counted.
-    #[cfg(feature = "controller")]
-    pub(crate) fn handed_marks(&self) -> Vec<u64> {
-        self.files
-            .iter()
-            .map(|file| {
-                let waiting = file.shown.hands.waiting();
-                file.progress.taken.load(SeqCst) + waiting
-            })
-            .collect()
-    }
-
-    /// Whether every file applied the frames up to its mark ([`Self::handed_marks`]). A file
-    /// behind its mark with no thread at work there is applied here; one with a thread at work
+    /// Whether every file applied the frames its ring held when its mark was read. A file's mark is
+    /// `applied` plus the ring's length, read only when no frame is between its pop and its apply
+    /// (`taken` equals `applied` on both sides of the length): otherwise it is read on the next
+    /// call. A file behind with no thread at work there is applied here; one with a thread at work
     /// is left to it.
     #[cfg(feature = "controller")]
-    pub(crate) fn applied_through(&self, marks: &[u64]) -> bool {
+    pub(crate) fn applied_through(&self, marks: &mut Vec<Option<u64>>) -> bool {
+        marks.resize(self.files.len(), None);
         let mut through = true;
-        for (at, (file, &mark)) in self.files.iter().zip(marks).enumerate() {
-            if file.progress.applied.load(SeqCst) < mark {
+        for (at, (file, mark)) in self.files.iter().zip(marks.iter_mut()).enumerate() {
+            let progress = &file.progress;
+            if mark.is_none() {
+                let applied = progress.applied.load(SeqCst);
+                let waiting = file.shown.hands.waiting();
+                if progress.taken.load(SeqCst) == applied {
+                    *mark = Some(applied + waiting);
+                }
+            }
+            let behind = |mark: Option<u64>| mark.is_none_or(|m| progress.applied.load(SeqCst) < m);
+            if behind(*mark) {
                 self.settle(at);
-                through &= file.progress.applied.load(SeqCst) >= mark;
+                through &= !behind(*mark);
             }
         }
         through

@@ -408,9 +408,9 @@ impl SessionPlace {
     /// gateway, do not extend the wait.
     pub(super) async fn wait_for_reports(&self, term: u64) -> Result<(), Refused> {
         let store = &self.gateways.store;
-        let marks = self.restore_step(term, || store.handed_marks()).await?;
+        let mut marks = Vec::new();
         while !self
-            .restore_step(term, || store.applied_through(&marks))
+            .restore_step(term, || store.applied_through(&mut marks))
             .await?
         {
             tokio::time::sleep(REPORTS_POLL).await;
