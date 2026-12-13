@@ -1,13 +1,30 @@
 shows: Under a tenant-fair queue a tenant's second held request waits behind another tenant's first, though it was sent before it.
 
 gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
   args: [--trust-tenant-header]
 
 workers:
+  # One decode pass every 250 ms: a request of 24 output tokens runs 6 seconds.
   - name: a
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
 script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
   - send:
       as: ahead
       open: true
@@ -96,7 +113,7 @@ script:
       metric:
         name: smg_router_request_body_path_total
         labels: { path: streamed }
-        is: 4
+        is: 5
   - until:
       metric:
         name: smg_policy_admission_held
@@ -104,7 +121,6 @@ script:
         is: 0
 
 expect:
-  - metric:
-      name: smg_policy_admission_requests_total
-      labels: { admission: gate, band: "0", result: passed }
-      is: 1
+  - answers:
+      of: prime
+      status: 200

@@ -21,10 +21,7 @@ use std::{
 
 use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
-use smg_worker::{
-    identity::basic::Worker,
-    load::state::{LoadReceiver, LoadSnapshot},
-};
+use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
 use tokio::time::{self, MissedTickBehavior};
 
 use super::{
@@ -86,7 +83,11 @@ impl Loads {
         (feed.0 != taken).then(|| feed.clone())
     }
 
-    /// The engine's snapshot changes only after `tell` returns.
+    /// Keeps the newest snapshot of `feed` at hand, behind `tell`, which
+    /// is handed it first: a decision reads no report of it in the
+    /// engine's snapshot until `tell` has ended. A list first asked
+    /// between the telling and the keep reads the newer reports from the
+    /// admission's latest publication.
     fn keep(&self, feed: Option<&mut LoadReceiver>, tell: impl FnOnce(&Arc<LoadSnapshot>)) {
         if let Some(feed) = feed {
             let newest = Arc::clone(&feed.borrow_and_update());
@@ -330,30 +331,6 @@ impl InProcess {
             }
         };
         self.loads.keep(feed, tell);
-    }
-
-    /// Checks each healthy worker and its indexed models for data missing
-    /// from the report an enforced limit reads. A controller has its own feed.
-    pub fn missing_load_reports<'w>(
-        &self,
-        healthy: impl IntoIterator<Item = (&'w Arc<dyn Worker>, Vec<String>)>,
-        missing: impl FnMut(&dyn Worker, Vec<String>),
-    ) {
-        if self.asks.load(Ordering::Acquire) {
-            return;
-        }
-        let document = self.document.load();
-        let spec = &document.spec;
-        let snapshot = self.loads.newest();
-        let now = self.clock.micros(time::Instant::now().into_std());
-        spec.engine().missing_load_reports(
-            spec.lists(),
-            snapshot.as_deref(),
-            &self.clock,
-            now,
-            healthy,
-            missing,
-        );
     }
 
     /// Whether the document in force has a use for a load snapshot: it
