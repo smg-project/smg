@@ -39,8 +39,8 @@ use crate::v1::V1Encoder;
 use crate::{
     byte_fallback::{byte_token, PieceTable},
     byte_level::{
-        cut_start, decoder_kind, push_token_bytes, ByteLevelIncremental, ByteLevelTable, TextIndex,
-        UnknownId,
+        cut_start, decoder_kind, id_table_limit, push_token_bytes, ByteLevelIncremental,
+        ByteLevelTable, TextIndex, UnknownId,
     },
     chat_template::{
         load_chat_template_from_file, ChatTemplateContentFormat, ChatTemplateParams,
@@ -243,25 +243,33 @@ const LOST_RUN_BYTES: usize = 4;
 
 /// The byte each `<0xHH>` token of a ByteFallback vocabulary stands for,
 /// indexed by id: the streaming step reads it per token, so it is a table
-/// rather than a vocabulary lookup and a parse. Empty for other vocabularies.
+/// rather than a vocabulary lookup and a parse. Empty for other vocabularies,
+/// and empty for one with a byte token on an id at or past
+/// [`id_table_limit`] of its `tokens` (the model's and the added ones): no
+/// table indexed by id is sized by such an id, and the streams then read the
+/// vocabulary as one with no byte token, by the `tokenizers` decode of the
+/// window.
 /// Found by asking the pipeline for every spelling the `ByteFallback`
 /// decoder reads (`<0x`, two characters it parses as a byte, `>`) rather
 /// than by walking the vocabulary: the loader keeps no copy of it, and the
 /// table reaches the last byte token's id wherever the file put it (past a
-/// gap in the ids, or among the added tokens past the model's size). Every
-/// added token's entry is then set from its decode spelling
-/// (`simple_id_to_token`), which is what every decode reads: the probe asks
-/// by content, and the spelling can differ from the content (a normalized
-/// token's normalized text, kept too for a token the load re-adds as not
-/// normalized), so that a normalizer can make a byte token of a text,
-/// ordinary text of a byte token, or another byte of one.
+/// gap in the ids, or among the added tokens past the model's size). Where
+/// every token reaches `ByteFallback` as its decode spelling
+/// ([`spelling_reaches_byte_fallback`]), every added token's entry is then
+/// set from that spelling (`simple_id_to_token`), which is what the decode
+/// reads: the probe asks by content, and the spelling can differ from the
+/// content (a normalized token's normalized text, kept too for a token the
+/// load re-adds as not normalized). On any other chain the table is the
+/// probe by content alone.
 fn byte_fallback_values<M: Model>(
     tokenizer: &TokenizerOf<M>,
     has_byte_fallback: bool,
+    tokens: usize,
 ) -> Vec<Option<u8>> {
     if !has_byte_fallback {
         return Vec::new();
     }
+    let limit = id_table_limit(tokens);
     // The characters `from_str_radix` reads in a byte's two places: a hex
     // digit of either case, and a leading sign.
     const PLACES: &[u8] = b"0123456789abcdefABCDEF+";
@@ -279,10 +287,19 @@ fn byte_fallback_values<M: Model>(
                 continue;
             };
             if values.len() <= index {
+                if index >= limit {
+                    return Vec::new();
+                }
                 values.resize(index + 1, None);
             }
             values[index] = Some(byte);
         }
+    }
+    if !tokenizer
+        .get_decoder()
+        .is_some_and(spelling_reaches_byte_fallback)
+    {
+        return values;
     }
     let added = tokenizer.get_added_vocabulary();
     for &id in added.get_added_tokens_decoder().keys() {
@@ -296,11 +313,40 @@ fn byte_fallback_values<M: Model>(
             if byte.is_none() {
                 continue;
             }
+            if index >= limit {
+                return Vec::new();
+            }
             values.resize(index + 1, None);
         }
         values[index] = byte;
     }
     values
+}
+
+/// Whether every token reaches the decoder's `ByteFallback` as its decode
+/// spelling: the decoder is `ByteFallback`, or a sequence whose first
+/// `ByteFallback` stands at its top level behind nothing but the marker
+/// `Replace` (U+2581 to a space), the one stage the piece table also takes
+/// ahead of it. That `Replace` leaves a byte spelling as it is and makes
+/// none: a `<0xHH>` spelling holds neither U+2581 nor a space, and a
+/// spelling it changes holds a space after it. Any other stage ahead of
+/// `ByteFallback` can make or unmake a byte spelling.
+fn spelling_reaches_byte_fallback(decoder: &DecoderWrapper) -> bool {
+    let DecoderWrapper::Sequence(sequence) = decoder else {
+        return matches!(decoder, DecoderWrapper::ByteFallback(_));
+    };
+    let marker = serde_json::json!(
+        {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "}
+    );
+    for decoder in sequence.get_decoders() {
+        match decoder {
+            DecoderWrapper::ByteFallback(_) => return true,
+            DecoderWrapper::Replace(_)
+                if serde_json::to_value(decoder).is_ok_and(|value| value == marker) => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Whether the file marks a byte token special: an id of `values` (see
@@ -1547,7 +1593,15 @@ impl HuggingFaceTokenizer {
             unbuilt = None;
         }
         let has_byte_fallback = tokenizer.get_decoder().is_some_and(has_byte_fallback);
-        let byte_fallback_values = byte_fallback_values(&tokenizer, has_byte_fallback);
+        let model_tokens = listing.as_deref().map_or_else(
+            || tokenizer.get_model().get_vocab_size(),
+            |listing| listing.len() as usize,
+        );
+        let byte_fallback_values = byte_fallback_values(
+            &tokenizer,
+            has_byte_fallback,
+            model_tokens + tokenizer.get_added_vocabulary().len(),
+        );
         let byte_token_marked_special = marks_byte_token_special(&tokenizer, &byte_fallback_values);
         // The bound rides on the file's model into the built tokenizer: no
         // copy of the model (see `word_cache`).
@@ -1808,6 +1862,12 @@ impl HuggingFaceTokenizer {
         self.token_texts.as_ref()
     }
 
+    /// The byte table (see [`byte_fallback_values`]), for tests.
+    #[cfg(test)]
+    pub(crate) fn byte_table(&self) -> &[Option<u8>] {
+        &self.byte_fallback_values
+    }
+
     /// The byte a ByteFallback byte token (`<0xHH>`) stands for.
     fn byte_fallback_value(&self, token_id: TokenIdType) -> Option<u8> {
         usize::try_from(token_id)
@@ -1887,6 +1947,8 @@ impl HuggingFaceTokenizer {
     /// spelling. Never the file's raw flag: a normalized special token whose
     /// normalized spelling is ordinary text, or an ordinary byte token, is
     /// kept by the decode.
+    /// On every chain, one with a stage ahead of `ByteFallback` too: a
+    /// special token is dropped before the decoder chain runs.
     fn spelled_special(&self, id: TokenIdType) -> bool {
         if let Some(table) = &self.pieces {
             return table.is_special(id);
@@ -2187,7 +2249,11 @@ impl HuggingFaceTokenizer {
         encoders.seed_native(tokenizer.get_model(), None);
         let special_tokens = Self::extract_special_tokens(&tokenizer, &ConfigTokens::default());
         let has_byte_fallback = tokenizer.get_decoder().is_some_and(has_byte_fallback);
-        let byte_fallback_values = byte_fallback_values(&tokenizer, has_byte_fallback);
+        let byte_fallback_values = byte_fallback_values(
+            &tokenizer,
+            has_byte_fallback,
+            tokenizer.get_vocab_size(false) + tokenizer.get_added_vocabulary().len(),
+        );
         let byte_token_marked_special = marks_byte_token_special(&tokenizer, &byte_fallback_values);
         let byte_level = ByteLevelTable::build(&tokenizer);
         let pieces = PieceTable::build(&tokenizer);
