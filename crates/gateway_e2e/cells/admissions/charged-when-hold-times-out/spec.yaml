@@ -1,6 +1,5 @@
-# One budget of 3 requests a minute for the whole admission, enforced: one
-# more every 20 seconds. One worker may carry one request. One queue holds
-# the bands under 0 alone, and a request held there waits one second at most.
+# The admission regains one request every 30 seconds.
+# Only bands below 0 can wait, for at most one second.
 apiVersion: smg.policy/v1
 view:
   max_report_age_ms: 5000
@@ -11,7 +10,7 @@ admissions:
   gate:
     rate_limits:
       - by: admission
-        requests_per_minute: 3
+        requests_per_minute: 2
         mode: enforce
     load_limits:
       single:
