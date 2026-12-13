@@ -4805,8 +4805,9 @@ impl NativeEncoder {
     /// [`Self::tokenize_piece`] for the piece `text[piece]` of a unit: the
     /// key is read from the text around the piece (`ShortPieceKey::at`), and
     /// the piece is cut out of the text only off the hot path. The chain,
-    /// cased and sentencepiece walks and the out-of-line paths call it; the
-    /// uncased single-stage walks call [`Self::tokenize_piece_at_folded`].
+    /// cased and sentencepiece walks and the out-of-line paths call it;
+    /// [`Self::encode_single_stage`] and the uncased block walk call
+    /// [`Self::tokenize_piece_at_folded`].
     #[inline(always)]
     fn tokenize_piece_at(
         &self,
@@ -4829,9 +4830,8 @@ impl NativeEncoder {
     }
 
     /// The piece by [`Self::tokenize_piece_at_folded`] for the uncased
-    /// single-stage walks and by [`Self::tokenize_piece_at`] for the cased
-    /// ones, whose block scan ran more instructions a block with the folded
-    /// forms compiled in.
+    /// block walk and by [`Self::tokenize_piece_at`] for the cased one,
+    /// whose loop keeps the code it had.
     #[inline(always)]
     fn tokenize_piece_at_by<const CASED: bool>(
         &self,
@@ -4851,11 +4851,15 @@ impl NativeEncoder {
 
     /// [`Self::tokenize_piece_at`] by the folded key read and probe
     /// ([`ShortPieceKey::at_folded`], [`ShortPieceTable::lookup_folded`]):
-    /// one range test and the count shifted out of the stored key. Only the
-    /// uncased single-stage walks call it ([`Self::tokenize_piece_at_by`],
-    /// [`Self::encode_single_stage`]); the chain, cased and sentencepiece
-    /// walks keep [`Self::tokenize_piece_at`], since the folded form
-    /// compiled into their loops changes how those loops are laid out.
+    /// one range test, and the count shifted out of the stored key in place
+    /// of a mask. [`Self::encode_single_stage`] and the uncased block walk
+    /// ([`Self::tokenize_piece_at_by`]) call it, and the uncased walk that
+    /// asks ahead reads its keys by [`ShortPieceKey::at_folded`]; the chain,
+    /// cased and sentencepiece walks keep [`Self::tokenize_piece_at`], whose
+    /// forms their loops were laid out around. It and
+    /// [`Self::tokenize_piece_at`] are two bodies, not one generic over the
+    /// forms: written as one, the uncased block walk ran more instructions
+    /// a token on short warm texts (counted).
     #[inline(always)]
     fn tokenize_piece_at_folded(
         &self,

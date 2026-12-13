@@ -165,11 +165,12 @@ impl ShortPieceKey {
         }
     }
 
-    /// [`Self::at`] with its range tested once ([`Self::len_between`]),
-    /// for the uncased single-stage walks; the other walks keep [`Self::at`]
-    /// (see `NativeEncoder::tokenize_piece_at_folded`). Near the end of the
-    /// text a piece of up to three bytes is read by its bytes, which keeps
-    /// that read free of a loop behind the one range test.
+    /// [`Self::at`] with its range tested once ([`Self::len_between`]).
+    /// `encode_single_stage` and the uncased block walks read their keys by
+    /// it, the other walks by [`Self::at`] (see
+    /// `NativeEncoder::tokenize_piece_at_folded`). Near the end of the text
+    /// a piece of up to three bytes is read by its bytes, which keeps that
+    /// read free of a loop behind the one range test.
     #[inline(always)]
     pub(super) fn at_folded(text: &[u8], start: usize, end: usize) -> Option<Self> {
         #[cfg(test)]
@@ -562,8 +563,11 @@ impl ShortPieceTable {
         }
     }
 
-    /// [`Self::probe`] comparing keys by [`Entry::holds`], for the
-    /// uncased single-stage walks (see [`ShortPieceKey::at_folded`]).
+    /// [`Self::probe`] comparing keys by [`Entry::holds`], for the walks
+    /// that read keys by [`ShortPieceKey::at_folded`]. A walk of its own
+    /// beside [`Self::probe`], as [`Self::lookup_hashed`] is: one walk with
+    /// the compare as a parameter cost the uncased block walk instructions
+    /// on short warm texts (counted).
     #[inline(always)]
     pub(super) fn probe_folded(&self, key: ShortPieceKey) -> Result<&Entry, Vacancy> {
         #[cfg(test)]
