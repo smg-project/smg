@@ -12,7 +12,7 @@ use crate::{
 };
 
 #[test]
-fn profile_rows_escape_names_keep_stage_order_and_omit_host_parameters() {
+fn profile_rows_escape_names_keep_stage_order_and_show_only_built_in_parameters() {
     let spec: PolicySpec = serde_json::from_str(
         r#"{
             "apiVersion": "smg.policy/v1",
@@ -35,8 +35,43 @@ fn profile_rows_escape_names_keep_stage_order_and_omit_host_parameters() {
         r#"Grand Central: the policy spec (inline) passes this gateway's checks
 Grand Central: stages named by each profile
 - "plain": filter=[] score=[] pick="local\"pick"
-- "team\none": filter=["healthy", "local-filter"] score=["price", "least-load", "price"] pick={"best":{"sample":4}}
+- "team\none": filter=["healthy", "local-filter"] score=["price", {"least-load":{"weight":2.0}}, "price"] pick={"best":{"sample":4}}
 "#
+    );
+}
+
+/// A `kv-pressure` spread below 1 keeps `prefix-affinity` off a sampled pool.
+#[test]
+fn a_row_shows_the_kv_pressure_spread_that_decides_whether_best_can_sample() {
+    let row_for = |spread: &str| {
+        let spec: PolicySpec = serde_json::from_str(&format!(
+            r#"{{
+                "apiVersion": "smg.policy/v1",
+                "profiles": {{
+                    "cache": {{
+                        "score": ["prefix-affinity", {{"kv-pressure": {{"spread": {spread}}}}}],
+                        "pick": {{"best": {{"sample": 4}}}}
+                    }}
+                }}
+            }}"#
+        ))
+        .expect("a prefix-affinity document");
+        let mut output = Vec::new();
+        write_policy_check(&mut output, "(inline)", &spec).expect("a report");
+        let report = String::from_utf8(output).expect("a UTF-8 report");
+        report
+            .lines()
+            .last()
+            .map(str::to_owned)
+            .expect("a profile row")
+    };
+    assert_eq!(
+        row_for("1"),
+        r#"- "cache": filter=[] score=["prefix-affinity", {"kv-pressure":{"weight":1.0,"spread":1.0}}] pick={"best":{"sample":4}}"#
+    );
+    assert_eq!(
+        row_for("0.5"),
+        r#"- "cache": filter=[] score=["prefix-affinity", {"kv-pressure":{"weight":1.0,"spread":0.5}}] pick={"best":{"sample":4}}"#
     );
 }
 
