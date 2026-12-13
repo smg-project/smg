@@ -26,7 +26,10 @@ use super::{
 use crate::{
     app_context::testing::create_test_app_context,
     config::{types::PolicyConfig, RouterConfig},
-    observability::cache_trace,
+    observability::{
+        cache_trace,
+        logging::test_support::{test_subscriber, RefusalLineCounter},
+    },
     routers::{
         common::{
             overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
@@ -257,6 +260,10 @@ async fn a_streamed_chat_the_spec_sheds_is_answered_without_a_second_decision() 
     let unavailable = (StatusCode::SERVICE_UNAVAILABLE, NO_AVAILABLE_WORKERS_CODE);
     assert_eq!(told(&answer), unavailable);
     assert_eq!(answer.headers()[RETRY_AFTER], "1");
+    assert_eq!(
+        rows_of(&rows, "smg_router_request_body_path_total{"),
+        [r#"smg_router_request_body_path_total{path="buffered",reason="no_available_worker"} 1"#]
+    );
     assert!(rows_of(&rows, "smg_worker_overload_shed_total{").is_empty());
     assert_eq!(at_workers(&taken), 0);
     let buffered = buffered_chat(&router, streamed_chat()).await;
@@ -264,7 +271,9 @@ async fn a_streamed_chat_the_spec_sheds_is_answered_without_a_second_decision() 
 }
 
 /// A shed of `m`'s binding is not the answer to a chat that names a model
-/// nobody serves: that chat is answered 404, as on the buffered route.
+/// nobody serves: that chat is answered 404, as on the buffered route. The
+/// streamed route placed it once already, so it is not placed again, and the
+/// shed it carried is neither counted nor written.
 #[tokio::test]
 async fn a_streamed_chat_of_another_model_is_not_answered_by_the_shed_of_the_served_one() {
     let document = RouterConfig::builder()
@@ -275,17 +284,37 @@ async fn a_streamed_chat_of_another_model_is_not_answered_by_the_shed_of_the_ser
         .expect("the round-robin spec with overload shedding");
     let (router, taken) = overloaded_fleet(false, &document).await;
     let router = Arc::new(router);
+    let refusal_lines = Arc::new(AtomicUsize::new(0));
+    let _subscriber = test_subscriber(RefusalLineCounter {
+        errors: Arc::new(AtomicUsize::new(0)),
+        refusal_lines: Arc::clone(&refusal_lines),
+    });
     let mut chat = asking("hello", false);
     chat.model = "unserved".to_owned();
     let mut request = streamed(&chat);
     let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     request.extensions_mut().insert(caller);
-    let answer = layered(&router)
-        .oneshot(request)
-        .await
-        .expect("the chat route");
+    let send = cache_trace::scope(true, async {
+        let answer = layered(&router)
+            .oneshot(request)
+            .await
+            .expect("the chat route");
+        (answer, cache_trace::captured_selections())
+    });
+    let ((answer, decisions), rows) = with_rows("smg_", send).await;
     assert_eq!(answer.status(), StatusCode::NOT_FOUND);
     assert_eq!(extract_error_code_from_response(&answer), "model_not_found");
+    let sheds = engine_rows(&router, "smg_policy_sheds_total{");
+    assert_eq!((decisions.len(), sheds), (1, 1), "placed once");
+    assert_eq!(
+        refusal_lines.load(Ordering::Relaxed),
+        1,
+        "only the 404 is written"
+    );
+    assert_eq!(
+        rows_of(&rows, "smg_router_request_body_path_total{"),
+        [r#"smg_router_request_body_path_total{path="buffered",reason="no_available_worker"} 1"#]
+    );
     assert_eq!(at_workers(&taken), 0);
 }
 
