@@ -65,7 +65,7 @@ impl Driven {
                 leader.term,
                 &standby_identity(),
                 inbound,
-                |_, _| None,
+                |_| None,
             )
             .await
             .expect("the stream opens");

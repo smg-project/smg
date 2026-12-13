@@ -59,6 +59,11 @@ fn config(args: &[&str]) -> Result<Config, ConfigError> {
 fn replica_settings_compare_effective_poll_and_overload_flags() {
     let flags = |args: &[&str]| config(args).expect("valid flags").replica_flags();
     let stock = flags(&[]);
+    let wasm = format!("[{},", cfg!(feature = "wasm"));
+    assert!(
+        String::from_utf8_lossy(&stock).starts_with(&wasm),
+        "the build's wasm host"
+    );
     for pair in [
         ["--load-monitor-interval-ms", "500"],
         ["--worker-overload-waiting-requests", "4"],
@@ -154,6 +159,49 @@ fn replica_settings_compare_slurm_jobs_by_name() {
     let jobs = flags("one", "two");
     assert_eq!(jobs, flags("two", "one"));
     assert_ne!(jobs, flags("one", "three"));
+}
+
+#[cfg(feature = "discovery")]
+#[test]
+fn replica_settings_compare_discovery_values_as_the_providers_read_them() {
+    let pods = |source| {
+        let args = [
+            "--service-discovery",
+            "--selector",
+            "app=chat",
+            "--model-id-from",
+            source,
+        ];
+        config(&args).expect("Kubernetes discovery").replica_flags()
+    };
+    assert_eq!(pods("namespace"), pods("NAMESPACE"));
+    assert_ne!(pods("namespace"), pods("label:model"));
+
+    let account = |account| {
+        let args = [
+            "--discovery-provider",
+            "slurm",
+            "--slurm-port",
+            "8000",
+            "--slurm-job-name",
+            "one",
+            "--slurm-account",
+            account,
+        ];
+        config(&args).expect("Slurm discovery").replica_flags()
+    };
+    assert_eq!(account("ML-Team"), account("ml-team"));
+    assert_ne!(account("ml-team"), account("other"));
+
+    let file = |path: &str| {
+        let args = ["--discovery-provider", "file", "--discovery-file", path];
+        config(&args).expect("file discovery").replica_flags()
+    };
+    let absolute = std::env::current_dir()
+        .expect("a working directory")
+        .join("workers.json");
+    let absolute = absolute.to_str().expect("a UTF-8 path");
+    assert_eq!(file("workers.json"), file(absolute));
 }
 
 #[cfg(feature = "discovery")]

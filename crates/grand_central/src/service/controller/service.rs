@@ -102,7 +102,7 @@ use crate::{
             self,
             grand_central_server::{GrandCentral, GrandCentralServer},
         },
-        protocol::settings_digest,
+        protocol::{settings_digest, spec_once_applied},
         replication::{Log, NotLeading},
     },
     stages::registry::StageRegistry,
@@ -442,6 +442,7 @@ impl Shared {
 
     pub(super) fn compare_gateway(&self, hello: &proto::Hello) -> (u64, Option<Mismatch>) {
         let (generation, spec) = self.generations.standing();
+        let spec = spec_once_applied(hello.generation, spec);
         let digest = settings_digest(spec, &self.objects.breaker_settings(), &[]);
         let mismatch = self.mismatches.compare(
             "gateway",
@@ -452,17 +453,22 @@ impl Shared {
         (generation, mismatch)
     }
 
-    pub(super) fn replica_digest(&self) -> Vec<u8> {
+    /// The digest of a standby that has applied its leader's log up to `applied_seq`.
+    pub(super) fn replica_digest(&self, applied_seq: u64) -> Vec<u8> {
         settings_digest(
-            self.generations.applied_or_file_digest(),
+            spec_once_applied(applied_seq, self.generations.applied_or_file_digest()),
             &self.objects.breaker_settings(),
             &self.replica_flags,
         )
     }
 
-    fn compare_replica(&self, standby: &str, digest: &[u8]) -> Option<Mismatch> {
-        self.mismatches
-            .compare("replica", standby, digest, &self.replica_digest())
+    pub(super) fn compare_replica(&self, hello: &proto::ReplicaHello) -> Option<Mismatch> {
+        self.mismatches.compare(
+            "replica",
+            &hello.replica_id,
+            &hello.settings_digest,
+            &self.replica_digest(hello.last_applied_seq),
+        )
     }
 
     /// Starts the election thread over `elector` for this state: the term
@@ -1961,7 +1967,7 @@ impl GrandCentral for Service {
                 term,
                 &standby,
                 request.into_inner(),
-                |name, digest| self.shared.compare_replica(name, digest),
+                |hello| self.shared.compare_replica(hello),
             )
             .await
             .map(Response::new)

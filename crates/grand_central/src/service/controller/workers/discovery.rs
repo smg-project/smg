@@ -23,7 +23,7 @@ use std::{
 };
 
 use smg_service_discovery::{
-    start_service_discovery, DiscoveryConfig, Roles, RuntimeDiscoveryConfig,
+    start_service_discovery, DiscoveryConfig, ModelIdSource, Roles, RuntimeDiscoveryConfig,
     DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
 };
 use smg_worker::{health::overload::OverloadThresholds, jobs::WorkerJobs, worker::HttpPoolConfig};
@@ -110,14 +110,28 @@ impl DiscoverySettings {
                 json!(["consul", consul.catalog_settings()])
             }
             (DiscoveryConfig::File(file), _) => {
+                // The provider opens a relative path from the working directory.
+                let path = std::path::absolute(&file.path).unwrap_or_else(|_| file.path.clone());
                 json!([
                     "file",
-                    file.path.as_os_str().as_encoded_bytes(),
+                    path.as_os_str().as_encoded_bytes(),
                     file.check_interval_secs
                 ])
             }
+            (DiscoveryConfig::Kubernetes(pods), _) => {
+                let mut pods = pods.clone();
+                // `namespace` and `NAMESPACE` name one source.
+                pods.model_id_source = pods
+                    .model_id_source
+                    .as_deref()
+                    .and_then(|source| ModelIdSource::parse(source).ok())
+                    .map(|source| format!("{source:?}"));
+                json!(DiscoveryConfig::Kubernetes(pods))
+            }
             (DiscoveryConfig::Slurm(jobs), _) => {
                 let mut jobs = jobs.clone();
+                // Slurm matches accounts in any case.
+                jobs.account = jobs.account.map(|account| account.to_ascii_lowercase());
                 for names in [
                     &mut jobs.job_names,
                     &mut jobs.encode_job_names,

@@ -400,7 +400,7 @@ async fn session(
         Ok(first) => first,
         Err(ended) => return ended,
     };
-    let hello = match first.frame {
+    let mut hello = match first.frame {
         Some(Frame::Hello(hello)) => hello,
         other => {
             let came = other.as_ref().map_or("a frame of no kind", kind);
@@ -533,6 +533,8 @@ async fn session(
     // not: a client that reads no frame would keep each one in its stream's window.
     let mut counting = hello.reads_counts;
     let (generation, _mismatch) = shared.compare_gateway(&hello);
+    // The hello stands for the whole session; its digest is not read again.
+    hello.settings_digest = Vec::new();
     let welcome = proto::Welcome {
         protocol,
         generation,

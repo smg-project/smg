@@ -882,11 +882,20 @@ async fn a_gateway_settings_mismatch_warns_once_and_leaves_with_its_session() {
     let matching = settings_digest(spec, &breaker, &[]);
     assert_ne!(generation, 0);
     assert_ne!(before, matching);
-    for (digest, count) in [(Vec::new(), 0), (matching, 0), (before, 1)] {
+    // A gateway that accepted no push yet states no spec, and the push behind the Welcome
+    // settles it; a digest that is not 32 bytes long is skipped.
+    for (accepted, digest, count) in [
+        (generation, Vec::new(), 0),
+        (generation, matching, 0),
+        (0, before.clone(), 0),
+        (generation, before[..31].to_vec(), 0),
+        (generation, before, 1),
+    ] {
         let mut frame = hello(GATEWAY);
         let Some(Frame::Hello(said)) = frame.frame.as_mut() else {
             panic!("the first frame is a Hello");
         };
+        said.generation = accepted;
         said.settings_digest = digest;
         let mut stream = Driven::over(&bed.shared);
         stream.hand(&frame);
@@ -908,6 +917,21 @@ async fn a_gateway_settings_mismatch_warns_once_and_leaves_with_its_session() {
         .collect();
     assert_eq!(warnings.len(), 1, "{text}");
     assert!(warnings[0].contains(GATEWAY) && warnings[0].contains("WARN"));
+}
+
+#[tokio::test]
+async fn a_standby_that_applied_nothing_is_compared_without_the_spec() {
+    let bed = bed(PATIENT).await;
+    applied(&bed, &spec(false));
+    let fresh = bed.shared.replica_digest(0);
+    let hello = |seq| proto::ReplicaHello {
+        replica_id: "standby-0".to_owned(),
+        last_applied_seq: seq,
+        settings_digest: fresh.clone(),
+        ..proto::ReplicaHello::default()
+    };
+    assert!(bed.shared.compare_replica(&hello(0)).is_none());
+    assert!(bed.shared.compare_replica(&hello(3)).is_some());
 }
 
 /// How many times a case of a late poll runs its sessions. A wait that

@@ -61,7 +61,7 @@ use crate::{
         },
         protocol::{
             frame_ranges::{MAX_FRAME, VETOES_MAX},
-            settings_digest,
+            settings_digest, spec_once_applied,
         },
     },
     tracking::lease::LeaseId,
@@ -527,7 +527,8 @@ impl Shared {
         let mut first = hello(gateway_id, floor, generation, vetoes);
         if let Some(gateway_frame::Frame::Hello(said)) = &mut first.frame {
             if let Some(source) = running {
-                said.settings_digest = settings_digest(source.spec_digest(), &self.breaker, &[]);
+                let spec = spec_once_applied(generation, source.digest());
+                said.settings_digest = settings_digest(spec, &self.breaker, &[]);
             }
             said.lease_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
             said.pin_count = u32::try_from(pins.len()).unwrap_or(u32::MAX);

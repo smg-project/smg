@@ -220,6 +220,36 @@ async fn a_refused_push_is_answered_in_the_passs_own_words_and_the_document_stan
     assert_eq!(counted(&engine), (1, 1, 3), "the host asked no apply");
 }
 
+#[tokio::test]
+async fn a_hello_after_a_refused_push_states_the_digest_of_the_document_that_stands() {
+    use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+
+    use crate::service::protocol::settings_digest;
+
+    let engine = InProcess::new(validated(LEAST_LOAD, 1));
+    let catalog = stock();
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    let mut reading = pin!(apply_pushes(&link, &engine, &catalog, &[], |_, spec| {
+        engine.apply(spec)
+    }));
+    push(&peer, 7, RANDOM.as_bytes(), "yaml");
+    assert_eq!(answered(&mut peer, &mut reading).await, taken(7));
+    push(&peer, 8, NO_SUCH_PICKER.as_bytes(), "yaml");
+    assert!(!answered(&mut peer, &mut reading).await.accepted);
+
+    drop(peer.redial(1));
+    let hello = timeout(WAIT, peer.reports.next()).await.expect("a hello");
+    let Some(gateway_frame::Frame::Hello(hello)) = hello.and_then(|said| said.frame) else {
+        panic!("the first frame is a Hello");
+    };
+    let breaker = CircuitBreakerConfig::default();
+    let standing = settings_digest(digest_of(RANDOM), &breaker, &[]);
+    assert_eq!(hello.generation, 7);
+    assert_eq!(hello.settings_digest, standing);
+}
+
 /// A host's judge on the catalog a push is validated over
 /// ([`StageRegistry::judged_by`](crate::stages::StageRegistry::judged_by))
 /// is asked ahead of the validator. A pushed document the judge refuses

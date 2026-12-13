@@ -768,7 +768,7 @@ async fn the_hello_settings_follow_the_readers_engine_after_a_spec_ack() {
 }
 
 #[tokio::test]
-async fn the_first_hello_compares_the_gateways_spec_and_breaker() {
+async fn the_first_hello_compares_the_gateways_breaker_and_not_its_start_spec() {
     let file = reads_pushes::spec_file(RANDOM);
     let controller = Serving::running(Some(file.path())).await;
     let stock = CircuitBreakerConfig::default();
@@ -776,7 +776,7 @@ async fn the_first_hello_compares_the_gateways_spec_and_breaker() {
     changed.failure_threshold += 1;
     for (document, breaker, warnings) in [
         (RANDOM, stock.clone(), 0),
-        (LEAST_LOAD, stock, 1),
+        (LEAST_LOAD, stock, 0),
         (RANDOM, changed, 1),
     ] {
         let logs = CapturedLogs::start();

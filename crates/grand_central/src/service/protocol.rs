@@ -50,6 +50,13 @@ pub(crate) fn settings_digest(
     digest_for(BUILD, PROTOCOL_VERSION, spec, breaker, replica_flags)
 }
 
+/// The spec a digest covers: none while the peer has applied nothing (`applied`
+/// is its generation or log position), since the push or event behind its hello replaces it.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) fn spec_once_applied(applied: u64, spec: Option<Digest>) -> Option<Digest> {
+    spec.filter(|_| applied != 0)
+}
+
 #[cfg(any(feature = "follower", feature = "controller"))]
 fn digest_for(
     build: &str,

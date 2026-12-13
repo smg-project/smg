@@ -326,7 +326,7 @@ impl Replication {
         term: u64,
         standby: &ReplicaIdentity,
         mut inbound: Streaming<proto::ReplicaFrame>,
-        compare: impl FnOnce(&str, &[u8]) -> Option<Mismatch>,
+        compare: impl FnOnce(&proto::ReplicaHello) -> Option<Mismatch>,
     ) -> Result<Batches, Status> {
         self.serves(term)?;
         let hello = match inbound.message().await?.map(|first| first.frame) {
@@ -349,7 +349,7 @@ impl Replication {
         // wakes the stream.
         let woken = Box::pin(self.wakes.seen().next());
         Ok(Batches {
-            mismatch: compare(&hello.replica_id, &hello.settings_digest),
+            mismatch: compare(&hello),
             feed,
             inbound,
             clock: Box::pin(tokio::time::sleep(BEAT)),

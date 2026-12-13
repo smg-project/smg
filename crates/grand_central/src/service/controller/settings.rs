@@ -20,13 +20,29 @@ impl Mismatches {
         received: &[u8],
         local: &[u8],
     ) -> Option<Mismatch> {
-        if received.is_empty() || received == local {
+        // A SHA-256 digest; anything else is skipped like an empty one.
+        if received.len() != 32 || received == local {
             return None;
         }
-        warn!(role, peer, "peer and controller settings differ");
+        warn!(
+            role,
+            peer,
+            peer_digest = %short(received),
+            local_digest = %short(local),
+            "peer and controller settings differ"
+        );
         self.0.fetch_add(1, Ordering::Relaxed);
         Some(Mismatch(Arc::clone(&self.0)))
     }
+}
+
+/// The first eight bytes in hex: enough to match the peer's digest across logs.
+fn short(digest: &[u8]) -> String {
+    digest
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Cancelling the stream must release its count too.

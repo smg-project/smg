@@ -1320,7 +1320,7 @@ impl Standby {
             term_seen: leader.term.max(self.shared.store_term()),
             max_backlog: 0,
             last_applied_term: place.term,
-            settings_digest: self.shared.replica_digest(),
+            settings_digest: self.shared.replica_digest(place.seq),
         };
         let (frames, sent) = mpsc::channel(FRAMES);
         // The hello is in the channel before the call opens.

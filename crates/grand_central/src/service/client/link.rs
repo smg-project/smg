@@ -97,6 +97,23 @@ pub(crate) trait RunningSpec: std::fmt::Debug + Send + Sync {
     fn spec_digest(&self) -> Option<Digest>;
 }
 
+/// Where a hello reads the host's running spec: an engine read at each hello, or the digest
+/// a push reader stated after its last push.
+#[derive(Clone, Copy, Debug)]
+enum SpecSource {
+    Engine(&'static dyn RunningSpec),
+    Stated(Option<Digest>),
+}
+
+impl SpecSource {
+    fn digest(self) -> Option<Digest> {
+        match self {
+            Self::Engine(engine) => engine.spec_digest(),
+            Self::Stated(digest) => digest,
+        }
+    }
+}
+
 /// A host's session and decide stream, shared by its requests through clones. A redial opens
 /// the next session in the same state; a report goes over the session open when it is made, or
 /// waits for the next. Each hello states the accepted spec generation and the vetoes in force,
@@ -166,7 +183,15 @@ impl Link {
     }
 
     pub(crate) fn read_spec_from(&self, source: &'static dyn RunningSpec) {
-        self.shared.state().running = Some(source);
+        self.shared.state().running = Some(SpecSource::Engine(source));
+    }
+
+    /// States the digest of the spec its host runs, unless the link reads an engine.
+    pub(crate) fn state_running_spec(&self, digest: Option<Digest>) {
+        let mut state = self.shared.state();
+        if !matches!(state.running, Some(SpecSource::Engine(_))) {
+            state.running = Some(SpecSource::Stated(digest));
+        }
     }
 
     /// Opens the next session at `endpoint`, sending first the reports that waited, in order;
@@ -582,7 +607,7 @@ struct State {
     line: VecDeque<(Instant, gateway_frame::Frame)>,
     dropped: usize,
     generation: u64,
-    running: Option<&'static dyn RunningSpec>,
+    running: Option<SpecSource>,
     vetoes: FxHashMap<(WorkerId, gateway_veto::Kind), Instant>,
     unanswered: Unanswered,
     // Each lease an asker took, by id: a single's or a pair's prefill side.
