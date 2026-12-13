@@ -443,13 +443,10 @@ fn is_ready_pod(entry: &NodeState) -> bool {
 const POD_PROBE: &str = "probe-pod:";
 const PEER_PROBE: &str = "probe-peer:";
 const PROBE_SOURCES: [&str; 2] = [POD_PROBE, PEER_PROBE];
-// What this node last saw of the pod: `[1]` Ready, `[0]` present but not
-// ready, no mark when it is gone, never seen, or ready at this node's own
-// address. A failed probe consumes the pod's report, never this mark, so a
-// later step from Ready to not ready still counts.
+// This node last saw the pod Ready, not at this node's own address. A failed
+// probe consumes the pod's report, never this mark, so a later step from
+// Ready to not ready still counts.
 const POD_SEEN: &str = "pod-seen:";
-const SEEN_READY: u8 = 1;
-const SEEN_NOT_READY: u8 = 0;
 
 // A repeated report keeps the socket valid for an answer, but earns a new try on failure.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -541,8 +538,7 @@ fn note_probe_address(
     match write {
         Write::Ready { address, .. } if *address != own.address => {
             SocketReports::record(own, format!("{POD_PROBE}{name}"), address, check_while_live);
-            own.metadata
-                .insert(format!("{POD_SEEN}{name}"), vec![SEEN_READY]);
+            own.metadata.insert(format!("{POD_SEEN}{name}"), vec![1]);
         }
         Write::Peer(member)
             if unconfirmed
@@ -565,21 +561,13 @@ fn note_probe_address(
         // A peer's report outlives the pod, but no reply sent before the pod
         // went away may restore the member. Ready to not ready counts once,
         // so a relist that finds the pod still not ready leaves later probes
-        // standing. Every deletion counts: a terminating pod is reported
-        // deleted again when it is finally removed, and a reply it sent in
-        // between proves nothing. A new pod always counts.
+        // standing. Every deletion counts: the watcher reports a pod deleted
+        // when it starts to terminate and again when it is gone, and a reply
+        // sent in between proves nothing. A new pod always counts.
         Write::NotReady(_) | Write::Deleted(_) | Write::Replaced(_) => {
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
-            let seen = own.metadata.remove(&format!("{POD_SEEN}{name}"));
-            let went_away = match write {
-                Write::NotReady(_) => {
-                    own.metadata
-                        .insert(format!("{POD_SEEN}{name}"), vec![SEEN_NOT_READY]);
-                    seen.as_deref() == Some(&[SEEN_READY])
-                }
-                _ => true,
-            };
-            if went_away {
+            let was_ready = own.metadata.remove(&format!("{POD_SEEN}{name}")).is_some();
+            if was_ready || !matches!(write, Write::NotReady(_)) {
                 SocketReports::restart(own, format!("{PEER_PROBE}{name}"));
             }
         }

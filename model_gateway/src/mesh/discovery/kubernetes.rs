@@ -116,6 +116,8 @@ fn ready_address(
 struct WatchedPod {
     uid: String,
     listed: bool,
+    /// Seen with a deletion timestamp, and already reported deleted once.
+    terminating: bool,
 }
 
 #[derive(Default)]
@@ -203,9 +205,31 @@ impl RouterPods {
             return;
         };
         let replaced = self.by_name.get(name).is_some_and(|old| old.uid != *uid);
-        if matches!(event, Event::Delete(_)) || pod.metadata.deletion_timestamp.is_some() {
+        // A pod is reported deleted twice at most: when it starts to
+        // terminate, and when a delete or a complete list confirms it gone.
+        // Each report voids the probes sent before it, so a repeated sight
+        // of the same terminating pod is not reported again.
+        if matches!(event, Event::Delete(_)) {
             if !replaced {
                 self.by_name.remove(name);
+                log_pod_change(name, members.pod_deleted(name));
+            }
+            return;
+        }
+        if pod.metadata.deletion_timestamp.is_some() {
+            if replaced {
+                return;
+            }
+            let ending = self
+                .by_name
+                .entry(name.to_owned())
+                .or_insert_with(|| WatchedPod {
+                    uid: uid.clone(),
+                    listed: true,
+                    terminating: false,
+                });
+            ending.listed = true;
+            if !std::mem::replace(&mut ending.terminating, true) {
                 log_pod_change(name, members.pod_deleted(name));
             }
             return;
@@ -218,6 +242,7 @@ impl RouterPods {
             WatchedPod {
                 uid: uid.clone(),
                 listed: true,
+                terminating: false,
             },
         );
         let written = match ready_address(pod, name, config, default_mesh_port) {

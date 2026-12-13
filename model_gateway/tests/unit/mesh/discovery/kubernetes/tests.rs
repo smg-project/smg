@@ -722,3 +722,43 @@ fn a_deleted_pod_ends_the_member_at_its_name_whatever_its_address() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Termination and removal void peer probes; seeing a terminating pod again does not.
+#[test]
+fn a_terminating_pod_seen_again_keeps_the_peer_probe_report() {
+    let (config, pod) = router_config_and_pod();
+    let state = ClusterState::default();
+    let own = NodeState {
+        name: "this-gateway".into(),
+        address: "10.0.0.1:7100".into(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        metadata: HashMap::from([(
+            "probe-peer:r1".to_owned(),
+            [[0].as_slice(), &[0; 16], b"10.1.0.9:7100"].concat(),
+        )]),
+    };
+    state.write().insert(own.name.clone(), own);
+    let report = || state.read()["this-gateway"].metadata["probe-peer:r1"].clone();
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    let mut ending = pod.clone();
+    ending.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
+
+    routers.apply_router_event(&Event::Apply(pod), &config, &table, 7000);
+    let before = report();
+    routers.apply_router_event(&Event::Apply(ending.clone()), &config, &table, 7000);
+    let terminating = report();
+    assert_ne!(terminating, before, "termination voids earlier probes");
+    for event in [
+        Event::Apply(ending.clone()),
+        Event::Init,
+        Event::InitApply(ending.clone()),
+        Event::InitDone,
+    ] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+        assert_eq!(report(), terminating, "a repeated sight voids nothing");
+    }
+    routers.apply_router_event(&Event::Delete(ending), &config, &table, 7000);
+    assert_ne!(report(), terminating, "the removal voids probes again");
+}
