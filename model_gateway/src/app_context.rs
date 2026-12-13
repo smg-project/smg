@@ -372,6 +372,10 @@ impl WorkflowHost for AppContext {
         !self.follows_controller()
     }
 
+    fn withholds_its_key_from_grpc(&self) -> bool {
+        true
+    }
+
     fn engine_connector(&self) -> Arc<dyn EngineConnector> {
         Arc::clone(&self.engine_connector)
     }
