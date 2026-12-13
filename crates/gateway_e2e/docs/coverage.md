@@ -16,7 +16,7 @@ the same for each kind of script step and expected answer of `cell.yaml`.
 The last line holds the totals, where a choice counts as one path:
 
 ```text
-coverage: 89 of 282 spec paths, 193 known gaps
+coverage: 102 of 304 spec paths, 202 known gaps
 ```
 
 ## How a path is written
@@ -28,18 +28,24 @@ A path is written as the schema nests it, with a dot between keys.
   or admission name: `profiles.{}.pick`.
 - A map key that the schema names, in an enum of its `propertyNames`,
   stands in the braces: `admissions.{}.load_limits.{prefill}`.
-- A choice is a `const` or an enum value, written after its path:
-  `sessions.{}.recovery = latest`.
+- A choice is a `const`, an enum value or an example, written after its
+  path: `sessions.{}.recovery = latest`.
 - A variant of a `oneOf` is a `const`, or an object of one key whose path
   names the key: `profiles.{}.pick.best`.
 
-A stage written by its bare name, as `pick: round-robin`, is a string that the
-schema does not list. It uses `profiles.{}.pick` alone. A key whose schema is
-`null` alone is a retired word that the spec refuses, so it is no path. Each
-key of a spec is its text, so an unquoted `1` is the key `1`, and a key written
-twice is refused. The count does not judge whether the gateway takes a spec:
-each cell's run hands the gateway its spec and fails where the gateway refuses
-it.
+The schema lists a stage's stock bare names as the examples of its open
+string. So `pick: round-robin` uses the choice `profiles.{}.pick = round-robin`.
+A stage written with its parameters, as `score: [{ least-load: {} }]`, uses its
+variant: `profiles.{}.score[].least-load`. A host's stage, a name the schema
+does not list, uses `profiles.{}.pick` alone.
+
+A key whose schema is `null` alone is a retired word that the spec refuses, so
+it is no path. Each key of a spec is its text, so an unquoted `1` is the key
+`1`, and a key written twice is refused. Reading a spec builds at most
+10 MiB, the gateway's own figure, so a spec whose aliases build more is
+refused. Beyond that, the count does not judge whether the gateway takes a
+spec. Each cell's run hands the gateway its spec and fails where the gateway
+refuses it.
 
 ## The known gaps
 

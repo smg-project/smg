@@ -57,7 +57,7 @@ fn schema() -> Value {
             },
             "Pick": {
                 "anyOf": [
-                    { "type": "string" },
+                    { "type": "string", "examples": ["best", "round-robin"] },
                     { "oneOf": [{
                         "type": "object",
                         "properties": {
@@ -120,6 +120,8 @@ fn a_path_is_written_as_the_schema_nests_it_and_a_retired_word_is_no_path() {
             "mode = enforce",
             "profiles",
             "profiles.{}.pick",
+            "profiles.{}.pick = best",
+            "profiles.{}.pick = round-robin",
             "profiles.{}.pick.best",
             "profiles.{}.pick.best.sample",
             "profiles.{}.sides",
@@ -171,7 +173,12 @@ fn a_spec_key_is_the_text_written() {
     let coverage = Coverage::of(&schema(), "", &[cell_with("one", spec)]).unwrap();
     assert_eq!(
         used(&coverage),
-        ["profiles", "profiles.{}.pick", "profiles.{}.sides"]
+        [
+            "profiles",
+            "profiles.{}.pick",
+            "profiles.{}.pick = best",
+            "profiles.{}.sides"
+        ]
     );
 }
 
@@ -212,10 +219,18 @@ fn a_spec_that_repeats_a_key_is_refused() {
 }
 
 #[test]
-fn a_bare_stage_name_or_a_host_stage_uses_no_variant_of_the_oneof() {
-    let spec = "profiles: { bare: { pick: best }, hosted: { pick: { host-picker: {} } } }";
+fn a_stock_stages_bare_name_is_its_choice_and_a_host_stage_uses_the_path_alone() {
+    let spec = "
+profiles:
+  bare: { pick: best }
+  host-bare: { pick: host-picker }
+  host-keyed: { pick: { host-picker: {} } }
+";
     let coverage = Coverage::of(&schema(), "", &[cell_with("one", spec)]).unwrap();
-    assert_eq!(used(&coverage), ["profiles", "profiles.{}.pick"]);
+    assert_eq!(
+        used(&coverage),
+        ["profiles", "profiles.{}.pick", "profiles.{}.pick = best"]
+    );
 }
 
 #[test]
@@ -346,13 +361,51 @@ fn the_totals_count_the_paths_used_of_all_and_the_lines_of_the_known_gaps_file()
     let coverage = Coverage::of(&schema(), "mode = count-only\nprofiles\n", &cells).unwrap();
     assert_eq!(
         coverage.totals(),
-        "coverage: 2 of 17 spec paths, 2 known gaps"
+        "coverage: 2 of 19 spec paths, 2 known gaps"
     );
 }
 
 #[test]
-fn a_ref_that_names_no_definition_is_refused() {
-    let schema = json!({ "properties": { "mode": { "$ref": "#/$defs/Missing" } } });
-    let refusal = format!("{:#}", Coverage::of(&schema, "", &[]).unwrap_err());
-    assert!(refusal.contains("names no definition"), "{refusal}");
+fn a_spec_whose_aliases_build_past_the_gateways_bound_is_refused() {
+    let shared = "profiles: { a: &shared { sides: [decode] }, b: *shared }";
+    let coverage = Coverage::of(&schema(), "", &[cell_with("a", shared)]).unwrap();
+    assert_eq!(
+        coverage.cells_by_path["profiles.{}.sides[] = decode"],
+        ["a"]
+    );
+
+    let text = "x".repeat(100_000);
+    let multiplied = format!("a: &text {text}\nb: [{}]\n", ["*text"; 200].join(", "));
+    let cells = [cell_with("a", &multiplied)];
+    let refusal = format!("{:#}", Coverage::of(&schema(), "", &cells).unwrap_err());
+    assert!(
+        refusal.contains("the spec.yaml of the cell a")
+            && refusal.contains("an alias reads as its anchor's value at each use"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn a_ref_that_names_no_definition_or_one_it_stands_inside_is_refused() {
+    let missing = json!({ "properties": { "mode": { "$ref": "#/$defs/Missing" } } });
+    let recursive = json!({
+        "properties": { "match": { "$ref": "#/$defs/Match" } },
+        "$defs": {
+            "Match": { "properties": { "any": { "items": { "$ref": "#/$defs/Any" } } } },
+            "Any": { "anyOf": [{ "$ref": "#/$defs/Match" }] }
+        }
+    });
+    for (schema, refused) in [
+        (
+            missing,
+            "the schema's `$ref` \"#/$defs/Missing\" names no definition",
+        ),
+        (
+            recursive,
+            "the schema's `$ref` \"#/$defs/Match\" stands inside the definition it names",
+        ),
+    ] {
+        let refusal = format!("{:#}", Coverage::of(&schema, "", &[]).unwrap_err());
+        assert!(refusal.contains(refused), "{refusal}");
+    }
 }

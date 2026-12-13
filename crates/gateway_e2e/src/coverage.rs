@@ -10,7 +10,7 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
@@ -21,6 +21,8 @@ const SCHEMA: &str = concat!(
     "/../grand_central/policyspec.schema.json"
 );
 const KNOWN_GAPS: &str = "coverage-gaps.txt";
+/// What reading a spec may build, at the gateway's figure: 80 bytes a byte of 128 KiB.
+const SPEC_BUILT_BYTES: usize = 80 * 128 * 1024;
 const CELLS_NAMED: usize = 3;
 const CELL_FILE_KINDS: [&str; 7] = [
     "script[].send",
@@ -56,7 +58,7 @@ impl Coverage {
     fn of(schema: &Value, gaps_text: &str, cells: &[Loaded]) -> Result<Self> {
         let no_definitions = Map::new();
         let definitions = schema.get("$defs").and_then(Value::as_object);
-        let schema = inlined(schema, definitions.unwrap_or(&no_definitions))?;
+        let schema = inlined(schema, definitions.unwrap_or(&no_definitions), &[])?;
         let mut cells_by_path: BTreeMap<String, Vec<String>> = paths(&schema, Walk::Every)
             .into_iter()
             .map(|path| (path, Vec::new()))
@@ -156,26 +158,39 @@ impl Coverage {
 
 fn read_spec(cell: &Loaded) -> Result<Value> {
     let yaml = serde_yaml::Deserializer::from_slice(&cell.spec_text);
-    Ok(SpecValue.deserialize(yaml)?)
+    let mut left = SPEC_BUILT_BYTES;
+    Ok(SpecValue(&mut left).deserialize(yaml)?)
 }
 
-/// A spec's YAML read into the JSON values it writes. A key is the text
-/// written, so `1` and `0x10` are keys of those characters. What one JSON
-/// value cannot hold, a key written twice or a number JSON does not write, is
-/// refused. The gateway's own refusals, its bounds and its tags, are not
-/// repeated: the cell's run hands the gateway these bytes, and a refusal
-/// fails that run.
-struct SpecValue;
+/// A spec's YAML read into the JSON values it writes, within the bytes left
+/// to build. A key is the text written, so `1` and `0x10` are keys of those
+/// characters. What one JSON value cannot hold, a key written twice or a
+/// number JSON does not write, is refused. The gateway's other refusals, its
+/// bounds and its tags, are not repeated: the cell's run hands the gateway
+/// these bytes, and a refusal fails that run.
+struct SpecValue<'a>(&'a mut usize);
 
-impl<'de> DeserializeSeed<'de> for SpecValue {
+impl SpecValue<'_> {
+    fn hold<E: de::Error>(&mut self, bytes: usize) -> Result<(), E> {
+        *self.0 = self.0.checked_sub(bytes).ok_or_else(|| {
+            E::custom(format_args!(
+                "the spec builds more than {SPEC_BUILT_BYTES} bytes: an alias reads as its anchor's value at each use"
+            ))
+        })?;
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for SpecValue<'_> {
     type Value = Value;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(mut self, deserializer: D) -> Result<Value, D::Error> {
+        self.hold(size_of::<Value>())?;
         deserializer.deserialize_any(self)
     }
 }
 
-impl<'de> Visitor<'de> for SpecValue {
+impl<'de> Visitor<'de> for SpecValue<'_> {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -209,7 +224,8 @@ impl<'de> Visitor<'de> for SpecValue {
             .ok_or_else(|| E::custom(format_args!("the number {value} is none JSON writes")))
     }
 
-    fn visit_str<E: de::Error>(self, text: &str) -> Result<Value, E> {
+    fn visit_str<E: de::Error>(mut self, text: &str) -> Result<Value, E> {
+        self.hold(text.len())?;
         Ok(Value::from(text))
     }
 
@@ -219,20 +235,21 @@ impl<'de> Visitor<'de> for SpecValue {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
         let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(Self)? {
+        while let Some(item) = seq.next_element_seed(SpecValue(&mut *self.0))? {
             items.push(item);
         }
         Ok(Value::Array(items))
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
         let mut fields = Map::new();
         while let Some(key) = map.next_key::<String>()? {
+            self.hold(size_of::<String>() + key.len())?;
             if fields.contains_key(&key) {
                 let refusal = format_args!("the key `{key}` is written twice");
                 return Err(de::Error::custom(refusal));
             }
-            fields.insert(key, map.next_value_seed(Self)?);
+            fields.insert(key, map.next_value_seed(SpecValue(&mut *self.0))?);
         }
         Ok(Value::Object(fields))
     }
@@ -276,29 +293,34 @@ fn first_of(cells: &[String]) -> String {
     }
 }
 
-fn inlined(schema: &Value, definitions: &Map<String, Value>) -> Result<Value> {
+fn inlined(schema: &Value, definitions: &Map<String, Value>, within: &[&str]) -> Result<Value> {
     match schema {
         Value::Object(fields) => {
             if let Some(reference) = fields.get("$ref") {
                 let name = reference
                     .as_str()
                     .and_then(|text| text.strip_prefix("#/$defs/"));
-                let definition = name.and_then(|name| definitions.get(name));
-                let definition = definition.with_context(|| {
+                let definition = name.and_then(|name| definitions.get_key_value(name));
+                let (name, definition) = definition.with_context(|| {
                     format!("the schema's `$ref` {reference} names no definition")
                 })?;
-                return inlined(definition, definitions);
+                let name = name.as_str();
+                ensure!(
+                    !within.contains(&name),
+                    "the schema's `$ref` {reference} stands inside the definition it names: a recursive schema has no finite set of paths"
+                );
+                return inlined(definition, definitions, &[within, &[name]].concat());
             }
             fields
                 .iter()
                 .filter(|(key, _)| key.as_str() != "$defs")
-                .map(|(key, field)| Ok((key.clone(), inlined(field, definitions)?)))
+                .map(|(key, field)| Ok((key.clone(), inlined(field, definitions, within)?)))
                 .collect::<Result<Map<String, Value>>>()
                 .map(Value::Object)
         }
         Value::Array(items) => items
             .iter()
-            .map(|item| inlined(item, definitions))
+            .map(|item| inlined(item, definitions, within))
             .collect::<Result<Vec<Value>>>()
             .map(Value::Array),
         other => Ok(other.clone()),
@@ -369,11 +391,7 @@ fn paths(schema: &Value, walk: Walk<'_>) -> BTreeSet<String> {
 }
 
 fn visit(schema: &Value, walk: Walk<'_>, path: &str, found: &mut BTreeSet<String>) {
-    let choices = schema
-        .get("const")
-        .into_iter()
-        .chain(listed(schema, "/enum"));
-    for choice in choices.filter(|choice| walk.takes(choice)) {
+    for choice in named(schema).filter(|choice| walk.takes(choice)) {
         let text = choice
             .as_str()
             .map_or_else(|| choice.to_string(), str::to_string);
@@ -427,11 +445,17 @@ fn visit(schema: &Value, walk: Walk<'_>, path: &str, found: &mut BTreeSet<String
 
 fn stated_values(schema: &Value) -> Vec<&Value> {
     let branches = listed(schema, "/anyOf").chain(listed(schema, "/oneOf"));
-    let own = schema
+    named(schema)
+        .chain(branches.flat_map(stated_values))
+        .collect()
+}
+
+fn named(schema: &Value) -> impl Iterator<Item = &Value> {
+    schema
         .get("const")
         .into_iter()
-        .chain(listed(schema, "/enum"));
-    own.chain(branches.flat_map(stated_values)).collect()
+        .chain(listed(schema, "/enum"))
+        .chain(listed(schema, "/examples"))
 }
 
 fn listed<'a>(schema: &'a Value, pointer: &str) -> impl Iterator<Item = &'a Value> {
