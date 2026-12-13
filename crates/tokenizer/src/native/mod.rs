@@ -825,6 +825,8 @@ thread_local! {
 impl Walks {
     /// No walk tagged.
     const NONE: usize = 0;
+    /// The block walks, the cased one next to the uncased one, and so the
+    /// walks that ask ahead.
     const UNCASED_BLOCKS: usize = 1;
     const CASED_BLOCKS: usize = 2;
     const CHAIN: usize = 3;
@@ -4656,11 +4658,7 @@ impl NativeEncoder {
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
         #[cfg(test)]
-        let _walk = Walks::enter(if CASED {
-            Walks::CASED_BLOCKS
-        } else {
-            Walks::UNCASED_BLOCKS
-        });
+        let _walk = Walks::enter(Walks::UNCASED_BLOCKS + usize::from(CASED));
         let mut fallback = None;
         blocks.for_each_match(
             text,
@@ -4713,11 +4711,7 @@ impl NativeEncoder {
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
         #[cfg(test)]
-        let _walk = Walks::enter(if CASED {
-            Walks::CASED_ASKED_AHEAD
-        } else {
-            Walks::UNCASED_ASKED_AHEAD
-        });
+        let _walk = Walks::enter(Walks::UNCASED_ASKED_AHEAD + usize::from(CASED));
         let mut fallback = None;
         let bytes = text.as_bytes();
         let mut held = [Asked {
