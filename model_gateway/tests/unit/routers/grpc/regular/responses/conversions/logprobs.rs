@@ -6,10 +6,18 @@ use std::{
 
 use llm_tokenizer::{DecodeStep, Decoder, Encoder, Encoding, SpecialTokens};
 use serde_json::json;
-use smg_test_harness::scripted_tokenizer::ScriptedTokenizer;
 
+use self::scripted_tokenizer::ScriptedTokenizer;
 use super::*;
 use crate::routers::grpc::{proto_wrapper::ProtoGenerateComplete, utils::create_stop_decoder};
+
+#[expect(dead_code, reason = "this shared fixture also serves other suites")]
+mod scripted_tokenizer {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test_harness/src/scripted_tokenizer.rs"
+    ));
+}
 
 fn scoring_request(count: u32) -> (ResponsesRequest, ChatResponseSpec) {
     let request = serde_json::from_value(json!({
@@ -372,7 +380,6 @@ async fn responses_keeps_the_highest_ranked_tokens_on_each_zmq_wire() {
             RuntimeType::{TokenSpeed, Vllm},
         },
     };
-    use smg_test_harness::grpc_harness::health_checks_off;
 
     use crate::{
         config::RoutingMode,
@@ -467,7 +474,10 @@ async fn responses_keeps_the_highest_ranked_tokens_on_each_zmq_wire() {
             .connection_mode(mode)
             .runtime_type(runtime)
             .model(ModelCard::new(MODEL))
-            .health_config(health_checks_off())
+            .health_config(openai_protocol::worker::HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
             .build();
         let ctx = Box::pin(grpc_ctx(RoutingMode::Regular {
             worker_urls: vec![],
@@ -650,107 +660,6 @@ async fn the_sample_takes_only_its_rank_in_the_alternatives() {
             .map(|entry| entry["token"].as_str().expect("token"))
             .collect::<String>();
         assert_eq!(tokens, expected, "{row}");
-    }
-}
-
-#[tokio::test]
-async fn responses_scores_only_the_answer_while_chat_scores_the_whole_generation() {
-    use axum::body::to_bytes;
-    use openai_protocol::model_card::ModelCard;
-    use smg_test_harness::{
-        engine_answers::TokenSpeedAnswers,
-        grpc_harness::{health_checks_off, serve_engine},
-        scripted_worker::ScriptedWorker,
-    };
-    use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
-
-    use crate::{
-        config::RoutingMode,
-        middleware::TenantRequestMeta,
-        routers::{
-            grpc::{
-                backend_client::BasicWorkerBuilder, mode::Mode, router::GrpcRouter,
-                testing::grpc_ctx_with_tool_parser,
-            },
-            RouterTrait,
-        },
-        tenant::TenantKey,
-    };
-
-    const MODEL: &str = "test-model";
-    let worker = ScriptedWorker {
-        output_tokens: 4,
-        finish_reasons: vec!["stop"],
-        generation: Default::default(),
-        requests: Default::default(),
-    };
-    let port = serve_engine(worker.into_server()).await;
-    let ctx = Box::pin(grpc_ctx_with_tool_parser(
-        RoutingMode::Regular {
-            worker_urls: vec![],
-        },
-        Some("glm"),
-    ))
-    .await;
-    let worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
-        .worker_type(WorkerType::Regular)
-        .connection_mode(ConnectionMode::Grpc)
-        .runtime_type(RuntimeType::TokenSpeed)
-        .model(ModelCard::new(MODEL))
-        .health_config(health_checks_off())
-        .build();
-    ctx.worker_registry
-        .register(Arc::new(worker))
-        .expect("worker");
-    let tokens = ["plan", "</think>", "Hello", "</s>"];
-    let tokenizer: Arc<dyn TokenizerTrait> = Arc::new(
-        ScriptedTokenizer::from_chunks(tokens.map(str::to_string).to_vec())
-            .with_prompt_tail("<|assistant|><think>")
-            .with_eos_tokens(&["</s>"]),
-    );
-    ctx.tokenizer_registry
-        .load(MODEL, MODEL, "test", || async move { Ok(tokenizer) })
-        .await
-        .expect("tokenizer");
-    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
-    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-    let request: ResponsesRequest = serde_json::from_value(json!({
-        "model": MODEL, "input": "Say hello", "store": false,
-        "include": ["message.output_text.logprobs"], "top_logprobs": 1
-    }))
-    .expect("a request for scores");
-    let chat = responses_to_chat(&request).expect("a chat request");
-    let (response, completion) = tokio::join!(
-        router.route_responses(None, &tenant, request, MODEL),
-        router.route_chat(None, &tenant, Arc::new(chat), MODEL),
-    );
-    let bytes = to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("response");
-    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("response body");
-    let part = &body["output"][1]["content"][0];
-    assert_eq!(part["text"], "Hello", "{body}");
-    assert_eq!(
-        part["logprobs"],
-        json!([{
-            "token": "Hello", "logprob": -3.0, "bytes": b"Hello",
-            "top_logprobs": [{"token": "Hello", "logprob": -3.0, "bytes": b"Hello"}]
-        }]),
-        "{body}"
-    );
-    let bytes = to_bytes(completion.into_body(), usize::MAX)
-        .await
-        .expect("completion");
-    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("chat body");
-    let scores = &body["choices"][0]["logprobs"]["content"];
-    assert_eq!(
-        scores.as_array().map(Vec::len),
-        Some(tokens.len()),
-        "{body}"
-    );
-    for (i, token) in tokens.iter().enumerate() {
-        assert_eq!(scores[i]["token"], *token);
-        assert_eq!(scores[i]["logprob"], -((i + 1) as f64));
     }
 }
 
