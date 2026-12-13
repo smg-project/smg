@@ -8588,7 +8588,10 @@ fn the_engines_pair_finds_the_one_decode_its_routes_rule_takes() {
     assert_eq!(refused(), Some((WorkerRole::Decode, false)));
 }
 
-/// The idle decode cannot pair with either prefill.
+/// The engine steers a pair to the one overloaded decode its route's rule takes, counting one
+/// overload fallback. A shedding spec sheds instead. A rule that takes the idle decode, which no
+/// prefill pairs with, has no pool to steer and is refused on the decode side, not held for a
+/// prefill slot. Neither adds to the count.
 #[test]
 fn the_engine_steers_a_pair_to_the_overloaded_decode_its_rule_takes() {
     let registry = pd_registry(&[

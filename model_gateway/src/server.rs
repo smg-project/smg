@@ -2767,7 +2767,7 @@ pub(crate) fn policy_spec_checked(
     config: &ServerConfig,
     extensions: Extensions,
 ) -> Result<(), String> {
-    let (policy, _) =
+    let (policy, _, _) =
         AppContextBuilder::spec_checked(&config.router_config, extensions.policy_stages)?;
     if let Some((_, spec)) = &policy {
         smg_grand_central::engine::InProcess::warn_of_start(spec);

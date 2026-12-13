@@ -924,11 +924,9 @@ fn placed_by_engine<'k, const COUNTED: bool>(
                 }),
                 |miss| RequestHold::keep(inputs.hold, engine, miss),
             )
-            .inspect(|_| {
-                if COUNTED {
-                    count_fallback(request.lifted_veto());
-                }
-            })
+            // A realtime set-up writes no selection row, but its fallback
+            // to an overloaded worker is counted, as classic counts it.
+            .inspect(|_| count_fallback(request.lifted_veto()))
             .map_err(|miss| miss.naming(request.refusal_amount()))
         }
     };
@@ -3139,7 +3137,7 @@ pub(crate) fn select_pair(
         stated,
         answer,
     )?;
-    Ok(accept_pair(picked))
+    Ok(accept_pair(picked, prefill_capacity))
 }
 
 fn count_fallback(lifted: LiftedVeto) {
@@ -3148,8 +3146,18 @@ fn count_fallback(lifted: LiftedVeto) {
     }
 }
 
-pub(crate) fn accept_pair((pair, lifted): (PlacedPair, LiftedVeto)) -> PlacedPair {
-    count_fallback(lifted);
+/// Takes the pair a placement picked and counts its overload fallback.
+/// Under the prefill admission the pair is counted only when the admission
+/// takes its prefill ([`PrefillSelectionContext::select`] asks the same
+/// question under the same lock): a pick it refuses is picked again, and
+/// counting each would count one request many times.
+pub(crate) fn accept_pair(
+    (pair, lifted): (PlacedPair, LiftedVeto),
+    prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+) -> PlacedPair {
+    if prefill_capacity.is_none_or(|capacity| capacity.has_capacity(pair.prefill.worker())) {
+        count_fallback(lifted);
+    }
     pair
 }
 

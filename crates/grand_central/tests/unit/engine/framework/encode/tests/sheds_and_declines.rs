@@ -321,6 +321,20 @@ fn encoders_the_veto_left_none_of_take_the_items_under_a_binding_that_steers() {
     assert_eq!(taken(&bed, LiftedVeto::Overload), [0]);
 }
 
+/// A pair placed by its liveness lift keeps that mark when its encoders are
+/// all over their thresholds too: the encoders' overload lift does not
+/// replace it.
+#[test]
+fn a_pair_placed_by_its_liveness_lift_keeps_its_mark_over_overloaded_encoders() {
+    let mut bed = Bed::new();
+    bed.encoders = vec![overloaded(row(0, Role::Encode, 0, 0))];
+    bed.decodes[0].health.stalled = true;
+    let (decision, placed) = bed.decide();
+    assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+    assert_eq!(decision.trace().lifted, LiftedVeto::Liveness);
+    assert_eq!(placed.encoders().len(), 1);
+}
+
 #[test]
 fn a_shed_of_the_pair_is_returned_as_the_pair_gave_it() {
     let mut bed = Bed::new();

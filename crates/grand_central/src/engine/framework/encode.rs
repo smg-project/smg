@@ -1257,7 +1257,12 @@ impl Engine {
         if !needs {
             return;
         }
-        if key_cx.overload_lifted && !encode_cx.overload_lifted {
+        // The encoders' overload lift marks a pick the pair left unmarked. A pair placed by its
+        // liveness lift keeps that mark, as the pair's own overload lift keeps it.
+        if key_cx.overload_lifted
+            && !encode_cx.overload_lifted
+            && pick.trace.lifted == LiftedVeto::None
+        {
             pick.trace.lifted = LiftedVeto::Overload;
         }
         // The alternates of a pair keep its prefill, so the first target's

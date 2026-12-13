@@ -421,6 +421,9 @@ pub(crate) struct RoutingSnapshot {
     /// writes it. A retry and `decode_again` use it to keep the workers that
     /// apply the fields.
     pub cache_partition: CachePartitionDemand,
+    /// The wire the first selection held the request to (an SGLang-only
+    /// request's), which any later selection of the request is held to too.
+    pub runtime_pin: Option<WireConstraint>,
 }
 
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};

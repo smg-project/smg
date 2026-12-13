@@ -103,6 +103,26 @@ fn a_refusals_code_says_which_wait_follows() {
 }
 
 #[test]
+fn a_tls_alert_on_the_first_rpc_keeps_its_cause_in_the_warning() {
+    #[derive(Debug, thiserror::Error)]
+    #[error("transport error")]
+    struct TransportError(#[source] io::Error);
+
+    let mut status = Status::unavailable("connection closed");
+    status.set_source(Arc::new(TransportError(io::Error::other(
+        "received fatal alert: BadCertificate",
+    ))));
+    let ended = Ended::refused(&status, false);
+    assert_eq!(ended.next, Next::Wait);
+    assert_eq!(
+        ended.why.as_deref(),
+        Some(
+            "Unavailable: connection closed: transport error: received fatal alert: BadCertificate"
+        )
+    );
+}
+
+#[test]
 fn a_standby_is_synced_under_one_load_poll_interval_and_never_under_two_beats() {
     assert_eq!(
         synced_within(Duration::from_secs(10)),
@@ -341,7 +361,7 @@ fn standing_by_over(bed: &Bed, quiet: Duration) -> (Elector, Standing, Standby, 
     let (side, writer) = written(stood);
     let shared =
         Shared::new(id, address, &elector, side, journal, source, 1).expect("the deciders start");
-    let mut standby = Standby::new(Arc::new(shared), bed.addr.port(), writer);
+    let mut standby = Standby::new(Arc::new(shared), bed.addr.port(), None, writer);
     // The build says that a standby writes the lag.
     assert!(standby.lag.lag().follows());
     // The bound a replica runs with: three of its leader's heartbeats,
@@ -385,6 +405,18 @@ pub(super) fn heartbeat(place: Position) -> proto::ReplicationBatch {
         head_seq: place.seq,
         ..proto::ReplicationBatch::default()
     }
+}
+
+#[tokio::test]
+async fn a_tls_standby_dials_the_replication_port_without_stating_a_principal() {
+    let bed = Bed::new().await;
+    let (_elector, _standing, mut standby) = standing_by(&bed, FIVE);
+    standby.tls = Some(ClientTlsConfig::new());
+    assert_eq!(
+        standby.target("[2001:db8::1]:30100"),
+        format!("https://[2001:db8::1]:{}", bed.addr.port())
+    );
+    assert!(standby.request(()).metadata().get(ENTRY).is_none());
 }
 
 #[tokio::test]
@@ -1433,6 +1465,7 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     use crate::service::controller::{
         decision_slots::tests::holder,
         floor::Floors,
+        principal::ReplicaIdentity,
         replication::{election::taken, Feed, Replication, Step, Wakes, BEAT},
     };
     let far = Duration::from_secs(60);
@@ -1468,10 +1501,11 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     );
     follow(&standby.follower, &leader.1, lag.origin);
     let floors = Floors::default();
+    let peer = ReplicaIdentity::Stated("standby-0".to_owned());
     let admit = |term, at, hello: proto::ReplicaHello| -> Feed {
         replication.serves(term).expect("the log leads the term");
         replication
-            .joins(&floors, term, "standby-0", &hello, at)
+            .joins(&floors, term, &peer, &hello, at)
             .expect("the hello is admitted")
     };
     let next = |feed: &mut Feed, at| match feed.look(at) {
