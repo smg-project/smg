@@ -16,6 +16,8 @@ use crate::{
     server::http_client,
 };
 
+mod load_reports;
+
 fn worker(
     url: &str,
     model: &str,
@@ -1921,12 +1923,11 @@ async fn startup_with_bind_failure_releases_metrics_and_probe_ports_for_immediat
 
 #[tokio::test]
 async fn startup_with_rejects_unmatched_ca_source_digest_before_prometheus_init() {
-    use smg_test_harness::test_certs::TestCertificates;
-
     use crate::{
         config::RouterConfigBuilder,
         observability::metrics::PrometheusConfig,
         server::{startup_with_metrics_handle, Extensions, ServerConfig},
+        test_certs::TestCertificates,
     };
 
     let certs1 = TestCertificates::generate().expect("certs1");

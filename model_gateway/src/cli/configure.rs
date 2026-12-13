@@ -1185,6 +1185,7 @@ impl CliArgs {
             .connection_mode(connection_mode)
             .startup_worker_runtime_type(startup_worker_runtime_type)
             .policy(self.routing_policy())
+            .grand_central_answer_wait_ms(self.routing.grand_central_answer_wait_ms)
             .cache_boundaries(self.routing.cache_boundaries.clone())
             .maybe_discovery(self.discovery_config()?)
             .igw(enable_igw)

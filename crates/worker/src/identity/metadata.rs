@@ -6,13 +6,16 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::{
     health::overload::OverloadThresholds,
-    identity::error::{WorkerError, WorkerResult},
+    identity::{
+        endpoint::Scheme,
+        error::{WorkerError, WorkerResult},
+    },
     model_card::ModelCard,
     model_type::{Endpoint, ModelType},
     pd::pairing::PdPairing,
     worker::{
-        ConstrainedDecoding, GrammarStart, HealthCheckConfig, ProviderType, TagVocabulary,
-        WorkerSpec,
+        ConnectionMode, ConstrainedDecoding, GrammarStart, HealthCheckConfig, ProviderType,
+        TagVocabulary, WorkerSpec,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -117,6 +120,39 @@ impl DecodingLabels {
                 spec.labels.get(TagVocabulary::LABEL).map(String::as_str),
             ),
         }
+    }
+}
+
+/// Why a keyed gRPC worker is refused.
+pub const KEYED_GRPC_NEEDS_TLS: &str =
+    "a gRPC worker with an API key requires authenticated TLS. The worker channel supports only plaintext.";
+
+/// A gRPC dial can use an HTTP URI. Check both the address and the worker's transport.
+pub fn check_worker_key(
+    url: &str,
+    mode: Option<ConnectionMode>,
+    has_key: bool,
+) -> Result<(), &'static str> {
+    if has_key
+        && (mode == Some(ConnectionMode::Grpc)
+            || matches!(
+                Scheme::split_from(url),
+                Some((Scheme::Grpc | Scheme::Grpcs, _))
+            ))
+    {
+        return Err(KEYED_GRPC_NEEDS_TLS);
+    }
+    Ok(())
+}
+
+impl WorkerSpec {
+    /// Check the transport before probing or reusing a worker connection.
+    pub fn check_key(&self) -> Result<(), &'static str> {
+        check_worker_key(
+            &self.url,
+            Some(self.connection_mode),
+            self.api_key.is_some(),
+        )
     }
 }
 
