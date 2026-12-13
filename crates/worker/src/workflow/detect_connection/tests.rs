@@ -1,5 +1,7 @@
 //! The connection detection's cases.
 
+use std::sync::mpsc;
+
 use http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wfaas::WorkflowInstanceId;
@@ -345,14 +347,27 @@ async fn a_bare_grpc_address_registers_without_the_hosts_key_and_refuses_an_api_
 }
 
 /// A gRPC engine still loading answers no gRPC probe, and its port answers HTTP/1.1 with
-/// nothing: no request carries the key.
+/// nothing: no request carries the key, nor the address's userinfo.
 #[tokio::test]
 async fn a_loading_grpc_engine_at_a_bare_address_is_never_sent_the_key() {
+    for userinfo in ["", "user:secret@"] {
+        let heads = keyed_heads_of_a_silent_port(userinfo).await;
+        assert!(!heads.is_empty());
+        assert!(
+            heads.iter().all(|head| !head.contains("authorization")),
+            "{heads:?}"
+        );
+    }
+}
+
+/// The requests a keyed registration at the bare address `userinfo` + a port that reads
+/// each request and answers nothing sent there, in lower case, a loading gRPC engine behind it.
+async fn keyed_heads_of_a_silent_port(userinfo: &str) -> Vec<String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let (heads, received) = std::sync::mpsc::channel();
+    let (heads, received) = mpsc::channel();
     #[expect(
         clippy::disallowed_methods,
         reason = "test server lives for the duration of the test process"
@@ -365,7 +380,7 @@ async fn a_loading_grpc_engine_at_a_bare_address_is_never_sent_the_key() {
             let _ = heads.send(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
         }
     });
-    let mut spec = WorkerSpec::new(addr.to_string());
+    let mut spec = WorkerSpec::new(format!("{userinfo}{addr}"));
     spec.api_key = Some("host-key".to_owned());
     spec.health.timeout_secs = Some(1);
     let mut ctx = local_context(ProbingHost::new(false, grpc_engine(false)), spec);
@@ -376,12 +391,53 @@ async fn a_loading_grpc_engine_at_a_bare_address_is_never_sent_the_key() {
         .unwrap_err();
 
     assert!(err.to_string().contains("not healthy"), "{err}");
-    let heads: Vec<String> = received.try_iter().collect();
-    assert!(!heads.is_empty());
-    assert!(
-        heads.iter().all(|head| !head.contains("authorization")),
-        "{heads:?}"
-    );
+    received.try_iter().collect()
+}
+
+/// A worker that speaks HTTP/2 prior knowledge alone and asks for the key registers from a
+/// bare address under `upstream_http2`: the keyless request that finds an HTTP server there
+/// goes over HTTP/2 too.
+#[tokio::test]
+async fn a_keyed_http2_only_worker_registers_from_a_bare_address() {
+    const KEY: &str = "made-up-key-of-this-case";
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let keyed = spawn_keyed_server(KEY).await;
+    let upstream = keyed.trim_start_matches("http://").to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server lives for the duration of the test process"
+    )]
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let upstream = upstream.clone();
+            #[expect(clippy::disallowed_methods, reason = "one task per test connection")]
+            tokio::spawn(async move {
+                let mut head = [0u8; PREFACE.len()];
+                if stream.read_exact(&mut head).await.is_err() || head != *PREFACE {
+                    return;
+                }
+                let mut server = tokio::net::TcpStream::connect(upstream)
+                    .await
+                    .expect("connect");
+                server.write_all(&head).await.expect("forward");
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut server).await;
+            });
+        }
+    });
+    let mut spec = WorkerSpec::new(addr.to_string());
+    spec.api_key = Some(KEY.to_owned());
+    let mut ctx = local_context(host(true), spec);
+
+    let result = DetectConnectionModeStep.execute(&mut ctx).await;
+
+    assert_eq!(result.expect("registers"), StepResult::Success);
+    assert_eq!(ctx.data.connection_mode, Some(ConnectionMode::Http));
+    assert_eq!(ctx.data.http2, Some(true));
 }
 
 /// An explicit gRPC address is asked over gRPC alone. With no engine that

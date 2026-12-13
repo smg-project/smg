@@ -57,3 +57,36 @@ async fn a_queued_key_is_refused_for_a_worker_that_became_grpc() {
         .await
         .expect("an HTTP worker takes the key");
 }
+
+/// A handle found before a same-URL replacement shares its revision with the replacement, so
+/// its write guard names no worker: the rebuild of the found handle cannot overwrite the
+/// replacement. The replacement's own handle still guards a write.
+#[test]
+fn a_handle_replaced_since_it_was_found_guards_no_write() {
+    let url = "http://worker:8000";
+    let build = || -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Http)
+                .build(),
+        )
+    };
+    let registry = WorkerRegistry::new();
+    let found = build();
+    let id = registry.register(Arc::clone(&found)).expect("registered");
+    let replacement = build();
+    assert!(registry.replace(&id, Arc::clone(&replacement)));
+    assert_eq!(found.revision(), replacement.revision());
+
+    let [(stale_id, stale_revision)] =
+        <[_; 1]>::try_from(write_guards(&registry, &[found])).expect("one guard");
+    assert!(!registry.replace_claiming_local(&stale_id, build(), stale_revision));
+    assert!(registry
+        .get(&id)
+        .is_some_and(|held| std::ptr::addr_eq(Arc::as_ptr(&held), Arc::as_ptr(&replacement))));
+
+    let [(current_id, current_revision)] =
+        <[_; 1]>::try_from(write_guards(&registry, &[replacement])).expect("one guard");
+    assert_eq!(current_id, id);
+    assert!(registry.replace_claiming_local(&current_id, build(), current_revision));
+}

@@ -31,8 +31,9 @@ use crate::{
 /// At a bare address, probe both protocols in parallel and prefer HTTP.
 /// With a key, probe gRPC first without it. An address that answers gRPC is
 /// refused, or registered without the key when the key is the host's own.
-/// The key rides the HTTP probe only after an HTTP server answered one
-/// without it. The HTTP probe also selects the HTTP version.
+/// The key rides an HTTP probe only after an HTTP server answered one
+/// without it on the same HTTP version. The HTTP probe also selects the
+/// HTTP version.
 /// It does not detect the worker's runtime.
 pub struct DetectConnectionModeStep;
 
@@ -66,10 +67,35 @@ struct HttpProbe {
     policy_guard: Option<PoolTlsPolicyGuard>,
 }
 
+/// Who the HTTP probe may send the key to.
+#[derive(Clone, Copy)]
+enum KeyTo {
+    /// Any worker that answers: the address names HTTP, or there is no key.
+    Any,
+    /// Only a worker an HTTP server answered for without the key, on the same HTTP version:
+    /// the address names no transport.
+    HttpAnswerer,
+}
+
+/// One health probe on `client`, the key sent only as `key_to` allows.
+async fn reach_http(
+    url: &str,
+    timeout: u64,
+    client: &reqwest::Client,
+    key: Option<&str>,
+    key_to: KeyTo,
+) -> Result<(), String> {
+    if key.is_some() && matches!(key_to, KeyTo::HttpAnswerer) {
+        answers_http(url, timeout, client).await?;
+    }
+    http_reachable_with(url, timeout, client, key).await
+}
+
 async fn probe_http<H: WorkflowHost>(
     host: &H,
     data: &WorkerRegistrationWorkflowData<H>,
     timeout: u64,
+    key_to: KeyTo,
 ) -> Result<HttpProbe, String> {
     let config = &data.config;
     let policy = HttpVersionPolicy::resolve(
@@ -83,7 +109,7 @@ async fn probe_http<H: WorkflowHost>(
         HttpVersionPolicy::Fixed(http2) => {
             let target = registration_client(host, config, http2, expected_digest)?;
             let probe_url = target.request_base_url.as_deref().unwrap_or(&config.url);
-            http_reachable_with(probe_url, timeout, &target.client, key).await?;
+            reach_http(probe_url, timeout, &target.client, key, key_to).await?;
             Ok(HttpProbe {
                 http2,
                 slot: target.slot,
@@ -97,8 +123,8 @@ async fn probe_http<H: WorkflowHost>(
             let h2_url = h2.request_base_url.as_deref().unwrap_or(&config.url);
             let h1_url = h1.request_base_url.as_deref().unwrap_or(&config.url);
             let (h2_result, h1_result) = tokio::join!(
-                http_reachable_with(h2_url, timeout, &h2.client, key),
-                http_reachable_with(h1_url, timeout, &h1.client, key)
+                reach_http(h2_url, timeout, &h2.client, key, key_to),
+                reach_http(h1_url, timeout, &h1.client, key, key_to)
             );
             match (h2_result, h1_result) {
                 (Ok(()), _) => Ok(HttpProbe {
@@ -175,7 +201,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
         let connection_mode = if let Some(connection_mode) = ConnectionMode::from_url(&url) {
             let result = match connection_mode {
                 ConnectionMode::Http => {
-                    match probe_http(host.as_ref(), &context.data, timeout).await {
+                    match probe_http(host.as_ref(), &context.data, timeout, KeyTo::Any).await {
                         Ok(probe) => {
                             record_http(context, probe);
                             Ok(())
@@ -227,25 +253,12 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
                 Err(err) => Err(err.clone()),
             };
             if let Err(grpc_err) = grpc {
-                let client = registration_client(
-                    host.as_ref(),
-                    config,
-                    false,
-                    context.data.expected_pool_tls_digest,
-                )
-                .map_err(&failed)?;
-                let probe_url = client.request_base_url.as_deref().unwrap_or(&url);
-                answers_http(probe_url, timeout, &client.client)
+                let probe = probe_http(host.as_ref(), &context.data, timeout, KeyTo::HttpAnswerer)
                     .await
                     .map_err(|http_err| {
                         failed(format!(
                             "Both HTTP and gRPC health checks failed for {shown}: HTTP: {http_err}, gRPC: {grpc_err}"
                         ))
-                    })?;
-                let probe = probe_http(host.as_ref(), &context.data, timeout)
-                    .await
-                    .map_err(|err| {
-                        failed(format!("HTTP health check failed for {shown}: {err}"))
                     })?;
                 debug!("{shown} detected as HTTP");
                 record_http(context, probe);
@@ -269,8 +282,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             }
         } else {
             let grpc_guard = check_plaintext_inference_pool(host.as_ref(), &context.data.config);
-            let (http_result, grpc_result) =
-                tokio::join!(probe_http(host.as_ref(), &context.data, timeout), async {
+            let (http_result, grpc_result) = tokio::join!(
+                probe_http(host.as_ref(), &context.data, timeout, KeyTo::Any),
+                async {
                     match &grpc_guard {
                         Ok(guard) => {
                             try_grpc_reachable_guarded(
@@ -283,7 +297,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
                         }
                         Err(err) => Err(err.clone()),
                     }
-                });
+                }
+            );
 
             match (http_result, grpc_result) {
                 (Ok(probe), _) => {

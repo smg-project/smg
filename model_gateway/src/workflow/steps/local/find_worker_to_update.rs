@@ -1,15 +1,20 @@
 //! Step to find a worker to update based on URL.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use smg_worker::{
-    identity::{endpoint::Endpoint, metadata::check_worker_key},
+    identity::{basic::Worker, endpoint::Endpoint, metadata::check_worker_key},
     registry::WorkerId,
     workflow::find_workers_by_url,
 };
 use tracing::debug;
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
-use crate::workflow::data::{require_app_context, WorkerUpdateWorkflowData};
+use crate::{
+    routers::common::snapshot::WorkerRegistry,
+    workflow::data::{require_app_context, WorkerUpdateWorkflowData},
+};
 
 /// Step to find workers to update based on URL.
 ///
@@ -62,20 +67,11 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
         // registering its address included), or removed and registered again
         // at the same address in the meantime must not receive a rebuild of
         // what was found here. A refresh's engine read in between may be
-        // retried, which widens the window. A worker gone before this line
-        // gets an id nothing matches.
-        let registry = std::sync::Arc::clone(&app_context.worker_registry);
-        context.data.snapshot = Some(
-            workers_to_update
-                .iter()
-                .map(|worker| {
-                    let id = registry
-                        .get_id_by_url(worker.url())
-                        .unwrap_or_else(|| WorkerId::from_string(String::new()));
-                    (id, worker.revision())
-                })
-                .collect(),
-        );
+        // retried, which widens the window.
+        context.data.snapshot = Some(write_guards(
+            &app_context.worker_registry,
+            &workers_to_update,
+        ));
 
         context.data.workers_to_update = Some(workers_to_update);
 
@@ -85,6 +81,37 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
         false
     }
+}
+
+/// The id and revision each found worker's rebuild is written back against. A same-URL
+/// replacement carries on the revision of the handle it replaced, so a revision read from a
+/// handle already replaced matches its replacement: the registry must still hold the very
+/// handle found, at that revision, checked under the worker's lock. A worker replaced or gone
+/// before this check gets an id nothing matches, and its write is refused.
+pub(crate) fn write_guards(
+    registry: &WorkerRegistry,
+    workers: &[Arc<dyn Worker>],
+) -> Vec<(WorkerId, u64)> {
+    workers
+        .iter()
+        .map(|worker| {
+            let revision = worker.revision();
+            let id = registry.get_id_by_url(worker.url()).filter(|id| {
+                registry
+                    .apply_if_revision(id, revision, |held| {
+                        (
+                            std::ptr::addr_eq(Arc::as_ptr(held), Arc::as_ptr(worker)),
+                            None,
+                        )
+                    })
+                    .is_some_and(|(held_is_found, _)| held_is_found)
+            });
+            (
+                id.unwrap_or_else(|| WorkerId::from_string(String::new())),
+                revision,
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]

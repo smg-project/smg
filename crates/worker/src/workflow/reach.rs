@@ -159,14 +159,24 @@ pub(super) async fn http_reachable_with(
 }
 
 /// Whether an HTTP server, not a gRPC one, answers the health route of `url`, with any status.
-/// It sends no key, so a registration learns the transport before it sends one.
+/// It sends no credential, neither the key nor the address's userinfo, so a registration learns
+/// the transport before it sends one.
 pub(super) async fn answers_http(
     url: &str,
     timeout_secs: u64,
     client: &Client,
 ) -> Result<(), String> {
+    let mut health = url::Url::parse(&http_health_url(url)?).map_err(|_| {
+        format!(
+            "Health check failed: invalid URL {}",
+            Endpoint::redacted_str(url)
+        )
+    })?;
+    // Setting them fails only on an address that cannot hold a userinfo, which has none.
+    let _ = health.set_username("");
+    let _ = health.set_password(None);
     let answer = client
-        .get(http_health_url(url)?)
+        .get(health)
         .timeout(Duration::from_secs(timeout_secs))
         .send()
         .await
