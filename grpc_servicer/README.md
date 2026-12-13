@@ -1335,8 +1335,12 @@ livenessProbe:
 ### SGLang
 
 ```bash
-sglang serve --model-path meta-llama/Llama-2-7b-hf --grpc-mode
+python -m smg_grpc_servicer.sglang --model-path meta-llama/Llama-2-7b-hf --port 50051
 ```
+
+On SGLang `< 1.0`, `sglang serve --model-path meta-llama/Llama-2-7b-hf --grpc-mode`
+also launches the servicer. SGLang `1.0+` restricts `--grpc-mode` to
+`--encoder-only`, so use `python -m smg_grpc_servicer.sglang` directly.
 
 With an object storage source (`s3://`, `gs://`, or `az://`), the frontend
 prepares SGLang's metadata cache before reading model configuration. Weights
