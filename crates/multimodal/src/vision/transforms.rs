@@ -5859,6 +5859,8 @@ struct StridedTaps {
     /// The first tap of the run's first entry.
     first_tap: usize,
     /// How far the first tap moves from one entry to the next (at least 1).
+    /// A run of one entry has no stride and reads 1 here, which no path
+    /// takes for a stride ([`cubic_whole_stride`]).
     stride: usize,
     /// The weights of every entry of the run.
     weights: [f32; 4],
@@ -6122,11 +6124,14 @@ enum CubicPath {
 }
 
 /// The stride of `run`, the strided run of `axis` ([`StridedTaps::of`]),
-/// where it covers every entry of the axis but at most four clamped at the
-/// edges (a whole ratio; a run of one entry has a stride of 1); `None`
-/// otherwise, and then [`torch_cubic_path`] takes the nesting.
+/// where it has two entries or more and covers every entry of the axis but
+/// at most four clamped at the edges (a whole ratio); `None` otherwise, and
+/// then [`torch_cubic_path`] takes the nesting. A run of one entry has no
+/// stride: an axis of one output, or a short axis (two to five outputs)
+/// whose ratio is not whole or whose only unclamped entry is one, gives
+/// `None`.
 fn cubic_whole_stride(axis: &[([usize; 4], [f32; 4])], run: Option<&StridedTaps>) -> Option<usize> {
-    run.filter(|run| run.entries.len() + 4 >= axis.len())
+    run.filter(|run| run.entries.len() > 1 && run.entries.len() + 4 >= axis.len())
         .map(|run| run.stride)
 }
 
@@ -6134,7 +6139,8 @@ fn cubic_whole_stride(axis: &[([usize; 4], [f32; 4])], run: Option<&StridedTaps>
 /// `x_axis` and `y_axis`, whose strided runs are `x_run` and `y_run`
 /// ([`StridedTaps::of`]). The width dots are kept only where the resize has
 /// at least [`CUBIC_KEPT_MIN_VALUES`] values, where each axis has a whole
-/// stride ([`cubic_whole_stride`]), and where the width stride is at most
+/// stride ([`cubic_whole_stride`]: a strided run of two entries or more),
+/// and where the width stride is at most
 /// the bound for the height stride: any width stride at a height stride of 1
 /// (each source row read by four output rows), [`CUBIC_FIXED_STRIDE`] at 2,
 /// [`CUBIC_THIRD_MAX_STRIDE`] at 3 and [`CUBIC_UNSHARED_MAX_STRIDE`] at 4 or
@@ -6936,7 +6942,8 @@ mod tests {
     /// of each of its bounds; stride 16 at height strides 1 and 7; widths of
     /// whole runs and a part of one at strides 1, 2, 4 and 5, one over a
     /// source of six rows where the next run's first output row reads a row
-    /// the last run read; the 2x and 4x of the Phi-3 canvases; ratios that are
+    /// the last run read (the kept road alone: its height run is one entry,
+    /// so the path takes the nesting); the 2x and 4x of the Phi-3 canvases; ratios that are
     /// not whole, upscales and single pixels. It fails on any value whose bits
     /// differ; which path a resize takes, which no value shows, is
     /// [`the_cubic_path_is_chosen_by_both_strides`]'s.
@@ -7074,6 +7081,36 @@ mod tests {
         assert_eq!(cubic_path_of(2 * 64, 2 * 64, 64, 64), kept(2));
         assert_eq!(cubic_path_of(2 * 64, 2 * 63, 64, 63), CubicPath::Nested);
         assert_eq!(cubic_path_of(2 * 4096, 2, 4096, 1), CubicPath::Nested);
+        // A short axis (five outputs or fewer) whose strided run is one entry
+        // has no stride: a ratio that is not whole, an output of one, a whole
+        // ratio with one unclamped entry, the same size, an upscale. Each
+        // takes the nesting, whatever the other axis's stride.
+        for (w, h, out_w, out_h) in [
+            (4096, 1001, 2048, 4),
+            (204_800, 1001, 2048, 4),
+            (4096, 1002, 2048, 4),
+            (4096, 999, 2048, 4),
+            (2 * 1400, 6, 1400, 3),
+            (2 * 4096, 4, 4096, 4),
+            (2 * 4096, 4, 4096, 5),
+            (2 * 4096, 3000, 4096, 1),
+            (4, 2 * 4096, 1, 4096),
+            (7, 2 * 4096, 2, 4096),
+        ] {
+            assert_eq!(
+                cubic_path_of(w, h, out_w, out_h),
+                CubicPath::Nested,
+                "{w}x{h} -> {out_w}x{out_h}"
+            );
+        }
+        // A real stride on a short axis (two entries or more at a whole
+        // ratio) keeps what the bounds say.
+        assert_eq!(cubic_path_of(4096, 1000, 2048, 4), kept(2));
+        assert_eq!(cubic_path_of(2 * 2048, 8, 2048, 2), kept(2));
+        assert_eq!(cubic_path_of(3 * 1400, 9, 1400, 3), kept(3));
+        assert_eq!(cubic_path_of(4 * 1024, 16, 1024, 4), kept(4));
+        assert_eq!(cubic_path_of(6 * 1024, 16, 1024, 4), CubicPath::Nested);
+        assert_eq!(cubic_path_of(8, 2 * 2048, 2, 2048), kept(4));
     }
 
     /// A row of 336 columns (the Phi-3 global view's) is one run of columns,
