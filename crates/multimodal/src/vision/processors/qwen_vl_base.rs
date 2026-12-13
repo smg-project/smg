@@ -251,8 +251,8 @@ impl SubPatchSplit {
     /// The split of the image layouts for `patch_size`.
     fn for_image(patch_size: usize) -> Self {
         match patch_size {
-            0..8 => Self::Rows,
-            8..16 => Self::Short,
+            0..rgb_runs::SHORT_RUN => Self::Rows,
+            rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN => Self::Short,
             _ => Self::Whole,
         }
     }
@@ -260,7 +260,7 @@ impl SubPatchSplit {
     /// The split of the video layout for `patch_size`, which takes one call
     /// for a sub-patch's rows at every side.
     fn for_video(patch_size: usize) -> Self {
-        if (8..16).contains(&patch_size) {
+        if (rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN).contains(&patch_size) {
             Self::Short
         } else {
             Self::Whole
@@ -3763,13 +3763,13 @@ mod layout_tests {
     /// call from sixteen.
     #[test]
     fn each_patch_side_takes_the_split_of_its_run() {
-        use crate::vision::rgb_runs::{split_counts, RgbSplitter};
+        use crate::vision::rgb_runs::{split_counts, RgbSplitter, SHORT_RUN, WHOLE_RUN};
         for patch in 1..=40 {
             let image = SubPatchSplit::for_image(patch);
             let video = SubPatchSplit::for_video(patch);
             let (image_expected, video_expected) = match patch {
-                1..8 => (SubPatchSplit::Rows, SubPatchSplit::Whole),
-                8..16 => (SubPatchSplit::Short, SubPatchSplit::Short),
+                1..SHORT_RUN => (SubPatchSplit::Rows, SubPatchSplit::Whole),
+                SHORT_RUN..WHOLE_RUN => (SubPatchSplit::Short, SubPatchSplit::Short),
                 _ => (SubPatchSplit::Whole, SubPatchSplit::Whole),
             };
             assert_eq!(
@@ -3798,7 +3798,7 @@ mod layout_tests {
             );
             if cfg!(target_arch = "x86_64") && RgbSplitter::detect().is_vector() {
                 let steps = if image == SubPatchSplit::Short {
-                    short * patch * if patch > 8 { 2 } else { 1 }
+                    short * patch * if patch > SHORT_RUN { 2 } else { 1 }
                 } else {
                     // A row of eight to fifteen pixels split a call a row
                     // takes the same steps inside `split`; none here.

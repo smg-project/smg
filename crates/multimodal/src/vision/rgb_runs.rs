@@ -120,7 +120,7 @@ impl RgbSplitter {
         run: usize,
     ) {
         debug_assert!(
-            (8..16).contains(&run),
+            (SHORT_RUN..WHOLE_RUN).contains(&run),
             "a run of {run} pixels: the in-place steps cover eight to fifteen"
         );
         #[cfg(test)]
@@ -135,6 +135,18 @@ impl RgbSplitter {
         });
     }
 }
+
+/// The shortest run [`RgbSplitter::split_rows_short`] takes: one
+/// eight-pixel step of the vector path fits in a row of it. A sub-patch
+/// whose rows are shorter has no step to take in place, so the image
+/// layouts keep a splitter call a row for it.
+pub(crate) const SHORT_RUN: usize = 8;
+
+/// The shortest run a sub-patch's rows go to [`RgbSplitter::split_rows`]
+/// with in the image layouts: a row of it holds one sixteen-pixel step of
+/// the vector path, which `split_rows` takes in place at a run of exactly
+/// sixteen. Runs from [`SHORT_RUN`] up to it go to `split_rows_short`.
+pub(crate) const WHOLE_RUN: usize = 16;
 
 #[cfg(test)]
 thread_local! {
