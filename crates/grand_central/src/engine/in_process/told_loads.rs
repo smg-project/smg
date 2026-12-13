@@ -120,8 +120,6 @@
 //! document with more signals. After that, one rank costs no allocation
 //! for its values. Several ranks cost one list of the document's columns.
 
-use std::sync::Arc;
-
 use smg_worker::load::state::LoadSnapshot;
 
 use super::{
@@ -144,10 +142,11 @@ impl InProcess {
     /// `newest`. An upkeep repeats the snapshot at hand if the previous
     /// upkeep owed a whole read of the registry and did not make it.
     ///
-    /// Load limits receive the snapshot even without a registry. Stages
-    /// that keep reports hear them only after `follow_so_far` and only
-    /// with a registry. Each new report goes to every such stage before
-    /// the next report. Its named values share one row in `cells`.
+    /// An engine with no such stage returns at once. Else the registry's
+    /// ready words are heard first ([`Self::follow_so_far`]), and nothing
+    /// is told while the task follows no registry. Each new report is
+    /// found once and told to every such stage, ahead of the next: its
+    /// named values stand in `cells`, the one row the task keeps for them.
     /// A stage's panic at a report is held and counted
     /// ([`Self::upkeep_faults`]), each report under a catch of its own:
     /// the stage hears the ones behind it.
@@ -155,10 +154,13 @@ impl InProcess {
         &self,
         members: &mut Option<Follow>,
         cells: &mut SignalCells,
-        newest: &Arc<LoadSnapshot>,
+        newest: &LoadSnapshot,
     ) {
         let document = self.document.load();
         let engine = document.spec.engine();
+        // The load limits of an admission that is on read the snapshot first,
+        // under the task's catch: each worker's new report restates its
+        // part ([`Self::admitted_loads`]).
         if engine.admitted().is_some() {
             let now = tokio::time::Instant::now().into_std();
             let _restated = self.held(|| self.admitted_loads(newest, now));

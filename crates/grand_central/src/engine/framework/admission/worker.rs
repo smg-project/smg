@@ -16,8 +16,8 @@ use tracing::warn;
 
 use super::{
     fits, has_room, member_among, over_bit, reaches, uncounted_bit, under, Admitted, Held, Key,
-    LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, NOT_READY,
-    SLACK, UNCOUNTED, UNDER_SLACK,
+    LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, NOT_READY, SLACK,
+    UNCOUNTED, UNDER_SLACK,
 };
 use crate::{
     engine::{
@@ -60,7 +60,7 @@ impl Admitted {
         if due(self.valid_through.load(Acquire)) {
             let mut kept = self.kept.lock();
             if due(self.valid_through.load(Relaxed)) {
-                self.restated(&mut kept, Update::Refresh, clock, now);
+                self.restated(&mut kept, None, clock, now, false);
             }
         }
     }
