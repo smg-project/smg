@@ -73,6 +73,18 @@ pub fn parse(page: &str) -> Vec<Sample> {
 /// The sum of the samples of `name` that carry every label of `labels`, or
 /// `None` where no sample does.
 pub fn sum(samples: &[Sample], name: &str, labels: &BTreeMap<String, String>) -> Option<f64> {
+    // In `a{...} - b{...} - c`, each term needs a sample in this scrape. `labels` selects c.
+    let mut remaining = name;
+    let mut difference: Option<f64> = None;
+    while let Some((series, selector)) = remaining.split_once('{') {
+        let (filters, rest) = self::labels(selector)?;
+        remaining = rest.strip_prefix(" - ")?;
+        let value = sum(samples, series, &filters)?;
+        difference = Some(difference.map_or(value, |left| left - value));
+    }
+    if let Some(left) = difference {
+        return Some(left - sum(samples, remaining, labels)?);
+    }
     let mut matching = samples
         .iter()
         .filter(|sample| {

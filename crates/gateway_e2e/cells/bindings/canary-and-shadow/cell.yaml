@@ -1,20 +1,24 @@
-shows: A canary of a quarter decides about a quarter of the requests, and the binding's shadow, asked beside the rest alone, picks the other worker for half of them while one worker serves every request.
+shows: The canary takes about a quarter of the unkeyed requests, the shadow picks only for the rest, and one worker receives all 400.
 
 workers:
   - name: a
   - name: b
 
-# The requests carry no routing key, so the canary draws each one apart.
-# Its share of 400 at a quarter lies in 51 to 155 but once in a billion
-# runs. Raise `percent` to 50 and `next` decides about 200: the cell fails.
 script:
-  - send: { as: chats, count: 400 }
+  # Either worker can register first. Eight waiting requests put b at the default overload threshold.
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send: { as: chats, count: &requests 400 }
 
 expect:
   - answers:
       of: chats
       status: 200
-      one_worker: true
+      worker: { a: *requests }
+  - received: { a: *requests, b: 0 }
+  # Each unkeyed request gets a fresh draw. At 25%, about one run in a billion misses this range.
+  # At 50%, about 200 requests take the canary and break the upper bound.
   - metric:
       name: smg_worker_selection_total
       labels: { policy: next }
@@ -22,37 +26,43 @@ expect:
       max: 155
   - metric:
       name: smg_worker_selection_total
+      is: *requests
+  # Only next and stable can make live picks. In a difference, labels select the last term.
+  - metric:
+      name: >-
+        smg_worker_selection_total{}
+        - smg_worker_selection_total{policy="next"}
+        - smg_worker_selection_total
       labels: { policy: stable }
-      min: 245
-      max: 349
+      is: 0
+  # Each stable pick gets one shadow. For an odd count, either worker can get twin's extra turn.
   - metric:
-      name: smg_worker_selection_total
-      is: 400
-  # The shadow is asked once beside each request stable decides, and never
-  # beside the canary's, so its count lies in stable's bounds.
+      name: smg_worker_selection_total{policy="stable"} - smg_policy_shadow_decisions_total
+      is: 0
   - metric:
-      name: smg_policy_shadow_decisions_total
-      labels: { binding: "0" }
-      min: 245
-      max: 349
-  # twin alternates, so it meets the live worker on half its turns, and
-  # names the worker that served none on the other half.
+      name: >-
+        smg_policy_shadow_decisions_total{}
+        - smg_policy_shadow_decisions_total{binding="0",side="single",kind="agreed"}
+        - smg_policy_shadow_decisions_total
+      labels: &other_target { binding: "0", side: single, kind: other-target }
+      is: 0
   - metric:
-      name: smg_policy_shadow_decisions_total
-      labels: { binding: "0", side: single, kind: agreed }
-      min: 122
-      max: 175
-  - metric:
-      name: smg_policy_shadow_decisions_total
-      labels: { binding: "0", side: single, kind: other-target }
-      min: 122
-      max: 175
+      name: >-
+        smg_policy_shadow_decisions_total{binding="0",side="single",kind="agreed"}
+        - smg_policy_shadow_decisions_total
+      labels: *other_target
+      min: -1
+      max: 1
   - metric:
       name: smg_policy_shadow_decisions_total
       labels: { binding: "0", side: single, kind: skipped }
+      is: 0
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: other-outcome }
       is: 0
   # No request to the gateway stays open, so it reads every body whole.
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: buffered }
-      is: 400
+      is: *requests
