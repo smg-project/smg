@@ -964,6 +964,14 @@ fn stated_limit(
     if class.starts_with("Replace ahead") {
         return true;
     }
+    // A seed whose decode ends in U+FFFD takes main's seed handling.
+    if seed > 0
+        && native
+            .decode(&ids[..seed], skip)
+            .is_ok_and(|text| text.ends_with('\u{FFFD}'))
+    {
+        return true;
+    }
     // A seed whose trailing byte run follows (or ends in) an id with no
     // token takes main's seed handling.
     if seed > 0 {

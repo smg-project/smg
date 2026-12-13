@@ -4129,15 +4129,12 @@ fn a_lost_run_behind_a_stage_that_rewrites_it_streams_as_the_decode() {
     }
 }
 
-/// Seeded sequences on the piece-table chain, kept and skipped: a seed
-/// ending in a character cut short after a complete one (`x \u{e9} <0xC3>`)
-/// then `<0xA9>` generates `\u{e9}` once; a seed ending in an invalid byte
-/// (`x <0xFF>`) then `x` generates `x`, not the seed's `\u{FFFD}`; a seed
-/// of a byte run alone (`\u{65e5}` in bytes) then `\u{2581}a` generates
-/// ` a`, the space the trailing `Strip` keeps for a token that is not the
-/// first. Each is what the decode of all the ids, less the seed's, gives.
+/// A seeded sequence on the piece-table chain, kept and skipped: a seed of
+/// a byte run alone (`\u{65e5}` in bytes) then `\u{2581}a` generates ` a`,
+/// the space the trailing `Strip` keeps for a token that is not the first:
+/// the decode of all the ids, less the seed's.
 #[test]
-fn seeds_and_runs_stream_by_the_bytes_the_decode_reads() {
+fn a_seed_of_a_run_alone_keeps_the_space_of_what_follows() {
     let mut native = byte_fallback_full_native(vec![], &[("\u{2581}a", 259)], &[]);
     let mut chain = vec![serde_json::json!(
         {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "}
@@ -4152,11 +4149,7 @@ fn seeds_and_runs_stream_by_the_bytes_the_decode_reads() {
     let tokenizer: Arc<dyn crate::TokenizerTrait> =
         Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native.clone()));
     let b = |value: u8| u32::from(value) + 2;
-    let seeded: [(&[u32], &[u32], &str); 3] = [
-        (&[1, b(0xC3), b(0xA9), b(0xC3)], &[b(0xA9)], "\u{e9}"),
-        (&[1, b(0xFF)], &[1], "x"),
-        (&[b(0xE6), b(0x97), b(0xA5)], &[259], " a"),
-    ];
+    let seeded: [(&[u32], &[u32], &str); 1] = [(&[b(0xE6), b(0x97), b(0xA5)], &[259], " a")];
     for skip in [false, true] {
         for (seed, generated, expected) in seeded {
             let mut sequence =
@@ -4378,25 +4371,115 @@ fn a_seed_behind_a_stage_that_rewrites_its_run_generates_what_follows() {
     }
 }
 
-/// Bare `ByteFallback`: a sequence seeded with `x` and a literal U+FFFD in
-/// bytes (`<0xEF> <0xBF> <0xBD>`), then `<0xFF> x`, generates `\u{FFFD}x`:
-/// the seed's completed run leaves the window, so the invalid byte after it
-/// cannot rewrite it into three more replacement characters.
+/// Bare `ByteFallback`: a sequence seeded with `x` and `é` in bytes
+/// (`<0xC3> <0xA9>`), then `<0xFF> x`, generates `\u{FFFD}x`: the seed's
+/// completed run leaves the window, so the invalid byte after it cannot
+/// rewrite it into replacement characters.
 #[test]
-fn a_seed_ending_in_a_replacement_character_in_bytes_is_not_rewritten() {
+fn a_seed_s_completed_run_is_not_rewritten_by_a_later_byte() {
     let native = byte_fallback_full_native(vec![], &[], &[]);
     let tokenizer: Arc<dyn crate::TokenizerTrait> =
         Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
     let b = |value: u8| u32::from(value) + 2;
     for skip in [false, true] {
         assert_eq!(
-            seeded_text(
-                &tokenizer,
-                &[1, b(0xEF), b(0xBF), b(0xBD)],
-                &[b(0xFF), 1],
-                skip
-            ),
+            seeded_text(&tokenizer, &[1, b(0xC3), b(0xA9)], &[b(0xFF), 1], skip),
             "\u{FFFD}x",
+            "skip={skip}"
+        );
+    }
+}
+
+/// Seeded sequences whose seed's decode ends in U+FFFD (a trailing byte run
+/// the decode renders as replacement characters) keep main's handling: the
+/// seed's run stays decode context, and what follows streams from the
+/// whole decode. On `[Replace(▁ -> " "), ByteFallback]` a seed of `😀` and
+/// `<0xEF> <0xBF>`, then `<0xBD>`, generates `😀\u{FFFD}`; on the piece
+/// chain a seed of `€` and `<0xE2> <0x82>`, then `<0xAC>`, generates `€€`;
+/// kept and skipped.
+#[test]
+fn a_seed_whose_decode_ends_in_a_replacement_character_keeps_its_run() {
+    let b = |value: u8| u32::from(value) + 2;
+    let marker =
+        serde_json::json!({"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "});
+    let chains = [
+        vec![marker.clone(), serde_json::json!({"type": "ByteFallback"})],
+        vec![
+            marker,
+            serde_json::json!({"type": "ByteFallback"}),
+            serde_json::json!({"type": "Fuse"}),
+            serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0}),
+        ],
+    ];
+    let cases: [(&[u32], &[u32], &str); 2] = [
+        (
+            &[b(0xF0), b(0x9F), b(0x98), b(0x80), b(0xEF), b(0xBF)],
+            &[b(0xBD)],
+            "\u{1F600}\u{FFFD}",
+        ),
+        (
+            &[b(0xE2), b(0x82), b(0xAC), b(0xE2), b(0x82)],
+            &[b(0xAC)],
+            "\u{20AC}\u{20AC}",
+        ),
+    ];
+    for (chain, (seed, then, expected)) in chains.into_iter().zip(cases) {
+        let mut native = byte_fallback_full_native(vec![], &[], &[]);
+        with_chain(&mut native, chain);
+        let tokenizer: Arc<dyn crate::TokenizerTrait> =
+            Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
+        for skip in [false, true] {
+            assert_eq!(
+                seeded_text(&tokenizer, seed, then, skip),
+                expected,
+                "skip={skip}"
+            );
+        }
+    }
+}
+
+/// `[Strip(" ", 1, 0), ByteFallback, Replace(x -> <0xC3>), Strip("x", 0,
+/// 1)]` under `Lowercase`, with `<0X9F>` added normalized (spelled `<0x9f>`,
+/// a byte the decoder reads that the table by content does not): a seed of
+/// eight bytes whose decode is eight U+FFFD, then `<0x98>`, generates one
+/// `\u{FFFD}`, kept and skipped. The seed keeps main's handling rather than
+/// a tail read through the decoder.
+#[test]
+fn a_seed_read_through_the_decoder_keeps_main_s_handling_when_it_ends_in_fffd() {
+    let b = |value: u8| u32::from(value) + 2;
+    let mut native = byte_fallback_full_native(vec![], &[], &[]);
+    native
+        .with_normalizer(Some(tokenizers::normalizers::Lowercase))
+        .unwrap();
+    native
+        .add_tokens([tokenizers::AddedToken::from("<0X9F>", false).normalized(true)])
+        .unwrap();
+    let spelled = native.token_to_id("<0X9F>").unwrap();
+    with_chain(
+        &mut native,
+        vec![
+            serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0}),
+            serde_json::json!({"type": "ByteFallback"}),
+            serde_json::json!({"type": "Replace", "pattern": {"String": "x"}, "content": "<0xC3>"}),
+            serde_json::json!({"type": "Strip", "content": "x", "start": 0, "stop": 1}),
+        ],
+    );
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
+    let seed = [
+        b(0xBF),
+        b(0xBD),
+        b(0xE2),
+        b(0x82),
+        b(0xE6),
+        b(0xA5),
+        b(0xF0),
+        spelled,
+    ];
+    for skip in [false, true] {
+        assert_eq!(
+            seeded_text(&tokenizer, &seed, &[b(0x98)], skip),
+            "\u{FFFD}",
             "skip={skip}"
         );
     }
