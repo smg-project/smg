@@ -1048,9 +1048,10 @@ fn a_held_request_is_named_the_workers_sent_its_prefix_among_its_places() {
     assert_eq!(bed.holders(&asked, NOW).len(), 16);
 }
 
-/// A token tree's workers are named among the places too: it hands eight at most, so under a sample
-/// of four a request held to two of them is named both under every seed. Classic takes every
-/// candidate among them (`select_matched_candidate`, `model_gateway/src/policies/cache_aware.rs`).
+/// A token tree's workers are named among the places too: it hands eight at most, which the
+/// built-in sample of sixteen never cuts, so the bed samples four: a request held to two of them is
+/// named both under every seed. Classic takes every candidate among them
+/// (`select_matched_candidate`, `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_held_request_is_named_a_trees_workers_among_its_places() {
     let (affinity, _) = lending(false);
@@ -1313,10 +1314,11 @@ fn a_string_tree_names_the_worker_a_text_was_sent_to() {
 
 /// A text request reads no index (an index speaks of token blocks): beside an index that holds a
 /// block it is still decided in the string tree, and a tokenized one is never asked for a text
-/// entry. A text request whose host lends no string tree is named no holder. With both trees and no
-/// index each request is decided in the tree of its kind: a text request is asked for its token
-/// entry first, names none, and is decided in the string tree. Classic asks its index only for
-/// token ids (`select_worker`, `model_gateway/src/policies/cache_aware.rs`).
+/// entry. A text request whose host lends no string tree is never asked for a text entry either,
+/// and is named no holder where its host names it no token entry. With both trees and no index each
+/// request is decided in the tree of its kind: a text request is asked for its token entry first,
+/// names none, and is decided in the string tree. Classic asks its index only for token ids
+/// (`select_worker`, `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_request_of_text_is_decided_in_the_string_tree_beside_an_index() {
     let (affinity, _tree) = lending_text(true);

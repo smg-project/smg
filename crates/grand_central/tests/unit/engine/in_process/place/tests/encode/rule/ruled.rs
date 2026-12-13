@@ -49,8 +49,9 @@ fn first_given_up(heard: &[(String, WorkerId)]) -> (WorkerId, WorkerId) {
 }
 
 /// The second decision, held to the rule's workers, finds the one pair the rule takes in two long
-/// lists; no whole-list decision names it (each pair worker holds one request more). Classic places
-/// it (`placement.rs:2907-2955`, `:3038-3039`, `:3069-3071`, `:3101-3102`, main `bd55beae5`).
+/// lists: each pair worker holds one request more, so no whole-list decision names it while another
+/// stands. Classic places it (`placement.rs:2907-2955`, `:3038-3039`, `:3069-3071`, `:3101-3102`,
+/// main `bd55beae5`).
 #[test]
 fn the_one_pair_a_rule_takes_in_two_long_lists_is_found_for_a_request_with_items() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));

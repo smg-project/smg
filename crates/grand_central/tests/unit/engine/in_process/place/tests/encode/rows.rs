@@ -469,8 +469,8 @@ fn a_shed_is_made_over_the_decodes_that_take_the_images() {
 }
 
 /// The decision's word of the decodes stands beside a prefill no encoder serves: the pass leaves
-/// out the second prefill, so the decision sheds over the one decode, over its thresholds, and says
-/// so.
+/// out the second prefill; the first stands beside the one decode, which is over its thresholds, so
+/// the decision sheds over the decodes and says so.
 #[test]
 fn a_shed_over_the_decodes_stands_beside_a_prefill_no_encoder_serves() {
     // The shed stands under a rule that takes the second prefill and no decode, as a pair's does
@@ -495,8 +495,8 @@ fn a_shed_over_the_decodes_stands_beside_a_prefill_no_encoder_serves() {
 }
 
 /// Places of the encoders alone ([`EncodeLists::encoders_places`]) hold an encode request's pair to
-/// the prefills those encoders serve: a prefill that hands to an encoder outside the places is left
-/// out.
+/// the prefills those encoders serve: a prefill that hands only to encoders outside the places is
+/// left out.
 #[test]
 fn places_of_the_encoders_hold_the_pair_to_the_prefills_they_serve() {
     // The decision sheds over the prefills left in and the shed stands; with no places stated both
@@ -529,8 +529,9 @@ fn places_of_the_encoders_hold_the_pair_to_the_prefills_they_serve() {
 }
 
 /// The other way round: where the decode must take images, the pass leaves out the second decode
-/// (it takes none), so the decision sheds over the prefills and says so; the shed stands under a
-/// rule that takes no prefill.
+/// (it takes none); the first stands beside the one prefill, which is over its thresholds, so the
+/// decision sheds over the prefills and says so, as it does with both decodes taking images. The
+/// shed stands under a rule that takes no prefill.
 #[test]
 fn a_shed_over_the_prefills_stands_beside_a_decode_that_takes_no_images() {
     let engine = shedding();

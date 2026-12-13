@@ -174,9 +174,10 @@ const fn state(
 ///
 /// Sixteenth: the binding steers, the one decode is not ready, and a prefill over its thresholds at
 /// its limit stands beside one that is not ready. No class has an open partner, so the prefill
-/// side's own run ends ahead of its filters. The pass that reads the shed's stage ends at the veto
-/// with the limit aside, and at the health stage with the limit listed first (it drops the prefill
-/// over its thresholds). So the shed takes its name under the presets' order: `partnered`.
+/// side's own run ends ahead of its filters. The pass that reads the shed's stage sets the limit
+/// aside and ends at the veto; with the limit in it, listed first, that pass would end at the
+/// health stage (it drops the prefill over its thresholds). So the shed takes its name under the
+/// presets' order: `partnered`.
 ///
 /// Seventeenth and eighteenth: the veto is ahead of the health stage and the prefill at its limit
 /// is the one that is not ready. The seventeenth states a hard demand under a binding that sheds:
@@ -190,8 +191,8 @@ const fn state(
 /// Nineteenth: a route's rule takes the prefill at its limit, which is not ready, and refuses the
 /// one over its thresholds. The first decision reads both and is shed as saturated, so the rule is
 /// asked. The decision among the rule's workers reads that prefill alone, and the pass that reads
-/// its shed's stage ends at the health stage with the limit aside, and at the limit (a wait) with
-/// it listed first.
+/// its shed's stage sets the limit aside and ends at the health stage; with the limit in it, listed
+/// first, it would end at the limit (a wait).
 ///
 /// Twentieth: the prefill the rule refuses stands and the first decision takes it; no target holds,
 /// so the rule is asked. The decision among the rule's workers is held to the one prefill as its
@@ -491,7 +492,8 @@ fn heard(engines: Engines, state: &State) -> (Told, String) {
     // first ends where one with the limit aside ends, unless the limit is on the prefill the next
     // filter keeps: the one over its thresholds before the health stage, the one not ready before
     // the veto. Nothing here states places, and the encode pass and a demand leave both lists
-    // whole, so a state that does not put the limit there stops here.
+    // whole, so under no rule the pass that sets the limit aside reads both prefills: a state that
+    // does not put the limit there stops here.
     let any = |kind: char| listed().any(|word| word.starts_with(kind));
     let two = !state.ruled && listed().count() == 2 && any('v') && any('u');
     let kept = if state.veto_first { 'u' } else { 'v' };

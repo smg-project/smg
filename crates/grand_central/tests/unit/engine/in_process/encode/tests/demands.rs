@@ -121,9 +121,10 @@ fn a_list_the_demand_leaves_nobody_sheds_an_encode_request_under_that_demands_st
 }
 
 /// A request with no item takes no encoder: it is a retry behind its encoders, so its pair is held
-/// to the demand as a pair's own request, and shed for the same side. Classic router decides a
-/// retry as its pair alone, on the kept plan's wire
-/// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs:772-775` on main 6ac213f53).
+/// to the demand as a pair's own request, and where a side holds no worker on the runtime it is
+/// shed for the same side. Classic router decides a retry as its pair alone, on the kept plan's
+/// wire (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs:772-775` on main
+/// 6ac213f53).
 #[test]
 fn a_request_with_no_item_is_held_to_its_demand_as_its_pair_alone() {
     let mut host = Host::of(2, 2, 1);
@@ -306,9 +307,9 @@ fn a_requests_vision_is_its_encoders_to_meet_where_it_has_items() {
 
 /// With an item, a demand whose every part is the encoders' judges no side
 /// ([`Demands::beside_encoders`]); a completion's bound judges the decodes alone, the input's bound
-/// each side. A judged side keeps its places in the thread's list; a list still holding its mark is
-/// a side not walked. A window under the asked bounds is walked, keeps nobody and sheds under the
-/// window's stage.
+/// each side. A judged side is walked where a worker of its list may fail its part, and then keeps
+/// its places in the thread's list; a list still holding its mark is a side not walked. A window
+/// under the asked bounds is walked, keeps nobody and sheds under the window's stage.
 #[test]
 fn a_demand_for_the_media_alone_judges_no_side_of_the_requests_pair() {
     // A place no list holds: the mark of a list that was not written.
@@ -469,7 +470,7 @@ fn an_encoder_off_the_requests_runtime_is_no_encoder_of_the_request() {
     // no wire.
     assert_eq!(answered(&far, reference, seven), Err("ec-compatible"));
     // Rung 4: an encoder that processes references without pushing is no pushing encoder for rung 3
-    // (the rendezvous encoder takes no reference, `:2580`).
+    // (the classic router's rendezvous encoder takes no reference, whatever it states, `:2580`).
     let far = fleet((7, 7), [Enc::on(7), Enc::on(8).processing(false)]);
     assert_eq!(answered(&far, reference, seven), Err("encode-media"));
 }

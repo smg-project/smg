@@ -418,6 +418,8 @@ fn a_held_requests_fold_keeps_the_rows_its_stages_leave() {
             let middle = pool.len() / 2;
             let ids: Vec<WorkerId> = pool.iter().map(|c| c.id).collect();
             let places: Vec<u32> = (0..pool.len() as u32).collect();
+            // A mask as long as the pool that names its first place twice:
+            // over two rows or more it leaves the last row free.
             let doubled: Vec<u32> = places.iter().map(|at| at.saturating_sub(1)).collect();
             let spread: Vec<u32> = (0..=pool.len() as u32)
                 .filter(|at| at % 2 == 0 || *at == pool.len() as u32)
@@ -522,7 +524,8 @@ fn a_held_requests_fold_keeps_the_rows_its_stages_leave() {
 
 /// A request left to the binding's assignment is placed over the rows the profile's filters keep
 /// ([`Engine::assign`]); the folded and staged engines agree under each assignment a rule names and
-/// under none, with a host's mask on one row, every row, or as many places as the pool holds.
+/// under none, with a host's mask on one row, every row, or as many places as the pool holds with
+/// the last row left free, where it holds two or more (`doubled`).
 #[test]
 fn an_assignment_over_the_folded_test_places_as_one_asked_a_stage_at_a_time() {
     use crate::stages::filters::tests::filters_of;
@@ -578,6 +581,8 @@ fn an_assignment_over_the_folded_test_places_as_one_asked_a_stage_at_a_time() {
                 let middle = pool.len() / 2;
                 let ids: Vec<WorkerId> = pool.iter().map(|c| c.id).collect();
                 let places: Vec<u32> = (0..pool.len() as u32).collect();
+                // A mask as long as the pool that names its first place
+                // twice: over two rows or more it leaves the last row free.
                 let doubled: Vec<u32> = places.iter().map(|at| at.saturating_sub(1)).collect();
                 for seed in 0..10u64 {
                     let facts = RequestFacts {
@@ -639,8 +644,8 @@ fn an_assignment_over_the_folded_test_places_as_one_asked_a_stage_at_a_time() {
 }
 
 /// An assignment asks the folded test of the profile its binding names ([`Engine::assign`]):
-/// profiles bound crosswise place the lenient one's requests on overloaded rows too, and the strict
-/// one's on none.
+/// profiles bound crosswise, so a binding's place and its profile's index differ; the lenient
+/// one's requests are placed on overloaded rows too, and the strict one's on none.
 #[test]
 fn an_assignment_asks_the_test_of_the_profile_its_binding_names() {
     let profile = |name: &str, filters: Vec<Box<dyn Filter>>| Profile {
@@ -975,13 +980,13 @@ fn a_folded_engine_decides_as_a_staged_one_on_scratches_that_are_kept() {
     );
 }
 
-/// The fold's pass over a side of a pair keeps the rows the staged pass leaves
-/// ([`keep_side_folded`], [`filter`]), held to places or not; under no standing veto it keeps one
-/// exactly where one of the first [`FOLD_LEAD`] rows of the side's classes passes every filter. No
-/// fold is asked of a set that carries none, of a set under the `epd` plan's rules ([`side_fold`]),
-/// or of a side held to places that names its decode by number. The lead's count is held last, by
-/// lists whose first rows of the class are refused: over the whole side, and over a side held to
-/// the places behind those rows.
+/// The fold's pass over a side of a pair keeps the rows the staged pass leaves, wherever it keeps
+/// one ([`keep_side_folded`], [`filter`]), held to places or not; under no standing veto it keeps
+/// one exactly where one of the first [`FOLD_LEAD`] rows of the side's classes passes every
+/// filter. No fold is asked of a set that carries none, of a set under the `epd` plan's rules
+/// ([`side_fold`]), or of a side held to places that names its decode by number. The lead's count
+/// is held last, by lists whose first rows of the class are refused: over the whole side, and over
+/// a side held to the places behind those rows.
 #[test]
 fn a_sides_fold_keeps_the_rows_its_stages_leave() {
     use crate::stages::filters::tests::filters_of;
@@ -1012,6 +1017,8 @@ fn a_sides_fold_keeps_the_rows_its_stages_leave() {
             let middle = pool.len() / 2;
             let ids: Vec<WorkerId> = pool.iter().map(|c| c.id).collect();
             let places: Vec<u32> = (0..pool.len() as u32).collect();
+            // A mask as long as the list that names its first place
+            // twice: over two rows or more it leaves the last row free.
             let doubled: Vec<u32> = places.iter().map(|at| at.saturating_sub(1)).collect();
             let spread: Vec<u32> = (0..=pool.len() as u32)
                 .filter(|at| at % 2 == 0 || *at == pool.len() as u32)
@@ -1522,8 +1529,9 @@ fn a_draw_asks_the_folded_test_of_its_own_profile() {
     );
 }
 
-/// A draw asks the folded test of the profile its binding names: profiles bound crosswise, so the
-/// lenient one hands out overloaded rows and the strict one none.
+/// A draw asks the folded test of the profile its binding names: profiles bound crosswise, so a
+/// binding's place and its profile's index differ; the lenient one hands out overloaded rows and
+/// the strict one none.
 #[test]
 fn a_draw_asks_the_test_of_the_profile_its_binding_names() {
     let profile = |name: &str, filters: Vec<Box<dyn Filter>>| Profile {

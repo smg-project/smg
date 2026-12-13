@@ -788,8 +788,8 @@ fn answered(
 }
 
 /// A retry of an encode request is decided among the places of each list on its wire, and its
-/// decode must take images (here the third): the engine numbers places among the decodes that take
-/// images.
+/// decode must take images (here the third): the engine admits the decodes that take images by the
+/// host's numbering, so the place of the first decode opens no other.
 #[test]
 fn a_retry_of_an_encode_request_takes_a_decode_on_its_wire_that_takes_images() {
     // The classic router decides such a retry as its pair alone, held to the kept plan's wire

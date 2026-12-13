@@ -1550,8 +1550,8 @@ fn the_count_answers_nothing_where_no_one_binding_holds_every_request_to_labels(
 /// request each route makes: single under the single plan, a pair's two sides under a pair's, an
 /// encode request under `epd` alone; a model no binding names is placed at no phase. At a pair's
 /// phase under a plan of one profile the word says no while the document holds a place for a lone
-/// request: another call's answer. A single request passes over the pair when the binding behind it
-/// accepts the prompt size.
+/// request: another call's answer. A single request passes over the pair, and the route serves it
+/// when the binding behind the pair accepts its prompt size.
 #[test]
 fn the_plans_word_answers_for_the_request_a_hosts_route_makes() {
     use crate::engine::framework::Place;
