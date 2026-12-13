@@ -7279,13 +7279,13 @@ mod blend_avx2 {
 
     /// Each sixteen-bit lane of `colors` (a channel value) blended over
     /// white at the alpha in the same lane of `alpha`. The arithmetic's sum
-    /// `value * alpha + 255 * (255 - alpha) + 127` is `65,152 - alpha * (255
-    /// - value)`, and `255 - value` is `value ^ 255` in a lane holding a
-    /// byte: the product is at most 65,025, so the low half `mullo` keeps is
-    /// all of it, and the sum lies in 127..=65,152 within a lane. For every
-    /// sixteen-bit `x`, `x / 255` is the high half of `x * 0x8081` shifted
-    /// right by 7. The lanes holding the alpha itself blend it too; the
-    /// caller drops them.
+    /// `value * alpha + 255 * (255 - alpha) + 127` is
+    /// `65,152 - alpha * (255 - value)`, and `255 - value` is `value ^ 255`
+    /// in a lane holding a byte: the product is at most 65,025, so the low
+    /// half `mullo` keeps is all of it, and the sum lies in 127..=65,152
+    /// within a lane. For every sixteen-bit `x`, `x / 255` is the high half
+    /// of `x * 0x8081` shifted right by 7. The lanes holding the alpha
+    /// itself blend it too; the caller drops them.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn over_white(colors: __m256i, alpha: __m256i) -> __m256i {
