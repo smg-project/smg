@@ -396,7 +396,7 @@ async fn keyed_heads_of_a_silent_port(userinfo: &str) -> Vec<String> {
 
 /// A gRPC engine still loading answers no gRPC probe, but its HTTP/2 server answers a GET the
 /// way a gRPC server does. On either HTTP version the keyless request reads it as gRPC, and no
-/// request carries the key, the address's userinfo or its query.
+/// request carries the key or the address's userinfo.
 #[tokio::test]
 async fn a_grpc_answer_at_a_bare_address_is_never_sent_a_credential() {
     for upstream_http2 in [false, true] {
@@ -412,7 +412,7 @@ async fn a_grpc_answer_at_a_bare_address_is_never_sent_a_credential() {
         };
         let base = serve(axum::Router::new().fallback(answer)).await;
         let addr = base.trim_start_matches("http://");
-        let mut spec = WorkerSpec::new(format!("user:secret@{addr}?token=made-up-token"));
+        let mut spec = WorkerSpec::new(format!("user:secret@{addr}"));
         spec.api_key = Some("host-key".to_owned());
         spec.health.timeout_secs = Some(1);
         let host = ProbingHost::new(upstream_http2, grpc_engine(false));
@@ -437,8 +437,10 @@ async fn a_grpc_answer_at_a_bare_address_is_never_sent_a_credential() {
     }
 }
 
-/// At a bare address with a path and a query, the keyed request goes to the route the keyless
-/// request found an HTTP server at: `/health` joined to the path, the query after it.
+/// At a keyed bare address with a path, the keyed request goes to the route the keyless request
+/// found an HTTP server at, `/health` joined to the path, as the worker's later health checks do.
+/// A keyed bare address with a query or a fragment is refused before any request: the keyless
+/// request may not carry either, so it could not show where the keyed one goes.
 #[tokio::test]
 async fn a_keyed_bare_address_sends_the_key_to_the_route_it_identified() {
     let (sent, received) = mpsc::channel();
@@ -451,21 +453,43 @@ async fn a_keyed_bare_address_sends_the_key_to_the_route_it_identified() {
     };
     let base = serve(axum::Router::new().fallback(answer)).await;
     let addr = base.trim_start_matches("http://");
-    let mut spec = WorkerSpec::new(format!("{addr}/prefix?token=v"));
-    spec.api_key = Some("host-key".to_owned());
-    spec.health.timeout_secs = Some(1);
-    let mut ctx = local_context(host(false), spec);
+    let keyed_context = |url: String| {
+        let mut spec = WorkerSpec::new(url);
+        spec.api_key = Some("host-key".to_owned());
+        spec.health.timeout_secs = Some(1);
+        local_context(host(false), spec)
+    };
 
+    let mut ctx = keyed_context(format!("{addr}/prefix"));
     let result = DetectConnectionModeStep.execute(&mut ctx).await;
-
     assert_eq!(result.expect("registers"), StepResult::Success);
     let requests: Vec<_> = received.try_iter().collect();
     assert_eq!(
         requests,
         [
             (Some("/prefix/health".to_owned()), false),
-            (Some("/prefix/health?token=v".to_owned()), true),
+            (Some("/prefix/health".to_owned()), true),
         ]
+    );
+
+    for url in [format!("{addr}/prefix?token=v"), format!("{addr}/prefix#v")] {
+        let mut ctx = keyed_context(url.clone());
+        let err = DetectConnectionModeStep
+            .execute(&mut ctx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("must name its transport"), "{err}");
+        assert!(!<DetectConnectionModeStep as StepExecutor<
+            WorkerRegistrationWorkflowData<ProbingHost>,
+        >>::is_retryable(&DetectConnectionModeStep, &err));
+        assert_eq!(received.try_iter().count(), 0, "{url}");
+    }
+
+    let mut ctx = keyed_context(format!("{base}/prefix?token=v"));
+    let result = DetectConnectionModeStep.execute(&mut ctx).await;
+    assert_eq!(
+        result.expect("an explicit transport registers"),
+        StepResult::Success
     );
 }
 

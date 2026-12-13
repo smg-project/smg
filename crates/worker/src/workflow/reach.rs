@@ -168,8 +168,9 @@ async fn reachable_at(
     Ok(())
 }
 
-/// The health route of `url`, parsed: `/health` joined to the address's path, the userinfo and
-/// the query kept, the fragment dropped. A scheme the HTTP probe does not take is refused.
+/// The health route of `url`, parsed: `/health` joined to the address's path, the userinfo
+/// kept. The caller refuses a keyed address with a query or a fragment, so the route is the one
+/// the worker's later health checks use. A scheme the HTTP probe does not take is refused.
 fn parsed_health_url(url: &str) -> Result<url::Url, String> {
     // It refuses any scheme but HTTP's and HTTPS's, the address masked.
     http_health_url(url)?;

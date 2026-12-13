@@ -67,6 +67,10 @@ struct HttpProbe {
     policy_guard: Option<PoolTlsPolicyGuard>,
 }
 
+/// The refusal of a keyed address that names no transport and has a query or a fragment.
+const KEYED_ADDRESS_NEEDS_TRANSPORT: &str = "an address with an API key and a query \
+     or fragment must name its transport (http://, https://, grpc:// or grpcs://).";
+
 /// Who the HTTP probe may send the key to.
 #[derive(Clone, Copy)]
 enum KeyTo {
@@ -246,6 +250,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             debug!("{shown} explicitly configured as {connection_mode}");
             connection_mode
         } else if config.api_key.is_some() {
+            // The keyless request that learns the transport cannot carry the query or fragment
+            // (either may hold a credential), so it could not show where the keyed request goes.
+            if url.contains(['?', '#']) {
+                return Err(failed(format!("{shown}: {KEYED_ADDRESS_NEEDS_TRANSPORT}")));
+            }
             let grpc_guard = check_plaintext_inference_pool(host.as_ref(), config);
             let grpc = match &grpc_guard {
                 Ok(guard) => {
@@ -340,7 +349,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
     fn is_retryable(&self, error: &WorkflowError) -> bool {
         let keyed_grpc = matches!(
             error,
-            WorkflowError::StepFailed { message, .. } if message.contains(KEYED_GRPC_NEEDS_TLS)
+            WorkflowError::StepFailed { message, .. }
+                if message.contains(KEYED_GRPC_NEEDS_TLS)
+                    || message.contains(KEYED_ADDRESS_NEEDS_TRANSPORT)
         );
         !keyed_grpc && !is_pool_tls_superseded(error)
     }
