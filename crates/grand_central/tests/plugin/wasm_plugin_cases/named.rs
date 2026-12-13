@@ -276,7 +276,7 @@ fn a_document_is_refused_by_the_path_of_what_it_cannot_name() {
 }
 
 /// A plugin whose row lists lifecycle events is refused under `filter` alone: a filter's stage is
-/// told none. Naming it as a scorer or picker in any profile lifts the refusal.
+/// told none. Naming it as a scorer or picker in another profile lifts the refusal.
 #[test]
 fn a_plugin_that_hears_the_lifecycle_is_refused_under_filter_alone() {
     let runtime = runtime();

@@ -547,8 +547,8 @@ fn a_constructor_spinner_behind_another_constructor_opens_its_breaker_in_either_
             "spinner first {spinner_first}: the spinner's breaker opened: {s:?}"
         );
         if spinner_first {
-            // A hold can spend the budget before the spinner starts. The breaker
-            // can count that budget hit in place of a charged run-out.
+            // A hold before the spinner's constructor leaves that decision `budget_spent`, which
+            // the breaker does not count, so check the floor of five on quiet runs only.
             let quiet = no_hold(
                 "a constructor spinner, its scope first",
                 on_the_cpu,

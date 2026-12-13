@@ -95,7 +95,7 @@ fn a_withheld_session_key_is_withheld_from_the_lifecycle_too() {
     }
 }
 
-/// Profiles bound by one binder share the observer on the first adapter.
+/// Profiles bound by one binder share one observer: the first scorer or picker adapter made.
 #[test]
 fn a_plugin_bound_to_two_profiles_observes_each_event_once() {
     let runtime = runtime();
@@ -805,7 +805,8 @@ fn a_plugin_hears_a_lease_to_its_end_across_a_document_that_builds_its_stage_ane
     // Another `view.max_report_age_ms`, or a `signals` block, keeps no profile whatever its text.
     let viewed = format!(r#""view":{{"max_report_age_ms":5000}},{first}"#);
     let signalled = format!(r#""signals":{{"free":{{"unit":"blocks"}}}},{first}"#);
-    // An apply that removes the plugin ends its lease delivery, including after re-addition.
+    // An apply that names the plugin in no profile ends its hearing of this lease; naming it again
+    // does not take the lease up.
     let arms: [(&[&String], bool, u64); 9] = [
         (&[&anew], false, 2),
         (&[&anew, &anew], false, 2),

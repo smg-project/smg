@@ -52,7 +52,7 @@ impl smg_grand_central::engine::DecisionScope for PanicsAtItsOpen {
 }
 
 /// The engine closes the scopes opened before a panicking open. Left open, the decision would pass
-/// its number and budget to every later one, and the plugin that failed it would be bypassed.
+/// its number and budget to the next one, and the plugin that failed it would be bypassed there.
 #[test]
 fn a_scope_that_panics_at_its_open_leaves_the_threads_next_decision_its_own() {
     let runtime = runtime();
@@ -777,7 +777,7 @@ fn a_caught_payload_the_engine_does_not_resume_is_freed() {
 
 /// The engine closes no scope whose open did not return, so a plugin's open that stops half-way
 /// undoes its phase mark and its count of the decision itself. Left half-open, the phase would
-/// read as open to every later decision, and none would ask the plugin.
+/// read as open to the next decision, and that one would ask the plugin nothing.
 #[test]
 fn a_plugins_open_that_stops_half_way_undoes_itself() {
     let clock_panics = Arc::new(AtomicBool::new(false));
@@ -898,7 +898,8 @@ fn a_plugins_close_that_stops_half_way_leaves_its_scope_closed() {
         filler.breaker = BreakerSpec::default();
         filler.breaker.failures = u32::MAX;
         let plugin = loaded(&runtime, filler);
-        // A second binding would close the same bound set again and could hide the leak.
+        // Bound at two stages, the engine would close this set twice, and the second close would
+        // forget what the first left open.
         let mut profile = Profile::of(
             "one-stage".into(),
             Box::new(TellsThePick(Arc::clone(&shared))),
