@@ -268,14 +268,13 @@ message Hello {
   // worker: a Hello past either is refused RESOURCE_EXHAUSTED and makes no
   // session.
   repeated VetoAssertion vetoes = 17;
-  // The gateway says it where it reads each frame of its session behind
-  // the Welcome, and its own engine parts by the count of gateways
-  // (ControllerFrame.gateways). The leader tells such a session each count
-  // that moves, by a frame that states no member. A gateway that says no
-  // such word is sent no frame for a count alone: every frame that goes to
-  // it anyway states the count. A controller of a build before this word
-  // reads past it, and states no count.
+  // A gateway that reads every frame after Welcome and divides its limits
+  // by ControllerFrame.gateways sets this to receive each count change in
+  // a frame with no member. Others see the count only on frames already
+  // due. Older controllers ignore this flag and send no count.
   bool reads_counts = 18;
+  // SHA-256 of the spec, build, protocol and breaker settings. Empty skips comparison.
+  bytes settings_digest = 19;
   // Never assigned; kept out of use so a later field takes a fresh number.
   reserved 12 to 15;
 }
@@ -2260,11 +2259,12 @@ message ReplicaHello {
   // snapshot's place under its term. A non-zero `last_applied_seq` with a
   // zero term is answered resync_required as well: a standby on which its
   // leader's event did not land states its head's number under no term, and
-  // is restored whole. A standby that
-  // applied nothing states zero for both: it is continued from the leader's
-  // first write, at the position after the place the leader's run drew,
-  // while the leader's log retains every write since.
+  // is restored whole. A standby with nothing applied states two zeros.
+  // It continues from the leader's first write, just after the run's
+  // starting position, while the log retains all writes since then.
   uint64 last_applied_term = 5;
+  // As in Hello, also covering load polling, overload thresholds and discovery.
+  bytes settings_digest = 6;
 }
 
 message ReplicationAck {

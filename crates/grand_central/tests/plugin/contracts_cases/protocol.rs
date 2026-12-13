@@ -731,6 +731,20 @@ fn the_hellos_word_of_reading_counts_is_pinned() {
     assert_eq!(found, [pinned], "the word's field moved");
 }
 
+#[test]
+fn both_hellos_carry_one_settings_digest() {
+    let set = compile_protocol().expect("the protocol compiles");
+    let controller = file(&set, CONTROLLER_PROTO).expect("the controller contract");
+    for (name, tag) in [("Hello", 19), ("ReplicaHello", 6)] {
+        let found: Vec<_> = fields(message(controller, name).expect("a hello"))
+            .into_iter()
+            .filter(|(field, ..)| field == "settings_digest")
+            .collect();
+        let pinned = ("settings_digest".to_owned(), tag, Type::Bytes, false, false);
+        assert_eq!(found, [pinned], "{name}");
+    }
+}
+
 /// A request's hard demands on its frame, by name and number: the field of
 /// the request, the message whole, and the places a request's media by
 /// reference may be processed. The field and the places are named by their
