@@ -1,5 +1,5 @@
-//! An open request's answer, read to its end: a whole JSON answer, or a
-//! stream read event by event.
+//! The requests of a script that stay open: each read to its end beside
+//! the script, and all of them ended with it.
 
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use reqwest::{header::CONTENT_TYPE, RequestBuilder, Response};
 use serde_json::Value;
 use tokio::{task::JoinSet, time::timeout};
 
-use super::send::CHAT;
+use super::CHAT;
 
 /// The most of one event's data that is kept. An event of a stream the
 /// harness asks for is far shorter.
@@ -277,5 +277,5 @@ pub(super) async fn end_open(open: &mut JoinSet<Result<()>>) -> Result<()> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/script/stream/tests.rs"]
+#[path = "../../tests/unit/script/open/tests.rs"]
 mod tests;

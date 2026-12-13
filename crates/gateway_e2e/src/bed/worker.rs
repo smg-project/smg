@@ -1,5 +1,5 @@
-//! The mock workers of a bed: their commands, their start, and what their
-//! admin API says and is told.
+//! The mock workers of a bed: each started on ports of its own and waited
+//! for, then found by the cell's name or by the address the gateway names.
 
 use std::{path::Path, time::Instant};
 
@@ -8,22 +8,35 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::{rows, Bed, Worker, HOST};
+use super::{rows, Bed, HOST};
 use crate::{cell, http};
 
+/// One mock worker of a bed that is up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worker {
+    /// The cell's name of the worker.
+    pub name: String,
+    /// The address the gateway knows the worker by.
+    pub url: String,
+    /// The mock worker's admin API: its scripts and its own counts.
+    pub(super) admin: String,
+    /// The worker's name in its own process, which the admin API calls it by.
+    pub(super) listener: String,
+}
+
 impl Bed {
-    /// Starts the cell's `worker` on loopback `ports`, its own and its admin
-    /// API's, with its output in `worker-<name>.log` of the run folder `dir`.
+    /// Starts the mock worker `program` for a worker of the cell, on a port
+    /// and an admin port, with its output in the run folder `dir`.
     pub(super) fn start_worker(
         &mut self,
         program: &Path,
         worker: &cell::Worker,
-        dir: &Path,
         ports: (u16, u16),
+        dir: &Path,
     ) -> Result<()> {
+        let (worker_port, admin_port) = ports;
         let command = mock_worker(program, worker, ports);
         self.spawn(format!("worker-{}", worker.name), command, dir)?;
-        let (worker_port, admin_port) = ports;
         self.workers.push(Worker {
             name: worker.name.clone(),
             url: format!("http://{HOST}:{worker_port}"),
@@ -33,9 +46,8 @@ impl Bed {
         Ok(())
     }
 
-    /// Waits by `deadline` until every worker answers on its admin API and
-    /// on its own port.
-    pub(super) async fn until_workers_answer(
+    /// Waits until every worker of the bed answers, by `deadline`.
+    pub(super) async fn until_workers_ready(
         &mut self,
         client: &Client,
         deadline: Instant,
@@ -50,6 +62,24 @@ impl Bed {
             }
         }
         Ok(())
+    }
+
+    /// The worker of that name in the cell.
+    pub fn worker(&self, name: &str) -> Result<&Worker> {
+        self.workers
+            .iter()
+            .find(|worker| worker.name == name)
+            .ok_or_else(|| anyhow!("the bed has no worker `{name}`"))
+    }
+
+    /// The cell's name of the worker the gateway names in an answer's
+    /// routed-worker header.
+    pub fn name_of(&self, routed: &str) -> Option<&str> {
+        let routed = routed.trim_end_matches('/');
+        self.workers
+            .iter()
+            .find(|worker| worker.url == routed)
+            .map(|worker| worker.name.as_str())
     }
 
     /// Makes a worker state `load` in its reports from now on. The worker

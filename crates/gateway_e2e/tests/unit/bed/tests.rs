@@ -80,19 +80,6 @@ pub(crate) fn hanging_up(answer: &'static str) -> String {
     writing(move |_| answer.to_string())
 }
 
-#[test]
-fn a_routed_address_names_its_worker() {
-    let bed = bed_of(&[
-        ("idle", "http://127.0.0.1:7001"),
-        ("busy", "http://127.0.0.1:7002"),
-    ]);
-    assert_eq!(bed.name_of("http://127.0.0.1:7002"), Some("busy"));
-    assert_eq!(bed.name_of("http://127.0.0.1:7001/"), Some("idle"));
-    assert_eq!(bed.name_of("http://127.0.0.1:7009"), None);
-    assert_eq!(bed.worker("idle").unwrap().url, "http://127.0.0.1:7001");
-    assert!(bed.worker("gone").is_err());
-}
-
 #[tokio::test]
 async fn a_program_that_ended_is_named_with_the_end_of_its_log() {
     let dir = tempfile::tempdir().unwrap();

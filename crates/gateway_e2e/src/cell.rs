@@ -23,8 +23,9 @@
 mod axes;
 mod bound;
 mod expectations;
-mod steps;
+mod step;
 mod topology;
+mod worker;
 
 use std::{
     collections::BTreeSet,
@@ -38,19 +39,19 @@ use reqwest::header::HeaderName;
 use serde::Deserialize;
 use serde_json::Value;
 
-use self::expectations::COUNT_WORDS;
 pub use self::{
     axes::{AxisValues, Mode, NotUnder},
     bound::{Bound, Statuses},
     expectations::{
         Answers, EndOrder, Entry, Expectation, HeaderRule, LooseHeader, StreamRead, WorkerCounts,
     },
-    steps::{
+    step::{
         AtOnce, Cancel, Condition, Ending, Health, Kill, KillAtLease, LoadRate, LoadRead, LoadStep,
         Renewal, ReportRead, Reports, SendStep, SpecChange, StateLoad, Step, TogetherSend, Until,
         UntilCount, Wait,
     },
-    topology::{Controller, Gateway, Joins, Provider, Role, Wire, Worker},
+    topology::{Controller, Gateway},
+    worker::{Joins, Provider, Role, Wire, Worker},
 };
 use crate::{
     files,
@@ -324,33 +325,7 @@ impl Cell {
         ensure!(!self.workers.is_empty(), "`workers` names no worker");
         let mut workers = BTreeSet::new();
         for worker in &self.workers {
-            let name = worker.name.as_str();
-            ensure!(
-                is_plain_name(name),
-                "the worker name `{name}` is not small letters, digits and dashes"
-            );
-            ensure!(
-                name != REQUEST_NUMBER,
-                "the worker name `{REQUEST_NUMBER}` is the placeholder of a request's number"
-            );
-            ensure!(
-                !COUNT_WORDS.contains(&name),
-                "the worker name `{name}` is a word of the format"
-            );
-            if let Some(word) = worker.unsupported() {
-                return Err(not_supported_yet(word))
-                    .with_context(|| format!("the worker `{name}`"));
-            }
-            ensure!(workers.insert(name), "two workers are named `{name}`");
-            // The worker's address, ports and listeners are the harness's:
-            // every flag that moves or opens one ends in one of these.
-            let listener = |word: &&String| {
-                word.starts_with("--")
-                    && (*word == "--host" || word.ends_with("-port") || word.ends_with("-count"))
-            };
-            if let Some(word) = worker.args.iter().find(listener) {
-                bail!("the worker `{name}` names in its `args` `{word}`: its address, ports and listeners are the harness's");
-            }
+            worker.check(&mut workers)?;
         }
         let known = |worker: &str| -> Result<()> {
             ensure!(workers.contains(worker), "no worker is named `{worker}`");
@@ -576,14 +551,6 @@ pub fn each_text(value: &Value, read: &mut impl FnMut(&str) -> Result<()>) -> Re
         Value::Object(fields) => fields.values().try_for_each(|item| each_text(item, read)),
         Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
     }
-}
-
-/// Small letters, digits and dashes, and at least one of them.
-fn is_plain_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 #[cfg(test)]

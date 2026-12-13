@@ -1,9 +1,7 @@
-//! The `until` step: a pause that ends when a condition holds.
+//! The `until` step: a wait until the gateway reads a worker's load report,
+//! or until a series of its metrics page holds a value.
 
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use reqwest::Client;
@@ -12,16 +10,40 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::{beside_open, fill, page_beside, POLL};
+use super::{beside_open, fill, held_so_far, page_beside, EVER_HELD, POLL};
 use crate::{
     bed::{Bed, Load},
-    cell::LoadRead,
-    metrics::{self, Metric, Sample},
+    cell::{Condition, LoadRead, ReportRead, Until},
+    metrics::{self, Metric},
 };
+
+/// Waits for the step's condition. A wait for a metric takes from `held`
+/// the count of requests held that a held send left there.
+pub(super) async fn run(
+    until: &Until,
+    held: &mut Option<(f64, u64)>,
+    bed: &mut Bed,
+    client: &Client,
+    open: &mut JoinSet<Result<()>>,
+) -> Result<()> {
+    match &until.condition {
+        Condition::ReportRead(ReportRead::Worker(want)) => {
+            until_reads(want, until.within_ms, bed, client, open).await
+        }
+        Condition::Metric(want) => {
+            let rise = held.take();
+            until_metric(want, until.within_ms, rise, bed, client, open).await
+        }
+        Condition::ReportRead(ReportRead::Every) => {
+            bail!("`report_read: every` is not supported yet")
+        }
+        unbuilt => bail!("`{}` is not supported yet", unbuilt.word()),
+    }
+}
 
 /// Waits until the gateway's last read of a worker's load report is the
 /// one the step names.
-pub(super) async fn until_reads(
+async fn until_reads(
     want: &LoadRead,
     within_ms: u64,
     bed: &mut Bed,
@@ -60,22 +82,12 @@ pub(super) async fn until_reads(
     }
 }
 
-/// The count of requests ever held, over every admission and band: it
-/// rises once for each request at its hold, and never falls.
-const EVER_HELD: &str = "smg_policy_admission_requests_total";
-
-/// What [`EVER_HELD`] reads on a page, with no sample read as none held.
-pub(super) fn held_so_far(page: &[Sample]) -> f64 {
-    let held = BTreeMap::from([("result".to_string(), "held".to_string())]);
-    metrics::sum(page, EVER_HELD, &held).unwrap_or(0.0)
-}
-
 /// Waits until a series of the gateway's metrics page holds the value the
 /// step names. Behind a held send it first waits for [`EVER_HELD`] to rise
 /// by the send's requests from what it read before them (`rise`), and reads
 /// the series on later pages alone. An open request that has failed fails
 /// the step at once.
-pub(super) async fn until_metric(
+async fn until_metric(
     want: &Metric,
     within_ms: u64,
     mut rise: Option<(f64, u64)>,

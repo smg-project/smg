@@ -1,5 +1,5 @@
-//! The gateway of a bed: its command, its start, and what its worker list
-//! says.
+//! The gateway of a bed: its command, the wait until it reads every worker
+//! as healthy, and what its worker list says of a worker's load.
 
 use std::{path::Path, time::Instant};
 
@@ -8,7 +8,7 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::{rows, Bed, Load, Worker, HOST};
+use super::{rows, Bed, Worker, HOST};
 use crate::{
     cell::{self, ATTEMPTS, SPEC_FILE},
     http,
@@ -18,10 +18,18 @@ use crate::{
 /// a cell waits for a report to be read, so the read is frequent.
 const LOAD_READ_MS: &str = "100";
 
+/// What a load report counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Load {
+    /// The requests that run.
+    pub running: u64,
+    /// The requests that wait in the worker's own queue.
+    pub waiting: u64,
+}
+
 impl Bed {
-    /// Starts the gateway `program` for `cell` on loopback `ports`, its own
-    /// and its metrics page's, and waits by `deadline` until it reads every
-    /// worker of the bed as healthy.
+    /// Starts the gateway `program` in front of the bed's workers, and waits
+    /// until it reads every one of them as healthy.
     pub(super) async fn start_gateway(
         &mut self,
         program: &Path,
