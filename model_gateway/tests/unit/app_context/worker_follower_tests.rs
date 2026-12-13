@@ -6221,9 +6221,13 @@ async fn a_limit_by_tenant_its_controller_counts_refuses_the_tenant_over_it_alon
         let _recording = metrics::set_default_local_recorder(&recorder);
         let series = recorder.handle();
 
-        let ((refusal, _), Asked { answered, .. }) =
+        let ((refusal, _), Asked { answered, asked }) =
             generated_until_refused(&router, &app, Some(&acme)).await;
         limits_refusal(refusal);
+        assert!(
+            asked >= u64::from(BUDGET),
+            "the controller passed the tenant's budget: {asked} asked, {answered} answered"
+        );
         let by_controller = counted_for_the_controller(&series);
         assert_controller_grants(&app, admin, BUDGET, answered, by_controller).await;
         let reached = u64::try_from(sent.load(Ordering::SeqCst)).ok();
