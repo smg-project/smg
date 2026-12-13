@@ -184,7 +184,7 @@ run_commands() {
             (set -x; cargo test $cargo_args --no-run)
         # The Grand Central rerun changes only the contexts `smg-test-harness`
         # builds; doctests build none, so skip them on that pass.
-        elif [ -n "${SMG_TEST_GRAND_CENTRAL:-}" ] && [[ " $cargo_args " == *" --doc "* ]]; then
+        elif [ "${SMG_TEST_GRAND_CENTRAL:-}" = "on" ] && [[ " $cargo_args " == *" --doc "* ]]; then
             continue
         # A shard names several binaries per invocation and may run several
         # invocations: without --no-fail-fast cargo stops at the first binary that

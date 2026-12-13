@@ -695,6 +695,7 @@ class RunModeTests(unittest.TestCase):
             )
             stub.chmod(0o755)
             base_env = {
+                **{k: v for k, v in os.environ.items() if k != "SMG_TEST_GRAND_CENTRAL"},
                 "PATH": f"{stubs}:{os.environ['PATH']}",
                 "REAL_CARGO": real_cargo,
                 "CARGO_STUB_CALLS": str(calls),
@@ -709,6 +710,17 @@ class RunModeTests(unittest.TestCase):
             self.assertEqual(plain.returncode, 0, plain.stderr)
             plain_calls = calls.read_text().splitlines()
             self.assertTrue(any(" --doc " in f" {c} " for c in plain_calls), plain_calls)
+
+            calls.write_text("")
+            gc_off = subprocess.run(
+                ["bash", str(SCRIPT), "run", "gateway-integration"],
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+                env={**base_env, "SMG_TEST_GRAND_CENTRAL": "off"},
+            )
+            self.assertEqual(gc_off.returncode, 0, gc_off.stderr)
+            self.assertEqual(calls.read_text().splitlines(), plain_calls)
 
             calls.write_text("")
             gc = subprocess.run(

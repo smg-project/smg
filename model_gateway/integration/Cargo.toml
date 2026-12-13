@@ -91,7 +91,10 @@ futures-util = "0.3"
 http-body = "1.0"
 http-body-util = "0.1"
 image = { version = "0.25.10", default-features = false }
-jsonwebtoken = { version = "12.0", features = ["rust_crypto"] }
+# Same features as `smg-auth` (crates/auth/Cargo.toml): enabling `default` here would
+# change the `jsonwebtoken` -> `smg-auth` -> `smg` hashes so `cargo test -p smg --doc`
+# could not reuse this rlib.
+jsonwebtoken = { version = "12.0", default-features = false, features = ["use_pem", "rust_crypto"] }
 k8s-openapi = { version = "0.28.0", features = ["v1_33"] }
 kube = { version = "4.2.1", features = ["runtime", "derive"] }
 metrics = "0.24.6"
