@@ -1130,8 +1130,9 @@ fn a_debt_past_the_bound_still_follows_its_replacement() {
         9,
         "limit 0 is due at 200"
     );
+    feed.place.seq = 200;
     feed.ack(200);
-    assert_eq!(feed.said.load(Ordering::Relaxed), 150);
+    assert_eq!(feed.said.load(Ordering::Relaxed), 200);
 }
 
 #[test]
