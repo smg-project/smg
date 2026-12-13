@@ -1843,7 +1843,11 @@ fn a_hello_between_an_applys_store_and_its_digest_waits_for_the_digest() {
     behind_the_store(move || *seen.lock() = Some(read.0.try_lock().is_none()));
     let applied = engine.apply(stock("least_load", 2));
     applied.expect("a number above the standing one");
-    assert_eq!(*held.lock(), Some(true), "the digest is held behind the store");
+    assert_eq!(
+        *held.lock(),
+        Some(true),
+        "the digest is held behind the store"
+    );
     assert_eq!(digest.get(), engine.in_force().spec.digest());
 }
 
