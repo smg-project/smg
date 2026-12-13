@@ -1059,12 +1059,13 @@ fn a_ready_socket_is_probed_without_reopening_the_departing_owner() {
         assert_eq!(sent.nodes, [leave.clone(), own.clone()]);
         assert!(!controller.has_another_member());
         members.pod_not_ready("r1");
-        assert!(controller.probe_targets().is_empty());
+        let peer = controller.probe_targets();
+        assert_eq!(peer["r1"].address, "127.0.0.1:5", "the peer's report outlives the pod");
         assert!(!Probe::can_relay(&state.read(), "self", &targets["r1"]));
         members.pod_ready("r1", address.to_string());
         members.pod_deleted("r1");
         assert_eq!(state.read()["r1"], leave);
-        assert!(controller.probe_targets().is_empty());
+        assert_eq!(controller.probe_targets(), peer, "the peer's report outlives the pod");
         assert!(!Probe::can_relay(&state.read(), "self", &targets["r1"]));
     }
     members.pod_ready("r1", leave.address.clone());
@@ -1385,6 +1386,75 @@ async fn a_failed_restart_probe_expires_only_the_socket_it_tried() {
         assert!(!crate::is_discovered(&member));
         assert_eq!(state.read()["self"], own);
     }
+}
+
+#[test]
+fn a_reply_sent_before_the_pod_went_away_cannot_restore_its_member() {
+    use super::{write_member, NodeUpdate, Write};
+    use crate::MemberTable;
+
+    let leave = NodeState {
+        status: NodeStatus::Leaving as i32,
+        version: 2,
+        ..node("r1")
+    };
+    let socket = "127.0.0.1:5";
+    let alive = NodeUpdate {
+        name: "r1".into(),
+        address: socket.into(),
+        status: NodeStatus::Alive as i32,
+    };
+    let withdrawals: [fn(&MemberTable); 3] = [
+        |members| drop(members.pod_not_ready("r1")),
+        |members| drop(members.pod_deleted("r1")),
+        |members| members.pod_replaced("r1"),
+    ];
+    for (case, withdraw) in withdrawals.into_iter().enumerate() {
+        let (controller, state, _) = controller_with_peer(leave.clone());
+        let members = MemberTable::new(Arc::clone(&state), "self");
+        let peer = NodeState {
+            address: socket.into(),
+            ..node("r1")
+        };
+        write_member(&mut state.write(), "self", Write::Peer(peer));
+        let targets = controller.probe_targets();
+        assert_eq!(targets["r1"].address, socket);
+        let sent = Probe::start(&targets["r1"], &state.read(), "self");
+        members.pod_ready("r1", socket.into());
+        withdraw(&members);
+        assert_eq!(controller.probe_targets(), targets, "case {case}: the report stays");
+        assert!(
+            GossipController::record_in_table(&state, "self", &sent, &alive).is_none(),
+            "case {case}"
+        );
+        assert_eq!(state.read()["r1"], leave, "case {case}");
+        let fresh = Probe::start(&targets["r1"], &state.read(), "self");
+        let back = GossipController::record_in_table(&state, "self", &fresh, &alive)
+            .expect("a probe sent after the pod left still counts");
+        assert_eq!(back.status, NodeStatus::Alive as i32, "case {case}");
+    }
+}
+
+#[test]
+fn a_replaced_pod_at_the_same_socket_is_not_retired_by_the_old_pods_reply() {
+    use super::NodeUpdate;
+    use crate::MemberTable;
+
+    let socket = "127.0.0.1:7";
+    let (_, state, _) = controller_with_peer(node("other"));
+    let members = MemberTable::new(Arc::clone(&state), "self");
+    assert!(ready_pod(&state, "r1", socket));
+    let held = state.read()["r1"].clone();
+    let probe = Probe::start(&held, &state.read(), "self");
+    members.pod_replaced("r1");
+    let (_, fresh) = members.pod_ready("r1", socket.into()).expect("a new version");
+    let stale = NodeUpdate {
+        name: "Mesh_ab".into(),
+        address: socket.into(),
+        status: NodeStatus::Alive as i32,
+    };
+    assert!(GossipController::record_in_table(&state, "self", &probe, &stale).is_none());
+    assert_eq!(state.read()["r1"], fresh, "not retired as an alias");
 }
 
 #[test]

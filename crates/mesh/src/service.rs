@@ -486,6 +486,17 @@ impl SocketReports {
         Some((reports, std::str::from_utf8(address).ok()?))
     }
 
+    /// Keeps the socket but starts a new generation, so replies to the probes
+    /// already sent no longer match.
+    fn restart(own: &mut NodeState, key: String) {
+        let Some((reports, address)) = own.metadata.remove(&key).and_then(|value| {
+            Self::read(&value).map(|(reports, address)| (reports, address.to_owned()))
+        }) else {
+            return;
+        };
+        Self::record(own, key, &address, reports.check_while_live);
+    }
+
     fn checked(own: &mut NodeState, key: &str) {
         if let Some(check) = own
             .metadata
@@ -538,8 +549,14 @@ fn note_probe_address(
             }
         }
         // A pod event ends its pod's report alone.
-        Write::Ready { .. } | Write::NotReady(_) | Write::Deleted(_) | Write::Replaced(_) => {
+        Write::Ready { .. } => {
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
+        }
+        // A peer's report outlives the pod, but no reply sent before the pod
+        // went away may restore the member.
+        Write::NotReady(_) | Write::Deleted(_) | Write::Replaced(_) => {
+            own.metadata.remove(&format!("{POD_PROBE}{name}"));
+            SocketReports::restart(own, format!("{PEER_PROBE}{name}"));
         }
         Write::Leave | Write::Peer(_) | Write::Retire { .. } | Write::Answer { .. } => {}
     }
