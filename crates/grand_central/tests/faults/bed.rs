@@ -835,15 +835,57 @@ async fn wait_for<T>(
     .map_err(|_| format!("waited {ROOM:?} for {state}"))?
 }
 
-/// A gateway's placements by who decided them: `smg_worker_selection_total`
-/// under `policy="controller"`, and under every other name.
+/// A local send's reason explains a selection already counted in the worker allowance.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Decisions {
     by_controller: u64,
     alone: u64,
+    busy: u64,
+    no_session: u64,
 }
 
 impl Decisions {
+    fn from_metrics(page: &str) -> Result<Self, String> {
+        let mut decisions = Self::default();
+        for line in page.lines() {
+            let counter = match line.split_once('{') {
+                Some(("smg_worker_selection_total", labels)) => {
+                    if labels.contains("policy=\"controller\"") {
+                        &mut decisions.by_controller
+                    } else {
+                        &mut decisions.alone
+                    }
+                }
+                Some(("smg_policy_placed_without_controller_total", labels)) => {
+                    if labels.contains("reason=\"busy\"") {
+                        &mut decisions.busy
+                    } else if labels.contains("reason=\"no-session\"") {
+                        &mut decisions.no_session
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            *counter += line
+                .rsplit_once(' ')
+                .and_then(|(_, value)| value.parse::<u64>().ok())
+                .ok_or_else(|| format!("no count in {line:?}"))?;
+        }
+        Ok(decisions)
+    }
+
+    /// Without a copied list a pick can name a worker the gateway has yet to see.
+    /// A busy controller or a missing session gives no pick, so the request must wait.
+    pub fn held_until(self, promoted: Self, answer: Self, replication: Replication) -> bool {
+        let end = if replication == Replication::Copying {
+            answer
+        } else {
+            promoted
+        };
+        end.alone == self.alone && answer.busy == self.busy && answer.no_session == self.no_session
+    }
+
     pub fn by_controller(self) -> u64 {
         self.by_controller
     }
@@ -857,6 +899,8 @@ impl Decisions {
         Self {
             by_controller: self.by_controller - earlier.by_controller,
             alone: self.alone - earlier.alone,
+            busy: self.busy - earlier.busy,
+            no_session: self.no_session - earlier.no_session,
         }
     }
 }
@@ -970,29 +1014,7 @@ impl Gateway {
         if status != 200 {
             return Err(format!("the gateway's metrics page answered {status}"));
         }
-        let mut decisions = Decisions::default();
-        for line in page.lines() {
-            let Some(labels) = line.strip_prefix("smg_worker_selection_total{") else {
-                continue;
-            };
-            let count = line
-                .rsplit(' ')
-                .next()
-                .and_then(|value| value.parse::<f64>().ok())
-                .ok_or_else(|| format!("no count in {line:?}"))?;
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "a counter's value is a whole number at or above zero"
-            )]
-            let count = count as u64;
-            if labels.contains("policy=\"controller\"") {
-                decisions.by_controller += count;
-            } else {
-                decisions.alone += count;
-            }
-        }
-        Ok(decisions)
+        Decisions::from_metrics(&page)
     }
 }
 
@@ -1150,7 +1172,7 @@ impl LeaseRead {
         deadline: TokioInstant,
         mut read: impl FnMut() -> Result<Self, String>,
         kill: impl Future<Output = Result<(), String>>,
-    ) -> Result<Option<(Instant, Duration)>, String> {
+    ) -> Result<Option<(Instant, SystemTime, Duration)>, String> {
         // Keep rejected reads so a retry must see a fresh renewal.
         let previous = std::mem::replace(self, read()?);
         let due = TokioInstant::now() + delay;
@@ -1167,6 +1189,8 @@ impl LeaseRead {
         if renewed.bytes != self.bytes {
             return Ok(None);
         }
+        // The controller log and worker receipts share this host's wall clock.
+        let wall = SystemTime::now();
         let killed = TokioInstant::now();
         if killed > latest {
             return Ok(None);
@@ -1179,7 +1203,7 @@ impl LeaseRead {
                 sent - latest
             ));
         }
-        Ok(Some((killed.into_std(), killed - previous.started)))
+        Ok(Some((killed.into_std(), wall, killed - previous.started)))
     }
 }
 
@@ -1490,7 +1514,10 @@ impl Controllers {
 
     /// Return the signal time and the oldest the last renewal could be then.
     /// A missed window can be retried only before sending SIGKILL.
-    pub async fn kill_leader(&mut self, at: KillAt) -> Result<(Instant, Duration), String> {
+    pub async fn kill_leader(
+        &mut self,
+        at: KillAt,
+    ) -> Result<(Instant, SystemTime, Duration), String> {
         let delay = at.delay(self.election);
         let file = &self.lease_file;
         let read = || {
@@ -1517,26 +1544,26 @@ impl Controllers {
         ))
     }
 
-    /// When the standby first answered as leader above the dead leader's term.
-    pub async fn promoted(&mut self) -> Result<Instant, String> {
+    /// The RPC proves the new term is live. Polling and delivery take time.
+    pub async fn wait_for_leader(&mut self) -> Result<(), String> {
         let answer = self
             .record
             .promoted(&mut self.replicas[1..], self.term, ROOM)
             .await?;
         self.leads = 1;
         self.term = answer.info.term;
-        Ok(answer.returned)
+        Ok(())
     }
 
-    /// A follower in sync at its first read of the last renewal can lose sync before promotion.
-    pub async fn took_unsynced(&self) -> Result<bool, String> {
+    /// The time and sync state must come from the same term's first leading line.
+    pub async fn promotion_after(&self, killed: SystemTime) -> Result<(Duration, bool), String> {
         let replica = &self.replicas[self.leads];
         let term = self.term;
         if !replica.logs(|r| r.takes().contains(&term)).await {
             return Err(format!("no leading line for term {term}"));
         }
-        took_unsynced(&replica.log(), term)
-            .ok_or_else(|| format!("no took_unsynced on the leading line for term {term}"))
+        promotion_after(&replica.log(), term, killed)
+            .ok_or_else(|| format!("invalid promotion time or took_unsynced for term {term}"))
     }
 
     /// No two replicas answered as the leader at once over the run.
@@ -1545,11 +1572,15 @@ impl Controllers {
     }
 }
 
-fn took_unsynced(log: &str, term: u64) -> Option<bool> {
-    log.lines()
+fn promotion_after(log: &str, term: u64, killed: SystemTime) -> Option<(Duration, bool)> {
+    let entry = log
+        .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|entry| entry["fields"]["message"] == "leading" && entry["fields"]["term"] == term)
-        .and_then(|entry| entry["fields"]["took_unsynced"].as_bool())
+        .find(|entry| entry["fields"]["message"] == "leading" && entry["fields"]["term"] == term)?;
+    let stamp = entry["timestamp"].as_str()?.parse::<Timestamp>().ok()?;
+    let led = SystemTime::try_from(stamp).ok()?;
+    let unsynced = entry["fields"]["took_unsynced"].as_bool()?;
+    Some((led.duration_since(killed).ok()?, unsynced))
 }
 
 fn flags<'a>(spec: &'a Path, told: &'a str) -> [&'a OsStr; 6] {
@@ -1600,13 +1631,61 @@ fn lease_read(value: u8) -> LeaseRead {
 }
 
 #[test]
-fn the_sync_state_comes_from_the_leading_line_for_the_promoted_term() {
+fn a_gateway_holds_through_its_first_controller_placement_unless_it_gave_up_a_pick() {
+    let sample = |controller: u64, local: u64, reason: &str, sent: u64| {
+        Decisions::from_metrics(&format!(
+            r#"smg_worker_selection_total{{policy="controller",model="m"}} {controller}
+smg_worker_selection_total{{model="m",policy="default"}} {local}
+smg_policy_placed_without_controller_total{{reason="{reason}"}} {sent}"#
+        ))
+        .expect("a metrics page")
+    };
+    for replication in [Replication::Copying, Replication::Off, Replication::Refused] {
+        for (reason, at_promotion, at_answer, held) in [
+            ("busy", 0, 1, false),
+            ("no-session", 0, 1, false),
+            ("busy", 1, 1, false),
+            ("no-target-held", 1, 1, false),
+            ("no-target-held", 0, 1, replication != Replication::Copying),
+            ("past-deadline", 0, 1, replication != Replication::Copying),
+            ("no-session", 0, 0, true),
+        ] {
+            let before = sample(10, 5, reason, 2);
+            let promoted = sample(12, 5 + at_promotion, reason, 2 + at_promotion);
+            let answer = sample(13, 5 + at_answer, reason, 2 + at_answer);
+            assert_eq!(
+                before.held_until(promoted, answer, replication),
+                held,
+                "{replication:?}, {reason}, at promotion {at_promotion}, at answer {at_answer}"
+            );
+            assert_eq!(answer.since(before).alone(), at_answer);
+            assert_eq!(answer.since(promoted).by_controller(), 1);
+        }
+    }
+}
+
+#[test]
+fn the_promoted_term_dates_the_take_across_midnight() {
+    let killed = UNIX_EPOCH + Duration::from_secs(86_399);
+    let log = r#"{"timestamp":"1970-01-01T23:59:59Z","fields":{"message":"leading","term":1,"took_unsynced":true}}
+{"timestamp":"1970-01-02T00:00:01Z","fields":{"message":"following","term":2,"took_unsynced":true}}
+{"timestamp":"1970-01-02T00:00:02.998000Z","fields":{"message":"leading","term":2,"took_unsynced":false}}
+{"timestamp":"1970-01-02T00:00:05.000001Z","fields":{"message":"leading","term":3,"took_unsynced":true}}"#;
+    for (term, micros, unsynced) in [(2, 3_998_000, false), (3, 6_000_001, true)] {
+        let observed = promotion_after(log, term, killed);
+        assert_eq!(observed, Some((Duration::from_micros(micros), unsynced)));
+    }
+}
+
+#[test]
+fn a_promotion_needs_a_time_after_the_kill_and_a_sync_state() {
     let log = r#"{"fields":{"message":"leading","term":2,"took_unsynced":false}}
-{"fields":{"message":"following","term":3,"took_unsynced":false}}
-{"fields":{"message":"leading","term":3,"took_unsynced":true}}
-{"fields":{"message":"leading","term":4}}"#;
-    for (term, expected) in [(1, None), (2, Some(false)), (3, Some(true)), (4, None)] {
-        assert_eq!(took_unsynced(log, term), expected, "term {term}");
+{"timestamp":"bad","fields":{"message":"leading","term":3,"took_unsynced":true}}
+{"timestamp":"1970-01-01T00:00:05Z","fields":{"message":"leading","term":4}}
+{"timestamp":"1970-01-01T00:00:00Z","fields":{"message":"leading","term":5,"took_unsynced":false}}"#;
+    let killed = UNIX_EPOCH + Duration::from_secs(1);
+    for term in 1..=5 {
+        assert_eq!(promotion_after(log, term, killed), None, "term {term}");
     }
 }
 
@@ -1658,7 +1737,7 @@ async fn a_late_or_superseded_read_requires_a_new_renewal_before_either_kill() {
                 .expect("the signal fits");
             assert_eq!(sent, allowed, "{at:?}, lease {value}, gap {gap} ms");
             assert_eq!(
-                sample.map(|(_, age)| age),
+                sample.map(|(_, _, age)| age),
                 allowed.then_some(ms(gap + reading) + delay)
             );
         }
@@ -1699,7 +1778,9 @@ async fn the_lease_reads_wakeup_and_signal_share_one_timing_budget() {
             );
             assert_eq!(sent, expected != Ok(None));
             assert_eq!(
-                result.map_err(|_| ()).map(|kill| kill.map(|(_, age)| age)),
+                result
+                    .map_err(|_| ())
+                    .map(|kill| kill.map(|(_, _, age)| age)),
                 expected.map(|age| age.map(|age| ms(age) + delay)),
                 "{at:?}, gap {gap}, late {late}, signal {signal}"
             );

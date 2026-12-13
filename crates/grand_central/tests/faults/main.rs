@@ -7,7 +7,7 @@
     reason = "the cases' helpers run inside the test; a failure there is the test's failure"
 )]
 
-#[expect(dead_code, reason = "the cases read metrics pages alone")]
+#[expect(dead_code, reason = "the fault cases do not measure process memory")]
 #[path = "../common/net.rs"]
 mod net;
 #[path = "../common/pair.rs"]

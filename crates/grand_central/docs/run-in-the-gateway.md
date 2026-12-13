@@ -163,12 +163,13 @@ A line that the command line itself refuses exits 2, as at a start.
 The check lists every profile in `profiles` once, in name order, including shadows, canaries and profiles that no binding names.
 Each row gives the stage names under `filter`, `score` and `pick` in the order the spec lists them.
 An empty list appears as `[]`.
-Only built-in pickers show their parameters, in compact JSON.
+Built-in scorers and pickers written with parameters show them in compact JSON.
 
 For `pick: best`, the row ends in `pick="best"`.
 For `pick: {best: {sample: 4}}`, it ends in `pick={"best":{"sample":4}}`.
 The row shows the configured sample size.
 Whether a request [can use the sample](stages.md#best-with-a-sample) also depends on the other stages, the pool size and the lists the host supplies.
+For example, a `kv-pressure` spread or ceiling below 1 sends `prefix-affinity` to the full pool, and the row shows that limit.
 
 A script can read just the pass line and close the pipe.
 Other errors writing or flushing stdout make the command fail.
