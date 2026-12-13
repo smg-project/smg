@@ -1533,6 +1533,73 @@ mod tests {
         }
     }
 
+    /// A processor config reaches the processor parsed
+    /// (`PreProcessorConfig::from_value`), and also as a parsed config
+    /// serialized, with keyword arguments laid over its keys, and read back
+    /// with plain serde, as the gateway applies a model's processor kwargs.
+    /// Both roads give the same geometry or the same error, an explicit
+    /// `null` included, and the same image and clip bytes.
+    #[test]
+    fn a_processor_config_reads_the_same_by_either_road() {
+        let image = DynamicImage::new_rgb8(300, 100);
+        let frames = distinct_frames();
+        let sampling = VideoSamplingInfo {
+            source_fps: 30.0,
+            frame_indices: vec![0, 1, 2],
+        };
+        let bytes = |geometry: NemotronGeometry| {
+            let processor = NemotronOmniProcessor::reference(geometry);
+            let clip = processor
+                .preprocess_video_rgb_sampled(
+                    &frame_refs(&frames),
+                    &VideoClipOptions::sampled_at(30.0),
+                    Some(&sampling),
+                )
+                .unwrap();
+            [processor.preprocess(&[&image]).unwrap(), clip].map(|out| {
+                out.encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .unwrap()
+            })
+        };
+        // The norm comes from the model config: a nested mean, which the
+        // serde road leaves untyped beside a `null` kwarg, is read by neither.
+        let parsed = json!({
+            "max_num_tiles": 4, "video_target_num_patches": 256,
+            "media_proc_cfg": {"image_mean": [0.5, 0.5, 0.5]}
+        });
+        for kind in ["v2", "omni", "super"] {
+            for kwargs in [
+                json!({}),
+                json!({"max_num_tiles": 2, "video_target_num_patches": 64}),
+                json!({"max_num_tiles": null, "video_target_num_patches": null, "image_mean": null}),
+                json!({"video_maintain_aspect_ratio": false}),
+                json!({"max_num_tiles": 0}),
+                json!({"max_num_tiles": "2"}),
+            ] {
+                let geometry = |processor_config: &PreProcessorConfig| {
+                    NemotronGeometry::from_model_config(&config(kind))
+                        .unwrap()
+                        .with_preprocessor_config(processor_config)
+                };
+                let mut merged = parsed.clone();
+                let mut laid =
+                    serde_json::to_value(PreProcessorConfig::from_value(parsed.clone()).unwrap())
+                        .unwrap();
+                for (key, value) in kwargs.as_object().unwrap() {
+                    merged[key] = value.clone();
+                    laid[key] = value.clone();
+                }
+                let parsed_road = geometry(&PreProcessorConfig::from_value(merged).unwrap());
+                let serde_road = geometry(&serde_json::from_value(laid).unwrap());
+                assert_eq!(parsed_road, serde_road, "{kind} {kwargs}");
+                if let (Ok(parsed_road), Ok(serde_road)) = (parsed_road, serde_road) {
+                    assert!(bytes(parsed_road) == bytes(serde_road), "{kind} {kwargs}");
+                }
+            }
+        }
+    }
+
     /// Token counts the engine's tiler gives these sizes at the per-image maximum.
     #[test]
     fn plans_the_reference_grids() {
