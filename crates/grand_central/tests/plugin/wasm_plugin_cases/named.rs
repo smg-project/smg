@@ -1,10 +1,5 @@
-//! A plugin a document names: a catalog takes a loaded plugin
-//! (`StageRegistry::plugin`), a policy spec's `plugins` block names it, and
-//! a profile runs it as its filter, its scorer or its picker. The
-//! document's `failure` word decides what its stage does when it does not
-//! answer. What a document cannot do: name a plugin the process does not
-//! hold loaded, state a source, name a plugin the block leaves out, or
-//! write a word that would hold nothing.
+//! Policy specs bind plugins registered with `StageRegistry::plugin` by name to filter, score, or
+//! pick stages. The `plugins` block declares use and failure behaviour.
 
 use std::sync::Arc;
 
@@ -26,7 +21,6 @@ use crate::{
     support::wasm_guest::{self as guest, mode},
 };
 
-/// The stock stages and `plugins`, each under the name it was loaded under.
 fn catalog(plugins: &[&Arc<Plugin>]) -> StageRegistry {
     let mut stages = StageRegistry::builtin();
     for plugin in plugins {
@@ -35,8 +29,6 @@ fn catalog(plugins: &[&Arc<Plugin>]) -> StageRegistry {
     stages
 }
 
-/// A document of one profile, `p`, with `stages` for its stage lists, and
-/// `plugins` for its `plugins` block where it writes one.
 fn document(plugins: Option<&str>, stages: &str) -> PolicySpec {
     let block = plugins.map_or(String::new(), |block| format!(r#""plugins":{block},"#));
     let text =
@@ -44,29 +36,23 @@ fn document(plugins: Option<&str>, stages: &str) -> PolicySpec {
     serde_json::from_str(&text).expect("a well-formed document")
 }
 
-/// The engine of a document that `stages` validates.
 fn engine(stages: &StageRegistry, plugins: &str, profile: &str) -> Engine {
     let validated = document(Some(plugins), profile).validate_in(stages, &[]);
     validated.expect("the catalog holds the plugin")
 }
 
-/// The refusal of a document that `stages` does not validate.
 fn refusal(stages: &StageRegistry, plugins: Option<&str>, profile: &str) -> SpecError {
     let validated = document(plugins, profile).validate_in(stages, &[]);
     validated.expect_err("a document the validator refuses")
 }
 
-/// A plugin whose row lists no lifecycle event: one a document may name
-/// under `filter` alone.
+/// A plugin whose row lists no lifecycle event, so a spec may name it under `filter` alone.
 fn quiet(runtime: &Arc<Runtime>, name: &str, mode: u8) -> Arc<Plugin> {
     let mut row = spec(name, guest::record_guest(), mode);
     row.observes = EventSet::NONE;
     loaded(runtime, row)
 }
 
-/// A document names a loaded plugin at each of a profile's three places,
-/// and the place says which stage the plugin serves: its scores rank the
-/// rows, its filter keeps the rows it keeps, its pick leads.
 #[test]
 fn a_document_names_a_loaded_plugin_as_a_scorer_a_filter_or_a_picker() {
     let runtime = runtime();
@@ -90,7 +76,6 @@ fn a_document_names_a_loaded_plugin_as_a_scorer_a_filter_or_a_picker() {
         ["scores", "keeps", "picks"]
     );
 
-    // The plugin's scores under the stock picker: the least loaded row leads.
     let scored = engine(
         &stages,
         r#"{"scores":{}}"#,
@@ -107,7 +92,6 @@ fn a_document_names_a_loaded_plugin_as_a_scorer_a_filter_or_a_picker() {
         "the constructor and one score: the document's engine asked the plugin"
     );
 
-    // The plugin's filter under a stock scorer: the even positions alone.
     let filtered = engine(
         &stages,
         r#"{"keeps":{}}"#,
@@ -119,8 +103,6 @@ fn a_document_names_a_loaded_plugin_as_a_scorer_a_filter_or_a_picker() {
         "the plugin's filter keeps the even positions"
     );
 
-    // The plugin's pick over a stock scorer's scores: its lead, then the
-    // rows the scores rank behind it.
     let picked = engine(
         &stages,
         r#"{"picks":{}}"#,
@@ -133,7 +115,6 @@ fn a_document_names_a_loaded_plugin_as_a_scorer_a_filter_or_a_picker() {
     );
     assert_eq!(picks.stats().answered, 2, "the constructor and one pick");
 
-    // One document names the three, each at its own place.
     let all = engine(
         &stages,
         r#"{"scores":{},"keeps":{},"picks":{}}"#,
@@ -142,15 +123,12 @@ fn a_document_names_a_loaded_plugin_as_a_scorer_a_filter_or_a_picker() {
     assert_eq!(pick_ids(&decide(&all, &candidates, 1)), vec![102, 100]);
 }
 
-/// A named plugin's stage fails as the document says, whatever its row
-/// says: under `closed` a picker that declines sheds the request by the
-/// plugin's name and a filter that declines empties the pool, and with no
-/// word, or under `open`, each steps aside.
+/// The spec's `failure` decides, whatever the row says; left out, it is `open`.
 #[test]
 fn a_named_plugin_fails_as_its_document_says() {
     let runtime = runtime();
     let candidates = pool(4);
-    // The rows' own words are the other way round.
+    // The rows' own `failure` differs: `declines` is `open`, `keeps-none` is `closed`.
     let declines = load(
         &runtime,
         "declines",
@@ -179,7 +157,6 @@ fn a_named_plugin_fails_as_its_document_says() {
         other => panic!("a shed, not {other:?}"),
     }
 
-    // The row says `closed`, and the document says nothing: open.
     let open = engine(&stages, r#"{"keeps-none":{}}"#, filter);
     assert_eq!(pick_ids(&decide(&open, &candidates, 1)), ranked);
     let closed = engine(&stages, r#"{"keeps-none":{"failure":"closed"}}"#, filter);
@@ -192,13 +169,6 @@ fn a_named_plugin_fails_as_its_document_says() {
     }
 }
 
-/// What the validator refuses of a document's plugins, each by its path
-/// and in its own words: a name no loaded plugin bears, an entry no
-/// profile names, a loaded plugin the block leaves out, a plugin at two
-/// places of one profile, `closed` on a scorer's plugin, a plugin that
-/// hears lifecycle events under `filter` alone, parameters under a
-/// plugin's filter or picker, a key beside a scorer's weight, and a plugin
-/// loaded under a name the engine refuses requests under.
 #[test]
 fn a_document_is_refused_by_the_path_of_what_it_cannot_name() {
     let runtime = runtime();
@@ -218,8 +188,6 @@ fn a_document_is_refused_by_the_path_of_what_it_cannot_name() {
     let stages = catalog(&[&named, &kept, &keeps]);
     let scorer = r#""score":["named"],"pick":"best""#;
 
-    // No plugin of the name is loaded: over the stock table, and over a
-    // host's own that holds another.
     for table in [&StageRegistry::builtin(), &stages] {
         let absent = refusal(
             table,
@@ -234,7 +202,6 @@ fn a_document_is_refused_by_the_path_of_what_it_cannot_name() {
         assert_eq!(absent.plugin(), Some("absent"));
     }
 
-    // The path and the words of each other refusal.
     let cases: [(Option<&str>, &str, &str, &str); 9] = [
         (
             Some(r#"{"named":{}}"#),
@@ -297,7 +264,7 @@ fn a_document_is_refused_by_the_path_of_what_it_cannot_name() {
         assert_eq!(refused.field_path(), path, "{words}");
     }
 
-    // An entry is closed: it has no key for a source.
+    // A spec cannot supply a plugin source. The host must load it first.
     for key in ["path", "address", "source", "sha256"] {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","plugins":{{"named":{{"{key}":"x"}}}},"profiles":{{"p":{{"pick":"best"}}}}}}"#
@@ -308,13 +275,8 @@ fn a_document_is_refused_by_the_path_of_what_it_cannot_name() {
     }
 }
 
-/// A plugin whose row lists lifecycle events is told them through a
-/// scorer's stage or a picker's, and a filter's stage is told none. A
-/// document that names such a plugin under `filter` alone is refused at
-/// the plugin's entry. One that names it as another profile's scorer as
-/// well validates, and so does one that names a plugin that lists no
-/// event. A host's own filter adapter over a hearing plugin, held as a
-/// stage, is named as before, with no block.
+/// A plugin whose row lists lifecycle events is refused under `filter` alone: a filter's stage is
+/// told none. Naming it as a scorer or picker in any profile lifts the refusal.
 #[test]
 fn a_plugin_that_hears_the_lifecycle_is_refused_under_filter_alone() {
     let runtime = runtime();
@@ -332,12 +294,9 @@ fn a_plugin_that_hears_the_lifecycle_is_refused_under_filter_alone() {
     assert_eq!(refused.field_path(), "plugins.hears");
     assert_eq!(refused.plugin(), Some("hears"));
 
-    // A plugin that lists no event stands under `filter` alone.
     let quiet_alone = engine(&stages, r#"{"keeps":{}}"#, &filter("keeps"));
     assert_eq!(pick_ids(&decide(&quiet_alone, &pool(4), 1)), vec![102, 100]);
 
-    // Another profile names the hearing plugin as its scorer: that stage is
-    // told the events, so the filter's place stands.
     let both = r#"{"apiVersion":"smg.policy/v1","plugins":{"hears":{}},
         "profiles":{"filters":{"filter":["hears"],"score":["least-requests"],"pick":"best"},
                     "scores":{"score":["hears"],"pick":"best"}},
@@ -346,7 +305,8 @@ fn a_plugin_that_hears_the_lifecycle_is_refused_under_filter_alone() {
     let built = both.validate_in(&stages, &[]);
     built.expect("a scorer's stage is told the events");
 
-    // A host's own filter adapter over a hearing plugin, held as a stage.
+    // A host's own filter over a hearing plugin, registered as a stage, is not refused and needs
+    // no `plugins` entry.
     let adapter = load(&runtime, "adapter", guest::record_guest(), mode::KEEP_EVEN);
     let mut own = StageRegistry::builtin();
     let make = move || -> Box<dyn Filter> {
@@ -359,9 +319,8 @@ fn a_plugin_that_hears_the_lifecycle_is_refused_under_filter_alone() {
     assert_eq!(pick_ids(&decide(&as_before, &pool(4), 1)), vec![102, 100]);
 }
 
-/// A document with no `plugins` block reads and digests as it did, and a
-/// block that names nothing is the same document. A host's adapter that
-/// its catalog holds as a stage is named as before, with no block.
+/// An empty `plugins` block is the spec without one: equal, same digest, written without the key.
+/// A host's adapter held as a stage is still named with no block.
 #[test]
 fn a_document_with_no_block_is_the_document_it_was() {
     let bare = document(None, r#""score":["least-requests"],"pick":"best""#);
@@ -399,8 +358,6 @@ fn a_document_with_no_block_is_the_document_it_was() {
     );
 }
 
-/// A plugin and the stages share one namespace: a plugin is refused under
-/// a stage's name or another plugin's, and a stage under a plugin's.
 #[test]
 fn a_plugin_and_a_stage_share_one_namespace() {
     let runtime = runtime();
@@ -439,11 +396,8 @@ fn a_plugin_and_a_stage_share_one_namespace() {
     );
 }
 
-/// A later document that changes a plugin's `failure` word builds anew the
-/// profiles that name the plugin: a kept stage would fail by the word
-/// before. A profile that names another plugin keeps its stages, so that
-/// plugin's stage stands and hears on. A later document that writes the
-/// block again keeps every profile.
+/// A changed `plugins` entry builds anew the profiles that name its plugin, and no other, or a kept
+/// stage would fail as the old entry said. Writing the same block again keeps every profile.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_changed_entry_builds_anew_the_profiles_that_name_its_plugin() {
@@ -461,7 +415,7 @@ fn a_changed_entry_builds_anew_the_profiles_that_name_its_plugin() {
         mode::LEAST_IN_FLIGHT,
     );
     let stages = catalog(&[&declines, &scores]);
-    // Two profiles, a plugin each: `p` decides the cases' requests.
+    // Model `m` misses `small*`, so `p` decides the requests.
     let applied = |generation: u64, word: &str| {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
@@ -511,9 +465,8 @@ fn a_changed_entry_builds_anew_the_profiles_that_name_its_plugin() {
     }
 }
 
-/// A document of two profiles that name the plugin `hears` under `score`:
-/// `kept` beside a stock picker, and `anew` beside the plugin `other`, whose
-/// entry is `word`. `kept` decides the cases' requests.
+/// Two profiles that score with `hears`: `kept` picks with the stock picker, `anew` with the plugin
+/// `other`, whose entry is `word`. Models matching `small*` go to `anew`, all others to `kept`.
 #[cfg(feature = "in-process")]
 fn two_that_hear(
     stages: &StageRegistry,
@@ -533,12 +486,9 @@ fn two_that_hear(
     spec.expect("the catalog holds the plugins")
 }
 
-/// A plugin that hears leases is told a lease's word once after an apply
-/// that keeps one of its profiles and builds another anew: not twice, and
-/// not never. The profile built anew names a second plugin, whose entry
-/// changed. Held where the kept profile is built first of the two, and
-/// where the one built anew is: the plugin's observer stands in the one
-/// built first.
+/// An apply that keeps one of two profiles naming `hears` and rebuilds the other tells it a lease
+/// event once. Its observer is in the first profile by name; the kept one is `k`, then `z`, against
+/// `r`.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_plugin_of_a_kept_profile_and_of_one_built_anew_hears_a_word_once() {
@@ -565,8 +515,6 @@ fn a_plugin_of_a_kept_profile_and_of_one_built_anew_hears_a_word_once() {
             let found = profiles.iter().find(|profile| profile.name == name);
             Arc::clone(found.expect("the profile"))
         };
-        // One word of a lease, told to the engine in force: how often the
-        // plugin heard it.
         let told = |spec: &AppliedSpec| {
             let before = hears.stats().observed;
             let engine = spec.engine();
@@ -593,13 +541,9 @@ fn a_plugin_of_a_kept_profile_and_of_one_built_anew_hears_a_word_once() {
     }
 }
 
-/// A lease in flight across such an apply is told on to its end: the
-/// plugin hears the lease's dispatch and its release. A plugin hears
-/// through its first `score` place, with the profiles taken in name order.
-/// Where the apply kept that place, the stage that heard the issue hears
-/// on. Where that place is in the profile built anew, the new stage of the
-/// plugin's name takes over the hearing, though the other profile that
-/// names the plugin is kept.
+/// A lease in flight across an apply is told on to the plugin that heard its issue. The plugin
+/// hears through its first `score` place in profile-name order, whether that profile is kept or
+/// built anew.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_lease_in_flight_is_told_on_to_the_plugin_that_heard_its_issue() {
@@ -612,7 +556,6 @@ fn a_lease_in_flight_is_told_on_to_the_plugin_that_heard_its_issue() {
     };
     use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
-    /// One request and the list its host lends.
     struct Asks<'a> {
         request: Request<'a>,
         members: LentList<'a>,
