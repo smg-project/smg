@@ -201,3 +201,57 @@ fn each_dry_run_links_to_how_its_host_applies_a_change() {
     }
     assert!(missing.is_empty(), "missing from the page: {missing:?}");
 }
+
+#[test]
+fn the_controller_section_shows_how_to_send_and_number_spec_changes() {
+    let page = include_str!("../../docs/try-a-change-safely.md");
+    let (_, rest) = page
+        .split_once("\n## Check and apply a spec at the controller\n")
+        .expect("the controller section");
+    let section = rest.split("\n## ").next().expect("the controller section");
+    let blocks = prose(section);
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "CLI commands and instructions",
+            &[
+                "`smg spec`",
+                "`get`",
+                "`apply --dry-run`",
+                "`apply`",
+                "`rollback`",
+                "run-as-a-service.md#5-change-the-spec",
+            ],
+        ),
+        (
+            "calls that need a gRPC client",
+            &[
+                "gRPC client",
+                "`AUDIT`",
+                "historical generation",
+                "`GetPolicySpec`",
+            ],
+        ),
+        (
+            "generation numbering in a spec store",
+            &[
+                "Omit `generation`",
+                "`--spec-store`",
+                "one above the greater of the running generation and the highest stored generation",
+                "rejected files",
+            ],
+        ),
+    ];
+    let mut missing = Vec::new();
+    for (name, required) in cases {
+        if !blocks
+            .iter()
+            .any(|block| required.iter().all(|part| block.text.contains(*part)))
+        {
+            missing.push(*name);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "missing from the controller section: {missing:?}"
+    );
+}

@@ -270,6 +270,8 @@ The controller serves three calls for its spec on its control listener, `--contr
 - `ENFORCE` and a rollback write only under `--spec-store`.
   Under `--spec-file` they change nothing: nothing is checked, and the answer carries `read_only`, `accepted` false and no issue.
 - A spec is 128 KiB at most.
+- Omit `generation` so the controller can assign the next number.
+  Under `--spec-store`, the next number is one above the greater of the running generation and the highest stored generation, including rejected files.
 - An `ENFORCE` and an `AUDIT` accept three `generation` values: none or 0, the running number, or the next one.
   Any other number is refused, older or higher.
 - Under `ENFORCE`, a changed spec with none or 0 gets the next number.
@@ -282,8 +284,11 @@ The controller serves three calls for its spec on its control listener, `--contr
 - With `--lease-file` or `--lease-name`, the controller requires `--spec-file` and refuses `--spec-store`.
   Even the leader returns `read_only` for `ENFORCE` and `RollbackPolicySpec`.
 
-There is no bundled command for these calls.
-Send them with a gRPC client of your own, to the service `smg.policy.v1.GrandCentral` on the control listener.
+Use the Rust `smg spec` command to read the running spec with `get`, preview with `apply --dry-run`, write with `apply` or restore with `rollback`.
+See [Change the spec](run-as-a-service.md#5-change-the-spec) for commands and examples.
+
+Use a gRPC client to send `AUDIT` or to read a specific historical generation with `GetPolicySpec`.
+Send those calls to `smg.policy.v1.GrandCentral` on the control listener.
 
 Each call needs a caller's name: with none, it answers `UNAUTHENTICATED`.
 Include `control` in the controller's `--identity-as-told` list and send the name in the `x-smg-principal` header.
