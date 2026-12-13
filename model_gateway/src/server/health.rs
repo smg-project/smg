@@ -322,7 +322,9 @@ pub struct ReadinessRolesSnapshot {
 /// read the same instance.
 pub struct ProbeState {
     readiness: ArcSwap<ReadinessSnapshot>,
-    /// When workers and tokenizers turned ready; cleared when they stop being so.
+    /// When workers and tokenizers turned ready; cleared when they stop
+    /// being so, or when a worker event leaves readiness
+    /// ([`Self::restart_first_report_bound`]).
     waiting_since: Mutex<Option<Instant>>,
     inflight_tracker: Arc<InFlightRequestTracker>,
     /// The follower of a controller's worker list, where the gateway is
@@ -457,6 +459,14 @@ impl ProbeState {
     }
 
     /// Re-derive the readiness snapshot from live state.
+    /// Restart the bound on the first load reports. The maintainer calls it
+    /// for a worker event that leaves readiness: it folds a batch of events
+    /// into one recompute, which sees only the batch's end, so a worker that
+    /// left readiness and came back within one batch would keep the old start.
+    fn restart_first_report_bound(&self) {
+        *self.waiting_since.lock() = None;
+    }
+
     ///
     /// This is the exact computation the `/readiness` handler used to run
     /// inline per probe (see `server::readiness` before #1694), relocated
@@ -813,9 +823,15 @@ pub fn spawn_readiness_maintainer(
             tokio::select! {
                 event = rx.recv() => {
                     match event {
-                        Ok(_) => drain_pending(&mut rx),
+                        Ok(event) => {
+                            let left = leaves_readiness(&event);
+                            if drain_pending(&mut rx) || left {
+                                probe_state.restart_first_report_bound();
+                            }
+                        }
                         Err(RecvError::Lagged(n)) => {
                             warn!("readiness maintainer lagged by {n} worker events, recomputing");
+                            probe_state.restart_first_report_bound();
                         }
                         Err(RecvError::Closed) => {
                             debug!("worker broadcast closed, readiness maintainer stopping");
@@ -844,16 +860,36 @@ pub fn spawn_readiness_maintainer(
 
 /// Drain every event already queued behind the one just received so a burst
 /// collapses into a single recompute. The recompute reads live registry
-/// state, so dropped/lagged event payloads are irrelevant.
-fn drain_pending(rx: &mut Receiver<WorkerEvent>) {
+/// state, which shows only the burst's end, so the drain reports whether a
+/// drained event left readiness (or events were lost to lag): the bound on
+/// the first load reports then restarts.
+fn drain_pending(rx: &mut Receiver<WorkerEvent>) -> bool {
+    let mut left = false;
     loop {
         match rx.try_recv() {
-            Ok(_) => {}
+            Ok(event) => left |= leaves_readiness(&event),
             Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             Err(TryRecvError::Lagged(n)) => {
                 warn!("readiness maintainer lagged by {n} worker events while draining");
+                left = true;
             }
         }
+    }
+    left
+}
+
+/// Whether the event can take a worker out of readiness: a removal, a
+/// replacement (the new worker starts its own life), or a status change
+/// away from `Ready`.
+fn leaves_readiness(event: &WorkerEvent) -> bool {
+    match event {
+        WorkerEvent::Registered { .. } => false,
+        WorkerEvent::Removed { .. } | WorkerEvent::Replaced { .. } => true,
+        WorkerEvent::StatusChanged {
+            old_status,
+            new_status,
+            ..
+        } => *old_status == WorkerStatus::Ready && *new_status != WorkerStatus::Ready,
     }
 }
 

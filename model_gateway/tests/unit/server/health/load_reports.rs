@@ -557,3 +557,37 @@ async fn the_late_bound_restarts_when_workers_stop_being_ready() {
     advance(Duration::from_secs(30)).await;
     assert_eq!(status(), StatusCode::OK);
 }
+
+/// A worker that leaves readiness and comes back within one batch of events
+/// restarts the bound, though the maintainer's one recompute sees only the end.
+#[tokio::test(start_paused = true)]
+async fn the_late_bound_restarts_when_a_batch_hides_a_lost_worker() {
+    let (policies, _) = engine_under(&single("enforce"));
+    let state = probe(&policies);
+    let registry = Arc::new(WorkerRegistry::new());
+    let tokenizers = Arc::new(TokenizerRegistry::new());
+    let worker = http_worker("http://flaps:8080", WorkerStatus::Ready);
+    let id = registry.register(worker).expect("register");
+    let handle = spawn_readiness_maintainer(
+        Arc::clone(&state),
+        Arc::clone(&registry),
+        Arc::clone(&tokenizers),
+        regular_config(),
+    );
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    advance(Duration::from_millis(29_500)).await;
+    registry.transition_status(&id, WorkerStatus::NotReady);
+    registry.transition_status(&id, WorkerStatus::Ready);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the bound restarted at the lost worker"
+    );
+    tokio::time::sleep(FIRST_REPORT_WAIT).await;
+    assert_eq!(state.readiness_response().status(), StatusCode::OK);
+    handle.abort();
+}
