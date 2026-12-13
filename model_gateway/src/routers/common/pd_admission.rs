@@ -119,12 +119,16 @@ pub(crate) fn confirmed_admission_window(worker: &dyn Worker) -> Option<u16> {
 /// the worker the routing snapshot holds, never the shared live window. A
 /// told count may still grow, and the live window is shared with any
 /// replacement registered under the same address, so it can already carry
-/// that replacement's count. `None` without a label or when admission is off.
+/// that replacement's count. A live window that differs from the label is
+/// such a replacement in flight, whose count may be wider: `None` then, so
+/// the plan sheds with a retry hint. `None` too without a label or when
+/// admission is off.
 pub(crate) fn labelled_admission_window(worker: &dyn Worker) -> Option<u16> {
     if PD_ADMISSION_DISABLED.load(Ordering::Relaxed) {
         return None;
     }
-    RunningWindow::from(worker.metadata().running_window).slots()
+    let label = RunningWindow::from(worker.metadata().running_window).slots()?;
+    (worker.running_window().slots() == Some(label)).then_some(label)
 }
 
 /// The rooms a dispatch may hold: the window, or no bound where none is

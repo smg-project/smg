@@ -256,7 +256,9 @@ impl WorkerSelectionStage {
     /// the operator's and does not grow, so a follower whose decodes are all
     /// labelled narrower still gets the answer, from the label itself: the
     /// shared live window can already carry a replacement's told count while
-    /// the snapshot still holds the labelled worker.
+    /// the snapshot still holds the labelled worker. A live window that
+    /// differs from the label marks such a replacement, whose count may be
+    /// wider, so that decode gives `None` too.
     /// Membership decides, not health.
     pub(crate) fn widest_decode_short_of(
         &self,
