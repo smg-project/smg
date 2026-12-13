@@ -1025,39 +1025,39 @@ fn write_u8(
     }
 }
 
-/// Normalized floats (rows of `row` elements) written as `dtype`: their own
-/// bytes for `Float32`, rounded to nearest even for the half widths, the
-/// rounded and clamped value for `Uint8`.
+/// Normalized floats (rows of `row` elements) written as `dtype` through
+/// [`write_floats`], in bands of rows for the float widths.
 fn write_f32(array: &ArrayViewD<'_, f32>, row: usize, dtype: EncoderDtype, out: &mut [u8]) {
     let standard = array.as_standard_layout();
     let src = standard.as_slice().unwrap_or(&[]);
     match dtype {
-        EncoderDtype::Float32 => {
-            fill_rows_bytes(out, src, row, 4, |dst, src| {
-                for (d, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-                    *d = v.to_le_bytes();
-                }
-            });
-        }
-        EncoderDtype::BFloat16 => write_f32_halves(out, src, row, f32_to_bf16_bits),
-        EncoderDtype::Float16 => write_f32_halves(out, src, row, f32_to_f16_bits),
-        EncoderDtype::Uint8 => {
-            for (d, &v) in out.iter_mut().zip(src) {
-                *d = v.round().clamp(0.0, 255.0) as u8;
-            }
-        }
+        EncoderDtype::Uint8 => write_floats(out, src, dtype),
+        float => fill_rows_bytes(out, src, row, float.element_size(), |dst, src| {
+            write_floats(dst, src, float);
+        }),
     }
 }
 
-/// Floats (rows of `row` elements) written as a half width, `convert` fixed
-/// at compile time so the conversion inlines into the row loop whichever
-/// half it is.
-fn write_f32_halves(out: &mut [u8], src: &[f32], row: usize, convert: impl Fn(f32) -> u16 + Sync) {
-    fill_rows_bytes(out, src, row, 2, |dst, src| {
-        for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-            *d = convert(v).to_le_bytes();
-        }
-    });
+/// Floats written as `dtype`: their own bytes for `Float32`, rounded to
+/// nearest even for the half widths, the rounded and clamped value for
+/// `Uint8`. The dtype is matched once outside the loop, so the conversion
+/// inlines into it. A processor that writes its floats straight into a wire
+/// calls this too, so a value's word is the one the two-pass write gives it.
+pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
+    debug_assert_eq!(dst.len(), src.len() * dtype.element_size());
+    match dtype {
+        EncoderDtype::Float32 => write_words(dst, src, f32::to_le_bytes),
+        EncoderDtype::BFloat16 => write_words(dst, src, |v| f32_to_bf16_bits(v).to_le_bytes()),
+        EncoderDtype::Float16 => write_words(dst, src, |v| f32_to_f16_bits(v).to_le_bytes()),
+        EncoderDtype::Uint8 => write_words(dst, src, |v| [v.round().clamp(0.0, 255.0) as u8]),
+    }
+}
+
+/// `word` of every float of `src`, in turn, as the `N`-byte words of `dst`.
+fn write_words<const N: usize>(dst: &mut [u8], src: &[f32], word: impl Fn(f32) -> [u8; N]) {
+    for (d, &v) in dst.as_chunks_mut::<N>().0.iter_mut().zip(src) {
+        *d = word(v);
+    }
 }
 
 /// A wire's values as `f32`: exact from a `float32` wire, the rounded values

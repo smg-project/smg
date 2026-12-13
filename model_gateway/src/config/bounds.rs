@@ -10,10 +10,28 @@
 //! (`validate_policy`); this table holds the knobs the gateway reads whatever
 //! the policy.
 
-use std::fmt;
+use std::{fmt, ops::RangeInclusive};
+
+use serde::{de, Deserialize, Deserializer};
 
 use super::{ConfigError, ConfigResult, RouterConfig};
 use crate::routers::grpc::multimodal::INFLIGHT_UNIT_BYTES;
+
+pub(crate) const CONTROLLER_ANSWER_WAIT_MS: RangeInclusive<i64> = 1..=50;
+pub(super) const ANSWER_WAIT_REQUIREMENT: &str =
+    "--grand-central-answer-wait-ms must be a whole number from 1 to 50 milliseconds";
+
+pub(super) fn default_answer_wait_ms() -> i64 {
+    super::DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS
+}
+
+pub(super) fn read_answer_wait_ms<'de, D: Deserializer<'de>>(input: D) -> Result<i64, D::Error> {
+    i64::deserialize(input).map_err(|_| {
+        de::Error::custom(format_args!(
+            "grand_central_answer_wait_ms: {ANSWER_WAIT_REQUIREMENT}"
+        ))
+    })
+}
 
 /// The bound one knob must satisfy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

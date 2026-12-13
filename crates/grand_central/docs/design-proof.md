@@ -18,20 +18,20 @@ A *recorder* is an ignored test beside classic's own code that runs it and write
 The sheets are in `crates/grand_central/tests/classic/sheets/`.
 A crate test replays each line through the crate and compares.
 
-On main: 24 sheets, 646 lines.
+On main: 25 sheets, 656 lines.
 
 | | Sheets | Lines |
 |---|---|---|
-| replayed and passing | 24 | 646 |
+| replayed and passing | 25 | 656 |
 | replayed through the engine (`InProcess`) | **11**, and 31 lines of `prefix_hash` | **232** |
 | replayed lines held to an answer of the crate's own, not classic's | | 8 |
 
-A replay of all twenty decision sheets through `InProcess` over worker objects is in work and not on main yet.
+A replay of all twenty-one decision sheets through `InProcess` over worker objects is in work and not on main yet.
 On main eleven sheets and 31 lines of `prefix_hash` replay through it.
 The eleven are the four hard-demand sheets (`retry_wire`, `media_refs`, `context_window`, `constraint_decider`; 33 lines), `sticky_rank` (8 lines), `encode_pair` (75 lines), `pair_named` (23 lines), `pair_sticky` (25 lines), `sticky_families` (14 lines), `ruled_turns` (8 lines) and `ruled_pair_turns` (15 lines).
 
 The replay in work was run locally on 2026-11-22, on main (`096c0f5ea`), over the 408 lines that recorded a decision then.
-They are 397 of the 564 lines that point 1 below counts today, and the 11 of a rank sheet that has left with its rule.
+They are 397 of the 574 lines that point 1 below counts today, and the 11 of a rank sheet that has left with its rule.
 The engine answers 286 as classic recorded and 28 differently, and 94 cannot be asked yet.
 
 Of the 94, 25 are declined because the request states a hard demand, 16 need a word a request cannot state, 52 are encode requests and 1 is refused at validation.
@@ -42,7 +42,7 @@ Five things follow, and they are the first work of section 16.
 1. **Only the four hard-demand sheets, `sticky_rank`, `encode_pair`, `pair_named`, `pair_sticky`, `sticky_families`, `ruled_turns`, `ruled_pair_turns` and 31 lines of `prefix_hash` (232 lines) go through the engine** in main's own tests.
    The other replays of a decision sheet call the decision function over hand-built candidates.
 
-   Twenty sheets (564 lines) record a decision, and each has to replay through `InProcess` over worker objects.
+   Twenty-one sheets (574 lines) record a decision, and each has to replay through `InProcess` over worker objects.
    The other four (82 lines: `overload` 25, `pair_index` 31, `minimum_tokens` 18, `sticky_rank` 8) record an answer of the host.
 
    The engine reads the overload verdict that the host's load monitor wrote on the worker object.
@@ -71,7 +71,7 @@ Five things follow, and they are the first work of section 16.
    Two lines recorded since are held to the crate's answer too: one of `cache_aware` and one of `bucket`, each by the rule its module's entry states.
    With the 4 of `sticky_rank` and the 2 of `prefix_hash` they are the 8 of the table.
    The line of `bucket` is a worker that serves its model again behind a registration it missed: the engine lists it at once, and classic at the next registration.
-3. **Four policies have no sheet over a healthy pool**: `random`, `passthrough`, `least_load` and `consistent_hashing`.
+3. **Three policies have no sheet over a healthy pool**: `random`, `passthrough` and `consistent_hashing`.
    Their only recorded lines are over pools in trouble.
    New recorders are decision 2.
 

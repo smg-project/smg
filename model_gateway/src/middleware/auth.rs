@@ -21,7 +21,11 @@
 //! probe) sit outside it: they forward the caller's header as they did and
 //! add no credential of their own, since there "no header" means anonymous.
 
-use std::{collections::HashMap, fmt::Write as _, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
+    sync::Arc,
+};
 
 use arc_swap::ArcSwap;
 use axum::{
@@ -120,6 +124,14 @@ impl AuthConfig {
         keys: HashMap<[u8; 32], AuthKeyEntry>,
     ) -> Arc<HashMap<[u8; 32], AuthKeyEntry>> {
         self.keys.swap(Arc::new(keys))
+    }
+
+    /// The tenants the keys in force resolve to.
+    pub(crate) fn tenant_keys(&self) -> HashSet<TenantKey> {
+        let keys = self.keys.load();
+        keys.values()
+            .map(|entry| entry.tenant_key.clone())
+            .collect()
     }
 
     /// Whether any key is configured. Empty means [`auth_middleware`]

@@ -1,0 +1,354 @@
+//! The name a stream's end says, and the take it binds to: the one the
+//! leader states it left, whatever the frames before it said, or the
+//! holder dialed for a leader of an older build.
+
+use std::sync::atomic::AtomicBool;
+
+use super::{
+    stream::{standing_by, Bed, FIVE},
+    *,
+};
+use crate::service::{
+    controller::{
+        replication::election::tests::Said,
+        service::{names_successor, not_leader},
+    },
+    elector::{
+        ConditionalWriteOutcome, ElectionSettings, LeaseBackend, LeaseRecord, MemoryLease,
+        TickOutcome,
+    },
+};
+
+/// The end of an older build's stream: a name, and no `TakeLeft`.
+fn named_by_older(ended: &Status, successor: &str) -> Status {
+    names_successor(ended, successor.to_owned(), None)
+}
+
+/// Another holder serves the address the lease named under term 4, and
+/// leads term 5: the standby follows under the term the frames state, and
+/// the successor named at the end goes with the take that holder left.
+#[tokio::test]
+async fn a_stream_is_followed_under_the_term_its_frames_state_not_the_one_dialed() {
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (door, said) = Said::door();
+    standby.shared.told_through(door);
+    standing.send_replace(bed.holds("leader-1", 4));
+    let leader = standby.shared.leader_elsewhere();
+    let served = Take {
+        holder: format!("leader-2@{}", bed.addr),
+        stamp: 33,
+    };
+    let frame = proto::ReplicationBatch {
+        acquired_at_micros: served.stamp,
+        acquired_by: served.holder.clone(),
+        acquired_term: 5,
+        ..proto::ReplicationBatch::default()
+    };
+    let left = Status::aborted("this replica no longer leads term 5");
+    let end = names_successor(&left, "standby-0".to_owned(), Some((&served, 5)));
+    let applied = AtomicBool::new(false);
+    let script = async {
+        let mut opened = bed.opened().await;
+        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+        opened.says(frame).await;
+        opened.refuses(end).await;
+    };
+    let (ended, ()) = tokio::join!(standby.stream(&leader, &applied), script);
+    assert_eq!(ended.next, Next::Lease);
+    let synced = standby.shared.generations.synced_term();
+    assert_eq!(synced, 5, "the frame's term");
+    assert_eq!(said.named(), vec![(true, 5, served)], "the take it left");
+}
+
+/// A leader that left for a named successor says the name at the end of a
+/// stream that stood. The standby tells its election whether the name is
+/// its own. An end with no detail says nothing, as the end a leader of an
+/// earlier build sends, and neither does a detail that names nobody.
+#[tokio::test]
+async fn a_stream_that_ends_with_a_successors_name_says_it_to_the_election() {
+    let mut bed = Bed::new().await;
+    // An older leader states no take: the name goes with the holder
+    // dialed, no stamp, and the term dialed.
+    let dialed = Take {
+        holder: format!("leader-1@{}", bed.addr),
+        stamp: 0,
+    };
+    let words = "this replica no longer leads term 7";
+    let left = Status::aborted(words);
+    for (end, says) in [
+        (
+            named_by_older(&left, "standby-0"),
+            vec![(true, 7, dialed.clone())],
+        ),
+        (
+            named_by_older(&left, "standby-1"),
+            vec![(false, 7, dialed.clone())],
+        ),
+        (left.clone(), Vec::new()),
+        (not_leader(Code::Aborted, words, String::new()), Vec::new()),
+    ] {
+        let (_elector, standing, standby) = standing_by(&bed, FIVE);
+        let (door, said) = Said::door();
+        standby.shared.told_through(door);
+        standing.send_replace(bed.holds("leader-1", 7));
+        let leader = standby.shared.leader_elsewhere();
+        let applied = AtomicBool::new(false);
+        let script = async {
+            let mut opened = bed.opened().await;
+            assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+            opened.says(proto::ReplicationBatch::default()).await;
+            opened.refuses(end).await;
+        };
+        let (ended, ()) = tokio::join!(standby.stream(&leader, &applied), script);
+        assert_eq!(ended.next, Next::Lease);
+        let why = format!("Aborted: {words}");
+        assert_eq!(ended.why.as_deref(), Some(why.as_str()));
+        assert_eq!(said.named(), says);
+        assert_eq!(standby.shared.generations.synced_term(), 7);
+    }
+}
+
+/// Who names the successor: a leader of this build, which states the take
+/// it left (leader-1's under term 1, stamp 7), or an older one.
+#[derive(Clone, Copy, Debug)]
+enum Namer {
+    New,
+    Older,
+}
+
+/// Where the name comes on the stream.
+#[derive(Clone, Copy, Debug)]
+enum When {
+    BeforeAnyFrame,
+    AfterAFrame,
+    /// On a second stream, before its first frame: the first brought a
+    /// frame and ended with no name.
+    AfterAReconnect,
+}
+
+/// What the standby's elector last read held when the name comes.
+#[derive(Clone, Copy, Debug)]
+enum Held {
+    /// leader-1's take under term 1: the one the name is of.
+    TheNamedTake,
+    /// leader-1's next take, under term 2.
+    ItsRetake,
+    /// leader-2's take under term 1, after a lost record.
+    AnotherHoldersTake,
+    /// Nothing: the elector's first look is at the release.
+    Nothing,
+}
+
+/// Whether the name a stream ends with waives the wait of the release of
+/// what the standby's elector last read held: the release is taken at the
+/// standby's next look, not waited out.
+async fn waives(namer: Namer, when: When, held: Held) -> bool {
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (door, said) = Said::door();
+    standby.shared.told_through(door);
+    standing.send_replace(bed.holds("leader-1", 1));
+    let leader = standby.shared.leader_elsewhere();
+    let (one, two) = (
+        format!("leader-1@{}", bed.addr),
+        format!("leader-2@{}", bed.addr),
+    );
+    let named = Take {
+        holder: one.clone(),
+        stamp: 7,
+    };
+    let (frame, end) = match namer {
+        Namer::New => {
+            let frame = proto::ReplicationBatch {
+                acquired_at_micros: 7,
+                acquired_by: one.clone(),
+                acquired_term: 1,
+                ..proto::ReplicationBatch::default()
+            };
+            let left = Status::aborted("this replica no longer leads term 1");
+            (
+                frame,
+                names_successor(&left, "standby-1".to_owned(), Some((&named, 1))),
+            )
+        }
+        Namer::Older => {
+            let left = Status::aborted("this replica no longer leads term 1");
+            let end = named_by_older(&left, "standby-1");
+            (proto::ReplicationBatch::default(), end)
+        }
+    };
+    let applied = AtomicBool::new(false);
+    if matches!(when, When::AfterAReconnect) {
+        let script = async {
+            let mut opened = bed.opened().await;
+            assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+            opened.says(frame.clone()).await;
+            opened
+                .refuses(Status::unavailable("the stream broke"))
+                .await;
+        };
+        let _ = tokio::join!(standby.stream(&leader, &applied), script);
+    }
+    let script = async {
+        let mut opened = bed.opened().await;
+        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+        if matches!(when, When::AfterAFrame) {
+            opened.says(frame).await;
+        }
+        opened.refuses(end).await;
+    };
+    let (ended, ()) = tokio::join!(standby.stream(&leader, &applied), script);
+    assert_eq!(ended.next, Next::Lease);
+    // The standby's elector reads the lease, is handed the word, then
+    // reads the release of what it last read held.
+    let lease = MemoryLease::new();
+    let write = |holder: &str, term, stamp, duration_ms| {
+        let record = LeaseRecord {
+            holder: holder.to_owned(),
+            term,
+            acquired_at_micros: stamp,
+            renewed_at_micros: stamp,
+            duration_ms,
+        };
+        let mut backend = lease.clone();
+        let current = backend.read().expect("read");
+        let written = backend.write(current.as_ref(), &record).expect("write");
+        assert_eq!(written, ConditionalWriteOutcome::Done);
+    };
+    let settings = ElectionSettings::default();
+    let own = "standby-0@127.0.0.1:1";
+    let mut elector = Elector::new(Box::new(lease.clone()), own, settings).expect("valid settings");
+    let (t0, step) = (
+        Instant::now() + Duration::from_secs(3_600),
+        settings.renew_period,
+    );
+    let mut look = |at| {
+        let seen = elector.tick(at).expect("a look");
+        assert!(matches!(seen, TickOutcome::Following { .. }), "{seen:?}");
+    };
+    let (term, stamp) = match held {
+        Held::TheNamedTake => {
+            write(&one, 1, 7, 3_000);
+            look(t0);
+            (1, 7)
+        }
+        Held::ItsRetake => {
+            write(&one, 1, 7, 3_000);
+            look(t0);
+            write(&one, 2, 9, 3_000);
+            look(t0 + step);
+            (2, 9)
+        }
+        Held::AnotherHoldersTake => {
+            write(&two, 1, 8, 3_000);
+            look(t0);
+            (1, 8)
+        }
+        Held::Nothing => (1, 7),
+    };
+    // A name passed on to nobody waives nothing.
+    let words = said.named();
+    assert!(words.len() <= 1, "one name at most: {words:?}");
+    for (own, under, take) in &words {
+        assert!(!own, "the name is another replica's");
+        elector.named_under(*under, take);
+    }
+    // A release that states a wait of half a renew period.
+    write("", term, stamp, 500);
+    match elector.tick(t0 + 2 * step).expect("a look") {
+        TickOutcome::Acquired { .. } => true,
+        TickOutcome::Gone { .. } | TickOutcome::Following { .. } => false,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A name binds to the take its leader states it left, compared whole
+/// with the take the standby last read held, wherever on the stream it
+/// comes. A leader of an older build states none: its name binds to a
+/// take of the holder and term dialed.
+#[tokio::test]
+async fn a_name_binds_to_the_take_its_leader_left_wherever_it_comes_on_the_stream() {
+    // Every cell of the cross, with its answer. What holds each column
+    // that binds nothing, found by removing one guard at a time:
+    // - AnotherHoldersTake: `Take::counts_for` in `named_under`, alone.
+    // - ItsRetake: twice, by `named_under`'s term check and by the
+    //   release's (term, stamp) match in `named_leave`; three times for a
+    //   new leader, whose stamp `counts_for` also refuses. Each is pinned
+    //   alone in `elector/tests/named_leave.rs`: the term check by
+    //   `a_word_under_a_term_the_standby_did_not_see_held_last_binds_nothing`,
+    //   the match by
+    //   `another_runs_release_under_the_same_term_number_is_waited_out_by_the_named_standby`.
+    // - Nothing: no guard; with no take read held there is none to bind.
+    let table = [
+        (Namer::New, When::BeforeAnyFrame, Held::TheNamedTake, true),
+        (Namer::New, When::BeforeAnyFrame, Held::ItsRetake, false),
+        (
+            Namer::New,
+            When::BeforeAnyFrame,
+            Held::AnotherHoldersTake,
+            false,
+        ),
+        (Namer::New, When::BeforeAnyFrame, Held::Nothing, false),
+        (Namer::New, When::AfterAFrame, Held::TheNamedTake, true),
+        (Namer::New, When::AfterAFrame, Held::ItsRetake, false),
+        (
+            Namer::New,
+            When::AfterAFrame,
+            Held::AnotherHoldersTake,
+            false,
+        ),
+        (Namer::New, When::AfterAFrame, Held::Nothing, false),
+        (Namer::New, When::AfterAReconnect, Held::TheNamedTake, true),
+        (Namer::New, When::AfterAReconnect, Held::ItsRetake, false),
+        (
+            Namer::New,
+            When::AfterAReconnect,
+            Held::AnotherHoldersTake,
+            false,
+        ),
+        (Namer::New, When::AfterAReconnect, Held::Nothing, false),
+        (Namer::Older, When::BeforeAnyFrame, Held::TheNamedTake, true),
+        (Namer::Older, When::BeforeAnyFrame, Held::ItsRetake, false),
+        (
+            Namer::Older,
+            When::BeforeAnyFrame,
+            Held::AnotherHoldersTake,
+            false,
+        ),
+        (Namer::Older, When::BeforeAnyFrame, Held::Nothing, false),
+        (Namer::Older, When::AfterAFrame, Held::TheNamedTake, true),
+        (Namer::Older, When::AfterAFrame, Held::ItsRetake, false),
+        (
+            Namer::Older,
+            When::AfterAFrame,
+            Held::AnotherHoldersTake,
+            false,
+        ),
+        (Namer::Older, When::AfterAFrame, Held::Nothing, false),
+        (
+            Namer::Older,
+            When::AfterAReconnect,
+            Held::TheNamedTake,
+            true,
+        ),
+        (Namer::Older, When::AfterAReconnect, Held::ItsRetake, false),
+        (
+            Namer::Older,
+            When::AfterAReconnect,
+            Held::AnotherHoldersTake,
+            false,
+        ),
+        (Namer::Older, When::AfterAReconnect, Held::Nothing, false),
+    ];
+    let mut wrong = Vec::new();
+    for (namer, when, held, expected) in table {
+        if waives(namer, when, held).await != expected {
+            wrong.push((namer, when, held, expected));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "cells that differ (expected shown): {wrong:?}"
+    );
+}

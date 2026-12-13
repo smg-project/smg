@@ -309,7 +309,8 @@ fn a_pair_over_a_budget_in_enforce_is_shed_ahead_of_its_two_sides() {
 /// against its admission's load limits, whatever its band.
 #[test]
 fn a_request_that_a_rate_limit_refuses_is_not_judged_against_the_load_limits() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
     for admission in document.admissions.values_mut() {
@@ -494,10 +495,7 @@ fn a_later_document_under_auto_keeps_what_the_standing_one_spent() {
     let following = |number: u64| {
         let limits = json!([{ "by": "admission", "requests_per_minute": 4, "mode": "enforce" }]);
         let document = limiting(stock("round_robin"), number, limits);
-        let catalog = StageRegistry::builtin()
-            .stating_tenants()
-            .stating_priorities()
-            .stating_hosts();
+        let catalog = StageRegistry::builtin().stating_tenants().stating_hosts();
         let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
         applied.expect("the document validates")
     };

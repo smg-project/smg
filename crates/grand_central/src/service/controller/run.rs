@@ -70,11 +70,11 @@ struct Cli {
     #[arg(long, default_value = DEFAULT_CONTROL_LISTEN, help_heading = "Listeners")]
     control_listen: SocketAddr,
 
-    /// The standbys' listener: Replicate, which restores a standby too. Under
-    /// a shared lease a replica that does not lead follows its leader: it
-    /// dials the leader's advertised host at this port, so every replica
-    /// listens on the same one, and the listener takes identities as told
-    /// in the clear. A replica that follows is refused port 0
+    /// The Replicate listener for standby updates and restores. A standby
+    /// dials the leader's advertised host at this port. Use the same nonzero
+    /// port on every replica. For plaintext, set --identity-as-told replication.
+    /// For mutual TLS, set --replication-client-ca and include the advertised
+    /// host and exact controller ID in the certificate's subject alternative names
     #[arg(long, default_value = DEFAULT_REPLICATION_LISTEN, help_heading = "Listeners")]
     replication_listen: SocketAddr,
 
@@ -83,14 +83,11 @@ struct Cli {
     #[arg(long, default_value = DEFAULT_ADMIN_LISTEN, help_heading = "Listeners")]
     admin_listen: SocketAddr,
 
-    /// The listeners, by name (gateway, control and replication, each
-    /// after its own flag), that take a caller's
-    /// identity as told: the caller states its name in the x-smg-principal
-    /// metadata entry and nothing is verified, so whoever reaches such a
-    /// listener acts as any principal of its scopes. For a loopback, or a
-    /// mesh that verifies in front of the process; a listener with a client
-    /// CA takes none. A listener that is not named refuses the calls that
-    /// need a principal
+    /// Listeners (gateway, control, replication) that trust x-smg-principal
+    /// without verification. Anyone who can reach one can act as any caller
+    /// of its scopes. Use only on loopback or behind a mesh that verifies
+    /// callers. Omit listeners with a client CA. On an unlisted listener,
+    /// only Replicate can establish a principal from a verified client certificate
     #[arg(
         long,
         value_name = "LISTENER",
@@ -119,8 +116,9 @@ struct Cli {
     #[arg(long, help_heading = "TLS")]
     control_client_ca: Option<PathBuf>,
 
-    /// The authority the standbys' client certificates chain to: mutual TLS
-    /// on the replication scope's listener
+    /// The CA for both ends of replication. Each replica uses --tls-cert
+    /// and --tls-key. A replica without its controller ID in the certificate
+    /// accepts standbys but does not follow
     #[arg(long, help_heading = "TLS")]
     replication_client_ca: Option<PathBuf>,
 
@@ -226,8 +224,9 @@ struct Cli {
     /// The policy spec as a directory the controller keeps: a document
     /// comes in through the apply call, is persisted in the directory, one
     /// file a generation, and is then applied as the next generation. The
-    /// newest generation on file is applied at the start, and one that does
-    /// not run refuses the start. A directory with none on file is a source
+    /// newest generation on file that runs is applied at the start, a newer
+    /// one counted as rejected; where none runs, or a newer file cannot be
+    /// read, the start is refused. A directory with none on file is a source
     /// too: the controller starts, reads ready and declines every decision
     /// until the first apply. The last 8 generations stay on file, and a
     /// rollback runs one of them again as the next generation. One replica

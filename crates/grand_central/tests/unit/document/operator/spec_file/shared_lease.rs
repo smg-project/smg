@@ -400,6 +400,41 @@ fn woken_at_a_leads_opening_the_watch_hands_over_the_starts_document_and_looks_a
     assert_eq!(bed.generation(), 1);
 }
 
+/// Behind a take, a look applies the bytes its own read gave.
+#[test]
+fn a_read_behind_a_take_applies_the_bytes_its_look_read() {
+    let mut elector = election();
+    let bed = bed_under(LEAST_LOAD.as_bytes(), elector.fence());
+    let mut file =
+        SpecFile::start(bed.path.clone(), Arc::clone(&bed.generations)).expect("a file that runs");
+    let door = Arc::clone(&bed.generations);
+    elector.at_take(move || door.at_take());
+    elector.tick(Instant::now()).expect("a take");
+    replace(&bed.path, bound_to(1).as_bytes());
+    assert_eq!(file.poll(), Look::Settling);
+    assert!(elector.release().expect("a release"), "it held the lease");
+    follow(&bed, &[RANDOM, &bound_to(2)]);
+    assert_eq!(file.poll(), Look::Shown);
+    elector.tick(Instant::now()).expect("a take");
+
+    // The third read and on find an edit the looks never saw.
+    let reads = Cell::new(0);
+    let read = |identity: &Identity| {
+        reads.set(reads.get() + 1);
+        if reads.get() > 2 {
+            return Some(Ok(with_line(RANDOM, 4)));
+        }
+        Some(Ok(fs::read(&identity.resolved).expect("the file")))
+    };
+    assert_eq!(file.poll_reading(look, read), Look::Settling);
+    assert_eq!(
+        file.poll_reading(look, read),
+        Look::Read(Ok(ApplyOutcome::Generation(3)))
+    );
+    assert_eq!(bed.answered().2, bound_to(1).as_bytes());
+    assert_eq!(reads.get(), 2, "one read a look");
+}
+
 /// A look whose replica was deposed and took again under its read
 /// applies nothing: its bytes were read under the term before. The
 /// state stays unread, and the next looks read the file as it stands.
@@ -786,7 +821,7 @@ fn a_read_that_fails_is_told_again_under_the_next_take() {
 
 /// A file its replica never applied is read at the take though it never
 /// moved. A read that fails there is told once and tried again at the
-/// look after, and the read that works applies the document.
+/// look after, and the bytes that two reads give apply the document.
 #[test]
 fn a_read_that_fails_behind_a_take_is_tried_again_though_the_file_never_moved() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -804,6 +839,7 @@ fn a_read_that_fails_behind_a_take_is_tried_again_though_the_file_never_moved() 
         );
         assert_eq!(bed.rejected(), 1, "told once");
     }
+    assert_eq!(file.poll(), Look::Settling, "the bytes, read once");
     assert_eq!(file.poll(), Look::Read(Ok(ApplyOutcome::Generation(2))));
     assert_eq!(bed.answered().2, LEAST_LOAD.as_bytes());
 }

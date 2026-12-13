@@ -3,6 +3,7 @@
 //! request and for each side of a pair.
 
 use super::*;
+use crate::engine::in_process::task::tests::publish_reports;
 
 /// The document of the two cases of a pick kept from its profile: the
 /// stock `round_robin` whose binding's sessions rule keeps the picks it
@@ -433,9 +434,9 @@ fn a_kept_pick_told_to_the_engine_before_a_push_counts_under_the_next_one() {
 
 /// The document of the cases of a pair whose sides a sessions rule keeps
 /// from their profiles: the stock pair of `round_robin` under the
-/// generation `number`, with one load limit a pool. The prefills' load
+/// generation `number`, with one load limit per role. The prefills' load
 /// limit reads this host's sends. The decodes' reads them too, or the
-/// workers' reports alone: no term of that pool reads a send then, and the
+/// workers' reports alone: no metric of that role reads a send then, and the
 /// admissions keep no count of their own for it.
 fn keeping_pairs(number: u64, decode_sends: bool) -> PolicySpec {
     let decode = if decode_sends {
@@ -443,10 +444,10 @@ fn keeping_pairs(number: u64, decode_sends: bool) -> PolicySpec {
     } else {
         "load.queued"
     };
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "decode", "used": { decode: 1 }, "capacity_per_worker": 100 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 100, "metrics": [{ "name": decode }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = kept_by(admitting(presets, number, load_limits));
     document.view.max_report_age_ms = Some(15_000);
@@ -464,6 +465,14 @@ fn one_a_side() -> (Sides, [PublishedList; 2]) {
         side("decode", WorkerType::Decode, 1),
     ];
     let published = [&sides[0], &sides[1]].map(|list| PublishedList::new(Arc::clone(list)));
+    (sides, published)
+}
+
+fn with_decode_report(engine: &InProcess) -> (Sides, [PublishedList; 2]) {
+    let (sides, published) = one_a_side();
+    let decode = sides[1][0].url().to_owned();
+    let report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    publish_reports(engine, &[(decode, report)].into());
     (sides, published)
 }
 
@@ -517,8 +526,8 @@ fn decodes_use(engine: &InProcess) -> f64 {
 }
 
 /// A pair's side that its sessions rule keeps from the profile leaves
-/// its own pool's load limit at its own end: the admissions' own count of that
-/// pool takes the end, and the other pool's does not move.
+/// its own role's load limit at its own end. The admissions' own count
+/// for that role takes the end, and the other role's does not move.
 #[test]
 fn a_kept_side_of_a_pair_leaves_its_own_pools_load_limit_at_its_own_end() {
     let engine = hosted(&keeping_pairs(1, true));
@@ -625,7 +634,7 @@ fn a_kept_decode_released_in_the_place_of_its_send_ends_nothing() {
 #[test]
 fn a_kept_decode_decided_ahead_of_its_pools_first_load_limit_of_sends_reads_as_nothing() {
     let engine = hosted(&keeping_pairs(1, false));
-    let (sides, published) = one_a_side();
+    let (sides, published) = with_decode_report(engine);
     let classes = PartnerClasses::number(1, [&[0_u32][..]]);
     let first = talked_pair(engine, &published, &classes);
     let mut early = talk_paired(engine, &published, &classes);
@@ -656,7 +665,7 @@ fn a_kept_decode_decided_ahead_of_its_pools_first_load_limit_of_sends_reads_as_n
 #[test]
 fn a_kept_decode_born_ended_stays_ended_across_the_next_push() {
     let engine = hosted(&keeping_pairs(1, false));
-    let (_sides, published) = one_a_side();
+    let (_sides, published) = with_decode_report(engine);
     let classes = PartnerClasses::number(1, [&[0_u32][..]]);
     let first = talked_pair(engine, &published, &classes);
     let mut early = talk_paired(engine, &published, &classes);
@@ -686,15 +695,15 @@ fn a_kept_decode_born_ended_stays_ended_across_the_next_push() {
 }
 
 /// A kept decode sent under a document that kept no count of the
-/// admissions' own for its pool ends behind the push that states the
-/// pool's first load limit of sends: no row took its send. Its end takes
+/// admissions' own for its role ends behind the push that states the
+/// role's first load limit of sends: no row took its send. Its end takes
 /// nothing of the row a later kept decode lays for its worker: the load limit
 /// reads on that decode, and the one of the key's first pair, which its
 /// stages heard of.
 #[test]
 fn a_kept_decode_sent_ahead_of_its_pools_first_load_limit_of_sends_takes_nothing_at_its_end() {
     let engine = hosted(&keeping_pairs(1, false));
-    let (_sides, published) = one_a_side();
+    let (_sides, published) = with_decode_report(engine);
     let classes = PartnerClasses::number(1, [&[0_u32][..]]);
     let first = talked_pair(engine, &published, &classes);
     let mut early = talked_pair(engine, &published, &classes);

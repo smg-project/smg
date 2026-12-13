@@ -25,7 +25,7 @@ fn a_pair_of_bands_writes_one_row_of_the_requests_put_out() {
     let mut out = String::new();
     text.write(&mut out);
     let expected = "\
-# HELP smg_policy_admission_preempted_total Placed requests put out ahead of their first byte.
+# HELP smg_policy_admission_preempted_total Placed requests that an arrival put out.
 # TYPE smg_policy_admission_preempted_total counter
 smg_policy_admission_preempted_total{admission=\"low\",band=\"-100\",by_band=\"0\"} 3
 smg_policy_admission_preempted_total{admission=\"low\",band=\"-100\",by_band=\"other\"} 0

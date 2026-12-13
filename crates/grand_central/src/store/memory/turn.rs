@@ -14,10 +14,11 @@
 //! to a period late: a worker's count (high for a lease that ended, low on a target a dispatch
 //! moved a lease to) and a stage's record of lease events. With no watch and no thread at work,
 //! whoever locks the turn applies: the hand itself, or the gateways' sweep
-//! ([`MemoryStore::expire`]). The sweep, a stream's end ([`MemoryStore::hand_back`]) and a hand
-//! that finds the ring full also apply at a watched file while its decider waits. So a frame of a
-//! lease on file waits one period at most, except behind a thread that left its work by an unwind
-//! or rested on its watch: what it left waits for the file's next apply.
+//! ([`MemoryStore::expire`]). The sweep, a stream's end ([`MemoryStore::hand_back`]), a hand
+//! that finds the ring full and a reconnect's wait for its reports
+//! ([`MemoryStore::applied_through`]) also apply at a watched file while its decider waits. So a
+//! frame of a lease on file waits one period at most, except behind a thread that left its work by
+//! an unwind or rested on its watch: what it left waits for the file's next apply.
 //!
 //! A decision reads its own file after everything handed to it; what another file books lags by
 //! that file's next apply. A decision under a stage that may refuse on a count or on its record of
@@ -25,7 +26,7 @@
 //!
 //! # Invariants
 //!
-//! - A file's turn is locked first or not at all, and one at a time; only
+//! - Lock one turn at a time, before other store locks except the restore lock. Only
 //!   `MemoryStore::every_turn` holds them all, in the files' order.
 //! - Under a turn: the world's load (no lock), a stage's own lock, the engine's sessions table,
 //!   the journal's lock where it records a term, and the worker objects' lock the notifier reads.
@@ -42,16 +43,16 @@ use std::{
     sync::{
         atomic::{
             fence, AtomicBool, AtomicU64, AtomicUsize,
-            Ordering::{Relaxed, SeqCst},
+            Ordering::{Relaxed, Release, SeqCst},
         },
-        Arc, OnceLock,
+        Arc,
     },
     thread,
     time::{Duration, Instant},
 };
 
 use arc_swap::Guard;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 use super::{takes_dispatch, Key, Leases, MemoryStore};
 #[cfg(feature = "controller")]
@@ -71,8 +72,8 @@ use crate::{
 /// before the frame (both sides), what the frame said, and the decider
 /// whose file the lease is on, where the store's host named its deciders.
 /// A controller's notifier holds the replica's worker objects.
-type Teller =
-    Arc<dyn Fn(&MemoryStore, &StoreSnapshot, &Sides, Said, Option<DecisionSlot>) + Send + Sync>;
+pub(super) type Notifier<Store, World> =
+    Box<dyn Fn(&Store, &World, &Sides, Said, Option<DecisionSlot>) + Send + Sync>;
 
 /// One load of the store's world for a run of notifications (the frames an apply finds in the
 /// ring, the leases an issue ends, the leases a sweep ends in a file), loaded at the run's first
@@ -93,9 +94,9 @@ impl OneLoad {
 
 /// A ring entry of a lease: what a frame said of it, or the controller's
 /// own take-back of a decode call's issue. No frame carries the second
-/// and no host says it: only [`MemoryStore::hand_taken_back`] writes it.
+/// and no host says it: only `MemoryStore::hand_taken_back` writes it.
 #[derive(Clone, Copy)]
-enum Word {
+enum Entry {
     /// What a frame said, or a stream's release.
     Said(Said),
     /// One issue of a decode call taken back, and the reason.
@@ -105,13 +106,13 @@ enum Word {
 
 // The take-back fits in the room a `Said` leaves: no ring slot is wider
 // for it.
-const _: () = assert!(size_of::<Word>() == size_of::<Said>());
+const _: () = assert!(size_of::<Entry>() == size_of::<Said>());
 
-/// A ring entry: the gateway, the lease, and what was said of it.
-type Handed = (GatewayId, LeaseId, Word);
+/// A ring slot: the gateway, the lease, and its entry.
+type Handed = (GatewayId, LeaseId, Entry);
 
 /// A file's ring by its two ends. The queue is private to this module:
-/// the rest of the file writes through the writing end, takes through the
+/// the rest of the file writes through the writing end, pops through the
 /// reading end it holds behind the turn, and reaches the queue no other
 /// way.
 mod ring {
@@ -122,11 +123,11 @@ mod ring {
     use super::{Handed, MemoryStore};
 
     /// A ring of [`MemoryStore::HANDOVER`] frames, written in place and
-    /// taken in the order they were handed. The ends are two types, so a
-    /// hand can write a frame and take none.
-    pub(super) fn ends() -> (Hands, Taker) {
+    /// popped in the order they were handed. The ends are two types, so a
+    /// hand can write a frame and pop none.
+    pub(super) fn ends() -> (Hands, Reader) {
         let frames = Arc::new(ArrayQueue::new(MemoryStore::HANDOVER));
-        (Hands(Arc::clone(&frames)), Taker(frames))
+        (Hands(Arc::clone(&frames)), Reader(frames))
     }
 
     /// The writing end, shared by every hand.
@@ -144,15 +145,21 @@ mod ring {
         pub(super) fn waits(&self) -> bool {
             !self.0.is_empty()
         }
+
+        /// How many frames wait.
+        #[cfg(feature = "controller")]
+        pub(super) fn waiting(&self) -> u64 {
+            self.0.len() as u64
+        }
     }
 
     /// The reading end. It lives behind the file's turn, so only the
-    /// turn's holder takes a frame.
-    pub(super) struct Taker(Arc<ArrayQueue<Handed>>);
+    /// turn's holder pops a frame.
+    pub(super) struct Reader(Arc<ArrayQueue<Handed>>);
 
-    impl Taker {
+    impl Reader {
         /// The oldest waiting frame.
-        pub(super) fn take(&mut self) -> Option<Handed> {
+        pub(super) fn pop(&mut self) -> Option<Handed> {
             self.0.pop()
         }
 
@@ -175,6 +182,14 @@ struct Shown {
     watched: AtomicBool,
 }
 
+/// How many of a file's frames were taken from its ring and how many of them were applied,
+/// written only under the turn. Off the hands' lines: a hand never reads them.
+#[repr(align(128))]
+struct Progress {
+    taken: AtomicU64,
+    applied: AtomicU64,
+}
+
 /// Who is at work at a file, on cache lines of its own. A hand at a file
 /// with no watch reads it at each frame, and the file's decider writes it
 /// at each job that ends a wait, so it is kept off the lines every hand
@@ -192,7 +207,7 @@ struct Working {
 /// What the turn guards: the file's leases and its ring's reading end.
 pub(super) struct Behind {
     leases: Leases,
-    ring: ring::Taker,
+    ring: ring::Reader,
 }
 
 /// One decider's file of leases behind its turn, with the ring of what is
@@ -208,6 +223,7 @@ pub(super) struct File {
     /// Who is at work at the file: what a hand reads where the file has
     /// no watch.
     working: Working,
+    progress: Progress,
     /// The decider whose file this is, where the store's host named its
     /// deciders: the engine is notified of a lease's events under it.
     name: Option<DecisionSlot>,
@@ -229,6 +245,10 @@ impl File {
             },
             working: Working {
                 at_work: AtomicUsize::new(0),
+            },
+            progress: Progress {
+                taken: AtomicU64::new(0),
+                applied: AtomicU64::new(0),
             },
             name,
             #[cfg(debug_assertions)]
@@ -469,7 +489,7 @@ impl AtWork {
                     // A hand that read no flag read who is at work after its fence: it
                     // applied in place, or the look above applied its frame.
                     self.watching = true;
-                    self.word().store(true, SeqCst);
+                    self.watch_flag().store(true, SeqCst);
                 }
                 stands
             }
@@ -484,13 +504,13 @@ impl AtWork {
     /// another thread since the first look, keeps the watch: its frames
     /// may wait in the ring.
     pub(crate) fn end_watch(&mut self) -> LookOutcome {
-        self.word().store(false, SeqCst);
+        self.watch_flag().store(false, SeqCst);
         fence(SeqCst);
         let found = self.store.looked(self.file);
         if found == LookOutcome::Ended {
             self.watching = false;
         } else {
-            self.word().store(true, SeqCst);
+            self.watch_flag().store(true, SeqCst);
         }
         found
     }
@@ -509,7 +529,7 @@ impl AtWork {
             self.working = false;
             if self.watching {
                 self.watching = false;
-                self.word().store(false, SeqCst);
+                self.watch_flag().store(false, SeqCst);
             }
             self.store.leave(self.file);
             self.store.settle(self.file);
@@ -517,7 +537,7 @@ impl AtWork {
     }
 
     /// The flag of this place's watch, as its file shows it.
-    fn word(&self) -> &AtomicBool {
+    fn watch_flag(&self) -> &AtomicBool {
         &self.store.files[self.file].shown.watched
     }
 }
@@ -530,7 +550,7 @@ impl Drop for AtWork {
     fn drop(&mut self) {
         if self.working || self.watching {
             if self.watching {
-                self.word().store(false, SeqCst);
+                self.watch_flag().store(false, SeqCst);
             }
             self.store.leave(self.file);
             if !thread::panicking() {
@@ -549,7 +569,7 @@ impl fmt::Debug for AtWork {
 /// A stream's hand at the leases' files: what its frames say of its
 /// gateway's leases goes through it ([`MemoryStore::hand`]), each frame to
 /// the file its lease's id names. It holds no ring: the store it is
-/// handed through owns the files that take its frames.
+/// handed through owns the files whose rings hold its frames.
 #[derive(Debug)]
 pub struct Hand {
     gateway: GatewayId,
@@ -575,9 +595,9 @@ impl Hand {
 
     /// Notes that the hand handed to the file at `at`.
     fn mark(&self, at: usize) {
-        let (word, bit) = (&self.handed[at / 64], 1 << (at % 64));
-        if word.load(Relaxed) & bit == 0 {
-            word.fetch_or(bit, Relaxed);
+        let (chunk, bit) = (&self.handed[at / 64], 1 << (at % 64));
+        if chunk.load(Relaxed) & bit == 0 {
+            chunk.fetch_or(bit, Relaxed);
         }
     }
 }
@@ -594,12 +614,10 @@ const FULL_RING_SLEEP: Duration = Duration::from_micros(50);
 /// panicked: a streak of faults writes one line.
 const STREAK: u64 = 1 << (u64::BITS - 1);
 
-/// The store's files of leases, one per decider, and the notifier the
-/// engine hears their events through.
+/// The store's files of leases, one per decider.
 pub(super) struct Files {
     files: Box<[File]>,
-    /// The controller's notifier, given once.
-    teller: OnceLock<Teller>,
+    restores: RwLock<()>,
     /// The lifecycle calls that panicked, below a bit ([`STREAK`]) that says the last call did
     /// ([`MemoryStore::lifecycle_faults`]).
     faults: AtomicU64,
@@ -611,15 +629,19 @@ impl Files {
     pub(super) fn one(leases: Leases) -> Self {
         Self {
             files: Box::new([File::new(leases, None)]),
-            teller: OnceLock::new(),
+            restores: RwLock::new(()),
             faults: AtomicU64::new(0),
         }
     }
 
     /// One file per decider, each over the leases `leases` makes: a host
-    /// names [`DecisionSlot::COUNT`] deciders at most. The notifier and the
-    /// fault count of the files `before` carry over.
+    /// names [`DecisionSlot::COUNT`] deciders at most. The fault count carries over.
     pub(super) fn of(deciders: usize, before: &Self, leases: impl Fn() -> Leases) -> Self {
+        debug_assert!(
+            deciders <= DecisionSlot::COUNT,
+            "a host names {} deciders at most, not {deciders}",
+            DecisionSlot::COUNT
+        );
         let names = 0..=u8::MAX;
         let files = names
             .take(deciders.max(1))
@@ -627,7 +649,7 @@ impl Files {
             .collect();
         Self {
             files,
-            teller: before.teller.clone(),
+            restores: RwLock::new(()),
             faults: AtomicU64::new(before.faults.load(Relaxed)),
         }
     }
@@ -680,12 +702,12 @@ impl MemoryStore {
     )]
     pub(crate) fn tell_through(
         &self,
-        teller: impl Fn(&MemoryStore, &StoreSnapshot, &Sides, Said, Option<DecisionSlot>)
+        notifier: impl Fn(&MemoryStore, &StoreSnapshot, &Sides, Said, Option<DecisionSlot>)
             + Send
             + Sync
             + 'static,
     ) -> bool {
-        self.files.teller.set(Arc::new(teller)).is_ok()
+        self.notifier.set(Box::new(notifier)).is_ok()
     }
 
     /// A lifecycle call the controller made for a lease panicked and was
@@ -725,7 +747,7 @@ impl MemoryStore {
     /// Notifies the engine of what `said` did to the lease as `found` held
     /// it, on the file at `at`: under `world` and the file's decider's name.
     pub(super) fn tell(&self, at: usize, world: &StoreSnapshot, found: &Sides, said: Said) {
-        if let Some(tell) = self.files.teller.get() {
+        if let Some(tell) = self.notifier.get() {
             tell(self, world, found, said, self.files[at].name);
         }
     }
@@ -810,6 +832,78 @@ impl MemoryStore {
         turn
     }
 
+    pub(super) fn restoring_leases(&self) -> RwLockReadGuard<'_, ()> {
+        self.files.restores.read()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn try_restore_leases(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        self.files.restores.try_read()
+    }
+
+    /// Whether every file applied the frames its ring held when its mark was read. A file's mark is
+    /// `applied` plus the ring's length, read only when no frame is between its pop and its apply
+    /// (`taken` equals `applied` on both sides of the length): otherwise it is read on the next
+    /// call. A file behind with no thread at work there is applied here; one with a thread at work
+    /// is left to it.
+    #[cfg(feature = "controller")]
+    pub(crate) fn applied_through(&self, marks: &mut Vec<Option<u64>>) -> bool {
+        marks.resize(self.files.len(), None);
+        let mut through = true;
+        for (at, (file, mark)) in self.files.iter().zip(marks.iter_mut()).enumerate() {
+            let progress = &file.progress;
+            if mark.is_none() {
+                let applied = progress.applied.load(SeqCst);
+                let waiting = file.shown.hands.waiting();
+                if progress.taken.load(SeqCst) == applied {
+                    *mark = Some(applied + waiting);
+                }
+            }
+            let behind = |mark: Option<u64>| mark.is_none_or(|m| progress.applied.load(SeqCst) < m);
+            if behind(*mark) {
+                self.settle(at);
+                through &= !behind(*mark);
+            }
+        }
+        through
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn restores_idle(&self) -> bool {
+        self.files.restores.try_write().is_some()
+    }
+
+    /// The closed fence keeps new batches out. A busy file defers the rest to the next pass.
+    #[cfg(feature = "controller")]
+    #[must_use = "finish the old term before taking the election lease"]
+    pub(crate) fn finish_term(&self, stopped: impl Fn() -> bool) -> bool {
+        let Some(_exclusive) = self.files.restores.try_write() else {
+            return false;
+        };
+        let expired = Said::Released(None, lease::ReleaseReason::Expired);
+        let mut keys = Vec::new();
+        for (at, file) in self.files.iter().enumerate() {
+            if stopped() {
+                return false;
+            }
+            let Some(mut turn) = file.try_take() else {
+                return false;
+            };
+            if !self.applied(at, &mut turn) {
+                return false;
+            }
+            turn.collect_for_release(&mut keys);
+            let mut one = OneLoad::default();
+            for key in keys.drain(..) {
+                if stopped() {
+                    return false;
+                }
+                self.apply_frame(at, &mut turn, key, expired, &mut one);
+            }
+        }
+        true
+    }
+
     /// The turn of the file at `at` for a sweep at `now`, with everything
     /// handed applied: the sweep's whole admission to a file, in two steps
     /// ([`Self::sweep_asked`], [`Self::sweep_taken`]). `None` where either
@@ -853,16 +947,25 @@ impl MemoryStore {
             return false;
         }
         let Behind { leases, ring } = &mut *turn.behind;
+        let progress = &self.files[at].progress;
         let mut one = OneLoad::default();
-        while let Some((gateway, lease, word)) = ring.take() {
+        while ring.waits() {
+            // Counted before the pop: a frame out of the ring is never missing from the count.
+            let taken = progress.taken.load(Relaxed) + 1;
+            progress.taken.store(taken, SeqCst);
+            let Some((gateway, lease, entry)) = ring.pop() else {
+                progress.taken.store(taken - 1, SeqCst);
+                break;
+            };
             let key = (gateway, lease);
-            match word {
-                Word::Said(said) => self.apply_frame(at, leases, key, said, &mut one),
+            match entry {
+                Entry::Said(said) => self.apply_frame(at, leases, key, said, &mut one),
                 #[cfg(feature = "controller")]
-                Word::TakenBack(issue, reason) => {
+                Entry::TakenBack(issue, reason) => {
                     self.apply_taken_back(at, leases, key, issue, reason, &mut one);
                 }
             }
+            progress.applied.store(taken, Release);
         }
         true
     }
@@ -899,10 +1002,10 @@ impl MemoryStore {
     /// applies. A hand dropped without this call loses nothing: its frames
     /// wait for the next apply.
     pub fn hand_back(&self, hand: Hand) {
-        for (word, bits) in hand.handed.iter().enumerate() {
+        for (chunk, bits) in hand.handed.iter().enumerate() {
             let mut bits = bits.load(Relaxed);
             while bits != 0 {
-                let at = word * 64 + bits.trailing_zeros() as usize;
+                let at = chunk * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 if at < self.files.len() {
                     self.settle(at);
@@ -924,7 +1027,7 @@ impl MemoryStore {
     /// where no thread is at work, else waits, yielding then sleeping, for that thread's first look
     /// at a request it takes, whatever its answer, that finds the turn free.
     pub fn hand(&self, hand: &Hand, lease: LeaseId, said: Said) {
-        self.hand_word(hand, lease, Word::Said(said));
+        self.hand_entry(hand, lease, Entry::Said(said));
     }
 
     /// Hands the file `lease`'s id names the take-back of `issue`, one
@@ -945,17 +1048,17 @@ impl MemoryStore {
         issue: super::DecodeIssue,
         reason: lease::ReleaseReason,
     ) {
-        self.hand_word(hand, lease, Word::TakenBack(issue, reason));
+        self.hand_entry(hand, lease, Entry::TakenBack(issue, reason));
     }
 
     /// [`Self::hand`] for either kind of ring entry, inlined: a frame keeps
     /// the loop of a hand with one kind of entry, and the take-back pays
     /// its copy on a path few answers take.
     #[inline(always)]
-    fn hand_word(&self, hand: &Hand, lease: LeaseId, word: Word) {
+    fn hand_entry(&self, hand: &Hand, lease: LeaseId, entry: Entry) {
         let at = self.file_of(lease);
         let mut looks = 0_u32;
-        while !self.try_hand_word(at, hand, lease, word) {
+        while !self.try_hand_entry(at, hand, lease, entry) {
             looks = looks.saturating_add(1);
             if looks <= FULL_RING_YIELDS {
                 thread::yield_now();
@@ -969,9 +1072,9 @@ impl MemoryStore {
     /// `false` where the ring is full and stays so: a thread at work at the
     /// file keeps what its ring holds.
     #[inline(always)]
-    fn try_hand_word(&self, at: usize, hand: &Hand, lease: LeaseId, word: Word) -> bool {
+    fn try_hand_entry(&self, at: usize, hand: &Hand, lease: LeaseId, entry: Entry) -> bool {
         let file = &self.files[at];
-        let frame = (hand.gateway, lease, word);
+        let frame = (hand.gateway, lease, entry);
         loop {
             match file.shown.hands.write(frame) {
                 Ok(()) => break,

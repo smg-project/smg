@@ -351,16 +351,16 @@ fn a_named_pair_goes_by_one_estimate_under_a_document_of_pairs_alone() {
 /// binding the call's one estimate chose. Here each of the model's two
 /// bindings names a decode profile of its own, so the label is looked up
 /// by the facts a match reads, behind the decision. No picker of the spec
-/// takes turns, so the route's rule is first asked by the walk behind the
-/// decision, and there it stores the prompt for the prefill, as a cache
-/// event that arrives inside the call does. The decision stood under the
-/// first binding, and the label names that binding's decode profile: a
-/// lookup that took an estimate of its own would read the prompt as held
-/// and name the stock binding's. The next call of the same prompt is the
-/// stock binding's, by both.
+/// takes turns and no profile holds a scorer, so the route's rule is first
+/// asked by the walk behind the decision, and there it stores the prompt
+/// for the prefill, as a cache event that arrives inside the call does.
+/// The decision stood under the first binding, and the label names that
+/// binding's decode profile: a lookup that took an estimate of its own
+/// would read the prompt as held and name the stock binding's. The next
+/// call of the same prompt is the stock binding's, by both.
 #[test]
 fn a_pairs_decode_label_is_that_of_the_binding_its_one_estimate_chose() {
-    let mut document = PolicySpec::pair_presets("least_load", "least_load").expect("presets");
+    let mut document = PolicySpec::pair_presets("random", "random").expect("presets");
     document.generation = 1;
     document.explain.sample = 1;
     let decode = document.profiles.get("decode").cloned();

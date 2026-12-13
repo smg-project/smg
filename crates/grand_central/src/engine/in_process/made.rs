@@ -73,7 +73,7 @@ pub(super) struct Made<'r, 'a> {
     pub(super) of_call: Option<&'r Call<'r>>,
     /// The headers of the document's view that the request carries, made
     /// at the request's first making.
-    pub(super) headers: OnceCell<Vec<Header<'a>>>,
+    pub(super) headers: OnceCell<super::request::ShownHeaders<'a>>,
     /// The request's routing value in the clear, as the last making
     /// derived it ([`Made::key`]).
     pub(super) key: Cell<Option<&'a str>>,
@@ -503,9 +503,10 @@ impl<'r, 'a> Made<'r, 'a> {
 
     /// What a binding's match reads of the request, in facts that hold nothing else: model, phase,
     /// tenant, priority band, the view's headers and the prompt's size, each as the making states
-    /// it ([`RequestMaker::make`], [`matched_of`]). So these facts find the binding the decision
-    /// finds, with no request made. A match reads no key and nothing a key changes, so the facts
-    /// can be stated ahead of the keys ([`Self::sources_by_request`]).
+    /// it ([`RequestMaker::make`], [`matched_of`]; the band as the document makes it,
+    /// [`PlaceRequest::stated_band`]). So these facts find the binding the decision finds, with no request made.
+    /// A match reads no key and nothing a key changes, so the facts can be stated ahead of the
+    /// keys ([`Self::sources_by_request`]).
     ///
     /// Under a document a binding of which matches by estimated uncached tokens, the facts also
     /// state that estimate's inputs, the call's one ([`Self::estimated`]), as the making does.
@@ -522,6 +523,7 @@ impl<'r, 'a> Made<'r, 'a> {
     fn matched_whole(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
         RequestFacts {
             headers: self.shown_unkeyed(spec),
+            priority: self.request.stated_band(spec),
             ..matched_of(self.request)
         }
     }
@@ -630,6 +632,7 @@ impl<'r, 'a> Made<'r, 'a> {
         let held = members.map_or(0, |members| {
             let clock = self.engine.clock();
             let mut facts = matched_of(self.request);
+            facts.priority = self.request.stated_band(spec);
             hashes.write_to(&mut facts);
             facts.now_micros = clock.micros(Instant::now());
             super::overlap::deepest_held(
@@ -687,7 +690,9 @@ impl<'r, 'a> Made<'r, 'a> {
             return &[];
         }
         let read = self.request.headers;
-        self.headers.get_or_init(|| shown(spec, read, |_| None))
+        self.headers
+            .get_or_init(|| shown(spec, read, |_| None))
+            .as_slice()
     }
 
     /// Whether the binding found with no request made ([`Self::matched`])

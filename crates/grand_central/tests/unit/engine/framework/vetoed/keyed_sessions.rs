@@ -188,6 +188,12 @@ fn a_key_whose_owner_is_unusable_walks_the_ring() {
             ring[1],
             "not ready, shed {shed}"
         );
+        pool[ring[1] as usize].health.overloaded = true;
+        assert_eq!(
+            order(&decide(&engine, &request, &pool))[0],
+            if shed { ring[2] } else { ring[1] },
+            "owner down and its successor overloaded, shed {shed}"
+        );
     }
 }
 
@@ -672,19 +678,36 @@ fn ring_shaped(score: serde_json::Value, pick: serde_json::Value) -> Engine {
     spec.validate().expect("the document builds")
 }
 
-/// The mark is the plain ring's only where the ring alone decides the
-/// pick: the profile's only scorer, with no bound, under the picker that
-/// takes the best score. A ring under a bound, in its prefix form,
-/// beside another scorer, under a picker that turns or under one that
-/// samples takes no mark: a keyed request of such a profile meets the
-/// veto, and its key's worker over its thresholds is never its pick,
-/// though that worker holds the fewest requests.
 #[test]
-fn a_ring_that_does_not_decide_the_pick_alone_takes_no_mark() {
+fn v1_keeps_the_plain_rings_overloaded_owner_unless_disabled() {
     use serde_json::json;
     let plain = json!(["consistent-hash"]);
     let shapes = [
-        ("the preset's own shape", plain.clone(), json!("best"), true),
+        (
+            "explicit retention",
+            json!([{"consistent-hash": {"weight": 2, "session_key_keeps_overloaded_owner": true}}]),
+            json!("best"),
+            true,
+        ),
+        ("the bare ring", plain.clone(), json!("best"), true),
+        (
+            "an empty parameter map",
+            json!([{"consistent-hash": {}}]),
+            json!("best"),
+            true,
+        ),
+        (
+            "a weight alone",
+            json!([{"consistent-hash": {"weight": 2}}]),
+            json!("best"),
+            true,
+        ),
+        (
+            "explicit opt-out",
+            json!([{"consistent-hash": {"session_key_keeps_overloaded_owner": false}}]),
+            json!("best"),
+            false,
+        ),
         (
             "a bound",
             json!([{"consistent-hash": {"bounded_load": {"factor": 1.0, "abs_margin": 0}}}]),
@@ -710,9 +733,15 @@ fn a_ring_that_does_not_decide_the_pick_alone_takes_no_mark() {
             false,
         ),
         (
-            "a picker that samples",
-            plain,
+            "sampled best",
+            plain.clone(),
             json!({"best": {"sample": 8}}),
+            false,
+        ),
+        (
+            "zero temperature",
+            plain,
+            json!({"best-with-temperature": {"temperature": 0}}),
             false,
         ),
     ];

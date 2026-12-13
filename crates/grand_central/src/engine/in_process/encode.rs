@@ -317,8 +317,8 @@ impl EncodeLists<'_> {
     /// that a limit in `enforce` refuses is answered with the limits'
     /// shed, and `placed` is left empty.
     ///
-    /// Under a document that states a tenant's highest band (`tenants`)
-    /// the call cuts the band in the request's facts to it, ahead of that
+    /// Under a document that states a priority or reads one the call cuts
+    /// the band in the request's facts to its tenant's cap, ahead of that
     /// ask, as a pair's lists do ([`PairLists::decide`]). Each call whose
     /// band it lowers is counted, on a first attempt.
     pub fn decide(
@@ -693,7 +693,11 @@ impl EncodeLists<'_> {
         };
         // One value for the three lists' records, as a pair's decision
         // takes one for its two.
-        let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key);
+        let encoders = encoders.unwrap_or_else(|| engine.members_of(self.encoders));
+        let pools = [prefill, decode, encoders];
+        let verdicts = engine.worker_verdicts(&request.facts, &pools, loads, now);
+        let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
+            .judged_by(Role::Prefill, verdicts.as_ref());
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         // Each side reads the places and the mask its host states beside
@@ -710,7 +714,6 @@ impl EncodeLists<'_> {
             held: self.encoders_held,
             ..*cx
         };
-        let encoders = encoders.unwrap_or_else(|| engine.members_of(self.encoders));
         // A retry leaves every worker of the engines it tried, each of the
         // three lists by its own engines, as a pair's retry does over its
         // two. The pair's pass and the encoders' profile read one list.
@@ -771,12 +774,16 @@ impl EncodeLists<'_> {
             // count reads its three lists by the one value. Each is
             // written at rest where the prefills' are.
             let named;
-            let [decode_live, encode_live] = if prefill_key.is_some() || decode_key.is_some() {
-                named = [live.counted_under(decode_key), live.counted_under(None)];
-                [&named[0], &named[1]]
-            } else {
-                [&live; 2]
-            };
+            let [decode_live, encode_live] =
+                if verdicts.is_some() || prefill_key.is_some() || decode_key.is_some() {
+                    named = [
+                        live.for_side(Role::Decode, decode_key),
+                        live.for_side(Role::Encode, None),
+                    ];
+                    [&named[0], &named[1]]
+                } else {
+                    [&live; 2]
+                };
             let (decodes, _) = decode_records.write_kept(decode_workers, decode_live, decodes);
             stamp(prefills, decodes, pair.classes, pair.admission);
             // The host's admission was asked between the word's read and
@@ -1436,7 +1443,7 @@ impl Loaded<'_, '_> {
     ) -> Result<(), DecisionRefused> {
         self.over_three(maker, late, placed, |lists, request, loads, placed| {
             // A maker's request is cut here: the engine's own call makes
-            // its request of a cut copy.
+            // its request in the band that it made, cut already.
             if late.is_none() && self.cuts_bands() {
                 self.cut_made(request, true);
             }

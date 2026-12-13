@@ -29,10 +29,10 @@ use crate::{
     },
 };
 
-/// One load limit over the plan's one pool that counts this host's sends
+/// One load limit of the `single` role that counts this host's sends
 /// alone, eight a worker: a worker with no report is counted too.
 fn sends() -> Value {
-    json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 8 }])
+    json!({ "single": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }] })
 }
 
 /// The stock `least_load` whose first binding names the admission
@@ -55,7 +55,7 @@ type Hosted = (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList);
 /// The engine of `document`, whose admission is on under `mode`, as its
 /// host holds it: the load limit reads 0 of 16.
 fn hosting(document: &PolicySpec, mode: AdmissionMode) -> Hosted {
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin();
     let catalog = match mode {
         AdmissionMode::Enforce => catalog.holding_requests(),
         AdmissionMode::CountOnly => catalog,
@@ -131,12 +131,6 @@ fn a_held_requests_end_beside_a_booking_takes_its_send_alone() {
     assert_eq!(told(engine, &list).0, 0.0);
 }
 
-/// A word of a pick that bears a booked part ends that part. A held request
-/// given up unsent leaves the load limit at its release. And each dispatch
-/// ends its request's part: half of a room of sixteen is eight requests, and
-/// the host places that half and one part more. So nine held requests pass
-/// one behind the other, each sent, and the tenth is held. A part that
-/// stood on behind its dispatch would hold the sixth.
 #[test]
 fn a_dispatch_and_a_release_of_a_booked_request_end_its_part() {
     let (engine, list, members) = keeping(0.5, AdmissionMode::Enforce);
@@ -145,22 +139,28 @@ fn a_dispatch_and_a_release_of_a_booked_request_end_its_part() {
     drop(unsent);
     assert_eq!(told(engine, &list), (0.0, 0), "its release ends the part");
 
-    let asks = request(-100, 0, WorkerLists::Single(members.lent()));
+    // Each request names its worker, by turns: between two workers that
+    // stand alike the profile's own choice follows the request's seed.
     let mut flying = Vec::new();
-    let tenth = loop {
+    let ticket = loop {
+        let worker = &list[flying.len() % 2];
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        let asks = PlaceRequest {
+            admits: Some(&admits),
+            ..request(-100, 0, WorkerLists::Single(members.lent()))
+        };
         match engine.place(&asks) {
-            Ok(mut placement) => {
+            Ok(placement) => {
+                let mut placement = placement.kept();
                 placement.sent(Side::Single);
                 flying.push(placement);
             }
-            Err(unplaced) => break unplaced,
+            Err(Unplaced::Held(ticket)) => break ticket,
+            Err(other) => panic!("the ninth is held: {other:?}"),
         }
     };
-    assert_eq!(flying.len(), 9, "half of sixteen and one part more");
-    assert_eq!(told(engine, &list), (9.0, 9), "nine sends and no part");
-    let Unplaced::Held(ticket) = tenth else {
-        panic!("the tenth is held: {tenth:?}");
-    };
+    assert_eq!(flying.len(), 8, "half of each worker's eight");
+    assert_eq!(told(engine, &list), (8.0, 8), "eight sends and no part");
     engine.give_up(ticket, ReleaseReason::ClientGone);
     drop(flying);
     assert_eq!(told(engine, &list).0, 0.0);
