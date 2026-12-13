@@ -422,6 +422,44 @@ fn a_build_reports_a_failed_unlock_after_publication() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_failed_unlock_still_removes_the_builds_the_new_one_replaced() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo");
+    repository(&repo);
+    let out = dir.path().join("head");
+    let target = dir.path().join("target");
+    build_side(&repo, Some(&target), &out, "first")?;
+    UNLOCK_ERROR.set(Some(io::Error::from(ErrorKind::PermissionDenied)));
+    build_side(&repo, Some(&target), &out, "second")
+        .expect_err("build_side reported success after unlock failed");
+    assert_eq!(fs::read_dir(out.join(BUILDS))?.count(), 1);
+    assert_eq!(Side::open("pr", &out)?.commit, "second");
+    Ok(())
+}
+
+/// A failed unlock leaves the lock held, and the drop lets it go while a copy stands.
+#[test]
+fn an_unlock_that_failed_is_tried_again_on_drop() {
+    // The row, whether its unlock fails, and whether the lock is held after it.
+    let rows = [("a failed unlock", true, true), ("an unlock", false, false)];
+    for (row, fails, held_after) in rows {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.lock");
+        let mut held = lock(&path, "busy").unwrap();
+        let _copy = held.file.try_clone().unwrap();
+        let other = OpenOptions::new().write(true).open(&path).unwrap();
+        if fails {
+            UNLOCK_ERROR.set(Some(io::Error::from(ErrorKind::PermissionDenied)));
+        }
+        let error = held.unlock().err().map(|error| error.kind());
+        assert_eq!(error, fails.then_some(ErrorKind::PermissionDenied), "{row}");
+        assert_eq!(other.try_lock().is_err(), held_after, "{row}: after it");
+        drop(held);
+        assert!(other.try_lock().is_ok(), "{row}: after the drop");
+    }
+}
+
 /// A build whose name cannot be written leaves nothing of itself: the folder it made
 /// goes under the lock that it held from the start, and the side stands as it was.
 #[test]

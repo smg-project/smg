@@ -93,18 +93,23 @@ impl Held {
         }
     }
 
+    /// Lets the lock go. A failure leaves it marked held, so the drop tries again.
     fn unlock(&mut self) -> io::Result<()> {
-        if !self.locked {
-            return Ok(());
+        if self.locked {
+            release(&self.file)?;
+            self.locked = false;
         }
-        #[cfg(test)]
-        if let Some(error) = tests::UNLOCK_ERROR.take() {
-            return Err(error);
-        }
-        self.file.unlock()?;
-        self.locked = false;
         Ok(())
     }
+}
+
+/// The unlock of `file`, which a test makes fail once.
+fn release(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(error) = tests::UNLOCK_ERROR.take() {
+        return Err(error);
+    }
+    file.unlock()
 }
 
 impl Drop for Held {
@@ -334,10 +339,11 @@ pub fn build_side(tree: &Path, target: Option<&Path>, out: &Path, commit: &str) 
         let _ = fs::remove_dir_all(&stage);
         return whole;
     }
-    held.unlock()
-        .with_context(|| format!("unlocking {}", stage.join(HELD).display()))?;
+    let unlocked = held
+        .unlock()
+        .with_context(|| format!("unlocking {}", stage.join(HELD).display()));
     superseded(out, &stage);
-    Ok(())
+    unlocked
 }
 
 /// A new folder for a build among a side's builds ([`BUILDS`]): one number over the
