@@ -337,6 +337,16 @@ impl ConsulProviderConfig {
         Ok(config)
     }
 
+    /// The resolved service URL, datacenter and reconciliation interval, without credentials.
+    #[must_use]
+    pub fn catalog_settings(&self) -> (&str, Option<&str>, Duration) {
+        (
+            self.url.as_str(),
+            self.datacenter.as_deref(),
+            self.check_interval,
+        )
+    }
+
     /// The HTTP client of every query.
     fn client(&self) -> Result<reqwest::Client, String> {
         let https = self.url.scheme() == "https";

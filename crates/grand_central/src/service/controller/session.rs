@@ -247,13 +247,6 @@ impl Answers {
     }
 }
 
-/// What a `Welcome` tells of the applied spec: the number of the generation
-/// the store runs, `0` where it runs none. It tells no needs and no hashing
-/// rule.
-fn applied(shared: &Shared) -> (u64, Option<proto::NeedsSummary>, Vec<proto::ModelHashing>) {
-    (shared.generations.generation(), None, Vec::new())
-}
-
 /// Pushes the door's spec of the standing generation, under `term` (its caller read the fence),
 /// unless that is `pushed`, the generation this session pushed last; returns the one pushed last.
 /// The door shows the number and the bytes together, so no push names one generation over
@@ -434,7 +427,7 @@ async fn session(
         Ok(first) => first,
         Err(ended) => return ended,
     };
-    let hello = match first.frame {
+    let mut hello = match first.frame {
         Some(Frame::Hello(hello)) => hello,
         other => {
             let came = other.as_ref().map_or("a frame of no kind", kind);
@@ -537,7 +530,9 @@ async fn session(
     // Only a session whose `Hello` says it reads counts waits on the passes, pushed a spec or
     // not: a client that reads no frame would keep each one in its stream's window.
     let mut counting = hello.reads_counts;
-    let (generation, needs, hashing) = applied(shared);
+    let (generation, _mismatch) = shared.compare_gateway(&hello);
+    // The hello stands for the whole session; its digest is not read again.
+    hello.settings_digest = Vec::new();
     let welcome = proto::Welcome {
         protocol,
         generation,
@@ -548,8 +543,8 @@ async fn session(
             method: principal.method.into(),
             role: String::new(),
         }),
-        needs,
-        hashing,
+        needs: None,
+        hashing: Vec::new(),
         // A decide stream's credit at its open, the streams a gateway holds
         // at most, and the time it has to name the dispatch of a lease.
         decide_window: decide::WINDOW,
