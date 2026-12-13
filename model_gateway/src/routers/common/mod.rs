@@ -741,12 +741,13 @@ pub mod bench_support {
         // disabled: a plain guard of its worker under the route's key, made
         // ahead of the send, and the send said where the prefill goes out.
         let handed_on = |pair: PlacedPair| {
-            let (prefill, unsent) = pair.prefill.unsent();
-            ((prefill, pair.decode), unsent)
+            let (prefill, unsent, count) = pair.prefill.unsent();
+            ((prefill, pair.decode), unsent, count)
         };
         let ((_prefill, decode), ahead) =
             hold_unbounded(pair, key, |pair| &pair.prefill, handed_on);
-        let prefill = ahead.sent();
+        let (prefill, count) = ahead.sent();
+        count.count();
         // The decode's guard as a pair route makes it: ahead of the decode's
         // send, and sent behind the prefill.
         let decode_guard = decode.ahead(key);
@@ -936,12 +937,13 @@ pub mod bench_support {
         let key = policies.sticky_key(None, None);
         // The two loads as [`route_pair`] holds them.
         let handed_on = |pair: PlacedPair| {
-            let (prefill, unsent) = pair.prefill.unsent();
-            ((prefill, pair.decode), unsent)
+            let (prefill, unsent, count) = pair.prefill.unsent();
+            ((prefill, pair.decode), unsent, count)
         };
         let ((_prefill, decode), ahead) =
             hold_unbounded(pair, key, |pair| &pair.prefill, handed_on);
-        let prefill = ahead.sent();
+        let (prefill, count) = ahead.sent();
+        count.count();
         let decode_guard = decode.ahead(key);
         let decode_guard = decode.sent(decode_guard);
         black_box((&prefill, &decode_guard));

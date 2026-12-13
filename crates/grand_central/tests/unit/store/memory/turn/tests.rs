@@ -3,7 +3,7 @@
 
 use std::{sync::atomic::Ordering::SeqCst, time::Instant};
 
-use super::{Hand, LeaseId, MemoryStore, Said, Turn, Word};
+use super::{Entry, Hand, LeaseId, MemoryStore, Said, Turn};
 
 impl MemoryStore {
     /// A hand whose read of the watch flag missed the clear of a rest
@@ -17,7 +17,7 @@ impl MemoryStore {
         said: Said,
     ) {
         let at = self.file_of(lease);
-        let frame = (hand.gateway, lease, Word::Said(said));
+        let frame = (hand.gateway, lease, Entry::Said(said));
         let written = self.files[at].shown.hands.write(frame);
         assert!(written.is_ok(), "the case's ring has room");
         hand.mark(at);
@@ -42,6 +42,15 @@ impl MemoryStore {
             return (true, None);
         }
         (true, Some(self.sweep_taken(asked)))
+    }
+
+    /// Lays the file at `at` as a holder leaves it between its count of a frame taken and the
+    /// frame's pop (`between`), or puts the count back. No test can stop a holder there.
+    #[cfg(feature = "controller")]
+    pub(in crate::store) fn between_count_and_pop(&self, at: usize, between: bool) {
+        let taken = &self.files[at].progress.taken;
+        let count = taken.load(SeqCst);
+        taken.store(if between { count + 1 } else { count - 1 }, SeqCst);
     }
 
     /// How many files show a watch, for the cases: no door of the store

@@ -1,4 +1,4 @@
-# Regression gate for `cargo bench -p smg --bench policy_selection`, run by
+# Regression gate for `cargo bench -p smg --features test-util --bench policy_selection`, run by
 # .github/workflows/benchmark-policy-selection.yml on pull requests through scripts/bench_gate.py.
 #
 # The gate runs the regular placement as the routers' single-worker selection runs it, at 128 and

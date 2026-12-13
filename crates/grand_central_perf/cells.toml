@@ -45,6 +45,13 @@ args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} 
 control = "plain"
 
 [[cell]]
+name = "rate-limit-kinds"
+part = "A rate limit by tenant in `enforce` that states a budget for every kind of token: charged in a counter of six numbers, each kind corrected at the end."
+program = "in_process"
+args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit tenant --limit-mode enforce --limit-kinds 1"
+control = "rate-limit"
+
+[[cell]]
 name = "rate-limit-refused"
 part = "A rate limit's refusal: a limit holds one request a minute, and every request behind a budget's first is shed."
 program = "in_process"

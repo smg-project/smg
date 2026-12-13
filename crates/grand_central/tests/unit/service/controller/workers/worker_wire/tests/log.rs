@@ -79,10 +79,11 @@ fn a_log_entry_of_each_membership_write_has_its_case_at_the_entrys_place() {
             id: new.id,
             from,
             to,
+            overloaded: false,
             models: new.facts.models.as_slice().into(),
         },
     };
-    assert_eq!(told(&moved), status_changed(new.id, from, to));
+    assert_eq!(told(&moved), status_changed(new.id, from, to, false));
     assert_eq!(
         member(&moved),
         Some(proto::WorkerEvent {
@@ -105,6 +106,7 @@ fn a_log_entry_of_each_membership_write_has_its_case_at_the_entrys_place() {
         id: new.id,
         from,
         to,
+        overloaded: false,
     };
     assert_eq!(member(&entry(status, Some(&new), None)), None);
     assert_eq!(member(&entry(status, None, Some(&old))), None);
@@ -175,6 +177,7 @@ fn every_kind_of_log_entry_is_sent_under_a_case_of_its_own() {
             id: stored.id,
             from: WorkerStatus::Pending,
             to: WorkerStatus::Ready,
+            overloaded: false,
             models: stored.facts.models.as_slice().into(),
         },
     ]
@@ -191,7 +194,7 @@ fn every_kind_of_log_entry_is_sent_under_a_case_of_its_own() {
     );
     // A status entry is sent as the status event of its change: the
     // models it holds are not sent.
-    let moved = status_changed(stored.id, WorkerStatus::Pending, WorkerStatus::Ready);
+    let moved = status_changed(stored.id, WorkerStatus::Pending, WorkerStatus::Ready, false);
     assert_eq!(entries[2], Some(Sent::Membership(event(moved, 3, 1, 2))));
     // A membership entry in a shape the store never tells is sent with
     // no case set: the standby reads an event it does not know.
@@ -237,6 +240,7 @@ fn every_membership_event_comes_back_as_the_change_the_store_follows() {
         id: old.id,
         from: WorkerStatus::Ready,
         to: WorkerStatus::Draining,
+        overloaded: false,
     };
     let row = Some(new.clone());
     assert_eq!(
@@ -265,6 +269,7 @@ fn every_membership_event_comes_back_as_the_change_the_store_follows() {
             id: old.id,
             from: WorkerStatus::Ready,
             to: WorkerStatus::Draining,
+            overloaded: false,
             models: old.facts.models.as_slice().into(),
         },
     };

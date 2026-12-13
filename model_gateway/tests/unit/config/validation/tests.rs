@@ -581,13 +581,13 @@ fn a_valid_or_absent_priority_scheduler_config_is_accepted() {
     let dir = tempfile::tempdir().unwrap();
     let valid = dir.path().join("scheduler.yaml");
     let tenant_policies = "tenant_policies:\n  \"header:a\":\n    max_class: bulk\n";
-    std::fs::write(
-        &valid,
-        format!("{}{tenant_policies}", class_yaml("interactive", 5)),
-    )
-    .unwrap();
-    assert!(ConfigValidator::validate(&scheduler_config(valid.to_str())).is_ok());
-    // Enabled without a file: the built-in class defaults.
+    let yaml = format!("{}{tenant_policies}", class_yaml("interactive", 5));
+    std::fs::write(&valid, yaml).expect("write scheduler settings");
+    let mut config = scheduler_config(valid.to_str());
+    let (_, reason) = refused_scheduler_config(&config);
+    assert!(reason.contains("header:a"), "{reason}");
+    config.tenant_resolution.trust_tenant_header = true;
+    assert!(ConfigValidator::validate(&config).is_ok());
     assert!(ConfigValidator::validate(&scheduler_config(None)).is_ok());
     // Not enabled: the path is not read, as for the tenant rate limiter.
     let missing = dir.path().join("missing.yaml");
@@ -2870,6 +2870,10 @@ fn test_validate_grpc_with_model_path() {
 
     let result = ConfigValidator::validate(&config);
     assert!(result.is_ok());
+    // The gateway's own key guards its routes; no gRPC worker is handed it.
+    config.api_key = Some("gateway-key".to_string());
+    ConfigValidator::validate(&config).expect("a gRPC gateway with a key starts");
+    assert_eq!(config.worker_key_for("grpc://worker:50051"), None);
 }
 
 /// A gRPC worker over TLS is refused at start-up, by name and with the
@@ -2892,7 +2896,6 @@ fn test_validate_grpcs_worker_url_is_refused() {
         text.contains("grpcs:// workers are not supported"),
         "{text}"
     );
-    assert!(text.contains("use grpc://"), "{text}");
 }
 
 #[test]

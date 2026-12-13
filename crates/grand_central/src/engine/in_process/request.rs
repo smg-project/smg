@@ -31,7 +31,7 @@ use crate::{
         AppliedSpec,
     },
     engine::{
-        decision::LimitAmount,
+        decision::{LiftedVeto, LimitAmount},
         decision_engine::{Plain, TextKey, TokenKey},
         demands::Demands,
         framework::EncodeItems,
@@ -45,7 +45,8 @@ use crate::{
 ///
 /// The engine reads the headers the document names: the sources of a
 /// request's routing value and of its client's value, the header a
-/// request names its worker by, and the headers its view shows a stage
+/// request names its worker by, the header that states a request's
+/// priority (`view.priority`), and the headers its view shows a stage
 /// ([`AppliedSpec::view_headers`]). It reads two more where the request's
 /// host names them: one for the id a kept decision is found by
 /// ([`PlaceRequest::explain_id_header`]), and one for the profile a
@@ -387,7 +388,16 @@ pub struct PlaceRequest<'a> {
     /// that hands the engine no text of the tenant. Zero states none, and
     /// `tenant` wins where both are stated.
     pub tenant_hash: u64,
-    /// The request's priority band.
+    /// The priority band that the request's host states for it. Zero
+    /// states none.
+    ///
+    /// Under a document that states a priority or reads one the engine
+    /// makes the request's band itself. It is the first that is stated of
+    /// four: the value of the document's priority header (`view.priority`)
+    /// through its table, this number, the tenant's own priority
+    /// (`tenants`), the table's default. The band is then cut to the
+    /// tenant's cap. Under any other document nothing reads a band, and a
+    /// plugin's view shows this number.
     pub priority: i32,
     /// Whether the answer is streamed.
     pub streaming: bool,
@@ -451,6 +461,11 @@ pub struct PlaceRequest<'a> {
     /// prefill's room: the engine then charges no limit, judges and
     /// counts the request against no admission, and holds it nowhere.
     pub asked_again: bool,
+    /// The miss of the host's asked call this ask follows: a placement it
+    /// answers counts under it where its request is sent
+    /// ([`WithoutController`](super::series::WithoutController)).
+    #[cfg(feature = "follower")]
+    pub without_controller: Option<super::series::ByHost>,
     /// Whether the caller asks a pair's decode again behind its prefill's
     /// answer. Where the document picks the decode after the prefill, such
     /// a request's first decision books the prefill alone. A caller that
@@ -665,11 +680,15 @@ pub struct PlaceRequest<'a> {
     /// decision too, of each available worker the request's number counts.
     /// For a pair that names its worker it is asked there too, in each
     /// list's order, of workers that meet the request's hard demands at
-    /// places the caller states for the list and does not mask. Where the
-    /// prefill's side reads the name, they are the available workers of
-    /// the two lists and, where the rule takes no available decode under
-    /// a binding that steers a pool all over its thresholds, the decodes
-    /// that pass every veto but the overload one. Where the decode's side
+    /// places the caller states for the list and, but for the decodes where
+    /// the prefill's side alone reads the name, does not mask. Where both
+    /// sides read the name, they are the available workers of the two
+    /// lists and, where the rule takes no available decode under a binding
+    /// that steers a pool all over its thresholds, the decodes that pass
+    /// every veto but the overload one. Where the prefill's side alone
+    /// reads it, they are the available prefills and every decode at the
+    /// places the caller states, masked or not and in any state, each asked
+    /// once. Where the decode's side
     /// alone reads the name, they are the available decodes, and the
     /// available prefills as far as the first that opens the pair: the
     /// rule is asked of no prefill behind that one. Where none of them
@@ -733,6 +752,9 @@ pub struct PlaceRequest<'a> {
     /// the engine takes it at that ticket's turn. The crate's own word:
     /// a caller states none, and [`Self::of`] leaves it unset.
     pub(crate) unjudged: bool,
+    /// A host may lend a fresh cell to read the veto lifted for the accepted
+    /// target. A later decode reports only a new fallback.
+    pub lifted_veto_kept: Option<&'a Cell<LiftedVeto>>,
     /// The cell the host lends for the amount that a limit's refusal of
     /// the request's placing call names ([`Self::refusal_amount`]). The
     /// call writes there at such a refusal alone, so a request that no
@@ -760,12 +782,21 @@ pub struct PlaceRequest<'a> {
     /// `None`, as a request is made: the call then writes the block
     /// nowhere, and the host reads none.
     pub refusal_block_kept: Option<&'a Cell<Option<RefusalBlock>>>,
-    /// Whether [`Self::priority`] is cut to the highest band of the
-    /// request's tenant already: the engine's own word, on the copy of a
-    /// request that a placing call goes on with under a document that
-    /// states such a band (`Loaded::cut_copy`). A caller's request
-    /// says no.
-    pub(crate) band_cut: bool,
+    /// The band that a call of the engine made of the request: the band
+    /// it asks by the document's table, cut to its tenant's cap. The
+    /// engine's own word. A placing call under a document that states a
+    /// priority or reads one writes it here once, where it takes the
+    /// request (`Loaded::make_band`), and takes it back out at its end.
+    /// Each reader of the call reads it ([`Self::band`]), and a caller's
+    /// request states none between two calls. `None`: no call made the
+    /// band, and [`Self::priority`] is the number that the host states.
+    ///
+    /// A cell is no `Copy`. So a second request that is written from one
+    /// which stays in use names this field beside its base. Inside a call
+    /// it writes `made: request.made.clone()`: the copy goes on in the
+    /// band made. For a request that no call holds it writes
+    /// `made: Default::default()`.
+    pub(crate) made: Cell<Option<i32>>,
     /// Whether the call that asks a controller hands the request to this
     /// engine behind a pick that it gave up ([`InProcess::place_asked`]):
     /// its controller judged that request, passed it and charged it. The
@@ -808,6 +839,8 @@ impl<'a> PlaceRequest<'a> {
             tried: &[],
             budget_micros: 0,
             asked_again: false,
+            #[cfg(feature = "follower")]
+            without_controller: None,
             decode_again: false,
             counted_on_decode: false,
             ring: None,
@@ -815,10 +848,11 @@ impl<'a> PlaceRequest<'a> {
             admits_kept: None,
             ticket: None,
             unjudged: false,
+            lifted_veto_kept: None,
             refusal_amount_kept: None,
             would_refuse_kept: None,
             refusal_block_kept: None,
-            band_cut: false,
+            made: Cell::new(None),
             passed: false,
         }
     }
@@ -865,6 +899,13 @@ impl<'a> PlaceRequest<'a> {
         block
     }
 
+    /// The band the request is decided in: the one that the call under
+    /// way made of it ([`Self::made`]), else the number it states.
+    #[inline]
+    pub(crate) fn band(&self) -> i32 {
+        self.made.get().unwrap_or(self.priority)
+    }
+
     /// The amount that the refusal of this request's placing call names,
     /// read in the cell the host lent ([`Self::refusal_amount_kept`]): the
     /// first with no room. `None` where no limit refused the call, and
@@ -886,6 +927,27 @@ impl<'a> PlaceRequest<'a> {
     #[must_use]
     pub fn refusal_amount(&self) -> Option<LimitAmount> {
         self.refusal_amount_kept.and_then(Cell::get)
+    }
+
+    /// The accepted placement's fallback, if the host lent a cell for it.
+    #[must_use]
+    pub fn lifted_veto(&self) -> LiftedVeto {
+        self.lifted_veto_kept.map_or(LiftedVeto::None, Cell::get)
+    }
+
+    #[inline]
+    pub(super) fn note_lifted(&self, lifted: LiftedVeto) {
+        if lifted != LiftedVeto::None {
+            if let Some(kept) = self.lifted_veto_kept {
+                kept.set(lifted);
+            }
+        }
+    }
+
+    pub(super) fn note_decode(&self, first: LiftedVeto, decode: LiftedVeto) {
+        if decode != first {
+            self.note_lifted(decode);
+        }
     }
 
     /// Writes in the cell the host lends ([`Self::would_refuse_kept`]) that
@@ -949,6 +1011,45 @@ pub(super) fn tenant_of<'a>(request: &PlaceRequest<'a>) -> Identity<'a> {
     request.tenant.map_or_else(hashed, Identity::plain)
 }
 
+impl PlaceRequest<'_> {
+    /// The band that facts made of this request state under `spec`. Under a
+    /// document that holds no table of priorities it is the request's own
+    /// number. Under one that holds a table it is the band that the call
+    /// under way made of the request ([`PlaceRequest::made`]). For a request
+    /// whose band no call made it is the band the request asks by the table
+    /// (`TenantBands::asked`), ahead of the cut to its tenant's cap: a frame
+    /// that asks a controller states that one.
+    ///
+    /// Every statement of a request's facts that a decision, a binding's match
+    /// or a frame may read takes its band here, so each of them reads the one
+    /// band whatever road the request came by. One test of the document's
+    /// word under a document that holds no table: the read stands out of
+    /// line.
+    #[inline(always)]
+    pub(super) fn stated_band(&self, spec: &AppliedSpec) -> i32 {
+        let engine = spec.engine();
+        if !engine.cuts_bands() {
+            return self.priority;
+        }
+        match self.made.get() {
+            Some(band) => band,
+            None => engine.asked_band(tenant_of(self), self.priority, &self.headers),
+        }
+    }
+
+    /// The band this request asks under `spec` ([`Self::stated_band`]) and the band
+    /// it is decided in, by one read of the table's header and one lookup of
+    /// its tenant: what a call writes into the request it takes
+    /// (`Loaded::make_band`). Its caller asks for a request whose band no
+    /// call made. In line there: that call stands out of line and cold.
+    #[inline]
+    pub(super) fn made_band(&self, spec: &AppliedSpec) -> (i32, i32) {
+        let tenant = tenant_of(self);
+        spec.engine()
+            .asked_and_cut_band(tenant, self.priority, &self.headers)
+    }
+}
+
 /// What a binding's match reads of `request` but for the headers a view
 /// shows, in facts that hold nothing else: its model, its phase, its
 /// tenant, its priority band and the prompt's size. Each is stated as the
@@ -966,10 +1067,12 @@ pub(super) fn tenant_of<'a>(request: &PlaceRequest<'a>) -> Identity<'a> {
 /// which matches by a request's estimated uncached tokens: that fact is
 /// stated of a hashed prompt, beside these ([`Made::estimated`]).
 ///
-/// The band is the request's as it stands. Under a document that states a
-/// tenant's highest band a placing call reads these of its copy of the
-/// request, whose band is cut (`Loaded::cut_copy`). A binding's match
-/// cuts the band it reads of any facts, these too (`ByModel::walked`).
+/// The band is the one that the call under way made of the request, else
+/// its number as it stands ([`PlaceRequest::band`]). Under a document
+/// that states a priority or reads one, a statement of a request whose
+/// band no call made writes the band it asks over this one
+/// ([`PlaceRequest::stated_band`]). A binding's match cuts the band it reads of any
+/// facts, these too (`ByModel::walked`).
 ///
 /// [`RequestMaker::make`]: crate::engine::decision_engine::RequestMaker::make
 /// [`Made::matched`]: super::made::Made::matched
@@ -984,7 +1087,7 @@ pub(super) fn matched_of<'a>(request: &PlaceRequest<'a>) -> RequestFacts<'a> {
         tenant: request
             .tenant
             .map_or_else(|| Identity::hashed(request.tenant_hash), Identity::plain),
-        priority: request.priority,
+        priority: request.band(),
         prompt_tokens: prompt_tokens_of(prompt.tokens),
         prompt_bytes: prompt_bytes_of(prompt.tokens, prompt.text),
         ..RequestFacts::default()

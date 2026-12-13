@@ -195,7 +195,7 @@ fn two_profiles_that_differ_in_the_uncached_credit_read_two_counts() {
 fn credited_under_a_load_limit() -> PolicySpec {
     let mut document = credited(Some(100));
     let admission = json!({
-        "load_limits": [{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 4000 }],
+        "load_limits": { "single": [{ "limit": 4000, "metrics": [{ "name": "sent.uncached_tokens" }] }] },
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
@@ -220,7 +220,6 @@ fn credited_under_a_load_limit() -> PolicySpec {
 #[test]
 fn a_load_limits_own_count_takes_a_send_of_text_by_its_bytes_less_the_holding() {
     let (catalog, readers) = catalog();
-    let catalog = catalog.stating_priorities();
     let engine = credited_under_a_load_limit().validate_in(&catalog, &[]);
     let engine = engine.expect("the document validates");
     assert_eq!(engine.sent_credits.len(), 2, "the profile's, and its own");

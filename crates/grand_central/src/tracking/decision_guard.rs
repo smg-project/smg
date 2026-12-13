@@ -1128,7 +1128,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         Self::sendable(link, request)?;
         let (mut asked, left_out) = wire::request(request, named);
         asked.decode_later = link.states_later(request.constraints.decode_later);
-        Self::answered(link, (asked, left_out), now, budget, |_, _| Ok(())).await
+        let frame = (asked, left_out);
+        Self::answered(link, frame, now, budget, &mut false, |_, _| Ok(())).await
     }
 
     /// [`Self::asked`] for an encode request, its pair's one request, at the prefill phase: the
@@ -1197,7 +1198,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         let beside = |told: Option<&proto::EncodePlaced>, decision: &Decision| {
             wire::placed(told, decision, &items, placed)
         };
-        Self::answered(link, (asked, left_out), now, budget, beside).await
+        Self::answered(link, (asked, left_out), now, budget, &mut false, beside).await
     }
 
     /// The decode call over the link for a handle its host asked by itself ([`Self::asked`]), in
@@ -1224,16 +1225,15 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         budget: Duration,
     ) -> Result<Option<Target>, DecodeRefused> {
         let (link, lease) = self.decode_out()?;
-        // Not sent where `asked` would refuse it or it could only give the side up: a zero wait
-        // reads no answer, and the link reads a gone session as one that ended under the call. As
-        // the placing call's first half does, read here first; the decode stands chosen again.
+        // Check for a zero wait or no session before sending. Otherwise
+        // the link would report a timeout or session loss and give up the side.
         let unsent = budget.is_zero() || !link.stands() || Self::sendable(&link, request).is_err();
         let answer = if unsent {
-            DecodeAnswer::Kept(None)
+            DecodeAnswer::NotSent
         } else {
             let (mut asked, left_out) = wire::request(request, None);
             asked.decode_of = Some(lease.0);
-            DecodeAnswer::of(&link, (asked, left_out), lease, now, budget).await
+            DecodeAnswer::of(&link, (asked, left_out), lease, now, budget, &mut false).await
         };
         let taken = self.decode_answered(answer, Instant::now(), &mut None, |_| true)?;
         Ok(taken.then_some(self.target))
@@ -1293,6 +1293,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         (asked, left_out): (proto::DecideRequest, usize),
         now: Instant,
         budget: Duration,
+        queued: &mut bool,
         beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
     ) -> Result<Self, DecisionUnavailable> {
         // A frame that states the later decode is answered a pick under
@@ -1302,7 +1303,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         } else {
             wire::Asks::Whole
         };
-        let told = link.ask_cut(asked, left_out, budget).await?;
+        let told = link.ask_cut(asked, left_out, budget, queued).await?;
         Self::told(link, told, now, asks, beside)
     }
 
@@ -1317,6 +1318,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         (asked, left_out): (proto::DecideRequest, usize),
         now: Instant,
         waits: (Duration, Duration),
+        queued: &mut bool,
         beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
         kept: &mut Option<Box<KeptAsk>>,
     ) -> Result<Self, DecisionUnavailable> {
@@ -1327,7 +1329,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             wire::Asks::Whole
         };
         let mut end = None;
-        let told = link.ask_keeping(asked, left_out, waits, &mut end).await;
+        let told = link
+            .ask_keeping(asked, left_out, waits, &mut end, queued)
+            .await;
         // The frame left at `now`: its answer is read by that instant.
         let left = now;
         *kept = end.map(|end| Box::new(KeptAsk { end, left, asks }));
@@ -1528,7 +1532,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             return turn.and(Err(DecodeRefused::NotChosen));
         };
         let issued = match answer {
-            DecodeAnswer::Kept(_) => return Ok(false),
+            DecodeAnswer::NotSent | DecodeAnswer::Kept(_) => return Ok(false),
             DecodeAnswer::Lost => None,
             DecodeAnswer::Picked(issued) => issued.lease.map(|leased| (issued, leased)),
         };
@@ -1584,8 +1588,9 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
 /// ([`DecisionGuard::decode_answered`]).
 #[cfg(feature = "follower")]
 pub(crate) enum DecodeAnswer {
-    /// No issue stands: the frame did not leave, the controller refused
-    /// the call, or its decision picked nobody and is kept here.
+    /// No frame left the host. No issue stands.
+    NotSent,
+    /// The controller refused the call or picked nobody. No issue stands.
     Kept(Option<Decision>),
     /// The frame left and no answer was read, or its session ended under
     /// the call: an issue may stand.
@@ -1599,25 +1604,24 @@ impl DecodeAnswer {
     /// Sends a decode call's frame `asked` over `link` and waits for its
     /// answer, `wait` at most: the decode side of `lease`, read at `now`.
     /// An answer that cannot be read as a decode call's gives back the
-    /// decode side alone, as late, and never the whole lease. Where the
-    /// link cannot say whether the frame left, it is read as one that
-    /// left: a session that ended under the call, ahead of the frame's
-    /// queueing or behind it.
+    /// decode side alone, as late, and never the whole lease. Session loss
+    /// gives up the side even when the frame was never queued.
     pub(crate) async fn of(
         link: &Link,
         (asked, left_out): (proto::DecideRequest, usize),
         lease: LeaseId,
         now: Instant,
         wait: Duration,
+        queued: &mut bool,
     ) -> Self {
-        let told = match link.ask_cut(asked, left_out, wait).await {
+        let told = match link.ask_cut(asked, left_out, wait, queued).await {
             Ok((told, _)) => told,
+            Err(DecisionUnavailable::Busy(_)) => return Self::Kept(None),
             Err(
-                DecisionUnavailable::Busy(_)
-                | DecisionUnavailable::InFlight
+                DecisionUnavailable::InFlight
                 | DecisionUnavailable::NoCredit
                 | DecisionUnavailable::Unsent(_),
-            ) => return Self::Kept(None),
+            ) => return Self::NotSent,
             Err(DecisionUnavailable::Late | DecisionUnavailable::Ended) => return Self::Lost,
         };
         match wire::decided_asking(&told, now, wire::Asks::DecodeOf(lease.0)) {

@@ -16,7 +16,10 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     model_card::ModelCard,
-    registry::{event::WorkerEvent, Generation, WorkerId as ObjectId, WorkerRegistry},
+    registry::{
+        event::{Standing, WorkerEvent},
+        Generation, WorkerId as ObjectId, WorkerRegistry,
+    },
     test_support::{no_health_check, ready_worker},
     worker::WorkerStatus,
 };
@@ -167,7 +170,7 @@ fn sorted(mut ids: Vec<WorkerId>) -> Vec<WorkerId> {
 
 /// The ids the follow holds as told, in their order.
 fn held(follow: &Follow) -> Vec<WorkerId> {
-    sorted(follow.told.values().map(|held| held.id).collect())
+    sorted(follow.workers.values().map(|held| held.id).collect())
 }
 
 /// Every word that waits on the follow's subscription, told as the
@@ -202,6 +205,7 @@ fn removed(object: &ObjectId, worker: &Arc<dyn Worker>) -> WorkerEvent {
     WorkerEvent::Removed {
         worker_id: object.clone(),
         worker: Arc::clone(worker),
+        before: Standing::of(worker.as_ref()),
     }
 }
 
@@ -211,6 +215,7 @@ fn replaced(object: &ObjectId, old: &Arc<dyn Worker>, new: &Arc<dyn Worker>) -> 
         worker_id: object.clone(),
         old: Arc::clone(old),
         new: Arc::clone(new),
+        before: Standing::of(old.as_ref()),
     }
 }
 
@@ -1060,7 +1065,7 @@ fn a_replacement_that_takes_a_model_forgets_the_workers_sent_prefixes() {
     let third = places(350);
     for at in 0..8 {
         let standing = object(&registry, at);
-        let held = follow.told.get_mut(&standing);
+        let held = follow.workers.get_mut(&standing);
         held.expect("a worker held").models = None;
         assert!(registry.replace(&standing, ready_worker(&url(at), "model-b")));
     }

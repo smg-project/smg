@@ -38,8 +38,8 @@ impl Driven {
                 replica_id: STANDBY.to_owned(),
                 last_applied_seq: place.seq,
                 term_seen: leader.term,
-                max_backlog: 0,
                 last_applied_term: place.term,
+                ..Default::default()
             })),
         };
         let size = u32::try_from(hello.encoded_len()).expect("a small frame");
@@ -60,7 +60,13 @@ impl Driven {
             .start(leader.role.subscribe(), Arc::clone(&leader.store));
         tokio::task::yield_now().await;
         let batches = source
-            .replicate(&Floors::default(), leader.term, STANDBY, inbound)
+            .replicate(
+                &Floors::default(),
+                leader.term,
+                &standby_identity(),
+                inbound,
+                |_| None,
+            )
             .await
             .expect("the stream opens");
         Self {
