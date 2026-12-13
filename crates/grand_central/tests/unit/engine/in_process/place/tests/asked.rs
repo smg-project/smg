@@ -864,9 +864,7 @@ async fn a_controllers_refusal_writes_no_block() {
     let admission = serde_json::from_value(admission).expect("a well-formed admission");
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .answering_refusal_blocks();
+    let catalog = StageRegistry::builtin().answering_refusal_blocks();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = InProcess::new(applied.expect("the document validates"));
 

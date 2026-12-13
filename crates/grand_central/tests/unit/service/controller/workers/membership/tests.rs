@@ -178,9 +178,11 @@ impl store::Journal for BehindAMembershipWrite {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        overloaded: bool,
         models: Arc<[String]>,
     ) -> bool {
-        self.log.status(at, term, epoch, id, from, to, models)
+        self.log
+            .status(at, term, epoch, id, from, to, overloaded, models)
     }
 
     fn generation(&self, at: Option<Position>, generation: u64) {
@@ -348,6 +350,371 @@ fn made_of(event: &proto::WorkerEvent) -> Vec<proto::rank_row::Made> {
     }
 }
 
+fn first_replacement(reply: proto::WorkerEvent) -> proto::Replaced {
+    use proto::rank_row::Made;
+
+    match reply.event {
+        Some(Event::Replaced(pair)) => pair,
+        Some(Event::Ranks(ranks)) => {
+            let Some(Made::Replaced(pair)) = ranks.rows.into_iter().next().and_then(|row| row.made)
+            else {
+                panic!("rank zero was replaced");
+            };
+            pair
+        }
+        other => panic!("expected a replacement, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_unchanged_registration_reports_a_probe_only_after_it_reaches_the_log() {
+    use proto::rank_row::Made;
+
+    for (width, rank) in [(1, 0), (2, 0), (2, 1)] {
+        let (store, door) = door();
+        let register = |mode| {
+            door.register(&operator(), under(TERM), &ask(wide(URL, width), mode))
+                .expect("registered")
+        };
+        register(Mode::Add);
+        let id = door.objects.checkpoint(&store).rows[rank].id;
+        let publish = moved_alone(&door, id, ObjectStatus::Ready);
+        assert_eq!(door.row(id).expect("live row").status, WorkerStatus::Ready);
+        for published in [false, true] {
+            if published {
+                assert_eq!(
+                    publish(&store).moved(),
+                    Some((WorkerStatus::Pending, WorkerStatus::Ready))
+                );
+            }
+            let cut = door.objects.checkpoint(&store);
+            let reply = register(Mode::Upsert);
+            assert_eq!((reply.term, reply.seq), (cut.at.term, cut.at.seq));
+            assert_eq!(reply.membership_epoch, cut.epoch);
+            let row = if width == 1 {
+                row_of(&reply)
+            } else {
+                let rows = made_of(&reply);
+                let Made::Relabelled(standing) = &rows[rank] else {
+                    panic!("unchanged rank");
+                };
+                standing.clone()
+            };
+            assert_eq!(
+                row,
+                super::worker_wire::row(&cut.rows[rank]),
+                "width {width}, rank {rank}, published {published}"
+            );
+        }
+    }
+}
+
+#[test]
+fn membership_replies_keep_the_published_veto_after_one_clear_reading() {
+    use proto::rank_row::Made;
+
+    use crate::store::LeadWord;
+
+    let leading = LeadWord {
+        term: Some(TERM),
+        ..LeadWord::FREE
+    };
+    let veto = proto::HealthFlag::Overloaded as u32;
+    for (width, wait_ready) in [(1, false), (1, true), (2, false), (2, true)] {
+        let (store, door) = door();
+        let spec = proto::WorkerSpec {
+            dp_size: width,
+            ..unchecked(URL)
+        };
+        let register = |mode| {
+            let request = proto::RegisterWorkerRequest {
+                wait_ready,
+                ..ask(spec.clone(), mode)
+            };
+            door.register(&operator(), under(TERM), &request)
+                .expect("registered")
+        };
+        register(Mode::Add);
+        let holder = &door.objects;
+        let row = &holder.checkpoint(&store).rows[0];
+        let worker = holder.object_of(row.id).expect("registered worker");
+        for overloaded in [true, false] {
+            assert!(holder.judge_overload(&store, leading, &worker, Some(overloaded)));
+        }
+        assert!(!worker.is_overloaded());
+        assert!(holder.checkpoint(&store).rows[0].overloaded);
+
+        let again = register(Mode::Upsert);
+        if width == 1 {
+            assert_eq!(row_of(&again).health & veto, veto);
+        } else {
+            let ranks = made_of(&again);
+            let [Made::Relabelled(first), Made::Relabelled(second)] = ranks.as_slice() else {
+                panic!("both ranks stood");
+            };
+            assert_eq!((first.health & veto, second.health & veto), (veto, 0));
+        }
+
+        let patch = proto::PatchWorkerRequest {
+            worker_id: row.id.0,
+            revision: row.revision,
+            labels: [("tier".to_owned(), "gold".to_owned())].into(),
+            ..Default::default()
+        };
+        let before = door.place();
+        let patched = door
+            .patch(&operator(), under(TERM), &patch)
+            .expect("patched");
+        let mut tail = Vec::new();
+        door.log.read(before, 2, &mut tail).expect("the patch");
+        assert_eq!(tail.len(), 1);
+        let unchanged = proto::PatchWorkerRequest {
+            revision: row_of(&patched).revision,
+            ..patch
+        };
+        let same = door
+            .patch(&operator(), under(TERM), &unchanged)
+            .expect("same labels");
+        assert_eq!(same, patched);
+        assert_eq!(Some(patched), super::worker_wire::member(&tail[0]));
+
+        let replacement = first_replacement(register(Mode::Replace));
+        assert_eq!(replacement.old.expect("old worker").health & veto, veto);
+        assert_eq!(replacement.new.expect("new worker").health & veto, 0);
+    }
+}
+
+fn door_with_one_log_entry() -> (Arc<MemoryStore>, MembershipCalls) {
+    let log = Arc::new(replication::Log::new(1).on_watched(|| {
+        let next = BEHIND.with(|held| held.borrow_mut().take());
+        if let Some(write) = next {
+            write();
+        }
+    }));
+    let store = Arc::new(MemoryStore::journaled(log.clone()));
+    store.set_term(TERM);
+    let door = MembershipCalls::based(Arc::clone(&store), log, 0, holder(&store));
+    (store, door)
+}
+
+#[test]
+fn a_drain_replies_at_its_own_position_even_if_a_later_verdict_evicts_it() {
+    use crate::store::LeadWord;
+
+    for veto in [false, true] {
+        let (store, door) = door_with_one_log_entry();
+        door.register(&operator(), under(TERM), &ask(unchecked(URL), Mode::Add))
+            .expect("registered");
+        let id = numbered(URL, 0);
+        let report = move |value| {
+            assert!(store.overload_told(id, 1, Some(value), LeadWord::FREE, || {
+                Arc::from(["model-a".to_owned()])
+            }));
+        };
+        if veto {
+            report(true);
+            report(false);
+        }
+        let at = door.place();
+        let epoch = door.store.epoch();
+        BEHIND.set(Some(Box::new(move || report(!veto))));
+        let drain = proto::DeregisterWorkerRequest {
+            worker_id: id.0,
+            revision: 1,
+            drain: true,
+        };
+        let reply = door
+            .deregister(&operator(), under(TERM), &drain)
+            .expect("drained");
+        assert_eq!(door.place().seq, at.seq + 2);
+        assert_eq!((reply.seq, reply.membership_epoch), (at.seq + 1, epoch + 1));
+        assert_eq!(
+            reply.event,
+            Some(super::worker_wire::status_changed(
+                id,
+                WorkerStatus::Ready,
+                WorkerStatus::Draining,
+                veto,
+            ))
+        );
+        let again = door
+            .deregister(&operator(), under(TERM), &drain)
+            .expect("already draining");
+        assert_eq!(again.seq, at.seq + 2);
+        assert_eq!(
+            row_of(&again).health & proto::HealthFlag::Overloaded as u32 != 0,
+            !veto
+        );
+    }
+}
+
+#[test]
+fn a_nonwaiting_reply_matches_its_write_even_when_a_probe_and_a_veto_evict_it() {
+    use crate::store::LeadWord;
+
+    for (mode, width, wait_ready) in [
+        (Some(Mode::Add), 1, false),
+        (Some(Mode::Add), 2, false),
+        (Some(Mode::Upsert), 1, false),
+        (Some(Mode::Upsert), 2, false),
+        (Some(Mode::Replace), 1, false),
+        (Some(Mode::Replace), 2, false),
+        (Some(Mode::Replace), 1, true),
+        (Some(Mode::Replace), 2, true),
+        (None, 1, false),
+    ] {
+        let (store, door) = door_with_one_log_entry();
+        if mode != Some(Mode::Add) {
+            door.register(&operator(), under(TERM), &ask(wide(URL, width), Mode::Add))
+                .expect("pending workers");
+        }
+        let start = door.place();
+        let watched = Arc::clone(&door.log);
+        let saved = Arc::new(Mutex::new(None));
+        let first = Arc::clone(&saved);
+        BEHIND.set(Some(Box::new(move || {
+            let mut entries = Vec::new();
+            watched.read(start, 1, &mut entries).expect("first write");
+            let event = super::worker_wire::member(&entries[0]).expect("watch event");
+            let row = row_of(&event);
+            let id = WorkerId(row.id);
+            let revision = row.revision;
+            *first.lock().expect("saved reply") = Some(event);
+            let models = || Arc::from(["model-a".to_owned()]);
+            let ready = store.status_told(
+                id,
+                WorkerStatus::Ready,
+                revision,
+                LeadWord::FREE,
+                Some(models()),
+            );
+            assert_eq!(
+                ready.moved(),
+                Some((WorkerStatus::Pending, WorkerStatus::Ready))
+            );
+            assert!(store.overload_told(id, revision, Some(true), LeadWord::FREE, models));
+        })));
+        let reply = if let Some(mode) = mode {
+            let spec = proto::WorkerSpec {
+                dp_size: width,
+                ..unchecked(URL)
+            };
+            let request = proto::RegisterWorkerRequest {
+                wait_ready,
+                ..ask(spec, mode)
+            };
+            door.register(&operator(), under(TERM), &request)
+        } else {
+            let patch = proto::PatchWorkerRequest {
+                worker_id: numbered(URL, 0).0,
+                revision: 1,
+                labels: [("tier".to_owned(), "gold".to_owned())].into(),
+                ..Default::default()
+            };
+            door.patch(&operator(), under(TERM), &patch)
+        }
+        .expect("membership write");
+        let event = saved.lock().expect("saved reply").take().expect("hook ran");
+        if wait_ready {
+            let pair = first_replacement(reply);
+            assert!(!pair.state_carried, "the worker started pending");
+            let new = pair.new.expect("the connected worker");
+            assert_eq!(new.status, proto::WorkerStatus::Ready as i32);
+            assert_ne!(new.health & proto::HealthFlag::Overloaded as u32, 0);
+        } else if width == 1 {
+            assert_eq!(reply, event, "{mode:?}");
+        } else {
+            let first =
+                super::worker_wire::rank_row(event.event.expect("write")).expect("first rank");
+            let Some(Event::Ranks(ranks)) = reply.event else {
+                panic!("a ranked reply");
+            };
+            assert_eq!(ranks.rows[0], first, "{mode:?}");
+        }
+    }
+}
+
+#[test]
+fn a_ranked_replacement_answers_each_write_even_when_a_probe_or_a_verdict_lands_between_ranks() {
+    use std::io;
+
+    use proto::rank_row::Made;
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+
+    use crate::{store::LeadWord, tests::logs::subscribe};
+
+    for (probe, veto_rank) in [
+        (true, None),
+        (false, Some(0)),
+        (false, Some(1)),
+        (true, Some(0)),
+        (true, Some(1)),
+    ] {
+        let (store, door) = door();
+        let request = |mode| ask(wide(URL, 2), mode);
+        door.register(&operator(), under(TERM), &request(Mode::Add))
+            .expect("both ranks");
+        let start = door.place();
+        let objects = Arc::clone(&door.objects);
+        let writes = Arc::clone(&store);
+        let first = AtomicBool::new(true);
+        // The first rank's audit line comes after its write and before the second rank's.
+        let between = move || {
+            if first.swap(false, Ordering::Relaxed) {
+                if probe {
+                    let row = objects
+                        .read_row_under(&format!("{URL}@0"))
+                        .expect("rank zero");
+                    let id = objects.object(row.id).expect("registered");
+                    let worker = objects.registry().get(&id).expect("the new worker");
+                    assert!(worker.refresh_kv_engine_id(Some("new-engine".to_owned())));
+                    objects
+                        .tell_engine_id(&writes, &id, worker.revision(), TERM)
+                        .expect("the probe changed the revision");
+                }
+                if let Some(rank) = veto_rank {
+                    let row = objects
+                        .read_row_under(&format!("{URL}@{rank}"))
+                        .expect("the rank that reported");
+                    let models = || row.facts.models.into();
+                    assert!(writes.overload_told(
+                        row.id,
+                        row.revision,
+                        Some(true),
+                        LeadWord::FREE,
+                        models
+                    ));
+                }
+            }
+            io::sink()
+        };
+        let writer = between.with_filter(|meta| meta.fields().field("made").is_some());
+        let _audit = subscribe(tracing_subscriber::fmt().with_writer(writer).finish());
+        let reply = door
+            .register(&operator(), under(TERM), &request(Mode::Replace))
+            .expect("both replacements committed");
+        let mut tail = Vec::new();
+        door.log.read(start, 8, &mut tail).expect("the writes");
+        assert_eq!(
+            tail.len(),
+            2 + usize::from(probe) + usize::from(veto_rank.is_some())
+        );
+        let replaced = tail.iter().filter_map(|entry| {
+            let Event::Replaced(pair) = super::worker_wire::member(entry)?.event? else {
+                return None;
+            };
+            Some(Made::Replaced(pair))
+        });
+        let made = made_of(&reply);
+        assert_eq!(made.len(), 2);
+        assert_eq!(made, replaced.collect::<Vec<_>>());
+        assert_eq!(
+            (reply.seq, reply.membership_epoch),
+            (door.place().seq, store.epoch())
+        );
+    }
+}
+
 /// The door's log as its store's journal, which leaves its term as a
 /// membership write lands: a lead lost inside one call.
 struct LosesTheLead {
@@ -398,9 +765,12 @@ impl store::Journal for LosesTheLead {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        overloaded: bool,
         models: Arc<[String]>,
     ) -> bool {
-        let goes_on = self.log.status(at, term, epoch, id, from, to, models);
+        let goes_on = self
+            .log
+            .status(at, term, epoch, id, from, to, overloaded, models);
         self.told();
         goes_on
     }
@@ -599,12 +969,14 @@ impl store::Journal for LeavesAtATelling {
         id: WorkerId,
         from: WorkerStatus,
         to: WorkerStatus,
+        overloaded: bool,
         models: Arc<[String]>,
     ) -> bool {
         if !self.at_a_row.load(Ordering::Relaxed) {
             self.leave();
         }
-        self.log.status(at, term, epoch, id, from, to, models)
+        self.log
+            .status(at, term, epoch, id, from, to, overloaded, models)
     }
 
     fn generation(&self, at: Option<Position>, generation: u64) {

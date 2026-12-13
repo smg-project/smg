@@ -34,7 +34,7 @@ use crate::{
 /// the row: it left the store.
 fn told_row(laid: &Laid, told: &Told) -> Option<WorkerRow> {
     let mut row = laid.remainder.row(laid.object.as_ref());
-    row.status = told.status(row.id)?;
+    (row.status, row.overloaded) = told.health(row.id)?;
     Some(row)
 }
 
@@ -97,13 +97,12 @@ impl<G: Generation> Objects<G> {
     /// too, under its place and its statuses. A store that tells no
     /// journal states the default place.
     ///
-    /// A row of the cut carries the status the store holds, where a row
-    /// read alone ([`Self::read_row`]) carries its object's. Its models
-    /// are its object's, read as the cut visits the row: the place does
-    /// not date them. Another writer of the registry may set models on
-    /// objects while a cut runs. The cut may then hold one object's new
-    /// list beside another's old one, and a list the journal holds no
-    /// word of yet.
+    /// A snapshot carries the published status and overload veto.
+    /// [`Self::read_row`] reads both from the object, which may already
+    /// have a newer verdict. The snapshot reads each object's models
+    /// as it visits that row. A concurrent registry update can leave
+    /// one row with a new list beside another with an old one, or a
+    /// list the journal has yet to record.
     ///
     /// In the holder's turn: a door's write and a standby's applier wait
     /// for the cut, and no decision does. It costs a copy of every row's
