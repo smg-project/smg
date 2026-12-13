@@ -215,27 +215,35 @@ impl Pages {
     pub(crate) fn new(
         generation: Option<GenerationEvent>,
         samples: Option<Arc<Samples>>,
-    ) -> Option<Self> {
+        limited: bool,
+    ) -> Result<Option<Self>, Status> {
         let number = generation
             .as_ref()
             .and_then(|event| event.status.as_ref())
             .map(|status| status.generation);
-        // A set with no limit copies nothing, whatever the door says. With
-        // no document to send, a standby cannot run the policy the copies
-        // count, and the snapshot carries none. A document of another
-        // generation is a policy applied meanwhile: the cut waits for the
-        // next sample.
-        let samples = samples.filter(|set| !set.samples.is_empty());
+        // The generation is compared before an empty set is let go: an
+        // empty set of an older policy says nothing of the document's
+        // limits, so the cut waits for the next sample. With no document
+        // to send, a standby cannot run the policy the copies count: that
+        // is a snapshot only for a leader with no limit (`limited` says
+        // whether its policy has one). A document with no set yet waits
+        // for one.
         let samples = match (number, samples) {
+            (None, _) if limited => {
+                return Err(Status::failed_precondition(
+                    "the rate limits' policy has no document to send",
+                ));
+            }
             (None, _) => None,
-            (Some(number), Some(set)) if !set.current(number) => return None,
-            (Some(_), samples) => samples,
+            (Some(_), None) => return Ok(None),
+            (Some(number), Some(set)) if !set.current(number) => return Ok(None),
+            (Some(_), Some(set)) => Some(set).filter(|set| !set.samples.is_empty()),
         };
-        Some(Self {
+        Ok(Some(Self {
             generation: generation.map(Box::new),
             samples,
             ..Self::default()
-        })
+        }))
     }
 
     pub(crate) fn take(&mut self, part: &mut ReplicationSnapshot, now: Instant) -> bool {

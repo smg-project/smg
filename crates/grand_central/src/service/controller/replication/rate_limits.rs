@@ -14,7 +14,7 @@ use crate::{
 
 const PAGE_ROWS: usize = 32_768;
 
-fn limits(spec: &AppliedSpec) -> impl Iterator<Item = (&str, usize, &Limit)> {
+pub(super) fn limits(spec: &AppliedSpec) -> impl Iterator<Item = (&str, usize, &Limit)> {
     spec.engine()
         .admitted()
         .into_iter()

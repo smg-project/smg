@@ -752,3 +752,84 @@ fn a_standby_with_its_own_limits_restores_from_a_leader_that_runs_none() {
     );
     assert_eq!(store.snapshot().spec().generation(), 1);
 }
+
+const PLAIN: &str =
+    "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\nbindings:\n  - profile: p\n";
+
+#[test]
+fn a_leader_with_limits_and_no_document_to_send_refuses_the_cut() {
+    let leader = Leader::leading();
+    // The store runs limits a door of its own applied; the door the
+    // replication sends from has no document.
+    policies(&leader.store)
+        .apply(POLICY.into(), Format::Yaml)
+        .expect("the rate limits");
+    let source = leader.replication().telling(policies(&leader.store));
+    let refused = source
+        .restore(leader.term, leader.at, true)
+        .expect_err("no snapshot without the counts");
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+    // A standby that takes no copies is sent the store alone.
+    assert!(source.restore(leader.term, leader.at, false).is_ok());
+}
+
+#[test]
+fn an_empty_set_of_an_older_policy_waits_for_the_next_sample() {
+    let leader = Leader::leading();
+    let documents = policies(&leader.store);
+    documents
+        .apply(PLAIN.into(), Format::Yaml)
+        .expect("a policy with no limit");
+    let source = leader.replication().telling(Arc::clone(&documents));
+    let empty = source
+        .sample(leader.term, leader.at, true)
+        .expect("an empty set");
+    documents
+        .apply(POLICY.into(), Format::Yaml)
+        .expect("the first limits");
+    let pages = Pages::new(documents.standing_sent(), Some(empty), true).expect("no refusal");
+    assert!(
+        pages.is_none(),
+        "the new document is not sent without its counts"
+    );
+    let set = source
+        .sample(leader.term, leader.at, false)
+        .expect("the new set");
+    let pages = Pages::new(documents.standing_sent(), Some(set), true).expect("no refusal");
+    assert!(pages.is_some(), "the next sample counts the document");
+}
+
+#[test]
+fn each_pointer_lands_when_its_own_replacement_is_acknowledged() {
+    let leader = Leader::leading();
+    let mut feed = leader.feed(Position { seq: 5, term: 1 }, RING);
+    // The stream sent through 50: pointers at 10 and 30, replaced at 20 and 40.
+    feed.place.seq = 50;
+    feed.owe(10, 20);
+    feed.owe(30, 40);
+    feed.ack(20);
+    assert_eq!(feed.said.load(Ordering::Relaxed), 20, "the first is paid");
+    feed.ack(35);
+    assert_eq!(feed.said.load(Ordering::Relaxed), 29, "the second is owed");
+    feed.ack(40);
+    assert_eq!(feed.said.load(Ordering::Relaxed), 40);
+}
+
+#[test]
+fn a_standby_that_takes_copies_stands_at_nothing_before_the_joins_sample() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let place = leader.log.head();
+    let take = leads(&source.fence, leader.term, leader.at).expect("the replica leads the term");
+    let hello = proto::ReplicaHello {
+        last_applied_seq: place.seq,
+        last_applied_term: place.term,
+        rate_limit_copies: true,
+        ..proto::ReplicaHello::default()
+    };
+    let _feed = Feed::join(&source, STANDBY, leader.term, take, &hello, leader.at);
+    assert_eq!(
+        source.standing.said(leader.term, STANDBY, place.seq),
+        Some(false)
+    );
+}

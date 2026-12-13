@@ -211,7 +211,7 @@ impl Leader {
             restore: Restore::No,
             restored: None,
             said: Arc::default(),
-            owed: None,
+            owed: Vec::new(),
         }
     }
 
@@ -263,7 +263,13 @@ fn joined(
     now: Instant,
 ) -> Feed {
     let take = leads(&source.fence, term, now).expect("the replica leads the term");
-    Feed::join(source, standby, term, take, place, max_backlog, now)
+    let hello = proto::ReplicaHello {
+        last_applied_seq: place.seq,
+        last_applied_term: place.term,
+        max_backlog,
+        ..proto::ReplicaHello::default()
+    };
+    Feed::join(source, standby, term, take, &hello, now)
 }
 
 fn batch(step: Step) -> proto::ReplicationBatch {
@@ -1583,8 +1589,7 @@ fn a_feed_admitted_before_a_late_renewal_states_its_take() {
         STANDBY,
         leader.term,
         admitted,
-        START,
-        0,
+        &proto::ReplicaHello::default(),
         hello,
     );
     assert_eq!(batch(feed.look(late)).acquired_at_micros, take);
@@ -1654,7 +1659,14 @@ fn a_take_the_log_rejects_admits_no_feed_and_syncs_no_standby() {
     assert_ne!(real, refused);
     let take = leads(&replication.fence, 3, again).expect("the take leads");
     assert_eq!(take.stamp, real);
-    let mut feed = Feed::join(&replication, STANDBY, 3, take, START, 0, again);
+    let mut feed = Feed::join(
+        &replication,
+        STANDBY,
+        3,
+        take,
+        &proto::ReplicaHello::default(),
+        again,
+    );
     let frame = batch(feed.look(again + BEAT));
     assert_eq!(frame.acquired_at_micros, real);
     let of = |stamp| Take {

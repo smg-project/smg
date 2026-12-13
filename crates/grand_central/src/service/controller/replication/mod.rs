@@ -410,21 +410,21 @@ impl Replication {
                 String::new(),
             ));
         }
-        let place = Position {
-            seq: hello.last_applied_seq,
-            term: hello.last_applied_term,
-        };
         // The hello can only acknowledge positions that predate its own sample.
-        let mut feed = Feed::join(self, standby, term, take, place, hello.max_backlog, now);
+        let mut feed = Feed::join(self, standby, term, take, hello, now);
         if hello.rate_limit_copies {
             let set = self.sample(term, now, true)?;
             feed.rate_limit_copies = true;
             // Pointers an earlier stream sent leave no trace here: a standby
             // behind the set's last copy holds no spending it can vouch for.
+            // Its mark stood at nothing through the sample, and rises to its
+            // place only where nothing is owed. No acknowledgement comes
+            // before the stream's first look, so rising late loses none.
             let last = set.last_seq();
             if last > feed.place.seq {
-                feed.owed = Some((1, last));
-                feed.said.store(0, Ordering::Relaxed);
+                feed.owed.push((1, last));
+            } else if matches!(feed.restore, Restore::No) {
+                feed.said.fetch_max(feed.place.seq, Ordering::Relaxed);
             }
         }
         Ok(feed)
@@ -484,7 +484,11 @@ impl Replication {
             .filter(|_| copies)
             .and_then(|door| door.standing_sent());
         let samples = published.as_ref().and_then(|held| held.as_ref().cloned());
-        let Some(pages) = Pages::new(generation, samples) else {
+        let limited = copies
+            && rate_limits::limits(self.store.snapshot().spec())
+                .next()
+                .is_some();
+        let Some(pages) = Pages::new(generation, samples, limited)? else {
             return Ok(None);
         };
         Ok(Some((room.fill(Arc::clone(&cut), now, pages), cut)))
@@ -1049,11 +1053,11 @@ struct Feed {
     /// hello's, where the log held it, then its acknowledgements outside a
     /// restore. A place sent and not acknowledged is not here.
     said: Arc<AtomicU64>,
-    /// Spending the standby acknowledged without holding it: from the
-    /// first position whose copy was sent as a pointer to a later one,
-    /// through the last position pointed to. Its mark stops before the
-    /// first until it acknowledges the last.
-    owed: Option<(u64, u64)>,
+    /// Spending the standby acknowledged without holding it: for each copy
+    /// sent as a pointer to a later one, the pointer's position and the
+    /// replacement's. Its mark stops before the first pointer whose
+    /// replacement it has not acknowledged, each on its own.
+    owed: Vec<(u64, u64)>,
 }
 
 impl Feed {
@@ -1069,12 +1073,15 @@ impl Feed {
         standby: &str,
         term: u64,
         take: Take,
-        place: Position,
-        max_backlog: u32,
+        hello: &proto::ReplicaHello,
         now: Instant,
     ) -> Self {
+        let place = Position {
+            seq: hello.last_applied_seq,
+            term: hello.last_applied_term,
+        };
         let ring = WATCHED_EVENTS as u64;
-        let backlog = match max_backlog {
+        let backlog = match hello.max_backlog {
             0 => ring,
             most => u64::from(most).min(ring),
         };
@@ -1104,19 +1111,24 @@ impl Feed {
             standby: standby.to_owned(),
             restore,
             restored: None,
-            said: source
-                .standing
-                .stand(term, standby, if held { place.seq } else { 0 }),
-            owed: None,
+            // A standby that takes copies stands at nothing until the
+            // join's sample says what it is owed.
+            said: source.standing.stand(
+                term,
+                standby,
+                if held && !hello.rate_limit_copies {
+                    place.seq
+                } else {
+                    0
+                },
+            ),
+            owed: Vec::new(),
         }
     }
 
     /// Spending sent at `at` that lands at `through` alone.
     fn owe(&mut self, at: u64, through: u64) {
-        self.owed = Some(match self.owed {
-            Some((from, last)) => (from, last.max(through)),
-            None => (at, through),
-        });
+        self.owed.push((at, through));
     }
 
     const fn idle_until(&mut self, at: Instant) -> Step {
@@ -1131,11 +1143,11 @@ impl Feed {
     fn ack(&mut self, seq: u64) {
         let seq = seq.min(self.place.seq);
         self.acked = self.acked.max(seq);
-        if self.owed.is_some_and(|(_, through)| self.acked >= through) {
-            self.owed = None;
-        }
+        let acked = self.acked;
+        self.owed.retain(|&(_, through)| through > acked);
         if matches!(self.restore, Restore::No) {
-            let landed = self.owed.map_or(seq, |(from, _)| seq.min(from - 1));
+            let first = self.owed.iter().map(|&(at, _)| at).min();
+            let landed = first.map_or(seq, |at| seq.min(at - 1));
             self.said.fetch_max(landed, Ordering::Relaxed);
         }
     }
@@ -1228,7 +1240,7 @@ impl Feed {
             self.place = at;
             self.acked = at.seq;
             // The parts carried the spending of the set at the cut.
-            self.owed = None;
+            self.owed.clear();
             self.restored = Some(now);
         } else {
             self.restore = Restore::Parts(parts);
