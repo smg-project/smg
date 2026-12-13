@@ -132,6 +132,34 @@ fn span(start: usize, end: usize) -> (u32, u32) {
     (start as u32, end as u32)
 }
 
+/// The most ids a table indexed by id may hold for a vocabulary of `tokens`
+/// tokens (the model's and the added ones): four per token, and 65,536
+/// more. A file names its ids, and one token on id 1,000,000,000 would size
+/// such a table by that id; within this limit the decode tables take at
+/// most some 60 bytes a token and the byte table 8, plus under a megabyte.
+/// A vocabulary past it is not tabled: the `tokenizers` decode serves it.
+pub(crate) fn id_table_limit(tokens: usize) -> usize {
+    tokens.saturating_mul(4).saturating_add(1 << 16)
+}
+
+/// [`max_token_id`] where a decode table is sized by it: `None` past
+/// [`id_table_limit`], and the table declines. The model's tokens are
+/// counted by the read's listing where there is one (the model of a file
+/// the loader read may be built later and count none yet).
+pub(crate) fn table_max_id(
+    tokenizer: &HfTokenizer,
+    model_max_id: Option<u32>,
+    listing: Option<&Listing>,
+) -> Option<u32> {
+    let max_id = max_token_id(tokenizer, model_max_id)?;
+    let model_tokens = listing.map_or_else(
+        || tokenizer.get_vocab_size(false),
+        |listing| listing.len() as usize,
+    );
+    let tokens = model_tokens + tokenizer.get_added_vocabulary().len();
+    ((max_id as usize) < id_table_limit(tokens)).then_some(max_id)
+}
+
 /// The largest id of the vocabulary, added tokens included: the model's as
 /// the file's one-pass read saw it, against the added tokens' own; through
 /// the whole vocabulary (a clone of its map and every token) only where no
@@ -252,7 +280,7 @@ impl ByteLevelTable {
         if !matches!(tokenizer.get_decoder(), Some(DecoderWrapper::ByteLevel(_))) {
             return None;
         }
-        let max_id = max_token_id(tokenizer, model_max_id)?;
+        let max_id = table_max_id(tokenizer, model_max_id, listing)?;
         let mut table = ByteLevelTableBuilder::with_capacity(max_id as usize + 1);
         let mut bytes = Vec::new();
         for entry in decode_entries(tokenizer, listing, max_id) {

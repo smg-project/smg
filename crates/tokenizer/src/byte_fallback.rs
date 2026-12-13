@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tokenizers::Tokenizer as HfTokenizer;
 
 use crate::{
-    byte_level::max_token_id,
+    byte_level::table_max_id,
     traits::TokenIdType,
     word_cache::{decode_entries, Listing},
 };
@@ -66,7 +66,7 @@ impl PieceTable {
     }
 
     /// [`Self::build`] with the model's largest id as the file's read saw
-    /// it, when it did (see `byte_level::max_token_id`).
+    /// it, when it did (see `byte_level::table_max_id`).
     pub(crate) fn build_with_max_id(
         tokenizer: &HfTokenizer,
         model_max_id: Option<u32>,
@@ -96,7 +96,7 @@ impl PieceTable {
         // before a model piece that shares its id) and the added
         // vocabulary's own notion of special, as the byte-level table reads
         // it (`decode_entries`).
-        let max_id = max_token_id(tokenizer, model_max_id)?;
+        let max_id = table_max_id(tokenizer, model_max_id, listing)?;
         let ids = max_id as usize + 1;
         let mut offsets = Vec::with_capacity(ids + 1);
         offsets.push(0);

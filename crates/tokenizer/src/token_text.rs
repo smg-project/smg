@@ -27,7 +27,7 @@ use tokenizers::{
 };
 
 use crate::{
-    byte_level::max_token_id,
+    byte_level::table_max_id,
     traits::TokenIdType,
     word_cache::{decode_entries, Listing},
 };
@@ -155,7 +155,7 @@ impl TokenTextTable {
     }
 
     /// `build` with the model's largest id as the file's read saw it, when
-    /// it did (see `max_token_id` in `byte_level`).
+    /// it did (see `table_max_id` in `byte_level`).
     pub(crate) fn build_with_max_id(
         tokenizer: &HfTokenizer,
         model_max_id: Option<u32>,
@@ -166,7 +166,7 @@ impl TokenTextTable {
         // before a model piece that shares its id) and the added
         // vocabulary's own notion of special, as the other tables read it
         // (`decode_entries`).
-        let max_id = max_token_id(tokenizer, model_max_id)?;
+        let max_id = table_max_id(tokenizer, model_max_id, listing)?;
         let ids = usize::try_from(max_id).ok()? + 1;
         let mut table = Self {
             later: Vec::with_capacity(ids),
