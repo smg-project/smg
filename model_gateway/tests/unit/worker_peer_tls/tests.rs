@@ -30,7 +30,7 @@ use smg_worker::{
 };
 use tokio::sync::Notify;
 
-use super::{demote_refused, put_back, Changes, Dialled, WorkerPeerRules};
+use super::{demote_refused, keep_refused_out, put_back, Changes, Dialled, WorkerPeerRules};
 use crate::{
     config::{PeerRules, RouterConfig, WorkerTlsCaSource, WorkerTlsSourcePaths},
     routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
@@ -236,6 +236,12 @@ impl EngineConnection for Engine {
 
 /// A gRPC worker over `engine` whose health checks are off.
 fn unchecked_worker(engine: &Engine) -> Arc<dyn Worker> {
+    unchecked_worker_stated(engine, WorkerStatus::Pending)
+}
+
+/// [`unchecked_worker`], built with `status`: an update builds the worker
+/// it lays in another's place with the status it means it to have.
+fn unchecked_worker_stated(engine: &Engine, status: WorkerStatus) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new("grpc://127.0.0.1:1")
             .worker_type(WorkerType::Regular)
@@ -243,8 +249,23 @@ fn unchecked_worker(engine: &Engine) -> Arc<dyn Worker> {
             .model(ModelCard::new("model"))
             .health_config(no_health_check())
             .engine_connection(engine.clone())
+            .status(status)
             .build(),
     )
+}
+
+/// Starts the watch that takes out a worker stated ready while refused
+/// ([`keep_refused_out`]), as [`super::follow`] does. The rules live for as
+/// long as the sender returned does.
+fn watched(registry: &Arc<WorkerRegistry>) -> (Arc<Changes>, tokio::task::JoinHandle<()>) {
+    let changed = Arc::new(Changes::new(()));
+    let watch = tokio::spawn(keep_refused_out(
+        registry.subscribe_events(),
+        Arc::downgrade(registry),
+        Arc::downgrade(&changed),
+        changed.subscribe(),
+    ));
+    (changed, watch)
 }
 
 /// A registry whose one worker is ready, over `engine`, with its health
@@ -369,6 +390,69 @@ async fn a_change_of_the_rules_during_a_dial_is_heard_when_the_dial_is_over() {
         "the wait slept an interval over a change that came while it dialled"
     );
     assert_eq!(engine.dials(), 2);
+}
+
+/// An update of a worker whose health checks are off lays a ready worker
+/// in its place, over the same connection, and states it ready, whatever
+/// the worker was. The rules took this worker out for its certificate, and
+/// they refuse it still: the worker that stands in its place is taken out
+/// again, and the wait goes on over that one.
+#[tokio::test(start_paused = true)]
+async fn a_refused_worker_an_update_states_ready_is_taken_out_again() {
+    let engine = Engine::refused();
+    let (registry, id, worker) = registry_over(&engine);
+    let (changed, _watch) = watched(&registry);
+    demote_refused(&registry, &changed);
+    assert_eq!(worker.status(), WorkerStatus::NotReady);
+
+    let updated = unchecked_worker_stated(&engine, WorkerStatus::Ready);
+    assert!(registry.replace(&id, Arc::clone(&updated)));
+    registry.transition_status(&id, WorkerStatus::Ready);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        updated.status(),
+        WorkerStatus::NotReady,
+        "an update put a worker the rules refuse back into routing"
+    );
+
+    // The same again where the worker is stated ready in place.
+    registry.transition_status(&id, WorkerStatus::Ready);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(updated.status(), WorkerStatus::NotReady);
+
+    // The wait goes on over the worker that stands now.
+    engine.admit();
+    changed.send_replace(());
+    assert!(
+        is_put_back(&updated, every(&updated) / 2).await,
+        "no wait dials the worker the update laid in the place of the one that waited"
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        updated.status(),
+        WorkerStatus::Ready,
+        "a worker that passes stays in"
+    );
+}
+
+/// A worker that passes is left where it is stated ready, and the watch
+/// ends with the rules: it holds nothing of them.
+#[tokio::test(start_paused = true)]
+async fn the_watch_of_the_registry_leaves_a_worker_that_passes_and_ends_with_the_rules() {
+    let engine = Engine::default();
+    let (registry, id, worker) = registry_over(&engine);
+    let (changed, watch) = watched(&registry);
+    registry.transition_status(&id, WorkerStatus::NotReady);
+    registry.transition_status(&id, WorkerStatus::Ready);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(worker.status(), WorkerStatus::Ready);
+    assert_eq!(engine.dials(), 0);
+
+    drop(changed);
+    tokio::time::timeout(Duration::from_secs(1), watch)
+        .await
+        .expect("the watch outlived the rules")
+        .expect("the watch ended in a panic");
 }
 
 /// A read of the files refuses the worker again while it is dialled: the

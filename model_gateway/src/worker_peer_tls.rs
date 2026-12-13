@@ -23,6 +23,11 @@
 //! back (`readmit`), whatever its engine answers: it was in service
 //! unasked before. A model left with no worker for this reason answers
 //! 503 `no_trusted_workers`.
+//!
+//! A worker may be stated ready while its certificate is still refused: an
+//! update of a worker whose health checks are off does that, whatever the
+//! worker was. The registry tells each such turn, and the worker is taken
+//! out again (`keep_refused_out`).
 
 use std::{
     sync::{Arc, Weak},
@@ -37,9 +42,13 @@ use smg_worker::{
         basic::Worker,
         url_door::{set_door_settings, unset_door_settings},
     },
-    registry::WorkerId,
+    registry::{event::WorkerEvent, WorkerId},
 };
-use tokio::{runtime::Handle, sync::watch, time::sleep};
+use tokio::{
+    runtime::Handle,
+    sync::{broadcast, watch},
+    time::sleep,
+};
 use tracing::{info, warn};
 
 use crate::{config::RouterConfig, routers::common::snapshot::WorkerRegistry};
@@ -128,19 +137,90 @@ impl WorkerPeerRules {
 
 /// Has the workers of `registry` follow `trust`: from here on, each read of
 /// the files that changes the rules takes out of service the ready workers
-/// it refuses, before that read returns. The registry
-/// is held weakly: one that is gone is followed no more.
+/// it refuses, before that read returns. A worker that turns ready while
+/// its certificate is refused is taken out again (`keep_refused_out`).
+/// The registry is held weakly: one that is gone is followed no more.
+///
+/// It runs inside a tokio runtime, whose task the watch of the registry
+/// is. Outside one the rules' own changes are followed and no more.
 pub fn follow(trust: &PeerTrust, registry: &Arc<WorkerRegistry>) {
-    let registry = Arc::downgrade(registry);
     // A change of the rules is when a refused worker may pass again: it
     // wakes the waits of [`readmit`].
-    let changed = Changes::new(());
+    let changed = Arc::new(Changes::new(()));
+    match Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn(keep_refused_out(
+                registry.subscribe_events(),
+                Arc::downgrade(registry),
+                Arc::downgrade(&changed),
+                changed.subscribe(),
+            ));
+        }
+        Err(_) => warn!(
+            "no runtime is here to watch the worker registry by: a worker stated ready while \
+             its certificate is refused stays in routing until the rules change"
+        ),
+    }
+    let registry = Arc::downgrade(registry);
     trust.on_change(move || {
         if let Some(registry) = registry.upgrade() {
             changed.send_replace(());
             demote_refused(&registry, &changed);
         }
     });
+}
+
+/// Takes out of service again each worker of `registry` that turns ready
+/// while this side refuses its certificate, for as long as the rules live.
+///
+/// The rules take a refused worker out when they change ([`demote_refused`]),
+/// and others may state it ready after that. An update of a worker whose
+/// health checks are off does: it lays a ready worker in the place of the
+/// one it found, over the same connection. So does a registration that
+/// adopts a connection. The registry says each of these, and the worker is
+/// looked at here as a change of the rules looks at it.
+///
+/// Between the turn and this look a request may be placed on the worker.
+/// Its dial is refused, as any dial of that engine is: no request reaches
+/// an engine the rules refuse.
+///
+/// The watch ends when the rules do (the sender of `rules` is gone) or the
+/// registry does.
+async fn keep_refused_out(
+    mut events: broadcast::Receiver<WorkerEvent>,
+    registry: Weak<WorkerRegistry>,
+    changed: Weak<Changes>,
+    mut rules: watch::Receiver<()>,
+) {
+    loop {
+        let event = tokio::select! {
+            event = events.recv() => event,
+            () = async { while rules.changed().await.is_ok() {} } => return,
+        };
+        let (Some(registry), Some(changed)) = (registry.upgrade(), changed.upgrade()) else {
+            return;
+        };
+        match event {
+            Ok(
+                WorkerEvent::StatusChanged {
+                    worker_id,
+                    worker,
+                    new_status: WorkerStatus::Ready,
+                    ..
+                }
+                | WorkerEvent::Registered { worker_id, worker }
+                | WorkerEvent::Replaced {
+                    worker_id,
+                    new: worker,
+                    ..
+                },
+            ) => demote_if_refused(&registry, &changed, &worker_id, &worker),
+            Ok(WorkerEvent::StatusChanged { .. } | WorkerEvent::Removed { .. }) => {}
+            // Turns were missed: every worker is looked at.
+            Err(broadcast::error::RecvError::Lagged(_)) => demote_refused(&registry, &changed),
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
 }
 
 /// Takes out of service every ready worker of `registry` whose certificate
@@ -155,48 +235,59 @@ pub fn follow(trust: &PeerTrust, registry: &Arc<WorkerRegistry>) {
 /// breaker.
 fn demote_refused(registry: &Arc<WorkerRegistry>, changed: &Changes) {
     for (id, worker) in registry.get_all_with_ids() {
-        if worker.status() != WorkerStatus::Ready {
-            continue;
-        }
-        let Some(refusal) = worker.peer_refusal() else {
-            continue;
-        };
-        // By the revision read above: a worker laid in this one's place
-        // since has a connection of its own, which was not judged here.
-        let revision = worker.revision();
-        let moved = registry.transition_status_if_revision(&id, revision, WorkerStatus::NotReady);
-        if moved.is_none() {
-            continue;
-        }
-        let health = &worker.metadata().health_config;
+        demote_if_refused(registry, changed, &id, &worker);
+    }
+}
+
+/// [`demote_refused`] for one worker: `worker`, as `registry` holds it
+/// under `id`.
+fn demote_if_refused(
+    registry: &Arc<WorkerRegistry>,
+    changed: &Changes,
+    id: &WorkerId,
+    worker: &Arc<dyn Worker>,
+) {
+    if worker.status() != WorkerStatus::Ready {
+        return;
+    }
+    let Some(refusal) = worker.peer_refusal() else {
+        return;
+    };
+    // By the revision read above: a worker laid in this one's place since
+    // has a connection of its own, which was not judged here.
+    let revision = worker.revision();
+    let moved = registry.transition_status_if_revision(id, revision, WorkerStatus::NotReady);
+    if moved.is_none() {
+        return;
+    }
+    let health = &worker.metadata().health_config;
+    warn!(
+        worker = worker.redacted_url(),
+        refusal,
+        "the worker's certificate does not pass the rules of grpcs:// workers: \
+         it is out of service until a handshake with it passes"
+    );
+    if !health.disable_health_check {
+        return;
+    }
+    // The reload runs inside the gateway's runtime: on its blocking
+    // threads from the watch, on a task's from a caller of its own.
+    let Ok(runtime) = Handle::try_current() else {
         warn!(
             worker = worker.redacted_url(),
-            refusal,
-            "the worker's certificate no longer passes the rules of grpcs:// workers: \
-             it is out of service until a handshake with it passes"
+            "the worker's health checks are off and no runtime is here to dial it by: \
+             it stays out of service"
         );
-        if !health.disable_health_check {
-            continue;
-        }
-        // The reload runs inside the gateway's runtime: on its blocking
-        // threads from the watch, on a task's from a caller of its own.
-        let Ok(runtime) = Handle::try_current() else {
-            warn!(
-                worker = worker.redacted_url(),
-                "the worker's health checks are off and no runtime is here to dial it by: \
-                 it stays out of service"
-            );
-            continue;
-        };
-        let every = Duration::from_secs(health.check_interval_secs.max(1));
-        runtime.spawn(readmit(
-            Arc::downgrade(registry),
-            id,
-            Arc::downgrade(&worker),
-            changed.subscribe(),
-            every,
-        ));
-    }
+        return;
+    };
+    let every = Duration::from_secs(health.check_interval_secs.max(1));
+    runtime.spawn(readmit(
+        Arc::downgrade(registry),
+        id.clone(),
+        Arc::downgrade(worker),
+        changed.subscribe(),
+        every,
+    ));
 }
 
 /// Puts back in service a worker that [`demote_refused`] took out and that
