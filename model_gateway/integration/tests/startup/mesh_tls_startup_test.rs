@@ -155,7 +155,7 @@ fn spawn_gateway(
     let ip = IP.to_string();
     let log_path = certs.temp_dir.path().join(format!("{name}.log"));
     let log = File::create(&log_path).expect("log file");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_smg"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"));
     command
         .args(["--host", &ip, "--port", &http_port.to_string()])
         .args(["--prometheus-host", &ip])

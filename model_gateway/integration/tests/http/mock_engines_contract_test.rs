@@ -115,7 +115,7 @@ async fn observe(
     let text = response.text().await.unwrap();
     if std::env::var_os("CONTRACT_DUMP").is_some() {
         // The bodies themselves, for the mapping a route's move needs:
-        // `CONTRACT_DUMP=1 cargo test -p smg --test http_tests -- mock_engines_contract --nocapture`.
+        // `CONTRACT_DUMP=1 cargo test -p smg-gateway-tests --test http_tests -- mock_engines_contract --nocapture`.
         eprintln!("{method} {path} on {base}: {status} {text}");
     }
     let shape = match serde_json::from_str::<Value>(&text) {

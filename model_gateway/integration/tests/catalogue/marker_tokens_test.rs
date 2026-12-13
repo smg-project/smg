@@ -139,7 +139,7 @@ fn production_code(source: &str) -> String {
 /// itself or its regex-escaped form.
 #[test]
 fn every_copy_of_a_family_marker_spells_the_same_string() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut missing = Vec::new();
     for family in FAMILIES {
         for file in family.files {
