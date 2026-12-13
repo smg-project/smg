@@ -1028,6 +1028,116 @@ async fn a_handoff_between_compatible_decoders_keeps_the_bound() {
     handle.abort();
 }
 
+/// The events of `registry` that `act` sends, in order.
+fn batch_of(registry: &WorkerRegistry, act: impl FnOnce()) -> Vec<WorkerEvent> {
+    let mut events = registry.subscribe_events();
+    act();
+    std::iter::from_fn(|| events.try_recv().ok()).collect()
+}
+
+/// A worker replaced inside a batch counts by the status its event read,
+/// even where its replacement was replaced again before the batch is
+/// judged: here decoder B is ready before decoder A turns prefill.
+#[test]
+fn a_replacement_replaced_again_counts_as_it_stood() {
+    let registry = WorkerRegistry::new();
+    let http = |url, role, status| worker(url, "m", role, ConnectionMode::Http, status);
+    registry
+        .register(http(
+            "http://prefill:8080",
+            WorkerType::Prefill,
+            WorkerStatus::Ready,
+        ))
+        .expect("register the prefill worker");
+    let a = registry
+        .register(http(
+            "http://decode-a:8080",
+            WorkerType::Decode,
+            WorkerStatus::Ready,
+        ))
+        .expect("register decoder A");
+    let b = registry
+        .register(http(
+            "http://decode-b:8080",
+            WorkerType::Decode,
+            WorkerStatus::Pending,
+        ))
+        .expect("register decoder B");
+    let batch = batch_of(&registry, || {
+        registry.transition_status(&b, WorkerStatus::Ready);
+        let prefill = http(
+            "http://decode-a:8080",
+            WorkerType::Prefill,
+            WorkerStatus::Ready,
+        );
+        assert!(registry.replace(&a, prefill));
+    });
+    let again = http(
+        "http://decode-a:8080",
+        WorkerType::Prefill,
+        WorkerStatus::Ready,
+    );
+    assert!(registry.replace(&a, again));
+    let pd = config(RoutingMode::PrefillDecode {
+        prefill_urls: vec![],
+        decode_urls: vec![],
+        prefill_policy: None,
+        decode_policy: None,
+    });
+    let pairing = PdPairingMode::default();
+    assert!(
+        !batch_left_readiness(&batch, &registry, &pd, pairing, &|_| true),
+        "a decode worker was ready at every moment"
+    );
+}
+
+/// Under SGLang EPD with overload shed, a replacement lowers the overload
+/// veto of the worker it replaces, so that worker counts by the veto its
+/// event read: here the only usable decoder goes down and back while its
+/// overloaded standby is replaced and goes down.
+#[test]
+fn a_replaced_worker_keeps_the_overload_veto_it_had() {
+    const STANDBY: &str = "grpc://127.0.0.1:9505";
+    let registry = prepared_pool("mooncake");
+    let standby = |status| {
+        prepared_worker(
+            STANDBY,
+            Some(PREPARED_MODEL),
+            WorkerType::Decode,
+            "mooncake",
+            status,
+        )
+    };
+    let id = registry
+        .register(standby(WorkerStatus::Ready))
+        .expect("register the standby decoder");
+    registry
+        .get_by_url(STANDBY)
+        .expect("the standby")
+        .set_overloaded(true);
+    let primary = registry
+        .get_id_by_url(PREPARED_DECODE)
+        .expect("the primary decoder");
+    let batch = batch_of(&registry, || {
+        registry.transition_status(&primary, WorkerStatus::NotReady);
+        registry.transition_status(&primary, WorkerStatus::Ready);
+        assert!(registry.replace(&id, standby(WorkerStatus::Ready)));
+        registry.transition_status(&id, WorkerStatus::NotReady);
+    });
+    let lowered = registry.get_by_url(STANDBY).expect("the replacement");
+    assert!(!lowered.is_overloaded(), "the replacement lowered the veto");
+    let judge = |shed| {
+        registry.set_overload_shed(shed);
+        let pairing = PdPairingMode::default();
+        batch_left_readiness(&batch, &registry, &prepared_config(), pairing, &|_| true)
+    };
+    assert!(
+        judge(true),
+        "no decoder was usable while the primary was down"
+    );
+    assert!(!judge(false), "without shed the overloaded standby serves");
+}
+
 /// Under SGLang EPD a model whose workers all move to another model, after
 /// that model's own pipeline came up, served all along: the moved workers
 /// count under the model they were indexed under before the move.

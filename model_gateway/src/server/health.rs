@@ -101,7 +101,10 @@ use serde_json::json;
 use smg_worker::{
     identity::basic::{Worker, WorkerType},
     pd::prepared_input,
-    registry::{event::WorkerEvent, worker_model_ids},
+    registry::{
+        event::{Standing, WorkerEvent},
+        worker_model_ids,
+    },
     runtime::RoutingState,
 };
 use tokio::{
@@ -286,10 +289,9 @@ impl ModelReadiness {
     /// pairs are placed. With no policy spec they are the gateway's two
     /// settings. Under a spec they are the spec's own.
     ///
-    /// `healthy` says which workers count as healthy: each worker's own
-    /// status for the live entry, the status at an earlier moment for
-    /// [`batch_left_readiness`]. The pipeline check takes it in place of the
-    /// worker's status, and reads the other routing vetoes live.
+    /// `state_at` gives each worker's routing state: its live one for the
+    /// live entry, its status and overload veto at an earlier moment for
+    /// [`batch_left_readiness`]. Health counts and the pipeline check read it.
     fn derive(
         model: String,
         workers: &[Arc<dyn Worker>],
@@ -297,8 +299,9 @@ impl ModelReadiness {
         pairing: PdPairingMode,
         shed: bool,
         tokenizer_registered: &impl Fn(&str) -> bool,
-        healthy: &impl Fn(&dyn Worker) -> bool,
+        state_at: &impl Fn(&dyn Worker) -> RoutingState,
     ) -> Self {
+        let healthy = |worker: &dyn Worker| state_at(worker).healthy;
         let healthy_of = |role: Option<WorkerType>| {
             workers
                 .iter()
@@ -351,7 +354,7 @@ impl ModelReadiness {
             Some(*lacking)
         } else if router_config.is_sglang_epd()
             && has_encode_worker()
-            && !pipeline_ready_judging_health_by(workers, pairing, shed, healthy)
+            && !pipeline_ready_judging_by(workers, pairing, shed, state_at)
         {
             Some("no_compatible_epd_pipeline")
         } else if !router_config.disable_tokenizer_autoload
@@ -701,7 +704,7 @@ impl ProbeState {
                         pairing,
                         shed,
                         &tokenizer_registered,
-                        &|worker: &dyn Worker| worker.is_healthy(),
+                        &|worker: &dyn Worker| worker.routing_state(),
                     )
                 })
             })
@@ -963,15 +966,11 @@ impl EventBatch {
 ///
 /// Each member carries what it had at the moment: whether its status was
 /// Ready, and the models it was indexed under (the live index for a member
-/// of the end, its own model list for one that left). A replacement shares
-/// its status with the worker it replaced, so the replaced worker counts as
-/// healthy just before as the replacement did just after. Where the registry
-/// changed a status without an event the replay errs toward an outage:
-/// a replacement registered anew reads Pending, and a removal demotes a
-/// Ready worker first, so the worker it replaced or removed counts as down
-/// at every moment before, unless an earlier event in the batch names its
-/// status. The pipeline check reads the circuit breaker, overload and
-/// liveness vetoes live.
+/// of the end, its own model list for one that left). A worker replaced or
+/// removed takes the status and overload veto its event read before the
+/// change ([`Standing`]), since both can change then without an event of
+/// their own. The circuit breaker, the liveness veto and the overload veto
+/// of a worker no such event names are read live.
 fn batch_left_readiness(
     events: &[WorkerEvent],
     worker_registry: &WorkerRegistry,
@@ -982,6 +981,8 @@ fn batch_left_readiness(
     struct Member {
         worker: Arc<dyn Worker>,
         healthy: bool,
+        /// The overload veto an event read, else `None`: read live.
+        overloaded: Option<bool>,
         models: Vec<String>,
     }
     let epd = router_config.is_sglang_epd();
@@ -1004,12 +1005,13 @@ fn batch_left_readiness(
             let member = Member {
                 worker: Arc::clone(w),
                 healthy: w.is_healthy(),
+                overloaded: None,
                 models: indexed.remove(&addr).unwrap_or_default(),
             };
             (addr, member)
         })
         .collect();
-    let enter = |fleet: &mut HashMap<usize, Member>, worker: &Arc<dyn Worker>, healthy: bool| {
+    let enter = |fleet: &mut HashMap<usize, Member>, worker: &Arc<dyn Worker>, before: Standing| {
         let models = if epd {
             worker_model_ids(worker)
         } else {
@@ -1019,7 +1021,8 @@ fn batch_left_readiness(
             Arc::as_ptr(worker).addr(),
             Member {
                 worker: Arc::clone(worker),
-                healthy,
+                healthy: before.status == WorkerStatus::Ready,
+                overloaded: Some(before.overloaded),
                 models,
             },
         );
@@ -1030,12 +1033,12 @@ fn batch_left_readiness(
             WorkerEvent::Registered { worker, .. } => {
                 fleet.remove(&Arc::as_ptr(worker).addr());
             }
-            WorkerEvent::Removed { worker, .. } => enter(&mut fleet, worker, worker.is_healthy()),
-            WorkerEvent::Replaced { old, new, .. } => {
-                let healthy = fleet
-                    .remove(&Arc::as_ptr(new).addr())
-                    .is_some_and(|member| member.healthy);
-                enter(&mut fleet, old, healthy);
+            WorkerEvent::Removed { worker, before, .. } => enter(&mut fleet, worker, *before),
+            WorkerEvent::Replaced {
+                old, new, before, ..
+            } => {
+                fleet.remove(&Arc::as_ptr(new).addr());
+                enter(&mut fleet, old, *before);
             }
             WorkerEvent::StatusChanged {
                 worker, old_status, ..
@@ -1054,10 +1057,14 @@ fn batch_left_readiness(
         let ready = roles_ready(router_config, &workers, &healthy).0
             && tokenizers_ready(router_config, &healthy, tokenizer_registered)
             && (!epd || {
-                let healthy_then = |worker: &dyn Worker| {
-                    fleet
-                        .get(&std::ptr::from_ref(worker).addr())
-                        .is_some_and(|m| m.healthy)
+                let state_then = |worker: &dyn Worker| {
+                    let live = worker.routing_state();
+                    let then = fleet.get(&std::ptr::from_ref(worker).addr());
+                    RoutingState {
+                        healthy: then.is_some_and(|m| m.healthy),
+                        overloaded: then.and_then(|m| m.overloaded).unwrap_or(live.overloaded),
+                        ..live
+                    }
                 };
                 let models: HashSet<&str> = fleet
                     .values()
@@ -1077,7 +1084,7 @@ fn batch_left_readiness(
                         pairing,
                         shed,
                         tokenizer_registered,
-                        &healthy_then,
+                        &state_then,
                     )
                     .ready
                 })
@@ -1256,39 +1263,35 @@ pub(crate) fn start_probe_listener_with_handle(
     ))
 }
 
-/// [`pipeline_ready_judging_health_by`] with each worker judged by its own
-/// status: the form the placement tests ask.
+/// [`pipeline_ready_judging_by`] with each worker's live routing state: the
+/// form the placement tests ask.
 #[cfg(test)]
 pub(crate) fn prepared_pipeline_ready(
     workers: &[Arc<dyn Worker>],
     mode: PdPairingMode,
     overload_shed: bool,
 ) -> bool {
-    pipeline_ready_judging_health_by(workers, mode, overload_shed, &|w: &dyn Worker| {
-        w.is_healthy()
+    pipeline_ready_judging_by(workers, mode, overload_shed, &|w: &dyn Worker| {
+        w.routing_state()
     })
 }
 
 /// Whether the admitted workers hold one prepared-input pipeline: an encoder, a prefill
 /// and a decode under the contracts, the pairing rule and the overload fallback that
-/// request placement applies. `healthy` is read in place of each worker's status, so a
-/// moment inside an event batch is judged by the status the worker had then
-/// ([`batch_left_readiness`]); the circuit breaker, the overload veto and the liveness
-/// veto are read live.
-fn pipeline_ready_judging_health_by(
+/// request placement applies. `state_at` gives each worker's routing state, so a
+/// moment inside an event batch is judged by the state the worker had then
+/// ([`batch_left_readiness`]).
+fn pipeline_ready_judging_by(
     workers: &[Arc<dyn Worker>],
     mode: PdPairingMode,
     overload_shed: bool,
-    healthy: &impl Fn(&dyn Worker) -> bool,
+    state_at: &impl Fn(&dyn Worker) -> RoutingState,
 ) -> bool {
     let admitted: Vec<&dyn Worker> = workers
         .iter()
         .map(|w| w.as_ref())
         .filter(|w| {
-            let state = RoutingState {
-                healthy: healthy(*w),
-                ..w.routing_state()
-            };
+            let state = state_at(*w);
             state.eligible()
                 || (!overload_shed && state.overloaded && state.eligible_ignoring_overload())
         })
