@@ -294,7 +294,7 @@ impl DispatchCredit {
     /// A count that credits a remainder ([`Self::credits_remainder`]) counts what is left to
     /// prefill ([`Self::remainder`]); any other counts it whole, as [`Self::dispatched`] does. The
     /// engine tells a send this way where one of its counts credits a remainder, and never under a
-    /// document that writes no such profile. Always inlined, as [`Self::sent_holding`] is.
+    /// document that writes no such profile. Always inlined, as `Self::sent_holding` is.
     #[inline(always)]
     pub(crate) fn dispatched_holding(
         &self,
