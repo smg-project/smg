@@ -254,7 +254,9 @@ impl WorkerSelectionStage {
     /// decodes has no registration label for its window: the controller's
     /// told count may still grow (`WorkerRegistry::windows_told`). A label is
     /// the operator's and does not grow, so a follower whose decodes are all
-    /// labelled narrower still gets the answer.
+    /// labelled narrower still gets the answer, from the label itself: the
+    /// shared live window can already carry a replacement's told count while
+    /// the snapshot still holds the labelled worker.
     /// Membership decides, not health.
     pub(crate) fn widest_decode_short_of(
         &self,
@@ -288,11 +290,12 @@ impl WorkerSelectionStage {
                 WireConstraint::admits(pin, decode.as_ref())
                     && decode.metadata().spec.runtime_type == runtime
             }) {
-                if told && decode.metadata().running_window.is_none() {
-                    return None;
-                }
-                let window =
-                    usize::from(pd_admission::confirmed_admission_window(decode.as_ref())?);
+                let window = if told {
+                    pd_admission::labelled_admission_window(decode.as_ref())
+                } else {
+                    pd_admission::confirmed_admission_window(decode.as_ref())
+                };
+                let window = usize::from(window?);
                 if rooms <= window {
                     return None;
                 }

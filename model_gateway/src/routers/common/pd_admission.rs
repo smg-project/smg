@@ -115,6 +115,18 @@ pub(crate) fn confirmed_admission_window(worker: &dyn Worker) -> Option<u16> {
     }
 }
 
+/// The window a follower's refusal may rest on: the registration label of
+/// the worker the routing snapshot holds, never the shared live window. A
+/// told count may still grow, and the live window is shared with any
+/// replacement registered under the same address, so it can already carry
+/// that replacement's count. `None` without a label or when admission is off.
+pub(crate) fn labelled_admission_window(worker: &dyn Worker) -> Option<u16> {
+    if PD_ADMISSION_DISABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    RunningWindow::from(worker.metadata().running_window).slots()
+}
+
 /// The rooms a dispatch may hold: the window, or no bound where none is
 /// stated. Rooms count either way, so a window that arrives later sees the
 /// dispatches already out. `None` when admission is off.

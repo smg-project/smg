@@ -510,22 +510,33 @@ async fn a_plan_wider_than_a_provisional_window_waits_for_the_count_to_settle() 
 /// than a told count is a 503 with a retry hint there, never the 400. A
 /// registration label does not grow, so a plan wider than it is the 400 on
 /// every gateway, as is a told count on a gateway that holds it itself.
+/// A follower reads the label from the worker it routes to, so a live window
+/// that already carries a replacement's count of four does not turn a plan
+/// the label of eight holds into the 400.
 #[tokio::test]
 async fn a_follower_sheds_a_plan_wider_than_a_told_window() {
-    for (told, labelled, expected) in [
-        (true, false, StatusCode::SERVICE_UNAVAILABLE),
-        (true, true, StatusCode::BAD_REQUEST),
-        (false, false, StatusCode::BAD_REQUEST),
-        (false, true, StatusCode::BAD_REQUEST),
+    // (told, label, live window replaced by a count of four, status)
+    for (told, label, replaced, expected) in [
+        (true, None, false, StatusCode::SERVICE_UNAVAILABLE),
+        (true, Some("4"), false, StatusCode::BAD_REQUEST),
+        (true, Some("8"), true, StatusCode::SERVICE_UNAVAILABLE),
+        (false, None, false, StatusCode::BAD_REQUEST),
+        (false, Some("4"), false, StatusCode::BAD_REQUEST),
+        (false, Some("8"), true, StatusCode::BAD_REQUEST),
     ] {
-        let workers = grpc_pair_shaped(RuntimeType::TokenSpeed, |decode| {
-            if labelled {
-                decode.label("max_num_seqs", "4")
-            } else {
-                decode.reported_window(Some(4))
-            }
+        let workers = grpc_pair_shaped(RuntimeType::TokenSpeed, |decode| match label {
+            Some(label) => decode.label("max_num_seqs", label),
+            None => decode.reported_window(Some(4)),
         })
         .await;
+        if replaced {
+            workers[1]
+                .runtime_state()
+                .expect("runtime")
+                .report_window_for_test(NonZeroU32::new(4).expect("positive"));
+            assert_eq!(workers[1].max_running_requests(), Some(4));
+            assert_eq!(workers[1].metadata().running_window, Some(8));
+        }
         pd_admission::set_pd_admission_wait_secs(0);
         let config = grpc_router_config()
             .prefill_decode_mode(vec![], vec![])
@@ -536,7 +547,7 @@ async fn a_follower_sheds_a_plan_wider_than_a_told_window() {
         context.worker_registry.set_windows_told(told);
         let router = grpc_router(&context, workers.to_vec()).await;
         let request = completion_request(vec!["Hello"; 5], 1);
-        let case = format!("told {told}, labelled {labelled}");
+        let case = format!("told {told}, label {label:?}, replaced {replaced}");
         assert_admission(router.as_ref(), request, expected, 5, 4, &case).await;
     }
 }
