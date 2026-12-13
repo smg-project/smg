@@ -836,28 +836,24 @@ impl MemoryStore {
         self.files.restores.try_read()
     }
 
-    /// Whether every file applied the frames its ring held when its mark was read. A file's mark is
-    /// `applied` plus the ring's length, read only when no frame is between its pop and its apply
-    /// (`taken` equals `applied` on both sides of the length): otherwise it is read on the next
-    /// call. A file behind with no thread at work there is applied here; one with a thread at work
-    /// is left to it.
+    /// Whether each file applied the frames handed before the first call with `marks`. A file's
+    /// mark is the least over the calls of its ring's length plus `taken` read after it, which
+    /// counts a frame between its count and its pop twice but misses none. A file behind with no
+    /// thread at work there is applied here; one with a thread at work is left to it.
     #[cfg(feature = "controller")]
-    pub(crate) fn applied_through(&self, marks: &mut Vec<Option<u64>>) -> bool {
-        marks.resize(self.files.len(), None);
+    pub(crate) fn applied_through(&self, marks: &mut Vec<u64>) -> bool {
+        marks.resize(self.files.len(), u64::MAX);
         let mut through = true;
         for (at, (file, mark)) in self.files.iter().zip(marks.iter_mut()).enumerate() {
             let progress = &file.progress;
-            if mark.is_none() {
-                let applied = progress.applied.load(SeqCst);
+            let mut behind = || {
                 let waiting = file.shown.hands.waiting();
-                if progress.taken.load(SeqCst) == applied {
-                    *mark = Some(applied + waiting);
-                }
-            }
-            let behind = |mark: Option<u64>| mark.is_none_or(|m| progress.applied.load(SeqCst) < m);
-            if behind(*mark) {
+                *mark = (*mark).min(waiting + progress.taken.load(SeqCst));
+                progress.applied.load(SeqCst) < *mark
+            };
+            if behind() {
                 self.settle(at);
-                through &= !behind(*mark);
+                through &= !behind();
             }
         }
         through

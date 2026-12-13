@@ -1204,7 +1204,7 @@ fn a_wait_for_handed_frames_ends_at_those_frames_whatever_is_handed_after() {
 
 #[cfg(feature = "controller")]
 #[test]
-fn a_wait_reads_no_mark_while_a_frame_is_between_its_count_and_its_pop() {
+fn a_wait_ends_once_a_frame_read_between_its_count_and_its_pop_is_applied() {
     use std::sync::mpsc::channel;
 
     let now = Instant::now();
@@ -1237,6 +1237,219 @@ fn a_wait_reads_no_mark_while_a_frame_is_between_its_count_and_its_pop() {
     assert_eq!(
         answers,
         (false, false, true),
-        "the mark is the one frame handed"
+        "the wait ends once the one frame handed is applied"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_wait_ends_under_traffic_that_each_of_its_reads_finds_between_a_count_and_a_pop() {
+    use std::sync::mpsc::channel;
+
+    let now = Instant::now();
+    let (store, _, ids) = handed_bed(3, now);
+    let at = store.file_of(ids[0]);
+    let (working, started) = channel();
+    let (apply, applying) = channel::<()>();
+    let (applied, done) = channel();
+    let mut marks = Vec::new();
+    let answers = std::thread::scope(|scope| {
+        let store = &store;
+        scope.spawn(move || {
+            let at_work = store.at_work();
+            let _ = working.send(());
+            while applying.recv().is_ok() {
+                at_work.apply();
+                let _ = applied.send(());
+            }
+        });
+        let _ = started.recv();
+        let mut answers = Vec::new();
+        for (gateway, id) in (1..).zip(&ids) {
+            store.hand(&Hand::new(GatewayId(gateway)), *id, GONE);
+            store.between_count_and_pop(at, true);
+            answers.push(store.applied_through(&mut marks));
+            store.between_count_and_pop(at, false);
+            let _ = apply.send(());
+            let _ = done.recv();
+        }
+        drop(apply);
+        answers
+    });
+    assert_eq!(
+        (answers[0], answers[2]),
+        (false, true),
+        "the wait ends though each of its reads counts a frame twice"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_wait_that_counted_a_frame_twice_ends_at_a_later_lower_count() {
+    use std::sync::mpsc::channel;
+
+    let now = Instant::now();
+    let store = Arc::new(hosted(MemoryStore::new()));
+    let (paused, pause) = channel();
+    let (resume, resumed) = channel::<()>();
+    let resumed = Mutex::new(resumed);
+    // Told after each frame's pop and before it counts as applied.
+    store.tell_through(move |_, _, _, _, _| {
+        let _ = paused.send(());
+        if let Ok(resumed) = resumed.lock() {
+            let _ = resumed.recv_timeout(PATIENCE);
+        }
+    });
+    let a = ready(&store, "http://a:1");
+    MemoryStore::set_term(&store, 1);
+    let ids: Vec<_> = (0..3)
+        .map(|_| LeaseId(1 << 32 | issued_at(&store, a, now).0))
+        .collect();
+    let at = store.file_of(ids[0]);
+    let (working, started) = channel();
+    let (apply, applying) = channel::<()>();
+    let mut marks = Vec::new();
+    let answers = std::thread::scope(|scope| {
+        let (store, resume, apply) = (&store, resume, apply);
+        let decider = scope.spawn(move || {
+            let at_work = store.at_work();
+            let _ = working.send(());
+            if applying.recv().is_ok() {
+                at_work.apply();
+            }
+        });
+        let _ = started.recv();
+        let hand = Hand::new(GatewayId(1));
+        store.hand(&hand, ids[0], GONE);
+        store.hand(&hand, ids[1], GONE);
+        store.between_count_and_pop(at, true);
+        let twice = store.applied_through(&mut marks);
+        store.between_count_and_pop(at, false);
+        let _ = apply.send(());
+        pause
+            .recv_timeout(PATIENCE)
+            .expect("the first frame is told");
+        let lower = store.applied_through(&mut marks);
+        store.hand(&hand, ids[2], GONE);
+        for told in ["the second frame is told", "the later frame is told"] {
+            let _ = resume.send(());
+            pause.recv_timeout(PATIENCE).expect(told);
+        }
+        let later = store.applied_through(&mut marks);
+        drop(resume);
+        decider.join().expect("the decider applies every frame");
+        [twice, lower, later]
+    });
+    assert_eq!(
+        answers,
+        [false, false, true],
+        "a frame handed after the lower count does not hold the wait"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_file_a_wait_found_through_stays_through_whatever_is_handed_to_it_after() {
+    use std::sync::mpsc::channel;
+
+    let now = Instant::now();
+    let store = Arc::new(hosted(MemoryStore::new()).with_decision_slots(2));
+    let a = ready(&store, "http://a:1");
+    MemoryStore::set_term(&store, 1);
+    let issue = |file| {
+        let _acting = DecisionSlot::new(file).enter();
+        LeaseId(1 << 32 | issued_at(&store, a, now).0)
+    };
+    let (first, later, other) = (issue(0), issue(0), issue(1));
+    let at = store.file_of(first);
+    let hand = Hand::new(GatewayId(1));
+    let mut marks = Vec::new();
+    let answers = std::thread::scope(|scope| {
+        let store = &store;
+        let [apply_first, apply_other] = [0, 1].map(|file| {
+            let (working, started) = channel();
+            let (apply, applying) = channel::<()>();
+            let (applied, done) = channel();
+            scope.spawn(move || {
+                let _acting = DecisionSlot::new(file).enter();
+                let at_work = store.at_work();
+                let _ = working.send(());
+                while applying.recv().is_ok() {
+                    at_work.apply();
+                    let _ = applied.send(());
+                }
+            });
+            let _ = started.recv();
+            move || {
+                let _ = apply.send(());
+                let _ = done.recv();
+            }
+        });
+        store.hand(&hand, first, GONE);
+        store.hand(&hand, other, GONE);
+        // The first file's one frame counts twice in its mark.
+        store.between_count_and_pop(at, true);
+        let counted_twice = store.applied_through(&mut marks);
+        store.between_count_and_pop(at, false);
+        apply_first();
+        let drained = store.applied_through(&mut marks);
+        store.hand(&hand, later, GONE);
+        apply_other();
+        [counted_twice, drained, store.applied_through(&mut marks)]
+    });
+    assert_eq!(
+        answers,
+        [false, false, true],
+        "a frame handed to a drained file does not hold the wait"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_wait_holds_while_the_last_frame_popped_is_still_being_applied() {
+    use std::sync::mpsc::channel;
+
+    let now = Instant::now();
+    let store = Arc::new(hosted(MemoryStore::new()));
+    let (paused, pause) = channel();
+    let (resume, resumed) = channel::<()>();
+    let resumed = Mutex::new(resumed);
+    // Told after the frame's pop and before it counts as applied.
+    store.tell_through(move |_, _, _, _, _| {
+        let _ = paused.send(());
+        if let Ok(resumed) = resumed.lock() {
+            let _ = resumed.recv_timeout(PATIENCE);
+        }
+    });
+    let a = ready(&store, "http://a:1");
+    MemoryStore::set_term(&store, 1);
+    let lease = LeaseId(1 << 32 | issued_at(&store, a, now).0);
+    let (working, started) = channel();
+    let (apply, applying) = channel::<()>();
+    let mut marks = Vec::new();
+    let answers = std::thread::scope(|scope| {
+        let (store, apply) = (&store, apply);
+        let decider = scope.spawn(move || {
+            let at_work = store.at_work();
+            let _ = working.send(());
+            if applying.recv().is_ok() {
+                at_work.apply();
+            }
+        });
+        let _ = started.recv();
+        store.hand(&Hand::new(GatewayId(1)), lease, GONE);
+        let _ = apply.send(());
+        pause.recv_timeout(PATIENCE).expect("the decider is told");
+        let applying = store.applied_through(&mut marks);
+        drop(resume);
+        decider
+            .join()
+            .expect("the decider finishes applying the frame");
+        (applying, store.applied_through(&mut marks))
+    });
+    assert_eq!(
+        answers,
+        (false, true),
+        "the wait ends once the popped frame is applied"
     );
 }
